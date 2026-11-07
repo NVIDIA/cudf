@@ -614,8 +614,8 @@ class GroupedWindow(Expr):
         _, tables = local_grouper.scan(requests, stream=df.stream)
 
         result_tables: list[plc.Table] = []
-        for table, col, restore, policy in zip(
-            tables, val_cols, restore_nans, fill_policies, strict=True
+        for table, col, restore, policy, ne in zip(
+            tables, val_cols, restore_nans, fill_policies, cum_named, strict=True
         ):
             result = table
             if restore:
@@ -640,6 +640,11 @@ class GroupedWindow(Expr):
             if policy is not None:
                 _, result = local_grouper.replace_nulls(
                     result, [policy], stream=df.stream
+                )
+            res_col = result.columns()[0]
+            if res_col.type() != ne.value.dtype.plc_type:
+                result = plc.Table(
+                    [plc.unary.cast(res_col, ne.value.dtype.plc_type, stream=df.stream)]
                 )
             result_tables.append(result)
         return (

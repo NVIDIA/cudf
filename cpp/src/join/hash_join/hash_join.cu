@@ -227,6 +227,16 @@ hash_join::inner_join(cudf::table_view const& left,
 
 std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
           std::unique_ptr<cuda::device_buffer<size_type>>>
+hash_join::probe_selected(cudf::table_view const& left_keys,
+                          cudf::selection_view const& left_selection,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr) const
+{
+  return _impl->join_retrieve_selected(left_keys, left_selection, stream, mr);
+}
+
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join::left_join(cudf::table_view const& left,
                      std::optional<std::size_t> output_size,
                      cuda::stream_ref stream,

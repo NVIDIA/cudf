@@ -7,6 +7,7 @@
 
 #include <cudf/hashing.hpp>
 #include <cudf/join/join.hpp>
+#include <cudf/selection.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -146,6 +147,44 @@ class hash_join {
              std::optional<std::size_t> output_size = {},
              cuda::stream_ref stream                = cudf::get_default_stream(),
              cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
+
+  /**
+   * Returns the row indices that can be used to construct the result of performing an inner
+   * join between a selected subset of the left keys and the build table.
+   *
+   * The probe rows are the output rows of `left_selection` rather than the rows of
+   * `left_keys`: selection output row `i` addresses its resolved source row of `left_keys`,
+   * and a row whose presence bit is clear is absent. Absent rows produce no output pairs, so
+   * the result is an inner join of exactly the present rows. Out-of-bounds resolved rows also
+   * match nothing.
+   *
+   * The returned `left_indices` are SOURCE-row indices into `left_keys` (not selection
+   * positions), so they compose with downstream selection operations without an extra
+   * indirection. The build side is untouched; this handle may keep probing after the call.
+   *
+   * @throw std::invalid_argument If the input left table has nulls while this hash_join object
+   * was not constructed with null check.
+   * @throw std::invalid_argument If `left_keys` has a different number of columns or column
+   * types than the build keys.
+   * @throw cudf::logic_error If `left_selection` is malformed or is not a single-axis
+   * selection over the rows of `left_keys`.
+   *
+   * @param left_keys The left key columns, whose rows `left_selection` addresses; it must stay
+   * alive for the duration of the call
+   * @param left_selection Single-axis selection over the rows of `left_keys`
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Device memory resource used to allocate the returned indices' device memory.
+   *
+   * @return A pair of columns [`left_indices`, `right_indices`] that can be used to construct
+   * the result of performing an inner join between the selected rows of `left_keys` and the
+   * build keys.
+   */
+  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
+                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  probe_selected(cudf::table_view const& left_keys,
+                 cudf::selection_view const& left_selection,
+                 cuda::stream_ref stream           = cudf::get_default_stream(),
+                 rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
 
   /**
    * Returns the row indices that can be used to construct the result of performing

@@ -13,6 +13,7 @@
 
 #include <libregex_ir/detail/case_mapping.hpp>
 #include <libregex_ir/detail/detail.hpp>
+#include <libregex_ir/detail/syntax_tree.hpp>
 #include <libregex_ir/detail/unicode.hpp>
 
 #include <algorithm>
@@ -25,23 +26,13 @@
 #include <memory>
 #include <optional>
 #include <stdexcept>
+#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
 namespace regex_ir {
 namespace {
-
-enum class node_kind : std::uint8_t {
-  EMPTY       = 0,
-  PREDICATE   = 1,
-  CONCATENATE = 2,
-  ALTERNATE   = 3,
-  REPEAT      = 4,
-  GROUP       = 5,
-  ASSERTION   = 6,
-  LOOKAROUND  = 7,
-};
 
 struct flag_context {
   bool case_insensitive = false;
@@ -51,21 +42,6 @@ struct flag_context {
   bool verbose          = false;
   bool inline_case      = false;
   bool ascii_case       = false;
-};
-
-struct node {
-  node_kind kind                              = node_kind::EMPTY;
-  source_span source                          = source_span{};
-  character_predicate predicate               = character_predicate{};
-  assertion_kind assertion                    = assertion_kind::BEGIN_INPUT;
-  std::vector<std::unique_ptr<node>> children = std::vector<std::unique_ptr<node>>{};
-  std::uint32_t minimum                       = 0;
-  std::uint32_t maximum                       = 0;
-  bool greedy                                 = true;
-  std::uint32_t capture_index                 = 0;
-  bool capturing                              = false;
-  bool reverse                                = false;
-  bool negative                               = false;
 };
 
 bool can_consume_character(node const& value)
@@ -931,6 +907,7 @@ struct patch_reference {
   state_id state   = invalid_state;
   std::size_t edge = 0;
 };
+
 struct fragment {
   state_id start                    = invalid_state;
   std::vector<patch_reference> outs = std::vector<patch_reference>{};
@@ -1294,6 +1271,12 @@ void verify(automata_ir const& ir)
       invalid("capture index is out of range");
     }
   }
+}
+
+std::unique_ptr<node> parse_syntax_tree(std::string_view pattern, compile_options const& options)
+{
+  parser parse(pattern, options);
+  return parse.parse();
 }
 
 automata_ir compile_automata(std::string_view pattern, compile_options const& options)

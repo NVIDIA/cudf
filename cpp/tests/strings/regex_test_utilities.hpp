@@ -4,6 +4,8 @@
  */
 #pragma once
 
+#include <cudf_test/cudf_gtest.hpp>
+
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/experimental/regex.hpp>
 #include <cudf/strings/extract.hpp>
@@ -11,8 +13,6 @@
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/split/split_re.hpp>
-
-#include <gtest/gtest.h>
 
 #include <memory>
 #include <optional>

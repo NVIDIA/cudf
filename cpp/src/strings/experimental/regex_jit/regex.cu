@@ -142,12 +142,11 @@ struct regex_jit_program_accessor {
 
 namespace {
 
-using pair_t     = strings::detail::string_index_pair;
-using jit_pair_t = detail::regex_jit::device::string_pair;
-static_assert(sizeof(jit_pair_t) == sizeof(pair_t));
-static_assert(alignof(jit_pair_t) == alignof(pair_t));
-static_assert(offsetof(jit_pair_t, first) == offsetof(pair_t, first));
-static_assert(offsetof(jit_pair_t, second) == offsetof(pair_t, second));
+using pair_t = strings::detail::string_index_pair;
+static_assert(sizeof(d_regex_ir::string_pair) == sizeof(pair_t));
+static_assert(alignof(d_regex_ir::string_pair) == alignof(pair_t));
+static_assert(offsetof(d_regex_ir::string_pair, first) == offsetof(pair_t, first));
+static_assert(offsetof(d_regex_ir::string_pair, second) == offsetof(pair_t, second));
 
 inline constexpr std::string_view KERNEL_ENTRY = "cudf_kernel_entry";
 
@@ -159,6 +158,12 @@ std::uint32_t block_size(regex_ir::operation_kind operation, regex_ir::executor_
   // Replacement compiles for the largest geometry selected at execution. Split and complex count
   // operations are divergence-limited and need smaller blocks for occupancy and scheduling.
   if (operation == regex_ir::operation_kind::REPLACE) { return 1024; }
+  if (executor == regex_ir::executor_kind::POSITION_ORACLE ||
+      executor == regex_ir::executor_kind::CONTEXT_DERIVATIVE ||
+      executor == regex_ir::executor_kind::POINTED ||
+      executor == regex_ir::executor_kind::EPSILON_FREE_NFA) {
+    return 128;
+  }
   // Capture frontiers diverge by row. Smaller blocks spread their work across
   // more multiprocessors and reduce delays from long-running rows.
   if (operation == regex_ir::operation_kind::EXTRACT &&
@@ -284,28 +289,14 @@ retained_kernel compile_kernel(std::string const& matcher,
                                std::string wrapper,
                                std::string const& name)
 {
-  static std::string const matcher_name{"cudf.experimental.regex.matcher"};
-
-  auto threads                  = block_size(operation, executor);
-  char const* include_names[]   = {"libregex_ir/regex_ir_generated.cuh"};
-  char const* matcher_headers[] = {matcher.c_str()};
-  auto matcher_fragment =
-    get_kernel_fragment(matcher_name,
-                        "cudf/cpp/experimental/libregex_ir/detail/executor.cu",
-                        include_names,
-                        matcher_headers,
-                        {});
-  auto wrapper_module = detail::regex_jit::make_module(std::move(wrapper), workspace_bytes);
-  char const* wrapper_headers[] = {wrapper_module.c_str()};
-  auto wrapper_fragment =
-    get_kernel_fragment(name,
-                        "cudf/cpp/src/strings/experimental/regex_jit/jit/kernel.cu",
-                        include_names,
-                        wrapper_headers,
-                        {});
+  auto threads = block_size(operation, executor);
+  auto module  = matcher + detail::regex_jit::make_module(std::move(wrapper), workspace_bytes);
+  char const* include_names[] = {"libregex_ir/regex_ir_generated.cuh"};
+  char const* headers[]       = {module.c_str()};
+  auto fragment               = get_kernel_fragment(
+    name, "cudf/cpp/src/strings/experimental/regex_jit/jit/kernel.cu", include_names, headers, {});
   rtcx::memory_fragment fragments[] = {
-    {.data = matcher_fragment->view(), .type = rtcx::binary_type::LTO_IR, .name = nullptr},
-    {.data = wrapper_fragment->view(), .type = rtcx::binary_type::LTO_IR, .name = nullptr}};
+    {.data = fragment->view(), .type = rtcx::binary_type::LTO_IR, .name = nullptr}};
   auto compiled   = get_lto_linked_kernel(name, {}, fragments);
   auto attributes = cudaFuncAttributes{};
   CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, compiled.get().get()));
@@ -327,8 +318,11 @@ void launch_kernel(retained_kernel const& prepared,
 {
   if (workers == 0) return;
   if (prepared.workspace_bytes == 0) {
-    auto grid = (static_cast<std::uint32_t>(workers) + threads - 1U) / threads;
-    prepared.value.launch_with({grid, 1, 1}, {threads, 1, 1}, 0, stream, args...);
+    auto grid       = (static_cast<std::uint32_t>(workers) + threads - 1U) / threads;
+    char* workspace = nullptr;
+    size_type begin = 0;
+    prepared.value.launch_with(
+      {grid, 1, 1}, {threads, 1, 1}, 0, stream, workspace, begin, workers, args...);
     return;
   }
   constexpr std::size_t target_bytes = 64U << 20U;
@@ -390,8 +384,21 @@ void launch_warp_per_row(retained_kernel const& prepared,
   auto threads    = prepared.threads;
   auto warps      = threads / 32U;
   auto grid = static_cast<std::uint32_t>((static_cast<std::uint32_t>(rows) + warps - 1U) / warps);
-  prepared.value.launch_with(
-    {grid, 1, 1}, {threads, 1, 1}, 0, stream, chars, offsets, validity, row_offset, rows, args...);
+  char* workspace = nullptr;
+  size_type begin = 0;
+  prepared.value.launch_with({grid, 1, 1},
+                             {threads, 1, 1},
+                             0,
+                             stream,
+                             workspace,
+                             begin,
+                             rows,
+                             chars,
+                             offsets,
+                             validity,
+                             row_offset,
+                             rows,
+                             args...);
 }
 
 struct span_cache_plan {
@@ -671,6 +678,12 @@ std::unique_ptr<table> extract_impl(strings_column_view const& input,
   if (regex_jit_program_accessor::executor(prog) == regex_ir::executor_kind::ITERATIVE_THOMPSON &&
       data.chars_bytes / data.rows <= 256) {
     threads = 128;
+  } else if (regex_jit_program_accessor::executor(prog) ==
+               regex_ir::executor_kind::TAGGED_TABLE_DETERMINISTIC &&
+             data.rows <= 131072 && data.chars_bytes / data.rows <= 256) {
+    // Spread short-row capture batches across more multiprocessors rather than
+    // leaving them in a small number of register-heavy blocks.
+    threads = std::ranges::min(threads, 256U);
   }
   launch_with_threads(prepared, data, stream, threads, mr.get_temporary_mr(), pairs.data());
 

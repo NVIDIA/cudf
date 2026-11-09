@@ -12,7 +12,7 @@
  */
 #pragma once
 
-namespace regex_ir::device {
+namespace d_regex_ir {
 
 // Types.
 using i8  = signed char;
@@ -48,7 +48,14 @@ enum class executor_kind : u8 {
   ASSERTION_AWARE_DETERMINISTIC    = 10,
   PRIORITIZED_DETERMINISTIC        = 11,
   TAGGED_PRIORITIZED_DETERMINISTIC = 12,
-  BOOLEAN_ALTERNATION              = 13
+  BOOLEAN_ALTERNATION              = 13,
+  TAGGED_LOOKAHEAD_DETERMINISTIC   = 14,
+  CAPTURE_COMPOSITION              = 15,
+  TAGGED_TABLE_DETERMINISTIC       = 16,
+  POSITION_ORACLE                  = 17,
+  EPSILON_FREE_NFA                 = 18,
+  CONTEXT_DERIVATIVE               = 19,
+  POINTED                          = 20,
 };
 
 enum class assertion_kind : u8 {
@@ -72,6 +79,8 @@ enum class string_operation_kind : u8 {
 enum class dispatch_status : i32 { EXHAUSTED = -1, ACCEPTED = -2 };
 
 enum class ascii_run_kind : u8 { GENERAL = 0, ALL_ASCII = 1, EXCEPT_BYTE = 2 };
+
+enum class builtin_character_kind : u8 { DIGIT = 0, WORD = 1, SPACE = 2 };
 
 inline constexpr u32 transition_accept_mask      = 0x8000U;
 inline constexpr u32 transition_stop_before_mask = 0x4000U;
@@ -401,12 +410,6 @@ append(char const* source, i64 begin, i64 end, char* output, i64 cursor)
   return cursor + count;
 }
 
-}  // namespace regex_ir::device
-
-extern "C" __device__ bool regex_ir_repeated_builtin(regex_ir::device::u32, char const*);
-
-namespace regex_ir::device {
-
 // Sequential decoding keeps a row-bounded aligned window in registers. A character
 // that crosses the window, or an unaligned row edge, uses the scalar decoder.
 struct buffered_unicode_input {
@@ -465,6 +468,274 @@ struct buffered_unicode_input {
   }
 };
 
+template <u32 Count, typename End>
+__device__ __forceinline__ u32 interval_lower_bound(End const* ends, u32 code_point)
+{
+  u32 low  = 0;
+  u32 high = Count;
+  while (low < high) {
+    auto mid = low + (high - low) / 2;
+    if (ends[mid] < code_point)
+      low = mid + 1;
+    else
+      high = mid;
+  }
+  return low;
+}
+
+template <builtin_character_kind Kind, bool Negated>
+__device__ __forceinline__ static bool test_builtin_character(u32 code_point, char const* flags)
+{
+  constexpr u32 digit_mask = 4;
+  constexpr u32 word_mask  = 15;
+  constexpr u32 space_mask = 16;
+  constexpr u32 mask       = Kind == builtin_character_kind::DIGIT  ? digit_mask
+                             : Kind == builtin_character_kind::WORD ? word_mask
+                                                                    : space_mask;
+  bool positive;
+  if (code_point < 128 && Kind != builtin_character_kind::SPACE) {
+    if constexpr (Kind == builtin_character_kind::WORD) {
+      positive = ((code_point | 32U) - 'a') < 26U || (code_point - '0') < 10U || code_point == '_';
+    } else {
+      positive = (code_point - '0') < 10U;
+    }
+  } else {
+    u32 const bits = code_point < 0x10000 ? static_cast<u8>(flags[code_point]) : 0;
+    positive       = (bits & mask) != 0;
+  }
+  if constexpr (Negated && Kind != builtin_character_kind::SPACE) {
+    return !positive && code_point != '\n';
+  } else {
+    return Negated ? !positive : positive;
+  }
+}
+
+// Pattern-independent mechanics; parameter packs retain compile-time indices and values.
+template <u32 Count, typename First, typename End>
+__device__ __forceinline__ bool unicode_word(u32 code_point, First const* firsts, End const* ends)
+{
+  if (code_point < 128) return ascii_word(code_point);
+  auto low = interval_lower_bound<Count>(ends, code_point);
+  return low < Count && code_point >= firsts[low];
+}
+
+template <u32 Count, typename End, typename Class>
+__device__ __forceinline__ u32 unicode_class(u32 code_point, End const* ends, Class const* classes)
+{
+  auto low = interval_lower_bound<Count>(ends, code_point);
+  return low < Count ? classes[low] : 0;
+}
+
+template <u32... Slots>
+__device__ __forceinline__ void whole_match_captures(i64* spans, i64 begin, i64 end)
+{
+  ((spans[Slots * 2] = begin, spans[Slots * 2 + 1] = end), ...);
+}
+
+// Consecutive slots use an offset; generated switches handle sparse mappings.
+template <u32 First, u32 Count>
+__device__ __forceinline__ u32 capture_slot_range(u32 index)
+{
+  return index < Count ? First + index : 0;
+}
+
+template <typename Value, u32 Offset, u64 Expected>
+__device__ __forceinline__ bool packed_equal(input text, i64 pos)
+{
+  return load_unaligned<Value>(text.data + pos + Offset) == Expected;
+}
+
+template <typename Value, u32 Offset, u64 Expected>
+struct packed_chunk {
+  __device__ __forceinline__ static bool equal(input text, i64 pos)
+  {
+    return packed_equal<Value, Offset, Expected>(text, pos);
+  }
+};
+
+template <bool Eager, typename... Chunks>
+__device__ __forceinline__ bool packed_chunks(input text, i64 pos)
+{
+  if constexpr (Eager)
+    return (true & ... & Chunks::equal(text, pos));
+  else
+    return (true && ... && Chunks::equal(text, pos));
+}
+
+template <u32 Size, bool Eager, typename... Chunks>
+__device__ __forceinline__ bool bounded_literal(input text, i64 pos)
+{
+  if (pos < 0 || pos > text.size || text.size - pos < Size) return false;
+  return packed_chunks<Eager, Chunks...>(text, pos);
+}
+
+template <typename Pattern, bool Nullable>
+__device__ __forceinline__ bool pointed_boolean(input text)
+{
+  u64 marks    = 0;
+  bool matched = Nullable;
+  if (matched && !Pattern::require_end) return true;
+  for (i64 pos = 0; pos < text.size;) {
+    auto character  = text.read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
+    auto predicates = Pattern::pointed_predicates(Pattern::classify(character.code_point));
+    marks = Pattern::pointed_step(marks, predicates, Pattern::scan_input || pos == 0, matched);
+    pos += character.width;
+    if (matched && (!Pattern::require_end || pos == text.size)) return true;
+    if (!Pattern::scan_input && !marks) return false;
+  }
+  return Pattern::require_end && matched;
+}
+
+template <typename Pattern, typename Attempt>
+__device__ __forceinline__ bool simple_capture_search(input text, i64 search, Attempt attempt)
+{
+  for (auto start = search; start <= text.size;) {
+    if (start < text.size && !Pattern::candidate_byte(text.byte(start))) {
+      if constexpr (Pattern::prefix >= 0)
+        start = text.seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
+          start + 1, Pattern::prefix);
+      else
+        ++start;
+      continue;
+    }
+    if (attempt(start)) return true;
+    if (!Pattern::scan_input || start == text.size) return false;
+    if constexpr (Pattern::prefix >= 0)
+      start = text.seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
+        start + 1, Pattern::prefix);
+    else
+      start = text.advance<Pattern::bytes>(start);
+  }
+  return false;
+}
+
+template <u32... Classes>
+struct character_classes {
+  __device__ __forceinline__ static bool contains(u32 cls) { return ((cls == Classes) || ...); }
+};
+
+struct tagged_run_result {
+  i64 pos;
+  i64 last;  // Start of the last consumed character, including multi-byte UTF-8.
+  u32 cls;
+  i64 width;
+};
+
+template <typename Pattern, typename Classes, u32... Forbidden>
+__device__ __forceinline__ tagged_run_result tagged_run(input text, i64 pos, u32 cls, i64 width)
+{
+  i64 last = pos;
+  for (;;) {
+    if constexpr (sizeof...(Forbidden) <= 8) {
+      while (text.size - pos >= 8) {
+        auto word    = text.search_word<false>(pos);
+        u64 bad      = word & 0x8080808080808080ULL;
+        auto exclude = [&](u32 byte) {
+          auto x = word ^ (static_cast<u64>(byte) * 0x0101010101010101ULL);
+          bad |= (x - 0x0101010101010101ULL) & ~x & 0x8080808080808080ULL;
+        };
+
+        (exclude(Forbidden), ...);
+        auto count = trailing_zeroes(bad) / 8;
+        if (count == 0) break;
+        last = pos + count - 1;
+        pos += count;
+        if (count < 8) break;
+      }
+    }
+    if (pos == text.size) {
+      cls   = Pattern::tagged_class_count;
+      width = 0;
+      break;
+    }
+    auto ch = text.read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
+    cls     = Pattern::classify(ch.code_point);
+    width   = ch.width;
+    if (!Classes::contains(cls)) break;
+    last = pos;
+    pos += width;
+  }
+  return {pos, last, cls, width};
+}
+
+template <u64 Sources, u32 Amount>
+struct wide_follow_shift {
+  __device__ __forceinline__ static u64 apply(u64 state) { return (state & Sources) << Amount; }
+};
+
+template <u32 Bit, u64 Successors>
+struct follow_exception {
+  __device__ __forceinline__ static u64 apply(u64 state)
+  {
+    return (state & (1ULL << Bit)) != 0 ? Successors : 0ULL;
+  }
+};
+
+template <typename... Terms>
+__device__ __forceinline__ u64 follow_terms(u64 state)
+{
+  return (0ULL | ... | Terms::apply(state));
+}
+
+template <u32 Classes, u32 Contexts = 1>
+__device__ __forceinline__ u32 transition_offset(u32 state, u32 cls, u32 context = 0)
+{
+  return (state * Contexts + context) * Classes + cls;
+}
+
+template <u32 Length>
+struct literal_replacement {
+  char const* data;
+
+  __device__ __forceinline__ i64 apply(input, i64 const*, char* output, i64 cursor) const
+  {
+    return append(data, 0, Length, output, cursor);
+  }
+};
+
+template <u32 Slot>
+struct capture_replacement {
+  __device__ __forceinline__ i64 apply(input text, i64 const* spans, char* output, i64 cursor) const
+  {
+    if constexpr (Slot != 0) {
+      if (spans[Slot] < 0 || spans[Slot + 1] < spans[Slot]) return cursor;
+    }
+    return append(text.data, spans[Slot], spans[Slot + 1], output, cursor);
+  }
+};
+
+template <typename... Tokens>
+__device__ __forceinline__ i64
+apply_replacement(input text, i64 const* spans, char* output, i64 cursor, Tokens... tokens)
+{
+  ((cursor = tokens.apply(text, spans, output, cursor)), ...);
+  return cursor;
+}
+
+template <u32 First, u32 Last, u32 Class>
+struct class_interval {
+  __device__ __forceinline__ static u32 ascii(u32 code_point, u32 fallback)
+  {
+    return code_point - First <= Last - First ? Class : fallback;
+  }
+
+  __device__ __forceinline__ static u32 unicode(u32 code_point, u32 fallback)
+  {
+    return code_point <= Last ? Class : fallback;
+  }
+};
+
+template <u32 Default, bool Unicode, typename... Intervals>
+__device__ __forceinline__ u32 interval_classes(u32 code_point)
+{
+  u32 result = Default;
+  if constexpr (Unicode)
+    ((result = Intervals::unicode(code_point, result)), ...);
+  else
+    ((result = Intervals::ascii(code_point, result)), ...);
+  return result;
+}
+
 // Policy.
 // Defaults let a generated policy specify only the capabilities it needs.
 struct policy {
@@ -488,6 +759,7 @@ struct policy {
   static constexpr u32 assertion_mask              = 0;
   static constexpr u32 boundary_classes            = 1;
   static constexpr bool start_filter               = false;
+  static constexpr bool mandatory_filter           = false;
   static constexpr bool simple_capture             = false;
   static constexpr bool accepts_any_first          = false;
   static constexpr bool boolean_prefix_skip        = false;
@@ -837,6 +1109,9 @@ __device__ __forceinline__ u64 priority_trim(u64 state)
 template <typename Pattern>
 __device__ __forceinline__ bool glushkov_boolean(input input_value)
 {
+  if constexpr (Pattern::mandatory_filter) {
+    if (!Pattern::mandatory_present(input_value)) return false;
+  }
   u64 state = 0;
   for (i64 pos = 0; pos < input_value.size;) {
     auto character  = input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
@@ -848,6 +1123,11 @@ __device__ __forceinline__ bool glushkov_boolean(input input_value)
       if (state & Pattern::accept_mask) return true;
     } else if (state == 0) {
       return false;
+    }
+    // An anchored Boolean match cannot recover after its frontier dies.
+    // Contains keeps injecting starts, so it must continue scanning.
+    if constexpr (!Pattern::scan_input) {
+      if (state == 0) return false;
     }
   }
   return Pattern::require_end && (state & Pattern::accept_mask) != 0;
@@ -1223,7 +1503,7 @@ __device__ __forceinline__ bool find(input input_value,
           input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
         auto code_point = character.code_point;
         pos += character.width;
-        if (regex_ir_repeated_builtin(code_point, flags)) {
+        if (Pattern::test_repeated_builtin(code_point, flags)) {
           if (++count == Pattern::repeat_count) {
             begin = run_begin;
             end   = pos;
@@ -1238,6 +1518,10 @@ __device__ __forceinline__ bool find(input input_value,
     } else {
       return glushkov_find<Pattern>(input_value, search, begin, end);
     }
+  } else if constexpr (Pattern::executor == executor_kind::TAGGED_LOOKAHEAD_DETERMINISTIC ||
+                       Pattern::executor == executor_kind::CAPTURE_COMPOSITION ||
+                       Pattern::executor == executor_kind::TAGGED_TABLE_DETERMINISTIC) {
+    return Pattern::tagged_find(input_value, search, begin, end, captures);
   } else if constexpr (is_deterministic_executor(Pattern::executor)) {
     return dfa_find<Pattern>(input_value, search, begin, end, captures);
   } else if constexpr (Pattern::executor == executor_kind::WORD_RUN) {
@@ -1322,6 +1606,115 @@ __device__ __forceinline__ bool find(input input_value,
 }
 
 template <typename Pattern>
+__device__ __forceinline__ u64
+oracle_close(u32 module, bool reverse, u64 current, input text, i64 pos, u8 const* answers)
+{
+  u64 pending    = current;
+  auto consuming = Pattern::oracle_consuming(module);
+  while (pending) {
+    auto state = static_cast<u32>(__ffsll(static_cast<i64>(pending)) - 1);
+    auto bit   = u64{1} << state;
+    pending &= pending - 1;
+    u64 next = 0;
+    if (!reverse) {
+      if (!(consuming & bit) && Pattern::oracle_guard(module, state, text, pos, answers))
+        next = Pattern::oracle_edges(module, state, false);
+    } else {
+      auto sources = Pattern::oracle_edges(module, state, true) & ~consuming;
+      while (sources) {
+        auto source = static_cast<u32>(__ffsll(static_cast<i64>(sources)) - 1);
+        sources &= sources - 1;
+        if (Pattern::oracle_guard(module, source, text, pos, answers)) next |= u64{1} << source;
+      }
+    }
+    pending |= next & ~current;
+    current |= next;
+  }
+  return current;
+}
+
+template <typename Pattern>
+__device__ __forceinline__ u64 oracle_step(u32 module, bool reverse, u64 current, u32 cp)
+{
+  auto consuming = Pattern::oracle_consuming(module);
+  u64 candidates = current & consuming;
+  if (reverse) {
+    candidates = 0;
+    while (current) {
+      auto state = static_cast<u32>(__ffsll(static_cast<i64>(current)) - 1);
+      current &= current - 1;
+      candidates |= Pattern::oracle_edges(module, state, true);
+    }
+    candidates &= consuming;
+  }
+  u64 next = 0;
+  while (candidates) {
+    auto state = static_cast<u32>(__ffsll(static_cast<i64>(candidates)) - 1);
+    candidates &= candidates - 1;
+    if (Pattern::oracle_predicate(module, state, cp))
+      next |= reverse ? u64{1} << state : Pattern::oracle_edges(module, state, false);
+  }
+  return next;
+}
+
+// Assertion tables are bounded by bytes, but only decoded input boundaries are
+// visited. Longer inputs use the original matcher without this prepass.
+template <typename Pattern>
+__device__ __forceinline__ bool position_oracle(input text, u8* storage)
+{
+  constexpr u32 boundaries = Pattern::oracle_max_bytes + 1;
+  auto* positions          = reinterpret_cast<u16*>(storage);
+  auto* answers            = storage + boundaries * sizeof(u16);
+  u32 count                = 0;
+  for (i64 pos = 0; pos < text.size;) {
+    positions[count++] = static_cast<u16>(pos);
+    pos                = text.template advance<Pattern::bytes>(pos);
+  }
+  positions[count] = static_cast<u16>(text.size);
+  for (u32 module = 0; module + 1 < Pattern::oracle_modules; ++module) {
+    u64 current  = 0;
+    bool forward = Pattern::oracle_reverse(module);
+    for (u32 step = 0; step <= count; ++step) {
+      auto index = forward ? step : count - step;
+      auto pos   = positions[index];
+      current |= Pattern::oracle_accepting(module);
+      current = oracle_close<Pattern>(module, true, current, text, pos, answers);
+      answers[module * boundaries + pos] = (current & Pattern::oracle_entry(module)) != 0;
+      if (step == count) break;
+      auto character = text.template read<Pattern::bytes>(positions[forward ? index : index - 1]);
+      current        = oracle_step<Pattern>(module, true, current, character.code_point);
+    }
+  }
+  constexpr u32 root = Pattern::oracle_modules - 1;
+  if constexpr (Pattern::oracle_root_derivative) {
+    u32 state = 0;
+    for (u32 index = 0; index <= count; ++index) {
+      auto pos     = positions[index];
+      auto context = Pattern::oracle_context(answers, pos);
+      if (Pattern::oracle_nullable(state, context) && (!Pattern::require_end || pos == text.size))
+        return true;
+      if (index == count) break;
+      auto character = text.template read<Pattern::bytes>(pos);
+      state = Pattern::oracle_transition(state, context, Pattern::classify(character.code_point));
+      if (!Pattern::scan_input && state == Pattern::oracle_dead_state) return false;
+    }
+    return false;
+  }
+  u64 current = 0;
+  for (u32 index = 0; index <= count; ++index) {
+    auto pos = positions[index];
+    if (Pattern::scan_input || index == 0) current |= Pattern::oracle_entry(root);
+    current = oracle_close<Pattern>(root, false, current, text, pos, answers);
+    if ((current & Pattern::oracle_accepting(root)) && (!Pattern::require_end || pos == text.size))
+      return true;
+    if (index == count || (!current && !Pattern::scan_input)) break;
+    auto character = text.template read<Pattern::bytes>(pos);
+    current        = oracle_step<Pattern>(root, false, current, character.code_point);
+  }
+  return false;
+}
+
+template <typename Pattern>
 __device__ __forceinline__ bool boolean(input input_value, i64* workspace)
 {
   // The generated transition proof includes every possible classifier result.
@@ -1330,7 +1723,32 @@ __device__ __forceinline__ bool boolean(input input_value, i64* workspace)
     if (input_value.size > 0) return true;
   }
 
-  if constexpr (Pattern::executor == executor_kind::GLUSHKOV)
+  if constexpr (Pattern::executor == executor_kind::POINTED) {
+    return Pattern::pointed_boolean(input_value);
+  } else if constexpr (Pattern::executor == executor_kind::EPSILON_FREE_NFA) {
+    u64 current = 1;
+    if ((current & Pattern::accept_mask) && !Pattern::require_end) return true;
+    for (i64 pos = 0; pos < input_value.size;) {
+      auto character =
+        input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
+      auto cls = Pattern::classify(character.code_point);
+      u64 next = 0;
+      while (current) {
+        auto state = static_cast<u32>(__ffsll(static_cast<i64>(current)) - 1);
+        current &= current - 1;
+        next |= Pattern::nfa_transition(state, cls);
+      }
+      pos += character.width;
+      current = next;
+      if ((current & Pattern::accept_mask) && (!Pattern::require_end || pos == input_value.size))
+        return true;
+      if constexpr (Pattern::scan_input)
+        current |= 1;
+      else if (!current)
+        return false;
+    }
+    return Pattern::require_end && (current & Pattern::accept_mask) != 0;
+  } else if constexpr (Pattern::executor == executor_kind::GLUSHKOV)
     return glushkov_boolean<Pattern>(input_value);
   else if constexpr (is_deterministic_executor(Pattern::executor)) {
     return dfa_boolean<Pattern>(input_value);
@@ -1373,7 +1791,7 @@ __device__ __forceinline__ i64 count_repeated_predicate(
         ? reader.read(position)
         : input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(position);
     position += character.width;
-    if (regex_ir_repeated_builtin(character.code_point, flags)) {
+    if (Pattern::test_repeated_builtin(character.code_point, flags)) {
       if (++run_length == Pattern::repeat_count) {
         ++total;
         run_length = 0;
@@ -1410,7 +1828,7 @@ __device__ __forceinline__ i64 count(input input_value, i64* workspace, char con
       auto character =
         input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(position);
       position += character.width;
-      if (regex_ir_repeated_builtin(character.code_point, flags)) {
+      if (Pattern::test_repeated_builtin(character.code_point, flags)) {
         if (++run_length == Pattern::repeat_count) {
           ++total;
           run_length = 0;
@@ -1531,4 +1949,4 @@ __device__ __forceinline__ i64 split(input input_value,
   write(input_value.size);
   return count + 1;
 }
-}  // namespace regex_ir::device
+}  // namespace d_regex_ir

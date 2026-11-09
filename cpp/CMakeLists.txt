@@ -1133,6 +1133,7 @@ add_library(
   src/strings/merge/merge.cu
   src/strings/padding.cu
   src/strings/positions.cu
+  experimental/libregex_ir/detail/boolean_automata.cpp
   experimental/libregex_ir/detail/cuda_codegen.cpp
   experimental/libregex_ir/detail/execution_plan.cpp
   experimental/libregex_ir/detail/lowering.cpp

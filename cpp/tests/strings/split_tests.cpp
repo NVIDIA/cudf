@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "cudf/strings/experimental/regex.hpp"
 #include "regex_test_utilities.hpp"
 
 #include <cudf_test/base_fixture.hpp>

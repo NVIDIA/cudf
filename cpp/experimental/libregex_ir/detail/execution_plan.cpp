@@ -819,6 +819,220 @@ std::optional<deterministic_machine> make_assertion_deterministic_machine(
   return machine;
 }
 
+// Collapse self-loop runs whose tag updates are independent and idempotent.
+void compose_tagged_runs(tagged_dfa_machine& machine)
+{
+  auto stride = machine.alphabet.class_count + 1U;
+  machine.runs.resize(machine.states);
+  for (std::size_t state = 0; state < machine.states; ++state) {
+    std::map<std::vector<int>, std::vector<std::size_t>> candidates;
+    for (std::size_t cls = 0; cls < machine.alphabet.class_count; ++cls) {
+      auto const& edge = machine.edges[state * stride + cls];
+      if (edge.target != static_cast<int>(state)) continue;
+      bool independent = true;
+      for (std::size_t i = 0; i < edge.sources.size(); ++i)
+        independent &= edge.sources[i] < 0 || edge.sources[i] == static_cast<int>(i);
+      if (independent) candidates[edge.sources].push_back(cls);
+    }
+    std::size_t best = 0;
+    for (auto const& [updates, classes] : candidates) {
+      auto weight = static_cast<std::size_t>(std::ranges::count_if(
+        machine.alphabet.byte_classes,
+        [&](auto cls) { return std::ranges::find(classes, cls) != classes.end(); }));
+      if (weight > best) {
+        best                = weight;
+        machine.runs[state] = {classes, updates};
+      }
+    }
+  }
+}
+
+// Determinize ordered configurations together with symbolic tag versions. Epsilon
+// closure is delayed until the lookahead is known, so tag writes use the current
+// input boundary. Pending accept configurations retain their own end and tags.
+std::optional<tagged_dfa_machine> make_tagged_dfa(instruction_ir const& ir,
+                                                  std::vector<std::size_t> const& slots,
+                                                  bool anchored,
+                                                  tagged_dfa_diagnostics& diagnostics)
+{
+  auto reject = [&](std::string_view reason) -> std::optional<tagged_dfa_machine> {
+    diagnostics.rejection_reason = reason;
+    return std::nullopt;
+  };
+  auto graph = make_deterministic_graph(ir);
+  if (!graph) return reject("unsupported instruction graph");
+  if (!graph->lookarounds.empty()) return reject("nested lookaround");
+  if (graph->nodes.size() > 4096) return reject("NFA-node budget");
+  // The existing straight-line capture emitter already avoids frontiers and
+  // per-character state dispatch. Keep that specialization for linear graphs.
+  if (ir.control.result == result_shape::CAPTURES &&
+      std::ranges::all_of(graph->nodes, [](auto const& node) { return node.targets.size() <= 1; }))
+    return reject("existing linear capture path");
+  tagged_dfa_machine machine;
+  machine.slots    = slots;
+  machine.anchored = anchored;
+  for (auto const& node : graph->nodes) {
+    if (!node.assertion) continue;
+    auto kind = *node.assertion;
+    if (kind == assertion_kind::END_INPUT) continue;
+    if (anchored && (kind == assertion_kind::BEGIN_INPUT ||
+                     (kind == assertion_kind::BEGIN_LINE && !ir.options.multiline)))
+      continue;
+    if (kind > assertion_kind::END_LINE) return reject("unsupported assertion context");
+    machine.alphabet.assertion_mask |= assertion_bit(kind);
+  }
+  std::vector<std::uint8_t> context_masks;
+  for (std::uint8_t mask = 0; mask < 64; ++mask) {
+    auto relevant = static_cast<std::uint8_t>(mask & machine.alphabet.assertion_mask);
+    if (std::ranges::find(context_masks, relevant) == context_masks.end())
+      context_masks.push_back(relevant);
+  }
+  machine.alphabet.boundary_class_count = static_cast<std::uint8_t>(context_masks.size());
+  auto representatives = make_deterministic_alphabet(graph->nodes, machine.alphabet);
+  if (!representatives) return reject("unsupported alphabet");
+  auto const classes        = representatives->size();
+  auto const pending_accept = graph->nodes.size();
+  struct configuration {
+    std::size_t node;
+    std::vector<int> tags;
+    bool operator==(configuration const&) const = default;
+  };
+  using state = std::vector<configuration>;
+  auto key    = [](state const& value) {
+    std::vector<int> result;
+    for (auto const& config : value) {
+      result.push_back(static_cast<int>(config.node));
+      result.insert(result.end(), config.tags.begin(), config.tags.end());
+    }
+    return result;
+  };
+  std::vector<state> states{{{graph->entry, std::vector<int>(slots.size() + 2, -1)}}};
+  std::map<std::vector<int>, int> ids{{key(states.front()), 0}};
+  auto max_states = std::ranges::min(std::size_t{4096}, ir.options.limits.max_states);
+  auto max_edges  = std::ranges::min(std::size_t{262144}, ir.options.limits.max_transitions);
+  // Bound both the interned symbolic histories and transient closure work.
+  constexpr std::size_t max_history_words = 16U * 1024U * 1024U;
+  auto const words_per_config             = 2 * (slots.size() + 2) + 9;
+  std::size_t history_words               = words_per_config;
+  diagnostics.history_bytes               = history_words * sizeof(int);
+  for (std::size_t id = 0; id < states.size(); ++id) {
+    diagnostics.states                = states.size();
+    diagnostics.projected_transitions = states.size() * (classes + 1) * context_masks.size();
+    if (diagnostics.projected_transitions > max_edges) return reject("DFA-transition budget");
+    for (std::size_t encoded = 0; encoded < (classes + 1) * context_masks.size(); ++encoded) {
+      auto cls       = encoded % (classes + 1);
+      auto context   = context_masks[encoded / (classes + 1)];
+      bool const eof = cls == classes;
+      std::vector<bool> visited(graph->nodes.size() + 1);
+      state work;
+      for (auto it = states[id].rbegin(); it != states[id].rend(); ++it)
+        work.push_back(*it);
+      state seeds;
+      std::vector<bool> seeded(graph->nodes.size() + 1);
+      std::optional<configuration> accepted;
+      while (!work.empty()) {
+        auto current = std::move(work.back());
+        work.pop_back();
+        if (visited[current.node]) continue;
+        visited[current.node] = true;
+        if (current.node == pending_accept) {
+          accepted = std::move(current);
+          break;
+        }
+        auto const& node = graph->nodes[current.node];
+        // Each scan start owns a whole-match begin tag. Existing configurations
+        // precede fresh starts, preserving earliest-start priority.
+        if (current.node == graph->entry && current.tags[slots.size()] == -1)
+          current.tags[slots.size()] = -2;
+        if (node.assertion) {
+          auto kind = *node.assertion;
+          if (kind == assertion_kind::END_INPUT) {
+            if (!eof) continue;
+          } else if ((machine.alphabet.assertion_mask & assertion_bit(kind)) != 0) {
+            if ((context & assertion_bit(kind)) == 0) continue;
+          } else if (id != 0)
+            continue;
+        }
+        if (node.capture) {
+          auto slot = node.capture->capture_index * 2U +
+                      (node.capture->action == capture_action::END ? 1U : 0U);
+          auto found = std::ranges::find(slots, slot);
+          if (found != slots.end()) current.tags[found - slots.begin()] = -2;
+          if (node.capture->action == capture_action::BEGIN) {
+            auto end = std::ranges::find(slots, slot + 1);
+            if (end != slots.end()) current.tags[end - slots.begin()] = -1;
+          }
+        }
+        if (node.accepts) {
+          if (!ir.control.require_end || eof) {
+            current.tags.back() = -2;
+            current.node        = pending_accept;
+            accepted            = std::move(current);
+            break;
+          }
+          continue;
+        }
+        if (node.consumes) {
+          if (!eof && node.predicate.matches(static_cast<char32_t>((*representatives)[cls]))) {
+            for (auto target : node.targets) {
+              if (seeded[target]) continue;
+              seeded[target] = true;
+              seeds.push_back({target, current.tags});
+            }
+          }
+          continue;
+        }
+        for (auto it = node.targets.rbegin(); it != node.targets.rend(); ++it) {
+          if (visited[*it]) continue;
+          if ((work.size() + 1) * words_per_config > max_history_words)
+            return reject("closure-work budget");
+          work.push_back({*it, current.tags});
+        }
+      }
+      // Inject the next candidate only if there is no accepted match that
+      // already dominates all later starts. This searches in one forward pass.
+      if (!eof && !accepted && ir.control.scan_input && !anchored && !seeded[graph->entry])
+        seeds.push_back({graph->entry, std::vector<int>(slots.size() + 2, -1)});
+      tagged_dfa_edge edge;
+      if (accepted && seeds.empty()) {
+        edge.target  = -2;
+        edge.sources = accepted->tags;
+      } else if (!seeds.empty()) {
+        if (accepted) seeds.push_back(std::move(*accepted));
+        // Canonical register names make loop states finite without conflating
+        // histories that hold different offsets. Preserve parallel-copy sources.
+        std::map<int, int> versions;
+        for (auto& config : seeds)
+          for (auto& tag : config.tags) {
+            if (tag == -1) continue;
+            auto [it, inserted] = versions.emplace(tag, static_cast<int>(versions.size()));
+            if (inserted) edge.sources.push_back(tag);
+            tag = it->second;
+          }
+        diagnostics.tag_registers = std::ranges::max(diagnostics.tag_registers, versions.size());
+        if (versions.size() > 63) return reject("tag-register budget");
+        machine.registers = std::ranges::max(machine.registers, versions.size());
+        auto candidate    = key(seeds);
+        auto existing     = ids.find(candidate);
+        if (existing == ids.end()) {
+          if (states.size() >= max_states) return reject("DFA-state budget");
+          history_words += seeds.size() * words_per_config;
+          diagnostics.history_bytes = history_words * sizeof(int);
+          if (history_words > max_history_words) return reject("symbolic-history budget");
+          edge.target = static_cast<int>(states.size());
+          ids.emplace(std::move(candidate), edge.target);
+          states.push_back(std::move(seeds));
+          diagnostics.states = states.size();
+        } else
+          edge.target = existing->second;
+      }
+      machine.edges.push_back(std::move(edge));
+    }
+  }
+  machine.states = states.size();
+  return machine;
+}
+
 std::optional<deterministic_machine> make_deterministic_machine(instruction_ir const& ir,
                                                                 bool scan_input,
                                                                 bool preserve_priority)
@@ -961,6 +1175,7 @@ std::optional<deterministic_machine> make_deterministic_machine(instruction_ir c
     std::vector<std::vector<deterministic_capture_action>> captures =
       std::vector<std::vector<deterministic_capture_action>>{};
   };
+
   struct closure_work_item {
     std::size_t node                                  = 0;
     std::vector<deterministic_capture_action> actions = std::vector<deterministic_capture_action>{};
@@ -1203,14 +1418,70 @@ std::optional<deterministic_machine> make_deterministic_machine(instruction_ir c
   return machine;
 }
 
+std::optional<position_oracle_machine> make_position_oracle(instruction_ir const& ir)
+{
+  if (ir.assertion_program || ir.control.result != result_shape::BOOLEAN || ir.lookarounds.empty())
+    return std::nullopt;
+  position_oracle_machine result;
+  bool cyclic = false;
+  auto append = [&](auto&& self, instruction_ir const& program) -> std::optional<std::size_t> {
+    if (result.modules.size() >= 8) return std::nullopt;
+    std::vector<std::size_t> children;
+    for (auto const& child : program.lookarounds) {
+      auto index = self(self, child);
+      if (!index) return std::nullopt;
+      children.push_back(*index);
+    }
+    auto graph = make_deterministic_graph(program);
+    if (!graph || graph->nodes.size() > 64 || result.modules.size() >= 8) return std::nullopt;
+    for (std::size_t state = 0; state < graph->nodes.size(); ++state) {
+      auto const& node = graph->nodes[state];
+      bool guarded = node.assertion || (!graph->lookarounds.empty() && graph->lookarounds[state]);
+      if (guarded && (node.accepts || node.consumes)) return std::nullopt;
+    }
+    std::vector<unsigned char> colors(graph->nodes.size());
+    auto visit = [&](auto&& walk, std::size_t state) -> void {
+      if (colors[state] == 1) {
+        cyclic = true;
+        return;
+      }
+      if (colors[state] == 2) return;
+      colors[state] = 1;
+      for (auto next : graph->nodes[state].targets)
+        walk(walk, next);
+      colors[state] = 2;
+    };
+    visit(visit, graph->entry);
+    auto index = result.modules.size();
+    result.modules.push_back({std::move(*graph),
+                              std::move(children),
+                              program.reverse,
+                              program.options.multiline,
+                              program.options.ascii_classes});
+    return index;
+  };
+  if (!append(append, ir) || !cyclic) return std::nullopt;
+  // Fixed, acyclic lookbehinds retain the existing candidate-seeking path.
+  return result;
+}
+
 }  // namespace
 
-execution_plan::execution_plan(instruction_ir ir) : ir_(std::move(ir))
+execution_plan::execution_plan(instruction_ir ir,
+                               bool allow_tagged,
+                               bool allow_runs,
+                               bool allow_derivatives)
+  : allow_tagged_(allow_tagged),
+    allow_derivatives_(allow_derivatives),
+    allow_runs_(allow_runs),
+    ir_(std::move(ir))
 {
   if (ir_.assertion_program || !ir_.lookarounds.empty()) {
+    tagged_diagnostics_.rejection_reason =
+      ir_.assertion_program ? "assertion subprogram" : "nested lookaround";
     capture_slots_ = live_capture_slots();
     for (auto& nested : ir_.lookarounds)
-      lookarounds_.emplace_back(nested);
+      lookarounds_.emplace_back(nested, allow_tagged_, allow_runs_, allow_derivatives_);
     prepare_thompson();
     // The start proof already includes every assertion as a potentially
     // successful epsilon edge. Reuse the wide byte seeker for a unique ASCII
@@ -1233,6 +1504,24 @@ execution_plan::execution_plan(instruction_ir ir) : ir_(std::move(ir))
     storage_words_ += nested_words;
     auto bytes       = storage_words_ * sizeof(std::int64_t);
     workspace_bytes_ = bytes > inline_workspace_limit_bytes ? bytes : 0;
+    position_oracle_ = make_position_oracle(ir_);
+    if (position_oracle_) {
+      position_oracle_->storage_offset_words = storage_words_;
+      auto const boundaries                  = position_oracle_machine::max_input_bytes + 1;
+      auto oracle_bytes =
+        boundaries * (sizeof(std::uint16_t) + position_oracle_->modules.size() - 1);
+      storage_words_ += (oracle_bytes + sizeof(std::int64_t) - 1) / sizeof(std::int64_t);
+      workspace_bytes_ = storage_words_ * sizeof(std::int64_t);
+      executor_        = executor_kind::POSITION_ORACLE;
+      deterministic_machine alphabet;
+      auto representatives =
+        make_deterministic_alphabet(position_oracle_->modules.back().graph.nodes, alphabet);
+      if (representatives) {
+        position_oracle_->root_derivative =
+          make_context_derivative_machine(ir_, *representatives, alphabet);
+        if (position_oracle_->root_derivative) executor_ = executor_kind::CONTEXT_DERIVATIVE;
+      }
+    }
     return;
   }
   exact_ascii_literal_metadata_ = exact_ascii_literal();
@@ -2106,6 +2395,134 @@ void execution_plan::select()
                 : boolean_result                ? executor_kind::DETERMINISTIC
                 : tagged_result                 ? executor_kind::TAGGED_PRIORITIZED_DETERMINISTIC
                                                 : executor_kind::PRIORITIZED_DETERMINISTIC;
+  }
+  if (allow_derivatives_ && boolean_result && !ir_.assertion_program && lookarounds_.empty()) {
+    // A wide union of positive character runs has two expanded positions per
+    // branch, but only one accepting residual per branch. Keep that compact
+    // whole-pattern machine instead of emitting a serial branch dispatcher.
+    if ((glushkov_ || deterministic_) && ir_.blocks.size() >= 80 && ir_.entry < ir_.blocks.size() &&
+        ir_.blocks[ir_.entry].instructions.empty() &&
+        ir_.blocks[ir_.entry].successors.size() >= 2) {
+      auto graph = make_deterministic_graph(ir_);
+      deterministic_machine alphabet;
+      if (graph) {
+        auto reps = make_deterministic_alphabet(graph->nodes, alphabet);
+        if (reps) {
+          auto partial = make_partial_derivative_machine(ir_, *reps, std::move(alphabet));
+          if (partial && partial->position_count <= 32 &&
+              (!glushkov_ || 2U * partial->position_count <= glushkov_->position_count + 2U)) {
+            auto accepting        = (std::uint64_t{1} << partial->position_count) - 2;
+            bool independent_runs = partial->accept_mask == accepting;
+            for (std::size_t state = 1; state < partial->position_count; ++state)
+              independent_runs &=
+                partial->exception_successors[state] == (std::uint64_t{1} << state);
+            for (auto const& shift : partial->shifts)
+              independent_runs &= (shift.sources & accepting) == 0;
+            if (independent_runs) {
+              glushkov_ = std::move(*partial);
+              deterministic_.reset();
+              derivative_ = derivative_origin::ANTIMIROV;
+              executor_   = executor_kind::GLUSHKOV;
+            }
+          }
+        }
+      }
+    }
+    // A compact partial-derivative NFA can fit in one word even when expanded
+    // positions exceed the Glushkov executor's capacity and a DFA would explode.
+    if (executor_ == executor_kind::ITERATIVE_THOMPSON) {
+      auto graph = make_deterministic_graph(ir_);
+      deterministic_machine alphabet;
+      if (graph) {
+        auto reps = make_deterministic_alphabet(graph->nodes, alphabet);
+        if (reps) {
+          auto partial = make_partial_derivative_machine(ir_, *reps, std::move(alphabet));
+          if (partial && prefer_glushkov(*partial, deterministic_)) {
+            glushkov_ = std::move(*partial);
+            deterministic_.reset();
+            derivative_ = derivative_origin::ANTIMIROV;
+            executor_   = executor_kind::GLUSHKOV;
+          }
+        }
+      }
+    }
+    // Preserve cheap/small executors. Use a whole-pattern derivative DFA only
+    // when it removes at least two thirds of a large existing transition table.
+    if (derivative_ == derivative_origin::NONE && ir_.blocks.size() >= 256 && deterministic_ &&
+        deterministic_->transitions.size() >= 16384 && !glushkov_) {
+      auto graph = make_deterministic_graph(ir_);
+      deterministic_machine alphabet;
+      if (graph) {
+        auto reps = make_deterministic_alphabet(graph->nodes, alphabet);
+        if (reps) {
+          auto derived = make_boolean_derivative_machine(ir_, *reps, std::move(alphabet));
+          if (derived && derived->transitions.size() <= deterministic_->transitions.size() / 3) {
+            deterministic_ = std::move(*derived);
+            derivative_    = derivative_origin::BRZOZOWSKI;
+            executor_      = executor_kind::ASSERTION_AWARE_DETERMINISTIC;
+          }
+        }
+      }
+    }
+  }
+  if (allow_tagged_ && executor_ == executor_kind::ITERATIVE_THOMPSON && uses_capture_buffer()) {
+    tagged_dfa_ =
+      make_tagged_dfa(ir_, capture_slots_, begins_at_input_start(), tagged_diagnostics_);
+    if (tagged_dfa_) {
+      executor_ = executor_kind::TAGGED_LOOKAHEAD_DETERMINISTIC;
+      if (allow_runs_ && tagged_dfa_->alphabet.assertion_mask == 0) {
+        compose_tagged_runs(*tagged_dfa_);
+        if (std::ranges::any_of(tagged_dfa_->runs,
+                                [](auto const& run) { return !run.classes.empty(); }))
+          executor_ = executor_kind::CAPTURE_COMPOSITION;
+      }
+    }
+  }
+  auto expensive_frontier = glushkov_ && std::popcount(glushkov_->exception_mask) > 8;
+  if (allow_derivatives_ && boolean_result && !ir_.assertion_program && lookarounds_.empty() &&
+      !mandatory_ascii_literal_ && ir_.blocks.size() <= 192 &&
+      (expensive_frontier || executor_ == executor_kind::ITERATIVE_THOMPSON)) {
+    auto graph = make_deterministic_graph(ir_);
+    deterministic_machine alphabet;
+    if (graph) {
+      auto representatives = make_deterministic_alphabet(graph->nodes, alphabet);
+      if (representatives) {
+        auto candidates = make_boolean_nfa_candidates(ir_, *representatives, alphabet);
+        if (!candidates.empty()) {
+          auto cost = [](boolean_nfa_machine const& machine) {
+            std::size_t edges = 0;
+            for (auto targets : machine.transitions)
+              edges += std::popcount(targets);
+            return machine.transitions.size() + edges;
+          };
+          auto best = std::ranges::min_element(candidates, {}, cost);
+          if (best->states <= 32) {
+            boolean_nfa_ = std::move(*best);
+            glushkov_.reset();
+            deterministic_.reset();
+            executor_ = executor_kind::EPSILON_FREE_NFA;
+          }
+        }
+      }
+    }
+  }
+  if (allow_derivatives_ && boolean_result && !ir_.control.scan_input && glushkov_ &&
+      glushkov_->position_count <= 8 && ir_.blocks.size() <= 32) {
+    auto graph = make_deterministic_graph(ir_);
+    if (graph && std::ranges::any_of(graph->nodes, [](auto const& node) {
+          return node.consumes && node.predicate.ranges.size() > 8;
+        })) {
+      deterministic_machine alphabet;
+      auto representatives = make_deterministic_alphabet(graph->nodes, alphabet);
+      if (representatives) {
+        pointed_ = make_pointed_machine(ir_, *representatives, alphabet);
+        if (pointed_) {
+          glushkov_.reset();
+          deterministic_.reset();
+          executor_ = executor_kind::POINTED;
+        }
+      }
+    }
   }
   if (executor_ == executor_kind::ITERATIVE_THOMPSON) prepare_thompson();
   if (ir_.control.result == result_shape::MATCH_COUNT && glushkov_ &&

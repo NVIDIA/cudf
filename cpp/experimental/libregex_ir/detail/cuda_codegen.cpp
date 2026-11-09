@@ -26,6 +26,7 @@
 #include <limits>
 #include <map>
 #include <optional>
+#include <ranges>
 #include <stdexcept>
 #include <utility>
 #include <vector>
@@ -87,31 +88,38 @@ void require_identifier(std::string_view value, std::string_view field)
 std::string executor_name(executor_kind kind)
 {
   switch (kind) {
-    case executor_kind::ITERATIVE_THOMPSON:
-      return "regex_ir::device::executor_kind::ITERATIVE_THOMPSON";
-    case executor_kind::STRING_OPERATIONS:
-      return "regex_ir::device::executor_kind::STRING_OPERATIONS";
-    case executor_kind::WORD_RUN: return "regex_ir::device::executor_kind::WORD_RUN";
+    case executor_kind::ITERATIVE_THOMPSON: return "d_regex_ir::executor_kind::ITERATIVE_THOMPSON";
+    case executor_kind::STRING_OPERATIONS: return "d_regex_ir::executor_kind::STRING_OPERATIONS";
+    case executor_kind::WORD_RUN: return "d_regex_ir::executor_kind::WORD_RUN";
     case executor_kind::SINGLE_BYTE_LITERAL:
-      return "regex_ir::device::executor_kind::SINGLE_BYTE_LITERAL";
+      return "d_regex_ir::executor_kind::SINGLE_BYTE_LITERAL";
     case executor_kind::PACKED_ASCII_LITERAL:
-      return "regex_ir::device::executor_kind::PACKED_ASCII_LITERAL";
+      return "d_regex_ir::executor_kind::PACKED_ASCII_LITERAL";
     case executor_kind::PACKED_UTF8_LITERAL:
-      return "regex_ir::device::executor_kind::PACKED_UTF8_LITERAL";
-    case executor_kind::UTF8_KMP_LITERAL:
-      return "regex_ir::device::executor_kind::UTF8_KMP_LITERAL";
-    case executor_kind::GLUSHKOV: return "regex_ir::device::executor_kind::GLUSHKOV";
+      return "d_regex_ir::executor_kind::PACKED_UTF8_LITERAL";
+    case executor_kind::UTF8_KMP_LITERAL: return "d_regex_ir::executor_kind::UTF8_KMP_LITERAL";
+    case executor_kind::GLUSHKOV: return "d_regex_ir::executor_kind::GLUSHKOV";
     case executor_kind::STREAMING_PRIORITIZED_GLUSHKOV:
-      return "regex_ir::device::executor_kind::STREAMING_PRIORITIZED_GLUSHKOV";
-    case executor_kind::DETERMINISTIC: return "regex_ir::device::executor_kind::DETERMINISTIC";
+      return "d_regex_ir::executor_kind::STREAMING_PRIORITIZED_GLUSHKOV";
+    case executor_kind::DETERMINISTIC: return "d_regex_ir::executor_kind::DETERMINISTIC";
     case executor_kind::ASSERTION_AWARE_DETERMINISTIC:
-      return "regex_ir::device::executor_kind::ASSERTION_AWARE_DETERMINISTIC";
+      return "d_regex_ir::executor_kind::ASSERTION_AWARE_DETERMINISTIC";
     case executor_kind::PRIORITIZED_DETERMINISTIC:
-      return "regex_ir::device::executor_kind::PRIORITIZED_DETERMINISTIC";
+      return "d_regex_ir::executor_kind::PRIORITIZED_DETERMINISTIC";
     case executor_kind::TAGGED_PRIORITIZED_DETERMINISTIC:
-      return "regex_ir::device::executor_kind::TAGGED_PRIORITIZED_DETERMINISTIC";
+      return "d_regex_ir::executor_kind::TAGGED_PRIORITIZED_DETERMINISTIC";
+    case executor_kind::TAGGED_TABLE_DETERMINISTIC:
+      return "d_regex_ir::executor_kind::TAGGED_TABLE_DETERMINISTIC";
+    case executor_kind::CAPTURE_COMPOSITION:
+      return "d_regex_ir::executor_kind::CAPTURE_COMPOSITION";
+    case executor_kind::TAGGED_LOOKAHEAD_DETERMINISTIC:
+      return "d_regex_ir::executor_kind::TAGGED_LOOKAHEAD_DETERMINISTIC";
     case executor_kind::BOOLEAN_ALTERNATION:
-      return "regex_ir::device::executor_kind::BOOLEAN_ALTERNATION";
+      return "d_regex_ir::executor_kind::BOOLEAN_ALTERNATION";
+    case executor_kind::POSITION_ORACLE: return "d_regex_ir::executor_kind::POSITION_ORACLE";
+    case executor_kind::EPSILON_FREE_NFA: return "d_regex_ir::executor_kind::EPSILON_FREE_NFA";
+    case executor_kind::CONTEXT_DERIVATIVE: return "d_regex_ir::executor_kind::CONTEXT_DERIVATIVE";
+    case executor_kind::POINTED: return "d_regex_ir::executor_kind::POINTED";
   }
   throw std::invalid_argument("invalid executor kind");
 }
@@ -119,17 +127,16 @@ std::string executor_name(executor_kind kind)
 std::string assertion_name(assertion_kind kind)
 {
   switch (kind) {
-    case assertion_kind::BEGIN_INPUT: return "regex_ir::device::assertion_kind::BEGIN_INPUT";
-    case assertion_kind::END_INPUT: return "regex_ir::device::assertion_kind::END_INPUT";
+    case assertion_kind::BEGIN_INPUT: return "d_regex_ir::assertion_kind::BEGIN_INPUT";
+    case assertion_kind::END_INPUT: return "d_regex_ir::assertion_kind::END_INPUT";
     case assertion_kind::SCOPED_WORD_BOUNDARY:
-    case assertion_kind::WORD_BOUNDARY: return "regex_ir::device::assertion_kind::WORD_BOUNDARY";
+    case assertion_kind::WORD_BOUNDARY: return "d_regex_ir::assertion_kind::WORD_BOUNDARY";
     case assertion_kind::SCOPED_NOT_WORD_BOUNDARY:
-    case assertion_kind::NOT_WORD_BOUNDARY:
-      return "regex_ir::device::assertion_kind::NOT_WORD_BOUNDARY";
+    case assertion_kind::NOT_WORD_BOUNDARY: return "d_regex_ir::assertion_kind::NOT_WORD_BOUNDARY";
     case assertion_kind::SCOPED_BEGIN_LINE:
-    case assertion_kind::BEGIN_LINE: return "regex_ir::device::assertion_kind::BEGIN_LINE";
+    case assertion_kind::BEGIN_LINE: return "d_regex_ir::assertion_kind::BEGIN_LINE";
     case assertion_kind::SCOPED_END_LINE:
-    case assertion_kind::END_LINE: return "regex_ir::device::assertion_kind::END_LINE";
+    case assertion_kind::END_LINE: return "d_regex_ir::assertion_kind::END_LINE";
     case assertion_kind::LOOKAROUND: break;
   }
   throw std::invalid_argument("invalid assertion kind");
@@ -150,48 +157,51 @@ class cuda_source_emitter {
   cuda_source_emitter(execution_plan const& plan,
                       cuda_codegen_options options,
                       constant_memory_budget& constants,
-                      std::string word_namespace = {})
+                      bool shared_words,
+                      bool internal_entry)
     : plan_(plan),
       options_(std::move(options)),
       constants_(constants),
-      word_namespace_(std::move(word_namespace))
+      shared_words_(shared_words),
+      internal_entry_(internal_entry)
   {
   }
 
   compile_result render()
   {
-    require_identifier(options_.symbol_prefix, "symbol_prefix");
-    require_identifier(options_.execute_function, "execute_function");
-    if (word_namespace_.empty() && !plan_.lookarounds_.empty()) {
+    require_identifier(options_.symbol, "symbol");
+    if (!plan_.tagged_diagnostics_.rejection_reason.empty())
+      output_.emit("// Capture specialization fallback: {}",
+                   plan_.tagged_diagnostics_.rejection_reason);
+    output_.emit("namespace {{ using namespace d_regex_ir;");
+    if (!shared_words_ && !plan_.lookarounds_.empty()) {
       auto needs_words = [&](auto&& self, execution_plan const& plan) -> bool {
         if (plan.uses_unicode_word_boundaries()) return true;
         return std::ranges::any_of(plan.lookarounds_,
                                    [&](auto& nested) { return self(self, nested); });
       };
       if (needs_words(needs_words, plan_)) {
-        word_namespace_ = options_.symbol_prefix + "_lookaround_words";
-        output_.emit("namespace {} {{ using namespace regex_ir::device;", word_namespace_);
+        shared_words_ = true;
         emit_word_tables();
         output_.emit("struct words {{");
         emit_word_definition();
-        output_.emit("}}; }}");
+        output_.emit("}};");
       }
     }
     for (std::size_t index = 0; index < plan_.lookarounds_.size(); ++index) {
-      auto nested_options = options_;
-      auto suffix         = std::format("_lookaround_{}", index);
-      nested_options.symbol_prefix += suffix;
-      nested_options.execute_function += suffix;
       output_.emit(
-        "{}",
-        cuda_source_emitter(plan_.lookarounds_[index], nested_options, constants_, word_namespace_)
+        R"CUDA(
+namespace lookaround_{} {{
+{}
+}})CUDA",
+        index,
+        cuda_source_emitter(plan_.lookarounds_[index], options_, constants_, shared_words_, false)
           .render()
           .cuda_source);
     }
-    output_.emit(R"CUDA(namespace {} {{
-using namespace regex_ir::device;)CUDA",
-                 options_.symbol_prefix);
     globals();
+    if (plan_.tagged_dfa_ && plan_.tagged_dfa_->table_dispatch)
+      emit_tagged_table(*plan_.tagged_dfa_, true);
     output_.emit(R"CUDA(
 struct pattern : policy {{)CUDA");
     constant("executor", executor_name(plan_.executor_));
@@ -231,6 +241,9 @@ struct pattern : policy {{)CUDA");
     constant("prefix",
              plan_.prefix_seek_byte_ ? static_cast<std::int32_t>(*plan_.prefix_seek_byte_) : -1);
     constant("repeated_builtin", plan_.repeated_builtin_.has_value());
+    if (plan_.repeated_builtin_)
+      output_.emit(
+        "__device__ static bool test_repeated_builtin(u32 code_point, char const* flags);");
     emit_word();
     emit_captures();
     if (literal_) emit_literal(*literal_);
@@ -238,20 +251,46 @@ struct pattern : policy {{)CUDA");
       emit_string();
     if (plan_.word_run_minimum_) constant("minimum", *plan_.word_run_minimum_);
     if (plan_.glushkov_) emit_glushkov(*plan_.glushkov_);
+    if (plan_.pointed_) emit_pointed(*plan_.pointed_);
+    if (plan_.boolean_nfa_) {
+      auto const& machine = *plan_.boolean_nfa_;
+      constant("accepts_any_first", false);
+      emit_classifier(machine.alphabet);
+      output_.emit(R"CUDA(
+static constexpr u64 accept_mask = {}ULL;
+__device__ __forceinline__ static u64 nfa_transition(u32 state, u32 cls) {{
+  return boolean_nfa_edges[transition_offset<{}>(state, cls)];
+}})CUDA",
+                   machine.accept_mask,
+                   machine.alphabet.class_count);
+    }
     if (plan_.deterministic_) emit_dfa(*plan_.deterministic_);
     if (plan_.thompson_) emit_thompson(*plan_.thompson_);
+    if (plan_.position_oracle_) emit_position_oracle();
+    if (plan_.thompson_ || plan_.mandatory_ascii_literal_) emit_mandatory_filter();
+    if (plan_.tagged_dfa_) {
+      if (plan_.tagged_dfa_->table_dispatch)
+        emit_tagged_table(*plan_.tagged_dfa_);
+      else
+        emit_tagged_dfa(*plan_.tagged_dfa_);
+    }
     if (!plan_.ir_.assertion_program) emit_replacement();
     output_.emit(R"CUDA(}};
-}} // namespace {})CUDA",
-                 options_.symbol_prefix);
+}} // namespace)CUDA");
     if (!plan_.ir_.assertion_program) emit_entry();
-    auto states = plan_.thompson_        ? static_cast<std::uint32_t>(plan_.thompson_->nodes.size())
+    auto states = plan_.pointed_       ? static_cast<std::uint32_t>(plan_.pointed_->updates.size())
+                  : plan_.boolean_nfa_ ? static_cast<std::uint32_t>(plan_.boolean_nfa_->states)
+                  : plan_.tagged_dfa_  ? static_cast<std::uint32_t>(plan_.tagged_dfa_->states)
+                  : plan_.thompson_    ? static_cast<std::uint32_t>(plan_.thompson_->nodes.size())
                   : plan_.deterministic_ ? plan_.deterministic_->state_count
                   : plan_.glushkov_      ? plan_.glushkov_->position_count
                                          : 0;
-    std::uint32_t const classes = plan_.deterministic_ ? plan_.deterministic_->class_count
-                                  : plan_.glushkov_    ? plan_.glushkov_->alphabet.class_count
-                                                       : 0;
+    std::uint32_t const classes = plan_.pointed_         ? plan_.pointed_->alphabet.class_count
+                                  : plan_.boolean_nfa_   ? plan_.boolean_nfa_->alphabet.class_count
+                                  : plan_.tagged_dfa_    ? plan_.tagged_dfa_->alphabet.class_count
+                                  : plan_.deterministic_ ? plan_.deterministic_->class_count
+                                  : plan_.glushkov_      ? plan_.glushkov_->alphabet.class_count
+                                                         : 0;
     return {output_.take(),
             plan_.ir_.capture_count,
             plan_.executor_,
@@ -264,6 +303,11 @@ struct pattern : policy {{)CUDA");
   }
 
  private:
+  std::string entry_signature(matcher_abi abi, std::string_view symbol) const
+  {
+    return matcher_signature(abi, symbol, !internal_entry_);
+  }
+
   template <typename Value>
   void constant(std::string_view name, Value value)
   {
@@ -308,6 +352,20 @@ __device__ {} {} const {}[] = {{)CUDA",
 
   void globals()
   {
+    if (plan_.position_oracle_) {
+      auto const& modules = plan_.position_oracle_->modules;
+      for (std::size_t id = 0; id < modules.size(); ++id) {
+        auto const& nodes = modules[id].graph.nodes;
+        std::vector<std::uint64_t> forward(nodes.size()), reverse(nodes.size());
+        for (std::size_t state = 0; state < nodes.size(); ++state)
+          for (auto target : nodes[state].targets) {
+            forward[state] |= std::uint64_t{1} << target;
+            reverse[target] |= std::uint64_t{1} << state;
+          }
+        array(std::format("oracle_forward_{}", id), "u64", forward);
+        array(std::format("oracle_reverse_{}", id), "u64", reverse);
+      }
+    }
     literal_ = plan_.ascii_literal_;
     if (plan_.utf8_literal_)
       literal_ = execution_plan::encode_utf8_literal(plan_.utf8_literal_->codepoints);
@@ -328,7 +386,18 @@ __device__ {} {} const {}[] = {{)CUDA",
         array("literal_failure", "u32", failure, failure.size() * 4 <= 32768);
       }
     }
-    auto* machine = plan_.glushkov_        ? &plan_.glushkov_->alphabet
+    if (plan_.boolean_nfa_) array("boolean_nfa_edges", "u64", plan_.boolean_nfa_->transitions);
+    if (plan_.position_oracle_ && plan_.position_oracle_->root_derivative) {
+      array("context_transitions", "u16", plan_.position_oracle_->root_derivative->transitions);
+      array("context_accepts", "u8", plan_.position_oracle_->root_derivative->accepts);
+    }
+    if (plan_.pointed_) array("pointed_masks", "u64", plan_.pointed_->predicate_masks);
+    auto* machine = plan_.position_oracle_ && plan_.position_oracle_->root_derivative
+                      ? &plan_.position_oracle_->root_derivative->alphabet
+                    : plan_.pointed_       ? &plan_.pointed_->alphabet
+                    : plan_.boolean_nfa_   ? &plan_.boolean_nfa_->alphabet
+                    : plan_.tagged_dfa_    ? &plan_.tagged_dfa_->alphabet
+                    : plan_.glushkov_      ? &plan_.glushkov_->alphabet
                     : plan_.deterministic_ ? &*plan_.deterministic_
                                            : nullptr;
     if (machine) {
@@ -353,7 +422,7 @@ __device__ {} {} const {}[] = {{)CUDA",
       array("reach_masks", "u64", plan_.glushkov_->reach_masks);
     auto unicode_word = plan_.uses_unicode_word_boundaries() ||
                         (plan_.word_run_minimum_ && !plan_.ir_.options.ascii_classes);
-    if (unicode_word && word_namespace_.empty()) emit_word_tables();
+    if (unicode_word && !shared_words_) emit_word_tables();
     for (std::size_t index = 0;
          !plan_.ir_.assertion_program && index < plan_.ir_.replacement.size();
          ++index) {
@@ -383,12 +452,12 @@ __device__ {} {} const {}[] = {{)CUDA",
           (plan_.word_run_minimum_ && !plan_.ir_.options.ascii_classes)))
       return;
     auto const name = plan_.ir_.options.ascii_classes ? "unicode_word" : "is_word";
-    if (!word_namespace_.empty()) {
-      output_.emit(
-        "__device__ __forceinline__ static bool {}(u32 code_point) {{ return "
-        "{}::words::is_word(code_point); }}",
-        name,
-        word_namespace_);
+    if (shared_words_) {
+      output_.emit(R"CUDA(
+__device__ __forceinline__ static bool {}(u32 code_point) {{
+  return words::is_word(code_point);
+}})CUDA",
+                   name);
       return;
     }
     emit_word_definition(name);
@@ -398,32 +467,44 @@ __device__ {} {} const {}[] = {{)CUDA",
   {
     output_.emit(R"CUDA(
 __device__ __forceinline__ static bool {}(u32 code_point) {{
-if (code_point < 128) return ascii_word(code_point);
-u32 low = 0; u32 high = {};
-while (low < high) {{
-  auto mid = low + (high - low) / 2;
-  if (word_ends[mid] < code_point) low = mid + 1; else {{ high = mid; }}
-}}
-return low < {} && code_point >= word_firsts[low];
+return d_regex_ir::unicode_word<{}>(code_point, word_firsts, word_ends);
 }})CUDA",
                  name,
-                 std::size(unicode_word_ranges),
                  std::size(unicode_word_ranges));
   }
 
   void emit_captures()
   {
-    output_.emit(
-      R"CUDA(
-__device__ __forceinline__ static u32 capture_slot(u32 index) {{ switch (index) {{)CUDA");
-    for (std::size_t index = 0; index < plan_.capture_slots_.size(); ++index)
-      output_.emit("case {}: return {};", index, plan_.capture_slots_[index]);
-    output_.emit(R"CUDA(default: return 0; }} }}
+    auto indices = [](auto const& values) {
+      std::string result;
+      for (auto value : values) {
+        if (!result.empty()) result += ", ";
+        result += std::to_string(value);
+      }
+      return result;
+    };
 
-__device__ __forceinline__ static void whole_captures(i64* spans, i64 begin, i64 end) {{)CUDA");
-    for (auto capture : plan_.whole_match_captures_)
-      output_.emit("spans[{}] = begin; spans[{}] = end;", capture * 2, capture * 2 + 1);
-    output_.emit("}}");
+    auto const& slots = plan_.capture_slots_;
+    auto const first  = slots.empty() ? 0U : slots.front();
+    auto const consecutive =
+      std::ranges::all_of(std::views::iota(std::size_t{0}, slots.size()),
+                          [&](auto index) { return slots[index] == first + index; });
+
+    output_.emit(R"CUDA(
+__device__ __forceinline__ static u32 capture_slot(u32 index) {{)CUDA");
+    if (consecutive) {
+      output_.emit("return capture_slot_range<{}, {}>(index);", first, slots.size());
+    } else {
+      output_.emit("switch (index) {{");
+      for (std::size_t index = 0; index < slots.size(); ++index)
+        output_.emit("case {}: return {};", index, slots[index]);
+      output_.emit("default: return 0; }}");
+    }
+    output_.emit(R"CUDA(}}
+__device__ __forceinline__ static void whole_captures(i64* spans, i64 begin, i64 end) {{
+  whole_match_captures<{}>(spans, begin, end);
+}})CUDA",
+                 indices(plan_.whole_match_captures_));
   }
 
   void emit_literal(std::string_view literal)
@@ -447,8 +528,7 @@ __device__ __forceinline__ static bool literal_guard(input input_value, i64 pos)
       std::uint64_t value = 0;
       for (std::uint32_t index = 0; index < 8; ++index)
         value |= std::uint64_t(static_cast<std::uint8_t>(literal[offset + index])) << (8 * index);
-      output_.emit(
-        "return load_unaligned<u64>(input_value.data + pos + {}) == {}ULL; }}", offset, value);
+      output_.emit("return packed_equal<u64, {}, {}ULL>(input_value, pos); }}", offset, value);
     } else if (pivot > 0) {
       output_.emit("return input_value.byte(pos + {}) == {}; }}",
                    pivot - 1,
@@ -468,10 +548,8 @@ __device__ __forceinline__ static u32 literal_byte(u32 index) {{ return literal_
         R"CUDA(
 __device__ __forceinline__ static u32 failure(u32 index) {{ return literal_failure[index]; }})CUDA");
     output_.emit(R"CUDA(
-__device__ __forceinline__ static bool literal_at(input input_value, i64 pos) {{
-if (pos < 0 || pos > input_value.size || input_value.size - pos < {}) return false;)CUDA",
-                 literal.size());
-    std::string comparisons = "true";
+__device__ __forceinline__ static bool literal_at(input input_value, i64 pos) {{)CUDA");
+    std::string comparisons;
     for (std::size_t offset = 0; offset < literal.size();) {
       auto remaining      = literal.size() - offset;
       auto chunk          = remaining >= 8 ? 8 : remaining >= 4 ? 4U : remaining >= 2 ? 2U : 1U;
@@ -481,19 +559,16 @@ if (pos < 0 || pos > input_value.size || input_value.size - pos < {}) return fal
                  << (8 * index);
       // All chunks are row-bounded. String operations compare them eagerly so independent
       // loads can issue together; scanning literals retain their selective comparisons.
-      comparisons +=
-        std::format(" {} (load_unaligned<u{}>(input_value.data + pos + {}) == {}ULL)",
-                    plan_.string_operations_.has_value() && literal.size() <= 16 ? "&" : "&&",
-                    chunk * 8,
-                    offset,
-                    value);
+      comparisons += std::format(", packed_chunk<u{}, {}, {}ULL>", chunk * 8, offset, value);
       offset += chunk;
     }
     output_.emit(R"CUDA(return {};
 }}
 
 __device__ __forceinline__ static bool literal_candidate_at(input input_value, i64 pos) {{)CUDA",
-                 comparisons);
+                 std::format("bounded_literal<literal_size, {}{}>(input_value, pos)",
+                             plan_.string_operations_.has_value() && literal.size() <= 16,
+                             comparisons));
     if (!plan_.utf8_literal_ && literal.size() == 2 && pivot == 1)
       output_.emit("return true; }}");
     else {
@@ -569,9 +644,54 @@ if (pos < 0 || pos > input_value.size || input_value.size - pos < {}) return fal
       R"CUDA(
 __device__ __forceinline__ static bool string_boolean(input input_value)
 {{
-  return regex_ir::device::string_boolean<pattern, {}>(input_value);
+  return d_regex_ir::string_boolean<pattern, {}>(input_value);
 }})CUDA",
       kind);
+  }
+
+  void emit_pointed(pointed_machine const& machine)
+  {
+    constant("accepts_any_first", false);
+    emit_classifier(machine.alphabet);
+    output_.emit(R"CUDA(
+__device__ __forceinline__ static u64 pointed_predicates(u32 cls) {{
+  return pointed_masks[cls];
+}}
+__device__ __forceinline__ static u64 pointed_step(u64 marks, u64 predicates, bool seed, bool& matched) {{)CUDA");
+    for (std::size_t index = 0; index < machine.gates.size(); ++index) {
+      auto const& gate = machine.gates[index];
+      std::string expression;
+      switch (gate.kind) {
+        case pointed_gate_kind::ZERO: expression = "false"; break;
+        case pointed_gate_kind::ONE: expression = "true"; break;
+        case pointed_gate_kind::SEED: expression = "seed"; break;
+        case pointed_gate_kind::OLD:
+          expression = std::format("((marks >> {}) & 1) != 0", gate.left);
+          break;
+        case pointed_gate_kind::PREDICATE:
+          expression = std::format("((predicates >> {}) & 1) != 0", gate.left);
+          break;
+        case pointed_gate_kind::AND:
+          expression = std::format("v{} && v{}", gate.left, gate.right);
+          break;
+        case pointed_gate_kind::OR:
+          expression = std::format("v{} || v{}", gate.left, gate.right);
+          break;
+      }
+      output_.emit("bool v{} = {};", index, expression);
+    }
+    output_.emit("u64 next = 0;");
+    for (std::size_t bit = 0; bit < machine.updates.size(); ++bit)
+      output_.emit("next |= static_cast<u64>(v{}) << {};", machine.updates[bit], bit);
+    output_.emit(R"CUDA(
+matched = v{};
+return next;
+}}
+__device__ __forceinline__ static bool pointed_boolean(input text) {{
+  return d_regex_ir::pointed_boolean<pattern, {}>(text);
+}})CUDA",
+                 machine.accept,
+                 machine.nullable);
   }
 
   void emit_classifier(deterministic_machine const& machine)
@@ -597,13 +717,11 @@ __device__ __forceinline__ static bool string_boolean(input input_value)
 __device__ __forceinline__ static u32 classify(u32 code_point) {{
 if (code_point < 256) {{)CUDA");
     if (!intervals.empty() && intervals.size() <= 2) {
-      output_.emit("u32 result = {};", default_class);
+      std::string ranges;
       for (auto interval : intervals)
-        output_.emit("result = code_point - {}U <= {}U ? {} : result;",
-                     interval.first,
-                     interval.last - interval.first,
-                     interval.class_id);
-      output_.emit("return result;");
+        ranges += std::format(
+          ", class_interval<{}, {}, {}>", interval.first, interval.last, interval.class_id);
+      output_.emit("return interval_classes<{}, false{}>(code_point);", default_class, ranges);
     } else {
       output_.emit("return byte_classes[code_point];");
     }
@@ -611,21 +729,18 @@ if (code_point < 256) {{)CUDA");
     if (machine.unicode_intervals.empty())
       output_.emit("return 0;");
     else if (machine.unicode_intervals.size() <= 8) {
-      output_.emit("u32 result = {};", machine.unicode_intervals.back().class_id);
+      std::string ranges;
       for (std::size_t reverse = machine.unicode_intervals.size() - 1; reverse > 0; --reverse) {
         auto interval = machine.unicode_intervals[reverse - 1];
-        output_.emit("result = code_point <= {}U ? {} : result;", interval.last, interval.class_id);
+        ranges += std::format(", class_interval<0, {}, {}>", interval.last, interval.class_id);
       }
-      output_.emit("return result;");
+      output_.emit("return interval_classes<{}, true{}>(code_point);",
+                   machine.unicode_intervals.back().class_id,
+                   ranges);
     } else {
-      output_.emit(R"CUDA(u32 low = 0; u32 high = {};
-while (low < high) {{
-  auto mid = low + (high - low) / 2;
-  if (unicode_ends[mid] < code_point) low = mid + 1; else {{ high = mid; }}
-}}
-return low < {} ? unicode_classes[low] : 0;)CUDA",
-                   machine.unicode_intervals.size(),
-                   machine.unicode_intervals.size());
+      output_.emit(
+        R"CUDA(return unicode_class<{}>(code_point, unicode_ends, unicode_classes);)CUDA",
+        machine.unicode_intervals.size());
     }
     output_.emit("}}");
   }
@@ -727,13 +842,13 @@ return low < {} ? unicode_classes[low] : 0;)CUDA",
     constant("start_filter_prefix", filter_prefix);
     constant("accept_assertion",
              machine.accept_assertion ? assertion_name(*machine.accept_assertion)
-                                      : "regex_ir::device::assertion_kind::NONE");
+                                      : "d_regex_ir::assertion_kind::NONE");
     output_.emit(R"CUDA(
 __device__ __forceinline__ static u32 transition_index(u32 index) {{ return transitions[index]; }}
 
 __device__ __forceinline__ static u32 transition(u32 state, u32 cls, u32 context)
 {{
-  return transitions[(state * boundary_classes + context) * class_count + cls];
+  return transitions[transition_offset<class_count, boundary_classes>(state, cls, context)];
 }})CUDA");
     if (machine.assertion_aware)
       output_.emit(
@@ -786,6 +901,248 @@ __device__ __forceinline__ static void {}(u32 index, i64 pos, i64* spans) {{ swi
     }
   }
 
+  void emit_tagged_run(tagged_dfa_machine const& machine, tagged_dfa_run const& run)
+  {
+    auto member = std::string{};
+    for (auto cls : run.classes) {
+      if (!member.empty()) member += " || ";
+      member += std::format("cls=={}", cls);
+    }
+    std::vector<std::uint32_t> forbidden;
+    for (std::uint32_t byte = 0; byte < 128; ++byte)
+      if (std::ranges::find(run.classes, machine.alphabet.byte_classes[byte]) == run.classes.end())
+        forbidden.push_back(byte);
+    auto parameters = std::string{};
+    for (auto cls : run.classes) {
+      if (!parameters.empty()) parameters += ", ";
+      parameters += std::to_string(cls);
+    }
+    parameters = std::format("character_classes<{}>", parameters);
+    for (auto byte : forbidden)
+      parameters += std::format(", {}", byte);
+    output_.emit(R"CUDA(
+if ({}) {{
+  auto run = tagged_run<pattern, {}>(input_value, pos, cls, width);
+  auto last = run.last;
+  pos = run.pos;
+  cls = run.cls;
+  width = run.width;)CUDA",
+                 member,
+                 parameters);
+    for (std::size_t i = 0; i < run.updates.size(); ++i) {
+      if (run.updates[i] == -2)
+        output_.emit("r{}=last;", i);
+      else if (run.updates[i] == -1)
+        output_.emit("r{}=-1;", i);
+    }
+    output_.emit("}}");
+  }
+
+  static std::string tagged_value(int source)
+  {
+    return source == -1   ? std::string{"i64{-1}"}
+           : source == -2 ? std::string{"pos"}
+                          : std::format("r{}", source);
+  }
+  void emit_tagged_moves(std::vector<int> const& sources)
+  {
+    // Schedule parallel copies without doubling the live register set.
+    // Break each remaining cycle with a single reusable temporary.
+    std::vector<std::pair<std::size_t, int>> moves;
+    for (std::size_t i = 0; i < sources.size(); ++i)
+      if (sources[i] != static_cast<int>(i)) moves.emplace_back(i, sources[i]);
+    std::vector<std::string> assignments;
+    bool temporary = false;
+    while (!moves.empty()) {
+      auto ready = std::ranges::find_if(moves, [&](auto const& move) {
+        return std::ranges::none_of(
+          moves, [&](auto const& other) { return other.second == static_cast<int>(move.first); });
+      });
+      if (ready == moves.end()) {
+        auto saved = static_cast<int>(moves.front().first);
+        assignments.push_back(std::format("tag_tmp=r{};", saved));
+        temporary = true;
+        for (auto& move : moves)
+          if (move.second == saved) move.second = -3;
+      } else {
+        assignments.push_back(
+          std::format("r{}={};",
+                      ready->first,
+                      ready->second == -3 ? std::string{"tag_tmp"} : tagged_value(ready->second)));
+        moves.erase(ready);
+      }
+    }
+    if (temporary) output_.emit("i64 tag_tmp;");
+    for (auto const& assignment : assignments)
+      output_.emit("{}", assignment);
+  }
+
+  // Transition dispatch stays data-driven, while tag moves retain constant
+  // register indices. Dynamic register arrays would spill to local memory.
+  void emit_tagged_table(tagged_dfa_machine const& machine, bool globals = false)
+  {
+    using action = std::pair<bool, std::vector<int>>;
+    std::map<action, std::size_t> ids;
+    std::vector<action> actions;
+    std::vector<std::uint32_t> transitions;
+    for (auto const& edge : machine.edges) {
+      action key{edge.target == -2, edge.sources};
+      auto [it, added] = ids.emplace(key, actions.size());
+      if (added) actions.push_back(key);
+      transitions.push_back((static_cast<std::uint32_t>(edge.target + 2) << 16U) |
+                            static_cast<std::uint32_t>(it->second));
+    }
+    if (globals) {
+      array("tagged_transition", "u32", transitions);
+      return;
+    }
+    emit_classifier(machine.alphabet);
+    constant("assertion_mask", machine.alphabet.assertion_mask);
+    output_.emit(R"CUDA(
+
+__device__ __forceinline__ static bool tagged_find(input input_value, i64 search, i64& begin,
+                                                   i64& end, i64* captures) {{
+  if (search < 0 || search > input_value.size) return false;)CUDA");
+    auto anchored = machine.anchored || !plan_.ir_.control.scan_input;
+    if (anchored) output_.emit("if(search!=0) return false;");
+    for (std::size_t i = 0; i < machine.registers; ++i)
+      output_.emit("i64 r{}=-1;", i);
+    output_.emit("u32 state=0; i64 pos=search;");
+    if (machine.alphabet.assertion_mask)
+      output_.emit(R"CUDA(
+u32 previous = 0;
+if (pos > 0)
+  previous = input_value.decode<bytes, fused_unicode_decode>(input_value.previous<bytes>(pos));)CUDA");
+    output_.emit("for(;;) {{ u32 cls={}; i64 width=0;", machine.alphabet.class_count);
+    if (!anchored && !machine.alphabet.assertion_mask && plan_.prefix_seek_byte_)
+      output_.emit(R"CUDA(
+if (state == 0) pos = input_value.seek<aligned_prefix_seek, !aligned_prefix_seek>(pos, prefix);)CUDA");
+    if (machine.alphabet.assertion_mask) output_.emit("u32 current=0;");
+    output_.emit(R"CUDA(
+if (pos < input_value.size) {{
+  auto ch = input_value.read<bytes, fused_unicode_decode>(pos);
+  cls = classify(ch.code_point);
+  width = ch.width;)CUDA");
+    if (machine.alphabet.assertion_mask) output_.emit("current=ch.code_point;");
+    output_.emit("}}");
+    if (machine.alphabet.assertion_mask)
+      output_.emit("cls+=boundary<pattern>(input_value,pos,previous,current,width)*{};",
+                   machine.alphabet.class_count + 1U);
+    auto stride = (machine.alphabet.class_count + 1U) * machine.alphabet.boundary_class_count;
+    output_.emit(R"CUDA(
+auto edge = state * {} + cls;
+auto encoded = tagged_transition[edge];
+int target = static_cast<int>(encoded >> 16) - 2;
+if (target == -1) return false;
+auto code = encoded & 65535U;
+switch (code) {{)CUDA",
+                 stride);
+    for (std::size_t i = 0; i < actions.size(); ++i) {
+      auto const& [commit, values] = actions[i];
+      output_.emit("case {}: {{", i);
+      if (commit) {
+        output_.emit("if(captures) {{");
+        for (std::size_t j = 0; j < machine.slots.size(); ++j)
+          output_.emit("captures[{}]={};", machine.slots[j], tagged_value(values[j]));
+        output_.emit("}} begin={}; end={}; return true;",
+                     tagged_value(values[machine.slots.size()]),
+                     tagged_value(values.back()));
+      } else {
+        emit_tagged_moves(values);
+        output_.emit("break;");
+      }
+      output_.emit("}}");
+    }
+    output_.emit("default: return false; }}");
+    if (machine.alphabet.assertion_mask) output_.emit("previous=current;");
+    output_.emit("state=target; pos+=width; }} }}");
+  }
+
+  void emit_tagged_dfa(tagged_dfa_machine const& machine)
+  {
+    emit_classifier(machine.alphabet);
+    constant("assertion_mask", machine.alphabet.assertion_mask);
+    constant("tagged_class_count", machine.alphabet.class_count);
+    output_.emit(R"CUDA(
+
+__device__ __forceinline__ static bool tagged_find(input input_value, i64 search, i64& begin,
+                                                   i64& end, i64* captures) {{
+  if (search < 0 || search > input_value.size) return false;)CUDA");
+    auto anchored = machine.anchored || !plan_.ir_.control.scan_input;
+    if (anchored) output_.emit("if (search != 0) return false;");
+    output_.emit("i64 start=search; {{");
+    for (std::size_t i = 0; i < machine.registers; ++i)
+      output_.emit("i64 r{} = -1;", i);
+    output_.emit("u32 state=0; i64 pos=start;");
+    if (machine.alphabet.assertion_mask)
+      output_.emit(R"CUDA(
+u32 previous = 0;
+if (start > 0)
+  previous = input_value.decode<bytes, fused_unicode_decode>(input_value.previous<bytes>(start));)CUDA");
+    output_.emit("for (;;) {{");
+    // State zero contains only a fresh search start, with no live histories.
+    // Reuse the existing required-prefix seeker before starting an attempt.
+    if (!anchored && !machine.alphabet.assertion_mask && plan_.prefix_seek_byte_)
+      output_.emit(R"CUDA(
+if (state == 0) pos = input_value.seek<aligned_prefix_seek, !aligned_prefix_seek>(pos, prefix);)CUDA");
+    output_.emit("u32 cls={}; i64 width=0;", machine.alphabet.class_count);
+    if (machine.alphabet.assertion_mask) output_.emit("u32 current=0;");
+    output_.emit(R"CUDA(
+if (pos < input_value.size) {{
+  auto ch = input_value.read<bytes, fused_unicode_decode>(pos);
+  cls = classify(ch.code_point);
+  width = ch.width;)CUDA");
+    if (machine.alphabet.assertion_mask) output_.emit("current=ch.code_point;");
+    output_.emit("}}");
+    if (machine.alphabet.assertion_mask)
+      output_.emit("cls += boundary<pattern>(input_value,pos,previous,current,width)*{};",
+                   machine.alphabet.class_count + 1U);
+    output_.emit("switch(state) {{");
+    auto stride = (machine.alphabet.class_count + 1U) * machine.alphabet.boundary_class_count;
+    for (std::size_t state = 0; state < machine.states; ++state) {
+      output_.emit("case {}: {{", state);
+      if (!machine.runs.empty() && !machine.runs[state].classes.empty())
+        emit_tagged_run(machine, machine.runs[state]);
+      output_.emit("switch(cls) {{");
+      std::map<std::pair<int, std::vector<int>>, std::vector<std::size_t>> groups;
+      for (std::size_t cls = 0; cls < stride; ++cls) {
+        auto const& edge = machine.edges[state * stride + cls];
+        groups[{edge.target, edge.sources}].push_back(cls);
+      }
+      for (auto const& [edge, classes] : groups) {
+        for (auto cls : classes)
+          output_.emit("case {}:", cls);
+        output_.emit("{{");
+        if (edge.first == -1)
+          output_.emit("goto failed;");
+        else if (edge.first == -2) {
+          output_.emit("if (captures) {{");
+          for (std::size_t i = 0; i < machine.slots.size(); ++i)
+            output_.emit("captures[{}]={};", machine.slots[i], tagged_value(edge.second[i]));
+          output_.emit("}} begin={}; end={}; return true;",
+                       tagged_value(edge.second[machine.slots.size()]),
+                       tagged_value(edge.second.back()));
+        } else {
+          emit_tagged_moves(edge.second);
+          if (machine.alphabet.assertion_mask) output_.emit("previous=current;");
+          output_.emit("state={}; pos+=width; break;", edge.first);
+        }
+        output_.emit("}}");
+      }
+      output_.emit("default: goto failed; }} break; }}");
+    }
+    output_.emit(R"CUDA(
+default:
+  goto failed;
+  }}
+  }}
+  failed :;
+  return false;
+  }}
+  return false;
+  }})CUDA");
+  }
+
   void emit_glushkov(glushkov_machine const& machine)
   {
     auto accepts_any_first = !plan_.ir_.control.require_end &&
@@ -815,55 +1172,53 @@ __device__ __forceinline__ static u64 reach(u32 cls) {{)CUDA");
         output_.emit("result = cls == {} ? {}ULL : result;", index, machine.reach_masks[index]);
       output_.emit("return result;");
     }
-    output_.emit(
-      R"CUDA(}}
+    std::string terms;
+    auto add_term = [&](std::string term) {
+      if (!terms.empty()) terms += ", ";
+      terms += term;
+    };
 
-__device__ __forceinline__ static u64 follow(u64 state) {{
-u64 result = 0;)CUDA");
     for (auto shift : machine.shifts)
-      output_.emit("result |= (state & {}ULL) << {};", shift.sources, shift.amount);
+      add_term(std::format("wide_follow_shift<{}ULL, {}>", shift.sources, shift.amount));
     for (std::uint32_t index = 0; index < 64; ++index)
       if ((machine.exception_mask >> index) & 1)
-        output_.emit("result |= (state & {}ULL) != 0 ? {}ULL : 0ULL;",
-                     std::uint64_t{1} << index,
-                     machine.exception_successors[index]);
-    output_.emit("return result; }}");
+        add_term(
+          std::format("follow_exception<{}, {}ULL>", index, machine.exception_successors[index]));
+    output_.emit(R"CUDA(}}
+__device__ __forceinline__ static u64 follow(u64 state) {{
+  return follow_terms<{}>(state);
+}})CUDA",
+                 terms);
   }
 
   void emit_thompson(deterministic_nfa_graph const& graph);
+  void emit_position_oracle();
+  void emit_mandatory_filter();
 
   void emit_replacement()
   {
-    output_.emit(
-      R"CUDA(
-__device__ __forceinline__ static i64 replacement(input input_value,
-                                                  i64 const* spans,
-                                                  char* output,
-                                                  i64 cursor)
-{{)CUDA");
+    std::string tokens;
     for (std::size_t index = 0; index < plan_.ir_.replacement.size(); ++index) {
-      auto& token = plan_.ir_.replacement[index];
+      auto const& token = plan_.ir_.replacement[index];
       if (token.type == replacement_token::kind::LITERAL) {
         if (!token.literal.empty())
-          output_.emit(
-            R"CUDA(cursor = append(reinterpret_cast<char const*>(replacement_{}), 0, {}, output, cursor);)CUDA",
-            index,
-            token.literal.size());
-      } else if (token.capture_index == 0 || plan_.is_whole_match_capture(token.capture_index)) {
-        output_.emit("cursor = append(input_value.data, spans[0], spans[1], output, cursor);");
+          tokens += std::format(
+            ", literal_replacement<{}>{{reinterpret_cast<char const*>(replacement_{})}}",
+            token.literal.size(),
+            index);
       } else {
-        auto slot = token.capture_index * 2;
-        output_.emit(
-          R"CUDA(if (spans[{}] >= 0 && spans[{}] >= spans[{}])
-  cursor = append(input_value.data, spans[{}], spans[{}], output, cursor);)CUDA",
-          slot,
-          slot + 1,
-          slot,
-          slot,
-          slot + 1);
+        auto slot = token.capture_index == 0 || plan_.is_whole_match_capture(token.capture_index)
+                      ? 0
+                      : token.capture_index * 2;
+        tokens += std::format(", capture_replacement<{}>{{}}", slot);
       }
     }
-    output_.emit("return cursor; }}");
+    output_.emit(R"CUDA(
+__device__ __forceinline__ static i64 replacement(input input_value, i64 const* spans,
+                                                char* output, i64 cursor) {{
+  return apply_replacement(input_value, spans, output, cursor{});
+}})CUDA",
+                 tokens);
   }
 
   void emit_entry()
@@ -881,12 +1236,11 @@ __device__ __forceinline__ static i64 replacement(input input_value,
                                                       : matcher_abi::SPLIT;
     output_.emit(
       R"CUDA({} {{
-using Pattern = {}::pattern;
-using namespace regex_ir::device;
+using Pattern = pattern;
+using namespace d_regex_ir;
 input input_value{{data, size}};
 auto* scratch = {};)CUDA",
-      matcher_signature(abi, options_.execute_function),
-      options_.symbol_prefix,
+      entry_signature(abi, options_.symbol),
       plan_.workspace_bytes_ ? "reinterpret_cast<i64*>(workspace)" : "static_cast<i64*>(nullptr)");
     if (plan_.anchored_boolean_result_) {
       output_.emit("bool matched = boolean<Pattern>(input_value, scratch);");
@@ -896,6 +1250,12 @@ auto* scratch = {};)CUDA",
         output_.emit("return static_cast<i64>(matched);");
       }
     } else if (shape == result_shape::BOOLEAN) {
+      if (plan_.position_oracle_)
+        output_.emit(R"CUDA(
+if (size <= Pattern::oracle_max_bytes)
+  return position_oracle<Pattern>(
+      input_value, reinterpret_cast<u8*>(scratch + {}));)CUDA",
+                     plan_.position_oracle_->storage_offset_words);
       output_.emit("return boolean<Pattern>(input_value, scratch);");
     } else if (shape == result_shape::MATCH_COUNT) {
       output_.emit("return count<Pattern>(input_value, scratch{});",
@@ -912,18 +1272,16 @@ auto* scratch = {};)CUDA",
     }
     output_.emit("}}");
     if (shape == result_shape::SPLIT_FIELDS) {
-      output_.blank();
-      output_.emit(R"CUDA({}
-{{
-  using namespace regex_ir::device;
-  return split<{}::pattern>(
-    {{data, size}}, spans, {}, limit, capacity, overflow);
-}})CUDA",
-                   matcher_signature(matcher_abi::LIMITED_SPLIT,
-                                     options_.execute_function == "regex_ir_execute"
-                                       ? "regex_ir_split_execute_limited"
-                                       : options_.execute_function + "_limited"),
-                   options_.symbol_prefix,
+      output_.emit(R"CUDA(
+
+namespace {{
+{} {{
+  using namespace d_regex_ir;
+  return split<pattern>({{data, size}}, spans, {}, limit,
+                        capacity, overflow);
+}}
+}}  // namespace)CUDA",
+                   matcher_signature(matcher_abi::LIMITED_SPLIT, "split_limited", false),
                    plan_.workspace_bytes_ ? "reinterpret_cast<i64*>(workspace)" : "nullptr");
     }
   }
@@ -932,9 +1290,127 @@ auto* scratch = {};)CUDA",
   cuda_codegen_options options_;
   constant_memory_budget& constants_;
   source_buffer output_;
-  std::string word_namespace_;
+  bool shared_words_;
+  bool internal_entry_;
   std::optional<std::string> literal_;
 };
+
+void cuda_source_emitter::emit_position_oracle()
+{
+  auto const& machine = *plan_.position_oracle_;
+  constant("oracle_modules", machine.modules.size());
+  constant("oracle_max_bytes", position_oracle_machine::max_input_bytes);
+  constant("oracle_root_derivative", machine.root_derivative.has_value());
+  if (machine.root_derivative) {
+    auto const& root = *machine.root_derivative;
+    emit_classifier(root.alphabet);
+    constant("oracle_dead_state", root.alphabet.dead_state);
+    output_.emit(R"CUDA(
+__device__ __forceinline__ static u32 oracle_context(u8 const* answers, i64 pos) {{
+  u32 context = 0;)CUDA");
+    auto const& children = machine.modules.back().children;
+    for (std::size_t index = 0; index < children.size(); ++index)
+      output_.emit("context |= (answers[{} + pos] != 0) ? {}U : 0U;",
+                   children[index] * (position_oracle_machine::max_input_bytes + 1),
+                   1U << index);
+    output_.emit(R"CUDA(
+return context;
+}}
+__device__ __forceinline__ static bool oracle_nullable(u32 state, u32 context) {{
+  return context_accepts[state * {}U + context] != 0;
+}}
+__device__ __forceinline__ static u32 oracle_transition(u32 state, u32 context, u32 cls) {{
+  return context_transitions[transition_offset<{}, {}>(state, cls, context)];
+}})CUDA",
+                 root.contexts,
+                 root.alphabet.class_count,
+                 root.contexts);
+  }
+  auto mask_property = [&](std::string_view name, auto value) {
+    output_.emit("__device__ __forceinline__ static u64 {}(u32 module) {{ switch(module) {{", name);
+    for (std::size_t id = 0; id < machine.modules.size(); ++id)
+      output_.emit("case {}: return {}ULL;", id, value(machine.modules[id]));
+    output_.emit("default: return 0; }} }}");
+  };
+  mask_property("oracle_entry",
+                [](auto const& module) { return std::uint64_t{1} << module.graph.entry; });
+  mask_property("oracle_reverse", [](auto const& module) { return std::uint64_t(module.reverse); });
+  mask_property("oracle_accepting", [](auto const& module) {
+    std::uint64_t mask = 0;
+    for (std::size_t state = 0; state < module.graph.nodes.size(); ++state)
+      if (module.graph.nodes[state].accepts) mask |= std::uint64_t{1} << state;
+    return mask;
+  });
+  mask_property("oracle_consuming", [](auto const& module) {
+    std::uint64_t mask = 0;
+    for (std::size_t state = 0; state < module.graph.nodes.size(); ++state)
+      if (module.graph.nodes[state].consumes) mask |= std::uint64_t{1} << state;
+    return mask;
+  });
+  output_.emit(R"CUDA(
+__device__ __forceinline__ static u64 oracle_edges(u32 module, u32 state, bool reverse)
+{{ switch (module) {{)CUDA");
+  for (std::size_t id = 0; id < machine.modules.size(); ++id)
+    output_.emit(
+      "case {}: return reverse ? oracle_reverse_{}[state] : oracle_forward_{}[state];", id, id, id);
+  output_.emit(R"CUDA(
+default:
+  return 0;
+  }}
+  }}
+
+  __device__ __forceinline__ static bool oracle_predicate(u32 module, u32 state, u32 code_point) {{
+    switch (module) {{)CUDA");
+  for (std::size_t id = 0; id < machine.modules.size(); ++id) {
+    output_.emit("case {}: switch(state) {{", id);
+    auto const& nodes = machine.modules[id].graph.nodes;
+    for (std::size_t state = 0; state < nodes.size(); ++state)
+      if (nodes[state].consumes)
+        output_.emit("case {}: return {};", state, predicate(nodes[state].predicate));
+    output_.emit("default: return false; }}");
+  }
+  output_.emit(R"CUDA(
+default:
+  return false;
+  }}
+  }}
+
+  __device__ __forceinline__ static bool oracle_guard(u32 module, u32 state, input input_value,
+                                                      i64 pos, u8 const* answers) {{
+    switch (module) {{)CUDA");
+  for (std::size_t id = 0; id < machine.modules.size(); ++id) {
+    output_.emit("case {}: switch(state) {{", id);
+    auto const& module = machine.modules[id];
+    auto const& graph  = module.graph;
+    for (std::size_t state = 0; state < graph.nodes.size(); ++state) {
+      auto const& node = graph.nodes[state];
+      if (node.assertion) {
+        auto kind         = *node.assertion;
+        bool toggle_lines = module.multiline != plan_.ir_.options.multiline;
+        bool toggle_words = module.ascii_classes != plan_.ir_.options.ascii_classes;
+        toggle_lines ^=
+          kind == assertion_kind::SCOPED_BEGIN_LINE || kind == assertion_kind::SCOPED_END_LINE;
+        toggle_words ^= kind == assertion_kind::SCOPED_WORD_BOUNDARY ||
+                        kind == assertion_kind::SCOPED_NOT_WORD_BOUNDARY;
+        output_.emit(
+          "case {}: return assertion<assertion_context<pattern, {}, {}>>(input_value, pos, {});",
+          state,
+          toggle_lines,
+          toggle_words,
+          assertion_name(kind));
+      } else if (!graph.lookarounds.empty() && graph.lookarounds[state]) {
+        auto const& guard = *graph.lookarounds[state];
+        auto child        = module.children.at(guard.program_index);
+        output_.emit("case {}: return {}(answers[{} + pos] != 0);",
+                     state,
+                     guard.negative ? "!" : "",
+                     child * (position_oracle_machine::max_input_bytes + 1));
+      }
+    }
+    output_.emit("default: return true; }}");
+  }
+  output_.emit("default: return false; }} }}");
+}
 
 void cuda_source_emitter::emit_thompson(deterministic_nfa_graph const& graph)
 {
@@ -1041,12 +1517,12 @@ __device__ __forceinline__ static i32 dispatch(
             assertion_name(*graph.nodes[next].assertion));
       }
       auto lookaround = *graph.lookarounds[id];
-      output_.emit(
-        "if (!lookaround<pattern, {}_lookaround_{}::pattern, {}>(input_value, pos, work)) return "
-        "static_cast<i32>(dispatch_status::EXHAUSTED);",
-        options_.symbol_prefix,
-        lookaround.program_index,
-        lookaround.negative);
+      output_.emit(R"CUDA(
+if (!lookaround<pattern, lookaround_{}::pattern,
+                {}>(input_value, pos, work))
+  return static_cast<i32>(dispatch_status::EXHAUSTED);)CUDA",
+                   lookaround.program_index,
+                   lookaround.negative);
     }
     if (node.assertion)
       output_.emit(
@@ -1175,8 +1651,7 @@ __device__ __forceinline__ static i32 dispatch(
 __device__ __forceinline__ static bool simple_capture_find(
   input input_value, i64 search, i64& begin, i64& end, i64* captures)
 {{
-  for (auto start = search; start <= input_value.size;) {{
-    auto attempt = [&]() {{
+  return simple_capture_search<pattern>(input_value, search, [&](i64 start) {{
       auto pos = start;)CUDA");
     for (auto state : simple_path) {
       auto& node = graph.nodes[state];
@@ -1218,24 +1693,7 @@ while (pos < input_value.size) {{
           R"CUDA(if (require_end && pos != input_value.size) return false; begin = start; end = pos; return true;)CUDA");
     }
     output_.emit(
-      R"CUDA(}};
-if (start < input_value.size && !candidate_byte(input_value.byte(start))) {{
-  if constexpr (prefix >= 0)
-    start = input_value.seek<aligned_prefix_seek, !aligned_prefix_seek>(start + 1, prefix);
-  else {{
-    ++start;
-  }}
-  continue;
-}}
-if (attempt()) return true;
-if (!scan_input || start == input_value.size) return false;
-if constexpr (prefix >= 0)
-  start = input_value.seek<aligned_prefix_seek, !aligned_prefix_seek>(start + 1, prefix);
-else {{
-  start = input_value.advance<bytes>(start);
-}}
-}}
-return false;
+      R"CUDA(}});
 }})CUDA");
   }
   bool multi_run = false;
@@ -1293,25 +1751,29 @@ __device__ __forceinline__ static bool run_predicate(u32 state, u32 code_point) 
       "case {}: return scan_ascii_run<pattern, {}>(input_value, pos);", loop.state, loop.state);
   output_.emit(
     "default: return pos; }} }} return scan_runs<pattern>(input_value, pos, current, count); }}");
+}
+
+void cuda_source_emitter::emit_mandatory_filter()
+{
+  constant("mandatory_filter", plan_.mandatory_ascii_literal_.has_value());
   if (plan_.mandatory_ascii_literal_) {
     auto& literal = *plan_.mandatory_ascii_literal_;
     constant("mandatory_size", literal.size());
-    output_.emit(
-      R"CUDA(
-__device__ __forceinline__ static bool mandatory_at(input input_value, i64 pos)
-{{
-  return input_value.byte(pos) == {}U)CUDA",
-      static_cast<std::uint8_t>(literal.front()));
+    std::string chunks;
     for (std::size_t offset = 0; offset < literal.size();) {
       auto remaining            = literal.size() - offset;
       std::uint32_t const width = remaining >= 4 ? 4U : remaining >= 2 ? 2U : 1U;
       std::uint64_t value       = 0;
       for (std::uint32_t index = 0; index < width; ++index)
         value |= std::uint64_t(static_cast<std::uint8_t>(literal[offset + index])) << (8 * index);
-      output_.emit(
-        " && load_unaligned<u{}>(input_value.data + pos + {}) == {}ULL", width * 8, offset, value);
+      chunks += std::format(", packed_chunk<u{}, {}, {}ULL>", width * 8, offset, value);
       offset += width;
     }
+    output_.emit(R"CUDA(
+__device__ __forceinline__ static bool mandatory_at(input input_value, i64 pos) {{
+  return input_value.byte(pos) == {}U && packed_chunks<false{}>(input_value, pos))CUDA",
+                 static_cast<std::uint8_t>(literal.front()),
+                 chunks);
     output_.emit(R"CUDA(;
 }}
 
@@ -1328,9 +1790,13 @@ __device__ __forceinline__ static bool mandatory_present(input) {{ return true; 
 
 compile_result render_cuda(instruction_ir const& ir,
                            cuda_codegen_options const& options,
-                           constant_memory_budget& constants)
+                           constant_memory_budget& constants,
+                           bool internal_entry = false)
 {
-  if (ir.lookarounds.empty() && !ir.assertion_program &&
+  require_identifier(options.symbol, "symbol");
+  auto plan = execution_plan(ir, true, true, options.whole_pattern);
+  if (!plan.boolean_nfa_ && plan.derivative_ == execution_plan::derivative_origin::NONE &&
+      ir.lookarounds.empty() && !ir.assertion_program &&
       ir.control.result == result_shape::BOOLEAN && ir.blocks.size() >= 80 &&
       ir.entry < ir.blocks.size() && ir.blocks[ir.entry].instructions.empty() &&
       ir.blocks[ir.entry].successors.size() >= 2) {
@@ -1338,18 +1804,19 @@ compile_result render_cuda(instruction_ir const& ir,
     std::vector<std::string> functions;
     std::size_t workspace = 0;
     for (auto edge : ir.blocks[ir.entry].successors) {
-      auto branch         = ir;
-      branch.entry        = edge.target;
-      auto branch_options = options;
-      auto suffix         = std::format("_alternative_{}", functions.size());
-      branch_options.symbol_prefix += suffix;
-      branch_options.execute_function += suffix;
-      auto result = render_cuda(optimize(std::move(branch), {}), branch_options, constants);
-      source += result.cuda_source;
-      functions.push_back(branch_options.execute_function);
+      auto branch                  = ir;
+      branch.entry                 = edge.target;
+      auto branch_options          = options;
+      branch_options.whole_pattern = false;
+      auto scope                   = std::format("alternative_{}", functions.size());
+      branch_options.symbol        = "execute";
+      auto result = render_cuda(optimize(std::move(branch), {}), branch_options, constants, true);
+      source += std::format("namespace {{ namespace {} {{\n{}\n}} }}\n", scope, result.cuda_source);
+      functions.push_back(scope + "::" + branch_options.symbol);
       workspace = std::ranges::max(workspace, result.workspace_bytes);
     }
-    source += matcher_signature(matcher_abi::BOOLEAN, options.execute_function) + R"CUDA( {
+    source += matcher_signature(matcher_abi::BOOLEAN, options.symbol, !internal_entry) +
+              R"CUDA( {
 )CUDA";
     for (auto const& function : functions)
       source += std::format(
@@ -1369,7 +1836,34 @@ compile_result render_cuda(instruction_ir const& ir,
             std::nullopt,
             workspace};
   }
-  return cuda_source_emitter(execution_plan(ir), options, constants).render();
+  auto saved_budget = constants;
+  auto result       = cuda_source_emitter(plan, options, constants, false, internal_entry).render();
+  // Large capture histories repay table dispatch. Keep small direct matchers
+  // and bound the transition/action pair to at most32KiB of device tables.
+  if (plan.tagged_dfa_ && plan.tagged_dfa_->registers >= 8 &&
+      plan.tagged_dfa_->edges.size() <= 8192 && result.cuda_source.size() > 64U * 1024U) {
+    constants                        = saved_budget;
+    plan.tagged_dfa_->table_dispatch = true;
+    plan.executor_                   = executor_kind::TAGGED_TABLE_DETERMINISTIC;
+    result = cuda_source_emitter(plan, options, constants, false, internal_entry).render();
+  }
+  if (plan.tagged_dfa_ && result.cuda_source.size() > 512U * 1024U) {
+    constants    = saved_budget;
+    auto plain   = execution_plan(ir, true, false, options.whole_pattern);
+    auto unfused = cuda_source_emitter(plain, options, constants, false, internal_entry).render();
+    if (!plain.tagged_dfa_ || unfused.cuda_source.size() <= 512U * 1024U) {
+      constexpr std::string_view note =
+        "// Capture run composition omitted: generated-source budget\n";
+      if (plain.tagged_dfa_ && unfused.cuda_source.size() + note.size() <= 512U * 1024U)
+        unfused.cuda_source.insert(0, note);
+      return unfused;
+    }
+    constants     = saved_budget;
+    auto fallback = execution_plan(ir, false, true, options.whole_pattern);
+    fallback.tagged_diagnostics_.rejection_reason = "generated-source budget";
+    return cuda_source_emitter(fallback, options, constants, false, internal_entry).render();
+  }
+  return result;
 }
 
 compile_result render_cuda(instruction_ir const& ir, cuda_codegen_options const& options)

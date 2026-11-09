@@ -15,8 +15,7 @@
 #include <libregex_ir/detail/pair.cuh>
 #include <libregex_ir/executor.cuh>
 
-namespace cudf::experimental::detail::regex_jit::device {
-using namespace regex_ir::device;
+namespace d_regex_ir {
 
 inline constexpr i32 max_i32 = 0x7fffffff;
 
@@ -454,4 +453,4 @@ __device__ void warp_literal(Column strings, char* output)
   }
   if (lane == 0) output[row] = found;
 }
-}  // namespace cudf::experimental::detail::regex_jit::device
+}  // namespace d_regex_ir

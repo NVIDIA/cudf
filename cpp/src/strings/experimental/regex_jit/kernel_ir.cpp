@@ -17,19 +17,15 @@ using regex_ir::matcher_abi;
 
 std::string preamble(bool offset64, std::optional<matcher_abi> abi = std::nullopt)
 {
-  std::string result =
-    std::format(R"CUDA(using namespace cudf::experimental::detail::regex_jit::device;
+  std::string result = std::format(R"CUDA(using namespace d_regex_ir;
 
     using input_offset = {};
 )CUDA",
-                offset64 ? "i64" : "i32");
+                                   offset64 ? "i64" : "i32");
   if (abi) {
-    auto symbol =
-      *abi == matcher_abi::LIMITED_SPLIT ? "regex_ir_split_execute_limited" : "regex_ir_execute";
+    auto symbol = *abi == matcher_abi::LIMITED_SPLIT ? "split_limited" : "regex_ir_execute";
     result += std::format(
-      R"CUDA({};
-
-struct matcher {{
+      R"CUDA(struct matcher {{
   template <typename... Args>
   __device__ static auto call(char* workspace, char const* data, i64 size, Args... args)
   {{
@@ -37,7 +33,6 @@ struct matcher {{
   }}
 }};
 )CUDA",
-      regex_ir::matcher_signature(*abi, symbol),
       symbol);
   }
   return result;
@@ -54,14 +49,23 @@ std::string entry(std::string_view source,
       }))
     throw std::invalid_argument("kernel_name must be a valid source identifier");
   return std::format(
-    R"CUDA({}
-extern "C" __global__ void {}(CUDF_REGEX_IR_DISPATCH_KERNEL_PARAMETERS char const* chars,
+    R"CUDA(namespace {{
+{}
+}}
+extern "C" __global__ void {}(char* scratch,
+                                           i32 tile_begin,
+                                           i32 tile_end,
+                                           char const* chars,
                                            input_offset const* offsets,
                                            u32 const* validity,
                                            i32 row_offset,
                                            i32 rows{})
 {{
-  CUDF_REGEX_IR_DISPATCH_WORKER
+  worker worker_state{{i32(threadIdx.x + blockDim.x * blockIdx.x),
+                       dispatch_workspace_bytes ? scratch : nullptr,
+                       dispatch_workspace_bytes ? tile_begin : 0,
+                       dispatch_workspace_bytes ? tile_end : max_i32,
+                       dispatch_workspace_bytes}};
   column<input_offset> strings{{chars, offsets, validity, row_offset, rows}};
   {}
 }}
@@ -85,14 +89,9 @@ std::string_view output_type(bool offset64) { return offset64 ? "i64" : "i32"; }
 
 std::string make_module(std::string wrapper, std::size_t workspace_bytes)
 {
-  return std::format(R"CUDA(#define CUDF_REGEX_IR_DISPATCH_WORKSPACE_BYTES {}
-#if CUDF_REGEX_IR_DISPATCH_WORKSPACE_BYTES > 0
-#define CUDF_REGEX_IR_DISPATCH_KERNEL_PARAMETERS char* scratch, i32 tile_begin, i32 tile_end,
-#define CUDF_REGEX_IR_DISPATCH_WORKER worker worker_state{{i32(threadIdx.x + blockDim.x * blockIdx.x), scratch, tile_begin, tile_end, CUDF_REGEX_IR_DISPATCH_WORKSPACE_BYTES}};
-#else
-#define CUDF_REGEX_IR_DISPATCH_KERNEL_PARAMETERS
-#define CUDF_REGEX_IR_DISPATCH_WORKER worker worker_state{{i32(threadIdx.x + blockDim.x * blockIdx.x)}};
-#endif
+  return std::format(R"CUDA(namespace {{
+constexpr d_regex_ir::i64 dispatch_workspace_bytes = {};
+}}
 {}
 )CUDA",
                      workspace_bytes,
@@ -112,52 +111,24 @@ std::string make_fixed_kernel(bool offset64,
                   : matcher_abi::FIND;
   auto source = preamble(offset64, abi);
   if (builtin) {
-    std::string_view predicate;
-    bool negated         = false;
-    bool exclude_newline = false;
+    std::string_view kind;
+    bool negated = false;
     switch (*builtin) {
       case regex_ir::builtin_character_class::NOT_DIGIT: negated = true; [[fallthrough]];
-      case regex_ir::builtin_character_class::DIGIT:
-        predicate       = "(bits & digit_mask) != 0";
-        exclude_newline = true;
-        break;
+      case regex_ir::builtin_character_class::DIGIT: kind = "DIGIT"; break;
       case regex_ir::builtin_character_class::NOT_WORD: negated = true; [[fallthrough]];
-      case regex_ir::builtin_character_class::WORD:
-        predicate       = "(bits & word_mask) != 0 || code_point == '_'";
-        exclude_newline = true;
-        break;
+      case regex_ir::builtin_character_class::WORD: kind = "WORD"; break;
       case regex_ir::builtin_character_class::NOT_SPACE: negated = true; [[fallthrough]];
-      case regex_ir::builtin_character_class::SPACE: predicate = "(bits & space_mask) != 0"; break;
-    }
-    std::string ascii_check;
-    if (*builtin == regex_ir::builtin_character_class::WORD ||
-        *builtin == regex_ir::builtin_character_class::NOT_WORD) {
-      ascii_check = std::format(
-        R"CUDA(if (code_point < 128) {{
-  bool positive = ((code_point | 32U) - 'a') < 26U || (code_point - '0') < 10U || code_point == '_';
-  return {};
-}})CUDA",
-        negated ? "!positive && code_point != '\\n'" : "positive");
-    } else if (*builtin == regex_ir::builtin_character_class::DIGIT ||
-               *builtin == regex_ir::builtin_character_class::NOT_DIGIT) {
-      ascii_check = std::format(
-        R"CUDA(if (code_point < 128) {{ bool positive = (code_point - '0') < 10U; return {}; }})CUDA",
-        negated ? "!positive && code_point != '\\n'" : "positive");
+      case regex_ir::builtin_character_class::SPACE: kind = "SPACE"; break;
     }
     source += std::format(
-      R"CUDA(extern "C" __device__ bool regex_ir_repeated_builtin(u32 code_point, char const* flags) {{
-      {}
-      constexpr u32 digit_mask = 4;
-      constexpr u32 word_mask = 15;
-      constexpr u32 space_mask = 16;
-      u32 bits = code_point < 0x10000 ? static_cast<u8>(flags[code_point]) : 0;
-      bool positive = {};
-      return {};
-    }}
+      R"CUDA(__device__ bool pattern::test_repeated_builtin(u32 code_point, char const* flags) {{
+  return d_regex_ir::test_builtin_character<
+    d_regex_ir::builtin_character_kind::{}, {}>(code_point, flags);
+}}
 )CUDA",
-      ascii_check,
-      predicate,
-      negated ? exclude_newline ? "!positive && code_point != '\\n'" : "!positive" : "positive");
+      kind,
+      negated);
   }
   return entry(source,
                name,

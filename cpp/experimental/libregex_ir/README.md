@@ -68,7 +68,7 @@ zero-workspace `CONTAINS` example above, a wrapper for a single input is:
 
 ```cuda
 extern "C" __global__ void contains_word(char const* data,
-                                       regex_ir::device::i64 size,
+                                       d_regex_ir::i64 size,
                                        bool* result)
 {
   if (blockIdx.x == 0 && threadIdx.x == 0) {
@@ -91,17 +91,18 @@ workspace without initialization. The generated
 signature is authoritative; [cuda_abi.hpp](detail/cuda_abi.hpp) centralizes its
 internal descriptions.
 
-Default compilations reuse the same entry-point and internal namespace names.
-Keep different patterns in separate modules unless you customize their names
-through the internal code-generation facilities.
+Default compilations reuse the same entry-point name. Keep different patterns
+in separate translation units; internals use anonymous namespaces or static
+functions.
 
 ## Compile and reuse
 
 Compile the assembled source with a CUDA compiler, making the parent of
 `libregex_ir` available as an include directory. NVRTC can compile it at runtime;
-applications may also compile generated source ahead of execution. The matcher
-and wrapper can share a translation unit or be compiled separately and linked
-with device LTO, using matching device declarations.
+applications may also compile generated source ahead of execution. Compile
+each matcher and its wrapper together in one translation unit. Matcher
+internals have internal linkage; the configured entry-point symbol is the
+only externally named matcher function.
 
 Load the kernel, allocate application-owned inputs and outputs, launch it, and
 reuse the compiled kernel for subsequent inputs. Keep compilation and module
@@ -117,16 +118,19 @@ need a sizing pass followed by allocation and an emission pass.
 
 When `compile_result::repeated_builtin` is set, the selected count fast path
 accepts an additional `char const* flags` argument and calls the device hook
-`regex_ir_repeated_builtin(code_point, flags)`. The adapter supplies this hook
-for the reported `builtin_character_class`, using its own predicate tables or
-implementation. See the declaration in [executor.cuh](executor.cuh) and the
-example implementation emitted by `make_fixed_kernel` below.
+`Pattern::test_repeated_builtin(code_point, flags)`. The generated pattern
+declares this static member, and the adapter defines it for the reported
+`builtin_character_class`, using its own predicate tables or implementation.
+Generated internals have internal linkage, and each pattern is compiled in its
+own translation unit. Only the matcher entry point uses the configured
+`symbol`. See the calls in [executor.cuh](executor.cuh) and the example
+implementation emitted by `make_fixed_kernel` below.
 
 The cuDF integration is one example of these responsibilities:
 
 - [kernel_ir.hpp](../../src/strings/experimental/regex_jit/kernel_ir.hpp) and
   [kernel_ir.cpp](../../src/strings/experimental/regex_jit/kernel_ir.cpp) generate
-  kernel wrappers, matching ABI declarations, and the repeated-predicate hook.
+  kernel wrappers and the repeated-predicate hook.
 - [kernels.cuh](detail/kernels.cuh) adapts offset arrays and validity masks,
   assigns work, and materializes outputs, including sizing and emission passes.
 - [pair.cuh](detail/pair.cuh) defines its intermediate pointer/length output layout.

@@ -41,6 +41,14 @@ struct deterministic_nfa_graph {
   std::size_t entry = 0;
 };
 
+struct position_oracle_module {
+  deterministic_nfa_graph graph;
+  std::vector<std::size_t> children;
+  bool reverse       = false;
+  bool multiline     = false;
+  bool ascii_classes = true;
+};
+
 struct deterministic_capture_action {
   std::uint32_t slot = 0;
   bool reset_end : 1 = false;
@@ -82,6 +90,53 @@ struct deterministic_machine {
   bool start_byte_filter : 1                     = false;
 };
 
+struct context_derivative_machine {
+  deterministic_machine alphabet;
+  std::vector<std::uint16_t> transitions;
+  std::vector<std::uint8_t> accepts;
+  std::uint16_t contexts = 0;
+};
+
+std::optional<context_derivative_machine> make_context_derivative_machine(
+  instruction_ir const&, std::vector<std::uint32_t> const&, deterministic_machine const&);
+
+struct position_oracle_machine {
+  std::vector<position_oracle_module> modules;
+  std::optional<context_derivative_machine> root_derivative;
+  std::size_t storage_offset_words             = 0;
+  static constexpr std::size_t max_input_bytes = 512;
+};
+
+struct tagged_dfa_edge {
+  int target = -1;  // -1: reject, -2: commit the selected capture history.
+  std::vector<int> sources;
+  bool operator==(tagged_dfa_edge const&) const = default;
+};
+
+struct tagged_dfa_diagnostics {
+  std::string rejection_reason;
+  std::size_t states                = 0;
+  std::size_t projected_transitions = 0;
+  std::size_t tag_registers         = 0;
+  std::size_t history_bytes         = 0;
+};
+
+struct tagged_dfa_run {
+  std::vector<std::size_t> classes;
+  std::vector<int> updates;
+};
+
+struct tagged_dfa_machine {
+  deterministic_machine alphabet;
+  std::vector<tagged_dfa_edge> edges;
+  std::vector<tagged_dfa_run> runs;
+  std::vector<std::size_t> slots;
+  std::size_t registers = 0;
+  std::size_t states    = 0;
+  bool anchored         = false;
+  bool table_dispatch   = false;
+};
+
 struct glushkov_shift {
   std::uint64_t sources = 0;
   std::uint8_t amount   = 0;
@@ -104,9 +159,66 @@ struct glushkov_machine {
   bool accept_at_end : 1                                = false;
 };
 
+enum class boolean_nfa_origin : std::uint8_t {
+  ANTIMIROV         = 0,
+  FOLLOW            = 1,
+  COMMON_FOLLOW_SET = 2,
+};
+
+struct boolean_nfa_machine {
+  deterministic_machine alphabet;
+  std::vector<std::uint64_t> transitions;
+  std::uint64_t accept_mask = 0;
+  std::size_t states        = 0;
+  boolean_nfa_origin origin = boolean_nfa_origin::ANTIMIROV;
+};
+
+std::vector<boolean_nfa_machine> make_boolean_nfa_candidates(instruction_ir const&,
+                                                             std::vector<std::uint32_t> const&,
+                                                             deterministic_machine const&);
+
+enum class pointed_gate_kind : std::uint8_t {
+  ZERO      = 0,
+  ONE       = 1,
+  SEED      = 2,
+  OLD       = 3,
+  PREDICATE = 4,
+  AND       = 5,
+  OR        = 6,
+};
+
+struct pointed_gate {
+  pointed_gate_kind kind;
+  std::uint16_t left  = 0;
+  std::uint16_t right = 0;
+};
+
+struct pointed_machine {
+  deterministic_machine alphabet;
+  std::vector<pointed_gate> gates;
+  std::vector<std::uint16_t> updates;
+  std::vector<std::uint64_t> predicate_masks;
+  std::uint16_t accept = 0;
+  bool nullable        = false;
+};
+
+std::optional<pointed_machine> make_pointed_machine(instruction_ir const&,
+                                                    std::vector<std::uint32_t> const&,
+                                                    deterministic_machine const&);
+
+std::optional<deterministic_machine> make_boolean_derivative_machine(
+  instruction_ir const&, std::vector<std::uint32_t> const&, deterministic_machine);
+
+std::optional<glushkov_machine> make_partial_derivative_machine(instruction_ir const&,
+                                                                std::vector<std::uint32_t> const&,
+                                                                deterministic_machine);
+
 class execution_plan {
  public:
-  explicit execution_plan(instruction_ir ir);
+  explicit execution_plan(instruction_ir ir,
+                          bool allow_tagged,
+                          bool allow_runs,
+                          bool allow_derivatives);
 
   enum class string_operation_kind : std::uint8_t {
     BEGINS_WITH = 0,
@@ -132,27 +244,45 @@ class execution_plan {
     std::size_t byte_count;
   };
 
+  enum class derivative_origin {
+    NONE       = 0,
+    BRZOZOWSKI = 1,
+    ANTIMIROV  = 2,
+  };
+
+ private:
+  bool allow_tagged_;
+  bool allow_derivatives_;
+  bool allow_runs_;
+
+ public:
   instruction_ir ir_;
   std::vector<execution_plan> lookarounds_;
+  std::optional<position_oracle_machine> position_oracle_;
   std::size_t own_storage_words_                           = 0;
   std::optional<result_shape> anchored_boolean_result_     = std::nullopt;
   std::optional<std::string> exact_ascii_literal_metadata_ = std::nullopt;
   std::optional<std::string> exact_literal_bytes_          = std::nullopt;
   std::optional<builtin_character_class> repeated_builtin_ = std::nullopt;
   std::optional<deterministic_machine> deterministic_      = std::nullopt;
-  std::optional<glushkov_machine> glushkov_                = std::nullopt;
-  std::optional<string_operation> string_operations_       = std::nullopt;
-  std::optional<fixed_ascii_suffix> fixed_ascii_suffix_    = std::nullopt;
-  std::optional<std::string> line_tail_literal_            = std::nullopt;
-  std::optional<std::uint32_t> word_run_minimum_           = std::nullopt;
-  std::optional<std::string> ascii_literal_                = std::nullopt;
-  std::optional<utf8_literal> utf8_literal_                = std::nullopt;
-  std::optional<std::size_t> utf8_literal_pivot_           = std::nullopt;
-  std::optional<std::string> mandatory_ascii_literal_      = std::nullopt;
-  std::optional<std::uint8_t> prefix_seek_byte_            = std::nullopt;
-  bool candidate_seeker_                                   = false;
-  std::vector<std::uint32_t> whole_match_captures_         = std::vector<std::uint32_t>{};
-  std::vector<std::size_t> capture_slots_                  = std::vector<std::size_t>{};
+  std::optional<tagged_dfa_machine> tagged_dfa_;
+  tagged_dfa_diagnostics tagged_diagnostics_;
+  derivative_origin derivative_             = derivative_origin::NONE;
+  std::optional<glushkov_machine> glushkov_ = std::nullopt;
+  std::optional<boolean_nfa_machine> boolean_nfa_;
+  std::optional<pointed_machine> pointed_;
+  std::optional<string_operation> string_operations_    = std::nullopt;
+  std::optional<fixed_ascii_suffix> fixed_ascii_suffix_ = std::nullopt;
+  std::optional<std::string> line_tail_literal_         = std::nullopt;
+  std::optional<std::uint32_t> word_run_minimum_        = std::nullopt;
+  std::optional<std::string> ascii_literal_             = std::nullopt;
+  std::optional<utf8_literal> utf8_literal_             = std::nullopt;
+  std::optional<std::size_t> utf8_literal_pivot_        = std::nullopt;
+  std::optional<std::string> mandatory_ascii_literal_   = std::nullopt;
+  std::optional<std::uint8_t> prefix_seek_byte_         = std::nullopt;
+  bool candidate_seeker_                                = false;
+  std::vector<std::uint32_t> whole_match_captures_      = std::vector<std::uint32_t>{};
+  std::vector<std::size_t> capture_slots_               = std::vector<std::size_t>{};
   std::optional<deterministic_nfa_graph> thompson_;
   std::size_t workspace_bytes_ = 0;
   executor_kind executor_      = executor_kind::ITERATIVE_THOMPSON;

@@ -415,8 +415,8 @@ struct instruction_ir {
  * @brief Options controlling CUDA C++ source generation
  */
 struct cuda_codegen_options {
-  std::string symbol_prefix    = "regex_ir_sym";      ///< Prefix for internal symbols
-  std::string execute_function = "regex_ir_execute";  ///< Public matcher function name
+  std::string symbol = "regex_ir_execute";  ///< Public matcher function name
+  bool whole_pattern = true;  ///< False for optimized fragments sharing the original pattern text.
 };
 
 /** @brief Parse a pattern and construct its ordered Thompson automaton. */

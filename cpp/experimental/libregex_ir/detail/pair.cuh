@@ -14,10 +14,10 @@
 
 #include <libregex_ir/executor.cuh>
 
-namespace cudf::experimental::detail::regex_jit::device {
+namespace d_regex_ir {
 // The host integration checks this JIT ABI against string_index_pair.
 struct string_pair {
   char const* first;
-  regex_ir::device::i32 second;
+  i32 second;
 };
-}  // namespace cudf::experimental::detail::regex_jit::device
+}  // namespace d_regex_ir

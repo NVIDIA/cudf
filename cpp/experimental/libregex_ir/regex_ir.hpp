@@ -88,7 +88,14 @@ enum class executor_kind : std::uint8_t {
   ASSERTION_AWARE_DETERMINISTIC    = 10,  ///< Deterministic executor with zero-width assertions
   PRIORITIZED_DETERMINISTIC        = 11,  ///< Deterministic executor preserving branch priority
   TAGGED_PRIORITIZED_DETERMINISTIC = 12,  ///< Prioritized deterministic executor with captures
-  BOOLEAN_ALTERNATION              = 13,  ///< Dispatcher over separately compiled boolean branches
+  BOOLEAN_ALTERNATION              = 13,  ///< Dispatcher over independent Boolean branches
+  TAGGED_LOOKAHEAD_DETERMINISTIC   = 14,  ///< Ordered tag-version DFA with deferred acceptance
+  CAPTURE_COMPOSITION              = 15,
+  TAGGED_TABLE_DETERMINISTIC       = 16,  ///< Table transitions with compiled scalar tag updates
+  POSITION_ORACLE                  = 17,  ///< Boolean position-oracle prepass with bounded scratch
+  EPSILON_FREE_NFA                 = 18,  ///< Compact residual/follow-set Boolean automaton
+  CONTEXT_DERIVATIVE = 19,  ///< Boolean derivatives over precomputed assertion contexts
+  POINTED            = 20,  ///< Compiled pointed-expression Boolean circuit
 };
 
 /**

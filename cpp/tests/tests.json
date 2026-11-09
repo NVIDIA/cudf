@@ -166,6 +166,7 @@
     },
     "GROUPBY_TEST": {
       "srcs": [
+        "groupby/aggregate_selected_tests.cpp",
         "groupby/argmin_tests.cpp",
         "groupby/argmax_tests.cpp",
         "groupby/batched_reductions_tests.cpp",

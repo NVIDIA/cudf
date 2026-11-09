@@ -45,6 +45,11 @@
         "streams/groupby_test.cpp"
       ]
     },
+    "STREAM_GROUPBY_SELECTED_TEST": {
+      "srcs": [
+        "streams/groupby_selected_test.cpp"
+      ]
+    },
     "STREAM_HASHING_TEST": {
       "srcs": [
         "streams/hash_test.cpp"

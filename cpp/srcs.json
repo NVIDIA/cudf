@@ -91,6 +91,7 @@
     "src/groupby/common/null_mask.cu",
     "src/groupby/common/utils.cpp",
     "src/groupby/groupby.cu",
+    "src/groupby/hash/aggregate_selected.cu",
     "src/groupby/hash/compute_groupby.cpp",
     "src/groupby/hash/compute_single_pass_aggs.cpp",
     "src/groupby/hash/compute_single_pass_aggs.cu",

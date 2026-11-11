@@ -3,9 +3,11 @@
 
 from __future__ import annotations
 
+import gc
 from typing import TYPE_CHECKING
 
 import cupy
+import pyarrow as pa
 import pylibcudf as plc
 import pytest
 
@@ -13,6 +15,7 @@ from cudf_streaming.partition_utils import (
     packed_data_from_cudf_packed_columns,
 )
 from cudf_streaming.table_chunk import (
+    ArrowHostArray,
     TableChunk,
     make_table_chunks_available_or_wait,
 )
@@ -29,6 +32,7 @@ from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
 if TYPE_CHECKING:
     from collections.abc import Callable
 
+    from cudf_streaming.table_chunk import _ArrowArrayExportable
     from rapidsmpf.memory.memory_reservation import MemoryReservation
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
@@ -806,3 +810,260 @@ def test_make_table_chunks_available_or_wait_mixed_availability(
     assert_eq(expect2, chunks[1].table_view())
     # Only the host chunk required device memory.
     assert res.size == 0
+
+
+def _arrow_table() -> pa.Table:
+    return pa.table(
+        {
+            "a": pa.array([1, None, 3, 4, 5], type=pa.int64()),
+            "b": ["x", "", None, "yyy", "zz"],
+            "c": [[1, 2], [], None, [3], [4, 5, 6]],
+            "d": [{"e": 1.5}, {"e": None}, None, {"e": 4.5}, {"e": 5.5}],
+        }
+    )
+
+
+def _arrow_table_metadata() -> list[plc.interop.ColumnMetadata | str]:
+    # Nested names are given explicitly, as with `pylibcudf.Table.to_arrow`
+    return [
+        "a",
+        "b",
+        "c",
+        plc.interop.ColumnMetadata(
+            "d", children_meta=[plc.interop.ColumnMetadata("e")]
+        ),
+    ]
+
+
+def _to_arrow(
+    context: Context,
+    chunk: TableChunk,
+    column_metadata: list[plc.interop.ColumnMetadata | str],
+) -> _ArrowArrayExportable:
+    """Copy ``chunk`` to Arrow, reserving ``to_arrow_host_cost()`` of host memory."""
+    res, _ = context.br().reserve(
+        MemoryType.HOST, chunk.to_arrow_host_cost(), allow_overbooking=True
+    )
+    return chunk.to_arrow(column_metadata=column_metadata, reservation=res)
+
+
+def test_from_arrow(context: Context, stream: Stream) -> None:
+    expect = _arrow_table()
+    host = ArrowHostArray(expect)
+    data_bytes = TableChunk.from_arrow_cost(host)
+    res, _ = context.br().reserve(
+        MemoryType.HOST, data_bytes, allow_overbooking=True
+    )
+    chunk = TableChunk.from_arrow(
+        host, stream, reservation=res, br=context.br()
+    )
+    assert res.size == 0
+    assert not TableChunk.is_available(chunk)
+    assert chunk.is_spillable()
+    assert chunk.shape == (expect.num_rows, expect.num_columns)
+    assert chunk.data_alloc_size(MemoryType.HOST) == data_bytes
+    assert chunk.data_alloc_size(MemoryType.DEVICE) == 0
+    assert chunk.make_available_cost() == data_bytes
+    assert chunk.to_arrow_host_cost() == 0
+
+    got = pa.table(_to_arrow(context, chunk, _arrow_table_metadata()))
+    assert got.column_names == expect.column_names
+    assert got.to_pydict() == expect.to_pydict()
+
+    res, _ = context.br().reserve(
+        MemoryType.DEVICE, chunk.make_available_cost(), allow_overbooking=True
+    )
+    assert_eq(
+        plc.Table.from_arrow(expect), chunk.make_available(res).table_view()
+    )
+
+
+def test_from_arrow_any_arrow_object(context: Context, stream: Stream) -> None:
+    expect = _arrow_table()
+    res, _ = context.br().reserve(
+        MemoryType.HOST, 1 << 20, allow_overbooking=True
+    )
+    # A stream must have at most one batch
+    chunked = pa.concat_tables([expect.slice(0, 2), expect.slice(2)])
+    with pytest.raises(ValueError, match="more than one batch"):
+        TableChunk.from_arrow(
+            chunked, stream, reservation=res, br=context.br()
+        )
+    chunk = TableChunk.from_arrow(
+        chunked.combine_chunks(), stream, reservation=res, br=context.br()
+    )
+    got = pa.table(_to_arrow(context, chunk, _arrow_table_metadata()))
+    assert got.to_pydict() == expect.to_pydict()
+
+
+def test_from_arrow_record_batch(context: Context, stream: Stream) -> None:
+    batch = pa.record_batch({"a": [1, 2, 3], "b": [[1], [], [2, 3]]})
+    res, _ = context.br().reserve(
+        MemoryType.HOST, 1 << 20, allow_overbooking=True
+    )
+    chunk = TableChunk.from_arrow(
+        batch, stream, reservation=res, br=context.br()
+    )
+    got = pa.table(_to_arrow(context, chunk, ["a", "b"]))
+    assert got.to_pydict() == batch.to_pydict()
+
+
+def test_from_arrow_empty_stream(context: Context, stream: Stream) -> None:
+    schema = pa.schema([("a", pa.int64()), ("b", pa.string())])
+    host = ArrowHostArray(pa.RecordBatchReader.from_batches(schema, []))
+    data_bytes = TableChunk.from_arrow_cost(host)
+    res, _ = context.br().reserve(
+        MemoryType.HOST, data_bytes, allow_overbooking=True
+    )
+    chunk = TableChunk.from_arrow(
+        host, stream, reservation=res, br=context.br()
+    )
+    assert chunk.shape == (0, 2)
+    got = pa.table(_to_arrow(context, chunk, ["a", "b"]))
+    assert got.schema.types == schema.types
+
+
+def test_arrow_host_array_outlives_source(
+    context: Context, stream: Stream
+) -> None:
+    source = _arrow_table()
+    host = ArrowHostArray(source)
+    # The imported data does not depend on the source object
+    del source
+    gc.collect()
+    res, _ = context.br().reserve(
+        MemoryType.HOST,
+        TableChunk.from_arrow_cost(host),
+        allow_overbooking=True,
+    )
+    chunk = TableChunk.from_arrow(
+        host, stream, reservation=res, br=context.br()
+    )
+    got = pa.table(_to_arrow(context, chunk, _arrow_table_metadata()))
+    assert got.to_pydict() == _arrow_table().to_pydict()
+
+
+def test_to_arrow_outlives_chunk(context: Context, stream: Stream) -> None:
+    host = ArrowHostArray(_arrow_table())
+    res, _ = context.br().reserve(
+        MemoryType.HOST,
+        TableChunk.from_arrow_cost(host),
+        allow_overbooking=True,
+    )
+    chunk = TableChunk.from_arrow(
+        host, stream, reservation=res, br=context.br()
+    )
+    result = _to_arrow(context, chunk, _arrow_table_metadata())
+    # The exported data does not depend on the chunk
+    chunk.release()
+    del chunk
+    gc.collect()
+    assert pa.table(result).to_pydict() == _arrow_table().to_pydict()
+
+
+def test_arrow_host_array_not_arrow() -> None:
+    with pytest.raises(TypeError, match="__arrow_c_stream__"):
+        ArrowHostArray([1, 2, 3])
+    with pytest.raises(ValueError, match="not initialized"):
+        TableChunk.from_arrow_cost(ArrowHostArray.__new__(ArrowHostArray))
+    host = ArrowHostArray(_arrow_table())
+    with pytest.raises(ValueError, match="already initialized"):
+        host.__init__(_arrow_table())
+
+
+def test_from_arrow_unsupported_type(context: Context, stream: Stream) -> None:
+    table = pa.table(
+        {"a": pa.array([[("k", 1)]], type=pa.map_(pa.string(), pa.int64()))}
+    )
+    res, _ = context.br().reserve(
+        MemoryType.HOST, 1024, allow_overbooking=True
+    )
+    with pytest.raises(ValueError, match="Unsupported Arrow type"):
+        TableChunk.from_arrow(table, stream, reservation=res, br=context.br())
+
+
+def test_from_arrow_requires_host_reservation(
+    context: Context, stream: Stream
+) -> None:
+    res, _ = context.br().reserve(
+        MemoryType.DEVICE, 1024, allow_overbooking=True
+    )
+    with pytest.raises(ValueError, match="host"):
+        TableChunk.from_arrow(
+            _arrow_table(), stream, reservation=res, br=context.br()
+        )
+
+
+def test_to_arrow_from_device(context: Context, stream: Stream) -> None:
+    expect = _arrow_table()
+    chunk = TableChunk.from_pylibcudf_table(
+        plc.Table.from_arrow(expect),
+        stream,
+        exclusive_view=True,
+        br=context.br(),
+    )
+    result = _to_arrow(context, chunk, _arrow_table_metadata())
+    got = pa.table(result)
+    assert got.column_names == expect.column_names
+    assert got.to_pylist() == expect.to_pylist()
+    with pytest.raises(RuntimeError, match="already been exported"):
+        pa.table(result)
+    # A consumer that requests a schema gets the data as is
+    again = pa.table(
+        _to_arrow(context, chunk, _arrow_table_metadata()), schema=got.schema
+    )
+    assert again.equals(got)
+    # The chunk is left unchanged
+    assert TableChunk.is_available(chunk)
+    # The metadata must describe every column
+    with pytest.raises(RuntimeError):
+        _to_arrow(context, chunk, ["a", "b"])
+
+
+def test_polars_through_streaming(context: Context, stream: Stream) -> None:
+    pl = pytest.importorskip("polars")
+    expect = pl.DataFrame(
+        {
+            "a": [1, None, 3, 4],
+            "b": ["x", None, "zz", "yyy"],
+            "c": [[1], [], None, [2, 3]],
+        }
+    )
+    # Polars frame -> packed host chunk, without the device
+    host = ArrowHostArray(expect)
+    data_bytes = TableChunk.from_arrow_cost(host)
+    res, _ = context.br().reserve(
+        MemoryType.HOST, data_bytes, allow_overbooking=True
+    )
+    chunk = TableChunk.from_arrow(
+        host, stream, reservation=res, br=context.br()
+    )
+
+    # Through a spillable message store and a copy, still in host memory
+    sm = SpillableMessages(context.br())
+    mid = sm.insert(Message(0, chunk))
+    msg = sm.extract(mid=mid)
+    res, _ = context.br().reserve(
+        MemoryType.HOST, msg.copy_cost(), allow_overbooking=True
+    )
+    copy = TableChunk.from_message(msg.copy(res), br=context.br())
+    chunk = TableChunk.from_message(msg, br=context.br())
+
+    # Back to Polars without the device
+    got = pl.DataFrame(_to_arrow(context, copy, expect.columns))
+    assert got.equals(expect)
+
+    # And to the device by a consumer, as with any spilled chunk
+    result_holder: list[TableChunk] = []
+
+    @define_actor()
+    async def consumer(ctx: Context) -> None:
+        result_holder.append(
+            await chunk.make_available_or_wait(ctx, net_memory_delta=0)
+        )
+
+    run_actor_network(context, actors=[consumer(context)])
+    device = result_holder[0]
+    assert TableChunk.is_available(device)
+    got = pl.DataFrame(_to_arrow(context, device, expect.columns))
+    assert got.equals(expect)

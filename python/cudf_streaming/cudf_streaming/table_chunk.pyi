@@ -3,8 +3,9 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from typing import overload
+from typing import Any, Protocol, overload
 
+from pylibcudf.interop import ColumnMetadata
 from pylibcudf.table import Table
 from typing_extensions import TypeIs
 
@@ -17,6 +18,21 @@ from rapidsmpf.streaming.core.context import Context
 from rapidsmpf.streaming.core.message import Message
 from rmm.pylibrmm.stream import Stream
 
+class _ArrowArrayExportable(Protocol):
+    def __arrow_c_array__(
+        self, requested_schema: Any | None = None
+    ) -> tuple[Any, Any]: ...
+
+class _ArrowStreamExportable(Protocol):
+    def __arrow_c_stream__(
+        self, requested_schema: Any | None = None
+    ) -> Any: ...
+
+class ArrowHostArray:
+    def __init__(
+        self, obj: _ArrowArrayExportable | _ArrowStreamExportable
+    ) -> None: ...
+
 class TableChunk:
     @staticmethod
     def from_pylibcudf_table(
@@ -28,6 +44,16 @@ class TableChunk:
     ) -> AvailableTableChunk: ...
     @staticmethod
     def from_packed_data(pd: PackedData, br: BufferResource) -> TableChunk: ...
+    @staticmethod
+    def from_arrow(
+        obj: ArrowHostArray | _ArrowArrayExportable | _ArrowStreamExportable,
+        stream: Stream,
+        *,
+        reservation: MemoryReservation,
+        br: BufferResource,
+    ) -> TableChunk: ...
+    @staticmethod
+    def from_arrow_cost(host: ArrowHostArray) -> int: ...
     @staticmethod
     def from_message(
         message: Message[TableChunk], br: BufferResource
@@ -60,6 +86,13 @@ class TableChunk:
     ) -> AvailableTableChunk: ...
     def _consumable_table(self) -> Table | None: ...
     def release(self) -> None: ...
+    def to_arrow_host_cost(self) -> int: ...
+    def to_arrow(
+        self,
+        *,
+        column_metadata: list[ColumnMetadata | str],
+        reservation: MemoryReservation,
+    ) -> _ArrowArrayExportable: ...
     def is_spillable(self) -> bool: ...
     def copy(self, reservation: MemoryReservation) -> TableChunk: ...
     def into_packed_data_cost(self) -> int: ...

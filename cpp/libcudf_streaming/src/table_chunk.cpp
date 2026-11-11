@@ -4,19 +4,29 @@
  */
 
 #include <cudf/contiguous_split.hpp>
+#include <cudf/interop.hpp>
 
 #include <cudf_streaming/table_chunk.hpp>
 
+#include <nanoarrow/nanoarrow.h>
+#include <nanoarrow/nanoarrow.hpp>
+#include <nanoarrow/nanoarrow_device.h>
 #include <rapidsmpf/cuda_stream.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
 #include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/stream_ordered_timing.hpp>
 #include <rapidsmpf/streaming/core/lineariser.hpp>
+#include <rapidsmpf/utils/misc.hpp>
 
 #include <cassert>
 #include <chrono>
 #include <memory>
+#include <span>
+#include <stdexcept>
+#include <string>
+#include <utility>
+#include <vector>
 
 namespace cudf_streaming {
 
@@ -88,7 +98,122 @@ table_chunk pack_into_reservation(table_chunk const& chunk,
   return table_chunk(std::move(packed_data));
 }
 
+/**
+ * @brief Convert packed data in host memory to Arrow host data and its schema.
+ */
+arrow_host_table packed_host_to_arrow(std::vector<std::uint8_t> const& metadata,
+                                      rapidsmpf::Buffer const& data,
+                                      std::span<cudf::column_metadata const> column_metadata)
+{
+  // The CPU reads the buffer, so wait for the latest write to it.
+  if (!data.is_latest_write_done()) { data.stream().sync(); }
+  auto const* ptr = data.size > 0 ? reinterpret_cast<std::uint8_t const*>(data.data()) : nullptr;
+  return {cudf::experimental::unpack_to_arrow_schema(metadata, column_metadata),
+          cudf::experimental::unpack_to_arrow_host(metadata,
+                                                   std::span<std::uint8_t const>{ptr, data.size})};
+}
+
+/**
+ * @brief Arrow host data from a schema and a host array, taking ownership of both.
+ */
+arrow_host_table make_arrow_host_table(nanoarrow::UniqueSchema&& schema,
+                                       nanoarrow::UniqueArray&& array)
+{
+  auto const delete_device_array = [](ArrowDeviceArray* device_array) {
+    if (device_array->array.release != nullptr) { ArrowArrayRelease(&device_array->array); }
+    delete device_array;
+  };
+  arrow_host_table result{cudf::unique_schema_t{new ArrowSchema{}, arrow_host_table::delete_schema},
+                          cudf::unique_device_array_t{new ArrowDeviceArray{}, delete_device_array}};
+  ArrowSchemaMove(schema.get(), result.schema.get());
+  ArrowArrayMove(array.get(), &result.array->array);
+  result.array->device_id   = -1;
+  result.array->device_type = ARROW_DEVICE_CPU;
+  return result;
+}
+
 }  // namespace
+
+arrow_host_table arrow_host_table::from_stream(ArrowArrayStream* stream)
+{
+  nanoarrow::UniqueArrayStream input{stream};
+  nanoarrow::UniqueSchema schema;
+  nanoarrow::UniqueArray array;
+  ArrowError error{};
+  auto const check = [&](ArrowErrorCode code) {
+    if (code != NANOARROW_OK) { throw std::runtime_error(error.message); }
+  };
+  check(ArrowArrayStreamGetSchema(input.get(), schema.get(), &error));
+  check(ArrowArrayStreamGetNext(input.get(), array.get(), &error));
+  if (array->release == nullptr) {
+    // A stream without batches is a table without rows
+    check(ArrowArrayInitFromSchema(array.get(), schema.get(), &error));
+    check(ArrowArrayFinishBuildingDefault(array.get(), &error));
+    return make_arrow_host_table(std::move(schema), std::move(array));
+  }
+  nanoarrow::UniqueArray next;
+  check(ArrowArrayStreamGetNext(input.get(), next.get(), &error));
+  RAPIDSMPF_EXPECTS(next->release == nullptr,
+                    "The Arrow stream has more than one batch. Combine its chunks into one first.",
+                    std::invalid_argument);
+  return make_arrow_host_table(std::move(schema), std::move(array));
+}
+
+arrow_host_table arrow_host_table::from_array(ArrowSchema* schema, ArrowArray* array)
+{
+  return make_arrow_host_table(nanoarrow::UniqueSchema{schema}, nanoarrow::UniqueArray{array});
+}
+
+std::pair<ArrowSchema*, ArrowArray*> arrow_host_table::release() &&
+{
+  auto out_schema = std::make_unique<ArrowSchema>();
+  auto out_array  = std::make_unique<ArrowArray>();
+  ArrowSchemaMove(schema.get(), out_schema.get());
+  ArrowArrayMove(&array->array, out_array.get());
+  schema.reset();
+  array.reset();
+  return {out_schema.release(), out_array.release()};
+}
+
+void arrow_host_table::delete_schema(ArrowSchema* schema) noexcept
+{
+  if (schema->release != nullptr) { ArrowSchemaRelease(schema); }
+  delete schema;
+}
+
+void arrow_host_table::delete_array(ArrowArray* array) noexcept
+{
+  if (array->release != nullptr) { ArrowArrayRelease(array); }
+  delete array;
+}
+
+std::size_t table_chunk::from_arrow_host_cost(arrow_host_table const& table)
+{
+  return cudf::experimental::packed_size_from_arrow_host(table.schema.get(), &table.array->array);
+}
+
+table_chunk table_chunk::from_arrow_host(arrow_host_table const& table,
+                                         cuda::stream_ref stream,
+                                         rapidsmpf::MemoryReservation& reservation)
+{
+  RAPIDSMPF_EXPECTS(
+    rapidsmpf::contains(rapidsmpf::Buffer::host_buffer_types, reservation.mem_type()),
+    "a host or pinned host memory reservation is required",
+    std::invalid_argument);
+  auto const size = from_arrow_host_cost(table);
+  auto data       = reservation.br()->make_buffer(size, stream, reservation);
+  std::vector<std::uint8_t> metadata;
+  data->write_access([&](std::byte* ptr, cuda::stream_ref buffer_stream) {
+    // The CPU writes the buffer, so wait for its allocation and any earlier work.
+    buffer_stream.sync();
+    metadata = cudf::experimental::pack_from_arrow_host(
+      table.schema.get(),
+      &table.array->array,
+      std::span<std::uint8_t>{reinterpret_cast<std::uint8_t*>(ptr), size});
+  });
+  return table_chunk(std::make_unique<rapidsmpf::PackedData>(
+    std::make_unique<std::vector<std::uint8_t>>(std::move(metadata)), std::move(data)));
+}
 
 table_chunk::table_chunk(std::unique_ptr<cudf::table> table, cuda::stream_ref stream)
   : table_{std::move(table)}, stream_{stream}, is_spillable_{true}
@@ -308,6 +433,38 @@ table_chunk table_chunk::move(rapidsmpf::MemoryReservation& reservation)
       return pack_into_reservation(src, reservation, /* spill = */ true);
     default: RAPIDSMPF_FAIL("MemoryType: unknown");
   }
+}
+
+arrow_host_table table_chunk::to_arrow_host(std::span<cudf::column_metadata const> metadata,
+                                            rapidsmpf::MemoryReservation& reservation) const
+{
+  if (is_available()) {
+    return {cudf::to_arrow_schema(table_view(), metadata),
+            cudf::to_arrow_host(table_view(), stream_, reservation.br()->device_mr())};
+  }
+  RAPIDSMPF_EXPECTS(packed_data_ != nullptr, "packed data pointer cannot be null");
+  auto const& data = *packed_data_->data;
+  if (rapidsmpf::contains(rapidsmpf::Buffer::host_buffer_types, data.mem_type())) {
+    return packed_host_to_arrow(*packed_data_->metadata, data, metadata);
+  }
+  // Read the packed data back into host memory first, for example from disk.
+  RAPIDSMPF_EXPECTS(
+    rapidsmpf::contains(rapidsmpf::Buffer::host_buffer_types, reservation.mem_type()),
+    "a host or pinned host memory reservation is required",
+    std::invalid_argument);
+  auto* br  = reservation.br();
+  auto host = br->make_buffer(data.size, data.stream(), reservation);
+  rapidsmpf::buffer_copy(br->statistics(), *host, data, data.size);
+  return packed_host_to_arrow(*packed_data_->metadata, *host, metadata);
+}
+
+std::size_t table_chunk::to_arrow_host_cost() const noexcept
+{
+  if (is_available() || packed_data_ == nullptr ||
+      rapidsmpf::contains(rapidsmpf::Buffer::host_buffer_types, packed_data_->data->mem_type())) {
+    return 0;
+  }
+  return packed_data_->data->size;
 }
 
 std::size_t table_chunk::into_packed_data_cost() const noexcept

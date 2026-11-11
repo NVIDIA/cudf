@@ -62,10 +62,18 @@ data_type arrow_to_cudf_type(ArrowSchemaView const* arrow_view)
         default: CUDF_FAIL("Unsupported duration unit in arrow", cudf::data_type_error);
       }
     }
-    case NANOARROW_TYPE_DECIMAL32: return data_type{type_id::DECIMAL32, -arrow_view->decimal_scale};
-    case NANOARROW_TYPE_DECIMAL64: return data_type{type_id::DECIMAL64, -arrow_view->decimal_scale};
-    case NANOARROW_TYPE_DECIMAL128:
-      return data_type{type_id::DECIMAL128, -arrow_view->decimal_scale};
+    case NANOARROW_TYPE_DECIMAL32:
+    case NANOARROW_TYPE_DECIMAL64:
+    case NANOARROW_TYPE_DECIMAL128: {
+      // cudf's scale is the negated Arrow scale
+      CUDF_EXPECTS(arrow_view->decimal_scale != std::numeric_limits<int32_t>::min(),
+                   "Unsupported decimal scale in arrow",
+                   cudf::data_type_error);
+      auto const id = arrow_view->type == NANOARROW_TYPE_DECIMAL32   ? type_id::DECIMAL32
+                      : arrow_view->type == NANOARROW_TYPE_DECIMAL64 ? type_id::DECIMAL64
+                                                                     : type_id::DECIMAL128;
+      return data_type{id, -arrow_view->decimal_scale};
+    }
     default: CUDF_FAIL("Unsupported type_id conversion to cudf", cudf::data_type_error);
   }
 }

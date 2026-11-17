@@ -7,6 +7,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/copy.hpp>
 #include <cudf/detail/interop.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
@@ -38,6 +39,7 @@
 #include <cuda/stream>
 #include <thrust/binary_search.h>
 #include <thrust/for_each.h>
+#include <thrust/gather.h>
 
 #include <nanoarrow/nanoarrow.h>
 #include <nanoarrow/nanoarrow.hpp>
@@ -78,7 +80,7 @@ void enable_hugepage(ArrowBuffer* buffer)
 struct dispatch_to_arrow_host {
   cudf::column_view column;
   cuda::stream_ref stream;
-  rmm::device_async_resource_ref mr;
+  cudf::memory_resources mr;
 
   int populate_validity_bitmap(ArrowBitmap* bitmap) const
   {
@@ -88,8 +90,7 @@ struct dispatch_to_arrow_host {
     enable_hugepage(&bitmap->buffer);
     CUDF_CUDA_TRY(cudf::detail::memcpy_async(
       bitmap->buffer.data,
-      (column.offset() > 0) ? reinterpret_cast<cudf::bitmask_type const*>(
-                                cudf::detail::copy_bitmask(column, stream, mr).data())
+      (column.offset() > 0) ? cudf::detail::copy_bitmask(column, stream, mr).data()
                             : column.null_mask(),
       bitmap->buffer.size_bytes,
       stream));
@@ -136,7 +137,7 @@ struct dispatch_to_arrow_host {
 
 int get_column(cudf::column_view column,
                cuda::stream_ref stream,
-               rmm::device_async_resource_ref mr,
+               cudf::memory_resources mr,
                ArrowArray* out);
 
 template <>
@@ -149,7 +150,7 @@ int dispatch_to_arrow_host::operator()<bool>(ArrowArray* out) const
   auto bitmask = detail::bools_to_mask(column, stream, mr);
   NANOARROW_RETURN_NOT_OK(populate_data_buffer(
     device_span<uint8_t const>(reinterpret_cast<uint8_t const*>(bitmask.first->data()),
-                               bitmask.first->size()),
+                               bitmask.first->size() * sizeof(bitmask_type)),
     ArrowArrayBuffer(tmp.get(), fixed_width_data_buffer_idx)));
 
   ArrowArrayMove(tmp.get(), out);
@@ -237,10 +238,12 @@ int dispatch_to_arrow_host::operator()<cudf::dictionary32>(ArrowArray* out) cons
   nanoarrow::UniqueArray tmp;
 
   auto const dcv          = cudf::dictionary_column_view(column);
-  auto const dict_indices = dcv.is_empty() ? cudf::make_empty_column(cudf::type_id::INT32)->view()
-                                           : dcv.get_indices_annotated();
+  auto const has_children = column.num_children() == 2;
+  auto const dict_indices = has_children ? dcv.get_indices_annotated()
+                                         : cudf::make_empty_column(cudf::type_id::INT32)->view();
   auto const keys =
-    dcv.is_empty() ? cudf::make_empty_column(cudf::type_id::INT64)->view() : dcv.keys();
+    has_children ? (column.is_empty() ? cudf::detail::slice(dcv.keys(), 0, 0, stream) : dcv.keys())
+                 : cudf::make_empty_column(cudf::type_id::INT64)->view();
 
   NANOARROW_RETURN_NOT_OK(
     initialize_array(tmp.get(), id_to_arrow_type(dict_indices.type().id()), column));
@@ -304,7 +307,7 @@ int dispatch_to_arrow_host::operator()<cudf::struct_view>(ArrowArray* out) const
 
 int get_column(cudf::column_view column,
                cuda::stream_ref stream,
-               rmm::device_async_resource_ref mr,
+               cudf::memory_resources mr,
                ArrowArray* out)
 {
   return column.type().id() != type_id::EMPTY
@@ -336,7 +339,7 @@ unique_device_array_t create_device_array(nanoarrow::UniqueArray&& out)
 
 unique_device_array_t to_arrow_host(cudf::table_view const& table,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   nanoarrow::UniqueArray tmp;
   NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(tmp.get(), NANOARROW_TYPE_STRUCT));
@@ -362,7 +365,7 @@ unique_device_array_t to_arrow_host(cudf::table_view const& table,
 
 unique_device_array_t to_arrow_host(cudf::column_view const& col,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   nanoarrow::UniqueArray tmp;
 
@@ -409,13 +412,10 @@ struct strings_to_binary_view {
                    d_str.data(),
                    d_str.data() + NANOARROW_BINARY_VIEW_PREFIX_SIZE,
                    item.ref.prefix);
-      auto const offset = d_offsets[idx];
-      auto const buf_idx =
-        cuda::std::distance(buffer_offsets.data(),
-                            thrust::upper_bound(thrust::seq,
-                                                buffer_offsets.data(),
-                                                (buffer_offsets.data() + buffer_offsets.size()),
-                                                offset));
+      auto const offset  = d_offsets[idx];
+      auto const buf_idx = cuda::std::distance(
+        buffer_offsets.begin(),
+        thrust::upper_bound(thrust::seq, buffer_offsets.begin(), buffer_offsets.end(), offset));
       auto const new_offset = offset - (buf_idx == 0 ? 0 : buffer_offsets[buf_idx - 1]);
       item.ref.buffer_index = buf_idx;
       item.ref.offset       = static_cast<int32_t>(new_offset);
@@ -425,7 +425,7 @@ struct strings_to_binary_view {
 
 unique_device_array_t to_arrow_host_stringview(cudf::strings_column_view const& col,
                                                cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cudf::memory_resources mr)
 {
   nanoarrow::UniqueArray out;
   NANOARROW_THROW_NOT_OK(ArrowArrayInitFromType(out.get(), NANOARROW_TYPE_STRING_VIEW));
@@ -481,7 +481,7 @@ unique_device_array_t to_arrow_host_stringview(cudf::strings_column_view const& 
 
   // using max/2 here ensures no buffer is greater than 2GB
   constexpr int64_t max_size = std::numeric_limits<int32_t>::max() / 2;
-  auto const num_buffers     = cudf::util::div_rounding_up_safe(longer_chars_size, max_size);
+  auto const num_buffers     = cudf::detail::div_rounding_up_safe(longer_chars_size, max_size);
   auto buffer_offsets        = cuda::device_buffer<int64_t>(
     stream, cudf::get_current_device_resource_ref(), num_buffers, cuda::no_init);
   // copy the bytes for the longer strings into Arrow variadic buffers
@@ -498,12 +498,12 @@ unique_device_array_t to_arrow_host_stringview(cudf::strings_column_view const& 
                         d_offsets + longer_strings.size(),
                         bound_itr,
                         bound_itr + num_buffers,
-                        buffer_indices.data());
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                      buffer_indices.data(),
-                      (buffer_indices.data() + buffer_indices.size()),
-                      buffer_offsets.data(),
-                      [d_offsets] __device__(auto idx) { return d_offsets[idx]; });
+                        buffer_indices.begin());
+    thrust::gather(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                   buffer_indices.begin(),
+                   buffer_indices.end(),
+                   d_offsets,
+                   buffer_offsets.begin());
     auto h_offsets = make_std_vector(buffer_offsets, stream);
 
     // build up the variadic buffers needed
@@ -551,7 +551,7 @@ unique_device_array_t to_arrow_host_stringview(cudf::strings_column_view const& 
 
 unique_device_array_t to_arrow_host(cudf::column_view const& col,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::to_arrow_host(col, stream, mr);
@@ -559,7 +559,7 @@ unique_device_array_t to_arrow_host(cudf::column_view const& col,
 
 unique_device_array_t to_arrow_host(cudf::table_view const& table,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::to_arrow_host(table, stream, mr);
@@ -567,7 +567,7 @@ unique_device_array_t to_arrow_host(cudf::table_view const& table,
 
 unique_device_array_t to_arrow_host_stringview(cudf::strings_column_view const& col,
                                                cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::to_arrow_host_stringview(col, stream, mr);

@@ -12,8 +12,12 @@
 
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/functional>
+#include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/utility>
 #include <cuda/stream>
 #include <thrust/binary_search.h>
@@ -103,8 +107,11 @@ int64_t find_next_split(int64_t cur_pos,
  *
  * This function is asynchronous. Call stream.sync() before using the
  * results.
+ *
+ * TODO: Change this to a resizable buffer if/when https://github.com/NVIDIA/cccl/issues/12051
+ * is implemented
  */
-std::pair<rmm::device_uvector<cumulative_page_info>, rmm::device_uvector<int32_t>>
+std::pair<cuda::device_buffer<cumulative_page_info>, cuda::device_buffer<int32_t>>
 adjust_cumulative_sizes(device_span<cumulative_page_info const> c_info,
                         device_span<PageInfo const> pages,
                         cuda::stream_ref stream);
@@ -134,7 +141,7 @@ adjust_cumulative_sizes(device_span<cumulative_page_info const> c_info,
  * expected memory usage (including scratch space)
  *
  */
-std::tuple<rmm::device_uvector<page_span>, size_t, size_t> compute_next_subpass(
+std::tuple<cuda::device_buffer<page_span>, size_t, size_t> compute_next_subpass(
   device_span<cumulative_page_info const> c_info,
   device_span<PageInfo const> pages,
   device_span<ColumnChunkDesc const> chunks,
@@ -192,7 +199,7 @@ decompress_page_data(host_span<ColumnChunkDesc const> chunks,
                      host_span<PageInfo> subpass_pages,
                      host_span<bool const> subpass_page_mask,
                      cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr);
+                     cudf::memory_resources mr);
 
 /**
  * @brief Detect malformed parquet input data
@@ -217,13 +224,13 @@ void detect_malformed_pages(device_span<PageInfo const> pages,
 /**
  * @brief Computes the per-page scratch space required for decompression.
  */
-rmm::device_uvector<size_t> compute_decompression_scratch_sizes(
+cuda::device_buffer<size_t> compute_decompression_scratch_sizes(
   device_span<ColumnChunkDesc const> chunks,
   device_span<PageInfo const> pages,
   cuda::stream_ref stream);
 
 /**
- * @brief Computes the per-page buffer sizes required for string offsets.
+ * @brief Computes the buffer sizes required for string offsets, summed per column.
  *
  * For non-dictionary, non-FLBA string columns, this computes the size needed
  * to store string offsets (uint32_t per value) for each page.
@@ -233,19 +240,19 @@ rmm::device_uvector<size_t> compute_decompression_scratch_sizes(
  * @param skip_rows Starting row for the pass
  * @param num_rows Number of rows to read in the pass
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource to use for allocating the returned device_uvector
- * @returns A vector of size_t values, one for each page, indicating the size needed for string
- * offsets
+ * @param mr Device memory resource to use for allocating the returned device_buffer
+ * @returns For each page, the string offset buffer size in bytes of that page and the earlier
+ * pages in its column
  */
-rmm::device_uvector<size_t> compute_string_offset_sizes(device_span<ColumnChunkDesc const> chunks,
+cuda::device_buffer<size_t> compute_string_offset_sizes(device_span<ColumnChunkDesc const> chunks,
                                                         device_span<PageInfo const> pages,
                                                         size_t skip_rows,
                                                         size_t num_rows,
                                                         cuda::stream_ref stream,
-                                                        rmm::device_async_resource_ref mr);
+                                                        cudf::memory_resources mr);
 
 /**
- * @brief Computes the per-page buffer sizes required for level decode preprocessing.
+ * @brief Computes the buffer sizes required for level decode preprocessing, summed per column.
  *
  * This computes the memory needed to store decoded definition and repetition levels
  * during the preprocessing step. This memory is used by preprocess_levels_kernel().
@@ -256,17 +263,17 @@ rmm::device_uvector<size_t> compute_string_offset_sizes(device_span<ColumnChunkD
  * @param skip_rows Starting row for the pass
  * @param num_rows Number of rows to read in the pass
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource to use for allocating the returned device_uvector
- * @returns A vector of size_t values, one for each page, indicating the size needed for level
- * decode preprocessing
+ * @param mr Device memory resource to use for allocating the returned device_buffer
+ * @returns For each page, the level decode buffer size in bytes of that page and the earlier pages
+ * in its column
  */
-rmm::device_uvector<size_t> compute_level_decode_sizes(device_span<ColumnChunkDesc const> chunks,
+cuda::device_buffer<size_t> compute_level_decode_sizes(device_span<ColumnChunkDesc const> chunks,
                                                        device_span<PageInfo const> pages,
                                                        int level_type_size,
                                                        size_t skip_rows,
                                                        size_t num_rows,
                                                        cuda::stream_ref stream,
-                                                       rmm::device_async_resource_ref mr);
+                                                       cudf::memory_resources mr);
 
 /**
  * @brief Computes the level decode buffer sizes for a single page.
@@ -514,7 +521,7 @@ struct row_size_functor {
   __device__ inline size_t validity_size(size_t num_rows, bool nullable)
   {
     // TODO: Use a util from `null_mask.cuh` instead of this calculation when available
-    return nullable ? cudf::util::div_rounding_up_safe<size_type>(
+    return nullable ? cudf::detail::div_rounding_up_safe<size_type>(
                         num_rows, cudf::detail::size_in_bits<bitmask_type>()) *
                         sizeof(bitmask_type)
                     : 0;

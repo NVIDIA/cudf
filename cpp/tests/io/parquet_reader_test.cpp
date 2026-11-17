@@ -4401,8 +4401,14 @@ TEST_F(ParquetReaderTest, DeltaSkipRowsWithNulls)
   auto const filepath = temp_env->get_temp_filepath("DeltaSkipRowsWithNulls.parquet");
   auto input_metadata = cudf::io::table_input_metadata{tbl};
   for (int i = 12; i <= 27; ++i) {
-    input_metadata.column_metadata[i].set_encoding(
-      i <= 19 ? column_encoding::DELTA_LENGTH_BYTE_ARRAY : column_encoding::DELTA_BYTE_ARRAY);
+    auto const encoding =
+      i <= 19 ? column_encoding::DELTA_LENGTH_BYTE_ARRAY : column_encoding::DELTA_BYTE_ARRAY;
+    // The writer reads the encoding of a list column from its leaf
+    if (tbl.column(i).type().id() == cudf::type_id::LIST) {
+      input_metadata.column_metadata[i].child(1).set_encoding(encoding);
+    } else {
+      input_metadata.column_metadata[i].set_encoding(encoding);
+    }
   }
 
   auto const out_opts =

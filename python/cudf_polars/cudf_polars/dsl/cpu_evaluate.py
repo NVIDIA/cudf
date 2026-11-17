@@ -109,6 +109,44 @@ def _(e: expr.Len) -> pl.Expr:
     return pl.len()
 
 
+@expr_to_polars.register
+def _(e: expr.Ternary) -> pl.Expr:
+    if any(isinstance(c, (expr.Slice, expr.Filter)) for c in e.children):
+        # do_evaluate raises for branches of different lengths, Polars may not.
+        raise NotImplementedError("Ternary with a branch that changes length")
+    when, then, otherwise = (expr_to_polars(c) for c in e.children)
+    return pl.when(when).then(then).otherwise(otherwise)
+
+
+# The Polars expression of each unary function in ``UnaryFunction._OP_MAPPING``,
+# applied after casting the operand to the result type as do_evaluate does.
+UNARY_OPS: dict[str, Callable[[pl.Expr], pl.Expr]] = {
+    "sin": pl.Expr.sin,
+    "cos": pl.Expr.cos,
+    "tan": pl.Expr.tan,
+    "arcsin": pl.Expr.arcsin,
+    "arccos": pl.Expr.arccos,
+    "arctan": pl.Expr.arctan,
+    "sinh": pl.Expr.sinh,
+    "cosh": pl.Expr.cosh,
+    "tanh": pl.Expr.tanh,
+    "arcsinh": pl.Expr.arcsinh,
+    "arccosh": pl.Expr.arccosh,
+    "arctanh": pl.Expr.arctanh,
+    "exp": pl.Expr.exp,
+    "sqrt": pl.Expr.sqrt,
+    "cbrt": pl.Expr.cbrt,
+    "ceil": pl.Expr.ceil,
+    "floor": pl.Expr.floor,
+    "abs": pl.Expr.abs,
+    "bit_invert": operator.invert,
+    "not": operator.invert,
+    "negate": operator.neg,
+    # Not a Polars function, only built by cudf-polars.
+    "rint": lambda e: e.round(0, mode="half_to_even"),
+}
+
+
 # The Polars expression of the binary operators that do_evaluate passes to
 # ``plc.binaryop.binary_operation``.
 BINARY_OPS: dict[plc.binaryop.BinaryOperator, Callable[[pl.Expr, pl.Expr], pl.Expr]] = {
@@ -165,19 +203,48 @@ _BOOLEAN_FUNCTIONS: dict[expr.BooleanFunction.Name, Callable[[pl.Expr], pl.Expr]
     expr.BooleanFunction.Name.Not: pl.Expr.not_,
     expr.BooleanFunction.Name.IsNan: pl.Expr.is_nan,
     expr.BooleanFunction.Name.IsNotNan: pl.Expr.is_not_nan,
+    expr.BooleanFunction.Name.IsFinite: pl.Expr.is_finite,
+    expr.BooleanFunction.Name.IsInfinite: pl.Expr.is_infinite,
+    expr.BooleanFunction.Name.IsDuplicated: pl.Expr.is_duplicated,
+    expr.BooleanFunction.Name.IsUnique: pl.Expr.is_unique,
+    expr.BooleanFunction.Name.IsFirstDistinct: pl.Expr.is_first_distinct,
+    expr.BooleanFunction.Name.IsLastDistinct: pl.Expr.is_last_distinct,
+    expr.BooleanFunction.Name.HasNulls: pl.Expr.has_nulls,
+    expr.BooleanFunction.Name.IsEmpty: lambda value: value.len() == 0,
 }
 
 
 @expr_to_polars.register
 def _(e: expr.BooleanFunction) -> pl.Expr:
     args = [expr_to_polars(c) for c in e.children]
+    Name = expr.BooleanFunction.Name
     if e.name in _BOOLEAN_FUNCTIONS:
         (value,) = args
         return _BOOLEAN_FUNCTIONS[e.name](value)
-    if e.name is expr.BooleanFunction.Name.IsIn:
+    if e.name in (Name.Any, Name.All):
+        ((value,), (ignore_nulls,)) = args, e.options
+        return (
+            value.any(ignore_nulls=ignore_nulls)
+            if e.name is Name.Any
+            else value.all(ignore_nulls=ignore_nulls)
+        )
+    if e.name is Name.AnyHorizontal:  # pragma: no cover; polars plans these as BinOp
+        return pl.any_horizontal(args)
+    if e.name is Name.AllHorizontal:  # pragma: no cover; polars plans these as BinOp
+        return pl.all_horizontal(args)
+    if e.name is Name.IsIn:
         needles, haystack = args
         (nulls_equal,) = e.options
         return needles.is_in(haystack, nulls_equal=nulls_equal)
+    if e.name is Name.IsClose:
+        value, other = args
+        abs_tol, rel_tol, nans_equal = e.options
+        return value.is_close(
+            other, abs_tol=abs_tol, rel_tol=rel_tol, nans_equal=nans_equal
+        )
+    if e.name is Name.IsSorted:
+        # Not an expression in Polars, so it stays on the GPU.
+        raise NotImplementedError("Boolean function IsSorted")
     raise NotImplementedError(f"Boolean function {e.name.name}")
 
 
@@ -226,6 +293,13 @@ def _agg_sum(value: pl.Expr, e: expr.Agg) -> pl.Expr:
     return value.sum()
 
 
+def _agg_product(value: pl.Expr, e: expr.Agg) -> pl.Expr:
+    """Convert a ``product`` aggregation, which is null for an all-null group."""
+    if e.context == ExecutionContext.GROUPBY:
+        return pl.when(value.count() > 0).then(value.product())
+    return value.product()
+
+
 def _agg_count(value: pl.Expr, e: expr.Agg) -> pl.Expr:
     """Convert a ``count`` aggregation, which counts nulls if ``e.options`` is set."""
     return value.len() if e.options else value.count()  # options is include_nulls
@@ -236,15 +310,35 @@ def _agg_n_unique(value: pl.Expr, e: expr.Agg) -> pl.Expr:
     return value.drop_nulls().n_unique() if e.options else value.n_unique()
 
 
+def _agg_std(value: pl.Expr, e: expr.Agg) -> pl.Expr:
+    """Convert a ``std`` aggregation, with the delta degrees of freedom in ``e.options``."""
+    return value.std(ddof=e.options)
+
+
+def _agg_var(value: pl.Expr, e: expr.Agg) -> pl.Expr:
+    """Convert a ``var`` aggregation, with the delta degrees of freedom in ``e.options``."""
+    return value.var(ddof=e.options)
+
+
 _AGGS: dict[str, Callable[[pl.Expr, expr.Agg], pl.Expr]] = {
     "min": functools.partial(_agg_min_max, "min"),
     "max": functools.partial(_agg_min_max, "max"),
     "sum": _agg_sum,
+    "product": _agg_product,
     "count": _agg_count,
     "n_unique": _agg_n_unique,
+    "std": _agg_std,
+    "var": _agg_var,
     "mean": lambda value, _: value.mean(),
+    "median": lambda value, _: value.median(),
     "first": lambda value, _: value.first(),
     "last": lambda value, _: value.last(),
+    # Without options, as in a group by, do_evaluate takes the first value.
+    "item": lambda value, e: (
+        value.first() if e.options is None else value.item(allow_empty=e.options)
+    ),
+    "first_non_null": lambda value, _: value.drop_nulls().first(),
+    "implode": lambda value, _: value.implode(),
 }
 
 
@@ -252,6 +346,14 @@ _AGGS: dict[str, Callable[[pl.Expr, expr.Agg], pl.Expr]] = {
 def _(e: expr.Agg) -> pl.Expr:
     if e.context not in (ExecutionContext.FRAME, ExecutionContext.GROUPBY):
         raise NotImplementedError(f"Aggregation in {e.context.name} context")
+    if e.name == "quantile":
+        child, quantile = e.children
+        assert isinstance(quantile, expr.Literal)
+        return (
+            expr_to_polars(child)
+            .quantile(quantile.value, interpolation=e.options)
+            .cast(e.dtype.polars_type)
+        )
     try:
         func = _AGGS[e.name]
     except KeyError:
@@ -260,6 +362,233 @@ def _(e: expr.Agg) -> pl.Expr:
     # Like libcudf, wrap an integer result that is out of range of e.dtype,
     # such as a grouped Int32 sum.
     return func(expr_to_polars(child), e).cast(e.dtype.polars_type, wrap_numerical=True)
+
+
+def _int_value(e: expr.Expr) -> int:
+    """
+    Return the value of an integer argument of a function.
+
+    Parameters
+    ----------
+    e
+        The argument.
+
+    Returns
+    -------
+    The value of ``e``.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``e`` is not a literal. Polars takes a scalar for these arguments.
+    """
+    if not isinstance(e, expr.Literal):
+        raise NotImplementedError("Non-literal integer argument")
+    return e.value
+
+
+# Functions without options whose single operand maps to the Polars method of
+# the same name.
+_UNARY_NO_OPTIONS = frozenset(
+    {
+        "approx_n_unique",
+        "arg_max",
+        "arg_min",
+        "arg_unique",
+        "drop_nans",
+        "mode",
+        "null_count",
+        "reverse",
+        "unique_counts",
+    }
+)
+
+
+def _unary_function(e: expr.UnaryFunction, children: list[pl.Expr]) -> pl.Expr:
+    """
+    Convert a unary function to a Polars expression.
+
+    Parameters
+    ----------
+    e
+        The unary function.
+    children
+        The Polars expressions of the children of ``e``.
+
+    Returns
+    -------
+    The Polars expression of ``e``.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``e`` has no Polars conversion, or its CPU result would differ from
+        ``do_evaluate``.
+    """
+    name = e.name
+    if name == "mask_nans":
+        return children[0].fill_nan(None)
+    if name == "set_sorted":
+        # Only a hint, the data is unchanged.
+        return children[0]
+    if name == "drop_nulls":
+        return children[0].drop_nulls()
+    if name == "fill_null":
+        value, fill = children
+        return value.fill_null(fill).cast(e.dtype.polars_type)
+    if name in UNARY_OPS:
+        (value,) = children
+        return UNARY_OPS[name](value.cast(e.dtype.polars_type))
+    if name in {"cot", "degrees", "log1p", "radians", "sign"}:
+        (value,) = children
+        return getattr(value.cast(e.dtype.polars_type), name)()
+    if name in _UNARY_NO_OPTIONS:
+        (value,) = children
+        return getattr(value, name)()
+    if name in {"cum_count", "cum_max", "cum_min", "cum_prod", "cum_sum"}:
+        ((value,), (reverse,)) = children, e.options
+        return getattr(value, name)(reverse=reverse)
+    if name == "round":
+        (value,) = children
+        decimals, mode = e.options
+        return value.round(decimals, mode=mode)
+    if name in {"round_sig_figs", "truncate"}:
+        # do_evaluate gives NaN for an infinite value, Polars keeps it.
+        raise NotImplementedError(f"Unary function {name}")
+    if name == "diff":
+        # children: value, n. options: null_behavior.
+        (null_behavior,) = e.options
+        return children[0].diff(_int_value(e.children[1]), null_behavior)
+    if name == "pct_change":
+        # children: value, n.
+        return children[0].pct_change(_int_value(e.children[1]))
+    if name == "shift":
+        # children: value, n.
+        return children[0].shift(_int_value(e.children[1]))
+    if name == "shift_and_fill":
+        # children: value, n, fill_value.
+        return children[0].shift(_int_value(e.children[1]), fill_value=children[2])
+    if name == "extend_constant":
+        # children: value, fill_value, n.
+        value, fill, n = children
+        return value.extend_constant(fill, _int_value(e.children[2]))
+    if name == "gather_every":
+        # options: offset, n, the reverse of the Polars argument order.
+        (value,) = children
+        offset, n = e.options
+        return value.gather_every(n, offset)
+    if name == "unique":
+        if e.dtype != e.children[0].dtype:
+            # The streaming planner gives the result the dtype of its count,
+            # which do_evaluate ignores.
+            raise NotImplementedError("unique with a different result dtype")
+        ((value,), (maintain_order,)) = children, e.options
+        return value.unique(maintain_order=maintain_order)
+    if name == "arg_sort":
+        (value,) = children
+        descending, nulls_last = e.options
+        return value.arg_sort(descending=descending, nulls_last=nulls_last)
+    if name == "argwhere":
+        return pl.arg_where(children[0])
+    if name == "entropy":
+        (value,) = children
+        base, normalize = e.options
+        if not normalize:
+            # do_evaluate differs from Polars for a single value.
+            raise NotImplementedError("entropy without normalization")
+        return value.entropy(base=base, normalize=normalize)
+    if name == "value_counts":
+        (value,) = children
+        sort, parallel, count_name, normalize = e.options
+        return value.value_counts(
+            sort=sort, parallel=parallel, name=count_name, normalize=normalize
+        )
+    if name == "search_sorted":
+        value, needles = children
+        side, descending = e.options
+        return value.search_sorted(needles, side=side, descending=descending)
+    if name == "fill_null_with_strategy":
+        (value,) = children
+        strategy, limit = e.options
+        return value.fill_null(strategy=strategy, limit=limit)
+    if name == "rank":
+        (value,) = children
+        method, descending, seed = e.options
+        return value.rank(method, descending=descending, seed=seed)
+    if name == "top_k":
+        # children: value, k. options: reverse, which makes it bottom_k.
+        ((value, _), (reverse,)) = children, e.options
+        k = _int_value(e.children[1])
+        return value.bottom_k(k) if reverse else value.top_k(k)
+    if name == "top_k_by":
+        # children: value, k, keys. options: a descending flag per key.
+        if not all(c.is_pointwise for c in e.children[2:]):
+            # do_evaluate broadcasts a scalar key, Polars raises.
+            raise NotImplementedError("top_k_by with a non-pointwise key")
+        value, _, *keys = children
+        (descending,) = e.options
+        return value.top_k_by(keys, _int_value(e.children[1]), reverse=descending)
+    if name in {"max_by", "min_by"}:
+        value, key = children
+        return getattr(value, name)(key)
+    if name == "clip":
+        # options: whether a lower and an upper bound follow in children.
+        value, *bounds = children
+        has_min, has_max = e.options
+        it = iter(bounds)
+        lower = next(it) if has_min else None
+        upper = next(it) if has_max else None
+        return value.clip(lower, upper)
+    if name == "coalesce":
+        return pl.coalesce(children).cast(e.dtype.polars_type)
+    if name in {"max_horizontal", "min_horizontal"}:
+        return getattr(pl, name)(children).cast(e.dtype.polars_type)
+    if name in {"mean_horizontal", "sum_horizontal"}:
+        (ignore_nulls,) = e.options
+        return getattr(pl, name)(children, ignore_nulls=ignore_nulls).cast(
+            e.dtype.polars_type
+        )
+    if name == "repeat_by":
+        value, counts = children
+        return value.repeat_by(counts)
+    if name == "index_of":
+        value, needle = children
+        return value.index_of(needle)
+    raise NotImplementedError(f"Unary function {name}")
+
+
+@expr_to_polars.register
+def _(e: expr.UnaryFunction) -> pl.Expr:
+    return _unary_function(e, [expr_to_polars(c) for c in e.children])
+
+
+@expr_to_polars.register
+def _(e: expr.Sort) -> pl.Expr:
+    (child,) = e.children
+    _, nulls_last, descending = e.options
+    # A stable sort is a valid result for an unstable one.
+    return expr_to_polars(child).sort(descending=descending, nulls_last=nulls_last)
+
+
+@expr_to_polars.register
+def _(e: expr.SortBy) -> pl.Expr:
+    value, *by = (expr_to_polars(c) for c in e.children)
+    _, nulls_last, descending = e.options
+    return value.sort_by(
+        by, descending=descending, nulls_last=nulls_last, maintain_order=True
+    )
+
+
+@expr_to_polars.register
+def _(e: expr.Filter) -> pl.Expr:
+    values, mask = (expr_to_polars(c) for c in e.children)
+    return values.filter(mask)
+
+
+@expr_to_polars.register
+def _(e: expr.Slice) -> pl.Expr:
+    (child,) = e.children
+    return expr_to_polars(child).slice(e.offset, e.length)
 
 
 def _named(exprs: tuple[expr.NamedExpr, ...]) -> list[pl.Expr]:
@@ -387,6 +716,21 @@ def _(node: ir.Distinct) -> Callable[..., pl.LazyFrame]:
 def _(node: ir.Slice) -> Callable[..., pl.LazyFrame]:
     offset, length = node.offset, node.length
     return lambda df: df.slice(offset, length)
+
+
+@_ir_to_cpu_polars.register
+def _(node: ir.HConcat) -> Callable[..., pl.LazyFrame]:
+    if node.should_broadcast:
+        raise NotImplementedError("HConcat with broadcasting")
+    # A non-strict concatenation extends shorter frames with nulls.
+    how: Literal["horizontal", "horizontal_extend"] = (
+        "horizontal" if node.strict else "horizontal_extend"
+    )
+
+    def apply(*dfs: pl.LazyFrame) -> pl.LazyFrame:
+        return pl.concat(dfs, how=how)
+
+    return apply
 
 
 def _convert_colrefs_to_column_exprs(

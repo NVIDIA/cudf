@@ -643,9 +643,8 @@ class GroupedWindow(Expr):
                 )
             res_col = result.columns()[0]
             if res_col.type() != ne.value.dtype.plc_type:
-                result = plc.Table(
-                    [plc.unary.cast(res_col, ne.value.dtype.plc_type, stream=df.stream)]
-                )
+                column = Column(res_col, dtype=DataType(pl.Int64()))
+                result = plc.Table([column.astype(ne.value.dtype, df.stream).obj])
             result_tables.append(result)
         return (
             [ne.name for ne in cum_named],

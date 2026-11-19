@@ -22,6 +22,7 @@
 #include <algorithm>
 #include <cstdint>
 #include <limits>
+#include <span>
 #include <string>
 #include <vector>
 
@@ -72,8 +73,9 @@ void expect_fused_for_round_trip(cudf::table_view const& input,
 {
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
-  auto expected     = cudf::contiguous_split(input, splits, stream, mr);
-  auto packed       = cudf::detail::contiguous_split_fused_for(input, splits, stream, mr);
+  auto expected =
+    cudf::contiguous_split(input, std::span<cudf::size_type const>{splits}, stream, mr);
+  auto packed = cudf::detail::contiguous_split_fused_for(input, splits, stream, mr);
 
   ASSERT_EQ(expected.size(), packed.size());
   for (std::size_t i = 0; i < packed.size(); ++i) {
@@ -219,7 +221,7 @@ TEST_F(FusedForSplitTest, RawSegmentsReserveWireSpaceOncePerTile)
   auto descriptors  = copy_descriptors_to_host(packed, stream);
 
   ASSERT_GT(descriptors.size(), 1);
-  auto expected_wire_size = cudf::util::round_up_safe(
+  auto expected_wire_size = cudf::detail::round_up_safe(
     descriptors.size() * sizeof(cudf::detail::fused_for_segment), expected_wire_alignment);
   for (auto const& segment : descriptors) {
     EXPECT_EQ(segment.logical_width, sizeof(std::uint8_t));
@@ -227,7 +229,7 @@ TEST_F(FusedForSplitTest, RawSegmentsReserveWireSpaceOncePerTile)
     auto const segment_bytes = static_cast<std::size_t>(segment.element_count);
     ASSERT_LE(segment.wire_offset, packed.wire_data->size());
     EXPECT_LE(segment_bytes, packed.wire_data->size() - segment.wire_offset);
-    expected_wire_size += cudf::util::round_up_safe(segment_bytes, expected_wire_alignment);
+    expected_wire_size += cudf::detail::round_up_safe(segment_bytes, expected_wire_alignment);
   }
   EXPECT_EQ(packed.wire_data->size(), expected_wire_size);
 
@@ -418,8 +420,10 @@ TEST_F(FusedForSplitTest, PreservesMetadataOnlyZeroColumnTable)
   cudf::table_view input{std::vector<cudf::column_view>{}, 7};
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
-  auto expected     = cudf::contiguous_split(input, {3}, stream, mr);
-  auto packed       = cudf::detail::contiguous_split_fused_for(input, {3}, stream, mr);
+  std::vector<cudf::size_type> const splits{3};
+  auto expected =
+    cudf::contiguous_split(input, std::span<cudf::size_type const>{splits}, stream, mr);
+  auto packed = cudf::detail::contiguous_split_fused_for(input, splits, stream, mr);
 
   ASSERT_EQ(packed.size(), 2);
   for (std::size_t i = 0; i < packed.size(); ++i) {

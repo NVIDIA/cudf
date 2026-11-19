@@ -454,7 +454,7 @@ __device__ std::size_t reserve_wire_bytes(std::uint64_t* offsets,
                                           int partition_index,
                                           std::size_t bytes)
 {
-  auto const aligned_bytes = cudf::util::round_up_safe(bytes, wire_alignment);
+  auto const aligned_bytes = cudf::detail::round_up_safe(bytes, wire_alignment);
   return atomicAdd(reinterpret_cast<unsigned long long*>(offsets + partition_index),
                    static_cast<unsigned long long>(aligned_bytes));
 }
@@ -543,8 +543,8 @@ __device__ tile_encoding select_tile_encoding(T minimum, T maximum)
 __device__ std::size_t encoded_size(std::size_t count, tile_encoding encoding)
 {
   if (encoding.is_bitpacked()) {
-    return cudf::util::div_rounding_up_safe(count * static_cast<std::size_t>(encoding.width),
-                                            bits_per_byte);
+    return cudf::detail::div_rounding_up_safe(count * static_cast<std::size_t>(encoding.width),
+                                              bits_per_byte);
   }
   return count * static_cast<std::size_t>(encoding.width);
 }
@@ -605,7 +605,7 @@ __device__ void write_bitpacked_offsets(
   using unsigned_type   = cuda::std::make_unsigned_t<T>;
   auto* const output    = reinterpret_cast<std::uint32_t*>(destination);
   auto const total_bits = count * static_cast<std::size_t>(width);
-  auto const word_count = cudf::util::div_rounding_up_safe(total_bits, packing_word_bits);
+  auto const word_count = cudf::detail::div_rounding_up_safe(total_bits, packing_word_bits);
 
   for (std::size_t word = threadIdx.x; word < word_count; word += blockDim.x) {
     auto const first_bit   = word * packing_word_bits;
@@ -882,7 +882,7 @@ __device__ std::size_t segment_wire_size(detail::fused_for_segment const& segmen
 {
   auto const count = static_cast<std::size_t>(segment.element_count);
   auto const width = static_cast<std::size_t>(segment.wire_width);
-  return segment.is_bitpacked() ? cudf::util::div_rounding_up_safe(count * width, bits_per_byte)
+  return segment.is_bitpacked() ? cudf::detail::div_rounding_up_safe(count * width, bits_per_byte)
                                 : count * width;
 }
 
@@ -3227,7 +3227,8 @@ std::unique_ptr<chunk_iteration_state> compute_tile_batches(int num_bufs,
                                                             cuda::stream_ref stream,
                                                             rmm::device_async_resource_ref temp_mr)
 {
-  rmm::device_uvector<cuda::std::pair<std::size_t, std::size_t>> batches(num_bufs, stream, temp_mr);
+  cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>> batches(
+    stream, temp_mr, num_bufs, cuda::no_init);
   thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
                     d_dst_buf_info,
                     d_dst_buf_info + num_bufs,
@@ -3238,7 +3239,7 @@ std::unique_ptr<chunk_iteration_state> compute_tile_batches(int num_bufs,
                         auto const bytes =
                           buf.num_elements * static_cast<std::size_t>(buf.element_size);
                         if (bytes == 0) { return {1, 0}; }
-                        return {util::div_rounding_up_safe(bytes, tile_bytes), tile_bytes};
+                        return {cudf::detail::div_rounding_up_safe(bytes, tile_bytes), tile_bytes};
                       }));
 
   return chunk_iteration_state::create(
@@ -3260,7 +3261,7 @@ segment_counts count_segments(host_span<dst_buf_info const> destinations,
       auto const bytes =
         destination.num_elements * static_cast<std::size_t>(destination.element_size);
       auto const count =
-        bytes == 0 ? std::size_t{1} : util::div_rounding_up_safe(bytes, tile_bytes);
+        bytes == 0 ? std::size_t{1} : cudf::detail::div_rounding_up_safe(bytes, tile_bytes);
       CUDF_EXPECTS(
         count <= std::numeric_limits<std::size_t>::max() - result.per_partition[partition],
         "fused FOR segment count overflow");
@@ -3300,7 +3301,7 @@ wire_storage allocate_wire_storage(std::vector<std::size_t> const& counts,
     CUDF_EXPECTS(
       segment_count <= std::numeric_limits<std::size_t>::max() / sizeof(detail::fused_for_segment),
       "fused FOR descriptor size overflow");
-    auto const descriptor_size = util::round_up_safe(
+    auto const descriptor_size = cudf::detail::round_up_safe(
       segment_count * sizeof(detail::fused_for_segment), fused_for_impl::wire_alignment);
     auto const logical_size = logical_sizes[partition];
     CUDF_EXPECTS(descriptor_size <= std::numeric_limits<std::size_t>::max() - logical_size,
@@ -3539,8 +3540,8 @@ packed_columns decode_fused_for(fused_for_packed_columns&& input,
   CUDF_EXPECTS(
     input.segment_count <= std::numeric_limits<std::size_t>::max() / sizeof(fused_for_segment),
     "fused FOR descriptor size overflow");
-  auto const descriptor_size = util::round_up_safe(input.segment_count * sizeof(fused_for_segment),
-                                                   fused_for_impl::wire_alignment);
+  auto const descriptor_size = cudf::detail::round_up_safe(
+    input.segment_count * sizeof(fused_for_segment), fused_for_impl::wire_alignment);
   CUDF_EXPECTS(descriptor_size <= wire_size, "fused FOR descriptors exceed the wire buffer");
   CUDF_EXPECTS(input.segment_count != 0 || (input.logical_data_size == 0 && wire_size == 0),
                "non-empty fused FOR output has no segments");

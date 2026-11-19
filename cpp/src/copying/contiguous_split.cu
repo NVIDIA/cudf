@@ -1902,6 +1902,79 @@ struct size_of_helper {
 };
 
 /**
+ * @brief Returns the rows of its root column that a source buffer copies for the partition of
+ * table rows `[begin, end)`, before the offsets of any parent columns are applied.
+ *
+ * @param src_info The source buffer
+ * @param root_column_offset Offset of the outermost column whose rows the partition selects
+ * @param begin First table row of the partition
+ * @param end One past the last table row of the partition
+ * @return The first row and one past the last row
+ */
+CUDF_HOST_DEVICE cuda::std::pair<int64_t, int64_t> root_rows(src_buf_info const& src_info,
+                                                             int64_t root_column_offset,
+                                                             int64_t begin,
+                                                             int64_t end)
+{
+  // buffers under a dictionary's keys child are copied in full for every partition.
+  auto const full_copy = src_info.full_copy_row_count >= 0;
+  return {(full_copy ? 0 : begin) + root_column_offset,
+          (full_copy ? src_info.full_copy_row_count : end) + root_column_offset};
+}
+
+/**
+ * @brief Describes the destination buffer that copies rows `[row_start, row_end)` of a source
+ * buffer, whose parent offsets, if any, are already applied to the rows.
+ *
+ * The destination offset is left at 0.
+ *
+ * @param src_info The source buffer
+ * @param row_start First row to copy
+ * @param row_end One past the last row to copy
+ * @param value_shift Amount to subtract from each copied offset, 0 unless `src_info` holds offsets
+ * @param src_buf_index Index of the source buffer
+ * @param split_index Index of the partition
+ * @return The destination buffer information
+ */
+CUDF_HOST_DEVICE dst_buf_info make_dst_buf_info(src_buf_info const& src_info,
+                                                int64_t row_start,
+                                                int64_t row_end,
+                                                int64_t value_shift,
+                                                int src_buf_index,
+                                                int split_index)
+{
+  // final element indices and row count
+  auto const src_element_index = src_info.is_validity ? row_start / 32 : row_start;
+  std::size_t const num_rows   = row_end - row_start;
+  // if I am a validity column, we may need to shift bits
+  int const bit_shift = src_info.is_validity ? row_start % 32 : 0;
+  // # of rows isn't necessarily the same as # of elements to be copied.
+  auto const num_elements = [&]() {
+    if (src_info.is_offsets && num_rows > 0) {
+      return num_rows + 1;
+    } else if (src_info.is_validity) {
+      return (num_rows + 31) / 32;
+    }
+    return num_rows;
+  }();
+  int const element_size  = cudf::type_dispatcher(data_type{src_info.type}, size_of_helper{});
+  std::size_t const bytes = num_elements * static_cast<std::size_t>(element_size);
+
+  return dst_buf_info{cuda::round_up(bytes, split_align),
+                      num_elements,
+                      element_size,
+                      num_rows,
+                      src_element_index,
+                      0,
+                      value_shift,
+                      bit_shift,
+                      src_info.is_validity ? 1 : 0,
+                      src_info.is_offsets,
+                      src_buf_index,
+                      split_index};
+}
+
+/**
  * @brief Functor for returning the number of batches an input buffer is being
  * subdivided into during the repartitioning step.
  *
@@ -2215,11 +2288,8 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
         parent_offsets_index       = d_src_buf_info[parent_offsets_index].parent_offsets_index;
       }
       // make sure to include the -column- offset on the root column in our calculation.
-      // buffers under a dictionary's keys child are copied in full for every partition.
-      auto const full_copy = src_info.full_copy_row_count >= 0;
-      int64_t row_start    = (full_copy ? 0 : d_indices[split_index]) + root_column_offset;
-      int64_t row_end = (full_copy ? src_info.full_copy_row_count : d_indices[split_index + 1]) +
-                        root_column_offset;
+      auto [row_start, row_end] =
+        root_rows(src_info, root_column_offset, d_indices[split_index], d_indices[split_index + 1]);
       while (stack_size > 0) {
         stack_size--;
         auto& d_info = d_src_buf_info[offset_stack[stack_size]];
@@ -2231,37 +2301,10 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
         }
       }
 
-      // final element indices and row count
-      auto const src_element_index = src_info.is_validity ? row_start / 32 : row_start;
-      std::size_t const num_rows   = row_end - row_start;
       // if I am an offsets column, all my values need to be shifted
       auto const value_shift = !src_info.is_offsets ? 0 : src_info.offsets[row_start];
-      // if I am a validity column, we may need to shift bits
-      int const bit_shift = src_info.is_validity ? row_start % 32 : 0;
-      // # of rows isn't necessarily the same as # of elements to be copied.
-      auto const num_elements = [&]() {
-        if (src_info.is_offsets && num_rows > 0) {
-          return num_rows + 1;
-        } else if (src_info.is_validity) {
-          return (num_rows + 31) / 32;
-        }
-        return num_rows;
-      }();
-      int const element_size  = cudf::type_dispatcher(data_type{src_info.type}, size_of_helper{});
-      std::size_t const bytes = num_elements * static_cast<std::size_t>(element_size);
-
-      return dst_buf_info{cuda::round_up(bytes, split_align),
-                          num_elements,
-                          element_size,
-                          num_rows,
-                          src_element_index,
-                          0,
-                          value_shift,
-                          bit_shift,
-                          src_info.is_validity ? 1 : 0,
-                          src_info.is_offsets,
-                          src_buf_index,
-                          split_index};
+      return make_dst_buf_info(
+        src_info, row_start, row_end, value_shift, src_buf_index, split_index);
     }));
 
   // compute total size of each partition

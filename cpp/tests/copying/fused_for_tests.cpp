@@ -292,6 +292,37 @@ TEST_F(FusedForSplitTest, DecodeReleasesWireBuffer)
   expect_packed_equivalent(expected, decoded, stream);
 }
 
+TEST_F(FusedForSplitTest, SplitTakesTemporariesFromTemporaryResource)
+{
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  constexpr cudf::size_type rows = 16'384;
+  std::vector<std::int64_t> values(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    values[i] = 7'000'000 + (i % 1'024);
+  }
+
+  cudf::test::fixed_width_column_wrapper<std::int64_t> column(values.begin(), values.end());
+  cudf::table_view input{{column}};
+  rmm::mr::statistics_resource_adaptor output_mr(mr);
+  rmm::mr::statistics_resource_adaptor temp_mr(mr);
+  std::vector<cudf::size_type> const splits{rows / 2};
+  auto packed = cudf::detail::contiguous_split_fused_for(
+    input, splits, stream, cudf::memory_resources{output_mr, temp_mr});
+  ASSERT_EQ(packed.size(), 2);
+
+  // The wire buffers are the only allocations from the output resource that are still live.
+  std::size_t wire_capacity = 0;
+  for (auto const& partition : packed) {
+    wire_capacity += partition.wire_data->capacity();
+  }
+  EXPECT_EQ(static_cast<std::size_t>(output_mr.get_bytes_counter().value), wire_capacity);
+  // The temporaries came from the temporary resource and were all released.
+  EXPECT_GT(temp_mr.get_bytes_counter().total, 0);
+  EXPECT_EQ(temp_mr.get_bytes_counter().value, 0);
+}
+
 TEST_F(FusedForSplitTest, RoundTripsNullableSliceAcrossPartitions)
 {
   constexpr cudf::size_type rows = 25'000;

@@ -3449,12 +3449,11 @@ std::vector<fused_for_packed_columns> finish_results(
 
 }  // namespace fused_for
 
-std::vector<fused_for_packed_columns> contiguous_split_fused_for(
-  table_view const& input,
-  std::vector<size_type> const& splits,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  fused_for_options const& options)
+std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view const& input,
+                                                                 std::span<size_type const> splits,
+                                                                 cuda::stream_ref stream,
+                                                                 cudf::memory_resources mr,
+                                                                 fused_for_options const& options)
 {
   CUDF_FUNC_RANGE();
 
@@ -3469,7 +3468,7 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(
   }
 
   auto const num_partitions = splits.size() + 1;
-  auto temp_mr              = mr;
+  auto const temp_mr        = mr.get_temporary_mr();
   size_type num_src_bufs;
   std::size_t num_bufs;
   std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> partition_info;
@@ -3493,8 +3492,8 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(
                "fused FOR host and device segment counts disagree");
 
   auto source_infos = fused_for::make_source_infos(input, num_src_bufs, stream, temp_mr);
-  auto storage =
-    fused_for::allocate_wire_storage(counts.per_partition, partition_info->h_buf_sizes, stream, mr);
+  auto storage      = fused_for::allocate_wire_storage(
+    counts.per_partition, partition_info->h_buf_sizes, stream, mr.get_output_mr());
   auto pointers = setup_src_and_dst_pointers(
     input, num_partitions, num_src_bufs, storage.buffers, stream, temp_mr);
   auto wire_offsets = detail::make_device_uvector_async(storage.initial_offsets, stream, temp_mr);
@@ -3517,20 +3516,23 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(
 
 fused_for_packed_columns pack_fused_for(table_view const& input,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr,
+                                        cudf::memory_resources mr,
                                         fused_for_options const& options)
 {
   auto result = contiguous_split_fused_for(input, {}, stream, mr, options);
   if (result.empty()) {
     return fused_for_packed_columns{
-      std::make_unique<std::vector<std::uint8_t>>(), std::make_unique<rmm::device_buffer>(), {}, 0};
+      std::make_unique<std::vector<std::uint8_t>>(),
+      std::make_unique<rmm::device_buffer>(0, stream, mr.get_output_mr()),
+      {},
+      0};
   }
   return std::move(result.front());
 }
 
 packed_columns decode_fused_for(fused_for_packed_columns&& input,
                                 cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(input.metadata != nullptr, "fused FOR metadata is null");
@@ -3546,7 +3548,8 @@ packed_columns decode_fused_for(fused_for_packed_columns&& input,
   CUDF_EXPECTS(input.segment_count != 0 || (input.logical_data_size == 0 && wire_size == 0),
                "non-empty fused FOR output has no segments");
 
-  auto output = std::make_unique<rmm::device_buffer>(input.logical_data_size, stream, mr);
+  auto output =
+    std::make_unique<rmm::device_buffer>(input.logical_data_size, stream, mr.get_output_mr());
 
   // The caller guarantees that the wire payload is ready on `stream`. Take
   // ownership so the wire buffer is released on `stream` after the

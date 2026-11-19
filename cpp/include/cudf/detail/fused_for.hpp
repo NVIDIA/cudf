@@ -18,6 +18,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <span>
 #include <vector>
 
 namespace cudf::detail {
@@ -105,15 +106,15 @@ struct fused_for_options {
  * @param input Input table
  * @param splits Row indices at which to split `input`
  * @param stream CUDA stream used for all work
- * @param mr Device memory resource for returned packed allocations
+ * @param mr Device memory resources for the returned packed allocations and temporaries
  * @param options Tile size and physical layout
  * @return One compressed wire payload per partition
  */
 CUDF_EXPORT std::vector<fused_for_packed_columns> contiguous_split_fused_for(
   table_view const& input,
-  std::vector<size_type> const& splits,
+  std::span<size_type const> splits,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
+  cudf::memory_resources mr,
   fused_for_options const& options = {});
 
 /**
@@ -121,13 +122,13 @@ CUDF_EXPORT std::vector<fused_for_packed_columns> contiguous_split_fused_for(
  *
  * @param input Input table
  * @param stream CUDA stream used for all work
- * @param mr Device memory resource for the returned packed allocation
+ * @param mr Device memory resources for the returned packed allocation and temporaries
  * @param options Tile size and physical layout
  * @return One compressed wire payload
  */
 CUDF_EXPORT fused_for_packed_columns pack_fused_for(table_view const& input,
                                                     cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr,
+                                                    cudf::memory_resources mr,
                                                     fused_for_options const& options = {});
 
 /**
@@ -142,11 +143,11 @@ CUDF_EXPORT fused_for_packed_columns pack_fused_for(table_view const& input,
  * `pack_fused_for`, whose wire buffer must be ready on `stream`. The payload
  * is consumed and its wire buffer is released on `stream` after the decode.
  * @param stream CUDA stream used for all work
- * @param mr Device memory resource for the reconstructed packed allocation
+ * @param mr Device memory resources for the reconstructed packed allocation
  * @return Ordinary packed columns containing the reconstructed values
  */
 CUDF_EXPORT packed_columns decode_fused_for(fused_for_packed_columns&& input,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr);
+                                            cudf::memory_resources mr);
 
 }  // namespace cudf::detail

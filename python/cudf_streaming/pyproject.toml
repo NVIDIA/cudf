@@ -59,7 +59,7 @@ select = [
 ]
 
 # PyPI hard limit is 1GiB, but try to keep these as small as possible
-max_allowed_size_compressed = '75M'
+max_allowed_size_compressed = '2M'
 
 [tool.pytest.ini_options]
 addopts = "--tb=native --strict-config --strict-markers"
@@ -75,7 +75,7 @@ requires-python = ">=3.12"
 dependencies-file = "../../dependencies.yaml"
 matrix-entry = "cuda_suffixed=true;use_cuda_wheels=true"
 requires = [
-    "cmake>=4.0",
+    "cmake>=4.0,<4.5",
     "cython>=3.2.2,<3.3.0a0",
     "libcudf-streaming==26.12.*,>=0.0.0a0",
     "librapidsmpf==26.12.*,>=0.0.0a0",

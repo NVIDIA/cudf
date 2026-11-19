@@ -6,6 +6,7 @@
 #include <cudf/contiguous_split.hpp>
 #include <cudf/detail/contiguous_split.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/stream>
 
@@ -280,12 +281,17 @@ table_view unpack(std::span<uint8_t const> metadata, uint8_t const* gpu_data)
  */
 packed_columns pack(cudf::table_view const& input,
                     cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr)
+                    cudf::memory_resources mr)
 {
   // do a contiguous_split with no splits to get the memory for the table
   // arranged as we want it
   auto contig_split_result = cudf::detail::contiguous_split(input, {}, stream, mr);
-  return contig_split_result.empty() ? packed_columns{} : std::move(contig_split_result[0].data);
+  if (contig_split_result.empty()) {
+    // Empty buffers still need a valid stream when consumers adopt their storage.
+    return packed_columns{std::make_unique<std::vector<uint8_t>>(),
+                          std::make_unique<rmm::device_buffer>(0, stream, mr.get_output_mr())};
+  }
+  return std::move(contig_split_result[0].data);
 }
 
 std::vector<uint8_t> pack_metadata(table_view const& table,
@@ -395,10 +401,6 @@ size_type packed_metadata_view::column_view::num_rows() const { return _size; }
 
 size_type packed_metadata_view::column_view::null_count() const { return _null_count; }
 
-int64_t packed_metadata_view::column_view::data_offset() const { return _data_offset; }
-
-int64_t packed_metadata_view::column_view::null_mask_offset() const { return _null_mask_offset; }
-
 size_type packed_metadata_view::column_view::num_children() const { return _num_children; }
 
 packed_metadata_view::column_view packed_metadata_view::column_view::child(size_type i) const
@@ -429,6 +431,10 @@ packed_metadata_view::packed_metadata_view(std::span<uint8_t const> buffer)
   // Walk the top-level columns once to validate two things: every top-level column's size agrees
   // with the recorded row count and the column tree exactly fills the buffer.
   auto const* ptr = entries;
+  auto const num_entries =
+    (buffer.size() - sizeof(detail::serialized_table_header)) / sizeof(detail::serialized_column);
+  CUDF_EXPECTS(std::cmp_less_equal(_num_columns, num_entries),
+               "packed metadata header has more columns than column entries");
   _column_offsets.reserve(_num_columns);
   for (size_type i = 0; i < _num_columns; ++i) {
     auto const entry = detail::read_entry(ptr, end);
@@ -455,7 +461,7 @@ packed_metadata_view::column_view packed_metadata_view::column(size_type i) cons
  */
 packed_columns pack(cudf::table_view const& input,
                     cuda::stream_ref stream,
-                    rmm::device_async_resource_ref mr)
+                    cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::pack(input, stream, mr);

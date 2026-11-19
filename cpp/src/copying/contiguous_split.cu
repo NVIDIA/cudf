@@ -4,6 +4,7 @@
  */
 
 #include "io/comp/compression.hpp"
+#include "io/comp/decompression.hpp"
 #include "io/comp/nvcomp_adapter.hpp"
 
 #include <cudf/column/column_device_view.cuh>
@@ -18,6 +19,7 @@
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/assert.cuh>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
@@ -26,6 +28,7 @@
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/lists/lists_column_view.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/bit.hpp>
@@ -37,6 +40,7 @@
 #include <cub/thread/thread_operators.cuh>
 #include <cuda/bit>
 #include <cuda/buffer>
+#include <cuda/cmath>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/functional>
@@ -53,13 +57,16 @@
 #include <thrust/transform.h>
 
 #include <algorithm>
+#include <concepts>
 #include <cstddef>
 #include <cstring>
 #include <functional>
 #include <limits>
+#include <map>
 #include <numeric>
 #include <optional>
 #include <ranges>
+#include <span>
 #include <stdexcept>
 #include <tuple>
 #include <type_traits>
@@ -162,6 +169,7 @@ struct compression_region_layout {
   cudf::experimental::pack_region_kind kind;
   std::vector<size_type> column_path;  ///< See `pack_region_info::column_path`
   uint8_t const* direct_source;
+  dst_buf_info copy;  ///< Copies the region from its source columns into the payload layout
 };
 
 /**
@@ -171,7 +179,7 @@ struct pack_window {
   std::size_t first_item;      ///< Index of the first copy batch or compression block
   std::size_t end_item;        ///< One past the index of the last item
   std::size_t payload_offset;  ///< Payload offset of the window's first byte
-  std::size_t bytes;           ///< Payload bytes the window spans
+  std::size_t bytes;           ///< Staging bytes; for copy windows, also the payload bytes spanned
 };
 
 /**
@@ -1514,19 +1522,12 @@ std::pair<src_buf_info*, size_type> setup_source_buf_info(InputIter begin,
  *                     This is a pointer reference because it is updated by this function as the
  *                     columns's validity and data buffers are visited
  * @param mb A metadata_builder instance to update with the column's packed metadata
- * @param use_src_null_count True for the chunked_pack case where current_info has invalid null
- *                           count information. The null count should be taken
- *                           from `src` because this case is restricted to a single partition
- *                           (no splits)
  * @returns a std::tuple containing:
  *          column size, data offset, bitmask offset, and null count
  */
 template <typename BufInfo>
 std::tuple<std::size_t, int64_t, int64_t, size_type> build_output_column_metadata(
-  column_view const& src,
-  BufInfo& current_info,
-  detail::metadata_builder& mb,
-  bool use_src_null_count)
+  column_view const& src, BufInfo& current_info, detail::metadata_builder& mb)
 {
   auto [bitmask_offset, null_count] = [&]() {
     if (src.nullable()) {
@@ -1537,13 +1538,8 @@ std::tuple<std::size_t, int64_t, int64_t, size_type> build_output_column_metadat
           ? -1  // this means that the bitmask buffer pointer should be nullptr
           : static_cast<int64_t>(current_info->dst_offset);
 
-      // use_src_null_count is used for the chunked contig split case, where we have
-      // no splits: the null_count is just the source column's null_count
-      size_type const null_count = use_src_null_count
-                                     ? src.null_count()
-                                     : (current_info->num_elements == 0
-                                          ? 0
-                                          : (current_info->num_rows - current_info->valid_count));
+      size_type const null_count =
+        current_info->num_elements == 0 ? 0 : (current_info->num_rows - current_info->valid_count);
 
       ++current_info;
       return std::pair(bitmask_offset, null_count);
@@ -1610,7 +1606,7 @@ BufInfo build_output_columns(InputIter begin,
   auto current_info = info_begin;
   std::transform(begin, end, out_begin, [&current_info, base_ptr, &mb](column_view const& src) {
     auto [col_size, data_offset, bitmask_offset, null_count] =
-      build_output_column_metadata<BufInfo>(src, current_info, mb, false);
+      build_output_column_metadata<BufInfo>(src, current_info, mb);
 
     auto const bitmask_ptr =
       base_ptr != nullptr && bitmask_offset != -1
@@ -1664,19 +1660,82 @@ template <typename InputIter, typename BufInfo>
 BufInfo populate_metadata(InputIter begin,
                           InputIter end,
                           BufInfo info_begin,
-                          detail::metadata_builder& mb,
-                          bool use_src_null_count = true)
+                          detail::metadata_builder& mb)
 {
   auto current_info = info_begin;
-  std::for_each(begin, end, [&current_info, &mb, use_src_null_count](column_view const& src) {
-    build_output_column_metadata<BufInfo>(src, current_info, mb, use_src_null_count);
+  std::for_each(begin, end, [&current_info, &mb](column_view const& src) {
+    build_output_column_metadata<BufInfo>(src, current_info, mb);
 
     // children
-    current_info =
-      populate_metadata(src.child_begin(), src.child_end(), current_info, mb, use_src_null_count);
+    current_info = populate_metadata(src.child_begin(), src.child_end(), current_info, mb);
   });
 
   return current_info;
+}
+
+/**
+ * @brief Validity buffers to recount, batched by bit offset and row count.
+ */
+struct recount_batch {
+  std::vector<bitmask_type const*> masks;
+  std::vector<dst_buf_info*> infos;
+};
+// Keyed by {bit_shift, num_rows}: where the copied rows start in the first mask word, and how many.
+using recount_batches = std::map<std::pair<int, size_type>, recount_batch>;
+
+/**
+ * @brief Set valid counts of a single-partition copy, visiting buffers in `populate_metadata`
+ * order.
+ *
+ * A column's null count describes its own rows, which differ from the copied rows for a child of
+ * a sliced parent. Such buffers are added to `recounts`; the others take the column's null count.
+ */
+template <typename InputIter>
+dst_buf_info* collect_valid_counts(InputIter begin,
+                                   InputIter end,
+                                   dst_buf_info* current_info,
+                                   recount_batches& recounts)
+{
+  std::for_each(begin, end, [&](column_view const& src) {
+    if (src.nullable()) {
+      auto const row_start =
+        current_info->src_element_index * detail::size_in_bits<bitmask_type>() +
+        current_info->bit_shift;
+      if (std::cmp_equal(row_start, src.offset()) &&
+          std::cmp_equal(current_info->num_rows, src.size())) {
+        current_info->valid_count = src.size() - src.null_count();
+      } else if (current_info->num_elements > 0) {
+        auto& batch =
+          recounts[{current_info->bit_shift, static_cast<size_type>(current_info->num_rows)}];
+        batch.masks.push_back(src.null_mask() + current_info->src_element_index);
+        batch.infos.push_back(current_info);
+      }
+      ++current_info;
+    }
+    ++current_info;
+    current_info = collect_valid_counts(src.child_begin(), src.child_end(), current_info, recounts);
+  });
+  return current_info;
+}
+
+/**
+ * @brief Set the valid count of every validity buffer of a single-partition copy of `input`.
+ */
+void resolve_valid_counts(cudf::table_view const& input,
+                          std::span<dst_buf_info> buf_info,
+                          cuda::stream_ref stream,
+                          rmm::device_async_resource_ref temp_mr)
+{
+  recount_batches batches;
+  collect_valid_counts(input.begin(), input.end(), buf_info.data(), batches);
+  for (auto const& [range, batch] : batches) {
+    auto const [bit_shift, num_rows] = range;
+    auto const null_counts           = cudf::batch_null_count(
+      batch.masks, bit_shift, bit_shift + num_rows, stream, {temp_mr, temp_mr});
+    for (std::size_t i = 0; i < batch.infos.size(); ++i) {
+      batch.infos[i]->valid_count = num_rows - null_counts[i];
+    }
+  }
 }
 
 /**
@@ -1758,7 +1817,7 @@ struct size_of_helper {
  * structs) return 0.
  */
 struct num_batches_func {
-  cuda::std::pair<std::size_t, std::size_t> const* const batches;
+  cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>>::const_iterator const batches;
   __device__ std::size_t operator()(size_type i) const { return cuda::std::get<0>(batches[i]); }
 };
 
@@ -1767,14 +1826,14 @@ struct num_batches_func {
  */
 struct batch_byte_size_function {
   size_type const num_batches;
-  dst_buf_info const* const infos;
+  cuda::device_buffer<dst_buf_info>::const_iterator const infos;
   __device__ std::size_t operator()(size_type i) const
   {
     if (i == num_batches) { return 0; }
     auto const& buf = *(infos + i);
     std::size_t const bytes =
       static_cast<std::size_t>(buf.num_elements) * static_cast<std::size_t>(buf.element_size);
-    return util::round_up_unsafe(bytes, split_align);
+    return cuda::round_up(bytes, split_align);
   }
 };
 
@@ -1782,7 +1841,7 @@ struct batch_byte_size_function {
  * @brief Get the input buffer index given the output buffer index.
  */
 struct out_to_in_index_function {
-  size_type const* const batch_offsets;
+  cuda::device_buffer<size_type>::const_iterator batch_offsets;
   int const num_bufs;
   __device__ int operator()(size_type i) const
   {
@@ -1796,14 +1855,15 @@ struct out_to_in_index_function {
 // packed block of memory 1: split indices and src_buf_info structs
 struct packed_split_indices_and_src_buf_info {
   packed_split_indices_and_src_buf_info(cudf::table_view const& input,
-                                        std::vector<size_type> const& splits,
+                                        std::span<size_type const> splits,
                                         std::size_t num_partitions,
                                         cudf::size_type num_src_bufs,
                                         cuda::stream_ref stream,
                                         rmm::device_async_resource_ref temp_mr)
-    : indices_size(cudf::util::round_up_safe((num_partitions + 1) * sizeof(int64_t), split_align)),
+    : indices_size(
+        cudf::detail::round_up_safe((num_partitions + 1) * sizeof(int64_t), split_align)),
       src_buf_info_size(
-        cudf::util::round_up_safe(num_src_bufs * sizeof(src_buf_info), split_align)),
+        cudf::detail::round_up_safe(num_src_bufs * sizeof(src_buf_info), split_align)),
       // host-side
       h_indices_and_source_info{
         detail::make_host_vector<uint8_t>(indices_size + src_buf_info_size, stream)},
@@ -1864,8 +1924,9 @@ struct packed_partition_buf_size_and_dst_buf_info {
                                              cuda::stream_ref stream,
                                              rmm::device_async_resource_ref temp_mr)
     : stream(stream),
-      buf_sizes_size{cudf::util::round_up_safe(num_partitions * sizeof(std::size_t), split_align)},
-      dst_buf_info_size{cudf::util::round_up_safe(num_bufs * sizeof(dst_buf_info), split_align)},
+      buf_sizes_size{
+        cudf::detail::round_up_safe(num_partitions * sizeof(std::size_t), split_align)},
+      dst_buf_info_size{cudf::detail::round_up_safe(num_bufs * sizeof(dst_buf_info), split_align)},
       // host-side
       h_buf_sizes_and_dst_info{
         detail::make_host_vector<uint8_t>(buf_sizes_size + dst_buf_info_size, stream)},
@@ -1875,7 +1936,7 @@ struct packed_partition_buf_size_and_dst_buf_info {
         num_bufs,
         h_buf_sizes_and_dst_info.get_allocator().is_device_accessible()},
       // device-side
-      d_buf_sizes_and_dst_info(h_buf_sizes_and_dst_info.size(), stream, temp_mr),
+      d_buf_sizes_and_dst_info(stream, temp_mr, h_buf_sizes_and_dst_info.size(), cuda::no_init),
       d_buf_sizes{reinterpret_cast<std::size_t*>(d_buf_sizes_and_dst_info.data())},
       // destination buffer info
       d_dst_buf_info{
@@ -1899,7 +1960,7 @@ struct packed_partition_buf_size_and_dst_buf_info {
   std::size_t* const h_buf_sizes;
   host_span<dst_buf_info> const h_dst_buf_info;
 
-  rmm::device_uvector<uint8_t> d_buf_sizes_and_dst_info;
+  cuda::device_buffer<uint8_t> d_buf_sizes_and_dst_info;
   std::size_t* const d_buf_sizes;
   device_span<dst_buf_info> const d_dst_buf_info;
 };
@@ -1914,8 +1975,8 @@ struct packed_src_and_dst_pointers {
                               cuda::stream_ref stream,
                               rmm::device_async_resource_ref temp_mr)
     : stream(stream),
-      src_bufs_size{cudf::util::round_up_safe(num_src_bufs * sizeof(uint8_t*), split_align)},
-      dst_bufs_size{cudf::util::round_up_safe(num_partitions * sizeof(uint8_t*), split_align)},
+      src_bufs_size{cudf::detail::round_up_safe(num_src_bufs * sizeof(uint8_t*), split_align)},
+      dst_bufs_size{cudf::detail::round_up_safe(num_partitions * sizeof(uint8_t*), split_align)},
       // host-side
       h_src_and_dst_buffers{
         detail::make_host_vector<uint8_t>(src_bufs_size + dst_bufs_size, stream)},
@@ -2006,7 +2067,7 @@ std::unique_ptr<packed_src_and_dst_pointers> setup_src_and_dst_pointers(
  */
 std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
   cudf::table_view const& input,
-  std::vector<size_type> const& splits,
+  std::span<size_type const> splits,
   std::size_t num_partitions,
   cudf::size_type num_src_bufs,
   std::size_t num_bufs,
@@ -2097,7 +2158,7 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
       int const element_size  = cudf::type_dispatcher(data_type{src_info.type}, size_of_helper{});
       std::size_t const bytes = num_elements * static_cast<std::size_t>(element_size);
 
-      return dst_buf_info{util::round_up_unsafe(bytes, split_align),
+      return dst_buf_info{cuda::round_up(bytes, split_align),
                           num_elements,
                           element_size,
                           num_rows,
@@ -2170,7 +2231,7 @@ std::unique_ptr<packed_partition_buf_size_and_dst_buf_info> compute_splits(
  */
 std::tuple<size_type, std::size_t, std::unique_ptr<packed_partition_buf_size_and_dst_buf_info>>
 compute_num_bufs_and_splits(cudf::table_view const& input,
-                            std::vector<size_type> const& splits,
+                            std::span<size_type const> splits,
                             cuda::stream_ref stream,
                             rmm::device_async_resource_ref temp_mr)
 {
@@ -2199,8 +2260,8 @@ compute_num_bufs_and_splits(cudf::table_view const& input,
  * and what are the sizes (in bytes) of each iteration.
  */
 struct chunk_iteration_state {
-  chunk_iteration_state(rmm::device_uvector<dst_buf_info> _d_batched_dst_buf_info,
-                        rmm::device_uvector<size_type> _d_batch_offsets,
+  chunk_iteration_state(cuda::device_buffer<dst_buf_info> _d_batched_dst_buf_info,
+                        cuda::device_buffer<size_type> _d_batch_offsets,
                         std::vector<std::size_t>&& _h_num_buffs_per_iteration,
                         std::vector<std::size_t>&& _h_size_of_buffs_per_iteration,
                         std::size_t total_size)
@@ -2216,7 +2277,7 @@ struct chunk_iteration_state {
   }
 
   static std::unique_ptr<chunk_iteration_state> create(
-    rmm::device_uvector<cuda::std::pair<std::size_t, std::size_t>> const& batches,
+    cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>> const& batches,
     int num_bufs,
     dst_buf_info* d_orig_dst_buf_info,
     std::size_t const* const h_buf_sizes,
@@ -2262,8 +2323,8 @@ struct chunk_iteration_state {
    */
   bool has_more_copies() const { return current_iteration < num_iterations; }
 
-  rmm::device_uvector<dst_buf_info> d_batched_dst_buf_info;  ///< dst_buf_info per 1MB batch
-  rmm::device_uvector<size_type> const d_batch_offsets;  ///< Offset within a batch per dst_buf_info
+  cuda::device_buffer<dst_buf_info> d_batched_dst_buf_info;  ///< dst_buf_info per 1MB batch
+  cuda::device_buffer<size_type> const d_batch_offsets;  ///< Offset within a batch per dst_buf_info
   std::size_t const total_size;                          ///< The aggregate size of all iterations
   int const num_iterations;                              ///< The total number of iterations
   int current_iteration;  ///< Marks the current iteration being worked on
@@ -2276,7 +2337,7 @@ struct chunk_iteration_state {
 };
 
 std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
-  rmm::device_uvector<cuda::std::pair<std::size_t, std::size_t>> const& batches,
+  cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>> const& batches,
   int num_bufs,
   dst_buf_info* d_orig_dst_buf_info,
   std::size_t const* const h_buf_sizes,
@@ -2285,7 +2346,7 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
   cuda::stream_ref stream,
   rmm::device_async_resource_ref temp_mr)
 {
-  rmm::device_uvector<size_type> d_batch_offsets(num_bufs + 1, stream, temp_mr);
+  cuda::device_buffer<size_type> d_batch_offsets(stream, temp_mr, num_bufs + 1, cuda::no_init);
 
   auto const buf_count_iter = cudf::detail::make_counting_transform_iterator(
     0,
@@ -2310,7 +2371,8 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
   auto const iter = cuda::counting_iterator<cudf::size_type>{0};
 
   // load up the batches as d_dst_buf_info
-  rmm::device_uvector<dst_buf_info> d_batched_dst_buf_info(num_batches, stream, temp_mr);
+  cuda::device_buffer<dst_buf_info> d_batched_dst_buf_info(
+    stream, temp_mr, num_batches, cuda::no_init);
 
   thrust::for_each(
     rmm::exec_policy_nosync(stream, temp_mr),
@@ -2365,7 +2427,7 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
   if (user_buffer_size != 0) {
     // copy the batch offsets back to host
     auto const h_offsets = [&] {
-      rmm::device_uvector<std::size_t> offsets(num_batches + 1, stream, temp_mr);
+      cuda::device_buffer<std::size_t> offsets(stream, temp_mr, num_batches + 1, cuda::no_init);
       auto const batch_byte_size_iter = cudf::detail::make_counting_transform_iterator(
         0, batch_byte_size_function{num_batches, d_batched_dst_buf_info.begin()});
 
@@ -2422,7 +2484,7 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
     // apply changed offset
     {
       auto d_accum_size_per_iteration =
-        cudf::detail::make_device_uvector_async(accum_size_per_iteration, stream, temp_mr);
+        cudf::detail::make_device_buffer_async(accum_size_per_iteration, stream, temp_mr);
 
       // we want to update the offset of batches for every iteration, except the first one (because
       // offsets in the first iteration are all 0 based)
@@ -2498,7 +2560,8 @@ std::unique_ptr<chunk_iteration_state> compute_batches(int num_bufs,
   // so we will take the actual set of outgoing source/destination buffers and further partition
   // them into much smaller batches in order to drive up the number of blocks and overall
   // occupancy.
-  rmm::device_uvector<cuda::std::pair<std::size_t, std::size_t>> batches(num_bufs, stream, temp_mr);
+  cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>> batches(
+    stream, temp_mr, num_bufs, cuda::no_init);
   thrust::transform(
     rmm::exec_policy_nosync(stream, temp_mr),
     d_dst_buf_info,
@@ -2516,7 +2579,7 @@ std::unique_ptr<chunk_iteration_state> compute_batches(int num_bufs,
 
         // The number of batches we want to subdivide this buffer into
         std::size_t const num_batches = cuda::std::max(
-          std::size_t{1}, util::round_up_unsafe(bytes, desired_batch_size) / desired_batch_size);
+          std::size_t{1}, cuda::round_up(bytes, desired_batch_size) / desired_batch_size);
 
         // NOTE: leaving batch size as a separate parameter for future tuning
         // possibilities, even though in the current implementation it will be a
@@ -2569,10 +2632,10 @@ void copy_data(int num_batches_to_copy,
  * special handling has to happen in the calling code.
  *
  * @param input table_view of source table to be split
- * @param splits the splits specified by the user, or an empty vector if no splits
+ * @param splits the splits specified by the user, or an empty span if no splits
  * @returns true if the input is empty, false otherwise
  */
-bool check_inputs(cudf::table_view const& input, std::vector<size_type> const& splits)
+bool check_inputs(cudf::table_view const& input, std::span<size_type const> splits)
 {
   auto const num_rows = input.num_rows();
   if (input.num_columns() == 0 && num_rows == 0) { return true; }
@@ -2623,7 +2686,7 @@ struct contiguous_split_state {
   }
 
   contiguous_split_state(cudf::table_view const& input,
-                         std::vector<size_type> const& splits,
+                         std::span<size_type const> splits,
                          cuda::stream_ref stream,
                          std::optional<rmm::device_async_resource_ref> mr,
                          rmm::device_async_resource_ref temp_mr)
@@ -2678,11 +2741,12 @@ struct contiguous_split_state {
           : nullptr;
       regions.emplace_back(destination_info.dst_offset,
                            destination_info.buf_size,
-                           direct_source != nullptr ? source_bytes : destination_info.buf_size,
+                           source_bytes,
                            source.type,
                            region_kind(source),
                            paths[destination_info.src_buf_index],
-                           direct_source);
+                           direct_source,
+                           destination_info);
     }
     std::ranges::sort(regions, {}, &compression_region_layout::uncompressed_offset);
     return regions;
@@ -2790,7 +2854,7 @@ struct contiguous_split_state {
     std::size_t end = 0;
     for (std::size_t i = 0; i < batches.size(); ++i) {
       auto const bytes =
-        util::round_up_safe(batches[i].num_elements * batches[i].element_size, split_align);
+        cudf::detail::round_up_safe(batches[i].num_elements * batches[i].element_size, split_align);
       if (bytes == 0) { continue; }
       auto const begin = batches[i].dst_offset;
       CUDF_EXPECTS(begin >= end, "Copy batches are not ordered by destination offset");
@@ -2806,14 +2870,8 @@ struct contiguous_split_state {
     return windows;
   }
 
-  [[nodiscard]] std::vector<dst_buf_info> copy_batches() const
-  {
-    if (is_empty || input.num_columns() == 0) { return {}; }
-    return cudf::detail::make_std_vector(chunk_iter_state->d_batched_dst_buf_info, stream);
-  }
-
   /**
-   * @brief Run a subset of `copy_batches()` whose destination offsets are relative to `buffer`.
+   * @brief Run copies of this table's buffers whose destination offsets are relative to `buffer`.
    */
   void copy_batches_into(device_span<dst_buf_info> batches, uint8_t* buffer)
   {
@@ -2861,18 +2919,20 @@ struct contiguous_split_state {
       return std::move(empty_packed_tables.data.metadata);
     }
 
-    auto& h_dst_buf_info  = partition_buf_size_and_dst_buf_info->h_dst_buf_info;
-    auto cur_dst_buf_info = h_dst_buf_info.data();
+    // The copy descriptors keep their valid count flags; null counts are resolved on a copy.
+    auto const& h_dst_buf_info = partition_buf_size_and_dst_buf_info->h_dst_buf_info;
+    std::vector<dst_buf_info> buf_info(h_dst_buf_info.begin(), h_dst_buf_info.end());
+    resolve_valid_counts(input, buf_info, stream, temp_mr);
     detail::metadata_builder mb{input.num_columns(), std::nullopt};
 
-    populate_metadata(input.begin(), input.end(), cur_dst_buf_info, mb);
+    populate_metadata(input.begin(), input.end(), buf_info.data(), mb);
 
     return std::make_unique<std::vector<uint8_t>>(std::move(mb.build()));
   }
 
  private:
   contiguous_split_state(cudf::table_view const& input,
-                         std::vector<size_type> const& splits,
+                         std::span<size_type const> splits,
                          std::size_t user_buffer_size,
                          cuda::stream_ref stream,
                          std::optional<rmm::device_async_resource_ref> mr,
@@ -2942,12 +3002,13 @@ struct contiguous_split_state {
         partition_row_counts.begin(),
         partition_row_counts.end(),
         std::back_inserter(result),
-        [](size_type partition_rows) {
+        [stream = stream,
+         mr     = mr.value_or(cudf::get_current_device_resource_ref())](size_type partition_rows) {
           auto partition = cudf::table_view{std::vector<column_view>{}, partition_rows};
           return packed_table{partition,
                               packed_columns{std::make_unique<std::vector<uint8_t>>(
                                                cudf::pack_metadata(partition, nullptr, 0)),
-                                             std::make_unique<rmm::device_buffer>()}};
+                                             std::make_unique<rmm::device_buffer>(0, stream, mr)}};
         });
       return result;
     }
@@ -3001,15 +3062,17 @@ struct contiguous_split_state {
     std::vector<packed_table> result;
     result.reserve(num_partitions);
     auto const iter = cuda::counting_iterator<std::size_t>{0};
-    std::transform(iter,
-                   iter + num_partitions,
-                   std::back_inserter(result),
-                   [&empty_inputs](int partition_index) {
-                     return packed_table{empty_inputs,
-                                         packed_columns{std::make_unique<std::vector<uint8_t>>(
-                                                          pack_metadata(empty_inputs, nullptr, 0)),
-                                                        std::make_unique<rmm::device_buffer>()}};
-                   });
+    std::transform(
+      iter,
+      iter + num_partitions,
+      std::back_inserter(result),
+      [&empty_inputs, stream = stream, mr = mr.value_or(cudf::get_current_device_resource_ref())](
+        int partition_index) {
+        return packed_table{empty_inputs,
+                            packed_columns{std::make_unique<std::vector<uint8_t>>(
+                                             pack_metadata(empty_inputs, nullptr, 0)),
+                                           std::make_unique<rmm::device_buffer>(0, stream, mr)}};
+      });
 
     return result;
   }
@@ -3371,7 +3434,7 @@ std::vector<fused_for_packed_columns> finish_results(
   auto current_info = partition_info.h_dst_buf_info.data();
   for (std::size_t partition = 0; partition < num_partitions; ++partition) {
     detail::metadata_builder builder{input.num_columns(), std::nullopt};
-    current_info = populate_metadata(input.begin(), input.end(), current_info, builder, false);
+    current_info = populate_metadata(input.begin(), input.end(), current_info, builder);
 
     auto const wire_size = static_cast<std::size_t>(host_wire_offsets[partition]);
     CUDF_EXPECTS(wire_size <= storage.buffers[partition].size(),
@@ -3509,28 +3572,43 @@ packed_columns decode_fused_for(fused_for_packed_columns&& input,
 }
 
 std::vector<packed_table> contiguous_split(cudf::table_view const& input,
-                                           std::vector<size_type> const& splits,
+                                           std::span<size_type const> splits,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
-  // `temp_mr` is the same as `mr` for contiguous_split as it allocates all
-  // of its memory from the default memory resource in cuDF
-  auto temp_mr = mr;
-  auto state   = contiguous_split_state(input, splits, stream, mr, temp_mr);
+  // contiguous_split allocates its temporaries from the output resource, as it did before
+  // `cudf::memory_resources`; using `mr.get_temporary_mr()` is left to a follow-up.
+  auto temp_mr = mr.get_output_mr();
+  auto state   = contiguous_split_state(input, splits, stream, mr.get_output_mr(), temp_mr);
   return state.contiguous_split();
 }
 
 };  // namespace detail
 
 std::vector<packed_table> contiguous_split(cudf::table_view const& input,
-                                           std::vector<size_type> const& splits,
+                                           std::span<size_type const> splits,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::contiguous_split(input, splits, stream, mr);
 }
 
+std::vector<packed_table> contiguous_split(cudf::table_view const& input,
+                                           std::vector<size_type> const& splits,
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
+{
+  return cudf::contiguous_split(input, std::span<size_type const>{splits}, stream, mr);
+}
+std::vector<packed_table> contiguous_split(cudf::table_view const& input,
+                                           std::initializer_list<size_type> splits,
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
+{
+  return cudf::contiguous_split(
+    input, std::span<size_type const>{splits.begin(), splits.size()}, stream, mr);
+}
 chunked_pack::chunked_pack(cudf::table_view const& input,
                            std::size_t user_buffer_size,
                            cuda::stream_ref stream,
@@ -3648,6 +3726,19 @@ using io::detail::codec_status;
   return attributes.type;
 }
 
+/// Runs `work`, synchronizing `stream` before an exception frees host data its copies still read.
+template <std::invocable Work>
+decltype(auto) sync_on_throw(cuda::stream_ref stream, Work&& work)
+{
+  try {
+    return work();
+  } catch (...) {
+    // The pending exception takes precedence over a synchronization error.
+    std::ignore = cudaStreamSynchronize(stream.get());
+    throw;
+  }
+}
+
 /**
  * @brief A contiguous range of blocks processed by a single batched codec call.
  *
@@ -3692,7 +3783,8 @@ struct block_batch {
 
 void copy_blocks(device_span<device_span<uint8_t const> const> inputs,
                  device_span<device_span<uint8_t> const> outputs,
-                 cuda::stream_ref stream)
+                 cuda::stream_ref stream,
+                 cudf::memory_resources mr)
 {
   if (inputs.empty()) { return; }
   auto const sources = cuda::make_transform_iterator(
@@ -3707,7 +3799,49 @@ void copy_blocks(device_span<device_span<uint8_t const> const> inputs,
     inputs.begin(),
     cuda::proclaim_return_type<std::size_t>(
       [] __device__(device_span<uint8_t const> span) { return span.size(); }));
-  cudf::detail::batched_memcpy_async(sources, destinations, sizes, inputs.size(), stream);
+  cudf::detail::batched_memcpy_async(sources, destinations, sizes, inputs.size(), stream, mr);
+}
+
+/// CUB temporary storage that `batched_memcpy_async` allocates to copy `num_buffers` buffers.
+[[nodiscard]] std::size_t batched_copy_temp_bytes(std::size_t num_buffers, cuda::stream_ref stream)
+{
+  std::size_t temp_bytes = 0;
+  CUDF_CUDA_TRY(cub::DeviceMemcpy::Batched(nullptr,
+                                           temp_bytes,
+                                           static_cast<uint8_t const**>(nullptr),
+                                           static_cast<uint8_t**>(nullptr),
+                                           static_cast<std::size_t*>(nullptr),
+                                           num_buffers,
+                                           stream.get()));
+  return temp_bytes;
+}
+
+struct buffer_copy {
+  uint8_t const* source;
+  uint8_t* destination;
+  std::size_t size;
+};
+
+/// Copies every buffer with one kernel, where per-buffer memcpy calls cost microseconds each.
+void copy_buffers(host_span<buffer_copy const> copies,
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
+{
+  if (copies.empty()) { return; }
+  // The upload reads `copies` in stream order, and callers free it once this returns.
+  auto const d_copies = cudf::detail::make_device_buffer(copies, stream, mr.get_temporary_mr());
+  auto const sources  = cuda::make_transform_iterator(
+    d_copies.begin(), cuda::proclaim_return_type<uint8_t const*>([] __device__(buffer_copy copy) {
+      return copy.source;
+    }));
+  auto const destinations = cuda::make_transform_iterator(
+    d_copies.begin(), cuda::proclaim_return_type<uint8_t*>([] __device__(buffer_copy copy) {
+      return copy.destination;
+    }));
+  auto const sizes = cuda::make_transform_iterator(
+    d_copies.begin(),
+    cuda::proclaim_return_type<std::size_t>([] __device__(buffer_copy copy) { return copy.size; }));
+  cudf::detail::batched_memcpy_async(sources, destinations, sizes, copies.size(), stream, mr);
 }
 
 void compress_batch(block_batch const& batch,
@@ -3733,7 +3867,7 @@ void decompress_batch(pack_compression codec,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
-  if (codec == pack_compression::none) { return copy_blocks(inputs, outputs, stream); }
+  if (codec == pack_compression::none) { return copy_blocks(inputs, outputs, stream, mr); }
   io::detail::decompress(
     to_io_compression(codec), inputs, outputs, results, max_block_bytes, total_bytes, stream, mr);
 }
@@ -3750,8 +3884,7 @@ struct decompression_task {
 };
 
 // A compressed payload starts with one uint64_t per block: the compressed size, or the raw size
-// with raw_block_flag set for a block stored uncompressed. Zero marks a block that failed to
-// compress.
+// with raw_block_flag set for a block stored uncompressed.
 constexpr uint64_t raw_block_flag             = uint64_t{1} << 63;
 constexpr std::size_t max_raw_block_bytes     = 1024 * 1024;
 constexpr std::size_t compression_block_bytes = 64 * 1024;
@@ -3759,6 +3892,10 @@ constexpr std::size_t compression_block_bytes = 64 * 1024;
 constexpr std::size_t automatic_min_region_bytes = 4 * 1024;
 // `automatic` stores a block raw unless compressing it saves at least this many bytes.
 constexpr std::size_t automatic_min_savings_bytes = 256;
+// Block descriptors, results and sort storage that codec calls allocate beyond the codec's
+// reported scratch, per block and once per call.
+constexpr std::size_t codec_scratch_bytes_per_block = 256;
+constexpr std::size_t codec_scratch_bytes_per_call  = 64 * 1024;
 
 // Leads with a version, like legacy packed metadata, so the first field identifies the format.
 struct compression_metadata_header {
@@ -3782,13 +3919,17 @@ struct compression_metadata_entry {
   uint32_t reserved;
 };
 
+// Both are written with memcpy, so padding would copy uninitialized bytes into the metadata.
+static_assert(std::has_unique_object_representations_v<compression_metadata_header>);
+static_assert(std::has_unique_object_representations_v<compression_metadata_entry>);
+
 // Shares the version sequence of legacy packed metadata and must not collide with it.
 constexpr int32_t compression_metadata_version = 3;
 static_assert(compression_metadata_version > cudf::detail::packed_metadata_version);
 
 struct prepared_compression_region {
   compression_region_layout layout;
-  uint8_t const* source;
+  uint8_t const* source;  ///< Null for a staged region
   pack_compression compression;
   type_id cascaded_type;
   bool allow_uncompressed_fallback;
@@ -3799,15 +3940,45 @@ struct prepared_compression_region {
 };
 
 struct block_descriptor {
-  uint8_t const* input;
+  uint8_t const* input;  ///< Null for a block staged into its window before compression
   std::size_t input_bytes;
   std::size_t output_bytes;  ///< Worst-case output size; equals `input_bytes` for raw blocks
   std::size_t region;
   bool is_raw;
   std::size_t window_offset = 0;  ///< Offset of the slot within its window's staging buffer
+  std::size_t staged_offset = 0;  ///< Offset of the staged input within the window
+
+  /// The block's input, given its window's staging buffer.
+  [[nodiscard]] __host__ __device__ uint8_t const* input_in(uint8_t const* window) const
+  {
+    return input != nullptr ? input : window + staged_offset;
+  }
 };
 
+/// The copy of block `block_index` of a staged region, which is split like the copy batches.
+[[nodiscard]] dst_buf_info staging_copy(dst_buf_info const& region_copy,
+                                        std::size_t block_index,
+                                        std::size_t block_bytes,
+                                        std::size_t dst_offset)
+{
+  auto copy                     = region_copy;
+  auto const elements_per_block = block_bytes / copy.element_size;
+  auto const rows_per_block     = copy.valid_count > 0
+                                    ? elements_per_block * detail::size_in_bits<bitmask_type>()
+                                    : elements_per_block;
+  copy.num_elements =
+    std::min(elements_per_block, region_copy.num_elements - block_index * elements_per_block);
+  copy.num_rows          = (block_index + 1) * rows_per_block > region_copy.num_rows
+                             ? region_copy.num_rows - block_index * rows_per_block
+                             : rows_per_block;
+  copy.src_element_index = region_copy.src_element_index + block_index * elements_per_block;
+  copy.dst_offset        = dst_offset;
+  copy.valid_count       = 0;  // Keeps the copy kernel from counting bits that nothing reads
+  return copy;
+}
+
 template <typename T>
+  requires std::is_trivially_copyable_v<T>
 void append_bytes(std::vector<uint8_t>& output, std::span<T const> values)
 {
   auto const begin = reinterpret_cast<uint8_t const*>(values.data());
@@ -3815,6 +3986,7 @@ void append_bytes(std::vector<uint8_t>& output, std::span<T const> values)
 }
 
 template <typename T>
+  requires std::is_trivially_copyable_v<T>
 [[nodiscard]] T read_bytes(std::span<uint8_t const> input, std::size_t offset)
 {
   CUDF_EXPECTS(offset <= input.size() && sizeof(T) <= input.size() - offset,
@@ -3903,11 +4075,13 @@ struct compression_metadata {
 
 /// Supplies the packed column buffers that materialization allocates.
 struct buffer_source {
-  /// Returns the allocation size of the buffer at `offset`, which must hold `required_bytes`.
+  /// Returns the size of the buffer at `offset`, which must hold `required_bytes` of column data.
   std::function<std::size_t(int64_t offset, std::size_t required_bytes, bool is_validity)> size;
   /// Schedules filling `destination` with the buffer at `offset`.
   std::function<void(int64_t offset, device_span<uint8_t> destination)> fill;
 };
+
+using detail::packed_metadata_access;
 
 std::unique_ptr<column> allocate_materialized_column(
   packed_metadata_view::column_view const& metadata,
@@ -3916,25 +4090,33 @@ std::unique_ptr<column> allocate_materialized_column(
   cudf::memory_resources mr)
 {
   auto null_mask = cudf::detail::create_null_mask(0, mask_state::UNALLOCATED, stream, mr);
-  if (auto const offset = metadata.null_mask_offset(); offset != -1) {
+  if (auto const offset = packed_metadata_access::null_mask_offset(metadata); offset != -1) {
     auto const bytes =
-      source.size(offset, bitmask_allocation_size_bytes(metadata.num_rows()), true);
-    auto const env = cuda::std::execution::prop{cuda::allocation_alignment, alignof(bitmask_type)};
-    null_mask =
-      cuda::device_buffer<std::byte>(stream, mr.get_output_mr(), bytes, cuda::no_init, env);
+      source.size(offset, num_bitmask_words(metadata.num_rows()) * sizeof(bitmask_type), true);
+    null_mask = cuda::device_buffer<bitmask_type>(
+      stream,
+      mr.get_output_mr(),
+      cudf::detail::div_rounding_up_safe(
+        std::max(bytes, bitmask_allocation_size_bytes(metadata.num_rows())), sizeof(bitmask_type)),
+      cuda::no_init);
     source.fill(offset, {reinterpret_cast<uint8_t*>(null_mask.data()), bytes});
   } else {
     CUDF_EXPECTS(metadata.null_count() == 0, "Packed column with nulls has no validity buffer");
   }
 
+  auto const data_offset = packed_metadata_access::data_offset(metadata);
+  // Empty chars start where the offsets do, so they must not be filled from the offsets.
+  auto const has_chars = metadata.type().id() != type_id::STRING ||
+                         (metadata.num_children() > 0 &&
+                          data_offset != packed_metadata_access::data_offset(metadata.child(0)));
   rmm::device_buffer data;
-  if (auto const offset = metadata.data_offset(); offset != -1) {
+  if (data_offset != -1 && has_chars) {
     auto const required_bytes = is_fixed_width(metadata.type())
                                   ? metadata.num_rows() * size_of(metadata.type())
                                   : std::size_t{0};
-    auto const bytes          = source.size(offset, required_bytes, false);
+    auto const bytes          = source.size(data_offset, required_bytes, false);
     data                      = rmm::device_buffer(bytes, stream, mr.get_output_mr());
-    source.fill(offset, {static_cast<uint8_t*>(data.data()), bytes});
+    source.fill(data_offset, {static_cast<uint8_t*>(data.data()), bytes});
   }
 
   std::vector<std::unique_ptr<column>> children;
@@ -3957,7 +4139,8 @@ std::unique_ptr<column> allocate_materialized_column(
 void collect_buffer_offsets(packed_metadata_view::column_view const& metadata,
                             std::vector<int64_t>& offsets)
 {
-  for (auto const offset : {metadata.null_mask_offset(), metadata.data_offset()}) {
+  for (auto const offset : {packed_metadata_access::null_mask_offset(metadata),
+                            packed_metadata_access::data_offset(metadata)}) {
     if (offset != -1) { offsets.push_back(offset); }
   }
   for (size_type i = 0; i < metadata.num_children(); ++i) {
@@ -3984,14 +4167,17 @@ void append_packed_buffers(packed_metadata_view::column_view const& column,
     };
   auto const rows = static_cast<std::size_t>(column.num_rows());
   auto const type = column.type();
-  add(column.null_mask_offset(),
+  add(packed_metadata_access::null_mask_offset(column),
       pack_region_kind::validity,
       type_id::INT32,
-      cudf::util::div_rounding_up_safe(rows, std::size_t{32}) * sizeof(bitmask_type));
+      cudf::detail::div_rounding_up_safe(rows, std::size_t{32}) * sizeof(bitmask_type));
   if (type.id() == type_id::STRING) {
-    add(column.data_offset(), pack_region_kind::string_characters, type.id(), std::nullopt);
+    add(packed_metadata_access::data_offset(column),
+        pack_region_kind::string_characters,
+        type.id(),
+        std::nullopt);
   } else {
-    add(column.data_offset(),
+    add(packed_metadata_access::data_offset(column),
         data_kind,
         type.id(),
         is_fixed_width(type) ? std::optional{rows * size_of(type)} : std::nullopt);
@@ -4020,6 +4206,17 @@ std::vector<packed_buffer> list_packed_buffers(packed_metadata_view const& metad
   return buffers;
 }
 
+/// Whether every buffer `metadata` describes lies within a payload of `payload_bytes` bytes.
+[[nodiscard]] bool buffers_fit_in_payload(packed_metadata_view const& metadata,
+                                          std::size_t payload_bytes)
+{
+  // String characters are followed by their offsets, so known sizes bound every buffer.
+  return std::ranges::all_of(list_packed_buffers(metadata), [&](auto const& buffer) {
+    return buffer.offset <= payload_bytes &&
+           buffer.data_bytes.value_or(0) <= payload_bytes - buffer.offset;
+  });
+}
+
 /**
  * @brief Provides device pointers into a packed payload.
  *
@@ -4031,38 +4228,27 @@ class byte_range_loader {
  public:
   explicit byte_range_loader(std::span<uint8_t const> payload)
     : _payload{payload},
-      _is_pageable{!payload.empty() && memory_type(payload.data()) == cudaMemoryTypeUnregistered}
+      _memory_type{payload.empty() ? cudaMemoryTypeDevice : memory_type(payload.data())}
   {
   }
 
   void request(std::span<uint8_t const> bytes)
   {
-    if (_is_pageable && !bytes.empty()) {
+    if (is_pageable() && !bytes.empty()) {
       // Staged bytes keep their alignment in the payload, which codecs such as Cascaded require.
       auto const offset = static_cast<std::size_t>(bytes.data() - _payload.data());
       _ranges.emplace_back(offset / split_align * split_align, offset + bytes.size(), 0);
     }
   }
 
+  /// Size of the device staging buffer that `load()` allocates for the requested ranges.
+  [[nodiscard]] std::size_t staging_bytes() const { return merged_ranges().second; }
+
   void load(cuda::stream_ref stream, cudf::memory_resources mr)
   {
     if (_ranges.empty()) { return; }
-    std::ranges::sort(_ranges, {}, &range::begin);
-    std::vector<range> merged{_ranges.front()};
-    for (auto const& next : _ranges) {
-      // Ranges separated by alignment padding, such as consecutive blocks, merge into one copy.
-      if (next.begin <= merged.back().end + split_align) {
-        merged.back().end = std::max(merged.back().end, next.end);
-      } else {
-        merged.push_back(next);
-      }
-    }
-    std::size_t staged_bytes = 0;
-    for (auto& item : merged) {
-      item.staged_offset = staged_bytes;
-      staged_bytes = cudf::util::round_up_safe(staged_bytes + item.end - item.begin, split_align);
-    }
-    _staged = rmm::device_buffer(staged_bytes, stream, mr.get_temporary_mr());
+    auto [merged, staged_bytes] = merged_ranges();
+    _staged                     = rmm::device_buffer(staged_bytes, stream, mr.get_temporary_mr());
     std::vector<void*> destinations;
     std::vector<void const*> sources;
     std::vector<std::size_t> sizes;
@@ -4079,10 +4265,17 @@ class byte_range_loader {
   /// Whether `load()` copied any pageable bytes, which stay in use until the stream reaches them.
   [[nodiscard]] bool has_pending_host_reads() const { return !_ranges.empty(); }
 
+  [[nodiscard]] bool is_pageable() const { return _memory_type == cudaMemoryTypeUnregistered; }
+
+  [[nodiscard]] bool is_host_accessible() const
+  {
+    return is_pageable() || _memory_type == cudaMemoryTypeHost;
+  }
+
   /// Translates a payload pointer whose bytes were requested to a device-accessible pointer.
   [[nodiscard]] uint8_t const* device_pointer(uint8_t const* data) const
   {
-    if (!_is_pageable) { return data; }
+    if (!is_pageable()) { return data; }
     auto const offset = static_cast<std::size_t>(data - _payload.data());
     auto const item   = std::prev(std::ranges::upper_bound(_ranges, offset, {}, &range::begin));
     return static_cast<uint8_t const*>(_staged.data()) + item->staged_offset +
@@ -4096,8 +4289,31 @@ class byte_range_loader {
     std::size_t staged_offset;
   };
 
+  /// Merges the requested ranges and assigns their staging offsets, returning the staged size.
+  [[nodiscard]] std::pair<std::vector<range>, std::size_t> merged_ranges() const
+  {
+    if (_ranges.empty()) { return {}; }
+    auto sorted = _ranges;
+    std::ranges::sort(sorted, {}, &range::begin);
+    std::vector<range> merged{sorted.front()};
+    for (auto const& next : sorted) {
+      // Ranges separated by alignment padding, such as consecutive blocks, merge into one copy.
+      if (next.begin <= merged.back().end + split_align) {
+        merged.back().end = std::max(merged.back().end, next.end);
+      } else {
+        merged.push_back(next);
+      }
+    }
+    std::size_t staged_bytes = 0;
+    for (auto& item : merged) {
+      item.staged_offset = staged_bytes;
+      staged_bytes = cudf::detail::round_up_safe(staged_bytes + item.end - item.begin, split_align);
+    }
+    return {std::move(merged), staged_bytes};
+  }
+
   std::span<uint8_t const> _payload;
-  bool _is_pageable;
+  cudaMemoryType _memory_type;
   std::vector<range> _ranges;
   rmm::device_buffer _staged;
 };
@@ -4146,18 +4362,16 @@ std::unique_ptr<table> materialize_uncompressed(packed_data_view input,
                "Packed column buffer lies outside the payload");
 
   std::vector<std::span<uint8_t const>> payload_ranges;
-  std::vector<void*> destinations;
+  std::vector<uint8_t*> destinations;
   buffer_source const source{
     [&](int64_t offset, std::size_t required_bytes, bool) {
       auto const next = std::ranges::upper_bound(offsets, offset);
       auto const end =
         next == offsets.end() ? input.payload.size() : static_cast<std::size_t>(*next);
-      // A payload span longer than the packed data would otherwise oversize its last buffer.
-      auto const bytes = next == offsets.end() && required_bytes > 0
-                           ? std::min(required_bytes, end - offset)
-                           : end - offset;
-      CUDF_EXPECTS(bytes >= required_bytes, "Packed column buffer is smaller than its column");
-      return bytes;
+      CUDF_EXPECTS(end - offset >= required_bytes,
+                   "Packed column buffer is smaller than its column");
+      // Known sizes exclude the alignment padding that precedes the next buffer.
+      return required_bytes > 0 ? required_bytes : end - offset;
     },
     [&](int64_t offset, device_span<uint8_t> destination) {
       payload_ranges.push_back(input.payload.subspan(offset, destination.size()));
@@ -4165,27 +4379,29 @@ std::unique_ptr<table> materialize_uncompressed(packed_data_view input,
       destinations.push_back(destination.data());
     }};
   auto columns = materialize_columns(metadata, selection, source, stream, mr);
-  loader.load(stream, mr);
-  std::vector<void const*> sources;
-  std::vector<std::size_t> sizes;
-  for (auto const range : payload_ranges) {
-    sources.push_back(loader.device_pointer(range.data()));
-    sizes.push_back(range.size());
-  }
-  if (!sources.empty()) {
-    CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
-      destinations.data(), sources.data(), sizes.data(), sources.size(), stream));
-  }
+  sync_on_throw(stream, [&] {
+    loader.load(stream, mr);
+    auto copies =
+      cudf::detail::make_pinned_vector_async<buffer_copy>(payload_ranges.size(), stream);
+    for (std::size_t i = 0; i < payload_ranges.size(); ++i) {
+      copies[i] = {
+        loader.device_pointer(payload_ranges[i].data()), destinations[i], payload_ranges[i].size()};
+    }
+    copy_buffers(copies, stream, mr);
+  });
   // Host sources are read when the stream reaches each copy, so they must outlive this call.
   if (loader.has_pending_host_reads()) { stream.sync(); }
-  return std::make_unique<table>(std::move(columns));
+  return std::make_unique<table>(std::move(columns), metadata.num_rows());
 }
 
 [[nodiscard]] pack_compression select_automatic_compression(compression_region_layout const& layout)
 {
-  if (layout.uncompressed_bytes < automatic_min_region_bytes) { return pack_compression::none; }
-  return layout.kind == pack_region_kind::string_characters ? pack_compression::none
-                                                            : pack_compression::cascaded;
+  if (layout.uncompressed_bytes < automatic_min_region_bytes ||
+      layout.kind == pack_region_kind::string_characters ||
+      io::detail::nvcomp::is_cascaded_disabled().has_value()) {
+    return pack_compression::none;
+  }
+  return pack_compression::cascaded;
 }
 
 std::unique_ptr<detail::contiguous_split_state> make_split_state(cudf::table_view const& input,
@@ -4223,14 +4439,23 @@ struct plan_input {
     CUDF_EXPECTS(input.metadata != nullptr && input.gpu_data != nullptr,
                  "Packed input must contain metadata and a device allocation",
                  std::invalid_argument);
-    state = make_split_state(
-      cudf::detail::unpack(*input.metadata, static_cast<uint8_t const*>(input.gpu_data->data())),
-      options,
-      stream,
-      mr);
+    // Planning reads the buffers, including string offsets, before the layout can be compared.
+    CUDF_EXPECTS(
+      buffers_fit_in_payload(packed_metadata_view{*input.metadata}, input.gpu_data->size()),
+      "Packed metadata does not describe the layout of the device allocation",
+      std::invalid_argument);
+    auto const table =
+      cudf::detail::unpack(*input.metadata, static_cast<uint8_t const*>(input.gpu_data->data()));
+    state        = make_split_state(table, options, stream, mr);
+    auto planned = state->build_packed_column_metadata();
+    // Like cudf::pack, a table without rows packs no buffers. This drops the dictionary keys that
+    // contiguous_split copies into an empty partition.
+    if (table.num_rows() == 0 && input.gpu_data->size() > 0) {
+      if (planned != nullptr) { metadata = std::move(*planned); }
+      return;
+    }
     // Equal metadata means equal buffer offsets, so the planned layout matches the allocation.
     // An empty allocation has no layout to match, however its empty columns are described.
-    auto const planned = state->build_packed_column_metadata();
     CUDF_EXPECTS(
       state->get_total_contiguous_size() == input.gpu_data->size() &&
         (input.gpu_data->size() == 0 || (planned != nullptr && *planned == *input.metadata)),
@@ -4259,7 +4484,7 @@ void set_block_spans(device_span<block_descriptor const> blocks,
                      blocks.size(),
                      [blocks, slots, inputs, outputs, results] __device__(std::size_t i) {
                        auto const& block = blocks[i];
-                       inputs[i]         = {block.input, block.input_bytes};
+                       inputs[i]         = {block.input_in(slots), block.input_bytes};
                        outputs[i]        = {slots + block.window_offset, block.output_bytes};
                        results[i]        = {0, codec_status::FAILURE};
                      });
@@ -4321,34 +4546,41 @@ class pack_plan::impl {
     : input(std::move(source))
   {
     auto const uncompressed_bytes = input.state->get_total_contiguous_size();
-    auto const uses_compression_metadata =
-      configured_regions.empty() ? options.compression != pack_compression::none
-                                 : std::ranges::any_of(configured_regions, [](auto const& region) {
-                                     return region.codec != pack_compression::none;
-                                   });
+    auto const may_compress       = configured_regions.empty()
+                                      ? options.compression != pack_compression::none
+                                      : std::ranges::any_of(configured_regions, [](auto const& region) {
+                                    return region.codec != pack_compression::none;
+                                  });
+    // `automatic` may resolve every region to `none`, which then uses the uncompressed format.
+    std::vector<pack_compression> codecs;
+    if (uncompressed_bytes > 0 && may_compress) {
+      if (layouts.empty()) { layouts = input.state->compute_compression_regions(); }
+      codecs = resolve_codecs(layouts, configured_regions, options.compression);
+    }
 
     auto destination_bytes = uncompressed_bytes;
-    if (uncompressed_bytes > 0 && !uses_compression_metadata) {
+    if (uncompressed_bytes > 0 &&
+        std::ranges::none_of(codecs, [](auto codec) { return codec != pack_compression::none; })) {
       plan_copy_windows(options.staging_buffer_bytes);
     } else if (uncompressed_bytes > 0) {
-      if (layouts.empty()) { layouts = input.state->compute_compression_regions(); }
-      plan_regions(layouts, configured_regions, options, mr);
+      plan_regions(layouts, codecs, configured_regions, options);
       plan_compression_blocks();
       // The capacity bound: the block size table, then a worst-case slot per block.
       auto const table_bytes =
-        cudf::util::round_up_safe(blocks.size() * sizeof(uint64_t), split_align);
-      plan_compression_windows(table_bytes, options.staging_buffer_bytes);
-      destination_bytes =
-        windows.empty() ? table_bytes : windows.back().payload_offset + windows.back().bytes;
-      d_blocks =
-        cudf::detail::make_device_uvector(blocks, input.state->get_stream(), mr.get_output_mr());
+        cudf::detail::round_up_safe(blocks.size() * sizeof(uint64_t), split_align);
+      destination_bytes = plan_compression_windows(table_bytes, options.staging_buffer_bytes, mr);
+      d_blocks          = cudf::detail::make_device_buffer(blocks, input.state->get_stream(), mr);
     }
 
     auto const metadata_bytes =
       regions.empty()
         ? input.metadata.size()
         : compression_metadata_size(input.metadata.size(), regions.size(), blocks.size());
-    storage_sizes = pack_sizes{metadata_bytes, destination_bytes, split_align, uncompressed_bytes};
+    storage_sizes = pack_sizes{metadata_bytes,
+                               destination_bytes,
+                               split_align,
+                               uncompressed_bytes,
+                               regions.empty() ? max_window_bytes : compressed_scratch_bytes()};
   }
 
   [[nodiscard]] pack_sizes const& sizes() const { return storage_sizes; }
@@ -4367,13 +4599,14 @@ class pack_plan::impl {
   std::vector<prepared_compression_region> regions;
   std::vector<block_batch> batches;
   std::vector<block_descriptor> blocks;
-  std::optional<rmm::device_uvector<block_descriptor>> d_blocks;
+  std::optional<cuda::device_buffer<block_descriptor>> d_blocks;
   std::vector<pack_window> windows;  ///< Block windows, or copy batch windows when uncompressed
-  std::size_t max_window_bytes  = 0;
-  std::size_t max_window_blocks = 0;
-  /// Regions that cannot be compressed in place, back to back, and the copies that fill them
-  std::unique_ptr<rmm::device_buffer> staging_buffer;
-  std::unique_ptr<rmm::device_uvector<dst_buf_info>> staged_batches;
+  std::size_t max_window_bytes        = 0;
+  std::size_t max_window_output_bytes = 0;  ///< Bound on a block window's compacted output
+  std::size_t max_window_blocks       = 0;
+  /// Copies of the staged blocks into their windows, and the first copy of each window
+  std::unique_ptr<cuda::device_buffer<dst_buf_info>> staging_copies;
+  std::vector<std::size_t> window_staging_copies;
 
   /// Copies the table into `destination`, one staged window at a time for host destinations.
   [[nodiscard]] pack_result pack_uncompressed(std::span<uint8_t> destination,
@@ -4383,9 +4616,10 @@ class pack_plan::impl {
     auto& state = *input.state;
     if (to_host) {
       auto const stream = state.get_stream();
-      rmm::device_buffer staging(max_window_bytes, stream, mr.get_temporary_mr());
+      cuda::device_buffer<uint8_t> staging(
+        stream, mr.get_temporary_mr(), max_window_bytes, cuda::no_init);
       for (auto const& window : windows) {
-        state.copy_window_into(window, static_cast<uint8_t*>(staging.data()));
+        state.copy_window_into(window, staging.data());
         CUDF_CUDA_TRY(cudf::detail::memcpy_async(
           destination.data() + window.payload_offset, staging.data(), window.bytes, stream));
       }
@@ -4404,23 +4638,31 @@ class pack_plan::impl {
     auto& state        = *input.state;
     auto const stream  = state.get_stream();
     auto const temp_mr = mr.get_temporary_mr();
-    if (staging_buffer != nullptr) {
-      state.copy_batches_into(*staged_batches, static_cast<uint8_t*>(staging_buffer->data()));
-    }
 
-    auto const num_blocks      = blocks.size();
-    auto const table_bytes     = num_blocks * sizeof(uint64_t);
-    auto const compacted_bytes = to_host ? max_window_bytes + max_window_blocks * split_align : 0;
-    rmm::device_buffer staging(max_window_bytes + compacted_bytes, stream, temp_mr);
-    auto* const slots     = static_cast<uint8_t*>(staging.data());
+    auto const num_blocks  = blocks.size();
+    auto const table_bytes = num_blocks * sizeof(uint64_t);
+    auto const compacted_bytes =
+      to_host ? max_window_output_bytes + max_window_blocks * split_align : 0;
+    cuda::device_buffer<uint8_t> staging(
+      stream, temp_mr, max_window_bytes + compacted_bytes, cuda::no_init);
+    auto* const slots     = staging.data();
     auto* const compacted = slots + max_window_bytes;
 
-    rmm::device_uvector<device_span<uint8_t const>> inputs(num_blocks, stream, temp_mr);
-    rmm::device_uvector<device_span<uint8_t>> outputs(num_blocks, stream, temp_mr);
-    rmm::device_uvector<codec_exec_result> results(num_blocks, stream, temp_mr);
+    cuda::device_buffer<device_span<uint8_t const>> inputs(
+      stream, temp_mr, num_blocks, cuda::no_init);
+    cuda::device_buffer<device_span<uint8_t>> outputs(stream, temp_mr, num_blocks, cuda::no_init);
+    cuda::device_buffer<codec_exec_result> results(stream, temp_mr, num_blocks, cuda::no_init);
     set_block_spans(*d_blocks, slots, inputs, outputs, results, stream, temp_mr);
     // Raw blocks are copied straight from their input during compaction.
-    auto const compress_window = [&](pack_window const& window) {
+    auto const compress_window = [&](std::size_t window_idx) {
+      auto const& window      = windows[window_idx];
+      auto const copies_begin = window_staging_copies[window_idx];
+      auto const copies_end   = window_staging_copies[window_idx + 1];
+      if (copies_end > copies_begin) {
+        state.copy_batches_into(device_span<dst_buf_info>{*staging_copies}.subspan(
+                                  copies_begin, copies_end - copies_begin),
+                                slots);
+      }
       for (auto const& batch : batches) {
         auto const begin = std::max(batch.block_begin, window.first_item);
         auto const end   = std::min(batch.block_end, window.end_item);
@@ -4434,51 +4676,62 @@ class pack_plan::impl {
       }
     };
 
-    std::vector<uint64_t> table(num_blocks, 0);
+    auto table = cudf::detail::make_pinned_vector_async<uint64_t>(num_blocks, stream);
+    std::ranges::fill(table, 0);
     std::vector<uint64_t> block_offsets(num_blocks, 0);
     auto payload_bytes = table_bytes;
     // The asynchronous uploads read these until the stream synchronizes on the next window's
     // results.
-    std::vector<uint8_t const*> sources;
-    std::vector<uint8_t*> targets;
-    std::vector<std::size_t> copy_bytes;
-    for (auto const& window : windows) {
-      compress_window(window);
-      auto const h_results =
-        cudf::detail::make_pinned_vector(device_span<codec_exec_result const>{results}.subspan(
-                                           window.first_item, window.end_item - window.first_item),
-                                         stream);
-      auto const window_begin = payload_bytes;
-      sources.clear();
-      targets.clear();
-      copy_bytes.clear();
-      for (auto block_idx = window.first_item; block_idx < window.end_item; ++block_idx) {
-        auto const& block  = blocks[block_idx];
-        auto const& region = regions[block.region];
-        auto const& result = h_results[block_idx - window.first_item];
-        auto const is_raw  = is_stored_raw(block, region, result);
-        auto const bytes   = is_raw ? block.input_bytes : result.bytes_written;
-        payload_bytes =
-          cudf::util::round_up_safe(payload_bytes, is_raw ? sizeof(uint64_t) : region.alignment);
-        block_offsets[block_idx] = payload_bytes;
-        table[block_idx]         = is_raw ? (raw_block_flag | bytes) : bytes;
-        sources.push_back(is_raw ? block.input : slots + block.window_offset);
-        targets.push_back(to_host ? compacted + (payload_bytes - window_begin)
-                                  : destination.data() + payload_bytes);
-        copy_bytes.push_back(bytes);
-        payload_bytes += bytes;
+    auto const max_window_blocks =
+      std::accumulate(windows.begin(), windows.end(), std::size_t{0}, [](auto max, auto const& w) {
+        return std::max(max, w.end_item - w.first_item);
+      });
+    auto sources =
+      cudf::detail::make_pinned_vector_async<uint8_t const*>(max_window_blocks, stream);
+    auto targets = cudf::detail::make_pinned_vector_async<uint8_t*>(max_window_blocks, stream);
+    auto copy_bytes =
+      cudf::detail::make_pinned_vector_async<std::size_t>(max_window_blocks, stream);
+    sync_on_throw(stream, [&] {
+      for (std::size_t window_idx = 0; window_idx < windows.size(); ++window_idx) {
+        auto const& window = windows[window_idx];
+        compress_window(window_idx);
+        auto const h_results = cudf::detail::make_pinned_vector(
+          device_span<codec_exec_result const>{results}.subspan(
+            window.first_item, window.end_item - window.first_item),
+          stream);
+        auto const window_begin  = payload_bytes;
+        auto const window_blocks = window.end_item - window.first_item;
+        for (auto block_idx = window.first_item; block_idx < window.end_item; ++block_idx) {
+          auto const& block        = blocks[block_idx];
+          auto const& region       = regions[block.region];
+          auto const& result       = h_results[block_idx - window.first_item];
+          auto const is_raw        = is_stored_raw(block, region, result);
+          auto const bytes         = is_raw ? block.input_bytes : result.bytes_written;
+          payload_bytes            = cudf::detail::round_up_safe(payload_bytes,
+                                                      is_raw ? sizeof(uint64_t) : region.alignment);
+          block_offsets[block_idx] = payload_bytes;
+          table[block_idx]         = is_raw ? (raw_block_flag | bytes) : bytes;
+          auto const i             = block_idx - window.first_item;
+          sources[i]               = is_raw ? block.input_in(slots) : slots + block.window_offset;
+          targets[i]               = to_host ? compacted + (payload_bytes - window_begin)
+                                             : destination.data() + payload_bytes;
+          copy_bytes[i]            = bytes;
+          payload_bytes += bytes;
+        }
+        auto const d_sources = cudf::detail::make_device_uvector_async(
+          host_span<uint8_t const* const>{sources}.subspan(0, window_blocks), stream, temp_mr);
+        auto const d_targets = cudf::detail::make_device_uvector_async(
+          host_span<uint8_t* const>{targets}.subspan(0, window_blocks), stream, temp_mr);
+        auto const d_copy_bytes = cudf::detail::make_device_uvector_async(
+          host_span<std::size_t const>{copy_bytes}.subspan(0, window_blocks), stream, temp_mr);
+        cudf::detail::batched_memcpy_async(
+          d_sources.begin(), d_targets.begin(), d_copy_bytes.begin(), window_blocks, stream, mr);
+        if (to_host) {
+          CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+            destination.data() + window_begin, compacted, payload_bytes - window_begin, stream));
+        }
       }
-      auto const d_sources = cudf::detail::make_device_uvector_async(sources, stream, temp_mr);
-      auto const d_targets = cudf::detail::make_device_uvector_async(targets, stream, temp_mr);
-      auto const d_copy_bytes =
-        cudf::detail::make_device_uvector_async(copy_bytes, stream, temp_mr);
-      cudf::detail::batched_memcpy_async(
-        d_sources.begin(), d_targets.begin(), d_copy_bytes.begin(), d_sources.size(), stream);
-      if (to_host) {
-        CUDF_CUDA_TRY(cudf::detail::memcpy_async(
-          destination.data() + window_begin, compacted, payload_bytes - window_begin, stream));
-      }
-    }
+    });
     if (to_host) {
       std::memcpy(destination.data(), table.data(), table_bytes);
     } else {
@@ -4504,14 +4757,40 @@ class pack_plan::impl {
     }
   }
 
-  /// Resolves the codec and block size of each region, staging the input when needed.
-  void plan_regions(std::span<compression_region_layout const> layouts,
-                    std::span<pack_region const> configured_regions,
-                    pack_options const& options,
-                    cudf::memory_resources mr)
+  /// Resolves the codec of each region, selecting a concrete codec for `automatic`.
+  [[nodiscard]] static std::vector<pack_compression> resolve_codecs(
+    std::span<compression_region_layout const> layouts,
+    std::span<pack_region const> configured_regions,
+    pack_compression compression)
   {
     CUDF_EXPECTS(configured_regions.empty() || configured_regions.size() == layouts.size(),
                  "Region configuration does not match the prepared layout");
+    std::vector<pack_compression> codecs(layouts.size());
+    std::ranges::transform(
+      std::views::iota(std::size_t{0}, layouts.size()), codecs.begin(), [&](auto index) {
+        auto const codec =
+          configured_regions.empty() ? compression : configured_regions[index].codec;
+        auto const requested = codec == pack_compression::automatic
+                                 ? select_automatic_compression(layouts[index])
+                                 : codec;
+        CUDF_EXPECTS(is_concrete_codec(requested),
+                     "Unsupported pack compression codec",
+                     std::invalid_argument);
+        if (requested == pack_compression::cascaded) {
+          if (auto const reason = io::detail::nvcomp::is_cascaded_disabled()) {
+            CUDF_FAIL("Cascaded compression is unavailable: " + *reason);
+          }
+        }
+        return requested;
+      });
+    return codecs;
+  }
+
+  void plan_regions(std::span<compression_region_layout const> layouts,
+                    std::span<pack_compression const> codecs,
+                    std::span<pack_region const> configured_regions,
+                    pack_options const& options)
+  {
     auto const uncompressed_bytes = input.state->get_total_contiguous_size();
     auto const window_budget      = options.staging_buffer_bytes;
     auto const raw_block_bytes =
@@ -4520,18 +4799,6 @@ class pack_plan::impl {
     auto const configured_codec = [&](std::size_t index) {
       return configured_regions.empty() ? options.compression : configured_regions[index].codec;
     };
-    std::vector<pack_compression> codecs(layouts.size());
-    std::ranges::transform(
-      std::views::iota(std::size_t{0}, layouts.size()), codecs.begin(), [&](auto index) {
-        auto const codec     = configured_codec(index);
-        auto const requested = codec == pack_compression::automatic
-                                 ? select_automatic_compression(layouts[index])
-                                 : codec;
-        CUDF_EXPECTS(is_concrete_codec(requested),
-                     "Unsupported pack compression codec",
-                     std::invalid_argument);
-        return requested;
-      });
     // Codecs read their input with aligned loads, so a misaligned source must be staged.
     auto const is_direct = [&](std::size_t index) {
       auto const source = reinterpret_cast<std::uintptr_t>(layouts[index].direct_source);
@@ -4539,23 +4806,13 @@ class pack_plan::impl {
                              source % block_alignment(codecs[index]) == 0);
     };
     // A packed input is already in payload layout, so regions are compressed from it in place.
-    std::vector<std::optional<std::size_t>> staged_offsets(layouts.size());
-    std::size_t staged_bytes = 0;
-    if (input.packed_source.empty()) {
-      for (std::size_t region_index = 0; region_index < layouts.size(); ++region_index) {
-        if (is_direct(region_index)) { continue; }
-        staged_offsets[region_index] = staged_bytes;
-        staged_bytes += layouts[region_index].uncompressed_bytes;
-      }
-    }
-    if (staged_bytes > 0) { plan_staging(layouts, staged_offsets, staged_bytes, mr); }
-    auto const region_source = [&](std::size_t region_index) {
+    // Other regions are staged one window at a time.
+    auto const region_source = [&](std::size_t region_index) -> uint8_t const* {
       auto const& layout = layouts[region_index];
-      if (staged_offsets[region_index].has_value()) {
-        return static_cast<uint8_t const*>(staging_buffer->data()) + *staged_offsets[region_index];
+      if (!input.packed_source.empty()) {
+        return input.packed_source.data() + layout.uncompressed_offset;
       }
-      return input.packed_source.empty() ? layout.direct_source
-                                         : input.packed_source.data() + layout.uncompressed_offset;
+      return is_direct(region_index) ? layout.direct_source : nullptr;
     };
 
     std::size_t uncompressed_end = 0;
@@ -4572,9 +4829,6 @@ class pack_plan::impl {
       auto block_bytes = raw_block_bytes;
       auto cascaded    = type_id::UINT8;
       if (requested != pack_compression::none) {
-        CUDF_EXPECTS(requested == pack_compression::cascaded ||
-                       io::detail::is_compression_supported(to_io_compression(requested)),
-                     "The selected compression codec is disabled");
         // Region sizes are multiples of split_align, so every block is a whole number of values.
         // Half the staging buffer leaves room for a block's worst-case compressed size.
         block_bytes = std::max(
@@ -4590,34 +4844,10 @@ class pack_plan::impl {
                            cascaded,
                            automatic,
                            block_bytes,
-                           cudf::util::div_rounding_up_safe(layout.data_bytes, block_bytes));
+                           cudf::detail::div_rounding_up_safe(layout.data_bytes, block_bytes));
     }
     CUDF_EXPECTS(uncompressed_end == uncompressed_bytes,
                  "Prepared compression regions do not cover the complete payload");
-  }
-
-  /// Retargets the copy batches of staged regions at their offsets in one staging buffer.
-  void plan_staging(std::span<compression_region_layout const> layouts,
-                    std::span<std::optional<std::size_t> const> staged_offsets,
-                    std::size_t staged_bytes,
-                    cudf::memory_resources mr)
-  {
-    auto const stream = input.state->get_stream();
-    std::vector<dst_buf_info> staged;
-    for (auto batch : input.state->copy_batches()) {
-      if (batch.num_elements * batch.element_size == 0) { continue; }
-      auto const next = std::ranges::upper_bound(
-        layouts, batch.dst_offset, {}, &compression_region_layout::uncompressed_offset);
-      CUDF_EXPECTS(next != layouts.begin(), "Copy batch precedes the first region");
-      auto const region_index = static_cast<std::size_t>(next - layouts.begin() - 1);
-      if (!staged_offsets[region_index].has_value()) { continue; }
-      batch.dst_offset = *staged_offsets[region_index] + batch.dst_offset -
-                         layouts[region_index].uncompressed_offset;
-      staged.push_back(batch);
-    }
-    staged_batches = std::make_unique<rmm::device_uvector<dst_buf_info>>(
-      cudf::detail::make_device_uvector(staged, stream, mr.get_output_mr()));
-    staging_buffer = std::make_unique<rmm::device_buffer>(staged_bytes, stream, mr.get_output_mr());
   }
 
   /// Groups regions into batches by codec and lays out their blocks batch by batch.
@@ -4642,6 +4872,8 @@ class pack_plan::impl {
       auto const is_raw     = batches[batch_idx].codec == pack_compression::none;
       auto const slot_bytes = is_raw ? 0 : max_compressed_block_bytes(batches[batch_idx]);
       auto const alignment  = is_raw ? sizeof(uint64_t) : block_alignment(batches[batch_idx].codec);
+      CUDF_EXPECTS(split_align % alignment == 0,
+                   "Codec alignment must divide the payload alignment");
       batches[batch_idx].block_begin = blocks.size();
       for (std::size_t region_idx = 0; region_idx < regions.size(); ++region_idx) {
         if (region_batch[region_idx] != batch_idx) { continue; }
@@ -4651,37 +4883,119 @@ class pack_plan::impl {
         for (std::size_t offset = 0; offset < region.layout.data_bytes;
              offset += region.block_bytes) {
           auto const bytes = std::min(region.block_bytes, region.layout.data_bytes - offset);
-          blocks.emplace_back(
-            region.source + offset, bytes, is_raw ? bytes : slot_bytes, region_idx, is_raw);
+          blocks.emplace_back(region.source != nullptr ? region.source + offset : nullptr,
+                              bytes,
+                              is_raw ? bytes : slot_bytes,
+                              region_idx,
+                              is_raw);
         }
       }
       batches[batch_idx].block_end = blocks.size();
     }
   }
 
-  /// Groups blocks, starting at `payload_offset`, into staging windows of worst-case block slots.
-  void plan_compression_windows(std::size_t payload_offset, std::size_t window_budget)
+  /**
+   * @brief Groups blocks, starting at `payload_offset`, into staging windows of worst-case block
+   * slots and staged inputs, and returns the destination capacity.
+   */
+  [[nodiscard]] std::size_t plan_compression_windows(std::size_t payload_offset,
+                                                     std::size_t window_budget,
+                                                     cudf::memory_resources mr)
   {
-    // A slot also fits the raw block, which bounds output with uncompressed fallback.
-    auto destination_bytes = payload_offset;
+    // A slot also fits the raw block, which bounds output with uncompressed fallback. Starting and
+    // advancing by multiples of `split_align` keeps the bound valid for any block alignment.
+    auto destination_bytes = cudf::detail::round_up_safe(payload_offset, split_align);
+    std::vector<dst_buf_info> copies;
+    std::size_t window_output_bytes = 0;
     for (std::size_t block_idx = 0; block_idx < blocks.size(); ++block_idx) {
       auto& block = blocks[block_idx];
-      auto const extent =
-        cudf::util::round_up_safe(std::max(block.output_bytes, block.input_bytes), split_align);
-      CUDF_EXPECTS(extent <= window_budget,
+      auto const slot_bytes =
+        cudf::detail::round_up_safe(std::max(block.output_bytes, block.input_bytes), split_align);
+      // A raw block is staged into its slot, which no codec writes, and otherwise compacted
+      // straight from its source, so it needs no slot.
+      auto const is_staged     = block.input == nullptr;
+      auto const working_bytes = !block.is_raw || is_staged ? slot_bytes : std::size_t{0};
+      auto const staged_bytes  = is_staged && !block.is_raw
+                                   ? cudf::detail::round_up_safe(block.input_bytes, split_align)
+                                   : 0;
+      CUDF_EXPECTS(slot_bytes + staged_bytes <= window_budget,
                    "The staging buffer is too small for the compression block size");
-      if (windows.empty() ||
-          destination_bytes + extent - windows.back().payload_offset > window_budget) {
+      // Host destinations also compact each window's output, raw blocks included, into staging.
+      if (windows.empty() || windows.back().bytes + working_bytes + staged_bytes > window_budget ||
+          window_output_bytes + slot_bytes > window_budget) {
         windows.emplace_back(block_idx, block_idx, destination_bytes, 0);
+        window_staging_copies.push_back(copies.size());
+        window_output_bytes = 0;
       }
       auto& window        = windows.back();
-      block.window_offset = destination_bytes - window.payload_offset;
-      destination_bytes += extent;
-      window.end_item   = block_idx + 1;
-      window.bytes      = destination_bytes - window.payload_offset;
-      max_window_bytes  = std::max(max_window_bytes, window.bytes);
-      max_window_blocks = std::max(max_window_blocks, window.end_item - window.first_item);
+      block.window_offset = window.bytes;
+      block.staged_offset = block.is_raw ? block.window_offset : block.window_offset + slot_bytes;
+      if (is_staged) {
+        auto const& region = regions[block.region];
+        copies.push_back(staging_copy(region.layout.copy,
+                                      block_idx - region.block_begin,
+                                      region.block_bytes,
+                                      block.staged_offset));
+      }
+      destination_bytes += slot_bytes;
+      window.end_item = block_idx + 1;
+      window.bytes += working_bytes + staged_bytes;
+      window_output_bytes += slot_bytes;
+      max_window_bytes        = std::max(max_window_bytes, window.bytes);
+      max_window_output_bytes = std::max(max_window_output_bytes, window_output_bytes);
+      max_window_blocks       = std::max(max_window_blocks, window.end_item - window.first_item);
     }
+    window_staging_copies.push_back(copies.size());
+    if (!copies.empty()) {
+      staging_copies = std::make_unique<cuda::device_buffer<dst_buf_info>>(
+        cudf::detail::make_device_buffer(copies, input.state->get_stream(), mr));
+    }
+    return destination_bytes;
+  }
+
+  /// Bounds the temporary allocations of `pack_compressed()` for a host destination, which also
+  /// needs the compaction buffer.
+  [[nodiscard]] std::size_t compressed_scratch_bytes() const
+  {
+    auto const stream = input.state->get_stream();
+    auto const staging =
+      max_window_bytes + max_window_output_bytes + max_window_blocks * split_align;
+    auto const block_spans =
+      blocks.size() * (sizeof(device_span<uint8_t const>) + sizeof(device_span<uint8_t>) +
+                       sizeof(codec_exec_result));
+    // Each window's codec calls and its compaction copy run one after another.
+    std::size_t window_bytes = 0;
+    for (auto const& window : windows) {
+      for (auto const& batch : batches) {
+        auto const begin = std::max(batch.block_begin, window.first_item);
+        auto const end   = std::min(batch.block_end, window.end_item);
+        if (begin >= end || batch.codec == pack_compression::none) { continue; }
+        auto const num_blocks = end - begin;
+        auto const total_bytes =
+          std::transform_reduce(blocks.begin() + begin,
+                                blocks.begin() + end,
+                                std::size_t{0},
+                                std::plus{},
+                                [](auto const& block) { return block.input_bytes; });
+        auto const codec_scratch =
+          batch.codec == pack_compression::cascaded
+            ? 0
+            : io::detail::get_compression_scratch_size(to_io_compression(batch.codec),
+                                                       num_blocks,
+                                                       batch.max_block_bytes,
+                                                       total_bytes,
+                                                       stream);
+        window_bytes = std::max(window_bytes,
+                                codec_scratch + num_blocks * codec_scratch_bytes_per_block +
+                                  codec_scratch_bytes_per_call);
+      }
+      auto const num_blocks = window.end_item - window.first_item;
+      window_bytes =
+        std::max(window_bytes,
+                 num_blocks * (sizeof(uint8_t const*) + sizeof(uint8_t*) + sizeof(std::size_t)) +
+                   batched_copy_temp_bytes(num_blocks, stream));
+    }
+    return staging + block_spans + window_bytes;
   }
 };
 
@@ -4693,16 +5007,19 @@ struct pack_plan_builder::impl {
       layouts(this->input.state->compute_compression_regions())
   {
     regions.reserve(layouts.size());
-    std::ranges::transform(
-      std::views::iota(std::size_t{0}, layouts.size()),
-      std::back_inserter(regions),
-      [&](std::size_t i) {
-        auto const& layout = layouts[i];
-        return pack_region{
-          pack_region_info{
-            i, layout.column_path, layout.kind, layout.type, layout.uncompressed_bytes},
-          this->options.compression};
-      });
+    std::ranges::transform(std::views::iota(std::size_t{0}, layouts.size()),
+                           std::back_inserter(regions),
+                           [&](std::size_t i) {
+                             auto const& layout = layouts[i];
+                             return pack_region{pack_region_info{i,
+                                                                 layout.column_path,
+                                                                 layout.kind,
+                                                                 layout.type,
+                                                                 layout.uncompressed_bytes,
+                                                                 layout.uncompressed_offset,
+                                                                 layout.data_bytes},
+                                                this->options.compression};
+                           });
   }
 
   plan_input input;
@@ -4830,18 +5147,56 @@ table_view unpack_view(packed_data_view input)
       }(),
     "A zero-copy view requires a device-accessible payload");
   auto const view = cudf::detail::unpack(input.metadata, input.payload.data());
-  // String characters are followed by their offsets, so known sizes bound every buffer.
-  CUDF_EXPECTS(std::ranges::all_of(list_packed_buffers(packed_metadata_view{input.metadata}),
-                                   [&](auto const& buffer) {
-                                     return buffer.offset <= input.payload.size() &&
-                                            buffer.data_bytes.value_or(0) <=
-                                              input.payload.size() - buffer.offset;
-                                   }),
+  CUDF_EXPECTS(buffers_fit_in_payload(packed_metadata_view{input.metadata}, input.payload.size()),
                "Packed column buffer lies outside the payload");
   return view;
 }
 
 namespace {
+
+/// Reads the compression metadata of `input` and validates its region directory.
+[[nodiscard]] compression_metadata read_compressed_input(packed_data_view input)
+{
+  // Blocks are aligned relative to the payload start, as decoders require. Pageable payloads are
+  // staged at aligned device offsets, so only payloads read in place must be aligned.
+  CUDF_EXPECTS(input.payload.empty() ||
+                 memory_type(input.payload.data()) == cudaMemoryTypeUnregistered ||
+                 reinterpret_cast<std::uintptr_t>(input.payload.data()) % split_align == 0,
+               "The compressed payload is not aligned to the packed payload alignment",
+               std::invalid_argument);
+  auto parsed = read_compression_metadata(input.metadata);
+  CUDF_EXPECTS(!parsed.entries.empty(), "Compressed payload has no region directory");
+  auto const num_blocks = parsed.block_offsets.size();
+  CUDF_EXPECTS(num_blocks <= input.payload.size() / sizeof(uint64_t),
+               "Compressed payload is truncated relative to its block table");
+
+  std::size_t uncompressed_end = 0;
+  for (auto const& entry : parsed.entries) {
+    CUDF_EXPECTS(entry.uncompressed_bytes > 0, "Compressed region has an empty extent");
+    CUDF_EXPECTS(entry.uncompressed_offset == uncompressed_end &&
+                   entry.uncompressed_bytes <= parsed.uncompressed_payload_bytes - uncompressed_end,
+                 "Compressed regions do not cover a valid contiguous output");
+    uncompressed_end += entry.uncompressed_bytes;
+    auto const compression = static_cast<pack_compression>(entry.compression);
+    CUDF_EXPECTS(is_concrete_codec(compression), "Compressed region declares an unsupported codec");
+    // Whole blocks of values keep every decoder output aligned.
+    auto const max_block_bytes = compression == pack_compression::none
+                                   ? max_raw_block_bytes
+                                   : max_allowed_block_bytes(compression);
+    CUDF_EXPECTS(
+      entry.data_bytes <= entry.uncompressed_bytes &&
+        (entry.data_bytes == 0 || entry.block_bytes > 0) && entry.block_bytes % split_align == 0 &&
+        entry.block_bytes <= max_block_bytes &&
+        entry.num_blocks == (entry.data_bytes == 0 ? 0
+                                                   : cudf::detail::div_rounding_up_safe(
+                                                       entry.data_bytes, entry.block_bytes)) &&
+        entry.block_begin <= num_blocks && entry.num_blocks <= num_blocks - entry.block_begin,
+      "Compressed region has an invalid block directory");
+  }
+  CUDF_EXPECTS(uncompressed_end == parsed.uncompressed_payload_bytes,
+               "Compressed regions do not cover the complete output");
+  return parsed;
+}
 
 std::unique_ptr<table> materialize_selection(packed_data_view input,
                                              std::optional<std::span<size_type const>> selection,
@@ -4854,42 +5209,28 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
     return materialize_uncompressed(input, selection, loader, stream, mr);
   }
 
-  auto const parsed = read_compression_metadata(input.metadata);
-  CUDF_EXPECTS(!parsed.entries.empty(), "Compressed payload has no region directory");
-  auto const num_blocks = parsed.block_offsets.size();
-  CUDF_EXPECTS(num_blocks <= input.payload.size() / sizeof(uint64_t),
-               "Compressed payload is truncated relative to its block table");
-
+  auto const parsed           = read_compressed_input(input);
+  auto const num_blocks       = parsed.block_offsets.size();
   auto const payload_contains = [&](uint64_t offset, uint64_t bytes) {
     return offset <= input.payload.size() && bytes <= input.payload.size() - offset;
   };
-  std::size_t uncompressed_end = 0;
-  for (auto const& entry : parsed.entries) {
-    CUDF_EXPECTS(entry.uncompressed_bytes > 0, "Compressed region has an empty extent");
-    CUDF_EXPECTS(entry.uncompressed_offset == uncompressed_end &&
-                   entry.uncompressed_bytes <= parsed.uncompressed_payload_bytes - uncompressed_end,
-                 "Compressed regions do not cover a valid contiguous output");
-    uncompressed_end += entry.uncompressed_bytes;
-    auto const compression = static_cast<pack_compression>(entry.compression);
-    CUDF_EXPECTS(is_concrete_codec(compression), "Compressed region declares an unsupported codec");
-    CUDF_EXPECTS(compression == pack_compression::none ||
-                   compression == pack_compression::cascaded ||
-                   io::detail::is_decompression_supported(to_io_compression(compression)),
-                 "The packed payload codec is disabled");
-    CUDF_EXPECTS(
-      entry.data_bytes <= entry.uncompressed_bytes &&
-        (entry.data_bytes == 0 || entry.block_bytes > 0) &&
-        entry.num_blocks == (entry.data_bytes == 0 ? 0
-                                                   : cudf::util::div_rounding_up_safe(
-                                                       entry.data_bytes, entry.block_bytes)) &&
-        entry.block_begin <= num_blocks && entry.num_blocks <= num_blocks - entry.block_begin,
-      "Compressed region has an invalid block directory");
+  // Host payloads are read once the stream has written them, and pageable ones may be unaligned.
+  std::vector<uint64_t> host_block_sizes;
+  if (loader.is_host_accessible()) {
+    stream.sync();
+    host_block_sizes.resize(num_blocks);
+    std::memcpy(host_block_sizes.data(), input.payload.data(), num_blocks * sizeof(uint64_t));
   }
-  CUDF_EXPECTS(uncompressed_end == parsed.uncompressed_payload_bytes,
-               "Compressed regions do not cover the complete output");
-
-  auto const block_sizes = cudf::detail::make_pinned_vector(
-    device_span{reinterpret_cast<uint64_t const*>(input.payload.data()), num_blocks}, stream);
+  auto const device_block_sizes =
+    loader.is_host_accessible()
+      ? std::nullopt
+      : std::optional{cudf::detail::make_pinned_vector(
+          device_span{reinterpret_cast<uint64_t const*>(input.payload.data()), num_blocks},
+          stream)};
+  auto const block_sizes =
+    device_block_sizes.has_value()
+      ? std::span<uint64_t const>{device_block_sizes->data(), device_block_sizes->size()}
+      : std::span<uint64_t const>{host_block_sizes};
 
   std::vector<decompression_task> tasks;
   auto const find_or_add_task = [&](pack_compression codec, type_id cascaded_type) -> auto& {
@@ -4918,6 +5259,8 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
         (is_raw ? bytes == expected : compression != pack_compression::none && bytes > 0) &&
           payload_contains(parsed.block_offsets[block_idx], bytes),
         "Compressed block is missing or truncated");
+      CUDF_EXPECTS(is_raw || parsed.block_offsets[block_idx] % block_alignment(compression) == 0,
+                   "Compressed block is misaligned");
       auto& task       = is_raw ? find_or_add_task(pack_compression::none, type_id::UINT8)
                                 : find_or_add_task(compression, cascaded);
       auto const block = input.payload.subspan(parsed.block_offsets[block_idx], bytes);
@@ -4944,23 +5287,16 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
                      (entry->is_validity != 0) == is_validity,
                    "Compressed regions do not match the packed column schema at offset " +
                      std::to_string(offset));
-      CUDF_EXPECTS(entry->uncompressed_bytes >= required_bytes,
-                   "Compressed region is smaller than its column buffer");
-      return static_cast<std::size_t>(entry->uncompressed_bytes);
+      CUDF_EXPECTS(entry->data_bytes >= required_bytes,
+                   "Compressed region holds less data than its column buffer");
+      return static_cast<std::size_t>(entry->data_bytes);
     },
     [&](int64_t offset, device_span<uint8_t> destination) {
       submit_decompression(*find_entry(offset), destination.data());
     }};
-  auto columns = materialize_columns(
-    packed_metadata_view{parsed.legacy_metadata}, selection, source, stream, mr);
-  loader.load(stream, mr);
-  for (auto& task : tasks) {
-    for (auto& block : task.inputs) {
-      block = {loader.device_pointer(block.data()), block.size()};
-    }
-  }
-
-  if (tasks.empty()) { return std::make_unique<table>(std::move(columns)); }
+  auto const metadata = packed_metadata_view{parsed.legacy_metadata};
+  auto columns        = materialize_columns(metadata, selection, source, stream, mr);
+  if (tasks.empty()) { return std::make_unique<table>(std::move(columns), metadata.num_rows()); }
 
   // Cascaded tasks go first so that their value-type groups form one contiguous range of blocks.
   auto const num_cascaded = static_cast<std::size_t>(
@@ -4970,46 +5306,55 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
 
   // Descriptors for all codecs go up in one copy and their results come back in one copy.
   std::vector<std::size_t> task_offsets{0};
-  std::vector<device_span<uint8_t const>> inputs;
-  std::vector<device_span<uint8_t>> outputs;
   for (auto const& task : tasks) {
-    inputs.insert(inputs.end(), task.inputs.begin(), task.inputs.end());
-    outputs.insert(outputs.end(), task.outputs.begin(), task.outputs.end());
-    task_offsets.push_back(inputs.size());
+    task_offsets.push_back(task_offsets.back() + task.inputs.size());
   }
-  auto const temp_mr   = mr.get_temporary_mr();
-  auto const d_inputs  = cudf::detail::make_device_uvector_async(inputs, stream, temp_mr);
-  auto const d_outputs = cudf::detail::make_device_uvector_async(outputs, stream, temp_mr);
-  rmm::device_uvector<codec_exec_result> results(inputs.size(), stream, temp_mr);
-  thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
-               results.begin(),
-               results.end(),
-               codec_exec_result{0, codec_status::FAILURE});
+  auto inputs =
+    cudf::detail::make_pinned_vector_async<device_span<uint8_t const>>(task_offsets.back(), stream);
+  auto outputs =
+    cudf::detail::make_pinned_vector_async<device_span<uint8_t>>(task_offsets.back(), stream);
+  for (std::size_t i = 0; i < tasks.size(); ++i) {
+    std::ranges::copy(tasks[i].inputs, inputs.begin() + task_offsets[i]);
+    std::ranges::copy(tasks[i].outputs, outputs.begin() + task_offsets[i]);
+  }
+  auto const h_results = sync_on_throw(stream, [&] {
+    loader.load(stream, mr);
+    for (auto& block : inputs) {
+      block = {loader.device_pointer(block.data()), block.size()};
+    }
+    auto const temp_mr   = mr.get_temporary_mr();
+    auto const d_inputs  = cudf::detail::make_device_uvector_async(inputs, stream, temp_mr);
+    auto const d_outputs = cudf::detail::make_device_uvector_async(outputs, stream, temp_mr);
+    cuda::device_buffer<codec_exec_result> results(stream, temp_mr, inputs.size(), cuda::no_init);
+    thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
+                 results.begin(),
+                 results.end(),
+                 codec_exec_result{0, codec_status::FAILURE});
 
-  auto const spans = [&](std::size_t begin, std::size_t end) {
-    auto const count = end - begin;
-    return std::tuple{device_span{d_inputs}.subspan(begin, count),
-                      device_span{d_outputs}.subspan(begin, count),
-                      device_span{results}.subspan(begin, count)};
-  };
-  if (num_cascaded > 0) {
-    auto const [d_in, d_out, d_results] = spans(0, task_offsets[num_cascaded]);
-    io::detail::nvcomp::batched_cascaded_decompress(
-      d_in, d_out, d_results, {task_offsets.data(), num_cascaded + 1}, stream, mr);
-  }
-  for (auto i = num_cascaded; i < tasks.size(); ++i) {
-    auto const [d_in, d_out, d_results] = spans(task_offsets[i], task_offsets[i + 1]);
-    decompress_batch(tasks[i].codec,
-                     d_in,
-                     d_out,
-                     d_results,
-                     tasks[i].max_block_bytes,
-                     tasks[i].total_bytes,
-                     stream,
-                     mr);
-  }
-
-  auto const h_results = cudf::detail::make_pinned_vector(results, stream);
+    auto const spans = [&](std::size_t begin, std::size_t end) {
+      auto const count = end - begin;
+      return std::tuple{device_span{d_inputs}.subspan(begin, count),
+                        device_span{d_outputs}.subspan(begin, count),
+                        device_span{results}.subspan(begin, count)};
+    };
+    if (num_cascaded > 0) {
+      auto const [d_in, d_out, d_results] = spans(0, task_offsets[num_cascaded]);
+      io::detail::nvcomp::batched_cascaded_decompress(
+        d_in, d_out, d_results, {task_offsets.data(), num_cascaded + 1}, stream, mr);
+    }
+    for (auto i = num_cascaded; i < tasks.size(); ++i) {
+      auto const [d_in, d_out, d_results] = spans(task_offsets[i], task_offsets[i + 1]);
+      decompress_batch(tasks[i].codec,
+                       d_in,
+                       d_out,
+                       d_results,
+                       tasks[i].max_block_bytes,
+                       tasks[i].total_bytes,
+                       stream,
+                       mr);
+    }
+    return cudf::detail::make_pinned_vector(device_span<codec_exec_result const>{results}, stream);
+  });
   for (std::size_t i = 0; i < tasks.size(); ++i) {
     if (tasks[i].codec == pack_compression::none) { continue; }
     CUDF_EXPECTS(std::ranges::all_of(std::views::iota(task_offsets[i], task_offsets[i + 1]),
@@ -5019,7 +5364,98 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
                                      }),
                  "Decompression failed");
   }
-  return std::make_unique<table>(std::move(columns));
+  return std::make_unique<table>(std::move(columns), metadata.num_rows());
+}
+
+/// Bounds the temporary allocations of `materialize_selection()` without reading the payload.
+std::size_t materialize_scratch(packed_data_view input,
+                                std::optional<std::span<size_type const>> selection,
+                                cuda::stream_ref stream)
+{
+  byte_range_loader loader{input.payload};
+  if (!selection.has_value()) { loader.request(input.payload); }
+  auto const parsed = has_compression_metadata(input.metadata)
+                        ? std::optional{read_compressed_input(input)}
+                        : std::nullopt;
+  auto const legacy = parsed.has_value() ? parsed->legacy_metadata : input.metadata;
+  if (legacy.empty()) { return 0; }
+  auto const metadata = packed_metadata_view{legacy};
+
+  // The buffers of each selected column, which materialization fills one by one.
+  std::vector<int64_t> selected;
+  auto const count =
+    selection.has_value() ? selection->size() : static_cast<std::size_t>(metadata.num_columns());
+  for (std::size_t i = 0; i < count; ++i) {
+    collect_buffer_offsets(
+      metadata.column(selection.has_value() ? (*selection)[i] : static_cast<size_type>(i)),
+      selected);
+  }
+  // Requests a superset of the bytes that materialization stages from a pageable payload.
+  auto const request = [&](std::size_t begin, std::size_t end) {
+    begin = std::min(begin, input.payload.size());
+    end   = std::clamp(end, begin, input.payload.size());
+    loader.request(input.payload.subspan(begin, end - begin));
+  };
+
+  if (!parsed.has_value()) {
+    std::vector<int64_t> offsets;
+    for (size_type i = 0; i < metadata.num_columns(); ++i) {
+      collect_buffer_offsets(metadata.column(i), offsets);
+    }
+    std::ranges::sort(offsets);
+    for (auto const offset : selected) {
+      auto const next = std::ranges::upper_bound(offsets, offset);
+      request(offset, next == offsets.end() ? input.payload.size() : *next);
+    }
+    return loader.staging_bytes() + selected.size() * sizeof(buffer_copy) +
+           batched_copy_temp_bytes(selected.size(), stream);
+  }
+
+  // Blocks of each codec that the selected buffers decompress. Any block may be stored raw, and
+  // each block extends at most to the next one.
+  struct codec_blocks {
+    std::size_t count       = 0;
+    std::size_t max_bytes   = 0;
+    std::size_t total_bytes = 0;
+  };
+  std::map<pack_compression, codec_blocks> codecs;
+  std::size_t num_blocks    = 0;
+  auto const& block_offsets = parsed->block_offsets;
+  for (auto const offset : selected) {
+    auto const entry = std::ranges::lower_bound(parsed->entries,
+                                                static_cast<uint64_t>(offset),
+                                                {},
+                                                &compression_metadata_entry::uncompressed_offset);
+    if (entry == parsed->entries.end() || std::cmp_not_equal(entry->uncompressed_offset, offset)) {
+      continue;
+    }
+    auto& blocks = codecs[static_cast<pack_compression>(entry->compression)];
+    blocks.count += entry->num_blocks;
+    blocks.max_bytes = std::max<std::size_t>(blocks.max_bytes, entry->block_bytes);
+    blocks.total_bytes += entry->data_bytes;
+    num_blocks += entry->num_blocks;
+    for (auto block = entry->block_begin; block < entry->block_begin + entry->num_blocks; ++block) {
+      request(block_offsets[block],
+              block + 1 < block_offsets.size() ? block_offsets[block + 1] : input.payload.size());
+    }
+  }
+
+  // Codec calls run one after another, and raw blocks are copied in one call.
+  auto call_bytes = batched_copy_temp_bytes(num_blocks, stream);
+  for (auto const& [codec, blocks] : codecs) {
+    if (codec == pack_compression::none) { continue; }
+    auto const codec_scratch =
+      codec == pack_compression::cascaded
+        ? 0
+        : io::detail::get_decompression_scratch_size(
+            {to_io_compression(codec), blocks.count, blocks.max_bytes, blocks.total_bytes}, stream);
+    call_bytes = std::max(
+      call_bytes,
+      codec_scratch + blocks.count * codec_scratch_bytes_per_block + codec_scratch_bytes_per_call);
+  }
+  auto const block_spans = num_blocks * (sizeof(device_span<uint8_t const>) +
+                                         sizeof(device_span<uint8_t>) + sizeof(codec_exec_result));
+  return loader.staging_bytes() + block_spans + call_bytes;
 }
 
 }  // namespace
@@ -5041,7 +5477,21 @@ std::unique_ptr<table> materialize(packed_data_view input,
   return materialize_selection(input, column_indices, stream, mr);
 }
 
-std::vector<pack_region_info> get_packed_region_info(std::span<uint8_t const> metadata)
+std::size_t materialize_scratch_bytes(packed_data_view input, cuda::stream_ref stream)
+{
+  CUDF_FUNC_RANGE();
+  return materialize_scratch(input, std::nullopt, stream);
+}
+
+std::size_t materialize_scratch_bytes(packed_data_view input,
+                                      std::span<size_type const> column_indices,
+                                      cuda::stream_ref stream)
+{
+  CUDF_FUNC_RANGE();
+  return materialize_scratch(input, column_indices, stream);
+}
+
+std::vector<pack_region> get_packed_region_info(std::span<uint8_t const> metadata)
 {
   CUDF_FUNC_RANGE();
   auto const parsed = has_compression_metadata(metadata)
@@ -5054,7 +5504,7 @@ std::vector<pack_region_info> get_packed_region_info(std::span<uint8_t const> me
   // An empty buffer shares its offset with the buffer after it, and the stable sort keeps it first.
   std::ranges::stable_sort(buffers, {}, &packed_buffer::offset);
 
-  std::vector<pack_region_info> regions;
+  std::vector<pack_region> regions;
   regions.reserve(buffers.size());
   for (std::size_t i = 0; i < buffers.size(); ++i) {
     auto& buffer = buffers[i];
@@ -5062,17 +5512,31 @@ std::vector<pack_region_info> get_packed_region_info(std::span<uint8_t const> me
     CUDF_EXPECTS(i + 1 < buffers.size() || parsed.has_value() || buffer.data_bytes.has_value(),
                  "Packed metadata is malformed");
     auto const end = i + 1 < buffers.size() ? buffers[i + 1].offset
-                     : parsed.has_value()
-                       ? parsed->uncompressed_payload_bytes
-                       : cudf::util::round_up_safe(buffer.offset + *buffer.data_bytes, split_align);
+                     : parsed.has_value()   ? parsed->uncompressed_payload_bytes
+                                            : cudf::detail::round_up_safe(
+                                              buffer.offset + *buffer.data_bytes, split_align);
     CUDF_EXPECTS(end >= buffer.offset, "Packed metadata is malformed");
     if (end == buffer.offset) { continue; }
-    buffer.info.region_index       = regions.size();
-    buffer.info.uncompressed_bytes = end - buffer.offset;
-    regions.push_back(std::move(buffer.info));
+    buffer.info.region_index        = regions.size();
+    buffer.info.uncompressed_bytes  = end - buffer.offset;
+    buffer.info.uncompressed_offset = buffer.offset;
+    buffer.info.data_bytes          = buffer.data_bytes;
+    regions.emplace_back(std::move(buffer.info), pack_compression::none);
   }
-  CUDF_EXPECTS(!parsed.has_value() || regions.size() == parsed->entries.size(),
+  if (!parsed.has_value()) { return regions; }
+
+  CUDF_EXPECTS(regions.size() == parsed->entries.size(),
                "Compressed-region metadata does not match the column metadata");
+  for (std::size_t i = 0; i < regions.size(); ++i) {
+    auto const& entry = parsed->entries[i];
+    auto& region      = regions[i];
+    CUDF_EXPECTS(entry.uncompressed_offset == region.info().uncompressed_offset &&
+                   entry.uncompressed_bytes == region.info().uncompressed_bytes,
+                 "Compressed-region metadata does not match the column metadata");
+    auto info       = region.info();
+    info.data_bytes = entry.data_bytes;
+    region = pack_region{std::move(info), static_cast<pack_compression>(entry.compression)};
+  }
   return regions;
 }
 

@@ -11,7 +11,9 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cstdint>
+#include <initializer_list>
 #include <memory>
+#include <optional>
 #include <span>
 #include <utility>
 #include <vector>
@@ -35,7 +37,7 @@ namespace CUDF_EXPORT cudf {
  * The memory for the output views is allocated in a single contiguous `rmm::device_buffer` returned
  * in the `packed_table`. There is no top-level owning table.
  *
- * The returned views of `input` are constructed from a vector of indices, that indicate
+ * The returned views of `input` are constructed from a span of indices, that indicate
  * where each split should occur. The `i`th returned `table_view` is sliced as
  * `[0, splits[i])` if `i`=0, else `[splits[i], input.size())` if `i` is the last view and
  * `[splits[i-1], splits[i]]` otherwise.
@@ -65,17 +67,51 @@ namespace CUDF_EXPORT cudf {
  * @throws std::invalid_argument When the values in the `splits` are 'strictly decreasing'.
  *
  * @param input View of a table to split
- * @param splits A vector of indices where the view will be split
+ * @param splits Span of indices where the view will be split
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr An optional memory resource to use for all returned device allocations
+ * @param mr Memory resource to allocate all returned device memory
  * @return The set of requested views of `input` indicated by the `splits` and the viewed memory
  * buffer
  */
 std::vector<packed_table> contiguous_split(
   cudf::table_view const& input,
+  std::span<size_type const> splits,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Splits a table using a vector of split points.
+ *
+ * @deprecated in 26.12 and will be removed in a future release. Use the std::span overload instead.
+ *
+ * @param input View of a table to split
+ * @param splits Vector of indices where the view will be split
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resource to allocate all returned device memory
+ * @return The set of requested views of `input` indicated by the `splits` and the viewed memory
+ * buffer
+ */
+[[deprecated("Use the std::span overload instead.")]]
+std::vector<packed_table> contiguous_split(
+  cudf::table_view const& input,
   std::vector<size_type> const& splits,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Splits a table using a list of split points.
+ *
+ * @param input View of a table to split
+ * @param splits Indices where the view will be split
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resource used for returned device allocations
+ * @return Packed tables containing the requested partitions
+ */
+std::vector<packed_table> contiguous_split(
+  cudf::table_view const& input,
+  std::initializer_list<size_type> splits,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 namespace detail {
 
@@ -85,6 +121,9 @@ namespace detail {
  *
  */
 struct contiguous_split_state;
+
+/// Reads the payload offsets that `packed_metadata_view::column_view` keeps private.
+struct packed_metadata_access;
 }  // namespace detail
 
 /**
@@ -249,8 +288,8 @@ class chunked_pack {
  *         and device memory respectively
  */
 packed_columns pack(cudf::table_view const& input,
-                    cuda::stream_ref stream           = cudf::get_default_stream(),
-                    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+                    cuda::stream_ref stream   = cudf::get_default_stream(),
+                    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Compute the size in bytes of the contiguous memory buffer needed to pack the input table.
@@ -280,10 +319,12 @@ namespace experimental {
 enum class pack_compression : int32_t {
   none      = 0,  ///< Preserve the current uncompressed packed representation
   automatic = 1,  ///< Cascaded, except that string characters and small regions stay
-                  ///< uncompressed, and so do blocks that Cascaded shrinks too little
+                  ///< uncompressed, and so do blocks that Cascaded shrinks too little. Every
+                  ///< region stays uncompressed when `LIBCUDF_NVCOMP_POLICY` disables nvCOMP. A
+                  ///< table whose regions all stay uncompressed uses the uncompressed format.
   cascaded = 2,   ///< nvCOMP Cascaded, on values of each region's native width and signedness.
                   ///< Values wider than 64 bits, such as `DECIMAL128`, and string characters are
-                  ///< treated as bytes.
+                  ///< treated as bytes. Unavailable when `LIBCUDF_NVCOMP_POLICY` disables nvCOMP.
   zstd   = 3,     ///< Zstandard
   snappy = 4,     ///< Snappy
 };
@@ -310,9 +351,14 @@ struct pack_region_info {
   /// `column_view::child()` index per nesting level. Validity and offsets regions belong to the
   /// column they describe, so a list's offsets region has the list's path.
   std::vector<size_type> column_path;
-  pack_region_kind kind;           ///< Physical role of the region
-  type_id type;                    ///< Logical/native type used to configure the codec
-  std::size_t uncompressed_bytes;  ///< Bytes presented to the selected codec
+  pack_region_kind kind;              ///< Physical role of the region
+  type_id type;                       ///< Logical/native type used to configure the codec
+  std::size_t uncompressed_bytes;     ///< Size in the uncompressed payload, including padding
+  std::size_t uncompressed_offset{};  ///< Offset in the uncompressed payload
+  /// Bytes from the region start that hold column data, excluding padding. Unknown only for the
+  /// string characters of uncompressed metadata, whose size is the last value of the string's
+  /// offsets region.
+  std::optional<std::size_t> data_bytes{};
 };
 
 /**
@@ -361,6 +407,9 @@ struct pack_sizes {
   std::size_t payload_bytes;      ///< Required destination capacity (an upper bound if compressed)
   std::size_t payload_alignment;  ///< Required alignment for the payload base address
   std::size_t uncompressed_payload_bytes;  ///< Exact contiguous size before compression
+  /// Upper bound on the device memory `pack_into()` allocates from the temporary resource, for any
+  /// destination kind
+  std::size_t scratch_bytes;
 };
 
 struct pack_result;
@@ -418,7 +467,16 @@ class pack_plan_builder {
 
   [[nodiscard]] std::span<pack_region> regions();              ///< @return Editable regions
   [[nodiscard]] std::span<pack_region const> regions() const;  ///< @return Read-only regions
-  [[nodiscard]] pack_plan build() &&;  ///< Consume the builder @return The configured plan
+  /**
+   * @brief Consume the builder.
+   *
+   * @throw std::invalid_argument if a region's codec is not a `pack_compression` value
+   * @throw cudf::logic_error if a region's codec is `pack_compression::cascaded` and
+   * `LIBCUDF_NVCOMP_POLICY` disables nvCOMP
+   *
+   * @return The configured plan
+   */
+  [[nodiscard]] pack_plan build() &&;
 
  private:
   struct impl;
@@ -464,8 +522,10 @@ pack_plan_builder make_pack_plan_builder(
  * partition produced by `cudf::contiguous_split()`. Each region initially inherits the codec in
  * `options`. Call `build()` directly to apply `options` to every region.
  *
+ * @throw std::invalid_argument if `input.metadata` or `input.gpu_data` is null
  * @throw std::invalid_argument if `input.metadata` does not describe the layout of `input.gpu_data`
  * @throw std::invalid_argument if `options.staging_buffer_bytes` is less than 1 MiB
+ * @throw cudf::logic_error if `input.metadata` is truncated or malformed
  *
  * @param input Existing ordinary, uncompressed packed columns
  * @param options Pack options; `options.compression` is each region's initial codec
@@ -487,11 +547,14 @@ pack_plan_builder make_pack_plan_builder(
  * in blocks. For compressed plans, `sizes().payload_bytes` is an upper bound; `pack_into()`
  * reports the actual size.
  *
- * Payloads are compressed with `pack_compression::automatic` by default. Only
- * `pack_compression::none` produces the exact uncompressed layout that `unpack_view()` accepts.
+ * Payloads are compressed with `pack_compression::automatic` by default. When no region ends up
+ * compressed, as with `pack_compression::none` or when `automatic` keeps every region
+ * uncompressed, the plan produces the exact uncompressed layout that `unpack_view()` accepts.
  *
  * @throw std::invalid_argument if `options.staging_buffer_bytes` is less than 1 MiB
- * @throw cudf::logic_error if an explicitly selected codec is disabled
+ * @throw std::invalid_argument if `options.compression` is not a `pack_compression` value
+ * @throw cudf::logic_error if `options.compression` is `pack_compression::cascaded` and
+ * `LIBCUDF_NVCOMP_POLICY` disables nvCOMP
  *
  * @param input View of the table to pack
  * @param options Compression and codec options
@@ -519,9 +582,10 @@ struct pack_result {
  * @brief Execute a prepared pack into caller-owned device or host memory.
  *
  * `destination` may be device, pinned host or pageable host memory of at least
- * `plan.sizes().payload_bytes` bytes. Host and compressed output are staged in windows through
- * `pack_options::staging_buffer_bytes` of device memory, doubled for compressed host output.
- * Compressed output synchronizes the stream.
+ * `plan.sizes().payload_bytes` bytes. Host and compressed output are staged in windows of at most
+ * `pack_options::staging_buffer_bytes`. Staging, compaction and codec scratch together allocate at
+ * most `plan.sizes().scratch_bytes` from the temporary resource. Compressed output synchronizes
+ * the stream.
  *
  * Work is submitted to the stream captured by the plan. The caller must preserve the input and
  * destination until that stream reaches the operation.
@@ -543,7 +607,7 @@ pack_result pack_into(pack_plan const& plan,
                       cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
- * @brief Non-owning view of packed host metadata and device-accessible payload bytes.
+ * @brief Non-owning view of packed host metadata and device, pinned or pageable payload bytes.
  *
  * The metadata identifies whether the payload is compressed and which codec each region uses.
  */
@@ -571,10 +635,16 @@ table_view unpack_view(packed_data_view input);
 /**
  * @brief Materialize an owning table from any supported packed representation.
  *
- * A pageable host payload is first copied to temporary device memory.
+ * A pageable host payload is first copied to temporary device memory, and can be released once
+ * this call returns. Device and pinned payloads are read in stream order and must remain valid
+ * until the work on `stream` completes.
  *
- * @throw cudf::logic_error if `input.metadata` or `input.payload` is truncated or malformed
- * @throw cudf::logic_error if a codec used by the payload is disabled
+ * @throw std::invalid_argument if a compressed device or pinned `input.payload` is not aligned to
+ * the `payload_alignment` it was packed with
+ * @throw cudf::logic_error if `input.metadata` or `input.payload` is truncated or malformed.
+ * Corrupt compressed blocks are not reliably detected and may produce incorrect data instead.
+ * @throw cudf::logic_error if the payload holds Cascaded blocks and `LIBCUDF_NVCOMP_POLICY`
+ * disables nvCOMP
  *
  * @param input Packed metadata and payload
  * @param stream Stream used for the deep copy
@@ -593,9 +663,16 @@ std::unique_ptr<table> materialize(
  * pageable host payload. Indices may repeat and appear in any order; each one produces an
  * independent column.
  *
+ * A pageable payload can be released once this call returns. Device and pinned payloads are read
+ * in stream order and must remain valid until the work on `stream` completes.
+ *
  * @throw std::out_of_range if an index is not in `[0, num_columns)`
- * @throw cudf::logic_error if `input.metadata` or `input.payload` is truncated or malformed
- * @throw cudf::logic_error if a codec used by the payload is disabled
+ * @throw std::invalid_argument if a compressed device or pinned `input.payload` is not aligned to
+ * the `payload_alignment` it was packed with
+ * @throw cudf::logic_error if `input.metadata` or `input.payload` is truncated or malformed.
+ * Corrupt compressed blocks are not reliably detected and may produce incorrect data instead.
+ * @throw cudf::logic_error if the payload holds Cascaded blocks and `LIBCUDF_NVCOMP_POLICY`
+ * disables nvCOMP
  *
  * @param input Packed metadata and payload
  * @param column_indices Indices of the top-level columns to materialize, in output order
@@ -610,17 +687,61 @@ std::unique_ptr<table> materialize(
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
+ * @brief Upper bound on the device memory `materialize(input)` allocates from the temporary
+ * resource.
+ *
+ * Computed from `input.metadata`, the size of `input.payload` and its memory kind; the payload
+ * bytes are not read, so the bound can be computed before the payload is filled.
+ *
+ * @throw std::invalid_argument if a compressed device or pinned `input.payload` is not aligned to
+ * the `payload_alignment` it was packed with
+ * @throw cudf::logic_error if `input.metadata` is truncated or malformed
+ *
+ * @param input Packed metadata and payload
+ * @param stream Stream that `materialize()` will run on
+ * @return Number of bytes
+ */
+std::size_t materialize_scratch_bytes(packed_data_view input,
+                                      cuda::stream_ref stream = cudf::get_default_stream());
+
+/**
+ * @brief Upper bound on the device memory `materialize(input, column_indices)` allocates from the
+ * temporary resource.
+ *
+ * Computed from `input.metadata`, the size of `input.payload` and its memory kind; the payload
+ * bytes are not read, so the bound can be computed before the payload is filled.
+ *
+ * @throw std::out_of_range if an index is not in `[0, num_columns)`
+ * @throw std::invalid_argument if a compressed device or pinned `input.payload` is not aligned to
+ * the `payload_alignment` it was packed with
+ * @throw cudf::logic_error if `input.metadata` is truncated or malformed
+ *
+ * @param input Packed metadata and payload
+ * @param column_indices Indices of the top-level columns to materialize
+ * @param stream Stream that `materialize()` will run on
+ * @return Number of bytes
+ */
+std::size_t materialize_scratch_bytes(packed_data_view input,
+                                      std::span<size_type const> column_indices,
+                                      cuda::stream_ref stream = cudf::get_default_stream());
+
+/**
  * @brief Describe the physical regions of a packed table from its host metadata alone.
  *
  * Accepts metadata from `pack_into()`, `cudf::pack()` and `chunked_pack`. Regions are listed in
- * payload order, with the descriptions `make_pack_plan_builder()` reports for the packed table.
+ * payload order, with the descriptions `make_pack_plan_builder()` reports for the packed table,
+ * and the codec recorded for each region, `pack_compression::none` for uncompressed metadata.
+ *
+ * With uncompressed metadata, a region starts at `pack_region_info::uncompressed_offset` in the
+ * payload, so a reader in any memory, such as host memory, can find every buffer without the
+ * layout rules of the packed format.
  *
  * @throw cudf::logic_error if `metadata` is truncated or malformed
  *
  * @param metadata Host metadata of a packed table
- * @return One description per physical region
+ * @return One description and codec per physical region
  */
-std::vector<pack_region_info> get_packed_region_info(std::span<uint8_t const> metadata);
+std::vector<pack_region> get_packed_region_info(std::span<uint8_t const> metadata);
 
 }  // namespace experimental
 
@@ -743,18 +864,6 @@ class packed_metadata_view {
     [[nodiscard]] size_type null_count() const;
 
     /**
-     * @brief @return Byte offset of this column's data in the uncompressed packed payload, or -1
-     * if the column has no data buffer.
-     */
-    [[nodiscard]] int64_t data_offset() const;
-
-    /**
-     * @brief @return Byte offset of this column's validity mask in the uncompressed packed
-     * payload, or -1 if the column is not nullable.
-     */
-    [[nodiscard]] int64_t null_mask_offset() const;
-
-    /**
      * @brief @return The number of children of this column.
      */
     [[nodiscard]] size_type num_children() const;
@@ -770,6 +879,7 @@ class packed_metadata_view {
 
    private:
     friend class packed_metadata_view;
+    friend struct detail::packed_metadata_access;
     data_type _type{type_id::EMPTY};
     size_type _size{};
     size_type _null_count{};

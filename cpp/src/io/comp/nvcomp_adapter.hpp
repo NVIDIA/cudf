@@ -16,6 +16,8 @@
 #include <cuda/stream>
 
 #include <optional>
+#include <span>
+#include <string>
 
 namespace cudf::io::detail::nvcomp {
 /**
@@ -58,6 +60,26 @@ size_t batched_decompress_temp_size(compression_type compression,
                                     size_t max_uncomp_chunk_size,
                                     size_t max_total_uncomp_size,
                                     cuda::stream_ref stream);
+
+/**
+ * @brief Return the amount of temporary space required in bytes for a given compression
+ * operation.
+ *
+ * The size returned reflects the size of the scratch buffer `batched_compress` allocates for
+ * nvCOMP.
+ *
+ * @param[in] compression Compression type
+ * @param[in] num_chunks The number of compression chunks to be processed
+ * @param[in] max_uncomp_chunk_size Maximum size of any single uncompressed chunk
+ * @param[in] max_total_uncomp_size Maximum total size of uncompressed data
+ * @param[in] stream CUDA stream that the compression will run on
+ * @returns The total required size in bytes
+ */
+size_t batched_compress_temp_size(compression_type compression,
+                                  size_t num_chunks,
+                                  size_t max_uncomp_chunk_size,
+                                  size_t max_total_uncomp_size,
+                                  cuda::stream_ref stream);
 
 /**
  * @brief Return the amount of temporary space required in bytes for a given decompression
@@ -145,6 +167,18 @@ void batched_compress(compression_type compression,
                       cudf::memory_resources mr);
 
 /**
+ * @brief If nvCOMP Cascaded is disabled, returns the reason as a string.
+ *
+ * Cascaded has no fallback implementation, so it is unavailable whenever `LIBCUDF_NVCOMP_POLICY`
+ * disables stable nvCOMP integrations.
+ *
+ * @param params Optional parameters to query status with different configurations
+ * @returns Reason for the feature disablement, `std::nullopt` if the feature is enabled
+ */
+[[nodiscard]] std::optional<std::string> is_cascaded_disabled(
+  feature_status_parameters params = feature_status_parameters());
+
+/**
  * @brief Maximum size of uncompressed chunks that can be compressed with nvCOMP Cascaded.
  *
  * @returns maximum chunk size
@@ -206,7 +240,7 @@ void batched_cascaded_compress(type_id value_type,
 void batched_cascaded_decompress(device_span<device_span<uint8_t const> const> inputs,
                                  device_span<device_span<uint8_t> const> outputs,
                                  device_span<codec_exec_result> results,
-                                 host_span<size_t const> group_offsets,
+                                 std::span<size_t const> group_offsets,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr);
 

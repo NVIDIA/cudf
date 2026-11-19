@@ -3365,6 +3365,20 @@ struct segment_counts {
 };
 
 /**
+ * @brief Returns the number of tiles of a destination buffer and the logical bytes each covers.
+ *
+ * A buffer without bytes (such as a strings or struct parent) still takes one empty tile, so that
+ * it receives one segment.
+ */
+CUDF_HOST_DEVICE cuda::std::pair<std::size_t, std::size_t> tiles_of(dst_buf_info const& buf,
+                                                                    std::size_t tile_bytes)
+{
+  auto const bytes = buf.num_elements * static_cast<std::size_t>(buf.element_size);
+  if (bytes == 0) { return {1, 0}; }
+  return {cudf::detail::div_rounding_up_safe(bytes, tile_bytes), tile_bytes};
+}
+
+/**
  * @brief Creates one copy batch per fused FOR tile.
  *
  * Unlike `compute_batches`, which uses 1MB batches, each batch here covers at most `tile_bytes`
@@ -3380,18 +3394,13 @@ std::unique_ptr<chunk_iteration_state> compute_tile_batches(int num_bufs,
 {
   cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>> batches(
     stream, temp_mr, num_bufs, cuda::no_init);
-  thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
-                    d_dst_buf_info,
-                    d_dst_buf_info + num_bufs,
-                    batches.begin(),
-                    cuda::proclaim_return_type<cuda::std::pair<std::size_t, std::size_t>>(
-                      [tile_bytes] __device__(
-                        dst_buf_info const& buf) -> cuda::std::pair<std::size_t, std::size_t> {
-                        auto const bytes =
-                          buf.num_elements * static_cast<std::size_t>(buf.element_size);
-                        if (bytes == 0) { return {1, 0}; }
-                        return {cudf::detail::div_rounding_up_safe(bytes, tile_bytes), tile_bytes};
-                      }));
+  thrust::transform(
+    rmm::exec_policy_nosync(stream, temp_mr),
+    d_dst_buf_info,
+    d_dst_buf_info + num_bufs,
+    batches.begin(),
+    cuda::proclaim_return_type<cuda::std::pair<std::size_t, std::size_t>>(
+      [tile_bytes] __device__(dst_buf_info const& buf) { return tiles_of(buf, tile_bytes); }));
 
   return chunk_iteration_state::create(
     batches, num_bufs, d_dst_buf_info, h_buf_sizes, num_partitions, 0, stream, temp_mr);
@@ -3408,11 +3417,8 @@ segment_counts count_segments(host_span<dst_buf_info const> destinations,
   segment_counts result{std::vector<std::size_t>(num_partitions), 0};
   for (std::size_t partition = 0; partition < num_partitions; ++partition) {
     for (std::size_t source = 0; source < num_source_buffers; ++source) {
-      auto const& destination = destinations[partition * num_source_buffers + source];
-      auto const bytes =
-        destination.num_elements * static_cast<std::size_t>(destination.element_size);
       auto const count =
-        bytes == 0 ? std::size_t{1} : cudf::detail::div_rounding_up_safe(bytes, tile_bytes);
+        tiles_of(destinations[partition * num_source_buffers + source], tile_bytes).first;
       CUDF_EXPECTS(
         count <= std::numeric_limits<std::size_t>::max() - result.per_partition[partition],
         "fused FOR segment count overflow");

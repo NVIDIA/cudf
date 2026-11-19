@@ -1975,6 +1975,46 @@ CUDF_HOST_DEVICE dst_buf_info make_dst_buf_info(src_buf_info const& src_info,
 }
 
 /**
+ * @brief Describes batch `batch_index` of the copy of destination buffer `in`, when the copy is
+ * split into batches of `batch_size` bytes.
+ *
+ * @param in The destination buffer
+ * @param batch_index Index of the batch within the buffer
+ * @param batch_size Bytes copied by each batch
+ * @return The destination buffer information of the batch
+ */
+CUDF_HOST_DEVICE dst_buf_info make_batch_dst_buf_info(dst_buf_info const& in,
+                                                      size_type batch_index,
+                                                      std::size_t batch_size)
+{
+  // adjust info
+  dst_buf_info out = in;
+
+  std::size_t const elements_per_batch = out.element_size == 0 ? 0 : batch_size / out.element_size;
+  out.num_elements                     = ((batch_index + 1) * elements_per_batch) > in.num_elements
+                                           ? in.num_elements - (batch_index * elements_per_batch)
+                                           : elements_per_batch;
+
+  std::size_t const rows_per_batch =
+    // if this is a validity buffer, each element is a bitmask_type, which
+    // corresponds to 32 rows.
+    out.valid_count > 0 ? elements_per_batch * cudf::detail::size_in_bits<bitmask_type>()
+                        : elements_per_batch;
+  out.num_rows = ((batch_index + 1) * rows_per_batch) > in.num_rows
+                   ? in.num_rows - (batch_index * rows_per_batch)
+                   : rows_per_batch;
+
+  out.src_element_index = in.src_element_index + (batch_index * elements_per_batch);
+  out.dst_offset        = in.dst_offset + (batch_index * batch_size);
+
+  // out.bytes and out.buf_size are unneeded here because they are only used to
+  // calculate real output buffer sizes. the data we are generating here is
+  // purely intermediate for the purposes of doing more uniform copying of data
+  // underneath the final structure of the output
+  return out;
+}
+
+/**
  * @brief Functor for returning the number of batches an input buffer is being
  * subdivided into during the repartitioning step.
  *
@@ -2509,47 +2549,20 @@ std::unique_ptr<chunk_iteration_state> chunk_iteration_state::create(
   cuda::device_buffer<dst_buf_info> d_batched_dst_buf_info(
     stream, temp_mr, num_batches, cuda::no_init);
 
-  thrust::for_each(
-    rmm::exec_policy_nosync(stream, temp_mr),
-    iter,
-    iter + num_batches,
-    [d_orig_dst_buf_info,
-     d_batched_dst_buf_info = d_batched_dst_buf_info.data(),
-     batches                = batches.data(),
-     d_batch_offsets        = d_batch_offsets.begin(),
-     out_to_in_index] __device__(size_type i) {
-      size_type const in_buf_index = out_to_in_index(i);
-      size_type const batch_index  = i - d_batch_offsets[in_buf_index];
-      auto const batch_size        = cuda::std::get<1>(batches[in_buf_index]);
-      dst_buf_info const& in       = d_orig_dst_buf_info[in_buf_index];
-
-      // adjust info
-      dst_buf_info& out = d_batched_dst_buf_info[i];
-      out               = in;
-
-      std::size_t const elements_per_batch =
-        out.element_size == 0 ? 0 : batch_size / out.element_size;
-      out.num_elements = ((batch_index + 1) * elements_per_batch) > in.num_elements
-                           ? in.num_elements - (batch_index * elements_per_batch)
-                           : elements_per_batch;
-
-      std::size_t const rows_per_batch =
-        // if this is a validity buffer, each element is a bitmask_type, which
-        // corresponds to 32 rows.
-        out.valid_count > 0 ? elements_per_batch * cudf::detail::size_in_bits<bitmask_type>()
-                            : elements_per_batch;
-      out.num_rows = ((batch_index + 1) * rows_per_batch) > in.num_rows
-                       ? in.num_rows - (batch_index * rows_per_batch)
-                       : rows_per_batch;
-
-      out.src_element_index = in.src_element_index + (batch_index * elements_per_batch);
-      out.dst_offset        = in.dst_offset + (batch_index * batch_size);
-
-      // out.bytes and out.buf_size are unneeded here because they are only used to
-      // calculate real output buffer sizes. the data we are generating here is
-      // purely intermediate for the purposes of doing more uniform copying of data
-      // underneath the final structure of the output
-    });
+  thrust::for_each(rmm::exec_policy_nosync(stream, temp_mr),
+                   iter,
+                   iter + num_batches,
+                   [d_orig_dst_buf_info,
+                    d_batched_dst_buf_info = d_batched_dst_buf_info.data(),
+                    batches                = batches.data(),
+                    d_batch_offsets        = d_batch_offsets.begin(),
+                    out_to_in_index] __device__(size_type i) {
+                     size_type const in_buf_index = out_to_in_index(i);
+                     d_batched_dst_buf_info[i] =
+                       make_batch_dst_buf_info(d_orig_dst_buf_info[in_buf_index],
+                                               i - d_batch_offsets[in_buf_index],
+                                               cuda::std::get<1>(batches[in_buf_index]));
+                   });
 
   /**
    * In the chunked case, this is the code that fixes up the offsets of each batch

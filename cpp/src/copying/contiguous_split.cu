@@ -3318,10 +3318,7 @@ storage_type storage_for(type_id id)
  * Only data buffers of eligible top-level columns receive an encoded storage
  * type. Validity buffers, nested children, and unsupported columns remain raw.
  */
-rmm::device_uvector<source_info> make_source_infos(table_view const& input,
-                                                   size_type expected_source_count,
-                                                   cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+std::vector<source_info> make_source_infos(table_view const& input, size_type expected_source_count)
 {
   std::vector<source_info> host_infos(static_cast<std::size_t>(expected_source_count),
                                       source_info{storage_type::raw});
@@ -3336,7 +3333,7 @@ rmm::device_uvector<source_info> make_source_infos(table_view const& input,
   });
   CUDF_EXPECTS(next_source == host_infos.size(),
                "fused FOR source metadata does not match contiguous-split buffer order");
-  return detail::make_device_uvector_async(host_infos, stream, mr);
+  return host_infos;
 }
 
 /**
@@ -3601,6 +3598,37 @@ void reduce_valid_counts(chunk_iteration_state const& batches,
 }
 
 /**
+ * @brief Constructs the payload of one partition.
+ *
+ * @param input The packed table
+ * @param buffers The partition's destination buffers, in source buffer order, with valid counts
+ * @param wire_buffer The wire buffer the kernel wrote
+ * @param wire_size Bytes the kernel wrote to `wire_buffer`
+ * @param segment_count Number of segment descriptors at the start of `wire_buffer`
+ * @param logical_size Size of the reconstructed packed allocation
+ * @param stream CUDA stream used for device memory operations
+ * @return The payload
+ */
+fused_for_packed_columns make_packed_result(table_view const& input,
+                                            dst_buf_info const* buffers,
+                                            rmm::device_buffer&& wire_buffer,
+                                            std::size_t wire_size,
+                                            std::size_t segment_count,
+                                            std::size_t logical_size,
+                                            cuda::stream_ref stream)
+{
+  detail::metadata_builder builder{input.num_columns(), std::nullopt};
+  populate_metadata(input.begin(), input.end(), buffers, builder);
+
+  CUDF_EXPECTS(wire_size <= wire_buffer.size(), "fused FOR wire output exceeded its allocation");
+  wire_buffer.resize(wire_size, stream);
+  return fused_for_packed_columns{std::make_unique<std::vector<std::uint8_t>>(builder.build()),
+                                  std::make_unique<rmm::device_buffer>(std::move(wire_buffer)),
+                                  segment_count,
+                                  logical_size};
+}
+
+/**
  * @brief Copies final sizes to the host and constructs the packed results.
  */
 std::vector<fused_for_packed_columns> finish_results(
@@ -3618,22 +3646,18 @@ std::vector<fused_for_packed_columns> finish_results(
   detail::cuda_memcpy_async<std::uint64_t>(host_wire_offsets, wire_offsets, stream);
   cudf::detail::sync_stream(stream);
 
+  auto const buffers_per_partition = partition_info.h_dst_buf_info.size() / num_partitions;
   std::vector<fused_for_packed_columns> result;
   result.reserve(num_partitions);
-  auto current_info = partition_info.h_dst_buf_info.data();
   for (std::size_t partition = 0; partition < num_partitions; ++partition) {
-    detail::metadata_builder builder{input.num_columns(), std::nullopt};
-    current_info = populate_metadata(input.begin(), input.end(), current_info, builder);
-
-    auto const wire_size = static_cast<std::size_t>(host_wire_offsets[partition]);
-    CUDF_EXPECTS(wire_size <= storage.buffers[partition].size(),
-                 "fused FOR wire output exceeded its allocation");
-    storage.buffers[partition].resize(wire_size, stream);
-    result.push_back(fused_for_packed_columns{
-      std::make_unique<std::vector<std::uint8_t>>(builder.build()),
-      std::make_unique<rmm::device_buffer>(std::move(storage.buffers[partition])),
-      segment_counts[partition],
-      partition_info.h_buf_sizes[partition]});
+    result.push_back(
+      make_packed_result(input,
+                         partition_info.h_dst_buf_info.data() + partition * buffers_per_partition,
+                         std::move(storage.buffers[partition]),
+                         host_wire_offsets[partition],
+                         segment_counts[partition],
+                         partition_info.h_buf_sizes[partition],
+                         stream));
   }
   return result;
 }
@@ -3682,8 +3706,9 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
   CUDF_EXPECTS(counts.total == static_cast<std::size_t>(num_batches),
                "fused FOR host and device segment counts disagree");
 
-  auto source_infos = fused_for::make_source_infos(input, num_src_bufs, stream, temp_mr);
-  auto storage      = fused_for::allocate_wire_storage(
+  auto source_infos = detail::make_device_uvector_async(
+    fused_for::make_source_infos(input, num_src_bufs), stream, temp_mr);
+  auto storage = fused_for::allocate_wire_storage(
     counts.per_partition, partition_info->h_buf_sizes, stream, mr.get_output_mr());
   auto pointers = setup_src_and_dst_pointers(
     input, num_partitions, num_src_bufs, storage.buffers, stream, temp_mr);

@@ -3473,6 +3473,38 @@ wire_storage allocate_wire_storage(std::vector<std::size_t> const& counts,
 }
 
 /**
+ * @brief Returns the bytes of device memory the segment placement state of `num_tiles` tiles needs.
+ */
+std::size_t segment_placement_state_bytes(size_type num_tiles)
+{
+  std::size_t bytes = 0;
+  CUDF_CUDA_TRY(fused_for_impl::segment_placement_state::AllocationSize(num_tiles, bytes));
+  return bytes;
+}
+
+/**
+ * @brief Builds the segment placement state of `num_tiles` tiles in `storage` and initializes it on
+ * `stream`.
+ */
+fused_for_impl::segment_placement_state make_segment_placement_state(size_type num_tiles,
+                                                                     void* storage,
+                                                                     std::size_t storage_bytes,
+                                                                     cuda::stream_ref stream)
+{
+  fused_for_impl::segment_placement_state state;
+  CUDF_CUDA_TRY(state.Init(num_tiles, storage, storage_bytes));
+  if (num_tiles > 0) {
+    constexpr int threads_per_block = 256;
+    fused_for_impl::initialize_segment_placement<<<cuda::ceil_div(num_tiles, threads_per_block),
+                                                   threads_per_block,
+                                                   0,
+                                                   stream.get()>>>(state, num_tiles);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  return state;
+}
+
+/**
  * @brief Device memory behind the segment placement of one pack kernel launch.
  */
 struct segment_placement_storage {
@@ -3494,25 +3526,15 @@ segment_placement_storage make_segment_placement(size_type num_tiles,
                                                  cuda::stream_ref stream,
                                                  rmm::device_async_resource_ref temp_mr)
 {
-  std::size_t state_bytes = 0;
-  CUDF_CUDA_TRY(fused_for_impl::segment_placement_state::AllocationSize(num_tiles, state_bytes));
   segment_placement_storage result{
-    rmm::device_buffer(state_bytes, stream, temp_mr),
+    rmm::device_buffer(segment_placement_state_bytes(num_tiles), stream, temp_mr),
     detail::make_device_uvector_async(segment_bases, stream, temp_mr),
     {}};
-  CUDF_CUDA_TRY(
-    result.placement.state.Init(num_tiles, result.scan_state.data(), result.scan_state.size()));
-  result.placement.segment_bases = result.bases.data();
-  result.placement.wire_sizes    = wire_sizes.data();
-  if (num_tiles > 0) {
-    constexpr int threads_per_block = 256;
-    fused_for_impl::initialize_segment_placement<<<cuda::ceil_div(num_tiles, threads_per_block),
-                                                   threads_per_block,
-                                                   0,
-                                                   stream.get()>>>(result.placement.state,
-                                                                   num_tiles);
-    CUDF_CUDA_TRY(cudaGetLastError());
-  }
+  result.placement = fused_for_impl::segment_placement{
+    make_segment_placement_state(
+      num_tiles, result.scan_state.data(), result.scan_state.size(), stream),
+    result.bases.data(),
+    wire_sizes.data()};
   return result;
 }
 
@@ -3662,6 +3684,305 @@ std::vector<fused_for_packed_columns> finish_results(
   return result;
 }
 
+/**
+ * @brief Returns the destination buffers of `input` packed as one partition, in source buffer
+ * order and with their offsets in the packed allocation.
+ *
+ * A buffer that neither holds nor follows offsets copies its own column's rows, which the host
+ * knows. Strings and lists need their offsets from the device, so a table with them is planned by
+ * `compute_num_bufs_and_splits`.
+ *
+ * @param input The table to pack
+ * @param sources The source buffers of `input`, as listed by `setup_source_buf_info`
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param temp_mr Memory resource for temporaries
+ * @return One destination buffer per source buffer
+ */
+std::vector<dst_buf_info> single_partition_buffers(table_view const& input,
+                                                   std::span<src_buf_info const> sources,
+                                                   cuda::stream_ref stream,
+                                                   rmm::device_async_resource_ref temp_mr)
+{
+  auto const needs_device_offsets = std::ranges::any_of(sources, [](src_buf_info const& source) {
+    return source.is_offsets || source.parent_offsets_index >= 0;
+  });
+  if (needs_device_offsets) {
+    auto const buffers = std::get<2>(compute_num_bufs_and_splits(input, {}, stream, temp_mr));
+    return {buffers->h_dst_buf_info.begin(), buffers->h_dst_buf_info.end()};
+  }
+
+  std::vector<dst_buf_info> result;
+  result.reserve(sources.size());
+  std::size_t offset = 0;
+  for (std::size_t index = 0; index < sources.size(); ++index) {
+    auto const& source       = sources[index];
+    auto const [first, last] = root_rows(source, source.column_offset, 0, input.num_rows());
+    result.push_back(make_dst_buf_info(source, first, last, 0, static_cast<int>(index), 0));
+    result.back().dst_offset = offset;
+    offset += result.back().buf_size;
+  }
+  return result;
+}
+
+/**
+ * @brief Cuts the destination buffers of one partition into tiles on the device, as
+ * `chunk_iteration_state::create` cuts destination buffers into copy batches.
+ *
+ * @param buffers Destination buffer of each source buffer, in device memory
+ * @param num_buffers Number of destination buffers
+ * @param batch_offsets Index of the first tile of each buffer, and the tile count, in device memory
+ * @param num_tiles Number of tiles
+ * @param tile_bytes Logical bytes of each tile
+ * @param tiles Device output, one copy batch per tile
+ * @param stream CUDA stream used for the kernel
+ * @param temp_mr Memory resource for the execution policy
+ */
+void cut_tiles(dst_buf_info const* buffers,
+               int num_buffers,
+               size_type const* batch_offsets,
+               size_type num_tiles,
+               std::size_t tile_bytes,
+               dst_buf_info* tiles,
+               cuda::stream_ref stream,
+               rmm::device_async_resource_ref temp_mr)
+{
+  thrust::for_each(
+    rmm::exec_policy_nosync(stream, temp_mr),
+    cuda::counting_iterator<size_type>{0},
+    cuda::counting_iterator<size_type>{num_tiles},
+    [buffers,
+     batch_offsets,
+     tiles,
+     tile_bytes,
+     out_to_in_index =
+       out_to_in_index_function{batch_offsets, num_buffers}] __device__(size_type tile) {
+      auto const buffer_index = out_to_in_index(tile);
+      auto const& buffer      = buffers[buffer_index];
+      tiles[tile]             = make_batch_dst_buf_info(
+        buffer, tile - batch_offsets[buffer_index], tiles_of(buffer, tile_bytes).second);
+    });
+}
+
+/**
+ * @brief The device memory of a single-partition pack, built on the host and uploaded with one
+ * copy.
+ *
+ * As in main's packed blocks of memory, every section starts at a multiple of `split_align`. The
+ * host block is pinned, so the upload and the read back of the wire size do not stage through
+ * pageable memory. Only per-buffer information is uploaded; the tiles are cut on the device, as
+ * `chunk_iteration_state::create` cuts copy batches, so the upload does not grow with the tile
+ * count.
+ */
+class single_partition_plan {
+ public:
+  /**
+   * @brief Uploads the kernel arguments of one partition and cuts its tiles on the device.
+   *
+   * @param buffers Destination buffer of each source buffer
+   * @param batch_offsets Index of the first tile of each source buffer, and the tile count
+   * @param tile_bytes Logical bytes of each tile
+   * @param source_infos Fused metadata of each source buffer
+   * @param src_bufs Base pointer of each source buffer
+   * @param wire_buffer The partition's wire buffer
+   * @param descriptor_bytes Bytes reserved for segment descriptors at the start of `wire_buffer`
+   * @param stream CUDA stream used for the upload and the scan state initialization
+   * @param temp_mr Memory resource for the device copy of the plan
+   */
+  single_partition_plan(std::span<dst_buf_info const> buffers,
+                        std::span<size_type const> batch_offsets,
+                        std::size_t tile_bytes,
+                        std::span<source_info const> source_infos,
+                        std::span<std::uint8_t const* const> src_bufs,
+                        std::uint8_t* wire_buffer,
+                        std::uint64_t descriptor_bytes,
+                        cuda::stream_ref stream,
+                        rmm::device_async_resource_ref temp_mr)
+    : buffers_offset{reserve<dst_buf_info>(buffers.size())},
+      src_bufs_offset{reserve<std::uint8_t const*>(src_bufs.size())},
+      dst_bufs_offset{reserve<std::uint8_t*>(1)},
+      wire_offset_offset{reserve<std::uint64_t>(1)},
+      segment_base_offset{reserve<std::uint64_t>(1)},
+      batch_offsets_offset{reserve<size_type>(batch_offsets.size())},
+      source_infos_offset{reserve<source_info>(source_infos.size())},
+      upload_size{size},
+      num_tiles{batch_offsets.back()},
+      tiles_offset{reserve<dst_buf_info>(static_cast<std::size_t>(num_tiles))},
+      scan_state_offset{reserve<std::byte>(segment_placement_state_bytes(num_tiles))},
+      num_source_buffers{static_cast<size_type>(source_infos.size())},
+      host{detail::make_pinned_vector_async<std::uint8_t>(upload_size, stream)},
+      device{stream, temp_mr, size, cuda::no_init}
+  {
+    write_section(buffers_offset, buffers);
+    write_section(src_bufs_offset, src_bufs);
+    write_section(dst_bufs_offset, std::span{&wire_buffer, 1});
+    write_section(wire_offset_offset, std::span{&descriptor_bytes, 1});
+    write_section(segment_base_offset, std::span{&descriptor_bytes, 1});
+    write_section(batch_offsets_offset, batch_offsets);
+    write_section(source_infos_offset, source_infos);
+    detail::cuda_memcpy_async<std::uint8_t>(
+      device_span<std::uint8_t>{device_data(), upload_size}, host, stream);
+
+    // The tiles and the scan state follow the uploaded sections and are built on the device.
+    cut_tiles(device_section<dst_buf_info>(buffers_offset),
+              static_cast<int>(buffers.size()),
+              device_section<size_type>(batch_offsets_offset),
+              num_tiles,
+              tile_bytes,
+              device_section<dst_buf_info>(tiles_offset),
+              stream,
+              temp_mr);
+    scan_state = make_segment_placement_state(
+      num_tiles, device_data() + scan_state_offset, size - scan_state_offset, stream);
+  }
+
+  /**
+   * @brief Returns the kernel arguments, which point into the uploaded plan.
+   */
+  [[nodiscard]] pack_arguments arguments()
+  {
+    return pack_arguments{
+      device_section<std::uint8_t const*>(src_bufs_offset),
+      device_section<std::uint8_t*>(dst_bufs_offset),
+      device_section<source_info>(source_infos_offset),
+      device_section<dst_buf_info>(tiles_offset),
+      device_section<size_type>(batch_offsets_offset),
+      num_source_buffers,
+      fused_for_impl::segment_placement{scan_state,
+                                        device_section<std::uint64_t>(segment_base_offset),
+                                        device_section<std::uint64_t>(wire_offset_offset)}};
+  }
+
+  /**
+   * @brief Waits for the work on `stream` and returns the bytes the kernel wrote to the wire
+   * buffer.
+   */
+  [[nodiscard]] std::uint64_t wire_size(cuda::stream_ref stream)
+  {
+    auto const wire_offset =
+      host_span<std::uint64_t>{reinterpret_cast<std::uint64_t*>(host.data() + wire_offset_offset),
+                               1,
+                               host.get_allocator().is_device_accessible()};
+    detail::cuda_memcpy<std::uint64_t>(
+      wire_offset,
+      device_span<std::uint64_t const>{device_section<std::uint64_t>(wire_offset_offset), 1},
+      stream);
+    return wire_offset[0];
+  }
+
+ private:
+  /// Reserves an aligned section for `count` values of `T` and returns its byte offset
+  template <typename T>
+  std::size_t reserve(std::size_t count)
+  {
+    auto const offset = size;
+    size += cudf::detail::round_up_safe(count * sizeof(T), split_align);
+    return offset;
+  }
+
+  template <typename T>
+  void write_section(std::size_t offset, std::span<T> values)
+  {
+    std::memcpy(host.data() + offset, values.data(), values.size_bytes());
+  }
+
+  [[nodiscard]] std::uint8_t* device_data()
+  {
+    return reinterpret_cast<std::uint8_t*>(device.data());
+  }
+
+  template <typename T>
+  [[nodiscard]] T* device_section(std::size_t offset)
+  {
+    return reinterpret_cast<T*>(device_data() + offset);
+  }
+
+  std::size_t size{0};
+  std::size_t const buffers_offset;
+  std::size_t const src_bufs_offset;
+  std::size_t const dst_bufs_offset;
+  std::size_t const wire_offset_offset;
+  std::size_t const segment_base_offset;
+  std::size_t const batch_offsets_offset;
+  std::size_t const source_infos_offset;
+  std::size_t const upload_size;  // Bytes of the sections built on the host
+  size_type const num_tiles;
+  std::size_t const tiles_offset;
+  std::size_t const scan_state_offset;
+  size_type const num_source_buffers;
+  fused_for_impl::segment_placement_state scan_state;
+  detail::host_vector<std::uint8_t> host;
+  cuda::device_buffer<std::byte> device;
+};
+
+/**
+ * @brief Packs `input` as one partition.
+ *
+ * The partition is planned on the host, so the pack needs one upload, the segment placement
+ * initialization, one pack kernel, and one read back of the wire size, instead of the split
+ * planning's device passes and read backs.
+ *
+ * @param input The table to pack, with at least one row and one column
+ * @param stream CUDA stream used for all work
+ * @param mr Device memory resources for the returned wire buffer and temporaries
+ * @param options Tile size and physical layout
+ * @return The payload
+ */
+fused_for_packed_columns pack_single_partition(table_view const& input,
+                                               cuda::stream_ref stream,
+                                               cudf::memory_resources mr,
+                                               fused_for_options const& options)
+{
+  auto const temp_mr      = mr.get_temporary_mr();
+  auto const num_src_bufs = count_src_bufs(input.begin(), input.end());
+  std::vector<src_buf_info> sources(num_src_bufs);
+  setup_source_buf_info(input.begin(), input.end(), sources.data(), sources.data(), stream);
+  auto buffers            = single_partition_buffers(input, sources, stream, temp_mr);
+  auto const logical_size = buffers.back().dst_offset + buffers.back().buf_size;
+
+  // Tiles are cut from the buffers before their valid counts are resolved: a buffer's valid count
+  // flags it as validity for the copy.
+  auto const num_tiles = count_segments(buffers, 1, buffers.size(), options.tile_bytes).total;
+  CUDF_EXPECTS(num_tiles <= static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
+               "fused FOR tile count overflow");
+  std::vector<size_type> batch_offsets{0};
+  batch_offsets.reserve(buffers.size() + 1);
+  for (auto const& buffer : buffers) {
+    batch_offsets.push_back(batch_offsets.back() +
+                            static_cast<size_type>(tiles_of(buffer, options.tile_bytes).first));
+  }
+
+  std::vector<std::uint8_t const*> src_bufs(num_src_bufs);
+  setup_src_buf_data(input.begin(), input.end(), src_bufs.data());
+  auto storage = allocate_wire_storage(
+    std::vector<std::size_t>{num_tiles}, &logical_size, stream, mr.get_output_mr());
+  auto plan = single_partition_plan(buffers,
+                                    batch_offsets,
+                                    options.tile_bytes,
+                                    make_source_infos(input, num_src_bufs),
+                                    src_bufs,
+                                    static_cast<std::uint8_t*>(storage.buffers.front().data()),
+                                    storage.initial_offsets.front(),
+                                    stream,
+                                    temp_mr);
+  launch_pack(options.layout,
+              static_cast<size_type>(num_tiles),
+              options.tile_bytes,
+              plan.arguments(),
+              stream);
+
+  // Null counts are resolved while the kernel runs. Only children of sliced parents are recounted
+  // on the device.
+  resolve_valid_counts(input, buffers, stream, temp_mr);
+  auto const wire_size = plan.wire_size(stream);
+  return make_packed_result(input,
+                            buffers.data(),
+                            std::move(storage.buffers.front()),
+                            wire_size,
+                            num_tiles,
+                            logical_size,
+                            stream);
+}
+
 }  // namespace fused_for
 
 std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view const& input,
@@ -3680,6 +4001,11 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
   if (check_inputs(input, splits)) {
     return fused_for::make_unencoded_results(
       cudf::detail::contiguous_split(input, splits, stream, mr));
+  }
+  if (splits.empty()) {
+    std::vector<fused_for_packed_columns> result;
+    result.push_back(fused_for::pack_single_partition(input, stream, mr, options));
+    return result;
   }
 
   auto const num_partitions = splits.size() + 1;

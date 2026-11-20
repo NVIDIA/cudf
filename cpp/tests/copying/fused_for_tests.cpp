@@ -11,6 +11,9 @@
 #include <cudf/copying.hpp>
 #include <cudf/detail/fused_for.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/dictionary/encode.hpp>
+#include <cudf/filling.hpp>
+#include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -25,8 +28,10 @@
 #include <cstdint>
 #include <iterator>
 #include <limits>
+#include <memory>
 #include <span>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 namespace {
@@ -54,6 +59,54 @@ std::vector<cudf::detail::fused_for_segment> copy_descriptors_to_host(
                                 stream.get()));
   CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
   return result;
+}
+
+/**
+ * @brief Expects two byte sequences to be equal, reporting the first differing byte instead of
+ * printing both.
+ */
+void expect_same_bytes(std::vector<std::uint8_t> const& actual,
+                       std::vector<std::uint8_t> const& expected)
+{
+  ASSERT_EQ(actual.size(), expected.size());
+  auto const [mismatch, unused] = std::mismatch(actual.begin(), actual.end(), expected.begin());
+  EXPECT_EQ(mismatch, actual.end())
+    << "first differing byte " << std::distance(actual.begin(), mismatch);
+}
+
+/**
+ * @brief The host copy of a fused FOR payload: its metadata, counts, and wire bytes.
+ */
+struct payload_bytes {
+  std::vector<std::uint8_t> metadata;
+  std::size_t segment_count;
+  std::size_t logical_data_size;
+  std::vector<std::uint8_t> wire;
+};
+
+payload_bytes bytes_of(cudf::detail::fused_for_packed_columns const& payload,
+                       cuda::stream_ref stream)
+{
+  std::vector<std::uint8_t> wire(payload.wire_data->size());
+  if (!wire.empty()) {
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      wire.data(), payload.wire_data->data(), wire.size(), cudaMemcpyDefault, stream.get()));
+    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+  }
+  return payload_bytes{
+    *payload.metadata, payload.segment_count, payload.logical_data_size, std::move(wire)};
+}
+
+/**
+ * @brief Expects two payloads to hold the same bytes. Segments are placed in tile order, so equal
+ * payloads are equal byte for byte.
+ */
+void expect_same_payload(payload_bytes const& actual, payload_bytes const& expected)
+{
+  EXPECT_EQ(actual.segment_count, expected.segment_count);
+  EXPECT_EQ(actual.logical_data_size, expected.logical_data_size);
+  expect_same_bytes(actual.metadata, expected.metadata);
+  expect_same_bytes(actual.wire, expected.wire);
 }
 
 void expect_packed_equivalent(cudf::packed_columns const& expected,
@@ -343,15 +396,6 @@ TEST_F(FusedForSplitTest, PackingTheSameInputGivesIdenticalWireBytes)
     return wire;
   };
 
-  // Reports the first differing byte instead of printing both buffers.
-  auto expect_same_bytes = [](std::vector<std::uint8_t> const& actual,
-                              std::vector<std::uint8_t> const& expected) {
-    ASSERT_EQ(actual.size(), expected.size());
-    auto const [mismatch, unused] = std::mismatch(actual.begin(), actual.end(), expected.begin());
-    EXPECT_EQ(mismatch, actual.end())
-      << "first differing wire byte " << std::distance(actual.begin(), mismatch);
-  };
-
   auto const first_pack = wire_bytes(cudf::detail::pack_fused_for(input, stream, mr, options));
   auto const first_split =
     cudf::detail::contiguous_split_fused_for(input, splits, stream, mr, options);
@@ -636,4 +680,238 @@ TEST_F(FusedForSplitTest, RejectsMalformedEnvelope)
     packed.segment_count = 0;
     EXPECT_THROW(cudf::detail::decode_fused_for(std::move(packed), stream, mr), cudf::logic_error);
   }
+}
+
+namespace {
+
+constexpr cudf::size_type payload_case_rows = 5'000;
+
+/**
+ * @brief A table to pack, and the table that owns its columns.
+ */
+struct payload_case {
+  std::string name;
+  std::shared_ptr<cudf::table> owner;
+  cudf::table_view view;
+};
+
+/**
+ * @brief Returns a column of `rows` values `first + i % period`, with every `null_every`-th row
+ * null when `null_every` is positive.
+ */
+template <typename T, typename Rep = T>
+std::unique_ptr<cudf::column> sequence_column(cudf::size_type rows,
+                                              std::type_identity_t<Rep> first,
+                                              std::type_identity_t<Rep> period,
+                                              cudf::size_type null_every = 0)
+{
+  std::vector<Rep> values(rows);
+  std::vector<bool> valid(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    values[i] = static_cast<Rep>(first + static_cast<Rep>(i % period));
+    valid[i]  = null_every <= 0 || i % null_every != 0;
+  }
+  if (null_every <= 0) {
+    return cudf::test::fixed_width_column_wrapper<T, Rep>(values.begin(), values.end()).release();
+  }
+  return cudf::test::fixed_width_column_wrapper<T, Rep>(values.begin(), values.end(), valid.begin())
+    .release();
+}
+
+template <typename Rep>
+std::unique_ptr<cudf::column> decimal_column(cudf::size_type rows,
+                                             Rep first,
+                                             Rep period,
+                                             numeric::scale_type scale,
+                                             cudf::size_type null_every)
+{
+  std::vector<Rep> values(rows);
+  std::vector<bool> valid(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    values[i] = first + static_cast<Rep>(i % period);
+    valid[i]  = i % null_every != 0;
+  }
+  return cudf::test::fixed_point_column_wrapper<Rep>(
+           values.begin(), values.end(), valid.begin(), scale)
+    .release();
+}
+
+std::unique_ptr<cudf::column> strings_column(cudf::size_type rows, cudf::size_type null_every)
+{
+  std::vector<std::string> values(rows);
+  std::vector<bool> valid(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    values[i] = std::string(i % 13, static_cast<char>('a' + i % 26));
+    valid[i]  = i % null_every != 0;
+  }
+  return cudf::test::strings_column_wrapper(values.begin(), values.end(), valid.begin()).release();
+}
+
+payload_case make_case(std::string name, std::vector<std::unique_ptr<cudf::column>>&& columns)
+{
+  auto owner      = std::make_shared<cudf::table>(std::move(columns));
+  auto const view = owner->view();
+  return payload_case{std::move(name), std::move(owner), view};
+}
+
+payload_case sliced_case(std::string name, payload_case const& source)
+{
+  auto const rows   = source.view.num_rows();
+  auto const sliced = cudf::slice(source.view, {17, rows - 19});
+  return payload_case{std::move(name), source.owner, sliced.front()};
+}
+
+/**
+ * @brief Tables that cover each kind of buffer a pack plans: encodable and raw fixed-width data,
+ * validity with and without a bit shift, strings and lists (offsets), struct and dictionary
+ * children, and empty, single-row and all-null columns.
+ */
+std::vector<payload_case> payload_cases()
+{
+  constexpr auto rows = payload_case_rows;
+  std::vector<payload_case> cases;
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(sequence_column<std::int16_t>(rows, -100, 200));
+    columns.push_back(sequence_column<std::int32_t>(rows, -30'000, 60'000));
+    columns.push_back(sequence_column<std::int64_t>(rows, 4'000'000'000LL, 1'000));
+    columns.push_back(sequence_column<std::uint16_t>(rows, 7, 50));
+    columns.push_back(sequence_column<std::uint32_t>(rows, 70'000, 300));
+    columns.push_back(sequence_column<std::uint64_t>(rows, 1ULL << 40, 5'000));
+    columns.push_back(
+      sequence_column<cudf::timestamp_ms, cudf::timestamp_ms::rep>(rows, 1'700'000'000'000LL, 86));
+    columns.push_back(sequence_column<cudf::duration_D, cudf::duration_D::rep>(rows, -3, 9));
+    columns.push_back(sequence_column<float, std::int32_t>(rows, -500, 1'000));
+    columns.push_back(sequence_column<bool, std::int8_t>(rows, 0, 2));
+    cases.push_back(make_case("fixed_width", std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(sequence_column<std::int64_t>(rows, -4'000'000, 4'000, 7));
+    columns.push_back(sequence_column<std::int32_t>(rows, 10, 100, 3));
+    columns.push_back(sequence_column<std::int64_t>(rows, 5, 10, 1));
+    columns.push_back(
+      decimal_column<std::int32_t>(rows, -50'000, 4'000, numeric::scale_type{-2}, 5));
+    columns.push_back(
+      decimal_column<std::int64_t>(rows, -5'000'000'000'000LL, 20'000, numeric::scale_type{-4}, 9));
+    columns.push_back(decimal_column<__int128_t>(rows, 1, 77, numeric::scale_type{-10}, 4));
+    cases.push_back(make_case("nullable_and_decimal", std::move(columns)));
+    cases.push_back(sliced_case("sliced_nullable_and_decimal", cases.back()));
+  }
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(strings_column(rows, 6));
+    columns.push_back(sequence_column<std::int64_t>(rows, 123'456'789LL, 2'048, 10));
+    cases.push_back(make_case("strings", std::move(columns)));
+    cases.push_back(sliced_case("sliced_strings", cases.back()));
+  }
+  {
+    cudf::test::lists_column_wrapper<std::int32_t> lists{{1, 2, 3}, {}, {4}, {5, 6}, {70'000}};
+    auto repeated = cudf::repeat(cudf::table_view{{lists}}, rows / 5)->release();
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(std::move(repeated.front()));
+    columns.push_back(sequence_column<std::int32_t>(rows, 1, 3));
+    cases.push_back(make_case("lists", std::move(columns)));
+    cases.push_back(sliced_case("sliced_lists", cases.back()));
+  }
+  {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.push_back(sequence_column<std::int64_t>(rows, 9'000'000'000LL, 512));
+    children.push_back(sequence_column<std::int32_t>(rows, -5, 11, 4));
+    std::vector<bool> valid(rows);
+    for (cudf::size_type i = 0; i < rows; ++i) {
+      valid[i] = i % 8 != 0;
+    }
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(cudf::test::structs_column_wrapper(std::move(children), valid).release());
+    columns.push_back(sequence_column<std::int16_t>(rows, 1'000, 30));
+    cases.push_back(make_case("struct", std::move(columns)));
+    cases.push_back(sliced_case("sliced_struct", cases.back()));
+  }
+  {
+    auto const keys = sequence_column<std::int64_t>(rows, 1'000'000, 50, 12);
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(cudf::dictionary::encode(keys->view()));
+    columns.push_back(sequence_column<std::int32_t>(rows, 0, 5));
+    cases.push_back(make_case("dictionary", std::move(columns)));
+    cases.push_back(sliced_case("sliced_dictionary", cases.back()));
+  }
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(sequence_column<std::int64_t>(1, 42, 1));
+    columns.push_back(strings_column(1, 2));
+    cases.push_back(make_case("single_row", std::move(columns)));
+  }
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(sequence_column<std::int64_t>(0, 0, 1));
+    columns.push_back(strings_column(0, 2));
+    cases.push_back(make_case("empty", std::move(columns)));
+  }
+  return cases;
+}
+
+std::string layout_name(cudf::detail::fused_for_layout layout)
+{
+  return layout == cudf::detail::fused_for_layout::bitpacked ? "bitpacked" : "byte_aligned";
+}
+
+}  // namespace
+
+TEST_F(FusedForSplitTest, PackMatchesTheSamePartitionOfASplit)
+{
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  for (auto const& test_case : payload_cases()) {
+    for (auto const layout : {cudf::detail::fused_for_layout::byte_aligned,
+                              cudf::detail::fused_for_layout::bitpacked}) {
+      for (std::size_t const tile_bytes : {std::size_t{1024},
+                                           cudf::detail::fused_for_options::default_tile_bytes,
+                                           largest_supported_tile_bytes}) {
+        auto const label =
+          test_case.name + "/" + layout_name(layout) + "/" + std::to_string(tile_bytes);
+        SCOPED_TRACE(label);
+        auto const options = cudf::detail::fused_for_options{tile_bytes, layout};
+
+        auto packed = cudf::detail::pack_fused_for(test_case.view, stream, mr, options);
+        // A split at the last row keeps every row in its first partition.
+        std::vector<cudf::size_type> const all_rows{test_case.view.num_rows()};
+        auto split =
+          cudf::detail::contiguous_split_fused_for(test_case.view, all_rows, stream, mr, options);
+        ASSERT_EQ(split.size(), 2);
+
+        expect_same_payload(bytes_of(packed, stream), bytes_of(split.front(), stream));
+
+        auto expected = cudf::pack(test_case.view, stream, mr);
+        auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+        expect_packed_equivalent(expected, decoded, stream);
+      }
+    }
+  }
+}
+
+TEST_F(FusedForSplitTest, PackOfFixedWidthColumnsTakesOneTemporaryAllocation)
+{
+  std::vector<std::unique_ptr<cudf::column>> columns;
+  columns.push_back(sequence_column<std::int64_t>(100'000, -4'000'000, 4'000, 7));
+  columns.push_back(sequence_column<std::int32_t>(100'000, 10, 100));
+  columns.push_back(decimal_column<std::int64_t>(100'000, 1, 999, numeric::scale_type{-2}, 3));
+  cudf::table const owner{std::move(columns)};
+  auto const input = cudf::slice(owner.view(), {33, 99'000}).front();
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  rmm::mr::statistics_resource_adaptor output_mr(mr);
+  rmm::mr::statistics_resource_adaptor temp_mr(mr);
+  auto packed =
+    cudf::detail::pack_fused_for(input, stream, cudf::memory_resources{output_mr, temp_mr});
+
+  // The partition is planned on the host: its only temporary is the device copy of the plan, and
+  // its only output is the wire buffer.
+  EXPECT_EQ(temp_mr.get_allocations_counter().total, 1);
+  EXPECT_EQ(output_mr.get_allocations_counter().total, 1);
+
+  auto expected = cudf::pack(input, stream, mr);
+  auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+  expect_packed_equivalent(expected, decoded, stream);
 }

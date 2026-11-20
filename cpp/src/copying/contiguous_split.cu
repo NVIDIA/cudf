@@ -3520,65 +3520,55 @@ segment_placement_storage make_segment_placement(size_type num_tiles,
 }
 
 /**
+ * @brief Device memory read and written by the fused copy kernel.
+ */
+struct pack_arguments {
+  std::uint8_t const** src_bufs;    ///< Source buffer of each source buffer index
+  std::uint8_t** dst_bufs;          ///< Wire buffer of each partition
+  source_info const* source_infos;  ///< Fused metadata of each source buffer
+  dst_buf_info* tiles;              ///< One copy batch per tile, in partition and buffer order
+  size_type const* batch_offsets;   ///< Index of the first tile of each destination buffer
+  size_type num_source_buffers;     ///< Number of source buffers of one partition
+  fused_for_impl::segment_placement placement;  ///< State with which tiles place their segments
+};
+
+/**
  * @brief Launches the fused copy kernel for one physical layout.
  */
 template <bool bitpacked>
-void launch_pack_kernel(size_type num_batches,
+void launch_pack_kernel(size_type num_tiles,
                         std::size_t tile_bytes,
-                        packed_src_and_dst_pointers const& pointers,
-                        device_span<source_info const> source_infos,
-                        chunk_iteration_state& batches,
-                        size_type num_source_buffers,
-                        fused_for_impl::segment_placement const& placement,
+                        pack_arguments const& arguments,
                         cuda::stream_ref stream)
 {
-  auto index_to_buffer =
-    [destinations = pointers.d_dst_bufs, infos = batches.d_batched_dst_buf_info.data()] __device__(
-      unsigned int index) { return destinations[infos[index].dst_buf_index]; };
+  auto index_to_buffer = [destinations = arguments.dst_bufs, infos = arguments.tiles] __device__(
+                           unsigned int index) { return destinations[infos[index].dst_buf_index]; };
   fused_for_impl::copy_partitions_fused_for<fused_for_impl::threads_per_block, bitpacked>
-    <<<num_batches, fused_for_impl::threads_per_block, tile_bytes, stream.get()>>>(
+    <<<num_tiles, fused_for_impl::threads_per_block, tile_bytes, stream.get()>>>(
       index_to_buffer,
-      pointers.d_src_bufs,
-      source_infos.data(),
-      batches.d_batched_dst_buf_info.data(),
-      batches.d_batch_offsets.data(),
-      num_source_buffers,
-      placement);
+      arguments.src_bufs,
+      arguments.source_infos,
+      arguments.tiles,
+      arguments.batch_offsets,
+      arguments.num_source_buffers,
+      arguments.placement);
 }
 
 /**
  * @brief Dispatches the requested physical layout and checks the kernel launch.
  */
 void launch_pack(fused_for_layout layout,
-                 size_type num_batches,
+                 size_type num_tiles,
                  std::size_t tile_bytes,
-                 packed_src_and_dst_pointers const& pointers,
-                 device_span<source_info const> source_infos,
-                 chunk_iteration_state& batches,
-                 size_type num_source_buffers,
-                 fused_for_impl::segment_placement const& placement,
+                 pack_arguments const& arguments,
                  cuda::stream_ref stream)
 {
   switch (layout) {
     case fused_for_layout::byte_aligned:
-      launch_pack_kernel<false>(num_batches,
-                                tile_bytes,
-                                pointers,
-                                source_infos,
-                                batches,
-                                num_source_buffers,
-                                placement,
-                                stream);
+      launch_pack_kernel<false>(num_tiles, tile_bytes, arguments, stream);
       break;
     case fused_for_layout::bitpacked:
-      launch_pack_kernel<true>(num_batches,
-                               tile_bytes,
-                               pointers,
-                               source_infos,
-                               batches,
-                               num_source_buffers,
-                               placement,
-                               stream);
+      launch_pack_kernel<true>(num_tiles, tile_bytes, arguments, stream);
       break;
     default: CUDF_FAIL("Unsupported fused FOR physical layout");
   }
@@ -3701,16 +3691,17 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
   auto placement    = fused_for::make_segment_placement(
     num_batches, storage.initial_offsets, wire_offsets, stream, temp_mr);
 
-  fused_for::launch_pack(
-    options.layout,
-    num_batches,
-    options.tile_bytes,
-    *pointers,
-    device_span<fused_for::source_info const>{source_infos.data(), source_infos.size()},
-    *batches,
-    num_src_bufs,
-    placement.placement,
-    stream);
+  fused_for::launch_pack(options.layout,
+                         num_batches,
+                         options.tile_bytes,
+                         fused_for::pack_arguments{pointers->d_src_bufs,
+                                                   pointers->d_dst_bufs,
+                                                   source_infos.data(),
+                                                   batches->d_batched_dst_buf_info.data(),
+                                                   batches->d_batch_offsets.data(),
+                                                   num_src_bufs,
+                                                   placement.placement},
+                         stream);
   fused_for::reduce_valid_counts(*batches, num_batches, num_bufs, *partition_info, stream, temp_mr);
 
   return fused_for::finish_results(

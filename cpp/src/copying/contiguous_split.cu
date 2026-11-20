@@ -37,6 +37,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cub/agent/single_pass_scan_operators.cuh>
 #include <cub/block/block_reduce.cuh>
 #include <cub/thread/thread_operators.cuh>
 #include <cuda/bit>
@@ -445,18 +446,85 @@ struct tile_encoding {
   }
 };
 
+/// Single-pass scan state that orders segments by tile, one entry per tile.
+using segment_placement_state = cub::ScanTileState<std::uint64_t>;
+
+/// Marks the value of a partition's first tile in the segment placement scan.
+constexpr std::uint64_t partition_start_flag = std::uint64_t{1} << 63;
+
 /**
- * @brief Atomically reserves one aligned segment in a partition's wire buffer.
+ * @brief Sum of aligned segment bytes that restarts at each partition's first tile.
  *
- * @return Byte offset at which the caller owns `bytes` bytes
+ * A sum never reaches `partition_start_flag`, because a wire buffer is far smaller than 2^63 bytes.
  */
-__device__ std::size_t reserve_wire_bytes(std::uint64_t* offsets,
-                                          int partition_index,
-                                          std::size_t bytes)
+struct partition_sum {
+  __device__ std::uint64_t operator()(std::uint64_t lhs, std::uint64_t rhs) const
+  {
+    return (rhs & partition_start_flag) != 0 ? rhs : lhs + rhs;
+  }
+};
+
+/**
+ * @brief Device state with which the tiles place their segments in the wire buffers.
+ */
+struct segment_placement {
+  segment_placement_state state;       ///< Scan state, indexed by tile (block) index
+  std::uint64_t const* segment_bases;  ///< Wire offset of each partition's first segment
+  std::uint64_t* wire_sizes;           ///< Wire size of each partition, accumulated by its tiles
+};
+
+/**
+ * @brief Places this block's segment after the segments of the earlier tiles of its partition.
+ *
+ * Segment offsets follow tile order, not the order in which blocks run, so packing the same input
+ * twice writes the same wire bytes. Every thread of the block must call this.
+ *
+ * @param placement Scan state and per-partition offsets
+ * @param partition Partition the tile belongs to
+ * @param starts_partition Whether the tile is its partition's first
+ * @param bytes Bytes the segment holds before alignment
+ * @return Byte offset of the segment in the partition's wire buffer
+ */
+__device__ std::size_t place_segment(segment_placement const& placement,
+                                     int partition,
+                                     bool starts_partition,
+                                     std::size_t bytes)
 {
+  using prefix_op =
+    cub::TilePrefixCallbackOp<std::uint64_t, partition_sum, segment_placement_state>;
+  __shared__ typename prefix_op::TempStorage prefix_storage;
+  __shared__ std::size_t wire_offset;
+
   auto const aligned_bytes = cudf::detail::round_up_safe(bytes, wire_alignment);
-  return atomicAdd(reinterpret_cast<unsigned long long*>(offsets + partition_index),
-                   static_cast<unsigned long long>(aligned_bytes));
+  if (threadIdx.x < cudf::detail::warp_size) {
+    auto state                    = placement.state;  // The scan writes through a mutable handle.
+    std::uint64_t preceding_bytes = 0;
+    if (starts_partition) {
+      // A partition's first tile ends every look-back, so it publishes without waiting.
+      if (threadIdx.x == 0) {
+        state.SetInclusive(blockIdx.x, partition_start_flag | aligned_bytes);
+      }
+    } else {
+      preceding_bytes =
+        prefix_op(state, prefix_storage, partition_sum{}, blockIdx.x)(aligned_bytes) &
+        ~partition_start_flag;
+    }
+    if (threadIdx.x == 0) {
+      wire_offset = placement.segment_bases[partition] + preceding_bytes;
+      atomicAdd(reinterpret_cast<unsigned long long*>(placement.wire_sizes + partition),
+                static_cast<unsigned long long>(aligned_bytes));
+    }
+  }
+  __syncthreads();
+  return wire_offset;
+}
+
+/**
+ * @brief Initializes the segment placement scan state before a pack kernel.
+ */
+CUDF_KERNEL void initialize_segment_placement(segment_placement_state state, int num_tiles)
+{
+  state.InitializeStatus(num_tiles);
 }
 
 /**
@@ -700,7 +768,7 @@ __device__ void write_byte_aligned_tile(
  */
 template <typename T, int block_size, bool bitpacked>
 __device__ void encode_tile(std::uint8_t* wire_buffer,
-                            std::uint64_t* wire_offsets,
+                            segment_placement const& placement,
                             detail::fused_for_segment* segments,
                             int segment_index,
                             T const* source,
@@ -718,13 +786,15 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
   auto const [minimum, maximum] = tile_bounds<T, block_size>(values, count);
   __shared__ T base;
   __shared__ tile_encoding encoding;
-  __shared__ std::size_t wire_offset;
   if (threadIdx.x == 0) {
     base     = minimum;
     encoding = select_tile_encoding<T, bitpacked>(minimum, maximum);
-    wire_offset =
-      reserve_wire_bytes(wire_offsets, destination.dst_buf_index, encoded_size(count, encoding));
+  }
+  __syncthreads();
 
+  auto const wire_offset = place_segment(
+    placement, destination.dst_buf_index, segment_index == 0, encoded_size(count, encoding));
+  if (threadIdx.x == 0) {
     using unsigned_type = cuda::std::make_unsigned_t<T>;
     segments[segment_index] =
       detail::fused_for_segment{wire_offset,
@@ -758,14 +828,14 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
  */
 template <typename T, int block_size, bool bitpacked>
 __device__ void encode_typed_tile(std::uint8_t* wire_buffer,
-                                  std::uint64_t* wire_offsets,
+                                  segment_placement const& placement,
                                   detail::fused_for_segment* segments,
                                   int segment_index,
                                   std::uint8_t const* source,
                                   dst_buf_info const& destination)
 {
   encode_tile<T, block_size, bitpacked>(wire_buffer,
-                                        wire_offsets,
+                                        placement,
                                         segments,
                                         segment_index,
                                         reinterpret_cast<T const*>(source),
@@ -778,7 +848,7 @@ __device__ void encode_typed_tile(std::uint8_t* wire_buffer,
 template <int block_size, bool bitpacked>
 __device__ void encode_supported_tile(storage_type storage,
                                       std::uint8_t* wire_buffer,
-                                      std::uint64_t* wire_offsets,
+                                      segment_placement const& placement,
                                       detail::fused_for_segment* segments,
                                       int segment_index,
                                       std::uint8_t const* source,
@@ -787,22 +857,22 @@ __device__ void encode_supported_tile(storage_type storage,
   switch (storage) {
     case storage_type::int16:
       return encode_typed_tile<std::int16_t, block_size, bitpacked>(
-        wire_buffer, wire_offsets, segments, segment_index, source, destination);
+        wire_buffer, placement, segments, segment_index, source, destination);
     case storage_type::uint16:
       return encode_typed_tile<std::uint16_t, block_size, bitpacked>(
-        wire_buffer, wire_offsets, segments, segment_index, source, destination);
+        wire_buffer, placement, segments, segment_index, source, destination);
     case storage_type::int32:
       return encode_typed_tile<std::int32_t, block_size, bitpacked>(
-        wire_buffer, wire_offsets, segments, segment_index, source, destination);
+        wire_buffer, placement, segments, segment_index, source, destination);
     case storage_type::uint32:
       return encode_typed_tile<std::uint32_t, block_size, bitpacked>(
-        wire_buffer, wire_offsets, segments, segment_index, source, destination);
+        wire_buffer, placement, segments, segment_index, source, destination);
     case storage_type::int64:
       return encode_typed_tile<std::int64_t, block_size, bitpacked>(
-        wire_buffer, wire_offsets, segments, segment_index, source, destination);
+        wire_buffer, placement, segments, segment_index, source, destination);
     case storage_type::uint64:
       return encode_typed_tile<std::uint64_t, block_size, bitpacked>(
-        wire_buffer, wire_offsets, segments, segment_index, source, destination);
+        wire_buffer, placement, segments, segment_index, source, destination);
     case storage_type::raw: CUDF_UNREACHABLE("Raw source passed to fused FOR encoder");
   }
   CUDF_UNREACHABLE("Invalid fused FOR storage type");
@@ -813,7 +883,7 @@ __device__ void encode_supported_tile(storage_type storage,
  */
 template <int block_size>
 __device__ void copy_raw_tile(std::uint8_t* wire_buffer,
-                              std::uint64_t* wire_offsets,
+                              segment_placement const& placement,
                               detail::fused_for_segment* segments,
                               int segment_index,
                               std::uint8_t const* source,
@@ -821,9 +891,9 @@ __device__ void copy_raw_tile(std::uint8_t* wire_buffer,
 {
   auto const bytes =
     destination->num_elements * static_cast<std::size_t>(destination->element_size);
-  __shared__ std::size_t wire_offset;
+  auto const wire_offset =
+    place_segment(placement, destination->dst_buf_index, segment_index == 0, bytes);
   if (threadIdx.x == 0) {
-    wire_offset              = reserve_wire_bytes(wire_offsets, destination->dst_buf_index, bytes);
     constexpr auto raw_width = static_cast<std::uint8_t>(sizeof(std::uint8_t));
     segments[segment_index]  = detail::fused_for_segment{wire_offset,
                                                         destination->dst_offset,
@@ -865,7 +935,7 @@ CUDF_KERNEL void copy_partitions_fused_for(IndexToDstBuf index_to_buffer,
                                            dst_buf_info* destinations,
                                            size_type const* batch_offsets,
                                            size_type num_src_bufs,
-                                           std::uint64_t* wire_offsets)
+                                           segment_placement placement)
 {
   auto const buffer_index = blockIdx.x;
   auto* destination       = destinations + buffer_index;
@@ -879,7 +949,7 @@ CUDF_KERNEL void copy_partitions_fused_for(IndexToDstBuf index_to_buffer,
   if (source_info.storage != storage_type::raw && destination->num_elements > 0) {
     encode_supported_tile<block_size, bitpacked>(source_info.storage,
                                                  wire_buffer,
-                                                 wire_offsets,
+                                                 placement,
                                                  segments,
                                                  segment_index,
                                                  src_bufs[source_index],
@@ -888,7 +958,7 @@ CUDF_KERNEL void copy_partitions_fused_for(IndexToDstBuf index_to_buffer,
   }
 
   copy_raw_tile<block_size>(
-    wire_buffer, wire_offsets, segments, segment_index, src_bufs[source_index], destination);
+    wire_buffer, placement, segments, segment_index, src_bufs[source_index], destination);
 }
 
 /**
@@ -3344,6 +3414,50 @@ wire_storage allocate_wire_storage(std::vector<std::size_t> const& counts,
 }
 
 /**
+ * @brief Device memory behind the segment placement of one pack kernel launch.
+ */
+struct segment_placement_storage {
+  rmm::device_buffer scan_state;                ///< Storage of the placement scan state
+  rmm::device_uvector<std::uint64_t> bases;     ///< Wire offset of each partition's first segment
+  fused_for_impl::segment_placement placement;  ///< Kernel argument that refers to both
+};
+
+/**
+ * @brief Allocates and initializes the state with which `num_tiles` tiles place their segments.
+ *
+ * @param num_tiles Tiles (blocks) of the pack kernel launch
+ * @param segment_bases Wire offset of each partition's first segment
+ * @param wire_sizes Per-partition wire sizes, starting at `segment_bases`, that the tiles grow
+ */
+segment_placement_storage make_segment_placement(size_type num_tiles,
+                                                 std::vector<std::uint64_t> const& segment_bases,
+                                                 rmm::device_uvector<std::uint64_t>& wire_sizes,
+                                                 cuda::stream_ref stream,
+                                                 rmm::device_async_resource_ref temp_mr)
+{
+  std::size_t state_bytes = 0;
+  CUDF_CUDA_TRY(fused_for_impl::segment_placement_state::AllocationSize(num_tiles, state_bytes));
+  segment_placement_storage result{
+    rmm::device_buffer(state_bytes, stream, temp_mr),
+    detail::make_device_uvector_async(segment_bases, stream, temp_mr),
+    {}};
+  CUDF_CUDA_TRY(
+    result.placement.state.Init(num_tiles, result.scan_state.data(), result.scan_state.size()));
+  result.placement.segment_bases = result.bases.data();
+  result.placement.wire_sizes    = wire_sizes.data();
+  if (num_tiles > 0) {
+    constexpr int threads_per_block = 256;
+    fused_for_impl::initialize_segment_placement<<<cuda::ceil_div(num_tiles, threads_per_block),
+                                                   threads_per_block,
+                                                   0,
+                                                   stream.get()>>>(result.placement.state,
+                                                                   num_tiles);
+    CUDF_CUDA_TRY(cudaGetLastError());
+  }
+  return result;
+}
+
+/**
  * @brief Launches the fused copy kernel for one physical layout.
  */
 template <bool bitpacked>
@@ -3353,7 +3467,7 @@ void launch_pack_kernel(size_type num_batches,
                         device_span<source_info const> source_infos,
                         chunk_iteration_state& batches,
                         size_type num_source_buffers,
-                        rmm::device_uvector<std::uint64_t>& wire_offsets,
+                        fused_for_impl::segment_placement const& placement,
                         cuda::stream_ref stream)
 {
   auto index_to_buffer =
@@ -3367,7 +3481,7 @@ void launch_pack_kernel(size_type num_batches,
       batches.d_batched_dst_buf_info.data(),
       batches.d_batch_offsets.data(),
       num_source_buffers,
-      wire_offsets.data());
+      placement);
 }
 
 /**
@@ -3380,7 +3494,7 @@ void launch_pack(fused_for_layout layout,
                  device_span<source_info const> source_infos,
                  chunk_iteration_state& batches,
                  size_type num_source_buffers,
-                 rmm::device_uvector<std::uint64_t>& wire_offsets,
+                 fused_for_impl::segment_placement const& placement,
                  cuda::stream_ref stream)
 {
   switch (layout) {
@@ -3391,7 +3505,7 @@ void launch_pack(fused_for_layout layout,
                                 source_infos,
                                 batches,
                                 num_source_buffers,
-                                wire_offsets,
+                                placement,
                                 stream);
       break;
     case fused_for_layout::bitpacked:
@@ -3401,7 +3515,7 @@ void launch_pack(fused_for_layout layout,
                                source_infos,
                                batches,
                                num_source_buffers,
-                               wire_offsets,
+                               placement,
                                stream);
       break;
     default: CUDF_FAIL("Unsupported fused FOR physical layout");
@@ -3522,6 +3636,8 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
   auto pointers = setup_src_and_dst_pointers(
     input, num_partitions, num_src_bufs, storage.buffers, stream, temp_mr);
   auto wire_offsets = detail::make_device_uvector_async(storage.initial_offsets, stream, temp_mr);
+  auto placement    = fused_for::make_segment_placement(
+    num_batches, storage.initial_offsets, wire_offsets, stream, temp_mr);
 
   fused_for::launch_pack(
     options.layout,
@@ -3531,7 +3647,7 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
     device_span<fused_for::source_info const>{source_infos.data(), source_infos.size()},
     *batches,
     num_src_bufs,
-    wire_offsets,
+    placement.placement,
     stream);
   fused_for::reduce_valid_counts(*batches, num_batches, num_bufs, *partition_info, stream, temp_mr);
 

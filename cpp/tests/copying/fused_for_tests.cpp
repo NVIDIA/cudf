@@ -23,6 +23,7 @@
 #include <algorithm>
 #include <climits>
 #include <cstdint>
+#include <iterator>
 #include <limits>
 #include <span>
 #include <string>
@@ -311,6 +312,58 @@ TEST_F(FusedForSplitTest, WireBytesOutsideSegmentValuesAreZero)
       for (std::size_t i = 0; i < wire.size(); ++i) {
         if (!holds_data[i]) { ASSERT_EQ(wire[i], 0) << "wire byte " << i; }
       }
+    }
+  }
+}
+
+TEST_F(FusedForSplitTest, PackingTheSameInputGivesIdenticalWireBytes)
+{
+  // Enough tiles that blocks finish in a different order from one launch to the next.
+  constexpr cudf::size_type rows = 1'048'576;
+  std::vector<std::int64_t> values(rows);
+  std::vector<float> floating(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    values[i]   = std::int64_t{1} << (i % 40);
+    floating[i] = static_cast<float>(i) * 0.5F;
+  }
+  cudf::test::fixed_width_column_wrapper<std::int64_t> encoded_col(values.begin(), values.end());
+  cudf::test::fixed_width_column_wrapper<float> raw_col(floating.begin(), floating.end());
+  cudf::table_view const input{{encoded_col, raw_col}};
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const options =
+    cudf::detail::fused_for_options{1024, cudf::detail::fused_for_layout::bitpacked};
+  std::vector<cudf::size_type> const splits{rows / 4, rows / 2};
+  auto wire_bytes = [&](cudf::detail::fused_for_packed_columns const& payload) {
+    std::vector<std::uint8_t> wire(payload.wire_data->size());
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      wire.data(), payload.wire_data->data(), wire.size(), cudaMemcpyDefault, stream.get()));
+    CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+    return wire;
+  };
+
+  // Reports the first differing byte instead of printing both buffers.
+  auto expect_same_bytes = [](std::vector<std::uint8_t> const& actual,
+                              std::vector<std::uint8_t> const& expected) {
+    ASSERT_EQ(actual.size(), expected.size());
+    auto const [mismatch, unused] = std::mismatch(actual.begin(), actual.end(), expected.begin());
+    EXPECT_EQ(mismatch, actual.end())
+      << "first differing wire byte " << std::distance(actual.begin(), mismatch);
+  };
+
+  auto const first_pack = wire_bytes(cudf::detail::pack_fused_for(input, stream, mr, options));
+  auto const first_split =
+    cudf::detail::contiguous_split_fused_for(input, splits, stream, mr, options);
+  for (int repeat = 0; repeat < 3; ++repeat) {
+    SCOPED_TRACE(repeat);
+    expect_same_bytes(wire_bytes(cudf::detail::pack_fused_for(input, stream, mr, options)),
+                      first_pack);
+    auto const split = cudf::detail::contiguous_split_fused_for(input, splits, stream, mr, options);
+    ASSERT_EQ(split.size(), first_split.size());
+    for (std::size_t partition = 0; partition < split.size(); ++partition) {
+      SCOPED_TRACE(partition);
+      expect_same_bytes(wire_bytes(split[partition]), wire_bytes(first_split[partition]));
     }
   }
 }

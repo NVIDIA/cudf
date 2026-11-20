@@ -550,6 +550,24 @@ __device__ std::size_t encoded_size(std::size_t count, tile_encoding encoding)
 }
 
 /**
+ * @brief Zeroes the bytes between the end of a segment's values and the end of its aligned
+ * wire reservation.
+ *
+ * The wire buffer is not initialized, so without this the alignment padding would carry whatever
+ * the memory held before and two packs of the same input would differ.
+ *
+ * @param segment First byte of the segment in the wire buffer
+ * @param written_bytes Bytes the tile writer stores at `segment`
+ */
+__device__ void zero_segment_padding(std::uint8_t* segment, std::size_t written_bytes)
+{
+  auto const end = cudf::detail::round_up_safe(written_bytes, wire_alignment);
+  for (auto i = written_bytes + threadIdx.x; i < end; i += blockDim.x) {
+    segment[i] = 0;
+  }
+}
+
+/**
  * @brief Returns a mask whose least-significant `width` bits are set.
  */
 __device__ std::uint64_t low_bits_mask(std::size_t width)
@@ -720,6 +738,12 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
   __syncthreads();
 
   auto* const output = wire_buffer + wire_offset;
+  // Bitpacked offsets are stored in whole packing words, which leave no unwritten byte.
+  auto const written_bytes =
+    encoding.is_bitpacked()
+      ? cudf::detail::round_up_safe(encoded_size(count, encoding), sizeof(std::uint32_t))
+      : encoded_size(count, encoding);
+  zero_segment_padding(output, written_bytes);
   if constexpr (bitpacked) {
     if (encoding.is_bitpacked()) {
       write_bitpacked_offsets(output, values, count, base, encoding.width);
@@ -811,6 +835,7 @@ __device__ void copy_raw_tile(std::uint8_t* wire_buffer,
   }
   __syncthreads();
 
+  zero_segment_padding(wire_buffer + wire_offset, bytes);
   auto copy = *destination;
   if (copy.is_offsets) {
     if (copy.element_size == sizeof(std::int32_t)) {

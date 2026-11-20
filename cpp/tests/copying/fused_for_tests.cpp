@@ -15,11 +15,13 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/cuda_stream.hpp>
+#include <rmm/mr/callback_memory_resource.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda_runtime_api.h>
 
 #include <algorithm>
+#include <climits>
 #include <cstdint>
 #include <limits>
 #include <span>
@@ -236,6 +238,81 @@ TEST_F(FusedForSplitTest, RawSegmentsReserveWireSpaceOncePerTile)
   auto expected = cudf::pack(input, stream, mr);
   auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
   expect_packed_equivalent(expected, decoded, stream);
+}
+
+TEST_F(FusedForSplitTest, WireBytesOutsideSegmentValuesAreZero)
+{
+  // Every allocation starts filled with `poison`, so a wire byte the pack does not write keeps it.
+  constexpr int poison = 0xAB;
+  auto upstream        = cudf::get_current_device_resource_ref();
+  rmm::mr::callback_memory_resource poisoned_mr{
+    [upstream](
+      cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) mutable -> void* {
+      auto* ptr = upstream.allocate(stream, bytes, alignment);
+      CUDF_CUDA_TRY(cudaMemsetAsync(ptr, poison, bytes, stream.get()));
+      return ptr;
+    },
+    [upstream](
+      cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) mutable {
+      upstream.deallocate(stream, ptr, bytes, alignment);
+    }};
+
+  // Segments whose values do not end on the wire alignment: two-byte offsets, an odd number of
+  // bitpacked offsets, and raw tiles of floats and of a validity mask.
+  constexpr cudf::size_type rows = 1'001;
+  std::vector<std::int64_t> wide(rows);
+  std::vector<std::int32_t> narrow(rows);
+  std::vector<float> floating(rows);
+  std::vector<bool> valid(rows);
+  for (cudf::size_type i = 0; i < rows; ++i) {
+    wide[i]     = -9'000'000'000LL + std::int64_t{200} * i;
+    narrow[i]   = 5 + (i * 23) % 101;
+    floating[i] = static_cast<float>(i) * 0.25F;
+    valid[i]    = i % 7 != 0;
+  }
+  cudf::test::fixed_width_column_wrapper<std::int64_t> wide_col(wide.begin(), wide.end());
+  cudf::test::fixed_width_column_wrapper<std::int32_t> narrow_col(
+    narrow.begin(), narrow.end(), valid.begin());
+  cudf::test::fixed_width_column_wrapper<float> float_col(floating.begin(), floating.end());
+  cudf::table_view const input{{wide_col, narrow_col, float_col}};
+
+  auto const stream = cudf::get_default_stream();
+  for (auto const layout :
+       {cudf::detail::fused_for_layout::byte_aligned, cudf::detail::fused_for_layout::bitpacked}) {
+    SCOPED_TRACE(layout == cudf::detail::fused_for_layout::bitpacked ? "bitpacked"
+                                                                     : "byte_aligned");
+    auto const options = cudf::detail::fused_for_options{1024, layout};
+    std::vector<cudf::detail::fused_for_packed_columns> payloads;
+    payloads.push_back(cudf::detail::pack_fused_for(input, stream, poisoned_mr, options));
+    std::vector<cudf::size_type> const splits{rows / 3};
+    for (auto& partition :
+         cudf::detail::contiguous_split_fused_for(input, splits, stream, poisoned_mr, options)) {
+      payloads.push_back(std::move(partition));
+    }
+
+    for (auto const& payload : payloads) {
+      std::vector<std::uint8_t> wire(payload.wire_data->size());
+      CUDF_CUDA_TRY(cudaMemcpyAsync(
+        wire.data(), payload.wire_data->data(), wire.size(), cudaMemcpyDefault, stream.get()));
+      CUDF_CUDA_TRY(cudaStreamSynchronize(stream.get()));
+
+      // Bytes holding descriptors or a segment's values.
+      std::vector<bool> holds_data(wire.size(), false);
+      std::fill_n(
+        holds_data.begin(), payload.segment_count * sizeof(cudf::detail::fused_for_segment), true);
+      for (auto const& segment : copy_descriptors_to_host(payload, stream)) {
+        auto const value_bits = static_cast<std::size_t>(segment.element_count) *
+                                segment.wire_width * (segment.is_bitpacked() ? 1 : CHAR_BIT);
+        auto const value_bytes =
+          cudf::detail::div_rounding_up_safe(value_bits, std::size_t{CHAR_BIT});
+        ASSERT_LE(segment.wire_offset + value_bytes, wire.size());
+        std::fill_n(holds_data.begin() + segment.wire_offset, value_bytes, true);
+      }
+      for (std::size_t i = 0; i < wire.size(); ++i) {
+        if (!holds_data[i]) { ASSERT_EQ(wire[i], 0) << "wire byte " << i; }
+      }
+    }
+  }
 }
 
 TEST_F(FusedForSplitTest, NonDefaultStreamPreservesAsyncDecodeLifetime)

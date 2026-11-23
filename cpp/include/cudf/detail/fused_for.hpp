@@ -28,7 +28,8 @@ namespace cudf::detail {
  */
 enum class fused_for_layout : std::uint8_t {
   byte_aligned,  ///< Store each offset in the smallest supported whole-byte width
-  bitpacked      ///< Store each offset in its exact unsigned bit width
+  bitpacked,     ///< Store each offset in its exact unsigned bit width
+  linear         ///< Values that grow by one constant step, stored as that step
 };
 
 /**
@@ -39,7 +40,13 @@ enum class fused_for_layout : std::uint8_t {
  * Bitpacked segments store `wire_width` bits per unsigned offset. Each logical
  * value is reconstructed as `reference + offset`, modulo the logical width.
  * Raw segments use equal logical and wire byte widths, a zero reference, and
- * `fused_for_layout::byte_aligned`. All offsets are byte offsets.
+ * `fused_for_layout::byte_aligned`.
+ *
+ * A `fused_for_layout::linear` segment reconstructs value `i` as
+ * `reference + i * step`, modulo the logical width, where `step` is the one
+ * 64-bit value its wire bytes hold. Its `wire_width` is zero.
+ *
+ * All offsets are byte offsets.
  */
 struct alignas(8) fused_for_segment {
   std::uint64_t wire_offset;     ///< Byte offset of the segment in the wire buffer
@@ -57,7 +64,7 @@ struct alignas(8) fused_for_segment {
   }
   [[nodiscard]] CUDF_HOST_DEVICE constexpr bool is_encoded() const noexcept
   {
-    return is_bitpacked() || wire_width < logical_width;
+    return layout != fused_for_layout::byte_aligned || wire_width < logical_width;
   }
 };
 
@@ -99,8 +106,10 @@ struct fused_for_options {
  * path remains byte-for-byte unchanged when this function is not called.
  *
  * The transform is fused into the copy that materializes each packed
- * partition. Unsupported columns and tiles for which the selected layout does
- * not narrow the values are copied raw. Each eligible tile is represented by
+ * partition. The offsets of top-level strings columns are narrowed the same
+ * way, or stored as one step when the rows of a tile have one width.
+ * Unsupported columns and tiles for which the selected layout does
+ * not narrow the values are copied raw. Each tile is represented by
  * one `fused_for_segment` descriptor.
  *
  * @param input Input table

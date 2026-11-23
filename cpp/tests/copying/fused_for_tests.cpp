@@ -7,12 +7,14 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/fused_for.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/filling.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -747,6 +749,43 @@ std::unique_ptr<cudf::column> strings_column(cudf::size_type rows, cudf::size_ty
   return cudf::test::strings_column_wrapper(values.begin(), values.end(), valid.begin()).release();
 }
 
+/**
+ * @brief Returns a strings column whose row `r` holds the bytes of lanes `[r * lanes, (r + 1) *
+ * lanes)` of `lane_values`, as a fixed-width aggregation state travels.
+ */
+std::unique_ptr<cudf::column> lanes_strings_column(std::vector<std::int64_t> const& lane_values,
+                                                   int lanes)
+{
+  auto const rows = static_cast<cudf::size_type>(lane_values.size() / lanes);
+  std::vector<std::int32_t> offsets(rows + 1);
+  for (cudf::size_type i = 0; i <= rows; ++i) {
+    offsets[i] = i * lanes * static_cast<std::int32_t>(sizeof(std::int64_t));
+  }
+  auto const stream = cudf::get_default_stream();
+  return cudf::make_strings_column(
+    rows,
+    cudf::test::fixed_width_column_wrapper<std::int32_t>(offsets.begin(), offsets.end()).release(),
+    rmm::device_buffer(lane_values.data(), lane_values.size() * sizeof(std::int64_t), stream),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+}
+
+/**
+ * @brief Returns `rows` rows of an average's aggregation state, `{count, overflow, lower 64 bits
+ * of the sum, upper 64 bits of the sum}`, with every seventh sum negative.
+ */
+std::vector<std::int64_t> average_states(std::size_t rows)
+{
+  std::vector<std::int64_t> lanes;
+  lanes.reserve(rows * 4);
+  for (std::size_t r = 0; r < rows; ++r) {
+    auto const count = static_cast<std::int64_t>(1 + r % 30);
+    auto const sum   = static_cast<std::int64_t>(100 * (r % 5'000)) * (r % 7 == 0 ? -1 : 1);
+    lanes.insert(lanes.end(), {count, 0, sum, sum < 0 ? -1 : 0});
+  }
+  return lanes;
+}
+
 payload_case make_case(std::string name, std::vector<std::unique_ptr<cudf::column>>&& columns)
 {
   auto owner      = std::make_shared<cudf::table>(std::move(columns));
@@ -804,6 +843,15 @@ std::vector<payload_case> payload_cases()
     columns.push_back(sequence_column<std::int64_t>(rows, 123'456'789LL, 2'048, 10));
     cases.push_back(make_case("strings", std::move(columns)));
     cases.push_back(sliced_case("sliced_strings", cases.back()));
+  }
+  {
+    std::vector<std::unique_ptr<cudf::column>> columns;
+    columns.push_back(lanes_strings_column(average_states(rows), 4));
+    // The same states as rows of two lanes.
+    columns.push_back(lanes_strings_column(average_states(rows / 2), 2));
+    columns.push_back(sequence_column<std::int64_t>(rows, 77, 1'000));
+    cases.push_back(make_case("fixed_width_strings", std::move(columns)));
+    cases.push_back(sliced_case("sliced_fixed_width_strings", cases.back()));
   }
   {
     cudf::test::lists_column_wrapper<std::int32_t> lists{{1, 2, 3}, {}, {4}, {5, 6}, {70'000}};
@@ -914,4 +962,59 @@ TEST_F(FusedForSplitTest, PackOfFixedWidthColumnsTakesOneTemporaryAllocation)
   auto expected = cudf::pack(input, stream, mr);
   auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
   expect_packed_equivalent(expected, decoded, stream);
+}
+
+namespace {
+
+/**
+ * @brief Counts the segments of `payload` with `layout`.
+ */
+std::size_t count_segments(cudf::detail::fused_for_packed_columns const& payload,
+                           cudf::detail::fused_for_layout layout,
+                           cuda::stream_ref stream)
+{
+  auto const descriptors = copy_descriptors_to_host(payload, stream);
+  return std::count_if(descriptors.begin(), descriptors.end(), [=](auto const& segment) {
+    return segment.layout == layout;
+  });
+}
+
+}  // namespace
+
+TEST_F(FusedForSplitTest, StringOffsetsAreNarrowed)
+{
+  constexpr cudf::size_type rows = 20'000;
+  // Rows of one width give offsets that grow by that width. Rows of 0 to 12 bytes give offsets
+  // whose range within a tile needs far fewer than 32 bits.
+  auto const one_width = lanes_strings_column(average_states(rows), 4);
+  auto const varying   = strings_column(rows, 9);
+  auto const stream    = cudf::get_default_stream();
+  auto const mr        = cudf::get_current_device_resource_ref();
+
+  for (auto const layout :
+       {cudf::detail::fused_for_layout::byte_aligned, cudf::detail::fused_for_layout::bitpacked}) {
+    SCOPED_TRACE(layout_name(layout));
+    auto const options = cudf::detail::fused_for_options{largest_supported_tile_bytes, layout};
+
+    cudf::table_view const one_width_input{{one_width->view()}};
+    auto packed = cudf::detail::pack_fused_for(one_width_input, stream, mr, options);
+    EXPECT_GT(count_segments(packed, cudf::detail::fused_for_layout::linear, stream), 0);
+    auto expected = cudf::pack(one_width_input, stream, mr);
+    auto decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+    expect_packed_equivalent(expected, decoded, stream);
+
+    cudf::table_view const varying_input{{varying->view()}};
+    packed                 = cudf::detail::pack_fused_for(varying_input, stream, mr, options);
+    auto const descriptors = copy_descriptors_to_host(packed, stream);
+    EXPECT_TRUE(std::any_of(descriptors.begin(), descriptors.end(), [](auto const& segment) {
+      return segment.logical_width == sizeof(std::int32_t) && segment.is_encoded() &&
+             segment.layout != cudf::detail::fused_for_layout::linear;
+    }));
+    expected = cudf::pack(varying_input, stream, mr);
+    decoded  = cudf::detail::decode_fused_for(std::move(packed), stream, mr);
+    expect_packed_equivalent(expected, decoded, stream);
+  }
+  // Each partition's offsets start at zero.
+  expect_fused_for_round_trip(cudf::table_view{{one_width->view(), varying->view()}},
+                              {rows / 3, rows / 2 + 7, rows / 2 + 7});
 }

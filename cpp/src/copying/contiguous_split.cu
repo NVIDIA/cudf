@@ -769,6 +769,67 @@ __device__ void write_byte_aligned_tile(
 }
 
 /**
+ * @brief Stores a tile of values that grow by one constant step as its first value and the step.
+ *
+ * The offsets of a strings column whose rows have one width grow by that width. Every thread of
+ * the block must call this.
+ *
+ * @param values The tile's values, in shared memory
+ * @return Whether the tile was stored. If not, nothing was written or placed.
+ */
+template <typename T, int block_size>
+__device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
+                                   segment_placement const& placement,
+                                   detail::fused_for_segment* segments,
+                                   int segment_index,
+                                   T const* values,
+                                   dst_buf_info const& destination)
+{
+  using unsigned_type = cuda::std::make_unsigned_t<T>;
+  auto const count    = destination.num_elements;
+  if (count < 2) { return false; }
+
+  unsigned_type thread_min = cuda::std::numeric_limits<unsigned_type>::max();
+  unsigned_type thread_max = 0;
+  for (std::size_t i = threadIdx.x + 1; i < count; i += blockDim.x) {
+    auto const step = static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) -
+                                                 static_cast<unsigned_type>(values[i - 1]));
+    thread_min      = cuda::std::min(thread_min, step);
+    thread_max      = cuda::std::max(thread_max, step);
+  }
+  using block_reduce = cub::BlockReduce<unsigned_type, block_size>;
+  __shared__ typename block_reduce::TempStorage min_storage;
+  __shared__ typename block_reduce::TempStorage max_storage;
+  __shared__ bool is_linear;
+  __shared__ unsigned_type step;
+  auto const minimum = block_reduce(min_storage).Reduce(thread_min, cuda::minimum{});
+  __syncthreads();
+  auto const maximum = block_reduce(max_storage).Reduce(thread_max, cuda::maximum{});
+  if (threadIdx.x == 0) {
+    is_linear = minimum == maximum;
+    step      = minimum;
+  }
+  __syncthreads();
+  if (!is_linear) { return false; }
+
+  auto const wire_offset =
+    place_segment(placement, destination.dst_buf_index, segment_index == 0, sizeof(std::uint64_t));
+  if (threadIdx.x == 0) {
+    segments[segment_index] =
+      detail::fused_for_segment{wire_offset,
+                                destination.dst_offset,
+                                static_cast<std::uint64_t>(static_cast<unsigned_type>(values[0])),
+                                static_cast<std::uint32_t>(count),
+                                static_cast<std::uint8_t>(sizeof(T)),
+                                0,
+                                detail::fused_for_layout::linear};
+    *reinterpret_cast<std::uint64_t*>(wire_buffer + wire_offset) = static_cast<std::uint64_t>(step);
+  }
+  zero_segment_padding(wire_buffer + wire_offset, sizeof(std::uint64_t));
+  return true;
+}
+
+/**
  * @brief Copies, analyzes, describes, and encodes one numeric tile.
  */
 template <typename T, int block_size, bool bitpacked>
@@ -782,11 +843,19 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
   extern __shared__ std::uint64_t shared_words[];
   auto* const values = reinterpret_cast<T*>(shared_words);
   auto const count   = destination.num_elements;
+  // A partition's offsets start at zero, as in an ordinary packed strings column.
+  auto const shift = destination.is_offsets ? static_cast<T>(destination.value_shift) : T{0};
 
   for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
-    values[i] = source[destination.src_element_index + i];
+    values[i] = static_cast<T>(source[destination.src_element_index + i] - shift);
   }
   __syncthreads();
+
+  if (destination.is_offsets &&
+      encode_linear_tile<T, block_size>(
+        wire_buffer, placement, segments, segment_index, values, destination)) {
+    return;
+  }
 
   auto const [minimum, maximum] = tile_bounds<T, block_size>(values, count);
   __shared__ T base;
@@ -999,9 +1068,20 @@ __device__ bool is_valid_segment(detail::fused_for_segment const& segment,
 {
   auto const logical_width = static_cast<std::size_t>(segment.logical_width);
   auto const wire_width    = static_cast<std::size_t>(segment.wire_width);
-  auto const known_layout  = segment.layout == detail::fused_for_layout::byte_aligned ||
-                            segment.layout == detail::fused_for_layout::bitpacked;
-  if (!known_layout || segment.reserved != 0 || !is_supported_width(logical_width)) {
+  auto const in_bounds     = [&](std::size_t logical_bytes, std::size_t wire_bytes) {
+    return segment.logical_offset <= logical_size &&
+           logical_bytes <= logical_size - segment.logical_offset &&
+           segment.wire_offset <= wire_size && wire_bytes <= wire_size - segment.wire_offset;
+  };
+  auto const count = static_cast<std::size_t>(segment.element_count);
+
+  if (segment.reserved != 0 || !is_supported_width(logical_width)) { return false; }
+  if (segment.layout == detail::fused_for_layout::linear) {
+    return logical_width > sizeof(std::uint8_t) && wire_width == 0 &&
+           segment.wire_offset % sizeof(std::uint64_t) == 0 &&
+           in_bounds(count * logical_width, sizeof(std::uint64_t));
+  }
+  if (segment.layout != detail::fused_for_layout::byte_aligned && !segment.is_bitpacked()) {
     return false;
   }
 
@@ -1013,11 +1093,7 @@ __device__ bool is_valid_segment(detail::fused_for_segment const& segment,
     return false;
   }
 
-  auto const logical_bytes = static_cast<std::size_t>(segment.element_count) * logical_width;
-  auto const wire_bytes    = segment_wire_size(segment);
-  return segment.logical_offset <= logical_size &&
-         logical_bytes <= logical_size - segment.logical_offset &&
-         segment.wire_offset <= wire_size && wire_bytes <= wire_size - segment.wire_offset;
+  return in_bounds(count * logical_width, segment_wire_size(segment));
 }
 
 /**
@@ -1096,12 +1172,40 @@ __device__ void decode_encoded_segment(std::uint8_t const* wire,
 }
 
 /**
+ * @brief Reconstructs a validated linear segment: value `i` is `reference + i * step`.
+ */
+template <typename Logical>
+__device__ void decode_linear_segment(std::uint8_t const* wire,
+                                      std::uint8_t* logical,
+                                      detail::fused_for_segment const& segment)
+{
+  auto const step =
+    static_cast<Logical>(*reinterpret_cast<std::uint64_t const*>(wire + segment.wire_offset));
+  auto const base = static_cast<Logical>(segment.reference);
+  auto* values    = reinterpret_cast<Logical*>(logical + segment.logical_offset);
+  for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
+    values[i] = static_cast<Logical>(base + static_cast<Logical>(i) * step);
+  }
+}
+
+/**
  * @brief Reconstructs one validated raw or encoded segment.
  */
 __device__ void decode_segment(std::uint8_t const* wire,
                                std::uint8_t* logical,
                                detail::fused_for_segment const& segment)
 {
+  if (segment.layout == detail::fused_for_layout::linear) {
+    switch (segment.logical_width) {
+      case sizeof(std::uint16_t):
+        return decode_linear_segment<std::uint16_t>(wire, logical, segment);
+      case sizeof(std::uint32_t):
+        return decode_linear_segment<std::uint32_t>(wire, logical, segment);
+      case sizeof(std::uint64_t):
+        return decode_linear_segment<std::uint64_t>(wire, logical, segment);
+    }
+    CUDF_UNREACHABLE("Invalid logical width for linear fused FOR segment");
+  }
   auto const logical_bytes =
     static_cast<std::size_t>(segment.element_count) * segment.logical_width;
   if (!segment.is_encoded()) {
@@ -3325,7 +3429,8 @@ storage_type storage_for(type_id id)
  * @brief Builds compact fused-only metadata in contiguous-split source-buffer order.
  *
  * Only data buffers of eligible top-level columns receive an encoded storage
- * type. Validity buffers, nested children, and unsupported columns remain raw.
+ * type, and of a top-level strings column, its offsets.
+ * Validity buffers, other nested children, and unsupported columns remain raw.
  */
 std::vector<source_info> make_source_infos(table_view const& input, size_type expected_source_count)
 {
@@ -3337,6 +3442,11 @@ std::vector<source_info> make_source_infos(table_view const& input, size_type ex
     auto const data_source = next_source++;
     if (column.num_children() == 0) {
       host_infos[data_source].storage = storage_for(column.type().id());
+    } else if (column.type().id() == type_id::STRING) {
+      // The offsets child directly follows the characters, as `setup_source_buf_info` lists them.
+      auto const offsets_source = data_source + 1;
+      host_infos[offsets_source].storage =
+        storage_for(strings_column_view{column}.offsets().type().id());
     }
     next_source += count_src_bufs(column.child_begin(), column.child_end());
   });

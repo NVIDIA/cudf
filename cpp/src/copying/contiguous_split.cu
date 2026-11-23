@@ -678,17 +678,23 @@ __device__ __forceinline__ std::uint64_t read_bitpacked_offset(std::uint32_t con
  *
  * Stores are whole packing words. The aligned segment padding provides room
  * for the final partial word.
+ *
+ * @param destination First byte of the offsets
+ * @param count Number of offsets
+ * @param width Bits of each offset, at most 63
+ * @param offset_at Returns offset `i`, whose bits above `width` are ignored
  */
-template <typename T>
-__device__ void write_bitpacked_offsets(
-  std::uint8_t* destination, T const* values, std::size_t count, T base, std::uint8_t width)
+template <typename OffsetAt>
+__device__ void write_bitpacked_offsets(std::uint8_t* destination,
+                                        std::size_t count,
+                                        std::uint8_t width,
+                                        OffsetAt offset_at)
 {
   if (width == constant_bit_width) {
     // Every value equals the reference, so there are no offsets to materialize.
     return;
   }
 
-  using unsigned_type   = cuda::std::make_unsigned_t<T>;
   auto* const output    = reinterpret_cast<std::uint32_t*>(destination);
   auto const total_bits = count * static_cast<std::size_t>(width);
   auto const word_count = cudf::detail::div_rounding_up_safe(total_bits, packing_word_bits);
@@ -700,8 +706,7 @@ __device__ void write_bitpacked_offsets(
     std::uint32_t packed   = 0;
     std::size_t target_bit = 0;
     while (target_bit < packing_word_bits && element < count) {
-      auto const offset =
-        static_cast<unsigned_type>(values[element]) - static_cast<unsigned_type>(base);
+      auto const offset    = static_cast<std::uint64_t>(offset_at(element));
       auto const available = static_cast<std::size_t>(width) - source_bit;
       auto const take      = cuda::std::min(packing_word_bits - target_bit, available);
       packed |= static_cast<std::uint32_t>((offset >> source_bit) & low_bits_mask(take))
@@ -816,7 +821,11 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
   zero_segment_padding(output, written_bytes);
   if constexpr (bitpacked) {
     if (encoding.is_bitpacked()) {
-      write_bitpacked_offsets(output, values, count, base, encoding.width);
+      using unsigned_type  = cuda::std::make_unsigned_t<T>;
+      auto const reference = static_cast<unsigned_type>(base);
+      write_bitpacked_offsets(output, count, encoding.width, [values, reference](std::size_t i) {
+        return static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) - reference);
+      });
       return;
     }
   }

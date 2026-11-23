@@ -165,12 +165,14 @@ struct replacement_piece {
  * @param offset64 Whether input string offsets use 64-bit integers
  * @param maxsplit Maximum splits per row; a non-positive value means unlimited
  * @param cache Whether to cache bounded field spans for the emission pass
+ * @param strided_cache Whether only a strided subset of rows has cached spans
  * @param kernel_name Exported kernel entry-point name
  * @return CUDA C++ source for the split sizing kernel
  */
 [[nodiscard]] std::string make_split_size_kernel(bool offset64,
                                                  std::int32_t maxsplit,
                                                  bool cache,
+                                                 bool strided_cache,
                                                  std::string_view kernel_name);
 
 /**

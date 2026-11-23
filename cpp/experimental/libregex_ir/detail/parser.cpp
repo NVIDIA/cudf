@@ -40,7 +40,6 @@ struct flag_context {
   bool dot_all          = false;
   bool ascii_classes    = true;
   bool verbose          = false;
-  bool inline_case      = false;
   bool ascii_case       = false;
 };
 
@@ -99,14 +98,14 @@ bool can_match_empty(node const& value)
 
 bool contains_lookaround(node const& value)
 {
-  if (value.kind == node_kind::LOOKAROUND) return true;
+  if (value.kind == node_kind::LOOKAROUND) { return true; }
   return std::ranges::any_of(value.children,
                              [](auto& child) { return contains_lookaround(*child); });
 }
 
 bool contains_capture(node const& value)
 {
-  if (value.kind == node_kind::GROUP && value.capturing) return true;
+  if (value.kind == node_kind::GROUP && value.capturing) { return true; }
   return std::ranges::any_of(value.children, [](auto& child) { return contains_capture(*child); });
 }
 
@@ -150,8 +149,8 @@ std::vector<codepoint_range> complement_ranges(std::vector<codepoint_range> rang
   std::vector<codepoint_range> result;
   char32_t begin = U'\0';
   for (codepoint_range range : normalized.ranges) {
-    if (begin < range.first) result.push_back({begin, static_cast<char32_t>(range.first - 1)});
-    if (range.last == static_cast<char32_t>(0x10FFFF)) return result;
+    if (begin < range.first) { result.push_back({begin, static_cast<char32_t>(range.first - 1)}); }
+    if (range.last == static_cast<char32_t>(0x10FFFF)) { return result; }
     begin = static_cast<char32_t>(range.last + 1);
   }
 
@@ -169,8 +168,8 @@ void remove_codepoint(std::vector<codepoint_range>& ranges, char32_t value)
       result.push_back(range);
       continue;
     }
-    if (range.first < value) result.push_back({range.first, static_cast<char32_t>(value - 1)});
-    if (value < range.last) result.push_back({static_cast<char32_t>(value + 1), range.last});
+    if (range.first < value) { result.push_back({range.first, static_cast<char32_t>(value - 1)}); }
+    if (value < range.last) { result.push_back({static_cast<char32_t>(value + 1), range.last}); }
   }
 
   ranges = std::move(result);
@@ -210,8 +209,8 @@ void add_case_pair(character_predicate& predicate, char32_t first, char32_t last
     auto end   = std::ranges::min(static_cast<std::uint32_t>(last), mapping->last);
     if (mapping->delta == 0) {
       // Complete swapped pairs are already in the original range. Only cut pairs extend it.
-      if ((begin - mapping->first) % 2) predicate.ranges.push_back({begin - 1, begin - 1});
-      if ((end - mapping->first) % 2 == 0) predicate.ranges.push_back({end + 1, end + 1});
+      if ((begin - mapping->first) % 2) { predicate.ranges.push_back({begin - 1, begin - 1}); }
+      if ((end - mapping->first) % 2 == 0) { predicate.ranges.push_back({end + 1, end + 1}); }
     } else {
       predicate.ranges.push_back({static_cast<char32_t>(begin + mapping->delta),
                                   static_cast<char32_t>(end + mapping->delta)});
@@ -219,7 +218,7 @@ void add_case_pair(character_predicate& predicate, char32_t first, char32_t last
   }
 }
 
-void add_inline_case_pair(character_predicate& predicate, char32_t first, char32_t last, bool ascii)
+void add_case_closure(character_predicate& predicate, char32_t first, char32_t last, bool ascii)
 {
   character_predicate folded;
   folded.ranges.push_back({first, last});
@@ -237,25 +236,30 @@ void add_inline_case_pair(character_predicate& predicate, char32_t first, char32
     // Include inverse mappings as well: S/s/long-s and sigma/final-sigma share a class.
     for (;;) {
       auto const previous = folded.ranges;
-      for (auto range : previous)
+      for (auto range : previous) {
         add_case_pair(folded, range.first, range.last);
+      }
       for (auto mapping : unicode_case_ranges) {
-        if (mapping.delta == 0) continue;  // Adjacent pairs are already symmetric.
+        if (mapping.delta == 0) {
+          continue;  // Adjacent pairs are already symmetric.
+        }
         auto target_first = static_cast<char32_t>(mapping.first + mapping.delta);
         auto target_last  = static_cast<char32_t>(mapping.last + mapping.delta);
         for (auto range : previous) {
           auto begin = std::ranges::max(range.first, target_first);
           auto end   = std::ranges::min(range.last, target_last);
-          if (begin <= end)
+          if (begin <= end) {
             folded.ranges.push_back({static_cast<char32_t>(begin - mapping.delta),
                                      static_cast<char32_t>(end - mapping.delta)});
+          }
         }
       }
       normalize_ranges(folded);
       if (std::ranges::equal(previous, folded.ranges, [](auto left, auto right) {
             return left.first == right.first && left.last == right.last;
-          }))
+          })) {
         break;
+      }
     }
   }
   predicate.ranges.insert(predicate.ranges.end(), folded.ranges.begin(), folded.ranges.end());
@@ -319,7 +323,7 @@ class parser {
 
   void skip_ignored()
   {
-    if (!flags_.verbose) return;
+    if (!flags_.verbose) { return; }
     while (!at_end()) {
       char const value = peek();
       if (value == '#') {
@@ -347,42 +351,42 @@ class parser {
         removing = true;
         continue;
       }
-      if (!is_flag(value)) fail({start, position_ - start}, "unsupported inline flag");
-      if (removing && (value == 'a' || value == 'u'))
+      if (!is_flag(value)) { fail({start, position_ - start}, "unsupported inline flag"); }
+      if (removing && (value == 'a' || value == 'u')) {
         fail({start, position_ - start}, "ASCII and Unicode flags cannot be disabled");
+      }
       (removing ? disabled : enabled) |= bit(value);
     }
     if ((enabled | disabled) == 0 || (enabled & disabled) != 0 ||
-        ((enabled & bit('a')) && (enabled & bit('u'))) || (removing && disabled == 0))
+        ((enabled & bit('a')) && (enabled & bit('u'))) || (removing && disabled == 0)) {
       fail({start, position_ - start}, "invalid inline flag combination");
+    }
     auto const scoped = consume(':');
-    if (!scoped && (!consume(')') || removing))
+    if (!scoped && (!consume(')') || removing)) {
       fail({start, position_ - start}, "invalid inline flag directive");
-    if ((enabled & bit('u')) && options_.characters == character_mode::BYTES)
+    }
+    if ((enabled & bit('u')) && options_.characters == character_mode::BYTES) {
       fail({start, position_ - start}, "Unicode inline mode requires UTF-8 input");
+    }
     auto set = [&](char flag, bool& value) {
-      if (enabled & bit(flag)) value = true;
-      if (disabled & bit(flag)) value = false;
+      if (enabled & bit(flag)) { value = true; }
+      if (disabled & bit(flag)) { value = false; }
     };
     set('i', flags_.case_insensitive);
     set('m', flags_.multiline);
     set('s', flags_.dot_all);
     set('x', flags_.verbose);
-    if ((enabled | disabled) & (bit('i') | bit('a') | bit('u'))) flags_.inline_case = true;
-    if (enabled & bit('a')) flags_.ascii_case = true;
-    if (enabled & bit('u')) flags_.ascii_case = false;
-    if (enabled & bit('a')) flags_.ascii_classes = true;
-    if (enabled & bit('u')) flags_.ascii_classes = false;
+    if (enabled & bit('a')) { flags_.ascii_case = true; }
+    if (enabled & bit('u')) { flags_.ascii_case = false; }
+    if (enabled & bit('a')) { flags_.ascii_classes = true; }
+    if (enabled & bit('u')) { flags_.ascii_classes = false; }
     return scoped;
   }
 
   void add_case(character_predicate& predicate, char32_t first, char32_t last)
   {
-    if (flags_.inline_case)
-      add_inline_case_pair(
-        predicate, first, last, flags_.ascii_case || options_.characters == character_mode::BYTES);
-    else
-      add_case_pair(predicate, first, last);
+    add_case_closure(
+      predicate, first, last, flags_.ascii_case || options_.characters == character_mode::BYTES);
   }
 
   [[noreturn]] void fail(source_span span, std::string message)
@@ -585,17 +589,17 @@ class parser {
   {
     character_predicate result;
     auto append_ascii = [&](char kind) {
-      if (kind == 'd') result.ranges = {{U'0', U'9'}};
+      if (kind == 'd') { result.ranges = {{U'0', U'9'}}; }
       if (kind == 'w') { result.ranges = {{U'0', U'9'}, {U'A', U'Z'}, {U'_', U'_'}, {U'a', U'z'}}; }
-      if (kind == 's') result.ranges = {{U'\t', U'\r'}, {U' ', U' '}};
+      if (kind == 's') { result.ranges = {{U'\t', U'\r'}, {U' ', U' '}}; }
     };
     auto append_unicode = [&](char kind) {
-      if (kind == 'd') append_unicode_ranges(result, unicode_digit_ranges);
+      if (kind == 'd') { append_unicode_ranges(result, unicode_digit_ranges); }
       if (kind == 'w') {
         append_unicode_ranges(result, unicode_word_ranges);
         result.ranges.push_back({U'_', U'_'});
       }
-      if (kind == 's') append_unicode_ranges(result, unicode_space_ranges);
+      if (kind == 's') { append_unicode_ranges(result, unicode_space_ranges); }
     };
     auto base = static_cast<char>(std::tolower(static_cast<std::uint8_t>(value)));
     if (flags_.ascii_classes) {
@@ -628,8 +632,9 @@ class parser {
     }
     // Adapter predicates use the program-wide class mode. A scoped override
     // must retain its explicit ranges instead of selecting that fast path.
-    if (flags_.ascii_classes != root_flags_.ascii_classes)
+    if (flags_.ascii_classes != root_flags_.ascii_classes) {
       result.recognized = predicate_class::NONE;
+    }
     return result;
   }
 
@@ -652,14 +657,16 @@ class parser {
   assertion_kind contextual_assertion(assertion_kind kind) const
   {
     if (flags_.multiline != root_flags_.multiline) {
-      if (kind == assertion_kind::BEGIN_LINE)
+      if (kind == assertion_kind::BEGIN_LINE) {
         kind = flags_.multiline ? assertion_kind::SCOPED_BEGIN_LINE : assertion_kind::BEGIN_INPUT;
-      if (kind == assertion_kind::END_LINE) kind = assertion_kind::SCOPED_END_LINE;
+      }
+      if (kind == assertion_kind::END_LINE) { kind = assertion_kind::SCOPED_END_LINE; }
     }
     if (flags_.ascii_classes != root_flags_.ascii_classes) {
-      if (kind == assertion_kind::WORD_BOUNDARY) kind = assertion_kind::SCOPED_WORD_BOUNDARY;
-      if (kind == assertion_kind::NOT_WORD_BOUNDARY)
+      if (kind == assertion_kind::WORD_BOUNDARY) { kind = assertion_kind::SCOPED_WORD_BOUNDARY; }
+      if (kind == assertion_kind::NOT_WORD_BOUNDARY) {
         kind = assertion_kind::SCOPED_NOT_WORD_BOUNDARY;
+      }
     }
     return kind;
   }
@@ -672,10 +679,10 @@ class parser {
     if (!in_class &&
         (value == 'b' || value == 'B' || value == 'A' || value == 'Z' || value == 'z')) {
       auto result = make(node_kind::ASSERTION, start);
-      if (value == 'b') result->assertion = assertion_kind::WORD_BOUNDARY;
-      if (value == 'B') result->assertion = assertion_kind::NOT_WORD_BOUNDARY;
-      if (value == 'A') result->assertion = assertion_kind::BEGIN_INPUT;
-      if (value == 'Z' || value == 'z') result->assertion = assertion_kind::END_INPUT;
+      if (value == 'b') { result->assertion = assertion_kind::WORD_BOUNDARY; }
+      if (value == 'B') { result->assertion = assertion_kind::NOT_WORD_BOUNDARY; }
+      if (value == 'A') { result->assertion = assertion_kind::BEGIN_INPUT; }
+      if (value == 'Z' || value == 'z') { result->assertion = assertion_kind::END_INPUT; }
       result->assertion = contextual_assertion(result->assertion);
       return result;
     }
@@ -683,8 +690,9 @@ class parser {
     if (value == 'p' || value == 'P') {
       if (!consume('{')) { fail({start, position_ - start}, "missing property name"); }
       auto property_begin = position_;
-      while (!at_end() && peek() != '}')
+      while (!at_end() && peek() != '}') {
         static_cast<void>(take());
+      }
       if (!consume('}')) { fail({start, position_ - start}, "unterminated Unicode property"); }
       auto property = pattern_.substr(property_begin, position_ - property_begin - 1U);
       if (property != "Sm") { fail({start, position_ - start}, "unsupported Unicode property"); }
@@ -808,7 +816,7 @@ class parser {
       char const value = take();
       if (value == '(') {
         auto const saved_flags = flags_;
-        bool capturing         = true;
+        bool capturing         = options_.capture_groups;
         bool lookaround        = false;
         bool reverse           = false;
         bool negative          = false;
@@ -819,9 +827,12 @@ class parser {
               skip_ignored();
               if (peek() == '*' || peek() == '+' || peek() == '?' ||
                   (peek() == '{' && position_ + 1 < pattern_.size() &&
-                   std::isdigit(static_cast<std::uint8_t>(pattern_[position_ + 1])) != 0))
+                   std::isdigit(static_cast<std::uint8_t>(pattern_[position_ + 1])) != 0)) {
                 fail({position_, 1}, "inline flag directives cannot be repeated");
-              if (at_end() || peek() == ')' || peek() == '|') return make(node_kind::EMPTY, start);
+              }
+              if (at_end() || peek() == ')' || peek() == '|') {
+                return make(node_kind::EMPTY, start);
+              }
               continue;
             }
           } else if (!consume(':')) {
@@ -940,7 +951,7 @@ class thompson_builder {
       case node_kind::LOOKAROUND: return make_lookaround(expression);
       case node_kind::GROUP: return make_group(expression);
       case node_kind::CONCATENATE: return make_concatenate(expression);
-      case node_kind::ALTERNATE: ir.has_alternation = true; return make_alternate(expression);
+      case node_kind::ALTERNATE: return make_alternate(expression);
       case node_kind::REPEAT:
         ir.has_lazy_quantifier = ir.has_lazy_quantifier || !expression.greedy;
         return make_repeat(expression);
@@ -959,8 +970,9 @@ class thompson_builder {
     ir.capture_count  = captures;
     auto set_captures = [&](auto&& self, automata_ir& program) -> void {
       program.capture_count = captures;
-      for (auto& nested : program.lookarounds)
+      for (auto& nested : program.lookarounds) {
         self(self, nested);
+      }
     };
     set_captures(set_captures, ir);
   }
@@ -1026,7 +1038,7 @@ class thompson_builder {
 
   fragment make_lookaround(node const& expression)
   {
-    if (!lookaround_programs_) lookaround_programs_.emplace();
+    if (!lookaround_programs_) { lookaround_programs_.emplace(); }
     auto& programs = *lookaround_programs_;
     auto found     = programs.find(&expression);
     std::uint32_t index;
@@ -1050,7 +1062,7 @@ class thompson_builder {
 
   fragment make_group(node const& expression)
   {
-    if (!expression.capturing) return build(*expression.children.front());
+    if (!expression.capturing) { return build(*expression.children.front()); }
 
     auto begin                     = add_state(automata_state_kind::CAPTURE, expression.source);
     ir.states[begin].capture       = ir.reverse ? capture_action::END : capture_action::BEGIN;
@@ -1074,7 +1086,7 @@ class thompson_builder {
 
   fragment make_concatenate(node const& expression)
   {
-    if (expression.children.empty()) return make_empty(expression.source);
+    if (expression.children.empty()) { return make_empty(expression.source); }
     auto child = [&](std::size_t index) -> node const& {
       return *expression.children[ir.reverse ? expression.children.size() - index - 1 : index];
     };
@@ -1098,7 +1110,7 @@ class thompson_builder {
 
   fragment make_alternate(node const& expression)
   {
-    if (expression.children.empty()) return make_empty(expression.source);
+    if (expression.children.empty()) { return make_empty(expression.source); }
     auto result = build(*expression.children.front());
     for (std::size_t index = 1; index < expression.children.size(); ++index) {
       result = alternate(std::move(result), build(*expression.children[index]), expression.source);
@@ -1118,6 +1130,45 @@ class thompson_builder {
     return {branch, std::move(inner.outs)};
   }
 
+  std::vector<patch_reference> separate_empty_exits(fragment& inner, state_id first, state_id last)
+  {
+    // Track whether this iteration consumed a character. Distinct states keep
+    // epsilon-closure deduplication valid for both paths, including captures.
+    std::vector<state_id> consumed(last - first);
+    for (auto id = first; id < last; ++id) {
+      auto original = ir.states[id];
+      auto copy     = add_state(original.kind, original.source);
+      original.id   = copy;
+      original.edges.clear();
+      ir.states[copy]      = std::move(original);
+      consumed[id - first] = copy;
+    }
+    for (auto id = first; id < last; ++id) {
+      auto edges = ir.states[id].edges;
+      for (auto edge : edges) {
+        add_edge(consumed[id - first],
+                 edge.target == invalid_state ? invalid_state : consumed[edge.target - first],
+                 edge.priority);
+      }
+      if (ir.states[id].kind == automata_state_kind::CONSUME) {
+        for (auto& edge : ir.states[id].edges) {
+          if (edge.target != invalid_state) { edge.target = consumed[edge.target - first]; }
+        }
+      }
+    }
+    auto outs = std::move(inner.outs);
+    std::vector<patch_reference> empty;
+    for (auto out : outs) {
+      inner.outs.push_back({consumed[out.state - first], out.edge});
+      if (ir.states[out.state].kind == automata_state_kind::CONSUME) {
+        inner.outs.push_back(out);
+      } else {
+        empty.push_back(out);
+      }
+    }
+    return empty;
+  }
+
   fragment star(node const& expression, source_span span, bool greedy)
   {
     auto first           = ir.states.size();
@@ -1129,35 +1180,9 @@ class thompson_builder {
     add_edge(branch, inner.start, repeat_priority);
     std::vector<patch_reference> exits{add_open_edge(branch, exit_priority)};
     if (budget_.lookaround && can_match_empty(expression)) {
-      // Track whether this iteration consumed a character. Empty iterations exit
-      // immediately, after exporting their captures. Consuming iterations repeat.
-      // Distinct states keep epsilon-closure deduplication valid for both paths.
-      std::vector<state_id> consumed(last - first);
-      for (auto id = first; id < last; ++id) {
-        auto original = ir.states[id];
-        auto copy     = add_state(original.kind, original.source);
-        original.id   = copy;
-        original.edges.clear();
-        ir.states[copy]      = std::move(original);
-        consumed[id - first] = copy;
-      }
-      for (auto id = first; id < last; ++id) {
-        auto edges = ir.states[id].edges;
-        for (auto edge : edges)
-          add_edge(consumed[id - first],
-                   edge.target == invalid_state ? invalid_state : consumed[edge.target - first],
-                   edge.priority);
-        if (ir.states[id].kind == automata_state_kind::CONSUME)
-          for (auto& edge : ir.states[id].edges)
-            if (edge.target != invalid_state) edge.target = consumed[edge.target - first];
-      }
-      for (auto out : inner.outs) {
-        ir.states[consumed[out.state - first]].edges[out.edge].target = branch;
-        if (ir.states[out.state].kind == automata_state_kind::CONSUME)
-          ir.states[out.state].edges[out.edge].target = branch;
-        else
-          exits.push_back(out);
-      }
+      auto empty = separate_empty_exits(inner, first, last);
+      patch(inner.outs, branch);
+      exits.insert(exits.end(), empty.begin(), empty.end());
     } else {
       patch(inner.outs, branch);
     }
@@ -1181,6 +1206,18 @@ class thompson_builder {
       }
     };
 
+    auto const bounded_nullable = expression.maximum != unbounded_repeat &&
+                                  expression.maximum > expression.minimum &&
+                                  can_match_empty(repeated);
+    std::vector<patch_reference> exits;
+    auto iteration = [&] {
+      auto first = ir.states.size();
+      auto inner = build(repeated);
+      auto last  = ir.states.size();
+      auto empty = separate_empty_exits(inner, first, last);
+      exits.insert(exits.end(), empty.begin(), empty.end());
+      return inner;
+    };
     for (std::uint32_t count = 0; count < expression.minimum; ++count) {
       append(build(repeated));
     }
@@ -1189,9 +1226,21 @@ class thompson_builder {
       append(star(repeated, expression.source, expression.greedy));
     } else {
       for (std::uint32_t count = expression.minimum; count < expression.maximum; ++count) {
-        append(optional(repeated, expression.source, expression.greedy));
+        if (!bounded_nullable) {
+          append(optional(repeated, expression.source, expression.greedy));
+          continue;
+        }
+        auto inner  = iteration();
+        auto branch = add_state(automata_state_kind::BRANCH, expression.source);
+        add_edge(branch, inner.start, expression.greedy ? 0U : 1U);
+        // Skipping an iteration and completing an empty iteration both end the
+        // repetition; only consuming paths may enter another optional copy.
+        exits.push_back(add_open_edge(branch, expression.greedy ? 1U : 0U));
+        inner.start = branch;
+        append(std::move(inner));
       }
     }
+    if (result) { result->outs.insert(result->outs.end(), exits.begin(), exits.end()); }
 
     return result ? std::move(*result) : make_empty(expression.source);
   }
@@ -1205,8 +1254,8 @@ class thompson_builder {
 bool character_predicate::matches(char32_t value) const noexcept
 {
   if (recognized == predicate_class::ANY) {
-    if (matches_newline) return true;
-    if (!extended_newline) return value != U'\n';
+    if (matches_newline) { return true; }
+    if (!extended_newline) { return value != U'\n'; }
     return value != U'\n' && value != U'\r' && value != static_cast<char32_t>(0x85) &&
            value != static_cast<char32_t>(0x2028) && value != static_cast<char32_t>(0x2029);
   }
@@ -1235,17 +1284,18 @@ void verify(automata_ir const& ir)
 {
   auto invalid = [](std::string_view message) { throw std::logic_error(std::string{message}); };
 
-  for (auto& nested : ir.lookarounds)
+  for (auto& nested : ir.lookarounds) {
     verify(nested);
-  if (ir.entry >= ir.states.size()) invalid("entry state is invalid");
-  if (ir.accept >= ir.states.size()) invalid("accept state is invalid");
+  }
+  if (ir.entry >= ir.states.size()) { invalid("entry state is invalid"); }
+  if (ir.accept >= ir.states.size()) { invalid("accept state is invalid"); }
 
   for (std::size_t index = 0; index < ir.states.size(); ++index) {
     auto& state = ir.states[index];
-    if (state.id != index) invalid("state ID does not match storage index");
+    if (state.id != index) { invalid("state ID does not match storage index"); }
 
     for (auto edge : state.edges) {
-      if (edge.target >= ir.states.size()) invalid("edge target is invalid");
+      if (edge.target >= ir.states.size()) { invalid("edge target is invalid"); }
     }
 
     if (state.kind == automata_state_kind::ACCEPT && !state.edges.empty()) {
@@ -1264,8 +1314,9 @@ void verify(automata_ir const& ir)
     }
     if (state.kind == automata_state_kind::ASSERTION &&
         state.assertion == assertion_kind::LOOKAROUND &&
-        (state.operand_index >= ir.lookarounds.size() || state.edges.size() != 1))
+        (state.operand_index >= ir.lookarounds.size() || state.edges.size() != 1)) {
       invalid("lookaround state is invalid");
+    }
     if (state.kind == automata_state_kind::CAPTURE &&
         (state.operand_index == 0 || state.operand_index > ir.capture_count)) {
       invalid("capture index is out of range");

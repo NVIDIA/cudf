@@ -148,8 +148,9 @@ __device__ __forceinline__ Value load_unaligned(char const* address)
   Value value;
   auto* bytes = reinterpret_cast<char*>(&value);
 #pragma unroll
-  for (u32 byte_index = 0; byte_index < sizeof(Value); ++byte_index)
+  for (u32 byte_index = 0; byte_index < sizeof(Value); ++byte_index) {
     bytes[byte_index] = address[byte_index];
+  }
   return value;
 }
 
@@ -165,18 +166,20 @@ struct input {
   template <bool Bytes>
   __device__ __forceinline__ i64 width(i64 position) const
   {
-    if (position >= size) return 0;
-    if constexpr (Bytes) return 1;
+    if (position >= size) { return 0; }
+    if constexpr (Bytes) { return 1; }
     auto first = byte(position);
-    if (first < constants::ascii_limit) return 1;
+    if (first < constants::ascii_limit) { return 1; }
     auto count = first >= utf8::two_byte_lead_min && first <= utf8::two_byte_lead_max       ? 2
                  : first >= utf8::three_byte_lead_min && first <= utf8::three_byte_lead_max ? 3
                  : first >= utf8::four_byte_lead_min && first <= utf8::four_byte_lead_max   ? 4
                                                                                             : 1;
-    if (size - position < count) return 1;
-    for (i32 byte_index = 1; byte_index < count; ++byte_index)
-      if ((byte(position + byte_index) & utf8::continuation_tag_mask) != utf8::continuation_tag)
+    if (size - position < count) { return 1; }
+    for (i32 byte_index = 1; byte_index < count; ++byte_index) {
+      if ((byte(position + byte_index) & utf8::continuation_tag_mask) != utf8::continuation_tag) {
         return 1;
+      }
+    }
     return count;
   }
 
@@ -188,19 +191,20 @@ struct input {
   template <bool Bytes, bool FuseContinuationLoads = true>
   __device__ __forceinline__ decoded read(i64 position) const
   {
-    if (position >= size) return {0, 0};
+    if (position >= size) { return {0, 0}; }
     auto code_point = byte(position);
-    if constexpr (Bytes) return {code_point, 1};
-    if (code_point < constants::ascii_limit) return {code_point, 1};
+    if constexpr (Bytes) { return {code_point, 1}; }
+    if (code_point < constants::ascii_limit) { return {code_point, 1}; }
     if constexpr (!FuseContinuationLoads) {
       auto count = width<false>(position);
-      if (count == 1) return {code_point, 1};
+      if (count == 1) { return {code_point, 1}; }
       code_point &= count == 2   ? utf8::two_byte_payload_mask
                     : count == 3 ? utf8::three_byte_payload_mask
                                  : utf8::four_byte_payload_mask;
-      for (i64 byte_index = 1; byte_index < count; ++byte_index)
+      for (i64 byte_index = 1; byte_index < count; ++byte_index) {
         code_point = (code_point << utf8::continuation_bits) |
                      (byte(position + byte_index) & utf8::continuation_payload_mask);
+      }
       return {code_point, count};
     } else {
       auto first_byte = code_point;
@@ -209,15 +213,16 @@ struct input {
         : first_byte >= utf8::three_byte_lead_min && first_byte <= utf8::three_byte_lead_max ? 3
         : first_byte >= utf8::four_byte_lead_min && first_byte <= utf8::four_byte_lead_max   ? 4
                                                                                              : 1;
-      if (count == 1 || size - position < count) return {first_byte, 1};
+      if (count == 1 || size - position < count) { return {first_byte, 1}; }
       code_point &= count == 2   ? utf8::two_byte_payload_mask
                     : count == 3 ? utf8::three_byte_payload_mask
                                  : utf8::four_byte_payload_mask;
       // Validate and assemble from the same loads. Invalid sequences still consume one byte.
       for (i32 byte_index = 1; byte_index < count; ++byte_index) {
         auto continuation = byte(position + byte_index);
-        if ((continuation & utf8::continuation_tag_mask) != utf8::continuation_tag)
+        if ((continuation & utf8::continuation_tag_mask) != utf8::continuation_tag) {
           return {first_byte, 1};
+        }
         code_point = (code_point << utf8::continuation_bits) |
                      (continuation & utf8::continuation_payload_mask);
       }
@@ -233,8 +238,9 @@ struct input {
       constexpr i64 max_utf8_bytes = 4;
       auto lower                   = position > max_utf8_bytes ? position - max_utf8_bytes : 0;
       while (previous_position > lower &&
-             (byte(previous_position) & utf8::continuation_tag_mask) == utf8::continuation_tag)
+             (byte(previous_position) & utf8::continuation_tag_mask) == utf8::continuation_tag) {
         --previous_position;
+      }
     }
     auto character = read<Bytes, FuseContinuationLoads>(previous_position);
     if (position > 0 && character.width != position - previous_position) {
@@ -260,12 +266,13 @@ struct input {
   template <bool Bytes>
   __device__ __forceinline__ i64 previous(i64 position) const
   {
-    if (position == 0) return 0;
+    if (position == 0) { return 0; }
     --position;
     if constexpr (!Bytes) {
       while (position > 0 &&
-             (byte(position) & utf8::continuation_tag_mask) == utf8::continuation_tag)
+             (byte(position) & utf8::continuation_tag_mask) == utf8::continuation_tag) {
         --position;
+      }
     }
     return position;
   }
@@ -288,9 +295,10 @@ struct input {
           auto* aligned_words = reinterpret_cast<u32 const*>(data + (aligned - base));
           auto first_word     = aligned_words[0];
           auto second_word    = aligned_words[1];
-          if (offset == 0)
+          if (offset == 0) {
             return static_cast<u64>(first_word) |
                    (static_cast<u64>(second_word) << constants::u32_bits);
+          }
           auto third_word = aligned_words[2];
           auto shift      = offset * constants::byte_bits;
           return static_cast<u64>(__funnelshift_r(first_word, second_word, shift)) |
@@ -313,14 +321,45 @@ struct input {
       while (candidates) {
         auto candidate = position + trailing_zeroes(candidates) / constants::byte_bits;
         // Subtraction can propagate a borrow into a neighboring byte.
-        if (byte(candidate) == needle) return candidate;
+        if (byte(candidate) == needle) { return candidate; }
         candidates &= candidates - 1;
       }
       position += constants::packed_bytes;
     }
-    while (position < size && byte(position) != needle)
+    while (position < size && byte(position) != needle) {
       ++position;
+    }
     return position;
+  }
+
+  template <bool AlignedWords = false>
+  __device__ __forceinline__ i64 seek_pair(i64 position, u32 preceding, u32 needle) const
+  {
+    if (position < 1) { position = 1; }
+    if (position >= size) { return size; }
+    auto repeated          = static_cast<u64>(needle) * constants::packed_byte_ones;
+    auto previous_repeated = static_cast<u64>(preceding) * constants::packed_byte_ones;
+    while (size - position >= constants::packed_bytes) {
+      auto word        = search_word<AlignedWords>(position);
+      auto differences = word ^ repeated;
+      auto candidates  = (differences - constants::packed_byte_ones) & ~differences &
+                        constants::packed_byte_high_bits;
+      if (candidates) {
+        auto previous = (word << constants::byte_bits) | byte(position - 1);
+        differences |= previous ^ previous_repeated;
+        candidates = (differences - constants::packed_byte_ones) & ~differences &
+                     constants::packed_byte_high_bits;
+        // Borrow propagation can only mark bytes above an actual zero byte.
+        // The first marked byte is therefore an exact pair match.
+        if (candidates) { return position + trailing_zeroes(candidates) / constants::byte_bits; }
+      }
+      position += constants::packed_bytes;
+    }
+    while (position < size) {
+      if (byte(position) == needle && byte(position - 1) == preceding) { return position; }
+      ++position;
+    }
+    return size;
   }
 };
 
@@ -343,12 +382,13 @@ struct assertion_context : Pattern {
 
   __device__ __forceinline__ static bool is_word(u32 code_point)
   {
-    if constexpr (!ToggleWords)
+    if constexpr (!ToggleWords) {
       return Pattern::is_word(code_point);
-    else if constexpr (Pattern::ascii_word_classes)
+    } else if constexpr (Pattern::ascii_word_classes) {
       return Pattern::unicode_word(code_point);
-    else
+    } else {
       return ascii_word(code_point);
+    }
   }
 };
 
@@ -356,20 +396,21 @@ template <typename Pattern>
 __device__ __forceinline__ bool assertion(
   input input_value, i64 position, assertion_kind kind, u32 before, u32 current, i64 current_width)
 {
-  if (kind == assertion_kind::BEGIN_INPUT) return position == 0;
-  if (kind == assertion_kind::END_INPUT) return position == input_value.size;
+  if (kind == assertion_kind::BEGIN_INPUT) { return position == 0; }
+  if (kind == assertion_kind::END_INPUT) { return position == input_value.size; }
   auto mid_crlf = Pattern::extended_newline && before == U'\r' && current == U'\n';
   if (kind == assertion_kind::WORD_BOUNDARY || kind == assertion_kind::NOT_WORD_BOUNDARY) {
     auto boundary = (position > 0 && Pattern::is_word(before)) !=
                     (position < input_value.size && Pattern::is_word(current));
     return kind == assertion_kind::WORD_BOUNDARY ? boundary : !boundary;
   }
-  if (kind == assertion_kind::BEGIN_LINE)
+  if (kind == assertion_kind::BEGIN_LINE) {
     return position == 0 ||
            (Pattern::multiline && newline<Pattern::extended_newline>(before) && !mid_crlf);
-  if (position == input_value.size) return true;
-  if (!newline<Pattern::extended_newline>(current) || mid_crlf) return false;
-  if (Pattern::multiline) return true;
+  }
+  if (position == input_value.size) { return true; }
+  if (!newline<Pattern::extended_newline>(current) || mid_crlf) { return false; }
+  if (Pattern::multiline) { return true; }
   auto next = position + current_width;
   return next == input_value.size ||
          (Pattern::extended_newline && current == U'\r' &&
@@ -401,11 +442,13 @@ append(char const* source, i64 begin, i64 end, char* output, i64 cursor)
       auto value  = load_unaligned<u64>(source + begin + chunk_offset);
       auto* bytes = reinterpret_cast<char const*>(&value);
 #pragma unroll
-      for (u32 byte_index = 0; byte_index < sizeof(value); ++byte_index)
+      for (u32 byte_index = 0; byte_index < sizeof(value); ++byte_index) {
         output[cursor + chunk_offset + byte_index] = bytes[byte_index];
+      }
     }
-    for (; chunk_offset < count; ++chunk_offset)
+    for (; chunk_offset < count; ++chunk_offset) {
       output[cursor + chunk_offset] = source[begin + chunk_offset];
+    }
   }
   return cursor + count;
 }
@@ -468,6 +511,50 @@ struct buffered_unicode_input {
   }
 };
 
+// Reverse scans reuse aligned bytes for ASCII runs. Unicode characters and
+// partial words at either row boundary retain the scalar decoder's behavior.
+struct reverse_buffered_input {
+  input text;
+  u64 buffered_bytes = 0;
+  i64 window_begin   = -1;
+
+  template <bool Bytes, bool Fused>
+  __device__ __forceinline__ input::decoded read(i64 position, i64& previous)
+  {
+    constexpr u64 alignment_mask = constants::packed_bytes - 1;
+    auto const byte_position     = position - 1;
+    if (window_begin < 0 || byte_position < window_begin ||
+        byte_position - window_begin >= constants::packed_bytes) {
+      auto const address = reinterpret_cast<u64>(text.data + byte_position);
+      auto const aligned = address & ~alignment_mask;
+      auto const start   = reinterpret_cast<u64>(text.data);
+      window_begin       = -1;
+      if (aligned >= start && aligned - start <= static_cast<u64>(text.size) &&
+          static_cast<u64>(text.size) - (aligned - start) >= constants::packed_bytes) {
+        buffered_bytes = *reinterpret_cast<u64 const*>(aligned);
+        window_begin   = static_cast<i64>(aligned - start);
+      }
+    }
+    if (window_begin >= 0) {
+      auto const byte = static_cast<u32>(
+        (buffered_bytes >> ((byte_position - window_begin) * constants::byte_bits)) &
+        constants::byte_mask);
+      if (Bytes || byte < constants::ascii_limit) {
+        previous = byte_position;
+        return {byte, 1};
+      }
+    }
+    return text.template read_previous<Bytes, Fused>(position, previous);
+  }
+};
+
+struct reverse_match_result {
+  i64 count;
+  i64 consumed;
+  i64 begin;
+  i64 end;
+};
+
 template <u32 Count, typename End>
 __device__ __forceinline__ u32 interval_lower_bound(End const* ends, u32 code_point)
 {
@@ -475,10 +562,11 @@ __device__ __forceinline__ u32 interval_lower_bound(End const* ends, u32 code_po
   u32 high = Count;
   while (low < high) {
     auto mid = low + (high - low) / 2;
-    if (ends[mid] < code_point)
+    if (ends[mid] < code_point) {
       low = mid + 1;
-    else
+    } else {
       high = mid;
+    }
   }
   return low;
 }
@@ -514,7 +602,7 @@ __device__ __forceinline__ static bool test_builtin_character(u32 code_point, ch
 template <u32 Count, typename First, typename End>
 __device__ __forceinline__ bool unicode_word(u32 code_point, First const* firsts, End const* ends)
 {
-  if (code_point < 128) return ascii_word(code_point);
+  if (code_point < 128) { return ascii_word(code_point); }
   auto low = interval_lower_bound<Count>(ends, code_point);
   return low < Count && code_point >= firsts[low];
 }
@@ -556,16 +644,17 @@ struct packed_chunk {
 template <bool Eager, typename... Chunks>
 __device__ __forceinline__ bool packed_chunks(input text, i64 pos)
 {
-  if constexpr (Eager)
+  if constexpr (Eager) {
     return (true & ... & Chunks::equal(text, pos));
-  else
+  } else {
     return (true && ... && Chunks::equal(text, pos));
+  }
 }
 
 template <u32 Size, bool Eager, typename... Chunks>
 __device__ __forceinline__ bool bounded_literal(input text, i64 pos)
 {
-  if (pos < 0 || pos > text.size || text.size - pos < Size) return false;
+  if (pos < 0 || pos > text.size || text.size - pos < Size) { return false; }
   return packed_chunks<Eager, Chunks...>(text, pos);
 }
 
@@ -574,14 +663,14 @@ __device__ __forceinline__ bool pointed_boolean(input text)
 {
   u64 marks    = 0;
   bool matched = Nullable;
-  if (matched && !Pattern::require_end) return true;
+  if (matched && !Pattern::require_end) { return true; }
   for (i64 pos = 0; pos < text.size;) {
     auto character  = text.read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
     auto predicates = Pattern::pointed_predicates(Pattern::classify(character.code_point));
     marks = Pattern::pointed_step(marks, predicates, Pattern::scan_input || pos == 0, matched);
     pos += character.width;
-    if (matched && (!Pattern::require_end || pos == text.size)) return true;
-    if (!Pattern::scan_input && !marks) return false;
+    if (matched && (!Pattern::require_end || pos == text.size)) { return true; }
+    if (!Pattern::scan_input && !marks) { return false; }
   }
   return Pattern::require_end && matched;
 }
@@ -591,20 +680,22 @@ __device__ __forceinline__ bool simple_capture_search(input text, i64 search, At
 {
   for (auto start = search; start <= text.size;) {
     if (start < text.size && !Pattern::candidate_byte(text.byte(start))) {
-      if constexpr (Pattern::prefix >= 0)
+      if constexpr (Pattern::prefix >= 0) {
         start = text.seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
           start + 1, Pattern::prefix);
-      else
+      } else {
         ++start;
+      }
       continue;
     }
-    if (attempt(start)) return true;
-    if (!Pattern::scan_input || start == text.size) return false;
-    if constexpr (Pattern::prefix >= 0)
+    if (attempt(start)) { return true; }
+    if (!Pattern::scan_input || start == text.size) { return false; }
+    if constexpr (Pattern::prefix >= 0) {
       start = text.seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
         start + 1, Pattern::prefix);
-    else
+    } else {
       start = text.advance<Pattern::bytes>(start);
+    }
   }
   return false;
 }
@@ -637,10 +728,10 @@ __device__ __forceinline__ tagged_run_result tagged_run(input text, i64 pos, u32
 
         (exclude(Forbidden), ...);
         auto count = trailing_zeroes(bad) / 8;
-        if (count == 0) break;
+        if (count == 0) { break; }
         last = pos + count - 1;
         pos += count;
-        if (count < 8) break;
+        if (count < 8) { break; }
       }
     }
     if (pos == text.size) {
@@ -651,7 +742,7 @@ __device__ __forceinline__ tagged_run_result tagged_run(input text, i64 pos, u32
     auto ch = text.read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
     cls     = Pattern::classify(ch.code_point);
     width   = ch.width;
-    if (!Classes::contains(cls)) break;
+    if (!Classes::contains(cls)) { break; }
     last = pos;
     pos += width;
   }
@@ -698,7 +789,7 @@ struct capture_replacement {
   __device__ __forceinline__ i64 apply(input text, i64 const* spans, char* output, i64 cursor) const
   {
     if constexpr (Slot != 0) {
-      if (spans[Slot] < 0 || spans[Slot + 1] < spans[Slot]) return cursor;
+      if (spans[Slot] < 0 || spans[Slot + 1] < spans[Slot]) { return cursor; }
     }
     return append(text.data, spans[Slot], spans[Slot + 1], output, cursor);
   }
@@ -729,10 +820,11 @@ template <u32 Default, bool Unicode, typename... Intervals>
 __device__ __forceinline__ u32 interval_classes(u32 code_point)
 {
   u32 result = Default;
-  if constexpr (Unicode)
+  if constexpr (Unicode) {
     ((result = Intervals::unicode(code_point, result)), ...);
-  else
+  } else {
     ((result = Intervals::ascii(code_point, result)), ...);
+  }
   return result;
 }
 
@@ -756,10 +848,12 @@ struct policy {
   static constexpr u32 state_mask                  = transition_stop_before_mask - 1;
   static constexpr u32 dead_state                  = 0xffffU;
   static constexpr u32 restart_state               = dead_state;
+  static constexpr u32 restart_cover_mask          = 0;
+  static constexpr bool restart_cover_all          = false;
   static constexpr u32 assertion_mask              = 0;
   static constexpr u32 boundary_classes            = 1;
-  static constexpr bool start_filter               = false;
   static constexpr bool mandatory_filter           = false;
+  static constexpr bool find_start_only            = false;
   static constexpr bool simple_capture             = false;
   static constexpr bool accepts_any_first          = false;
   static constexpr bool boolean_prefix_skip        = false;
@@ -783,8 +877,8 @@ __device__ __forceinline__ bool literal_find(input, i64, i64&, i64&);
 template <typename Pattern>
 __device__ __forceinline__ bool dfa_boolean(input);
 
-template <typename Pattern>
-__device__ __forceinline__ bool dfa_find(input, i64, i64&, i64&, i64*);
+template <typename Pattern, bool SingleCandidate = false>
+__device__ __forceinline__ bool dfa_find(input, i64, i64&, i64&, i64*, i64* = nullptr);
 
 template <typename Pattern>
 __device__ __forceinline__ bool glushkov_boolean(input);
@@ -832,9 +926,10 @@ __device__ __forceinline__ bool literal_find(input input_value, i64 start, i64& 
       u32 matched = 0;
       for (auto pos = start; pos < input_value.size; ++pos) {
         auto value = input_value.byte(pos);
-        while (matched && value != Pattern::literal_byte(matched))
+        while (matched && value != Pattern::literal_byte(matched)) {
           matched = Pattern::failure(matched - 1);
-        if (value == Pattern::literal_byte(matched)) ++matched;
+        }
+        if (value == Pattern::literal_byte(matched)) { ++matched; }
         if (matched == Pattern::literal_size) {
           end   = pos + 1;
           begin = end - Pattern::literal_size;
@@ -850,18 +945,31 @@ __device__ __forceinline__ bool literal_find(input input_value, i64 start, i64& 
     Pattern::vector_seek && input_value.size - start >= Pattern::seek_threshold;
   while (pos <= input_value.size && input_value.size - pos >= Pattern::literal_size) {
     if (vector_seek) {
-      auto found =
-        input_value.template seek<!Pattern::kmp>(pos + pivot, Pattern::literal_byte(pivot));
-      if (found == input_value.size) return false;
+      input searchable{input_value.data,
+                       input_value.size - static_cast<i64>(Pattern::literal_size) + pivot + 1};
+      auto found = [&] {
+        if constexpr (!Pattern::kmp && pivot > 0) {
+          return searchable.template seek_pair<true>(
+            pos + pivot, Pattern::literal_byte(pivot - 1), Pattern::literal_byte(pivot));
+        } else {
+          return searchable.template seek<!Pattern::kmp>(pos + pivot, Pattern::literal_byte(pivot));
+        }
+      }();
+      if (found == searchable.size) { return false; }
       pos = found - pivot;
-      if (input_value.size - pos < Pattern::literal_size) return false;
+      if (input_value.size - pos < Pattern::literal_size) { return false; }
     }
     bool matched;
-    if constexpr (!Pattern::kmp && Pattern::literal_size == 2)
+    if constexpr (!Pattern::kmp && Pattern::literal_size == 2) {
       matched = (vector_seek || input_value.byte(pos + pivot) == Pattern::literal_byte(pivot)) &&
                 Pattern::literal_guard(input_value, pos) &&
                 Pattern::literal_candidate_at(input_value, pos);
-    else {
+    } else if constexpr (!Pattern::kmp && pivot > 0) {
+      // Packed pair search already proved both bytes of the guard.
+      matched = (vector_seek || (input_value.byte(pos + pivot) == Pattern::literal_byte(pivot) &&
+                                 Pattern::literal_guard(input_value, pos))) &&
+                Pattern::literal_at(input_value, pos);
+    } else {
       matched = input_value.byte(pos + pivot) == Pattern::literal_byte(pivot) &&
                 Pattern::literal_guard(input_value, pos) && Pattern::literal_at(input_value, pos);
     }
@@ -886,12 +994,13 @@ __device__ __forceinline__ bool string_boolean(input input_value)
   constexpr bool line =
     Kind == string_operation_kind::ENDS_LINE || Kind == string_operation_kind::EQUALS_LINE;
   auto matches = [&](i64 end) {
-    if (end < Pattern::literal_size) return false;
-    if constexpr (begins && ends)
-      if (end != Pattern::literal_size) return false;
+    if (end < Pattern::literal_size) { return false; }
+    if constexpr (begins && ends) {
+      if (end != Pattern::literal_size) { return false; }
+    }
     return Pattern::literal_at(input_value, begins ? 0 : end - Pattern::literal_size);
   };
-  if (matches(input_value.size)) return true;
+  if (matches(input_value.size)) { return true; }
   if constexpr (line) {
     return input_value.size > Pattern::literal_size &&
            input_value.byte(input_value.size - 1) == 10 && matches(input_value.size - 1);
@@ -903,11 +1012,12 @@ template <typename Pattern>
 __device__ __forceinline__ bool line_tail_find(input input_value, i64 search, i64& begin, i64& end)
 {
   end = input_value.size;
-  if (end > 0 && input_value.byte(end - 1) == 10) --end;
+  if (end > 0 && input_value.byte(end - 1) == 10) { --end; }
   auto start = end;
-  while (start > 0 && input_value.byte(start - 1) != 10)
+  while (start > 0 && input_value.byte(start - 1) != 10) {
     --start;
-  if (search > start) start = search;
+  }
+  if (search > start) { start = search; }
   i64 literal_end;
   return literal_find<Pattern>({input_value.data, end}, start, begin, literal_end);
 }
@@ -921,10 +1031,11 @@ boundary(input input_value, i64 position, u32 before, u32 current, i64 width)
   u32 bit     = 1;
   // Context classes pack only the assertion bits present in this machine.
   for (u32 kind = 0; kind < 6; ++kind) {
-    if ((Pattern::assertion_mask & (1U << kind)) == 0) continue;
+    if ((Pattern::assertion_mask & (1U << kind)) == 0) { continue; }
     if (assertion<Pattern>(
-          input_value, position, static_cast<assertion_kind>(kind), before, current, width))
+          input_value, position, static_cast<assertion_kind>(kind), before, current, width)) {
       context |= bit;
+    }
     bit <<= 1;
   }
   return context;
@@ -936,7 +1047,7 @@ __device__ __forceinline__ bool dfa_boolean(input input_value)
   auto state = Pattern::initial_state;
   if constexpr (!Pattern::assertion_aware && !Pattern::require_end &&
                 Pattern::accept_assertion == assertion_kind::NONE) {
-    if (state & transition_accept_mask) return true;
+    if (state & transition_accept_mask) { return true; }
   }
   i64 pos                 = 0;
   u32 previous_code_point = 0;
@@ -975,13 +1086,14 @@ __device__ __forceinline__ bool dfa_boolean(input input_value)
     pos += character.width;
     state = Pattern::assertion_aware ? encoded & Pattern::state_mask : encoded;
     if constexpr (!Pattern::assertion_aware && !Pattern::scan_input) {
-      if ((state & Pattern::state_mask) == Pattern::dead_state) return false;
+      if ((state & Pattern::state_mask) == Pattern::dead_state) { return false; }
     }
     if constexpr (!Pattern::require_end) {
       if ((encoded & transition_accept_mask) &&
           (Pattern::accept_assertion == assertion_kind::NONE ||
-           assertion<Pattern>(input_value, pos, Pattern::accept_assertion)))
+           assertion<Pattern>(input_value, pos, Pattern::accept_assertion))) {
         return true;
+      }
     }
   }
   if constexpr (Pattern::assertion_aware) {
@@ -995,15 +1107,39 @@ __device__ __forceinline__ bool dfa_boolean(input input_value)
   }
 }
 
+// Replay only a failed candidate's prefix to locate the first start not covered
+// by its residual. Successful candidates keep the original scalar fast path.
 template <typename Pattern>
-__device__ __forceinline__ bool dfa_find(
-  input input_value, i64 search, i64& begin, i64& end, i64* captures)
+__device__ __forceinline__ i64 dfa_failure_resume(input text, i64 start, i64 failed_position)
 {
+  if constexpr (Pattern::restart_cover_all) {
+    return failed_position;
+  } else {
+    auto state = Pattern::initial_state & Pattern::state_mask;
+    auto pos   = start;
+    while (pos < failed_position) {
+      auto character = text.template read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
+      auto encoded   = Pattern::transition_index(state * Pattern::class_count +
+                                               Pattern::classify(character.code_point));
+      state          = encoded & Pattern::state_mask;
+      pos += character.width;
+      if (!(Pattern::restart_cover_mask & (u32{1} << state))) { return pos; }
+    }
+    return failed_position;
+  }
+}
+
+template <typename Pattern, bool SingleCandidate>
+__device__ __forceinline__ bool dfa_find(
+  input input_value, i64 search, i64& begin, i64& end, i64* captures, i64* next_search)
+{
+  if constexpr (SingleCandidate) { *next_search = input_value.size; }
+  [[maybe_unused]] bool check_mandatory = true;
   for (auto start = search; start <= input_value.size;) {
     if (start < input_value.size && !Pattern::start_byte(input_value.byte(start))) {
-      if constexpr (Pattern::start_filter_prefix >= 0)
+      if constexpr (Pattern::start_filter_prefix >= 0) {
         start = input_value.seek(start + 1, Pattern::start_filter_prefix);
-      else if constexpr (Pattern::prefix >= 0) {
+      } else if constexpr (Pattern::prefix >= 0) {
         start =
           input_value.template seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
             start + 1, Pattern::prefix);
@@ -1015,15 +1151,26 @@ __device__ __forceinline__ bool dfa_find(
     auto state              = Pattern::initial_state;
     auto pos                = start;
     u32 previous_code_point = 0;
-    if constexpr (Pattern::assertion_aware)
-      if (start > 0)
+    if constexpr (Pattern::assertion_aware) {
+      if (start > 0) {
         previous_code_point =
           input_value.template decode<Pattern::bytes, Pattern::fused_unicode_decode>(
             input_value.template previous<Pattern::bytes>(start));
+      }
+    }
     auto accepted = (state & transition_accept_mask) ? start : i64{-1};
+    if constexpr (Pattern::find_start_only && !Pattern::assertion_aware) {
+      if (accepted >= 0) {
+        begin = start;
+        end   = accepted;
+        if constexpr (SingleCandidate) { *next_search = accepted; }
+        return true;
+      }
+    }
     if constexpr (Pattern::tagged) {
-      for (u32 slot = 0; slot < Pattern::live_captures; ++slot)
+      for (u32 slot = 0; slot < Pattern::live_captures; ++slot) {
         captures[Pattern::capture_slot(slot)] = -1;
+      }
     }
     for (; pos < input_value.size;) {
       auto character =
@@ -1038,27 +1185,42 @@ __device__ __forceinline__ bool dfa_find(
                    Pattern::classify(code_point);
       auto encoded = Pattern::transition_index(index);
       if constexpr (Pattern::assertion_aware) {
-        if (encoded & transition_accept_mask) accepted = pos;
-      } else if (encoded & transition_stop_before_mask) {
-        break;
+        if (encoded & transition_accept_mask) {
+          accepted = pos;
+          if constexpr (Pattern::find_start_only) {
+            begin = start;
+            end   = pos;
+            if constexpr (SingleCandidate) { *next_search = pos; }
+            return true;
+          }
+        }
+      } else if constexpr (!Pattern::find_start_only) {
+        if (encoded & transition_stop_before_mask) { break; }
       }
       auto next = encoded & Pattern::state_mask;
       if (next == Pattern::dead_state) {
         // A restart state is inspected before advancing the candidate start.
-        if constexpr (Pattern::assertion_aware) state = next;
+        if constexpr (Pattern::assertion_aware) { state = next; }
         break;
       }
-      if constexpr (Pattern::tagged) Pattern::capture_transition(index, pos, captures);
+      if constexpr (Pattern::tagged) { Pattern::capture_transition(index, pos, captures); }
       previous_code_point = code_point;
       pos += character.width;
       state = next;
       if constexpr (!Pattern::assertion_aware) {
         if (encoded & transition_accept_mask) {
           accepted = pos;
+          if constexpr (Pattern::find_start_only) {
+            begin = start;
+            end   = pos;
+            if constexpr (SingleCandidate) { *next_search = pos; }
+            return true;
+          }
           if constexpr (Pattern::tagged) {
             Pattern::capture_accept(index, pos, captures);
             begin = start;
             end   = pos;
+            if constexpr (SingleCandidate) { *next_search = pos; }
             return true;
           }
         }
@@ -1067,15 +1229,39 @@ __device__ __forceinline__ bool dfa_find(
     if constexpr (Pattern::assertion_aware) {
       if (pos == input_value.size &&
           Pattern::boundary_accept(state,
-                                   boundary<Pattern>(input_value, pos, previous_code_point, 0, 0)))
+                                   boundary<Pattern>(input_value, pos, previous_code_point, 0, 0))) {
         accepted = pos;
+      }
     }
     if (accepted != -1) {
       begin = start;
       end   = accepted;
+      if constexpr (SingleCandidate) { *next_search = accepted; }
       return true;
     }
-    if (start == input_value.size) return false;
+    if (start == input_value.size) { return false; }
+    [[maybe_unused]] i64 resume = start;
+    if constexpr (Pattern::restart_cover_mask != 0) {
+      resume = dfa_failure_resume<Pattern>(input_value, start, pos);
+    }
+    if constexpr (SingleCandidate) {
+      *next_search = Pattern::restart_cover_mask != 0 && resume > start
+                       ? resume
+                       : input_value.template advance<Pattern::bytes>(start);
+      return false;
+    }
+    if constexpr (Pattern::restart_cover_mask != 0) {
+      if (resume == input_value.size) { return false; }
+    }
+    if constexpr (Pattern::mandatory_filter) {
+      // Preserve first-candidate successes before paying for a separate scan.
+      // One failed candidate is sufficient to enable the filter; never rescan
+      // the mandatory literal at every restart.
+      if (check_mandatory) {
+        check_mandatory = false;
+        if (!Pattern::mandatory_present(input_value)) { return false; }
+      }
+    }
     if constexpr (Pattern::prefix >= 0) {
       auto base =
         state == Pattern::restart_state && pos > start && pos < input_value.size ? pos : start;
@@ -1083,7 +1269,9 @@ __device__ __forceinline__ bool dfa_find(
         input_value.template seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
           base + 1, Pattern::prefix);
     } else {
-      start = input_value.template advance<Pattern::bytes>(start);
+      start = Pattern::restart_cover_mask != 0 && resume > start
+                ? resume
+                : input_value.template advance<Pattern::bytes>(start);
     }
   }
   return false;
@@ -1101,7 +1289,7 @@ __device__ __forceinline__ u64 priority_trim(u64 state)
     return (state & Pattern::accept_mask) != 0 ? state & priority_mask : state;
   }
   auto accepts = state & Pattern::accept_mask;
-  if (accepts == 0) return state;
+  if (accepts == 0) { return state; }
   auto first = trailing_zeroes(accepts);
   return first == constants::u64_bit_index_mask ? state : state & ((u64{1} << (first + 1)) - 1);
 }
@@ -1110,24 +1298,31 @@ template <typename Pattern>
 __device__ __forceinline__ bool glushkov_boolean(input input_value)
 {
   if constexpr (Pattern::mandatory_filter) {
-    if (!Pattern::mandatory_present(input_value)) return false;
+    if (!Pattern::mandatory_present(input_value)) { return false; }
   }
   u64 state = 0;
   for (i64 pos = 0; pos < input_value.size;) {
+    if constexpr (Pattern::scan_input && Pattern::glushkov_prefix >= 0) {
+      if (state == 0 && input_value.byte(pos) != Pattern::glushkov_prefix) {
+        pos = input_value.template seek<Pattern::aligned_prefix_seek>(pos + 1,
+                                                                      Pattern::glushkov_prefix);
+        if (pos == input_value.size) { return false; }
+      }
+    }
     auto character  = input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
     auto code_point = character.code_point;
     auto seed       = Pattern::scan_input || pos == 0 ? Pattern::first_set : 0;
     state = (Pattern::follow(state) | seed) & Pattern::reach(Pattern::classify(code_point));
     pos += character.width;
     if constexpr (!Pattern::require_end) {
-      if (state & Pattern::accept_mask) return true;
+      if (state & Pattern::accept_mask) { return true; }
     } else if (state == 0) {
       return false;
     }
     // An anchored Boolean match cannot recover after its frontier dies.
     // Contains keeps injecting starts, so it must continue scanning.
     if constexpr (!Pattern::scan_input) {
-      if (state == 0) return false;
+      if (state == 0) { return false; }
     }
   }
   return Pattern::require_end && (state & Pattern::accept_mask) != 0;
@@ -1136,32 +1331,32 @@ __device__ __forceinline__ bool glushkov_boolean(input input_value)
 template <typename Pattern>
 __device__ __forceinline__ bool glushkov_find(input input_value, i64 search, i64& begin, i64& end)
 {
-  if (search >= input_value.size) return false;
+  if (search >= input_value.size) { return false; }
   u64 state     = 0;
   i64 saved_end = -1;
   i64 window    = search;
   for (auto pos = search; pos < input_value.size;) {
     if constexpr (Pattern::fixed_match_bytes >= 0 && Pattern::glushkov_prefix >= 0) {
-      if (state == 0 && saved_end == -1) pos = input_value.seek(pos, Pattern::glushkov_prefix);
-      if (pos == input_value.size) return false;
+      if (state == 0 && saved_end == -1) { pos = input_value.seek(pos, Pattern::glushkov_prefix); }
+      if (pos == input_value.size) { return false; }
     }
     auto character  = input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
     auto code_point = character.code_point;
     auto raw        = (Pattern::follow(state) | (saved_end == -1 ? Pattern::first_set : 0)) &
                Pattern::reach(Pattern::classify(code_point));
-    if (state == 0 && saved_end == -1) window = pos;
+    if (state == 0 && saved_end == -1) { window = pos; }
     pos += character.width;
     if ((raw & Pattern::accept_mask) && (!Pattern::require_end || pos == input_value.size)) {
       if constexpr (Pattern::fixed_match_bytes >= 0) {
-        if (saved_end == -1) saved_end = pos;
+        if (saved_end == -1) { saved_end = pos; }
       } else {
         saved_end = pos;
       }
     }
     state = priority_trim<Pattern>(raw);
-    if (state == 0 && saved_end != -1) break;
+    if (state == 0 && saved_end != -1) { break; }
   }
-  if (saved_end == -1) return false;
+  if (saved_end == -1) { return false; }
   if constexpr (Pattern::fixed_match_bytes >= 0) {
     begin = saved_end - Pattern::fixed_match_bytes;
     end   = saved_end;
@@ -1180,10 +1375,11 @@ __device__ __forceinline__ bool glushkov_find(input input_value, i64 search, i64
       auto raw        = (Pattern::follow(state) | (pos == start ? Pattern::first_set : 0)) &
                  Pattern::reach(Pattern::classify(code_point));
       pos += character.width;
-      if ((raw & Pattern::accept_mask) && (!Pattern::require_end || pos == input_value.size))
+      if ((raw & Pattern::accept_mask) && (!Pattern::require_end || pos == input_value.size)) {
         accepted = pos;
+      }
       state = priority_trim<Pattern>(raw);
-      if (state == 0) break;
+      if (state == 0) { break; }
     }
     if (accepted != -1) {
       begin = start;
@@ -1204,16 +1400,17 @@ __device__ __forceinline__ i64 scan_ascii_run(input input_value, i64 pos)
     while (pos < input_value.size &&
            (reinterpret_cast<u64>(input_value.data + pos) & (constants::packed_bytes - 1))) {
       auto code_point = input_value.byte(pos);
-      if (code_point >= constants::ascii_limit || !Pattern::run_predicate(State, code_point))
+      if (code_point >= constants::ascii_limit || !Pattern::run_predicate(State, code_point)) {
         return pos;
+      }
       ++pos;
     }
   }
   while (input_value.size - pos >= constants::packed_bytes) {
     u64 characters;
-    if constexpr (filter.kind == ascii_run_kind::GENERAL)
+    if constexpr (filter.kind == ascii_run_kind::GENERAL) {
       characters = input_value.template search_word<true>(pos);
-    else {
+    } else {
       characters = *reinterpret_cast<u64 const*>(input_value.data + pos);
     }
     bool matched;
@@ -1235,12 +1432,14 @@ __device__ __forceinline__ i64 scan_ascii_run(input input_value, i64 pos)
         matched &= code_point < constants::ascii_limit && Pattern::run_predicate(State, code_point);
       }
     }
-    if (!matched) break;
+    if (!matched) { break; }
     pos += constants::packed_bytes;
   }
   while (pos < input_value.size) {
     auto code_point = input_value.byte(pos);
-    if (code_point >= constants::ascii_limit || !Pattern::run_predicate(State, code_point)) break;
+    if (code_point >= constants::ascii_limit || !Pattern::run_predicate(State, code_point)) {
+      break;
+    }
     ++pos;
   }
   return pos;
@@ -1254,14 +1453,16 @@ scan_runs(input input_value, i64 pos, StateWord const* current, i64 count)
     auto state = static_cast<u32>(current[0]);
     while (pos < input_value.size) {
       auto code_point = input_value.byte(pos);
-      if (code_point >= constants::ascii_limit || !Pattern::run_predicate(state, code_point)) break;
+      if (code_point >= constants::ascii_limit || !Pattern::run_predicate(state, code_point)) {
+        break;
+      }
       ++pos;
     }
     return pos;
   }
   if constexpr (Pattern::multi_run) {
     constexpr i64 max_combined_runs = 8;
-    if (count > max_combined_runs) return pos;
+    if (count > max_combined_runs) { return pos; }
     u64 low  = ~u64{0};
     u64 high = ~u64{0};
     for (i64 capture_index = 0; capture_index < count; ++capture_index) {
@@ -1270,8 +1471,9 @@ scan_runs(input input_value, i64 pos, StateWord const* current, i64 count)
       if (!Pattern::run_masks(
             static_cast<u32>(current[capture_index * (Pattern::live_captures + 1)]),
             next_low,
-            next_high))
+            next_high)) {
         return pos;
+      }
       low &= next_low;
       high &= next_high;
     }
@@ -1280,8 +1482,9 @@ scan_runs(input input_value, i64 pos, StateWord const* current, i64 count)
       if (code_point >= constants::ascii_limit ||
           (((code_point < constants::u64_bits ? low : high) >>
             (code_point & constants::u64_bit_index_mask)) &
-           1U) == 0)
+           1U) == 0) {
         break;
+      }
       ++pos;
     }
   }
@@ -1293,8 +1496,9 @@ template <typename Pattern>
 __device__ __forceinline__ bool mandatory_literal(input input_value)
 {
   for (i64 pos = 0; pos <= input_value.size && input_value.size - pos >= Pattern::mandatory_size;
-       ++pos)
-    if (Pattern::mandatory_at(input_value, pos)) return true;
+       ++pos) {
+    if (Pattern::mandatory_at(input_value, pos)) { return true; }
+  }
   return false;
 }
 
@@ -1310,9 +1514,10 @@ struct record_word_type<false> {
   using type = u32;
 };
 
-template <typename Pattern>
+template <typename Pattern,
+          typename RecordWord = typename record_word_type<(Pattern::live_captures != 0)>::type>
 struct closure {
-  using record_word = typename record_word_type<(Pattern::live_captures != 0)>::type;
+  using record_word = RecordWord;
 
   record_word* active;
   record_word* stack;
@@ -1330,13 +1535,16 @@ struct closure {
       if constexpr (Pattern::live_captures <= constants::u64_bits) {
         auto live = Pattern::capture_mask(state);
 #pragma unroll
-        for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index)
-          if (live & (u64{1} << capture_index))
+        for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index) {
+          if (live & (u64{1} << capture_index)) {
             target[capture_index + 1] = source[capture_index + 1];
+          }
+        }
       } else {
 #pragma unroll
-        for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index)
+        for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index) {
           target[capture_index + 1] = source[capture_index + 1];
+        }
       }
     }
   }
@@ -1356,7 +1564,7 @@ struct closure {
   {
     auto mask  = u64{1} << (state & constants::u64_bit_index_mask);
     auto& word = queued[state / constants::u64_bits];
-    if (word & mask) return;
+    if (word & mask) { return; }
     word |= mask;
     auto* target = next + produced++ * record;
     copy(target, active, state);
@@ -1366,16 +1574,16 @@ struct closure {
 template <typename Pattern>
 __device__ constexpr bool reverse_execution()
 {
-  if constexpr (requires { Pattern::reverse; }) return Pattern::reverse;
+  if constexpr (requires { Pattern::reverse; }) { return Pattern::reverse; }
   return false;
 }
 
-template <typename Pattern>
-__device__ __forceinline__ bool thompson_run(
+template <typename Pattern, typename RecordWord>
+__device__ __forceinline__ bool thompson_run_words(
   input input_value, i64 start, i64& end, i64* captures, i64* storage)
 {
   constexpr auto record = Pattern::live_captures + 1;
-  using record_word     = typename closure<Pattern>::record_word;
+  using record_word     = RecordWord;
   auto* storage_bytes   = reinterpret_cast<u8*>(storage);
   auto* current         = reinterpret_cast<record_word*>(storage_bytes);
   auto* next =
@@ -1389,9 +1597,10 @@ __device__ __forceinline__ bool thompson_run(
   auto* seen   = reinterpret_cast<u64*>(active_bytes + record * sizeof(i64));
   auto* queued = seen + Pattern::bitset_words;
   current[0]   = Pattern::entry;
-  for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index)
+  for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index) {
     current[capture_index + 1] =
       captures == nullptr ? -1 : captures[Pattern::capture_slot(capture_index)];
+  }
   i64 count  = 1;
   i64 pos    = start;
   bool found = false;
@@ -1400,15 +1609,18 @@ __device__ __forceinline__ bool thompson_run(
     auto read_position = pos;
     auto character =
       input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(read_position);
-    if constexpr (reverse_execution<Pattern>())
+    if constexpr (reverse_execution<Pattern>()) {
       character = input_value.template read_previous<Pattern::bytes, Pattern::fused_unicode_decode>(
         pos, read_position);
+    }
     auto code_point = character.code_point;
-    for (u32 capture_index = 0; capture_index < Pattern::bitset_words; ++capture_index)
+    for (u32 capture_index = 0; capture_index < Pattern::bitset_words; ++capture_index) {
       seen[capture_index] = queued[capture_index] = 0;
-    closure<Pattern> work{active, stack, next, queued};
-    if constexpr (requires { Pattern::lookaround_storage_offset; })
+    }
+    closure<Pattern, RecordWord> work{active, stack, next, queued};
+    if constexpr (requires { Pattern::lookaround_storage_offset; }) {
       work.lookaround_storage = storage + Pattern::lookaround_storage_offset;
+    }
     bool accepted = false;
     for (i64 seed = 0; seed < count && !accepted; ++seed) {
       work.copy(active, current + seed * record);
@@ -1431,30 +1643,50 @@ __device__ __forceinline__ bool thompson_run(
           active[0] = direct;
           continue;
         }
-        if (work.depth == 0) break;
+        if (work.depth == 0) { break; }
         work.copy(active, stack + --work.depth * record);
       }
     }
     if (accepted) {
       found = true;
       end   = pos;
-      if (captures != nullptr)
-        for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index)
+      if (captures != nullptr) {
+        for (u32 capture_index = 0; capture_index < Pattern::live_captures; ++capture_index) {
           captures[Pattern::capture_slot(capture_index)] = active[capture_index + 1];
+        }
+      }
       if constexpr (requires { Pattern::accept_first; }) {
-        if constexpr (Pattern::accept_first) return true;
+        if constexpr (Pattern::accept_first) { return true; }
       }
     }
-    if (work.produced == 0) return found;
+    if (work.produced == 0) { return found; }
     count      = work.produced;
     auto* swap = current;
     current    = next;
     next       = swap;
-    if constexpr (reverse_execution<Pattern>())
+    if constexpr (reverse_execution<Pattern>()) {
       pos = read_position;
-    else
+    } else {
       pos += character.width;
+    }
   }
+}
+
+template <typename Pattern>
+__device__ __forceinline__ bool thompson_run(
+  input input_value, i64 start, i64& end, i64* captures, i64* storage)
+{
+  if constexpr (Pattern::live_captures != 0) {
+    // Captures store row-relative byte offsets and -1 for an unset slot.
+    // A wide offsets column can still contain short rows, so establish this
+    // bound from the individual row rather than the column's offset type.
+    constexpr i64 maximum_compact_offset = static_cast<i64>(~u32{0} >> 1);
+    if (input_value.size <= maximum_compact_offset) {
+      return thompson_run_words<Pattern, i32>(input_value, start, end, captures, storage);
+    }
+  }
+  return thompson_run_words<Pattern, typename closure<Pattern>::record_word>(
+    input_value, start, end, captures, storage);
 }
 
 // Assertions are atomic: only the highest-priority successful path exports
@@ -1467,17 +1699,21 @@ __device__ __forceinline__ bool lookaround(input value, i64 pos, Work& work)
   auto* captures = observes_captures ? work.lookaround_storage + Assertion::storage_words
                                      : static_cast<i64*>(nullptr);
   if constexpr (observes_captures) {
-    for (u32 slot = 0; slot < Parent::capture_slots; ++slot)
+    for (u32 slot = 0; slot < Parent::capture_slots; ++slot) {
       captures[slot] = -1;
-    for (u32 index = 0; index < Parent::live_captures; ++index)
+    }
+    for (u32 index = 0; index < Parent::live_captures; ++index) {
       captures[Parent::capture_slot(index)] = work.active[index + 1];
+    }
   }
   i64 end;
   auto matched = thompson_run<Assertion>(value, pos, end, captures, work.lookaround_storage);
   if constexpr (observes_captures) {
-    if (matched)
-      for (u32 index = 0; index < Parent::live_captures; ++index)
+    if (matched) {
+      for (u32 index = 0; index < Parent::live_captures; ++index) {
         work.active[index + 1] = captures[Parent::capture_slot(index)];
+      }
+    }
   }
   return Negative ? !matched : matched;
 }
@@ -1528,6 +1764,7 @@ __device__ __forceinline__ bool find(input input_value,
     if constexpr (Pattern::ascii_word_classes) {
       for (auto pos = search; pos < input_value.size;) {
         if (!Pattern::is_word(input_value.byte(pos))) {
+          if constexpr (!Pattern::scan_input) { return false; }
           ++pos;
           continue;
         }
@@ -1540,6 +1777,7 @@ __device__ __forceinline__ bool find(input input_value,
           end   = pos;
           return true;
         }
+        if constexpr (!Pattern::scan_input) { return false; }
       }
       return false;
     }
@@ -1552,7 +1790,7 @@ __device__ __forceinline__ bool find(input input_value,
       while (Pattern::is_word(character.code_point)) {
         ++count;
         position += character.width;
-        if (position == input_value.size) break;
+        if (position == input_value.size) { break; }
         character =
           input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(position);
       }
@@ -1561,6 +1799,7 @@ __device__ __forceinline__ bool find(input input_value,
         end   = position;
         return true;
       }
+      if constexpr (!Pattern::scan_input) { return false; }
       // The decoded delimiter also supplies its width; never decode it again.
       position += character.width;
     }
@@ -1568,22 +1807,23 @@ __device__ __forceinline__ bool find(input input_value,
   } else if constexpr (Pattern::executor == executor_kind::STRING_OPERATIONS) {
     return Pattern::string_find(input_value, search, begin, end);
   } else {
-    if (!Pattern::mandatory_present(input_value)) return false;
+    if (!Pattern::mandatory_present(input_value)) { return false; }
     if constexpr (Pattern::simple_capture) {
       constexpr i64 simple_capture_row_bytes = 256;
-      if (input_value.size <= simple_capture_row_bytes)
+      if (input_value.size <= simple_capture_row_bytes) {
         return Pattern::simple_capture_find(input_value, search, begin, end, captures);
+      }
     }
     alignas(alignof(i64))
       u8 local[(Pattern::external_workspace ? 1 : Pattern::storage_words) * sizeof(i64)];
     auto* storage = Pattern::external_workspace ? external : reinterpret_cast<i64*>(local);
     for (auto start = search; start <= input_value.size;) {
       if (start < input_value.size && !Pattern::candidate_byte(input_value.byte(start))) {
-        if constexpr (Pattern::prefix >= 0)
+        if constexpr (Pattern::prefix >= 0) {
           start =
             input_value.template seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
               start + 1, Pattern::prefix);
-        else {
+        } else {
           ++start;
         }
         continue;
@@ -1592,12 +1832,12 @@ __device__ __forceinline__ bool find(input input_value,
         begin = start;
         return true;
       }
-      if (!Pattern::scan_input || start == input_value.size) return false;
-      if constexpr (Pattern::prefix >= 0)
+      if (!Pattern::scan_input || start == input_value.size) { return false; }
+      if constexpr (Pattern::prefix >= 0) {
         start =
           input_value.template seek<Pattern::aligned_prefix_seek, !Pattern::aligned_prefix_seek>(
             start + 1, Pattern::prefix);
-      else {
+      } else {
         start = input_value.template advance<Pattern::bytes>(start);
       }
     }
@@ -1617,14 +1857,15 @@ oracle_close(u32 module, bool reverse, u64 current, input text, i64 pos, u8 cons
     pending &= pending - 1;
     u64 next = 0;
     if (!reverse) {
-      if (!(consuming & bit) && Pattern::oracle_guard(module, state, text, pos, answers))
+      if (!(consuming & bit) && Pattern::oracle_guard(module, state, text, pos, answers)) {
         next = Pattern::oracle_edges(module, state, false);
+      }
     } else {
       auto sources = Pattern::oracle_edges(module, state, true) & ~consuming;
       while (sources) {
         auto source = static_cast<u32>(__ffsll(static_cast<i64>(sources)) - 1);
         sources &= sources - 1;
-        if (Pattern::oracle_guard(module, source, text, pos, answers)) next |= u64{1} << source;
+        if (Pattern::oracle_guard(module, source, text, pos, answers)) { next |= u64{1} << source; }
       }
     }
     pending |= next & ~current;
@@ -1651,8 +1892,9 @@ __device__ __forceinline__ u64 oracle_step(u32 module, bool reverse, u64 current
   while (candidates) {
     auto state = static_cast<u32>(__ffsll(static_cast<i64>(candidates)) - 1);
     candidates &= candidates - 1;
-    if (Pattern::oracle_predicate(module, state, cp))
+    if (Pattern::oracle_predicate(module, state, cp)) {
       next |= reverse ? u64{1} << state : Pattern::oracle_edges(module, state, false);
+    }
   }
   return next;
 }
@@ -1680,7 +1922,7 @@ __device__ __forceinline__ bool position_oracle(input text, u8* storage)
       current |= Pattern::oracle_accepting(module);
       current = oracle_close<Pattern>(module, true, current, text, pos, answers);
       answers[module * boundaries + pos] = (current & Pattern::oracle_entry(module)) != 0;
-      if (step == count) break;
+      if (step == count) { break; }
       auto character = text.template read<Pattern::bytes>(positions[forward ? index : index - 1]);
       current        = oracle_step<Pattern>(module, true, current, character.code_point);
     }
@@ -1691,23 +1933,25 @@ __device__ __forceinline__ bool position_oracle(input text, u8* storage)
     for (u32 index = 0; index <= count; ++index) {
       auto pos     = positions[index];
       auto context = Pattern::oracle_context(answers, pos);
-      if (Pattern::oracle_nullable(state, context) && (!Pattern::require_end || pos == text.size))
+      if (Pattern::oracle_nullable(state, context) && (!Pattern::require_end || pos == text.size)) {
         return true;
-      if (index == count) break;
+      }
+      if (index == count) { break; }
       auto character = text.template read<Pattern::bytes>(pos);
       state = Pattern::oracle_transition(state, context, Pattern::classify(character.code_point));
-      if (!Pattern::scan_input && state == Pattern::oracle_dead_state) return false;
+      if (!Pattern::scan_input && state == Pattern::oracle_dead_state) { return false; }
     }
     return false;
   }
   u64 current = 0;
   for (u32 index = 0; index <= count; ++index) {
     auto pos = positions[index];
-    if (Pattern::scan_input || index == 0) current |= Pattern::oracle_entry(root);
+    if (Pattern::scan_input || index == 0) { current |= Pattern::oracle_entry(root); }
     current = oracle_close<Pattern>(root, false, current, text, pos, answers);
-    if ((current & Pattern::oracle_accepting(root)) && (!Pattern::require_end || pos == text.size))
+    if ((current & Pattern::oracle_accepting(root)) && (!Pattern::require_end || pos == text.size)) {
       return true;
-    if (index == count || (!current && !Pattern::scan_input)) break;
+    }
+    if (index == count || (!current && !Pattern::scan_input)) { break; }
     auto character = text.template read<Pattern::bytes>(pos);
     current        = oracle_step<Pattern>(root, false, current, character.code_point);
   }
@@ -1720,14 +1964,14 @@ __device__ __forceinline__ bool boolean(input input_value, i64* workspace)
   // The generated transition proof includes every possible classifier result.
   // Empty input still follows the executor's original nullable-match policy.
   if constexpr (Pattern::accepts_any_first) {
-    if (input_value.size > 0) return true;
+    if (input_value.size > 0) { return true; }
   }
 
   if constexpr (Pattern::executor == executor_kind::POINTED) {
     return Pattern::pointed_boolean(input_value);
   } else if constexpr (Pattern::executor == executor_kind::EPSILON_FREE_NFA) {
     u64 current = 1;
-    if ((current & Pattern::accept_mask) && !Pattern::require_end) return true;
+    if ((current & Pattern::accept_mask) && !Pattern::require_end) { return true; }
     for (i64 pos = 0; pos < input_value.size;) {
       auto character =
         input_value.template read<Pattern::bytes, Pattern::fused_unicode_decode>(pos);
@@ -1740,26 +1984,76 @@ __device__ __forceinline__ bool boolean(input input_value, i64* workspace)
       }
       pos += character.width;
       current = next;
-      if ((current & Pattern::accept_mask) && (!Pattern::require_end || pos == input_value.size))
+      if ((current & Pattern::accept_mask) && (!Pattern::require_end || pos == input_value.size)) {
         return true;
-      if constexpr (Pattern::scan_input)
+      }
+      if constexpr (Pattern::scan_input) {
         current |= 1;
-      else if (!current)
+      } else if (!current) {
         return false;
+      }
     }
     return Pattern::require_end && (current & Pattern::accept_mask) != 0;
-  } else if constexpr (Pattern::executor == executor_kind::GLUSHKOV)
-    return glushkov_boolean<Pattern>(input_value);
-  else if constexpr (is_deterministic_executor(Pattern::executor)) {
+  } else if constexpr (Pattern::executor == executor_kind::GLUSHKOV) {
+    if constexpr (requires { Pattern::wide_boolean(input_value); }) {
+      return Pattern::wide_boolean(input_value);
+    } else {
+      return glushkov_boolean<Pattern>(input_value);
+    }
+  } else if constexpr (is_deterministic_executor(Pattern::executor)) {
     return dfa_boolean<Pattern>(input_value);
   } else if constexpr (Pattern::executor == executor_kind::STRING_OPERATIONS) {
     return Pattern::string_boolean(input_value);
   } else {
     i64 begin;
     i64 end;
-    if constexpr (is_literal_executor(Pattern::executor) && !Pattern::scan_input)
+    if constexpr (is_literal_executor(Pattern::executor) && !Pattern::scan_input) {
       return Pattern::literal_at(input_value, 0);
+    }
     return find<Pattern>(input_value, 0, begin, end, nullptr, workspace);
+  }
+}
+
+// Recover ordered nonoverlapping spans by bisecting their output ranks. Each
+// level scans disjoint input intervals, bounding work by O(states * bytes *
+// log(matches + 1)). The fixed-depth stack follows match ranks, not regex nesting.
+// This is a cold materialization path; keep its stack out of ordinary matchers.
+template <typename Pattern, typename Consumer>
+__device__ __noinline__ void reverse_emit(input text, i64 total, i64 take, Consumer consume)
+{
+  struct frame {
+    i64 search, limit, count, take, begin, end;
+    u32 phase;
+  };
+  constexpr auto maximum_depth = sizeof(i64) * constants::byte_bits;
+  frame stack[maximum_depth];
+  u32 depth = 1;
+  stack[0]  = {0, text.size, total, take, 0, 0, 0};
+  while (depth) {
+    auto& node      = stack[depth - 1];
+    auto const left = node.take / 2;
+    if (node.phase == 0) {
+      auto result = Pattern::reverse_summary(text, node.search, node.limit, node.count - left);
+      node.begin  = result.begin;
+      node.end    = result.end;
+      node.phase  = 1;
+      if (left) {
+        auto child     = frame{node.search, node.begin, left, left, 0, 0, 0};
+        stack[depth++] = child;
+        continue;
+      }
+    }
+    if (node.phase == 1) {
+      consume(node.begin, node.end);
+      node.phase       = 2;
+      auto const right = node.take - left - 1;
+      if (right) {
+        auto child     = frame{node.end, node.limit, node.count - left - 1, right, 0, 0, 0};
+        stack[depth++] = child;
+        continue;
+      }
+    }
+    --depth;
   }
 }
 
@@ -1767,8 +2061,9 @@ __device__ __forceinline__ bool boolean(input input_value, i64* workspace)
 template <typename Pattern>
 __device__ __forceinline__ bool captures(input input_value, i64 search, i64* output, i64* workspace)
 {
-  for (u32 capture_index = 0; capture_index < Pattern::capture_slots; ++capture_index)
+  for (u32 capture_index = 0; capture_index < Pattern::capture_slots; ++capture_index) {
     output[capture_index] = -1;
+  }
   i64 begin;
   i64 end;
   auto matched = find<Pattern>(input_value, search, begin, end, output, workspace);
@@ -1803,7 +2098,7 @@ __device__ __forceinline__ i64 count_repeated_predicate(
   return total;
 }
 
-template <typename Pattern>
+template <typename Pattern, typename CountWord = i64>
 __device__ __forceinline__ i64 count(input input_value, i64* workspace, char const* flags = nullptr)
 {
   if constexpr (Pattern::repeated_builtin) {
@@ -1877,12 +2172,32 @@ __device__ __forceinline__ i64 count(input input_value, i64* workspace, char con
   i64 search = 0;
   i64 begin;
   i64 end;
+  if constexpr (requires { Pattern::reverse_count(input_value); }) {
+    if (input_value.size == 0) { return 0; }
+    // One candidate preserves cheap successes. Its match end, or the position
+    // following a failed candidate, safely cuts the suffix: reverse-count
+    // eligibility excludes assertions, captures and empties. Never restart this
+    // probe per match, which would permit quadratic global matching.
+    i64 suffix;
+    auto const prefix_count = dfa_find<Pattern, true>(input_value, 0, begin, end, nullptr, &suffix);
+    input remaining{input_value.data + suffix, input_value.size - suffix};
+    if constexpr (Pattern::mandatory_filter) {
+      if (!prefix_count && remaining.size && !Pattern::mandatory_present(remaining)) { return 0; }
+    }
+    if constexpr (requires { Pattern::template reverse_count<CountWord>(remaining); }) {
+      return prefix_count +
+             (remaining.size ? Pattern::template reverse_count<CountWord>(remaining) : 0);
+    } else {
+      return prefix_count + (remaining.size ? Pattern::reverse_count(remaining) : 0);
+    }
+  }
+
   while (find<Pattern>(input_value, search, begin, end, nullptr, workspace, flags)) {
     ++total;
-    if (end != begin)
+    if (end != begin) {
       search = end;
-    else {
-      if (end == input_value.size) break;
+    } else {
+      if (end == input_value.size) { break; }
       search = input_value.template advance<Pattern::bytes>(end);
     }
   }
@@ -1896,16 +2211,36 @@ __device__ __forceinline__ i64 replace(input input_value, char* output, i64* wor
   i64 search = 0;
   i64 copied = 0;
   i64 cursor = 0;
+  if constexpr (requires { Pattern::reverse_summary(input_value, i64{0}, i64{0}, i64{0}); }) {
+    auto const result = Pattern::reverse_summary(input_value, 0, input_value.size, output ? 1 : 0);
+    if (output == nullptr) {
+      return input_value.size + static_cast<i64>(Pattern::replacement_fixed_bytes) * result.count +
+             (static_cast<i64>(Pattern::replacement_match_copies) - 1) * result.consumed;
+    }
+    auto emit = [&](i64 begin, i64 end) {
+      cursor     = append(input_value.data, copied, begin, output, cursor);
+      capture[0] = begin;
+      capture[1] = end;
+      cursor     = Pattern::replacement(input_value, capture, output, cursor);
+      copied     = end;
+    };
+    if (result.count == 1) {
+      emit(result.begin, result.end);
+    } else if (result.count > 1) {
+      reverse_emit<Pattern>(input_value, result.count, result.count, emit);
+    }
+    return append(input_value.data, copied, input_value.size, output, cursor);
+  }
   while (captures<Pattern>(input_value, search, capture, workspace)) {
     auto begin = capture[0];
     auto end   = capture[1];
     cursor     = append(input_value.data, copied, begin, output, cursor);
     cursor     = Pattern::replacement(input_value, capture, output, cursor);
     copied     = end;
-    if (begin != end)
+    if (begin != end) {
       search = end;
-    else {
-      if (end == input_value.size) break;
+    } else {
+      if (end == input_value.size) { break; }
       search = input_value.template advance<Pattern::bytes>(end);
     }
   }
@@ -1926,23 +2261,44 @@ __device__ __forceinline__ i64 split(input input_value,
   i64 begin;
   i64 end;
   auto write = [&](i64 end) {
-    if (spans == nullptr) return;
+    if (spans == nullptr) { return; }
     if (capacity >= 0 && count >= capacity) {
-      if (overflow != nullptr) *overflow = 1;
+      if (overflow != nullptr) { *overflow = 1; }
       return;
     }
     spans[2 * count]     = copied;
     spans[2 * count + 1] = end;
   };
+  if constexpr (requires { Pattern::reverse_summary(input_value, i64{0}, i64{0}, i64{0}); }) {
+    auto const result  = Pattern::reverse_summary(input_value, 0, input_value.size, 1);
+    auto const matches = limit > 0 && limit < result.count ? limit : result.count;
+    if (spans == nullptr) { return matches + 1; }
+    if (capacity >= 0 && matches + 1 > capacity) {
+      if (overflow != nullptr) { *overflow = 1; }
+    }
+    auto const take = capacity >= 0 && capacity < matches ? capacity : matches;
+    auto emit       = [&](i64 match_begin, i64 match_end) {
+      write(match_begin);
+      ++count;
+      copied = match_end;
+    };
+    if (result.count == 1 && take == 1) {
+      emit(result.begin, result.end);
+    } else if (take > 0) {
+      reverse_emit<Pattern>(input_value, result.count, take, emit);
+    }
+    write(input_value.size);
+    return matches + 1;
+  }
   while ((limit <= 0 || count < limit) &&
          find<Pattern>(input_value, search, begin, end, nullptr, workspace)) {
     write(begin);
     ++count;
     copied = end;
-    if (begin != end)
+    if (begin != end) {
       search = end;
-    else {
-      if (end == input_value.size) break;
+    } else {
+      if (end == input_value.size) { break; }
       search = input_value.template advance<Pattern::bytes>(end);
     }
   }

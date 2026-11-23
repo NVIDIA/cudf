@@ -9,6 +9,7 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/testing_main.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
@@ -166,7 +167,7 @@ TEST_F(RegexJitProgramTest, MetadataAndOperationValidation)
   EXPECT_EQ(program->flags(), cudf::strings::regex_flags::MULTILINE);
   EXPECT_EQ(program->capture(), cudf::strings::capture_groups::NON_CAPTURE);
   EXPECT_EQ(program->get_kind(), cudf::experimental::regex_jit_program::kind::COUNT);
-  EXPECT_EQ(program->groups_count(), 1);
+  EXPECT_EQ(program->groups_count(), 0);
 
   auto input = cudf::test::strings_column_wrapper({"a"});
   EXPECT_THROW(cudf::experimental::contains_re(cudf::strings_column_view{input}, *program),
@@ -512,3 +513,5 @@ TEST_F(RegexJitProgramTest, FindallNoMatchesOffsetsAndSpanCache)
   auto results = cudf::test::jit_regex_backend::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
+
+CUDF_TEST_PROGRAM_MAIN()

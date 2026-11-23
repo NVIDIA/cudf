@@ -24,11 +24,10 @@ namespace regex_ir {
 
 instruction_ir compile_instruction_ir(std::string_view pattern,
                                       operation const& selected,
-                                      compile_options const& options,
-                                      optimization_options const& optimization)
+                                      compile_options const& options)
 {
   auto automata = compile_automata(pattern, options);
-  return optimize(lower(automata, selected), optimization);
+  return optimize(lower(automata, selected));
 }
 
 compile_result compile(std::string_view pattern,
@@ -58,7 +57,7 @@ compile_result compile(std::string_view pattern,
 
   try {
     auto compiled = compile_instruction_ir(
-      pattern, operation{operation_kind_value, replacement.value_or("")}, options, {});
+      pattern, operation{operation_kind_value, replacement.value_or("")}, options);
     return generate_cuda_source(compiled, {});
   } catch (compile_failure const& failure) {
     throw std::invalid_argument(std::format(

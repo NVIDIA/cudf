@@ -40,9 +40,9 @@ std::optional<char32_t> singleton(instruction_block const& block)
 void strip_captures(instruction_ir& ir)
 {
   std::vector<bool> observed(ir.capture_count + 1U, false);
-  if (ir.selected_operation.kind == operation_kind::EXTRACT) {
+  if (ir.selected_operation == operation_kind::EXTRACT) {
     observed.assign(observed.size(), true);
-  } else if (ir.selected_operation.kind == operation_kind::REPLACE) {
+  } else if (ir.selected_operation == operation_kind::REPLACE) {
     for (auto& token : ir.replacement) {
       if (token.type == replacement_token::kind::CAPTURE) { observed[token.capture_index] = true; }
     }
@@ -66,7 +66,7 @@ block_id resolve_empty(instruction_ir const& ir, block_id start)
   auto current = start;
   while (current < ir.blocks.size() && visited.insert(current).second) {
     auto& block = ir.blocks[current];
-    if (!block.instructions.empty() || block.successors.size() != 1) break;
+    if (!block.instructions.empty() || block.successors.size() != 1) { break; }
     current = block.successors.front().target;
   }
   return current;
@@ -76,38 +76,39 @@ void fold_empty_jumps(instruction_ir& ir)
 {
   ir.entry = resolve_empty(ir, ir.entry);
   for (auto& block : ir.blocks) {
-    for (auto& edge : block.successors)
+    for (auto& edge : block.successors) {
       edge.target = resolve_empty(ir, edge.target);
+    }
   }
 }
 
-void fuse_literals(instruction_ir& ir, std::size_t limit)
+void fuse_literals(instruction_ir& ir)
 {
-  if (limit < 2) return;
+  constexpr std::size_t literal_fusion_limit = 64;
   std::vector<std::size_t> incoming(ir.blocks.size());
   for (auto& block : ir.blocks) {
     for (auto edge : block.successors) {
-      if (edge.target < incoming.size()) ++incoming[edge.target];
+      if (edge.target < incoming.size()) { ++incoming[edge.target]; }
     }
   }
 
   for (auto& block : ir.blocks) {
     auto first = singleton(block);
-    if (!first || block.successors.size() != 1) continue;
+    if (!first || block.successors.size() != 1) { continue; }
 
     std::u32string value{*first};
     auto next = block.successors.front().target;
     std::unordered_set<block_id> visited{block.id};
     // a single incoming edge makes it safe to consume the candidate into this block
-    while (value.size() < limit && next < ir.blocks.size() && incoming[next] == 1 &&
+    while (value.size() < literal_fusion_limit && next < ir.blocks.size() && incoming[next] == 1 &&
            visited.insert(next).second) {
       auto& candidate = ir.blocks[next];
       auto character  = singleton(candidate);
-      if (!character || candidate.successors.size() != 1) break;
+      if (!character || candidate.successors.size() != 1) { break; }
       value.push_back(*character);
       next = candidate.successors.front().target;
     }
-    if (value.size() < 2) continue;
+    if (value.size() < 2) { continue; }
 
     block.instructions.clear();
     block.instructions.emplace_back(can_peek{static_cast<std::uint32_t>(value.size())});
@@ -120,7 +121,7 @@ void fuse_literals(instruction_ir& ir, std::size_t limit)
 
 void remove_unreachable(instruction_ir& ir)
 {
-  if (ir.entry >= ir.blocks.size()) return;
+  if (ir.entry >= ir.blocks.size()) { return; }
   std::vector<bool> reachable(ir.blocks.size());
   std::vector<block_id> work{ir.entry};
   reachable[ir.entry] = true;
@@ -139,7 +140,7 @@ void remove_unreachable(instruction_ir& ir)
   std::vector<instruction_block> blocks;
   blocks.reserve(ir.blocks.size());
   for (std::size_t old = 0; old < ir.blocks.size(); ++old) {
-    if (!reachable[old]) continue;
+    if (!reachable[old]) { continue; }
     remap[old] = static_cast<block_id>(blocks.size());
     auto block = std::move(ir.blocks[old]);
     block.id   = static_cast<block_id>(blocks.size());
@@ -147,8 +148,9 @@ void remove_unreachable(instruction_ir& ir)
   }
   // rewrite dense IDs only after every old-to-new mapping has been established
   for (auto& block : blocks) {
-    for (auto& edge : block.successors)
+    for (auto& edge : block.successors) {
       edge.target = remap[edge.target];
+    }
   }
   ir.entry  = remap[ir.entry];
   ir.accept = remap[ir.accept];
@@ -157,16 +159,17 @@ void remove_unreachable(instruction_ir& ir)
 
 }  // namespace
 
-instruction_ir optimize(instruction_ir ir, optimization_options const& options)
+instruction_ir optimize(instruction_ir ir)
 {
   verify(ir);
 
-  for (auto& nested : ir.lookarounds)
-    nested = optimize(std::move(nested), options);
-  if (options.strip_unobserved_captures) strip_captures(ir);
-  if (options.fold_epsilon_jumps) fold_empty_jumps(ir);
-  if (options.fuse_literals) fuse_literals(ir, options.literal_fusion_limit);
-  if (options.remove_unreachable) remove_unreachable(ir);
+  for (auto& nested : ir.lookarounds) {
+    nested = optimize(std::move(nested));
+  }
+  strip_captures(ir);
+  fold_empty_jumps(ir);
+  fuse_literals(ir);
+  remove_unreachable(ir);
 
   verify(ir);
   return ir;

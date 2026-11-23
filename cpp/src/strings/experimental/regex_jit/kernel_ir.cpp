@@ -23,17 +23,23 @@ std::string preamble(bool offset64, std::optional<matcher_abi> abi = std::nullop
 )CUDA",
                                    offset64 ? "i64" : "i32");
   if (abi) {
-    auto symbol = *abi == matcher_abi::LIMITED_SPLIT ? "split_limited" : "regex_ir_execute";
+    auto symbol     = *abi == matcher_abi::LIMITED_SPLIT ? "split_limited" : "regex_ir_execute";
+    auto const call = *abi == matcher_abi::COUNT || *abi == matcher_abi::BUILTIN_COUNT
+                        ? "d_regex_ir::count_for_offsets<pattern, input_offset>("
+                          "{data, size}, reinterpret_cast<i64*>(workspace), args...)"
+                        : std::format("{}(workspace, data, size, args...)", symbol);
     result += std::format(
       R"CUDA(struct matcher {{
+  {}
   template <typename... Args>
   __device__ static auto call(char* workspace, char const* data, i64 size, Args... args)
   {{
-    return {}(workspace, data, size, args...);
+    return {};
   }}
 }};
 )CUDA",
-      symbol);
+      *abi == matcher_abi::CAPTURES ? "using policy = pattern;" : "",
+      call);
   }
   return result;
 }
@@ -46,8 +52,9 @@ std::string entry(std::string_view source,
   if (name.empty() || !(std::isalpha(static_cast<std::uint8_t>(name[0])) || name[0] == '_') ||
       !std::ranges::all_of(name.begin() + 1, name.end(), [](std::uint8_t character) {
         return std::isalnum(character) || character == '_';
-      }))
+      })) {
     throw std::invalid_argument("kernel_name must be a valid source identifier");
+  }
   return std::format(
     R"CUDA(namespace {{
 {}
@@ -79,8 +86,9 @@ extern "C" __global__ void {}(char* scratch,
 std::string bytes(std::string_view value)
 {
   std::string result;
-  for (std::uint8_t character : value)
+  for (std::uint8_t character : value) {
     result += std::format("{},", std::uint32_t(character));
+  }
   return result;
 }
 
@@ -145,7 +153,7 @@ std::string make_warp_literal_contains_kernel(bool offset64,
                                               std::string_view literal,
                                               std::string_view name)
 {
-  if (literal.empty()) throw std::invalid_argument("literal must not be empty");
+  if (literal.empty()) { throw std::invalid_argument("literal must not be empty"); }
   auto source = preamble(offset64);
   auto pivot  = regex_ir::literal_anchor(literal);
   source += std::format(
@@ -153,6 +161,7 @@ std::string make_warp_literal_contains_kernel(bool offset64,
   static constexpr i64 size   = {};
   static constexpr i32 pivot  = {};
   static constexpr u32 anchor = {};
+  __device__ static constexpr u32 previous_anchor() {{ return {}; }}
   __device__ static bool matches(input input_value, i64 pos)
   {{
     if (input_value.byte(pos) != {}U) {{ return false; }}
@@ -160,14 +169,16 @@ std::string make_warp_literal_contains_kernel(bool offset64,
     literal.size(),
     pivot,
     std::uint32_t(static_cast<std::uint8_t>(literal[pivot])),
+    std::uint32_t(static_cast<std::uint8_t>(literal[pivot == 0 ? 0 : pivot - 1])),
     std::uint32_t(static_cast<std::uint8_t>(literal.front())));
   for (std::size_t offset = 0; offset < literal.size();) {
     auto remaining      = literal.size() - offset;
     std::uint32_t width = remaining >= 8 ? 8 : remaining >= 4 ? 4 : remaining >= 2 ? 2 : 1;
     std::uint64_t value = 0;
-    for (std::uint32_t piece_index = 0; piece_index < width; ++piece_index)
+    for (std::uint32_t piece_index = 0; piece_index < width; ++piece_index) {
       value |= std::uint64_t(static_cast<std::uint8_t>(literal[offset + piece_index]))
                << (8 * piece_index);
+    }
     source += std::format(
       " && load_unaligned<u{}>(input_value.data + pos + {}) == {}ULL", width * 8, offset, value);
     offset += width;
@@ -204,7 +215,8 @@ std::string make_enumeration_size_kernel(bool offset64,
   return entry(
     preamble(offset64, matcher_abi::CAPTURES),
     name,
-    cache ? ", i32* output, char* output_validity, i64* cache, i32 capacity, char* overflow"
+    cache ? ", i32* output, char* output_validity, i64* cache, i32 capacity, char* overflow, i32 "
+            "cache_shift"
           : ", i32* output, char* output_validity",
     std::format(
       R"CUDA(enumeration_size<matcher, {}, {}, {}, {}>(worker_state, strings, output, output_validity{});)CUDA",
@@ -212,7 +224,7 @@ std::string make_enumeration_size_kernel(bool offset64,
       multiplier,
       require,
       cache,
-      cache ? ", cache, capacity, overflow" : ""));
+      cache ? ", cache, capacity, overflow, cache_shift" : ""));
 }
 
 std::string make_enumeration_emit_kernel(bool offset64,
@@ -246,12 +258,14 @@ std::string make_limited_replace_kernel(bool offset64,
                                         std::string_view name)
 {
   auto source = preamble(offset64, matcher_abi::CAPTURES);
-  for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index)
-    if (!pieces[piece_index].literal.empty())
+  for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
+    if (!pieces[piece_index].literal.empty()) {
       source += std::format(R"CUDA(__device__ __constant__ u8 replacement_{}[] = {{{}}};
 )CUDA",
                             piece_index,
                             bytes(pieces[piece_index].literal));
+    }
+  }
   source +=
     R"CUDA(struct replacement {
   __device__ static i64 apply(input input_value, i64 const* spans, char* output, i64 cursor)
@@ -283,8 +297,10 @@ std::string make_limited_replace_kernel(bool offset64,
   std::string parameters =
     emit ? std::format(", void* output, {} const* output_offsets", output_type(output64))
          : ", void* output";
-  if (cache) parameters += ", i64* cache, i32 capacity, char* overflow, i32* counts";
-  if (!emit) parameters += ", i32* size_overflow";
+  if (cache) {
+    parameters += ", i64* cache, i32 capacity, char* overflow, i32 cache_shift, i32* counts";
+  }
+  if (!emit) { parameters += ", i32* size_overflow"; }
   return entry(source,
                name,
                parameters,
@@ -303,6 +319,7 @@ std::string make_limited_replace_kernel(bool offset64,
                                  {},
                                  {},
                                  {},
+                                 {},
                                  {});)CUDA",
                  slots,
                  limit,
@@ -314,7 +331,8 @@ std::string make_limited_replace_kernel(bool offset64,
                  cache ? "capacity" : "0",
                  cache ? "overflow" : "nullptr",
                  cache ? "counts" : "nullptr",
-                 emit ? "nullptr" : "size_overflow"));
+                 emit ? "nullptr" : "size_overflow",
+                 cache ? "cache_shift" : "0"));
 }
 
 std::string encode_replacement(std::span<replacement_piece const> replacement)
@@ -327,7 +345,7 @@ std::string encode_replacement(std::span<replacement_piece const> replacement)
     }
     for (char character : piece.literal) {
       result += character;
-      if (character == '$') result += '$';
+      if (character == '$') { result += '$'; }
     }
   }
   return result;
@@ -345,18 +363,18 @@ std::string make_replace_kernel(bool offset64, bool emit, bool output64, std::st
                            emit ? ", output_offsets" : ", nullptr, size_overflow"));
 }
 
-std::string make_split_size_kernel(bool offset64,
-                                   std::int32_t limit,
-                                   bool cache,
-                                   std::string_view name)
+std::string make_split_size_kernel(
+  bool offset64, std::int32_t limit, bool cache, bool strided_cache, std::string_view name)
 {
   return entry(preamble(offset64, matcher_abi::LIMITED_SPLIT),
                name,
-               cache ? ", i32* output, i64* cache, i32 capacity, char* overflow" : ", i32* output",
-               std::format("split_size<matcher, {}, {}>(worker_state, strings, output{});",
+               cache ? ", i32* output, i64* cache, i32 capacity, char* overflow, i32 cache_shift"
+                     : ", i32* output",
+               std::format("split_size<matcher, {}, {}, {}>(worker_state, strings, output{});",
                            limit,
                            cache,
-                           cache ? ", cache, capacity, overflow" : ""));
+                           strided_cache,
+                           cache ? ", cache, capacity, overflow, cache_shift" : ""));
 }
 
 std::string make_split_emit_kernel(

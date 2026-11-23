@@ -55,6 +55,7 @@ struct compile_options {
     extract_capture_group;                           ///< One-based observable group, or all groups
   character_mode characters = character_mode::UTF8;  ///< Input character decoding mode
   compile_limits limits     = compile_limits{};      ///< Compilation resource limits
+  bool capture_groups       = true;  ///< False converts capturing groups to noncapturing groups
 };
 
 /**

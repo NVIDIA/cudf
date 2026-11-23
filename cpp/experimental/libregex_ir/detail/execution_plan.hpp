@@ -78,6 +78,7 @@ struct deterministic_machine {
   std::uint16_t state_count                      = 0;
   std::uint16_t state_mask                       = 16383;
   std::uint16_t restart_state                    = std::numeric_limits<std::uint16_t>::max();
+  std::uint32_t restart_cover_mask               = 0;
   std::uint8_t transition_address_space          = 4;
   std::uint8_t boundary_class_count              = 0;
   std::uint8_t assertion_mask                    = 0;
@@ -88,6 +89,7 @@ struct deterministic_machine {
   bool capture_one_pass  : 1                     = false;
   bool assertion_aware   : 1                     = false;
   bool start_byte_filter : 1                     = false;
+  bool restart_cover_all : 1                     = false;
 };
 
 struct context_derivative_machine {
@@ -111,14 +113,6 @@ struct tagged_dfa_edge {
   int target = -1;  // -1: reject, -2: commit the selected capture history.
   std::vector<int> sources;
   bool operator==(tagged_dfa_edge const&) const = default;
-};
-
-struct tagged_dfa_diagnostics {
-  std::string rejection_reason;
-  std::size_t states                = 0;
-  std::size_t projected_transitions = 0;
-  std::size_t tag_registers         = 0;
-  std::size_t history_bytes         = 0;
 };
 
 struct tagged_dfa_run {
@@ -159,18 +153,29 @@ struct glushkov_machine {
   bool accept_at_end : 1                                = false;
 };
 
-enum class boolean_nfa_origin : std::uint8_t {
-  ANTIMIROV         = 0,
-  FOLLOW            = 1,
-  COMMON_FOLLOW_SET = 2,
-};
-
 struct boolean_nfa_machine {
   deterministic_machine alphabet;
   std::vector<std::uint64_t> transitions;
   std::uint64_t accept_mask = 0;
   std::size_t states        = 0;
-  boolean_nfa_origin origin = boolean_nfa_origin::ANTIMIROV;
+};
+
+struct wide_glushkov_term {
+  std::uint64_t sources;
+  std::uint64_t target;
+  std::size_t source_word;
+  std::size_t target_word;
+  int shift;
+  bool test;
+};
+
+struct wide_glushkov_machine {
+  deterministic_machine alphabet;
+  std::vector<std::uint64_t> first;
+  std::vector<std::uint64_t> accepts;
+  std::vector<std::uint64_t> reach;
+  std::vector<wide_glushkov_term> terms;
+  std::size_t positions = 0;
 };
 
 std::vector<boolean_nfa_machine> make_boolean_nfa_candidates(instruction_ir const&,
@@ -241,13 +246,6 @@ class execution_plan {
 
   struct utf8_literal {
     std::u32string codepoints;
-    std::size_t byte_count;
-  };
-
-  enum class derivative_origin {
-    NONE       = 0,
-    BRZOZOWSKI = 1,
-    ANTIMIROV  = 2,
   };
 
  private:
@@ -266,9 +264,10 @@ class execution_plan {
   std::optional<builtin_character_class> repeated_builtin_ = std::nullopt;
   std::optional<deterministic_machine> deterministic_      = std::nullopt;
   std::optional<tagged_dfa_machine> tagged_dfa_;
-  tagged_dfa_diagnostics tagged_diagnostics_;
-  derivative_origin derivative_             = derivative_origin::NONE;
-  std::optional<glushkov_machine> glushkov_ = std::nullopt;
+  std::string tagged_rejection_reason_;
+  bool whole_pattern_derivative_                      = false;
+  std::optional<glushkov_machine> glushkov_           = std::nullopt;
+  std::optional<wide_glushkov_machine> wide_glushkov_ = std::nullopt;
   std::optional<boolean_nfa_machine> boolean_nfa_;
   std::optional<pointed_machine> pointed_;
   std::optional<string_operation> string_operations_    = std::nullopt;
@@ -279,6 +278,7 @@ class execution_plan {
   std::optional<utf8_literal> utf8_literal_             = std::nullopt;
   std::optional<std::size_t> utf8_literal_pivot_        = std::nullopt;
   std::optional<std::string> mandatory_ascii_literal_   = std::nullopt;
+  bool mandatory_at_start_                              = false;
   std::optional<std::uint8_t> prefix_seek_byte_         = std::nullopt;
   bool candidate_seeker_                                = false;
   std::vector<std::uint32_t> whole_match_captures_      = std::vector<std::uint32_t>{};
@@ -311,9 +311,12 @@ class execution_plan {
 
   [[nodiscard]] std::optional<std::uint8_t> required_ascii_prefix() const;
 
-  [[nodiscard]] std::optional<std::string> mandatory_ascii_literal() const;
+  [[nodiscard]] std::optional<std::string> mandatory_ascii_literal(
+    std::size_t minimum_bytes = 2) const;
 
   [[nodiscard]] bool begins_at_input_start() const;
+
+  [[nodiscard]] bool mandatory_is_fixed_prefix() const;
 
   [[nodiscard]] std::vector<std::size_t> live_capture_slots() const;
 

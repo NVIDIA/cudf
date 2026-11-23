@@ -42,19 +42,21 @@ struct regex_jit_program_options {
   size_type maxsplit{-1};                        ///< Split limit for split APIs
   /// Span-cache selection policy
   regex_jit_span_cache_policy span_cache_policy{regex_jit_span_cache_policy::AUTO};
+  /// Compile all applicable kernel variants for the current device during creation.
+  /// Otherwise, each kernel variant is compiled once on first use.
+  bool eager_compile{false};
 };
 
 /**
  * @brief Operation-specialized regex program for the experimental JIT APIs
  *
  * The pattern is parsed into Regex IR when the object is created. The resulting
- * API-specific kernels are compiled and retained by the program, which is
- * immutable after creation.
+ * API-specific CUDA kernels are compiled on first use and retained by the program.
+ * Concurrent calls share the compiled kernels.
  *
- * Kernels with 64-bit string offsets are prepared only if
- * `cudf::strings::is_large_strings_enabled()` is true at creation. A program
- * created with large strings disabled must be recreated to use 64-bit offsets
- * after enabling large strings.
+ * Only variants requested by execution are compiled.
+ * Set `regex_jit_program_options::eager_compile` to prepare all applicable variants on
+ * the current device during creation, for example before CUDA graph capture.
  */
 struct regex_jit_program {
   /**

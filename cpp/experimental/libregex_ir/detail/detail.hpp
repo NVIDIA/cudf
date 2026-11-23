@@ -61,17 +61,6 @@ struct operation {
 };
 
 /**
- * @brief Pass controls for Instruction IR optimization
- */
-struct optimization_options {
-  bool remove_unreachable        : 1 = true;  ///< Remove blocks unreachable from the entry
-  bool fold_epsilon_jumps        : 1 = true;  ///< Bypass trivial jump-only blocks
-  bool fuse_literals             : 1 = true;  ///< Fuse linear singleton matches into literals
-  bool strip_unobserved_captures : 1 = true;  ///< Remove capture writes not used by the result
-  std::size_t literal_fusion_limit   = 64;    ///< Maximum code points in one fused literal
-};
-
-/**
  * @brief Sentinel upper bound representing an unbounded repetition
  */
 inline constexpr std::uint32_t unbounded_repeat = std::numeric_limits<std::uint32_t>::max();
@@ -159,7 +148,7 @@ struct character_predicate {
  */
 [[nodiscard]] inline std::size_t literal_anchor(std::string_view literal)
 {
-  if (literal.size() < 2U) return 0U;
+  if (literal.size() < 2U) { return 0U; }
   auto best       = std::size_t{0};
   auto best_count = literal.size();
   for (std::size_t candidate = 0; candidate + 1U < literal.size(); ++candidate) {
@@ -248,7 +237,6 @@ struct automata_ir {
   std::uint32_t capture_count        = 0;  ///< Number of explicit capture groups
   std::vector<automata_ir> lookarounds;    ///< Independently anchored assertion programs
   bool reverse                 = false;    ///< Consume backwards for a lookbehind
-  bool has_alternation     : 1 = false;    ///< Whether the expression contains alternation
   bool has_lazy_quantifier : 1 = false;    ///< Whether any repetition prefers its exit edge
 };
 
@@ -348,7 +336,6 @@ struct block_edge {
  */
 struct instruction_block {
   block_id id                           = invalid_block;               ///< Dense block identifier
-  source_span source                    = source_span{};               ///< Related pattern range
   std::vector<instruction> instructions = std::vector<instruction>{};  ///< Instructions
   std::vector<block_edge> successors    = std::vector<block_edge>{};   ///< Ordered successors
 };
@@ -395,10 +382,10 @@ struct operation_control {
  * @brief Typed operation-specialized control-flow IR
  */
 struct instruction_ir {
-  std::string pattern                   = "";                   ///< Original UTF-8 pattern
-  compile_options options               = compile_options{};    ///< Compilation options
-  operation selected_operation          = operation{};          ///< Encoded operation
-  operation_control control             = operation_control{};  ///< Execution policy
+  std::string pattern                   = "";                       ///< Original UTF-8 pattern
+  compile_options options               = compile_options{};        ///< Compilation options
+  operation_kind selected_operation     = operation_kind::MATCHES;  ///< Selected operation
+  operation_control control             = operation_control{};      ///< Execution policy
   std::vector<instruction_block> blocks = std::vector<instruction_block>{};  ///< Dense blocks
   block_id entry                        = invalid_block;                     ///< Entry block
   block_id accept                       = invalid_block;  ///< Block containing acceptance
@@ -406,7 +393,6 @@ struct instruction_ir {
   std::vector<instruction_ir> lookarounds;  ///< Assertion programs with global capture indices
   bool reverse                 = false;     ///< Consume backwards from the assertion position
   bool assertion_program       = false;     ///< Always execute with the ordered Thompson executor
-  bool has_alternation     : 1 = false;     ///< Whether the expression has alternation
   bool has_lazy_quantifier : 1 = false;     ///< Whether repetition priority is lazy
   std::vector<replacement_token> replacement = std::vector<replacement_token>{};  ///< Template
 };
@@ -417,6 +403,9 @@ struct instruction_ir {
 struct cuda_codegen_options {
   std::string symbol = "regex_ir_execute";  ///< Public matcher function name
   bool whole_pattern = true;  ///< False for optimized fragments sharing the original pattern text.
+  bool allow_tagged = true;  ///< Private diagnostic control; preserve capture semantics.
+  bool allow_runs = true;  ///< Private diagnostic control for capture composition.
+  bool split_boolean_alternation = true;  ///< Diagnostic control for branch dispatch.
 };
 
 /** @brief Parse a pattern and construct its ordered Thompson automaton. */
@@ -431,13 +420,12 @@ instruction_ir lower(automata_ir const& automata, operation const& selected);
 /** @brief Parse, lower, and optimize a pattern for the requested operation. */
 instruction_ir compile_instruction_ir(std::string_view pattern,
                                       operation const& selected,
-                                      compile_options const& options,
-                                      optimization_options const& optimization);
+                                      compile_options const& options);
 
 /** @brief Validate the operation-specialized instruction graph. */
 void verify(instruction_ir const& ir);
 
 /** @brief Apply instruction graph optimizations before executor analysis. */
-instruction_ir optimize(instruction_ir ir, optimization_options const& options);
+instruction_ir optimize(instruction_ir ir);
 
 }  // namespace regex_ir

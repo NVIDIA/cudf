@@ -83,17 +83,18 @@ void verify(instruction_ir const& ir)
 {
   auto invalid = [](std::string_view message) { throw std::logic_error(std::string{message}); };
 
-  for (auto& nested : ir.lookarounds)
+  for (auto& nested : ir.lookarounds) {
     verify(nested);
-  if (ir.entry >= ir.blocks.size()) invalid("entry block is invalid");
-  if (ir.accept >= ir.blocks.size()) invalid("accept block is invalid");
+  }
+  if (ir.entry >= ir.blocks.size()) { invalid("entry block is invalid"); }
+  if (ir.accept >= ir.blocks.size()) { invalid("accept block is invalid"); }
 
   for (std::size_t index = 0; index < ir.blocks.size(); ++index) {
     auto& block = ir.blocks[index];
-    if (block.id != index) invalid("block ID does not match storage index");
+    if (block.id != index) { invalid("block ID does not match storage index"); }
 
     for (auto edge : block.successors) {
-      if (edge.target >= ir.blocks.size()) invalid("successor target is invalid");
+      if (edge.target >= ir.blocks.size()) { invalid("successor target is invalid"); }
     }
 
     bool accepting{};
@@ -102,14 +103,15 @@ void verify(instruction_ir const& ir)
     for (auto& item : block.instructions) {
       if (auto* look = std::get_if<test_assertion>(&item);
           look && look->kind == assertion_kind::LOOKAROUND &&
-          look->program_index >= ir.lookarounds.size())
+          look->program_index >= ir.lookarounds.size()) {
         invalid("lookaround program index is invalid");
-      if (std::holds_alternative<emit_accept>(item)) accepting = true;
+      }
+      if (std::holds_alternative<emit_accept>(item)) { accepting = true; }
       if (std::holds_alternative<match_character>(item) ||
           std::holds_alternative<match_literal>(item)) {
         ++character_tests;
       }
-      if (std::holds_alternative<advance_cursor>(item)) ++advances;
+      if (std::holds_alternative<advance_cursor>(item)) { ++advances; }
       if (auto* capture = std::get_if<write_capture>(&item);
           capture != nullptr &&
           (capture->capture_index == 0 || capture->capture_index > ir.capture_count)) {
@@ -117,8 +119,8 @@ void verify(instruction_ir const& ir)
       }
     }
     if (accepting && !block.successors.empty()) { invalid("accept block has successors"); }
-    if (character_tests > 1) invalid("block has multiple character tests");
-    if (advances > 1) invalid("block advances more than once");
+    if (character_tests > 1) { invalid("block has multiple character tests"); }
+    if (advances > 1) { invalid("block advances more than once"); }
   }
 }
 
@@ -129,7 +131,7 @@ instruction_ir lower(automata_ir const& automata, operation const& selected)
   instruction_ir result;
   result.pattern            = automata.pattern;
   result.options            = automata.options;
-  result.selected_operation = selected;
+  result.selected_operation = selected.kind;
   switch (selected.kind) {
     case operation_kind::MATCHES: result.control = {false, false, result_shape::BOOLEAN}; break;
     case operation_kind::CONTAINS: result.control = {true, false, result_shape::BOOLEAN}; break;
@@ -159,17 +161,16 @@ instruction_ir lower(automata_ir const& automata, operation const& selected)
   result.entry               = automata.entry;
   result.accept              = automata.accept;
   result.capture_count       = automata.capture_count;
-  result.has_alternation     = automata.has_alternation;
   result.has_lazy_quantifier = automata.has_lazy_quantifier;
   result.blocks.reserve(automata.states.size());
 
   for (auto& state : automata.states) {
     instruction_block block;
-    block.id     = state.id;
-    block.source = state.source;
+    block.id = state.id;
     block.successors.reserve(state.edges.size());
-    for (auto edge : state.edges)
+    for (auto edge : state.edges) {
       block.successors.push_back({edge.target, edge.priority});
+    }
 
     switch (state.kind) {
       case automata_state_kind::JUMP:

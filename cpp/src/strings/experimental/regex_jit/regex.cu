@@ -12,6 +12,7 @@
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/reduction.hpp>
 #include <cudf/strings/detail/char_tables.hpp>
+#include <cudf/strings/detail/split.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
 #include <cudf/strings/experimental/regex.hpp>
@@ -38,8 +39,9 @@
 #include <cstdint>
 #include <format>
 #include <limits>
+#include <memory>
+#include <mutex>
 #include <optional>
-#include <span>
 #include <stdexcept>
 #include <string>
 #include <string_view>
@@ -57,13 +59,14 @@ struct retained_kernel {
 };
 
 enum class kernel_role : std::uint8_t {
-  PRIMARY      = 0,
-  EMIT         = 1,
-  CACHE_SIZE   = 2,
-  CACHE_EMIT   = 3,
-  SAMPLE       = 4,
-  WARP_LITERAL = 5,
-  COUNT        = 6
+  PRIMARY            = 0,
+  EMIT               = 1,
+  CACHE_SIZE         = 2,
+  CACHE_EMIT         = 3,
+  SAMPLE             = 4,
+  WARP_LITERAL       = 5,
+  CACHE_SIZE_STRIDED = 6,
+  COUNT              = 7
 };
 
 constexpr auto kernel_slot_count = static_cast<std::size_t>(kernel_role::COUNT) * 4U;
@@ -75,12 +78,23 @@ constexpr std::size_t kernel_slot(kernel_role role, bool offset64, bool output_o
 }
 
 struct regex_jit_program::regex_jit_program_impl {
+  struct kernel_recipe {
+    std::string wrapper;
+    std::string name;
+  };
+
   size_type capture_count;
+  std::string matcher;
+  regex_ir::operation_kind operation;
+  std::size_t workspace_bytes;
+  std::array<std::optional<kernel_recipe>, kernel_slot_count> recipes;
+  std::array<std::once_flag, kernel_slot_count> once;
   std::array<std::optional<retained_kernel>, kernel_slot_count> kernels;
   regex_ir::executor_kind executor;
   size_type cache_values;
   bool uses_character_flags;
   std::optional<std::string> validation_error;
+  std::optional<std::string> split_literal;
 };
 
 struct regex_jit_program_accessor {
@@ -106,10 +120,9 @@ struct regex_jit_program_accessor {
     return kernel(prog, kernel_role::SAMPLE, offset64);
   }
 
-  static retained_kernel const* warp_literal_kernel(regex_jit_program const& prog, bool offset64)
+  static bool has_warp_literal(regex_jit_program const& prog)
   {
-    auto& prepared = prog._impl->kernels[kernel_slot(kernel_role::WARP_LITERAL, offset64)];
-    return prepared.has_value() ? &*prepared : nullptr;
+    return prog._impl->recipes[kernel_slot(kernel_role::WARP_LITERAL, false)].has_value();
   }
 
   static regex_ir::executor_kind executor(regex_jit_program const& prog)
@@ -119,15 +132,17 @@ struct regex_jit_program_accessor {
 
   static size_type cache_values(regex_jit_program const& prog) { return prog._impl->cache_values; }
 
+  static std::optional<std::string> const& split_literal(regex_jit_program const& prog)
+  {
+    return prog._impl->split_literal;
+  }
+
   static bool uses_character_flags(regex_jit_program const& prog)
   {
     return prog._impl->uses_character_flags;
   }
 
-  static bool has_span_cache(regex_jit_program const& prog)
-  {
-    return prog._impl->kernels[kernel_slot(kernel_role::SAMPLE, false)].has_value();
-  }
+  static bool has_span_cache(regex_jit_program const& prog) { return prog._impl->cache_values > 0; }
 
   static regex_jit_program_options const& options(regex_jit_program const& prog)
   {
@@ -172,6 +187,36 @@ std::uint32_t block_size(regex_ir::operation_kind operation, regex_ir::executor_
   }
   auto split = operation == regex_ir::operation_kind::SPLIT;
   return split || (!literal && operation == regex_ir::operation_kind::COUNT) ? 256 : 1024;
+}
+
+std::uint32_t span_cache_weight(regex_ir::executor_kind executor, bool split_operation)
+{
+  std::uint32_t weight;
+  switch (executor) {
+    case regex_ir::executor_kind::ITERATIVE_THOMPSON: weight = 4; break;
+    case regex_ir::executor_kind::ASSERTION_AWARE_DETERMINISTIC:
+    case regex_ir::executor_kind::PRIORITIZED_DETERMINISTIC:
+    case regex_ir::executor_kind::TAGGED_PRIORITIZED_DETERMINISTIC: weight = 2; break;
+    case regex_ir::executor_kind::STREAMING_PRIORITIZED_GLUSHKOV:
+      weight = split_operation ? 2 : 0;
+      break;
+    default: weight = 0; break;
+  }
+  return split_operation ? 2 * weight : weight;
+}
+
+bool has_literal_overlap(std::string_view literal)
+{
+  std::vector<std::size_t> prefix(literal.size());
+  for (std::size_t i = 1; i < literal.size(); ++i) {
+    auto length = prefix[i - 1];
+    while (length && literal[i] != literal[length]) {
+      length = prefix[length - 1];
+    }
+    if (literal[i] == literal[length]) { ++length; }
+    prefix[i] = length;
+  }
+  return !prefix.empty() && prefix.back() != 0;
 }
 
 struct input_data {
@@ -316,7 +361,7 @@ void launch_kernel(retained_kernel const& prepared,
                    rmm::device_async_resource_ref mr,
                    Args... args)
 {
-  if (workers == 0) return;
+  if (workers == 0) { return; }
   if (prepared.workspace_bytes == 0) {
     auto grid       = (static_cast<std::uint32_t>(workers) + threads - 1U) / threads;
     char* workspace = nullptr;
@@ -403,6 +448,8 @@ void launch_warp_per_row(retained_kernel const& prepared,
 
 struct span_cache_plan {
   size_type capacity{};
+  size_type shift{};
+  size_type rows{};
 
   explicit operator bool() const { return capacity > 0; }
 };
@@ -425,34 +472,38 @@ span_cache_plan select_span_cache(input_data const& input,
   auto values          = regex_jit_program_accessor::cache_values(prog);
   auto bytes_per_match = static_cast<std::size_t>(values) * sizeof(std::int64_t);
   if (bytes_per_match == 0) { return {}; }
-  auto records       = max_scratch_bytes / static_cast<std::size_t>(input.rows) / bytes_per_match;
-  auto fixed_records = split_operation ? std::size_t{1} : std::size_t{0};
-  if (records <= fixed_records) { return {}; }
-  auto capacity = std::ranges::min(static_cast<std::size_t>(max_capacity), records - fixed_records);
-
+  auto const replacement = prog.get_kind() == regex_jit_program::kind::REPLACE ||
+                           prog.get_kind() == regex_jit_program::kind::REPLACE_WITH_BACKREFS;
+  auto const metadata_bytes = static_cast<std::size_t>(input.rows) *
+                              (sizeof(std::uint8_t) + (replacement ? sizeof(size_type) : 0));
+  if (metadata_bytes >= max_scratch_bytes) { return {}; }
+  auto const available     = max_scratch_bytes - metadata_bytes;
+  auto const fixed_records = split_operation ? std::size_t{1} : std::size_t{0};
+  auto make_pool           = [&](size_type capacity) {
+    auto const row_bytes = (static_cast<std::size_t>(capacity) + fixed_records) * bytes_per_match;
+    if (row_bytes > available) { return span_cache_plan{}; }
+    size_type shift  = 0;
+    std::size_t rows = input.rows;
+    while (rows > available / row_bytes) {
+      ++shift;
+      rows = (static_cast<std::size_t>(input.rows) + (std::size_t{1} << shift) - 1) >> shift;
+    }
+    return span_cache_plan{capacity, shift, static_cast<size_type>(rows)};
+  };
   auto policy = regex_jit_program_accessor::options(prog).span_cache_policy;
   if (policy == regex_jit_span_cache_policy::OFF) { return {}; }
-  if (policy == regex_jit_span_cache_policy::FORCE) { return {static_cast<size_type>(capacity)}; }
+  if (policy == regex_jit_span_cache_policy::FORCE) { return make_pool(max_capacity); }
+  auto capacity = max_capacity;
   if (input.rows < minimum_rows) { return {}; }
 
-  auto executor_weight = [&] {
-    switch (regex_jit_program_accessor::executor(prog)) {
-      case regex_ir::executor_kind::ITERATIVE_THOMPSON: return 4U;
-      case regex_ir::executor_kind::ASSERTION_AWARE_DETERMINISTIC:
-      case regex_ir::executor_kind::PRIORITIZED_DETERMINISTIC:
-      case regex_ir::executor_kind::TAGGED_PRIORITIZED_DETERMINISTIC: return 2U;
-      case regex_ir::executor_kind::STREAMING_PRIORITIZED_GLUSHKOV:
-        return split_operation ? 2U : 0U;
-      default: return 0U;
-    }
-  }();
-  if (split_operation) { executor_weight *= 2; }
+  auto executor_weight =
+    span_cache_weight(regex_jit_program_accessor::executor(prog), split_operation);
   if (executor_weight == 0) { return {}; }
   auto known_average_bytes = static_cast<double>(input.chars_bytes) / input.rows;
   if (known_average_bytes * executor_weight < 384.0) { return {}; }
 
   auto samples = std::ranges::min(input.rows, maximum_samples);
-  rmm::device_uvector<std::uint64_t> statistics(4, stream, mr);
+  rmm::device_uvector<std::uint64_t> statistics(5, stream, mr);
   CUDF_CUDA_TRY(
     cudaMemsetAsync(statistics.data(), 0, statistics.size() * sizeof(std::uint64_t), stream.get()));
   auto& prepared  = regex_jit_program_accessor::sample_kernel(prog, input.offset64);
@@ -475,7 +526,7 @@ span_cache_plan select_span_cache(input_data const& input,
                 samples,
                 static_cast<size_type>(capacity),
                 statistics.data());
-  std::array<std::uint64_t, 4> host_statistics{};
+  std::array<std::uint64_t, 5> host_statistics{};
   cudf::detail::cuda_memcpy(
     host_span<std::uint64_t>{host_statistics.data(), host_statistics.size()},
     device_span<std::uint64_t const>{statistics.data(), statistics.size()},
@@ -485,11 +536,18 @@ span_cache_plan select_span_cache(input_data const& input,
   auto average_bytes   = static_cast<double>(host_statistics[1]) / valid;
   auto average_matches = static_cast<double>(host_statistics[2]) / valid;
   auto overflow_rate   = static_cast<double>(host_statistics[3]) / valid;
-  auto beneficial      = average_bytes * executor_weight >= 384.0;
-  auto bounded         = average_matches <= std::ranges::min(static_cast<double>(capacity), 1.25);
-  return beneficial && bounded && overflow_rate <= 0.01
-           ? span_cache_plan{static_cast<size_type>(capacity)}
-           : span_cache_plan{};
+  // Sampled maximum match counts size each slot. A power-of-two stripe maps
+  // selected rows into a bounded pool without atomics or per-row descriptors;
+  // unselected and overflowing rows use the existing recomputation path.
+  capacity = static_cast<size_type>(
+    std::clamp(host_statistics[4], std::uint64_t{1}, static_cast<std::uint64_t>(max_capacity)));
+  auto pool = make_pool(capacity);
+  if (!pool) { return {}; }
+  auto const reuse_fraction = 1.0 / static_cast<double>(std::uint64_t{1} << pool.shift);
+  auto beneficial =
+    average_matches > 0 && average_bytes * executor_weight * reuse_fraction >= 384.0;
+  auto bounded = average_matches <= std::ranges::min(static_cast<double>(capacity), 1.25);
+  return beneficial && bounded && overflow_rate <= 0.01 ? pool : span_cache_plan{};
 }
 
 template <typename Offset>
@@ -502,6 +560,7 @@ struct cached_enumeration_writer {
   size_type const* output_offsets;
   pair_t* output;
   size_type capacity;
+  size_type cache_shift;
   size_type capture_slots;
   size_type groups;
   bool findall;
@@ -514,7 +573,8 @@ struct cached_enumeration_writer {
     auto matches      = findall ? output_count : output_count / groups;
     auto row_chars    = chars + input_offsets[row_offset + row];
     for (size_type match = 0; match < matches; ++match) {
-      auto* captures = cache + (static_cast<std::size_t>(row) * capacity + match) * capture_slots;
+      auto* captures =
+        cache + (static_cast<std::size_t>(row >> cache_shift) * capacity + match) * capture_slots;
       auto selected_groups = findall ? size_type{1} : groups;
       for (size_type group = 0; group < selected_groups; ++group) {
         auto slot     = findall ? (groups == 0 ? 0 : 2) : 2 * (group + 1);
@@ -542,6 +602,7 @@ struct cached_split_writer {
   size_type const* full_offsets;
   pair_t* output;
   size_type capacity;
+  size_type cache_shift;
   bool reverse;
 
   __device__ void operator()(size_type row) const
@@ -554,8 +615,8 @@ struct cached_split_writer {
     auto row_chars       = chars + input_offsets[row_offset + row];
     auto row_size        = static_cast<std::int64_t>(input_offsets[row_offset + row + 1] -
                                               input_offsets[row_offset + row]);
-    auto* row_spans =
-      cache + static_cast<std::size_t>(row) * (static_cast<std::size_t>(capacity) + 1) * 2;
+    auto* row_spans      = cache + static_cast<std::size_t>(row >> cache_shift) *
+                                (static_cast<std::size_t>(capacity) + 1) * 2;
     for (size_type token = 0; token < effective_count; ++token) {
       size_type source = token;
       if (reverse && truncated) {
@@ -595,7 +656,6 @@ std::unique_ptr<column> fixed_result(strings_column_view const& input,
                         mr.get_output_mr());
   if (input.is_empty()) { return result; }
   auto data          = get_input_data(input, stream);
-  auto* warp         = regex_jit_program_accessor::warp_literal_kernel(prog, data.offset64);
   auto non_null_rows = input.size() - input.null_count();
   auto utf8_literal =
     regex_jit_program_accessor::executor(prog) == regex_ir::executor_kind::PACKED_UTF8_LITERAL;
@@ -603,10 +663,12 @@ std::unique_ptr<column> fixed_result(strings_column_view const& input,
   auto power_of_two_stride = average_bytes >= 128 && (average_bytes & (average_bytes - 1)) == 0;
   // Power-of-two row strides give the warp literal reader naturally coalesced candidate rounds.
   auto warp_parallel =
-    warp != nullptr && non_null_rows > 0 &&
+    regex_jit_program_accessor::has_warp_literal(prog) && non_null_rows > 0 &&
     (utf8_literal ? average_bytes > 191 || power_of_two_stride : average_bytes > 64);
   if (warp_parallel) {
-    launch_warp_per_row(*warp, data, stream, result->mutable_view().head<void>());
+    auto& prepared =
+      regex_jit_program_accessor::kernel(prog, kernel_role::WARP_LITERAL, data.offset64);
+    launch_warp_per_row(prepared, data, stream, result->mutable_view().head<void>());
   } else {
     auto& prepared = regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
     // The scalar UTF-8 contains loop is latency-bound, while the find loop needs occupancy to
@@ -743,7 +805,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
   std::optional<rmm::device_uvector<std::uint8_t>> overflow;
   if (cache_plan) {
     auto values = regex_jit_program_accessor::cache_values(prog);
-    cache.emplace(static_cast<std::size_t>(input.size()) * cache_plan.capacity * values,
+    cache.emplace(static_cast<std::size_t>(cache_plan.rows) * cache_plan.capacity * values,
                   stream,
                   mr.get_temporary_mr());
     overflow.emplace(input.size(), stream, mr.get_temporary_mr());
@@ -757,7 +819,8 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
            validity->mutable_view().head<void>(),
            cache->data(),
            cache_plan.capacity,
-           overflow->data());
+           overflow->data(),
+           cache_plan.shift);
   } else {
     auto& size_kernel =
       regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
@@ -788,6 +851,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
             offsets->view().data<size_type>(),
             pairs.data(),
             cache_plan.capacity,
+            cache_plan.shift,
             regex_jit_program_accessor::cache_values(prog),
             groups,
             findall});
@@ -942,7 +1006,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
   cudf::detail::device_scalar<std::int32_t> size_overflow(0, stream, mr.get_temporary_mr());
   if (cache_plan) {
     auto values = regex_jit_program_accessor::cache_values(prog);
-    cache.emplace(static_cast<std::size_t>(input.size()) * cache_plan.capacity * values,
+    cache.emplace(static_cast<std::size_t>(cache_plan.rows) * cache_plan.capacity * values,
                   stream,
                   mr.get_temporary_mr());
     overflow.emplace(input.size(), stream, mr.get_temporary_mr());
@@ -954,6 +1018,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
                    cache->data(),
                    cache_plan.capacity,
                    overflow->data(),
+                   cache_plan.shift,
                    match_counts->data(),
                    size_overflow.data());
   } else {
@@ -978,6 +1043,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
                      cache->data(),
                      cache_plan.capacity,
                      overflow->data(),
+                     cache_plan.shift,
                      match_counts->data());
     } else {
       auto& emit_kernel =
@@ -1035,12 +1101,14 @@ split_result generate_split_pairs(strings_column_view const& input,
   std::optional<rmm::device_uvector<std::int64_t>> cache;
   std::optional<rmm::device_uvector<std::uint8_t>> overflow;
   if (cache_plan) {
-    cache.emplace(static_cast<std::size_t>(input.size()) * (cache_plan.capacity + 1) * 2,
+    cache.emplace(static_cast<std::size_t>(cache_plan.rows) * (cache_plan.capacity + 1) * 2,
                   stream,
                   mr.get_temporary_mr());
     overflow.emplace(input.size(), stream, mr.get_temporary_mr());
     CUDF_CUDA_TRY(cudaMemsetAsync(overflow->data(), 0, overflow->size(), stream.get()));
-    auto& size_kernel = regex_jit_program_accessor::cache_size_kernel(prog, data.offset64);
+    auto const role =
+      cache_plan.shift == 0 ? kernel_role::CACHE_SIZE : kernel_role::CACHE_SIZE_STRIDED;
+    auto& size_kernel = regex_jit_program_accessor::kernel(prog, role, data.offset64);
     launch(size_kernel,
            data,
            stream,
@@ -1048,7 +1116,8 @@ split_result generate_split_pairs(strings_column_view const& input,
            counts->mutable_view().head<void>(),
            cache->data(),
            cache_plan.capacity,
-           overflow->data());
+           overflow->data(),
+           cache_plan.shift);
   } else {
     auto& size_kernel =
       regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
@@ -1107,6 +1176,7 @@ split_result generate_split_pairs(strings_column_view const& input,
                                                                               full_data,
                                                                               pairs.data(),
                                                                               cache_plan.capacity,
+                                                                              cache_plan.shift,
                                                                               reverse});
       };
       if (data.offset64) {
@@ -1146,6 +1216,15 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
                                           cudf::memory_resources mr)
 {
   CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
+  if (auto const& literal = regex_jit_program_accessor::split_literal(prog); literal) {
+    auto const delimiter = string_scalar(*literal, true, stream, mr.get_temporary_mr());
+    auto const limit     = regex_jit_program_accessor::options(prog).maxsplit;
+    return prog.get_kind() == regex_jit_program::kind::RSPLIT_RECORD
+             ? cudf::strings::detail::rsplit_record(
+                 input, delimiter, limit, stream, mr.get_output_mr())
+             : cudf::strings::detail::split_record(
+                 input, delimiter, limit, stream, mr.get_output_mr());
+  }
   if (input.is_empty()) { return make_empty_lists_column(data_type{type_id::STRING}); }
 
   auto result         = generate_split_pairs(input, prog, true, stream, mr);
@@ -1162,6 +1241,13 @@ std::unique_ptr<table> split_table_impl(strings_column_view const& input,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
 {
+  if (auto const& literal = regex_jit_program_accessor::split_literal(prog); literal) {
+    auto const delimiter = string_scalar(*literal, true, stream, mr.get_temporary_mr());
+    auto const limit     = regex_jit_program_accessor::options(prog).maxsplit;
+    return prog.get_kind() == regex_jit_program::kind::RSPLIT
+             ? cudf::strings::detail::rsplit(input, delimiter, limit, stream, mr.get_output_mr())
+             : cudf::strings::detail::split(input, delimiter, limit, stream, mr.get_output_mr());
+  }
   if (input.is_empty()) {
     std::vector<std::unique_ptr<column>> columns;
     columns.emplace_back(make_empty_column(type_id::STRING));
@@ -1187,11 +1273,22 @@ retained_kernel const& regex_jit_program_accessor::kernel(regex_jit_program cons
                                                           bool offset64,
                                                           bool output_offset64)
 {
-  auto const& prepared = prog._impl->kernels[kernel_slot(role, offset64, output_offset64)];
-  CUDF_EXPECTS(prepared.has_value(),
-               "Requested regex JIT kernel is unavailable: recreate the program with "
-               "LIBCUDF_LARGE_STRINGS_ENABLED=1 to use 64-bit string offsets");
-  return *prepared;
+  auto& impl         = *prog._impl;
+  auto const slot    = kernel_slot(role, offset64, output_offset64);
+  auto const& recipe = impl.recipes[slot];
+  CUDF_EXPECTS(recipe.has_value(), "Requested kernel is unavailable for this regex JIT operation");
+
+  std::call_once(impl.once[slot], [&] {
+    auto value = compile_kernel(impl.matcher,
+                                impl.operation,
+                                impl.executor,
+                                impl.workspace_bytes,
+                                recipe->wrapper,
+                                recipe->name);
+    if (role == kernel_role::WARP_LITERAL) { value.threads = std::min(value.threads, 256U); }
+    impl.kernels[slot].emplace(std::move(value));
+  });
+  return *impl.kernels[slot];
 }
 
 std::unique_ptr<regex_jit_program> regex_jit_program::create(
@@ -1343,8 +1440,9 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
     _options{program_options}
 {
   try {
-    auto compile_pattern = normalize_pattern(pattern);
-    auto compile_options = make_compile_options(flags);
+    auto compile_pattern           = normalize_pattern(pattern);
+    auto compile_options           = make_compile_options(flags);
+    compile_options.capture_groups = captures == strings::capture_groups::EXTRACT;
     if (operation == regex_jit_program::kind::EXTRACT_SINGLE && program_options.group.has_value()) {
       compile_options.extract_capture_group =
         static_cast<std::uint32_t>(*program_options.group + 1);
@@ -1409,34 +1507,50 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
     auto exact_literal_bytes = std::move(compiled.exact_literal_bytes);
     auto repeated_builtin    = compiled.repeated_builtin;
     auto matcher             = std::move(compiled.cuda_source);
-    auto kernels             = std::array<std::optional<retained_kernel>, kernel_slot_count>{};
+    using kernel_recipe      = regex_jit_program_impl::kernel_recipe;
+    auto recipes             = std::array<std::optional<kernel_recipe>, kernel_slot_count>{};
     auto cache_values        = size_type{0};
     auto kernel_operation    = replacement_operation ? regex_ir::operation_kind::REPLACE : internal;
 
-    std::array const widths{false, true};
-    auto const offset_widths =
-      std::span{widths}.first(strings::is_large_strings_enabled() ? widths.size() : 1);
+    auto const split_operation = operation == kind::SPLIT || operation == kind::RSPLIT ||
+                                 operation == kind::SPLIT_RECORD ||
+                                 operation == kind::RSPLIT_RECORD;
+    // This metadata proves a single nonempty literal language from the parsed
+    // IR, including escaped, grouped and singleton-class spellings.
+    // Retain the packed JIT matcher for multibyte delimiters, whose native
+    // split path can cost more than the literal matcher and span generation.
+    std::optional<std::string> split_literal;
+    if (split_operation && exact_literal_bytes && !exact_literal_bytes->empty() &&
+        std::ranges::all_of(*exact_literal_bytes, [](unsigned char byte) {
+          constexpr auto ascii_limit = 128U;
+          return byte < ascii_limit;
+        })) {
+      split_literal = exact_literal_bytes;
+    }
+    // Regex rsplit keeps the last forward, nonoverlapping matches. Native
+    // rsplit searches backwards, which is equivalent only for unbordered
+    // delimiters ("aba" on "ababa" distinguishes the two policies).
+    auto const reverse_split = operation == kind::RSPLIT || operation == kind::RSPLIT_RECORD;
+    if (split_literal && reverse_split && has_literal_overlap(*split_literal)) {
+      split_literal.reset();
+    }
+    auto const allow_span_cache =
+      program_options.span_cache_policy == regex_jit_span_cache_policy::FORCE ||
+      (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO &&
+       span_cache_weight(executor, split_operation) != 0);
+
+    std::array const offset_widths{false, true};
     auto add_pass = [&](kernel_role role, auto&& make_wrapper, std::string const& name) {
       for (auto offset64 : offset_widths) {
-        kernels[kernel_slot(role, offset64)] = compile_kernel(matcher,
-                                                              kernel_operation,
-                                                              executor,
-                                                              compiled.workspace_bytes,
-                                                              make_wrapper(offset64),
-                                                              name);
+        recipes[kernel_slot(role, offset64)] = kernel_recipe{make_wrapper(offset64), name};
       }
     };
     auto add_output_offset_pass =
       [&](kernel_role role, auto&& make_wrapper, std::string const& name) {
         for (auto offset64 : offset_widths) {
           for (auto output_offset64 : offset_widths) {
-            kernels[kernel_slot(role, offset64, output_offset64)] =
-              compile_kernel(matcher,
-                             kernel_operation,
-                             executor,
-                             compiled.workspace_bytes,
-                             make_wrapper(offset64, output_offset64),
-                             name);
+            recipes[kernel_slot(role, offset64, output_offset64)] =
+              kernel_recipe{make_wrapper(offset64, output_offset64), name};
           }
         }
       };
@@ -1455,15 +1569,10 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
         if (operation == regex_jit_program::kind::CONTAINS) {
           if (exact_literal_bytes.has_value()) {
             for (auto offset64 : offset_widths) {
-              auto prepared                                             = compile_kernel(matcher,
-                                             internal,
-                                             executor,
-                                             compiled.workspace_bytes,
-                                             detail::regex_jit::make_warp_literal_contains_kernel(
-                                               offset64, *exact_literal_bytes, KERNEL_ENTRY),
-                                             "cudf.experimental.regex.warp_literal_contains");
-              prepared.threads                                          = 256;
-              kernels[kernel_slot(kernel_role::WARP_LITERAL, offset64)] = std::move(prepared);
+              auto recipe = kernel_recipe{detail::regex_jit::make_warp_literal_contains_kernel(
+                                            offset64, *exact_literal_bytes, KERNEL_ENTRY),
+                                          "cudf.experimental.regex.warp_literal_contains"};
+              recipes[kernel_slot(kernel_role::WARP_LITERAL, offset64)] = std::move(recipe);
             }
           }
         }
@@ -1509,33 +1618,23 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
               offset64, slots, groups, findall, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.enumerate_emit");
-        if (program_options.span_cache_policy != regex_jit_span_cache_policy::OFF) {
+        if (allow_span_cache) {
           cache_values = slots;
           for (auto offset64 : offset_widths) {
-            kernels[kernel_slot(kernel_role::CACHE_SIZE, offset64)] =
-              compile_kernel(matcher,
-                             kernel_operation,
-                             executor,
-                             compiled.workspace_bytes,
-                             detail::regex_jit::make_enumeration_size_kernel(
-                               offset64, slots, findall ? 1 : groups, !findall, true, KERNEL_ENTRY),
-                             "cudf.experimental.regex.enumerate_cache_size");
-            kernels[kernel_slot(kernel_role::CACHE_EMIT, offset64)] =
-              compile_kernel(matcher,
-                             kernel_operation,
-                             executor,
-                             compiled.workspace_bytes,
-                             detail::regex_jit::make_enumeration_emit_kernel(
-                               offset64, slots, groups, findall, true, KERNEL_ENTRY),
-                             "cudf.experimental.regex.enumerate_overflow_emit");
-            kernels[kernel_slot(kernel_role::SAMPLE, offset64)] =
-              compile_kernel(matcher,
-                             kernel_operation,
-                             executor,
-                             compiled.workspace_bytes,
-                             detail::regex_jit::make_span_cache_sample_kernel(
-                               offset64, false, slots, -1, KERNEL_ENTRY),
-                             "cudf.experimental.regex.enumerate_sample");
+            recipes[kernel_slot(kernel_role::CACHE_SIZE, offset64)] =
+              kernel_recipe{detail::regex_jit::make_enumeration_size_kernel(
+                              offset64, slots, findall ? 1 : groups, !findall, true, KERNEL_ENTRY),
+                            "cudf.experimental.regex.enumerate_cache_size"};
+            recipes[kernel_slot(kernel_role::CACHE_EMIT, offset64)] =
+              kernel_recipe{detail::regex_jit::make_enumeration_emit_kernel(
+                              offset64, slots, groups, findall, true, KERNEL_ENTRY),
+                            "cudf.experimental.regex.enumerate_overflow_emit"};
+            if (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO) {
+              recipes[kernel_slot(kernel_role::SAMPLE, offset64)] =
+                kernel_recipe{detail::regex_jit::make_span_cache_sample_kernel(
+                                offset64, false, slots, -1, KERNEL_ENTRY),
+                              "cudf.experimental.regex.enumerate_sample"};
+            }
           }
         }
         break;
@@ -1578,35 +1677,25 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
               offset64, true, output_offset64, false, replacement, slots, limit, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.replace_emit");
-        if (program_options.span_cache_policy != regex_jit_span_cache_policy::OFF) {
+        if (allow_span_cache) {
           cache_values = slots;
           for (auto offset64 : offset_widths) {
-            kernels[kernel_slot(kernel_role::CACHE_SIZE, offset64)] = compile_kernel(
-              matcher,
-              kernel_operation,
-              executor,
-              compiled.workspace_bytes,
+            recipes[kernel_slot(kernel_role::CACHE_SIZE, offset64)] = kernel_recipe{
               detail::regex_jit::make_limited_replace_kernel(
                 offset64, false, false, true, replacement, slots, limit, KERNEL_ENTRY),
-              "cudf.experimental.regex.replace_cache_size");
-            kernels[kernel_slot(kernel_role::SAMPLE, offset64)] =
-              compile_kernel(matcher,
-                             kernel_operation,
-                             executor,
-                             compiled.workspace_bytes,
-                             detail::regex_jit::make_span_cache_sample_kernel(
-                               offset64, false, slots, limit, KERNEL_ENTRY),
-                             "cudf.experimental.regex.replace_sample");
+              "cudf.experimental.regex.replace_cache_size"};
+            if (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO) {
+              recipes[kernel_slot(kernel_role::SAMPLE, offset64)] =
+                kernel_recipe{detail::regex_jit::make_span_cache_sample_kernel(
+                                offset64, false, slots, limit, KERNEL_ENTRY),
+                              "cudf.experimental.regex.replace_sample"};
+            }
             for (auto output_offset64 : offset_widths) {
-              kernels[kernel_slot(kernel_role::CACHE_EMIT, offset64, output_offset64)] =
-                compile_kernel(
-                  matcher,
-                  kernel_operation,
-                  executor,
-                  compiled.workspace_bytes,
+              recipes[kernel_slot(kernel_role::CACHE_EMIT, offset64, output_offset64)] =
+                kernel_recipe{
                   detail::regex_jit::make_limited_replace_kernel(
                     offset64, true, output_offset64, true, replacement, slots, limit, KERNEL_ENTRY),
-                  "cudf.experimental.regex.replace_cache_emit");
+                  "cudf.experimental.regex.replace_cache_emit"};
             }
           }
         }
@@ -1616,13 +1705,14 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
       case regex_jit_program::kind::RSPLIT:
       case regex_jit_program::kind::SPLIT_RECORD:
       case regex_jit_program::kind::RSPLIT_RECORD: {
+        if (split_literal) { break; }
         auto reverse = operation == regex_jit_program::kind::RSPLIT ||
                        operation == regex_jit_program::kind::RSPLIT_RECORD;
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
             return detail::regex_jit::make_split_size_kernel(
-              offset64, reverse ? -1 : program_options.maxsplit, false, KERNEL_ENTRY);
+              offset64, reverse ? -1 : program_options.maxsplit, false, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.split_size");
         add_pass(
@@ -1632,45 +1722,56 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
               offset64, reverse, program_options.maxsplit, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.split_emit");
-        if (program_options.span_cache_policy != regex_jit_span_cache_policy::OFF) {
+        if (allow_span_cache) {
           cache_values = 2;
           for (auto offset64 : offset_widths) {
-            kernels[kernel_slot(kernel_role::CACHE_SIZE, offset64)] = compile_kernel(
-              matcher,
-              kernel_operation,
-              executor,
-              compiled.workspace_bytes,
+            recipes[kernel_slot(kernel_role::CACHE_SIZE, offset64)] = kernel_recipe{
               detail::regex_jit::make_split_size_kernel(
-                offset64, reverse ? -1 : program_options.maxsplit, true, KERNEL_ENTRY),
-              "cudf.experimental.regex.split_cache_size");
-            kernels[kernel_slot(kernel_role::CACHE_EMIT, offset64)] =
-              compile_kernel(matcher,
-                             kernel_operation,
-                             executor,
-                             compiled.workspace_bytes,
-                             detail::regex_jit::make_split_emit_kernel(
-                               offset64, reverse, program_options.maxsplit, true, KERNEL_ENTRY),
-                             "cudf.experimental.regex.split_overflow_emit");
-            kernels[kernel_slot(kernel_role::SAMPLE, offset64)] = compile_kernel(
-              matcher,
-              kernel_operation,
-              executor,
-              compiled.workspace_bytes,
-              detail::regex_jit::make_span_cache_sample_kernel(
-                offset64, true, 2, reverse ? -1 : program_options.maxsplit, KERNEL_ENTRY),
-              "cudf.experimental.regex.split_sample");
+                offset64, reverse ? -1 : program_options.maxsplit, true, false, KERNEL_ENTRY),
+              "cudf.experimental.regex.split_cache_size"};
+            recipes[kernel_slot(kernel_role::CACHE_SIZE_STRIDED, offset64)] = kernel_recipe{
+              detail::regex_jit::make_split_size_kernel(
+                offset64, reverse ? -1 : program_options.maxsplit, true, true, KERNEL_ENTRY),
+              "cudf.experimental.regex.split_cache_size_strided"};
+            recipes[kernel_slot(kernel_role::CACHE_EMIT, offset64)] =
+              kernel_recipe{detail::regex_jit::make_split_emit_kernel(
+                              offset64, reverse, program_options.maxsplit, true, KERNEL_ENTRY),
+                            "cudf.experimental.regex.split_overflow_emit"};
+            if (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO) {
+              recipes[kernel_slot(kernel_role::SAMPLE, offset64)] = kernel_recipe{
+                detail::regex_jit::make_span_cache_sample_kernel(
+                  offset64, true, 2, reverse ? -1 : program_options.maxsplit, KERNEL_ENTRY),
+                "cudf.experimental.regex.split_sample"};
+            }
           }
         }
         break;
       }
     }
-    _impl =
-      std::make_unique<regex_jit_program_impl>(regex_jit_program_impl{capture_count,
-                                                                      std::move(kernels),
-                                                                      executor,
-                                                                      cache_values,
-                                                                      repeated_builtin.has_value(),
-                                                                      std::move(validation_error)});
+    _impl                       = std::make_unique<regex_jit_program_impl>();
+    _impl->capture_count        = capture_count;
+    _impl->matcher              = std::move(matcher);
+    _impl->operation            = kernel_operation;
+    _impl->workspace_bytes      = compiled.workspace_bytes;
+    _impl->recipes              = std::move(recipes);
+    _impl->executor             = executor;
+    _impl->cache_values         = cache_values;
+    _impl->uses_character_flags = repeated_builtin.has_value();
+    _impl->validation_error     = std::move(validation_error);
+    _impl->split_literal        = std::move(split_literal);
+    if (program_options.eager_compile) {
+      for (std::size_t role = 0; role < static_cast<std::size_t>(kernel_role::COUNT); ++role) {
+        for (auto offset64 : offset_widths) {
+          for (auto output_offset64 : offset_widths) {
+            auto const selected_role = static_cast<kernel_role>(role);
+            if (_impl->recipes[kernel_slot(selected_role, offset64, output_offset64)]) {
+              static_cast<void>(regex_jit_program_accessor::kernel(
+                *this, selected_role, offset64, output_offset64));
+            }
+          }
+        }
+      }
+    }
   } catch (std::invalid_argument const& error) {
     CUDF_FAIL(error.what());
   }

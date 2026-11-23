@@ -425,14 +425,17 @@ class parser {
     while (consume('|')) {
       auto separator = position_ - 1;
       auto rhs       = parse_concatenation();
-      auto alternate = make(node_kind::ALTERNATE, lhs->source.offset);
       if (lhs->kind == node_kind::EMPTY && rhs->kind == node_kind::EMPTY) {
         fail({separator, 1}, "empty alternation");
       }
-      alternate->children.push_back(std::move(lhs));
-      alternate->children.push_back(std::move(rhs));
-      alternate->source.length = position_ - alternate->source.offset;
-      lhs                      = std::move(alternate);
+      if (lhs->kind != node_kind::ALTERNATE) {
+        auto alternate = make(node_kind::ALTERNATE, lhs->source.offset);
+        alternate->children.push_back(std::move(lhs));
+        lhs = std::move(alternate);
+      }
+      // A wide union must not create a deep AST, including during destruction.
+      lhs->children.push_back(std::move(rhs));
+      lhs->source.length = position_ - lhs->source.offset;
     }
     return lhs;
   }
@@ -1097,36 +1100,27 @@ class thompson_builder {
     return result;
   }
 
-  fragment alternate(fragment left, fragment right, source_span span)
-  {
-    auto branch = add_state(automata_state_kind::BRANCH, span);
-    add_edge(branch, left.start, 0);
-    add_edge(branch, right.start, 1);
-    left.outs.insert(left.outs.end(),
-                     std::make_move_iterator(right.outs.begin()),
-                     std::make_move_iterator(right.outs.end()));
-    return {branch, std::move(left.outs)};
-  }
-
   fragment make_alternate(node const& expression)
   {
     if (expression.children.empty()) { return make_empty(expression.source); }
-    auto result = build(*expression.children.front());
-    for (std::size_t index = 1; index < expression.children.size(); ++index) {
-      result = alternate(std::move(result), build(*expression.children[index]), expression.source);
+    auto branch = add_state(automata_state_kind::BRANCH, expression.source);
+    fragment result{branch, {}};
+    for (std::size_t index = 0; index < expression.children.size(); ++index) {
+      auto inner = build(*expression.children[index]);
+      add_edge(branch, inner.start, static_cast<std::uint32_t>(index));
+      result.outs.insert(result.outs.end(),
+                         std::make_move_iterator(inner.outs.begin()),
+                         std::make_move_iterator(inner.outs.end()));
     }
     return result;
   }
 
-  fragment optional(node const& expression, source_span span, bool greedy)
+  fragment greedy_optional(node const& expression, source_span span)
   {
     auto inner  = build(expression);
     auto branch = add_state(automata_state_kind::BRANCH, span);
-    // lower priorities are attempted first, so swapping them implements lazy quantifiers
-    auto take_priority = greedy ? 0U : 1U;
-    auto exit_priority = greedy ? 1U : 0U;
-    add_edge(branch, inner.start, take_priority);
-    inner.outs.push_back(add_open_edge(branch, exit_priority));
+    add_edge(branch, inner.start, 0);
+    inner.outs.push_back(add_open_edge(branch, 1));
     return {branch, std::move(inner.outs)};
   }
 
@@ -1226,15 +1220,19 @@ class thompson_builder {
       append(star(repeated, expression.source, expression.greedy));
     } else {
       for (std::uint32_t count = expression.minimum; count < expression.maximum; ++count) {
-        if (!bounded_nullable) {
-          append(optional(repeated, expression.source, expression.greedy));
+        if (expression.greedy && !bounded_nullable) {
+          // Greedy copies exhaust earlier iterations before taking a skip, so
+          // duplicate paths cannot outrank a distinct match. Keep their compact
+          // construction; lazy copies need the direct repetition exits below.
+          append(greedy_optional(repeated, expression.source));
           continue;
         }
-        auto inner  = iteration();
+        auto inner  = bounded_nullable ? iteration() : build(repeated);
         auto branch = add_state(automata_state_kind::BRANCH, expression.source);
         add_edge(branch, inner.start, expression.greedy ? 0U : 1U);
-        // Skipping an iteration and completing an empty iteration both end the
-        // repetition; only consuming paths may enter another optional copy.
+        // Skipping a copy exits the entire repetition. Entering another optional
+        // copy here would reorder its paths against alternatives in earlier copies.
+        // A completed empty iteration also exits, via separate_empty_exits().
         exits.push_back(add_open_edge(branch, expression.greedy ? 1U : 0U));
         inner.start = branch;
         append(std::move(inner));

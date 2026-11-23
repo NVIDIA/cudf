@@ -490,6 +490,265 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
   }
 }
 
+// TODO: delete the NzMapTypes tests and these helpers once the nz map is on by default.
+namespace {
+
+constexpr cudf::size_type nz_map_types_num_rows  = 20'000;
+constexpr cudf::size_type nz_map_types_page_rows = 1'000;
+
+template <typename T>
+struct nz_map_rep {
+  using type = T;
+};
+template <typename T>
+  requires(cudf::concepts::timestamp<T> or cudf::concepts::duration<T>)
+struct nz_map_rep<T> {
+  using type = typename T::rep;
+};
+
+/**
+ * @brief Returns row `i`'s value in `[lo, hi]` for the nz map type tests.
+ *
+ * Rows alternate between `lo`, `hi`, values spread over the whole range and runs of nearby values,
+ * so the delta blocks cover both the widest and the narrowest bit widths.
+ */
+template <typename R>
+R nz_map_test_value(cudf::size_type i, R lo, R hi)
+{
+  if (i % 11 == 1) { return lo; }
+  if (i % 11 == 2) { return hi; }
+  if ((i / 300) % 2 == 1) { return static_cast<R>(lo / 2 + hi / 2 + static_cast<R>(i % 100)); }
+  auto h = static_cast<uint64_t>(i) * 0x9E37'79B9'7F4A'7C15ULL;
+  h ^= h >> 29;
+  // The span wraps modulo 2^64, which is the exact span for signed types too.
+  auto const span   = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
+  auto const offset = span == std::numeric_limits<uint64_t>::max() ? h : h % (span + 1);
+  return static_cast<R>(static_cast<uint64_t>(lo) + offset);
+}
+
+/**
+ * @brief Makes a column of `nz_map_test_value`s, null in every 7th row if `nullable`.
+ */
+template <typename T>
+std::unique_ptr<cudf::column> make_nz_map_test_column(
+  bool nullable,
+  typename nz_map_rep<T>::type lo = std::numeric_limits<typename nz_map_rep<T>::type>::min(),
+  typename nz_map_rep<T>::type hi = std::numeric_limits<typename nz_map_rep<T>::type>::max())
+{
+  using R           = typename nz_map_rep<T>::type;
+  auto const values = cudf::detail::make_counting_transform_iterator(
+    0, [lo, hi](auto i) { return nz_map_test_value<R>(i, lo, hi); });
+  auto const valids =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 7 != 0; });
+  auto const end = values + nz_map_types_num_rows;
+  return nullable ? cudf::test::fixed_width_column_wrapper<T, R>(values, end, valids).release()
+                  : cudf::test::fixed_width_column_wrapper<T, R>(values, end).release();
+}
+
+/**
+ * @brief Writes `input` with every column DELTA_BINARY_PACKED encoded, in 1000-row pages.
+ *
+ * Fails the test if the writer chose another encoding for any column.
+ */
+std::vector<char> write_nz_map_delta_binary(cudf::table_view const& input,
+                                            bool write_arrow_schema = false)
+{
+  auto metadata = cudf::io::table_input_metadata{input};
+  for (auto& col_meta : metadata.column_metadata) {
+    col_meta.set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  }
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+      .write_v2_headers(true)
+      .metadata(metadata)
+      .write_arrow_schema(write_arrow_schema)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .max_page_fragment_size(nz_map_types_page_rows)
+      .max_page_size_rows(nz_map_types_page_rows)
+      .build());
+
+  auto const source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()});
+  cudf::io::parquet::FileMetaData fmd;
+  read_footer(source, &fmd);
+  for (auto const& chunk : fmd.row_groups[0].columns) {
+    auto const& encodings = chunk.meta_data.encodings;
+    EXPECT_NE(
+      std::find(
+        encodings.begin(), encodings.end(), cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
+      encodings.end());
+  }
+  return buffer;
+}
+
+/**
+ * @brief Reads `buffer` with the nz map off and on and compares each read to `expected`.
+ *
+ * Reads the whole file, ranges that start and end mid-page or span one page boundary, and the
+ * whole file and a mid-page range in chunks of about one page.
+ */
+void expect_nz_map_reads_match(std::vector<char> const& buffer,
+                               cudf::table_view const& expected,
+                               cudf::type_id decimal_width = cudf::type_id::EMPTY)
+{
+  auto const options = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+    auto opts = cudf::io::parquet_reader_options::builder(
+                  cudf::io::source_info{cudf::host_span<std::byte const>{
+                    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
+                  .skip_rows(skip)
+                  .decimal_width(decimal_width)
+                  .build();
+    if (rows) { opts.set_num_rows(*rows); }
+    return opts;
+  };
+  auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+    auto reader = cudf::io::chunked_parquet_reader(8'192, 0, options(skip, rows));
+    std::vector<std::unique_ptr<cudf::table>> chunks;
+    while (reader.has_next()) {
+      chunks.push_back(reader.read_chunk().tbl);
+    }
+    EXPECT_GT(chunks.size(), 1);
+    std::vector<cudf::table_view> views;
+    for (auto const& c : chunks) {
+      views.push_back(c->view());
+    }
+    return cudf::concatenate(views);
+  };
+
+  for (auto const* const nz_map : {"0", "1"}) {
+    SCOPED_TRACE(std::string{"nz map "} + nz_map);
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected,
+                                  cudf::io::read_parquet(options(0, std::nullopt)).tbl->view());
+    for (auto const [skip, rows] : std::array<std::pair<cudf::size_type, cudf::size_type>, 3>{
+           {{1500, 4321}, {999, 2}, {nz_map_types_num_rows - 10, 10}}}) {
+      SCOPED_TRACE("rows " + std::to_string(skip) + " to " + std::to_string(skip + rows));
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {skip, skip + rows})[0],
+                                    cudf::io::read_parquet(options(skip, rows)).tbl->view());
+    }
+    {
+      SCOPED_TRACE("chunked");
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, read_chunked(0, std::nullopt)->view());
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::slice(expected, {1500, 1500 + 4321})[0],
+                                         read_chunked(1500, 4321)->view());
+    }
+  }
+}
+
+}  // namespace
+
+// Every type the writer stores in an INT32 or INT64 column and reads back as itself
+template <typename T>
+struct ParquetReaderNzMapTypesTest : public cudf::test::BaseFixture {};
+
+using NzMapDeltaBinaryTypes = cudf::test::Types<int8_t,
+                                                int16_t,
+                                                int32_t,
+                                                int64_t,
+                                                uint8_t,
+                                                uint16_t,
+                                                uint32_t,
+                                                uint64_t,
+                                                cudf::timestamp_D,
+                                                cudf::timestamp_ms,
+                                                cudf::timestamp_us,
+                                                cudf::timestamp_ns,
+                                                cudf::duration_ms,
+                                                cudf::duration_us,
+                                                cudf::duration_ns>;
+TYPED_TEST_SUITE(ParquetReaderNzMapTypesTest, NzMapDeltaBinaryTypes);
+
+TYPED_TEST(ParquetReaderNzMapTypesTest, NzMapTypes)
+{
+  // Reads one nullable and one required column of the type with the nz map off and on.
+  //
+  // The writer stores duration_ms as INT32 TIME_MILLIS and the reader widens it to 8 bytes. The
+  // delta decoder sums those deltas in 64 bits, so its values stay below 2^30 in magnitude, where
+  // no delta wraps at 32 bits.
+  using T                     = TypeParam;
+  using R                     = typename nz_map_rep<T>::type;
+  constexpr bool narrow_range = std::is_same_v<T, cudf::duration_ms>;
+  auto const lo =
+    narrow_range ? static_cast<R>(1 - (int64_t{1} << 30)) : std::numeric_limits<R>::min();
+  auto const hi =
+    narrow_range ? static_cast<R>((int64_t{1} << 30) - 1) : std::numeric_limits<R>::max();
+  auto const nullable = make_nz_map_test_column<T>(true, lo, hi);
+  auto const required = make_nz_map_test_column<T>(false, lo, hi);
+  auto const expected = cudf::table_view{{nullable->view(), required->view()}};
+  expect_nz_map_reads_match(write_nz_map_delta_binary(expected), expected);
+}
+
+TEST_F(ParquetReaderTest, NzMapArrowDurationTypes)
+{
+  // With the arrow schema the writer stores duration_s and duration_ms as INT64 and the reader
+  // returns them as the original types.
+  auto const seconds  = make_nz_map_test_column<cudf::duration_s>(true);
+  auto const millis   = make_nz_map_test_column<cudf::duration_ms>(true);
+  auto const expected = cudf::table_view{{seconds->view(), millis->view()}};
+  expect_nz_map_reads_match(write_nz_map_delta_binary(expected, true), expected);
+}
+
+TEST_F(ParquetReaderTest, NzMapDecimalTypes)
+{
+  // decimal32 and decimal64 are stored as INT32 and INT64. Reads them at their own width and at
+  // each other width the reader can cast to, which changes the store width without changing the
+  // physical type.
+  auto const make_decimal = [](auto rep, bool nullable, numeric::scale_type scale) {
+    using R           = decltype(rep);
+    auto const values = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
+      return nz_map_test_value<R>(i, std::numeric_limits<R>::min(), std::numeric_limits<R>::max());
+    });
+    auto const valids =
+      cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 7 != 0; });
+    auto const end = values + nz_map_types_num_rows;
+    return nullable
+             ? cudf::test::fixed_point_column_wrapper<R>(values, end, valids, scale).release()
+             : cudf::test::fixed_point_column_wrapper<R>(values, end, scale).release();
+  };
+  auto const dec32          = make_decimal(int32_t{}, true, numeric::scale_type{-2});
+  auto const dec32_required = make_decimal(int32_t{}, false, numeric::scale_type{3});
+  auto const dec64          = make_decimal(int64_t{}, true, numeric::scale_type{-5});
+  auto const dec64_required = make_decimal(int64_t{}, false, numeric::scale_type{0});
+
+  auto const cast_all = [](cudf::table_view const& t, cudf::type_id id) {
+    std::vector<std::unique_ptr<cudf::column>> cols;
+    for (auto const& col : t) {
+      cols.push_back(cudf::cast(col, cudf::data_type{id, col.type().scale()}));
+    }
+    return std::make_unique<cudf::table>(std::move(cols));
+  };
+
+  {
+    SCOPED_TRACE("decimal32");
+    auto const input  = cudf::table_view{{dec32->view(), dec32_required->view()}};
+    auto const buffer = write_nz_map_delta_binary(input);
+    expect_nz_map_reads_match(buffer, input);
+    for (auto const id :
+         {cudf::type_id::DECIMAL32, cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
+      SCOPED_TRACE("decimal width " + std::to_string(static_cast<int>(id)));
+      expect_nz_map_reads_match(buffer, cast_all(input, id)->view(), id);
+    }
+  }
+  {
+    SCOPED_TRACE("decimal64");
+    auto const input  = cudf::table_view{{dec64->view(), dec64_required->view()}};
+    auto const buffer = write_nz_map_delta_binary(input);
+    expect_nz_map_reads_match(buffer, input);
+    for (auto const id : {cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
+      SCOPED_TRACE("decimal width " + std::to_string(static_cast<int>(id)));
+      expect_nz_map_reads_match(buffer, cast_all(input, id)->view(), id);
+    }
+  }
+  {
+    // decimal32 values widened to decimal64 on write, so reading them as decimal32 is lossless.
+    SCOPED_TRACE("decimal64 read as decimal32");
+    auto const input  = cast_all(cudf::table_view{{dec32->view()}}, cudf::type_id::DECIMAL64);
+    auto const buffer = write_nz_map_delta_binary(input->view());
+    expect_nz_map_reads_match(buffer, cudf::table_view{{dec32->view()}}, cudf::type_id::DECIMAL32);
+  }
+}
+
 TEST_F(ParquetReaderTest, NzMapDeltaByteArrayNullRates)
 {
   // DELTA_BYTE_ARRAY strings sharing prefixes, read in full and from thousands of rows into the

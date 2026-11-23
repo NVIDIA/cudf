@@ -29,6 +29,7 @@ namespace cudf::detail {
 enum class fused_for_layout : std::uint8_t {
   byte_aligned,  ///< Store each offset in the smallest supported whole-byte width
   bitpacked,     ///< Store each offset in its exact unsigned bit width
+  lanes,         ///< Rows of 64-bit lanes, each lane with its own reference and bit width
   linear         ///< Values that grow by one constant step, stored as that step
 };
 
@@ -42,11 +43,19 @@ enum class fused_for_layout : std::uint8_t {
  * Raw segments use equal logical and wire byte widths, a zero reference, and
  * `fused_for_layout::byte_aligned`.
  *
+ * A `fused_for_layout::lanes` segment holds `element_count` rows of
+ * `lane_count` 64-bit lanes, such as the characters of a strings column whose
+ * rows all have one width. Its wire bytes begin with one 64-bit reference per
+ * lane and one bit width per lane, padded to 8 bytes, followed by one bitpacked
+ * stream of offsets per lane, each padded to 8 bytes. A lane of width 64 is
+ * stored raw. Its `logical_width` is 8, and its `wire_width` and `reference`
+ * are zero.
+ *
  * A `fused_for_layout::linear` segment reconstructs value `i` as
  * `reference + i * step`, modulo the logical width, where `step` is the one
  * 64-bit value its wire bytes hold. Its `wire_width` is zero.
  *
- * All offsets are byte offsets.
+ * Every other segment has a zero `lane_count`. All offsets are byte offsets.
  */
 struct alignas(8) fused_for_segment {
   std::uint64_t wire_offset;     ///< Byte offset of the segment in the wire buffer
@@ -56,7 +65,7 @@ struct alignas(8) fused_for_segment {
   std::uint8_t logical_width;    ///< Width in bytes of one reconstructed value
   std::uint8_t wire_width;       ///< Width in bytes, or bits when `is_bitpacked()` is true
   fused_for_layout layout;       ///< Physical representation of the offsets
-  std::uint8_t reserved{};       ///< Reserved; must be zero
+  std::uint8_t lane_count{};     ///< Lanes per row of a `fused_for_layout::lanes` segment, or 0
 
   [[nodiscard]] CUDF_HOST_DEVICE constexpr bool is_bitpacked() const noexcept
   {
@@ -93,8 +102,10 @@ struct fused_for_options {
   /// Default logical bytes considered per tile.
   static constexpr std::size_t default_tile_bytes = 8 * 1024;
 
-  std::size_t tile_bytes{default_tile_bytes};               ///< Logical bytes considered per tile
-  fused_for_layout layout{fused_for_layout::byte_aligned};  ///< Offset representation
+  std::size_t tile_bytes{default_tile_bytes};  ///< Logical bytes considered per tile
+  /// Offset representation: `byte_aligned` or `bitpacked`. Lanes of strings characters use
+  /// whole-byte widths under `byte_aligned`.
+  fused_for_layout layout{fused_for_layout::byte_aligned};
 };
 
 /**
@@ -107,7 +118,9 @@ struct fused_for_options {
  *
  * The transform is fused into the copy that materializes each packed
  * partition. The offsets of top-level strings columns are narrowed the same
- * way, or stored as one step when the rows of a tile have one width.
+ * way, or stored as one step when the rows of a tile have one width. The
+ * characters of a tile whose rows all have one width of 8, 16, 32, or 64 bytes
+ * are narrowed as 64-bit lanes, each lane with its own reference and width.
  * Unsupported columns and tiles for which the selected layout does
  * not narrow the values are copied raw. Each tile is represented by
  * one `fused_for_segment` descriptor.

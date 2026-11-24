@@ -650,12 +650,11 @@ add_library(cudf)
 include(${rapids-cmake-dir}/cmake/target_sources.cmake)
 rapids_cmake_target_sources(cudf JSON srcs.json)
 
-# Generated assembly stubs are not listed in srcs.json as their location is only known at
-# configure time.
+# Generated assembly stubs are not listed in srcs.json as their location is only known at configure
+# time.
 target_sources(
-  cudf
-  PRIVATE ${cudf_cuda_embed_SOURCE_DIR}/cudf_cuda_embed.s
-          ${cudf_fragments_SOURCE_DIR}/cudf_fragments.s
+  cudf PRIVATE ${cudf_cuda_embed_SOURCE_DIR}/cudf_cuda_embed.s
+               ${cudf_fragments_SOURCE_DIR}/cudf_fragments.s
 )
 
 add_dependencies(cudf cudf_cuda_embed cudf_fragments)

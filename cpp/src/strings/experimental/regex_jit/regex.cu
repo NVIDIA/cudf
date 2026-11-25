@@ -11,11 +11,11 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/reduction.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/detail/char_tables.hpp>
 #include <cudf/strings/detail/split.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
-#include <cudf/strings/experimental/regex.hpp>
 #include <cudf/strings/utilities.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
@@ -31,6 +31,7 @@
 #include <jit/cache.hpp>
 #include <libregex_ir/detail/pair.cuh>
 #include <libregex_ir/regex_ir.hpp>
+#include <strings/experimental/regex_jit/execution.hpp>
 #include <strings/experimental/regex_jit/kernel_ir.hpp>
 
 #include <algorithm>
@@ -45,12 +46,11 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <type_traits>
 #include <utility>
 #include <vector>
 
-namespace cudf::experimental {
+namespace cudf::strings::detail::regex_jit {
 
 struct retained_kernel {
   kernel value;
@@ -77,7 +77,7 @@ constexpr std::size_t kernel_slot(kernel_role role, bool offset64, bool output_o
          static_cast<std::size_t>(output_offset64);
 }
 
-struct regex_jit_program::regex_jit_program_impl {
+struct execution_spec::compiled_spec {
   struct kernel_recipe {
     std::string wrapper;
     std::string name;
@@ -97,59 +97,56 @@ struct regex_jit_program::regex_jit_program_impl {
   std::optional<std::string> split_literal;
 };
 
-struct regex_jit_program_accessor {
-  static retained_kernel const& kernel(regex_jit_program const& prog,
+struct execution_spec_accessor {
+  static retained_kernel const& kernel(execution_spec const& prog,
                                        kernel_role role,
                                        bool offset64,
                                        bool output_offset64 = false);
 
-  static retained_kernel const& cache_size_kernel(regex_jit_program const& prog, bool offset64)
+  static retained_kernel const& cache_size_kernel(execution_spec const& prog, bool offset64)
   {
     return kernel(prog, kernel_role::CACHE_SIZE, offset64);
   }
 
-  static retained_kernel const& cache_emit_kernel(regex_jit_program const& prog,
+  static retained_kernel const& cache_emit_kernel(execution_spec const& prog,
                                                   bool offset64,
                                                   bool output_offset64 = false)
   {
     return kernel(prog, kernel_role::CACHE_EMIT, offset64, output_offset64);
   }
 
-  static retained_kernel const& sample_kernel(regex_jit_program const& prog, bool offset64)
+  static retained_kernel const& sample_kernel(execution_spec const& prog, bool offset64)
   {
     return kernel(prog, kernel_role::SAMPLE, offset64);
   }
 
-  static bool has_warp_literal(regex_jit_program const& prog)
+  static bool has_warp_literal(execution_spec const& prog)
   {
     return prog._impl->recipes[kernel_slot(kernel_role::WARP_LITERAL, false)].has_value();
   }
 
-  static regex_ir::executor_kind executor(regex_jit_program const& prog)
+  static regex_ir::executor_kind executor(execution_spec const& prog)
   {
     return prog._impl->executor;
   }
 
-  static size_type cache_values(regex_jit_program const& prog) { return prog._impl->cache_values; }
+  static size_type cache_values(execution_spec const& prog) { return prog._impl->cache_values; }
 
-  static std::optional<std::string> const& split_literal(regex_jit_program const& prog)
+  static std::optional<std::string> const& split_literal(execution_spec const& prog)
   {
     return prog._impl->split_literal;
   }
 
-  static bool uses_character_flags(regex_jit_program const& prog)
+  static bool uses_character_flags(execution_spec const& prog)
   {
     return prog._impl->uses_character_flags;
   }
 
-  static bool has_span_cache(regex_jit_program const& prog) { return prog._impl->cache_values > 0; }
+  static bool has_span_cache(execution_spec const& prog) { return prog._impl->cache_values > 0; }
 
-  static regex_jit_program_options const& options(regex_jit_program const& prog)
-  {
-    return prog._options;
-  }
+  static execution_options const& options(execution_spec const& prog) { return prog.options; }
 
-  static std::optional<std::string> const& validation_error(regex_jit_program const& prog)
+  static std::optional<std::string> const& validation_error(execution_spec const& prog)
   {
     return prog._impl->validation_error;
   }
@@ -289,42 +286,25 @@ regex_ir::compile_options make_compile_options(strings::regex_flags flags)
   return options;
 }
 
-regex_ir::operation_kind internal_operation(regex_jit_program::kind operation)
+regex_ir::operation_kind internal_operation(operation operation)
 {
   switch (operation) {
-    case regex_jit_program::kind::CONTAINS: return regex_ir::operation_kind::CONTAINS;
-    case regex_jit_program::kind::MATCHES: return regex_ir::operation_kind::MATCHES;
-    case regex_jit_program::kind::COUNT: return regex_ir::operation_kind::COUNT;
-    case regex_jit_program::kind::FIND: return regex_ir::operation_kind::FIND;
-    case regex_jit_program::kind::EXTRACT:
-    case regex_jit_program::kind::EXTRACT_SINGLE:
-    case regex_jit_program::kind::EXTRACT_ALL_RECORD:
-    case regex_jit_program::kind::FINDALL:
-    case regex_jit_program::kind::REPLACE:
-    case regex_jit_program::kind::REPLACE_WITH_BACKREFS: return regex_ir::operation_kind::EXTRACT;
-    case regex_jit_program::kind::SPLIT:
-    case regex_jit_program::kind::RSPLIT:
-    case regex_jit_program::kind::SPLIT_RECORD:
-    case regex_jit_program::kind::RSPLIT_RECORD: return regex_ir::operation_kind::SPLIT;
+    case operation::CONTAINS: return regex_ir::operation_kind::CONTAINS;
+    case operation::MATCHES: return regex_ir::operation_kind::MATCHES;
+    case operation::COUNT: return regex_ir::operation_kind::COUNT;
+    case operation::FIND: return regex_ir::operation_kind::FIND;
+    case operation::EXTRACT:
+    case operation::EXTRACT_SINGLE:
+    case operation::EXTRACT_ALL_RECORD:
+    case operation::FINDALL:
+    case operation::REPLACE:
+    case operation::REPLACE_WITH_BACKREFS: return regex_ir::operation_kind::EXTRACT;
+    case operation::SPLIT:
+    case operation::RSPLIT:
+    case operation::SPLIT_RECORD:
+    case operation::RSPLIT_RECORD: return regex_ir::operation_kind::SPLIT;
   }
   CUDF_FAIL("Invalid JIT regex operation");
-}
-
-void expect_operation(regex_jit_program const& prog,
-                      regex_jit_program::kind expected,
-                      std::string_view api)
-{
-  CUDF_EXPECTS(prog.get_kind() == expected,
-               std::format("{} requires a regex_jit_program created for that operation", api));
-}
-
-void expect_split_parameters(regex_jit_program const& prog,
-                             size_type maxsplit,
-                             std::string_view api)
-{
-  CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
-  CUDF_EXPECTS(regex_jit_program_accessor::options(prog).maxsplit == maxsplit,
-               std::format("{} maxsplit does not match the regex_jit_program maxsplit", api));
 }
 
 retained_kernel compile_kernel(std::string const& matcher,
@@ -334,8 +314,8 @@ retained_kernel compile_kernel(std::string const& matcher,
                                std::string wrapper,
                                std::string const& name)
 {
-  auto threads = block_size(operation, executor);
-  auto module  = matcher + detail::regex_jit::make_module(std::move(wrapper), workspace_bytes);
+  auto threads                = block_size(operation, executor);
+  auto module                 = matcher + codegen::make_module(std::move(wrapper), workspace_bytes);
   char const* include_names[] = {"libregex_ir/regex_ir_generated.cuh"};
   char const* headers[]       = {module.c_str()};
   auto fragment               = get_kernel_fragment(
@@ -455,7 +435,7 @@ struct span_cache_plan {
 };
 
 span_cache_plan select_span_cache(input_data const& input,
-                                  regex_jit_program const& prog,
+                                  execution_spec const& prog,
                                   cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
@@ -464,16 +444,14 @@ span_cache_plan select_span_cache(input_data const& input,
   constexpr auto minimum_rows      = size_type{131072};
   constexpr auto maximum_samples   = size_type{2048};
 
-  if (!regex_jit_program_accessor::has_span_cache(prog) || input.rows == 0) { return {}; }
-  auto split_operation = prog.get_kind() == regex_jit_program::kind::SPLIT ||
-                         prog.get_kind() == regex_jit_program::kind::RSPLIT ||
-                         prog.get_kind() == regex_jit_program::kind::SPLIT_RECORD ||
-                         prog.get_kind() == regex_jit_program::kind::RSPLIT_RECORD;
-  auto values          = regex_jit_program_accessor::cache_values(prog);
+  if (!execution_spec_accessor::has_span_cache(prog) || input.rows == 0) { return {}; }
+  auto split_operation = prog.op == operation::SPLIT || prog.op == operation::RSPLIT ||
+                         prog.op == operation::SPLIT_RECORD || prog.op == operation::RSPLIT_RECORD;
+  auto values          = execution_spec_accessor::cache_values(prog);
   auto bytes_per_match = static_cast<std::size_t>(values) * sizeof(std::int64_t);
   if (bytes_per_match == 0) { return {}; }
-  auto const replacement = prog.get_kind() == regex_jit_program::kind::REPLACE ||
-                           prog.get_kind() == regex_jit_program::kind::REPLACE_WITH_BACKREFS;
+  auto const replacement =
+    prog.op == operation::REPLACE || prog.op == operation::REPLACE_WITH_BACKREFS;
   auto const metadata_bytes = static_cast<std::size_t>(input.rows) *
                               (sizeof(std::uint8_t) + (replacement ? sizeof(size_type) : 0));
   if (metadata_bytes >= max_scratch_bytes) { return {}; }
@@ -490,14 +468,14 @@ span_cache_plan select_span_cache(input_data const& input,
     }
     return span_cache_plan{capacity, shift, static_cast<size_type>(rows)};
   };
-  auto policy = regex_jit_program_accessor::options(prog).span_cache_policy;
-  if (policy == regex_jit_span_cache_policy::OFF) { return {}; }
-  if (policy == regex_jit_span_cache_policy::FORCE) { return make_pool(max_capacity); }
+  auto policy = execution_spec_accessor::options(prog).span_cache_policy;
+  if (policy == span_cache_policy::OFF) { return {}; }
+  if (policy == span_cache_policy::FORCE) { return make_pool(max_capacity); }
   auto capacity = max_capacity;
   if (input.rows < minimum_rows) { return {}; }
 
   auto executor_weight =
-    span_cache_weight(regex_jit_program_accessor::executor(prog), split_operation);
+    span_cache_weight(execution_spec_accessor::executor(prog), split_operation);
   if (executor_weight == 0) { return {}; }
   auto known_average_bytes = static_cast<double>(input.chars_bytes) / input.rows;
   if (known_average_bytes * executor_weight < 384.0) { return {}; }
@@ -506,7 +484,7 @@ span_cache_plan select_span_cache(input_data const& input,
   rmm::device_uvector<std::uint64_t> statistics(5, stream, mr);
   CUDF_CUDA_TRY(
     cudaMemsetAsync(statistics.data(), 0, statistics.size() * sizeof(std::uint64_t), stream.get()));
-  auto& prepared  = regex_jit_program_accessor::sample_kernel(prog, input.offset64);
+  auto& prepared  = execution_spec_accessor::sample_kernel(prog, input.offset64);
   auto chars      = const_cast<char*>(input.chars);
   auto offsets    = const_cast<void*>(input.offsets);
   auto validity   = const_cast<bitmask_type*>(input.validity);
@@ -642,7 +620,7 @@ struct cached_split_writer {
 namespace detail {
 
 std::unique_ptr<column> fixed_result(strings_column_view const& input,
-                                     regex_jit_program const& prog,
+                                     execution_spec const& prog,
                                      data_type output_type,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
@@ -658,32 +636,31 @@ std::unique_ptr<column> fixed_result(strings_column_view const& input,
   auto data          = get_input_data(input, stream);
   auto non_null_rows = input.size() - input.null_count();
   auto utf8_literal =
-    regex_jit_program_accessor::executor(prog) == regex_ir::executor_kind::PACKED_UTF8_LITERAL;
+    execution_spec_accessor::executor(prog) == regex_ir::executor_kind::PACKED_UTF8_LITERAL;
   auto average_bytes       = non_null_rows > 0 ? data.chars_bytes / non_null_rows : 0;
   auto power_of_two_stride = average_bytes >= 128 && (average_bytes & (average_bytes - 1)) == 0;
   // Power-of-two row strides give the warp literal reader naturally coalesced candidate rounds.
   auto warp_parallel =
-    regex_jit_program_accessor::has_warp_literal(prog) && non_null_rows > 0 &&
+    execution_spec_accessor::has_warp_literal(prog) && non_null_rows > 0 &&
     (utf8_literal ? average_bytes > 191 || power_of_two_stride : average_bytes > 64);
   if (warp_parallel) {
     auto& prepared =
-      regex_jit_program_accessor::kernel(prog, kernel_role::WARP_LITERAL, data.offset64);
+      execution_spec_accessor::kernel(prog, kernel_role::WARP_LITERAL, data.offset64);
     launch_warp_per_row(prepared, data, stream, result->mutable_view().head<void>());
   } else {
-    auto& prepared = regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
+    auto& prepared = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
     // The scalar UTF-8 contains loop is latency-bound, while the find loop needs occupancy to
     // cover a complete scan. Unicode table lookups benefit from smaller blocks than other matchers.
-    auto threads =
-      (utf8_literal && prog.get_kind() == regex_jit_program::kind::CONTAINS) || average_bytes <= 64
-        ? std::ranges::min(prepared.threads, 256U)
-        : prepared.threads;
+    auto threads = (utf8_literal && prog.op == operation::CONTAINS) || average_bytes <= 64
+                     ? std::ranges::min(prepared.threads, 256U)
+                     : prepared.threads;
     // Small batches need enough blocks to spread across the device, including short rows.
     constexpr auto small_batch_rows = size_type{65536};
     if (data.rows <= small_batch_rows) { threads = std::ranges::min(threads, std::uint32_t{256}); }
-    auto uses_character_flags = regex_jit_program_accessor::uses_character_flags(prog);
-    if (uses_character_flags && prog.get_kind() == regex_jit_program::kind::FIND) {
+    auto uses_character_flags = execution_spec_accessor::uses_character_flags(prog);
+    if (uses_character_flags && prog.op == operation::FIND) {
       threads = std::ranges::min(threads, 256U);
-    } else if (uses_character_flags && prog.get_kind() == regex_jit_program::kind::COUNT) {
+    } else if (uses_character_flags && prog.op == operation::COUNT) {
       threads = std::ranges::min(threads, 512U);
     }
     if (uses_character_flags) {
@@ -716,7 +693,7 @@ std::unique_ptr<column> make_strings(rmm::device_uvector<pair_t> const& pairs,
 }
 
 std::unique_ptr<table> extract_impl(strings_column_view const& input,
-                                    regex_jit_program const& prog,
+                                    execution_spec const& prog,
                                     cuda::stream_ref stream,
                                     cudf::memory_resources mr)
 {
@@ -735,12 +712,12 @@ std::unique_ptr<table> extract_impl(strings_column_view const& input,
   auto pair_count = static_cast<std::size_t>(input.size()) * static_cast<std::size_t>(groups);
   rmm::device_uvector<pair_t> pairs(pair_count, stream, mr.get_temporary_mr());
   auto data      = get_input_data(input, stream);
-  auto& prepared = regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
+  auto& prepared = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
   auto threads   = prepared.threads;
-  if (regex_jit_program_accessor::executor(prog) == regex_ir::executor_kind::ITERATIVE_THOMPSON &&
+  if (execution_spec_accessor::executor(prog) == regex_ir::executor_kind::ITERATIVE_THOMPSON &&
       data.chars_bytes / data.rows <= 256) {
     threads = 128;
-  } else if (regex_jit_program_accessor::executor(prog) ==
+  } else if (execution_spec_accessor::executor(prog) ==
                regex_ir::executor_kind::TAGGED_TABLE_DETERMINISTIC &&
              data.rows <= 131072 && data.chars_bytes / data.rows <= 256) {
     // Spread short-row capture batches across more multiprocessors rather than
@@ -759,7 +736,7 @@ std::unique_ptr<table> extract_impl(strings_column_view const& input,
 }
 
 std::unique_ptr<column> extract_single_impl(strings_column_view const& input,
-                                            regex_jit_program const& prog,
+                                            execution_spec const& prog,
                                             cuda::stream_ref stream,
                                             cudf::memory_resources mr)
 {
@@ -769,19 +746,19 @@ std::unique_ptr<column> extract_single_impl(strings_column_view const& input,
 
   rmm::device_uvector<pair_t> pairs(input.size(), stream, mr.get_temporary_mr());
   auto data      = get_input_data(input, stream);
-  auto& prepared = regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
+  auto& prepared = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
   launch(prepared, data, stream, mr.get_temporary_mr(), pairs.data());
   return make_strings(pairs, stream, mr);
 }
 
 std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
-                                       regex_jit_program const& prog,
+                                       execution_spec const& prog,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
   auto capture_count = prog.groups_count();
-  auto findall       = prog.get_kind() == regex_jit_program::kind::FINDALL;
-  auto groups        = prog.capture() == strings::capture_groups::EXTRACT ? capture_count : 0;
+  auto findall       = prog.op == operation::FINDALL;
+  auto groups        = prog.captures == strings::capture_groups::EXTRACT ? capture_count : 0;
   if (findall) {
     CUDF_EXPECTS(groups <= 1, "findall does not support more than 1 capture group");
   } else {
@@ -804,13 +781,13 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
   std::optional<rmm::device_uvector<std::int64_t>> cache;
   std::optional<rmm::device_uvector<std::uint8_t>> overflow;
   if (cache_plan) {
-    auto values = regex_jit_program_accessor::cache_values(prog);
+    auto values = execution_spec_accessor::cache_values(prog);
     cache.emplace(static_cast<std::size_t>(cache_plan.rows) * cache_plan.capacity * values,
                   stream,
                   mr.get_temporary_mr());
     overflow.emplace(input.size(), stream, mr.get_temporary_mr());
     CUDF_CUDA_TRY(cudaMemsetAsync(overflow->data(), 0, overflow->size(), stream.get()));
-    auto& size_kernel = regex_jit_program_accessor::cache_size_kernel(prog, data.offset64);
+    auto& size_kernel = execution_spec_accessor::cache_size_kernel(prog, data.offset64);
     launch(size_kernel,
            data,
            stream,
@@ -822,8 +799,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
            overflow->data(),
            cache_plan.shift);
   } else {
-    auto& size_kernel =
-      regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
+    auto& size_kernel = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
     launch(size_kernel,
            data,
            stream,
@@ -852,7 +828,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
             pairs.data(),
             cache_plan.capacity,
             cache_plan.shift,
-            regex_jit_program_accessor::cache_values(prog),
+            execution_spec_accessor::cache_values(prog),
             groups,
             findall});
       };
@@ -861,7 +837,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
       } else {
         write_cached(static_cast<std::int32_t const*>(data.offsets));
       }
-      auto& emit_kernel = regex_jit_program_accessor::cache_emit_kernel(prog, data.offset64);
+      auto& emit_kernel = execution_spec_accessor::cache_emit_kernel(prog, data.offset64);
       launch(emit_kernel,
              data,
              stream,
@@ -870,8 +846,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
              offsets->view().data<size_type>(),
              overflow->data());
     } else {
-      auto& emit_kernel =
-        regex_jit_program_accessor::kernel(prog, kernel_role::EMIT, data.offset64);
+      auto& emit_kernel = execution_spec_accessor::kernel(prog, kernel_role::EMIT, data.offset64);
       launch(emit_kernel,
              data,
              stream,
@@ -894,7 +869,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
     input.size(), std::move(offsets), std::move(strings_output), null_count, std::move(null_mask));
 }
 
-using replacement_piece = detail::regex_jit::replacement_piece;
+using replacement_piece = codegen::replacement_piece;
 
 std::vector<replacement_piece> literal_replacement(std::string_view replacement)
 {
@@ -969,12 +944,12 @@ std::vector<replacement_piece> parse_backref_replacement(std::string_view replac
 }
 
 std::unique_ptr<column> replace_impl(strings_column_view const& input,
-                                     regex_jit_program const& prog,
+                                     execution_spec const& prog,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
 {
   if (input.is_empty()) { return make_empty_column(type_id::STRING); }
-  if (prog.pattern().empty()) {
+  if (prog.pattern.empty()) {
     return std::make_unique<column>(input.parent(), stream, mr.get_output_mr());
   }
   auto sizes         = make_numeric_column(data_type{type_id::INT32},
@@ -984,7 +959,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
                                    mr.get_temporary_mr());
   auto data          = get_input_data(input, stream);
   auto average_bytes = data.chars_bytes / data.rows;
-  auto executor      = regex_jit_program_accessor::executor(prog);
+  auto executor      = execution_spec_accessor::executor(prog);
   auto literal       = executor == regex_ir::executor_kind::SINGLE_BYTE_LITERAL ||
                  executor == regex_ir::executor_kind::PACKED_ASCII_LITERAL ||
                  executor == regex_ir::executor_kind::PACKED_UTF8_LITERAL;
@@ -1005,14 +980,14 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
   std::optional<rmm::device_uvector<size_type>> match_counts;
   cudf::detail::device_scalar<std::int32_t> size_overflow(0, stream, mr.get_temporary_mr());
   if (cache_plan) {
-    auto values = regex_jit_program_accessor::cache_values(prog);
+    auto values = execution_spec_accessor::cache_values(prog);
     cache.emplace(static_cast<std::size_t>(cache_plan.rows) * cache_plan.capacity * values,
                   stream,
                   mr.get_temporary_mr());
     overflow.emplace(input.size(), stream, mr.get_temporary_mr());
     match_counts.emplace(input.size(), stream, mr.get_temporary_mr());
     CUDF_CUDA_TRY(cudaMemsetAsync(overflow->data(), 0, overflow->size(), stream.get()));
-    auto& size_kernel = regex_jit_program_accessor::cache_size_kernel(prog, data.offset64);
+    auto& size_kernel = execution_spec_accessor::cache_size_kernel(prog, data.offset64);
     launch_replace(size_kernel,
                    sizes->mutable_view().head<void>(),
                    cache->data(),
@@ -1022,8 +997,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
                    match_counts->data(),
                    size_overflow.data());
   } else {
-    auto& size_kernel =
-      regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
+    auto& size_kernel = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
     launch_replace(size_kernel, sizes->mutable_view().head<void>(), size_overflow.data());
   }
   CUDF_EXPECTS(size_overflow.value(stream) == 0,
@@ -1036,7 +1010,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
     auto output_offset64 = offsets->type().id() == type_id::INT64;
     if (cache_plan) {
       auto& emit_kernel =
-        regex_jit_program_accessor::cache_emit_kernel(prog, data.offset64, output_offset64);
+        execution_spec_accessor::cache_emit_kernel(prog, data.offset64, output_offset64);
       launch_replace(emit_kernel,
                      chars.data(),
                      offsets->view().head<void>(),
@@ -1047,7 +1021,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
                      match_counts->data());
     } else {
       auto& emit_kernel =
-        regex_jit_program_accessor::kernel(prog, kernel_role::EMIT, data.offset64, output_offset64);
+        execution_spec_accessor::kernel(prog, kernel_role::EMIT, data.offset64, output_offset64);
       launch_replace(emit_kernel, chars.data(), offsets->view().head<void>());
     }
   }
@@ -1079,15 +1053,14 @@ struct split_pair_reader {
 };
 
 split_result generate_split_pairs(strings_column_view const& input,
-                                  regex_jit_program const& prog,
+                                  execution_spec const& prog,
                                   bool offsets_are_output,
                                   cuda::stream_ref stream,
                                   cudf::memory_resources mr)
 {
-  CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
-  auto reverse = prog.get_kind() == regex_jit_program::kind::RSPLIT ||
-                 prog.get_kind() == regex_jit_program::kind::RSPLIT_RECORD;
-  auto maxsplit = regex_jit_program_accessor::options(prog).maxsplit;
+  CUDF_EXPECTS(!prog.pattern.empty(), "Parameter pattern must not be empty");
+  auto reverse  = prog.op == operation::RSPLIT || prog.op == operation::RSPLIT_RECORD;
+  auto maxsplit = execution_spec_accessor::options(prog).maxsplit;
   auto reverse_limited =
     reverse && maxsplit > 0 && maxsplit < std::numeric_limits<size_type>::max();
 
@@ -1108,7 +1081,7 @@ split_result generate_split_pairs(strings_column_view const& input,
     CUDF_CUDA_TRY(cudaMemsetAsync(overflow->data(), 0, overflow->size(), stream.get()));
     auto const role =
       cache_plan.shift == 0 ? kernel_role::CACHE_SIZE : kernel_role::CACHE_SIZE_STRIDED;
-    auto& size_kernel = regex_jit_program_accessor::kernel(prog, role, data.offset64);
+    auto& size_kernel = execution_spec_accessor::kernel(prog, role, data.offset64);
     launch(size_kernel,
            data,
            stream,
@@ -1119,8 +1092,7 @@ split_result generate_split_pairs(strings_column_view const& input,
            overflow->data(),
            cache_plan.shift);
   } else {
-    auto& size_kernel =
-      regex_jit_program_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
+    auto& size_kernel = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
     launch(size_kernel, data, stream, mr.get_temporary_mr(), counts->mutable_view().head<void>());
   }
 
@@ -1184,7 +1156,7 @@ split_result generate_split_pairs(strings_column_view const& input,
       } else {
         write_cached(static_cast<std::int32_t const*>(data.offsets));
       }
-      auto& emit_kernel = regex_jit_program_accessor::cache_emit_kernel(prog, data.offset64);
+      auto& emit_kernel = execution_spec_accessor::cache_emit_kernel(prog, data.offset64);
       launch(emit_kernel,
              data,
              stream,
@@ -1195,8 +1167,7 @@ split_result generate_split_pairs(strings_column_view const& input,
              spans.data(),
              overflow->data());
     } else {
-      auto& emit_kernel =
-        regex_jit_program_accessor::kernel(prog, kernel_role::EMIT, data.offset64);
+      auto& emit_kernel = execution_spec_accessor::kernel(prog, kernel_role::EMIT, data.offset64);
       launch(emit_kernel,
              data,
              stream,
@@ -1211,15 +1182,15 @@ split_result generate_split_pairs(strings_column_view const& input,
 }
 
 std::unique_ptr<column> split_record_impl(strings_column_view const& input,
-                                          regex_jit_program const& prog,
+                                          execution_spec const& prog,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr)
 {
-  CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
-  if (auto const& literal = regex_jit_program_accessor::split_literal(prog); literal) {
+  CUDF_EXPECTS(!prog.pattern.empty(), "Parameter pattern must not be empty");
+  if (auto const& literal = execution_spec_accessor::split_literal(prog); literal) {
     auto const delimiter = string_scalar(*literal, true, stream, mr.get_temporary_mr());
-    auto const limit     = regex_jit_program_accessor::options(prog).maxsplit;
-    return prog.get_kind() == regex_jit_program::kind::RSPLIT_RECORD
+    auto const limit     = execution_spec_accessor::options(prog).maxsplit;
+    return prog.op == operation::RSPLIT_RECORD
              ? cudf::strings::detail::rsplit_record(
                  input, delimiter, limit, stream, mr.get_output_mr())
              : cudf::strings::detail::split_record(
@@ -1237,14 +1208,14 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
 }
 
 std::unique_ptr<table> split_table_impl(strings_column_view const& input,
-                                        regex_jit_program const& prog,
+                                        execution_spec const& prog,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
 {
-  if (auto const& literal = regex_jit_program_accessor::split_literal(prog); literal) {
+  if (auto const& literal = execution_spec_accessor::split_literal(prog); literal) {
     auto const delimiter = string_scalar(*literal, true, stream, mr.get_temporary_mr());
-    auto const limit     = regex_jit_program_accessor::options(prog).maxsplit;
-    return prog.get_kind() == regex_jit_program::kind::RSPLIT
+    auto const limit     = execution_spec_accessor::options(prog).maxsplit;
+    return prog.op == operation::RSPLIT
              ? cudf::strings::detail::rsplit(input, delimiter, limit, stream, mr.get_output_mr())
              : cudf::strings::detail::split(input, delimiter, limit, stream, mr.get_output_mr());
   }
@@ -1268,10 +1239,10 @@ std::unique_ptr<table> split_table_impl(strings_column_view const& input,
 }
 }  // namespace detail
 
-retained_kernel const& regex_jit_program_accessor::kernel(regex_jit_program const& prog,
-                                                          kernel_role role,
-                                                          bool offset64,
-                                                          bool output_offset64)
+retained_kernel const& execution_spec_accessor::kernel(execution_spec const& prog,
+                                                       kernel_role role,
+                                                       bool offset64,
+                                                       bool output_offset64)
 {
   auto& impl         = *prog._impl;
   auto const slot    = kernel_slot(role, offset64, output_offset64);
@@ -1291,181 +1262,39 @@ retained_kernel const& regex_jit_program_accessor::kernel(regex_jit_program cons
   return *impl.kernels[slot];
 }
 
-std::unique_ptr<regex_jit_program> regex_jit_program::create(
-  std::string_view pattern,
-  regex_jit_program::kind operation,
-  regex_jit_program_options const& program_options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return std::unique_ptr<regex_jit_program>(
-    new regex_jit_program(pattern, operation, program_options, flags, captures));
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_contains(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::CONTAINS, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_matches(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::MATCHES, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_count(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::COUNT, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_find(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::FIND, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_extract(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::EXTRACT, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_extract_single(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::EXTRACT_SINGLE, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_extract_all_record(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::EXTRACT_ALL_RECORD, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_findall(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::FINDALL, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_replace(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::REPLACE, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_replace_with_backrefs(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::REPLACE_WITH_BACKREFS, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_split(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::SPLIT, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_rsplit(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::RSPLIT, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_split_record(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::SPLIT_RECORD, options, flags, captures);
-}
-
-std::unique_ptr<regex_jit_program> regex_jit_program::create_rsplit_record(
-  std::string_view pattern,
-  regex_jit_program_options const& options,
-  strings::regex_flags flags,
-  strings::capture_groups captures)
-{
-  return create(pattern, regex_jit_program::kind::RSPLIT_RECORD, options, flags, captures);
-}
-
-regex_jit_program::regex_jit_program(std::string_view pattern,
-                                     regex_jit_program::kind operation,
-                                     regex_jit_program_options const& program_options,
-                                     strings::regex_flags flags,
-                                     strings::capture_groups captures)
-  : _pattern{pattern},
-    _kind{operation},
-    _flags{flags},
-    _captures{captures},
-    _options{program_options}
+execution_spec::execution_spec(std::string_view pattern,
+                               operation operation,
+                               execution_options const& program_options,
+                               strings::regex_flags flags,
+                               strings::capture_groups captures)
+  : pattern{pattern}, op{operation}, flags{flags}, captures{captures}, options{program_options}
 {
   try {
     auto compile_pattern           = normalize_pattern(pattern);
     auto compile_options           = make_compile_options(flags);
     compile_options.capture_groups = captures == strings::capture_groups::EXTRACT;
-    if (operation == regex_jit_program::kind::EXTRACT_SINGLE && program_options.group.has_value()) {
+    if (operation == operation::EXTRACT_SINGLE && program_options.group.has_value()) {
       compile_options.extract_capture_group =
         static_cast<std::uint32_t>(*program_options.group + 1);
     }
     auto internal = internal_operation(operation);
-    if (operation == regex_jit_program::kind::FINDALL &&
-        captures == strings::capture_groups::NON_CAPTURE) {
+    if (operation == operation::FINDALL && captures == strings::capture_groups::NON_CAPTURE) {
       internal = regex_ir::operation_kind::FIND_ALL;
     }
-    auto replacement_operation = operation == regex_jit_program::kind::REPLACE ||
-                                 operation == regex_jit_program::kind::REPLACE_WITH_BACKREFS;
-    CUDF_EXPECTS(operation != regex_jit_program::kind::REPLACE_WITH_BACKREFS ||
+    auto replacement_operation =
+      operation == operation::REPLACE || operation == operation::REPLACE_WITH_BACKREFS;
+    CUDF_EXPECTS(operation != operation::REPLACE_WITH_BACKREFS ||
                    !program_options.max_replace_count.has_value(),
                  "max_replace_count is only supported for replace_re programs");
     auto native_replace   = replacement_operation && !program_options.max_replace_count.has_value();
     auto replacement_text = program_options.replacement.value_or("");
-    if (operation == regex_jit_program::kind::REPLACE_WITH_BACKREFS) {
+    if (operation == operation::REPLACE_WITH_BACKREFS) {
       CUDF_EXPECTS(program_options.replacement.has_value(),
-                   "replace_with_backrefs requires a replacement in regex_jit_program_options");
+                   "replace_with_backrefs requires a replacement in execution_options");
     }
     auto replacement      = detail::literal_replacement(replacement_text);
     auto validation_error = std::optional<std::string>{};
-    if (native_replace && operation == regex_jit_program::kind::REPLACE_WITH_BACKREFS) {
+    if (native_replace && operation == operation::REPLACE_WITH_BACKREFS) {
       try {
         replacement = detail::parse_backref_replacement(replacement_text, std::nullopt);
       } catch (cudf::logic_error const& error) {
@@ -1482,10 +1311,10 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
       try {
         return regex_ir::compile(compile_pattern,
                                  regex_ir::operation_kind::REPLACE,
-                                 detail::regex_jit::encode_replacement(replacement),
+                                 codegen::encode_replacement(replacement),
                                  compile_options);
       } catch (std::invalid_argument const& error) {
-        if (operation != regex_jit_program::kind::REPLACE_WITH_BACKREFS) { throw; }
+        if (operation != operation::REPLACE_WITH_BACKREFS) { throw; }
         auto fallback = regex_ir::compile(compile_pattern, internal, std::nullopt, compile_options);
         validation_error = error.what();
         replacement      = detail::literal_replacement("");
@@ -1494,7 +1323,7 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
       }
     }();
     auto capture_count = static_cast<size_type>(compiled.capture_count);
-    if (!native_replace && operation == regex_jit_program::kind::REPLACE_WITH_BACKREFS &&
+    if (!native_replace && operation == operation::REPLACE_WITH_BACKREFS &&
         !validation_error.has_value()) {
       try {
         replacement = detail::parse_backref_replacement(replacement_text, capture_count);
@@ -1507,14 +1336,14 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
     auto exact_literal_bytes = std::move(compiled.exact_literal_bytes);
     auto repeated_builtin    = compiled.repeated_builtin;
     auto matcher             = std::move(compiled.cuda_source);
-    using kernel_recipe      = regex_jit_program_impl::kernel_recipe;
+    using kernel_recipe      = compiled_spec::kernel_recipe;
     auto recipes             = std::array<std::optional<kernel_recipe>, kernel_slot_count>{};
     auto cache_values        = size_type{0};
     auto kernel_operation    = replacement_operation ? regex_ir::operation_kind::REPLACE : internal;
 
-    auto const split_operation = operation == kind::SPLIT || operation == kind::RSPLIT ||
-                                 operation == kind::SPLIT_RECORD ||
-                                 operation == kind::RSPLIT_RECORD;
+    auto const split_operation = operation == operation::SPLIT || operation == operation::RSPLIT ||
+                                 operation == operation::SPLIT_RECORD ||
+                                 operation == operation::RSPLIT_RECORD;
     // This metadata proves a single nonempty literal language from the parsed
     // IR, including escaped, grouped and singleton-class spellings.
     // Retain the packed JIT matcher for multibyte delimiters, whose native
@@ -1530,14 +1359,14 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
     // Regex rsplit keeps the last forward, nonoverlapping matches. Native
     // rsplit searches backwards, which is equivalent only for unbordered
     // delimiters ("aba" on "ababa" distinguishes the two policies).
-    auto const reverse_split = operation == kind::RSPLIT || operation == kind::RSPLIT_RECORD;
+    auto const reverse_split =
+      operation == operation::RSPLIT || operation == operation::RSPLIT_RECORD;
     if (split_literal && reverse_split && has_literal_overlap(*split_literal)) {
       split_literal.reset();
     }
-    auto const allow_span_cache =
-      program_options.span_cache_policy == regex_jit_span_cache_policy::FORCE ||
-      (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO &&
-       span_cache_weight(executor, split_operation) != 0);
+    auto const allow_span_cache = program_options.span_cache_policy == span_cache_policy::FORCE ||
+                                  (program_options.span_cache_policy == span_cache_policy::AUTO &&
+                                   span_cache_weight(executor, split_operation) != 0);
 
     std::array const offset_widths{false, true};
     auto add_pass = [&](kernel_role role, auto&& make_wrapper, std::string const& name) {
@@ -1555,21 +1384,20 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
         }
       };
     switch (operation) {
-      case regex_jit_program::kind::CONTAINS:
-      case regex_jit_program::kind::MATCHES:
-      case regex_jit_program::kind::COUNT:
-      case regex_jit_program::kind::FIND:
+      case operation::CONTAINS:
+      case operation::MATCHES:
+      case operation::COUNT:
+      case operation::FIND:
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
-            return detail::regex_jit::make_fixed_kernel(
-              offset64, internal, repeated_builtin, KERNEL_ENTRY);
+            return codegen::make_fixed_kernel(offset64, internal, repeated_builtin, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.fixed");
-        if (operation == regex_jit_program::kind::CONTAINS) {
+        if (operation == operation::CONTAINS) {
           if (exact_literal_bytes.has_value()) {
             for (auto offset64 : offset_widths) {
-              auto recipe = kernel_recipe{detail::regex_jit::make_warp_literal_contains_kernel(
+              auto recipe = kernel_recipe{codegen::make_warp_literal_contains_kernel(
                                             offset64, *exact_literal_bytes, KERNEL_ENTRY),
                                           "cudf.experimental.regex.warp_literal_contains"};
               recipes[kernel_slot(kernel_role::WARP_LITERAL, offset64)] = std::move(recipe);
@@ -1577,44 +1405,44 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
           }
         }
         break;
-      case regex_jit_program::kind::EXTRACT:
+      case operation::EXTRACT:
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
-            return detail::regex_jit::make_capture_kernel(
+            return codegen::make_capture_kernel(
               offset64, (capture_count + 1) * 2, 0, capture_count, true, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.extract");
         break;
-      case regex_jit_program::kind::EXTRACT_SINGLE: {
+      case operation::EXTRACT_SINGLE: {
         CUDF_EXPECTS(program_options.group.has_value(),
-                     "extract_single requires a group in regex_jit_program_options");
+                     "extract_single requires a group in execution_options");
         auto group = *program_options.group;
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
-            return detail::regex_jit::make_capture_kernel(
+            return codegen::make_capture_kernel(
               offset64, (capture_count + 1) * 2, group, 1, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.extract_single");
         break;
       }
-      case regex_jit_program::kind::EXTRACT_ALL_RECORD:
-      case regex_jit_program::kind::FINDALL: {
-        auto findall = operation == regex_jit_program::kind::FINDALL;
+      case operation::EXTRACT_ALL_RECORD:
+      case operation::FINDALL: {
+        auto findall = operation == operation::FINDALL;
         auto groups  = captures == strings::capture_groups::EXTRACT ? capture_count : 0;
         auto slots   = (capture_count + 1) * 2;
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
-            return detail::regex_jit::make_enumeration_size_kernel(
+            return codegen::make_enumeration_size_kernel(
               offset64, slots, findall ? 1 : groups, !findall, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.enumerate_size");
         add_pass(
           kernel_role::EMIT,
           [&](bool offset64) {
-            return detail::regex_jit::make_enumeration_emit_kernel(
+            return codegen::make_enumeration_emit_kernel(
               offset64, slots, groups, findall, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.enumerate_emit");
@@ -1622,37 +1450,35 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
           cache_values = slots;
           for (auto offset64 : offset_widths) {
             recipes[kernel_slot(kernel_role::CACHE_SIZE, offset64)] =
-              kernel_recipe{detail::regex_jit::make_enumeration_size_kernel(
+              kernel_recipe{codegen::make_enumeration_size_kernel(
                               offset64, slots, findall ? 1 : groups, !findall, true, KERNEL_ENTRY),
                             "cudf.experimental.regex.enumerate_cache_size"};
             recipes[kernel_slot(kernel_role::CACHE_EMIT, offset64)] =
-              kernel_recipe{detail::regex_jit::make_enumeration_emit_kernel(
+              kernel_recipe{codegen::make_enumeration_emit_kernel(
                               offset64, slots, groups, findall, true, KERNEL_ENTRY),
                             "cudf.experimental.regex.enumerate_overflow_emit"};
-            if (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO) {
-              recipes[kernel_slot(kernel_role::SAMPLE, offset64)] =
-                kernel_recipe{detail::regex_jit::make_span_cache_sample_kernel(
-                                offset64, false, slots, -1, KERNEL_ENTRY),
-                              "cudf.experimental.regex.enumerate_sample"};
+            if (program_options.span_cache_policy == span_cache_policy::AUTO) {
+              recipes[kernel_slot(kernel_role::SAMPLE, offset64)] = kernel_recipe{
+                codegen::make_span_cache_sample_kernel(offset64, false, slots, -1, KERNEL_ENTRY),
+                "cudf.experimental.regex.enumerate_sample"};
             }
           }
         }
         break;
       }
-      case regex_jit_program::kind::REPLACE:
-      case regex_jit_program::kind::REPLACE_WITH_BACKREFS: {
+      case operation::REPLACE:
+      case operation::REPLACE_WITH_BACKREFS: {
         if (native_replace) {
           add_pass(
             kernel_role::PRIMARY,
             [&](bool offset64) {
-              return detail::regex_jit::make_replace_kernel(offset64, false, false, KERNEL_ENTRY);
+              return codegen::make_replace_kernel(offset64, false, false, KERNEL_ENTRY);
             },
             "cudf.experimental.regex.replace_size");
           add_output_offset_pass(
             kernel_role::EMIT,
             [&](bool offset64, bool output_offset64) {
-              return detail::regex_jit::make_replace_kernel(
-                offset64, true, output_offset64, KERNEL_ENTRY);
+              return codegen::make_replace_kernel(offset64, true, output_offset64, KERNEL_ENTRY);
             },
             "cudf.experimental.regex.replace_emit");
           break;
@@ -1666,14 +1492,14 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
-            return detail::regex_jit::make_limited_replace_kernel(
+            return codegen::make_limited_replace_kernel(
               offset64, false, false, false, replacement, slots, limit, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.replace_size");
         add_output_offset_pass(
           kernel_role::EMIT,
           [&](bool offset64, bool output_offset64) {
-            return detail::regex_jit::make_limited_replace_kernel(
+            return codegen::make_limited_replace_kernel(
               offset64, true, output_offset64, false, replacement, slots, limit, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.replace_emit");
@@ -1681,19 +1507,18 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
           cache_values = slots;
           for (auto offset64 : offset_widths) {
             recipes[kernel_slot(kernel_role::CACHE_SIZE, offset64)] = kernel_recipe{
-              detail::regex_jit::make_limited_replace_kernel(
+              codegen::make_limited_replace_kernel(
                 offset64, false, false, true, replacement, slots, limit, KERNEL_ENTRY),
               "cudf.experimental.regex.replace_cache_size"};
-            if (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO) {
-              recipes[kernel_slot(kernel_role::SAMPLE, offset64)] =
-                kernel_recipe{detail::regex_jit::make_span_cache_sample_kernel(
-                                offset64, false, slots, limit, KERNEL_ENTRY),
-                              "cudf.experimental.regex.replace_sample"};
+            if (program_options.span_cache_policy == span_cache_policy::AUTO) {
+              recipes[kernel_slot(kernel_role::SAMPLE, offset64)] = kernel_recipe{
+                codegen::make_span_cache_sample_kernel(offset64, false, slots, limit, KERNEL_ENTRY),
+                "cudf.experimental.regex.replace_sample"};
             }
             for (auto output_offset64 : offset_widths) {
               recipes[kernel_slot(kernel_role::CACHE_EMIT, offset64, output_offset64)] =
                 kernel_recipe{
-                  detail::regex_jit::make_limited_replace_kernel(
+                  codegen::make_limited_replace_kernel(
                     offset64, true, output_offset64, true, replacement, slots, limit, KERNEL_ENTRY),
                   "cudf.experimental.regex.replace_cache_emit"};
             }
@@ -1701,24 +1526,23 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
         }
         break;
       }
-      case regex_jit_program::kind::SPLIT:
-      case regex_jit_program::kind::RSPLIT:
-      case regex_jit_program::kind::SPLIT_RECORD:
-      case regex_jit_program::kind::RSPLIT_RECORD: {
+      case operation::SPLIT:
+      case operation::RSPLIT:
+      case operation::SPLIT_RECORD:
+      case operation::RSPLIT_RECORD: {
         if (split_literal) { break; }
-        auto reverse = operation == regex_jit_program::kind::RSPLIT ||
-                       operation == regex_jit_program::kind::RSPLIT_RECORD;
+        auto reverse = operation == operation::RSPLIT || operation == operation::RSPLIT_RECORD;
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
-            return detail::regex_jit::make_split_size_kernel(
+            return codegen::make_split_size_kernel(
               offset64, reverse ? -1 : program_options.maxsplit, false, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.split_size");
         add_pass(
           kernel_role::EMIT,
           [&](bool offset64) {
-            return detail::regex_jit::make_split_emit_kernel(
+            return codegen::make_split_emit_kernel(
               offset64, reverse, program_options.maxsplit, false, KERNEL_ENTRY);
           },
           "cudf.experimental.regex.split_emit");
@@ -1726,20 +1550,20 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
           cache_values = 2;
           for (auto offset64 : offset_widths) {
             recipes[kernel_slot(kernel_role::CACHE_SIZE, offset64)] = kernel_recipe{
-              detail::regex_jit::make_split_size_kernel(
+              codegen::make_split_size_kernel(
                 offset64, reverse ? -1 : program_options.maxsplit, true, false, KERNEL_ENTRY),
               "cudf.experimental.regex.split_cache_size"};
             recipes[kernel_slot(kernel_role::CACHE_SIZE_STRIDED, offset64)] = kernel_recipe{
-              detail::regex_jit::make_split_size_kernel(
+              codegen::make_split_size_kernel(
                 offset64, reverse ? -1 : program_options.maxsplit, true, true, KERNEL_ENTRY),
               "cudf.experimental.regex.split_cache_size_strided"};
             recipes[kernel_slot(kernel_role::CACHE_EMIT, offset64)] =
-              kernel_recipe{detail::regex_jit::make_split_emit_kernel(
+              kernel_recipe{codegen::make_split_emit_kernel(
                               offset64, reverse, program_options.maxsplit, true, KERNEL_ENTRY),
                             "cudf.experimental.regex.split_overflow_emit"};
-            if (program_options.span_cache_policy == regex_jit_span_cache_policy::AUTO) {
+            if (program_options.span_cache_policy == span_cache_policy::AUTO) {
               recipes[kernel_slot(kernel_role::SAMPLE, offset64)] = kernel_recipe{
-                detail::regex_jit::make_span_cache_sample_kernel(
+                codegen::make_span_cache_sample_kernel(
                   offset64, true, 2, reverse ? -1 : program_options.maxsplit, KERNEL_ENTRY),
                 "cudf.experimental.regex.split_sample"};
             }
@@ -1748,7 +1572,7 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
         break;
       }
     }
-    _impl                       = std::make_unique<regex_jit_program_impl>();
+    _impl                       = std::make_unique<compiled_spec>();
     _impl->capture_count        = capture_count;
     _impl->matcher              = std::move(matcher);
     _impl->operation            = kernel_operation;
@@ -1759,208 +1583,74 @@ regex_jit_program::regex_jit_program(std::string_view pattern,
     _impl->uses_character_flags = repeated_builtin.has_value();
     _impl->validation_error     = std::move(validation_error);
     _impl->split_literal        = std::move(split_literal);
-    if (program_options.eager_compile) {
-      for (std::size_t role = 0; role < static_cast<std::size_t>(kernel_role::COUNT); ++role) {
-        for (auto offset64 : offset_widths) {
-          for (auto output_offset64 : offset_widths) {
-            auto const selected_role = static_cast<kernel_role>(role);
-            if (_impl->recipes[kernel_slot(selected_role, offset64, output_offset64)]) {
-              static_cast<void>(regex_jit_program_accessor::kernel(
-                *this, selected_role, offset64, output_offset64));
-            }
-          }
-        }
-      }
-    }
   } catch (std::invalid_argument const& error) {
     CUDF_FAIL(error.what());
   }
 }
 
-regex_jit_program::~regex_jit_program()                                       = default;
-regex_jit_program::regex_jit_program(regex_jit_program&& other) noexcept      = default;
-regex_jit_program& regex_jit_program::operator=(regex_jit_program&&) noexcept = default;
+execution_spec::~execution_spec() = default;
+size_type execution_spec::groups_count() const { return _impl->capture_count; }
 
-std::string regex_jit_program::pattern() const { return _pattern; }
-
-strings::regex_flags regex_jit_program::flags() const { return _flags; }
-
-strings::capture_groups regex_jit_program::capture() const { return _captures; }
-
-regex_jit_program::kind regex_jit_program::get_kind() const { return _kind; }
-
-size_type regex_jit_program::groups_count() const { return _impl->capture_count; }
-
-std::unique_ptr<column> contains_re(strings_column_view const& input,
-                                    regex_jit_program const& prog,
-                                    cuda::stream_ref stream,
-                                    cudf::memory_resources mr)
+execution_handle get_spec(std::string_view pattern,
+                          operation op,
+                          execution_options const& options,
+                          regex_flags flags,
+                          capture_groups captures)
 {
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::CONTAINS, "contains_re");
-  return detail::fixed_result(input, prog, data_type{type_id::BOOL8}, stream, mr);
+  auto result = std::make_shared<execution_spec>(pattern, op, options, flags, captures);
+  if (options.eager_compile) {
+    for (std::size_t slot = 0; slot < kernel_slot_count; ++slot) {
+      if (result->_impl->recipes[slot]) {
+        static_cast<void>(execution_spec_accessor::kernel(
+          *result, static_cast<kernel_role>(slot / 4), (slot & 2) != 0, (slot & 1) != 0));
+      }
+    }
+  }
+  return result;
 }
 
-std::unique_ptr<column> matches_re(strings_column_view const& input,
-                                   regex_jit_program const& prog,
-                                   cuda::stream_ref stream,
-                                   cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::MATCHES, "matches_re");
-  return detail::fixed_result(input, prog, data_type{type_id::BOOL8}, stream, mr);
-}
-
-std::unique_ptr<column> count_re(strings_column_view const& input,
-                                 regex_jit_program const& prog,
-                                 cuda::stream_ref stream,
-                                 cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::COUNT, "count_re");
-  return detail::fixed_result(input, prog, data_type{type_id::INT32}, stream, mr);
-}
-
-std::unique_ptr<column> find_re(strings_column_view const& input,
-                                regex_jit_program const& prog,
-                                cuda::stream_ref stream,
-                                cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::FIND, "find_re");
-  return detail::fixed_result(input, prog, data_type{type_id::INT32}, stream, mr);
-}
-
-std::unique_ptr<table> extract(strings_column_view const& input,
-                               regex_jit_program const& prog,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::EXTRACT, "extract");
-  return detail::extract_impl(input, prog, stream, mr);
-}
-
-std::unique_ptr<column> extract_single(strings_column_view const& input,
-                                       regex_jit_program const& prog,
-                                       size_type group,
+std::unique_ptr<column> execute_column(strings_column_view const& input,
+                                       execution_spec const& spec,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::EXTRACT_SINGLE, "extract_single");
-  auto& options = regex_jit_program_accessor::options(prog);
-  CUDF_EXPECTS(options.group == group,
-               "extract_single group does not match the regex_jit_program group");
-  if (input.is_empty()) { return make_empty_column(type_id::STRING); }
-  CUDF_EXPECTS(group >= 0 && group < prog.groups_count(),
-               "group parameter outside the range of capture groups found in the regex pattern",
-               std::invalid_argument);
-  return detail::extract_single_impl(input, prog, stream, mr);
+  switch (spec.op) {
+    case operation::CONTAINS:
+    case operation::MATCHES:
+      return detail::fixed_result(input, spec, data_type{type_id::BOOL8}, stream, mr);
+    case operation::COUNT:
+    case operation::FIND:
+      return detail::fixed_result(input, spec, data_type{type_id::INT32}, stream, mr);
+    case operation::EXTRACT_SINGLE: {
+      if (input.is_empty()) { return make_empty_column(type_id::STRING); }
+      auto group = spec.options.group.value();
+      CUDF_EXPECTS(group >= 0 && group < spec.groups_count(),
+                   "group parameter outside the range of capture groups found in the regex pattern",
+                   std::invalid_argument);
+      return detail::extract_single_impl(input, spec, stream, mr);
+    }
+    case operation::EXTRACT_ALL_RECORD:
+    case operation::FINDALL: return detail::enumerate_impl(input, spec, stream, mr);
+    case operation::REPLACE_WITH_BACKREFS:
+      CUDF_EXPECTS(!spec.pattern.empty(), "Parameter pattern must not be empty");
+      CUDF_EXPECTS(!spec._impl->validation_error, spec._impl->validation_error.value_or(""));
+      [[fallthrough]];
+    case operation::REPLACE: return detail::replace_impl(input, spec, stream, mr);
+    case operation::SPLIT_RECORD:
+    case operation::RSPLIT_RECORD: return detail::split_record_impl(input, spec, stream, mr);
+    default: CUDF_FAIL("Regex operation requires a table result");
+  }
 }
 
-std::unique_ptr<column> extract_all_record(strings_column_view const& input,
-                                           regex_jit_program const& prog,
-                                           cuda::stream_ref stream,
-                                           cudf::memory_resources mr)
+std::unique_ptr<table> execute_table(strings_column_view const& input,
+                                     execution_spec const& spec,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::EXTRACT_ALL_RECORD, "extract_all_record");
-  return detail::enumerate_impl(input, prog, stream, mr);
+  if (spec.op == operation::EXTRACT) { return detail::extract_impl(input, spec, stream, mr); }
+  CUDF_EXPECTS(spec.op == operation::SPLIT || spec.op == operation::RSPLIT,
+               "Regex operation requires a column result");
+  CUDF_EXPECTS(!spec.pattern.empty(), "Parameter pattern must not be empty");
+  return detail::split_table_impl(input, spec, stream, mr);
 }
-
-std::unique_ptr<column> findall(strings_column_view const& input,
-                                regex_jit_program const& prog,
-                                cuda::stream_ref stream,
-                                cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::FINDALL, "findall");
-  return detail::enumerate_impl(input, prog, stream, mr);
-}
-
-std::unique_ptr<column> replace_re(strings_column_view const& input,
-                                   regex_jit_program const& prog,
-                                   string_scalar const& replacement,
-                                   std::optional<size_type> max_replace_count,
-                                   cuda::stream_ref stream,
-                                   cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::REPLACE, "replace_re");
-  CUDF_EXPECTS(replacement.is_valid(stream), "Parameter replacement must be valid");
-  auto& options = regex_jit_program_accessor::options(prog);
-  CUDF_EXPECTS(options.replacement.value_or("") == replacement.to_string(stream),
-               "replace_re replacement does not match the regex_jit_program replacement");
-  CUDF_EXPECTS(options.max_replace_count == max_replace_count,
-               "replace_re max_replace_count does not match the regex_jit_program limit");
-  return detail::replace_impl(input, prog, stream, mr);
-}
-
-std::unique_ptr<column> replace_with_backrefs(strings_column_view const& input,
-                                              regex_jit_program const& prog,
-                                              std::string_view replacement,
-                                              cuda::stream_ref stream,
-                                              cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::REPLACE_WITH_BACKREFS, "replace_with_backrefs");
-  CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
-  auto& options = regex_jit_program_accessor::options(prog);
-  CUDF_EXPECTS(
-    options.replacement == replacement,
-    "replace_with_backrefs replacement does not match the regex_jit_program replacement");
-  auto& validation_error = regex_jit_program_accessor::validation_error(prog);
-  CUDF_EXPECTS(!validation_error.has_value(), validation_error.value_or(""));
-  return detail::replace_impl(input, prog, stream, mr);
-}
-
-std::unique_ptr<table> split_re(strings_column_view const& input,
-                                regex_jit_program const& prog,
-                                size_type maxsplit,
-                                cuda::stream_ref stream,
-                                cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::SPLIT, "split_re");
-  expect_split_parameters(prog, maxsplit, "split_re");
-  return detail::split_table_impl(input, prog, stream, mr);
-}
-
-std::unique_ptr<table> rsplit_re(strings_column_view const& input,
-                                 regex_jit_program const& prog,
-                                 size_type maxsplit,
-                                 cuda::stream_ref stream,
-                                 cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::RSPLIT, "rsplit_re");
-  expect_split_parameters(prog, maxsplit, "rsplit_re");
-  return detail::split_table_impl(input, prog, stream, mr);
-}
-
-std::unique_ptr<column> split_record_re(strings_column_view const& input,
-                                        regex_jit_program const& prog,
-                                        size_type maxsplit,
-                                        cuda::stream_ref stream,
-                                        cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::SPLIT_RECORD, "split_record_re");
-  expect_split_parameters(prog, maxsplit, "split_record_re");
-  return detail::split_record_impl(input, prog, stream, mr);
-}
-
-std::unique_ptr<column> rsplit_record_re(strings_column_view const& input,
-                                         regex_jit_program const& prog,
-                                         size_type maxsplit,
-                                         cuda::stream_ref stream,
-                                         cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  expect_operation(prog, regex_jit_program::kind::RSPLIT_RECORD, "rsplit_record_re");
-  expect_split_parameters(prog, maxsplit, "rsplit_record_re");
-  return detail::split_record_impl(input, prog, stream, mr);
-}
-
-}  // namespace cudf::experimental
+}  // namespace cudf::strings::detail::regex_jit

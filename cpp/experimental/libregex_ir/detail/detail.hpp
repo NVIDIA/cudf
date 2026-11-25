@@ -403,8 +403,8 @@ struct instruction_ir {
 struct cuda_codegen_options {
   std::string symbol = "regex_ir_execute";  ///< Public matcher function name
   bool whole_pattern = true;  ///< False for optimized fragments sharing the original pattern text.
-  bool allow_tagged = true;  ///< Private diagnostic control; preserve capture semantics.
-  bool allow_runs = true;  ///< Private diagnostic control for capture composition.
+  bool allow_tagged  = true;  ///< Private diagnostic control; preserve capture semantics.
+  bool allow_runs    = true;  ///< Private diagnostic control for capture composition.
   bool split_boolean_alternation = true;  ///< Diagnostic control for branch dispatch.
 };
 

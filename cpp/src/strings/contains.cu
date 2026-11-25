@@ -93,6 +93,11 @@ std::unique_ptr<column> contains_re(strings_column_view const& input,
                                     cuda::stream_ref stream,
                                     rmm::device_async_resource_ref mr)
 {
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    auto const jit = regex_device_builder::jit_program(prog, regex_jit::operation::CONTAINS);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
+
   // check for potential fast-paths
   auto [fp, literal] = prog.get_literal_fast_path();
   switch (fp) {
@@ -122,6 +127,11 @@ std::unique_ptr<column> matches_re(strings_column_view const& input,
                                    cuda::stream_ref stream,
                                    rmm::device_async_resource_ref mr)
 {
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    auto const jit = regex_device_builder::jit_program(prog, regex_jit::operation::MATCHES);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
+
   auto [fp, literal] = prog.get_literal_fast_path();
   if (fp == literal_fast_path::LITERAL_ONLY or fp == literal_fast_path::STARTS_WITH) {
     auto const target =
@@ -137,6 +147,11 @@ std::unique_ptr<column> count_re(strings_column_view const& input,
                                  cuda::stream_ref stream,
                                  rmm::device_async_resource_ref mr)
 {
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    auto const jit = regex_device_builder::jit_program(prog, regex_jit::operation::COUNT);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
+
   auto [fp, literal] = prog.get_literal_fast_path();
   if (fp == literal_fast_path::LITERAL_ONLY) {
     auto const target =

@@ -14,6 +14,8 @@
 
 #include <cuda/stream>
 
+#include <strings/experimental/regex_jit/execution.hpp>
+
 #include <memory>
 
 namespace cudf {
@@ -25,6 +27,7 @@ namespace strings {
  * It encapsulates internal reprog object used for building its device equivalent.
  */
 struct regex_program::regex_program_impl {
+  regex_backend backend{regex_backend::INTERPRETER};
   detail::reprog prog;
   std::unique_ptr<detail::gkprog> glushkov_prog;
 
@@ -36,6 +39,11 @@ struct regex_program::regex_program_impl {
 };
 
 struct regex_device_builder {
+  static detail::regex_jit::execution_handle jit_program(
+    regex_program const& p,
+    detail::regex_jit::operation kind,
+    detail::regex_jit::execution_options options = {});
+
   static bool glushkov_fast_path_supported(regex_program const& p)
   {
     return p._impl->glushkov_prog.get() != nullptr;

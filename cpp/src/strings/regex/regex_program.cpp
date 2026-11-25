@@ -20,7 +20,15 @@ std::unique_ptr<regex_program> regex_program::create(std::string_view pattern,
                                                      regex_flags flags,
                                                      capture_groups capture)
 {
-  auto p = new regex_program(pattern, flags, capture);
+  return create(pattern, regex_backend::INTERPRETER, flags, capture);
+}
+
+std::unique_ptr<regex_program> regex_program::create(std::string_view pattern,
+                                                     regex_backend backend,
+                                                     regex_flags flags,
+                                                     capture_groups capture)
+{
+  auto p = new regex_program(pattern, flags, capture, backend);
   return std::unique_ptr<regex_program>(p);
 }
 
@@ -28,14 +36,33 @@ regex_program::~regex_program()                                         = defaul
 regex_program::regex_program(regex_program&& other) noexcept            = default;
 regex_program& regex_program::operator=(regex_program&& other) noexcept = default;
 
-regex_program::regex_program(std::string_view pattern, regex_flags flags, capture_groups capture)
+regex_program::regex_program(std::string_view pattern,
+                             regex_flags flags,
+                             capture_groups capture,
+                             regex_backend backend)
   : _pattern(pattern),
     _flags(flags),
+    _capture(capture),
     _impl(
       std::make_unique<regex_program_impl>(detail::reprog::create_from(pattern, flags, capture)))
 {
+  CUDF_EXPECTS(backend == regex_backend::INTERPRETER || backend == regex_backend::EXPERIMENTAL_JIT,
+               "Unknown regex backend");
+  _impl->backend  = backend;
   auto const* env = std::getenv("LIBCUDF_DISABLE_GLUSHKOV");
   if (env == nullptr) { _impl->glushkov_prog = detail::build_glushkov_program(_impl->prog); }
+}
+
+regex_backend regex_program::backend() const { return _impl->backend; }
+
+detail::regex_jit::execution_handle regex_device_builder::jit_program(
+  regex_program const& p,
+  detail::regex_jit::operation kind,
+  detail::regex_jit::execution_options options)
+{
+  CUDF_EXPECTS(p.backend() == regex_backend::EXPERIMENTAL_JIT,
+               "JIT execution is disabled for this program");
+  return detail::regex_jit::get_spec(p._pattern, kind, options, p._flags, p._capture);
 }
 
 std::string regex_program::pattern() const { return _pattern; }

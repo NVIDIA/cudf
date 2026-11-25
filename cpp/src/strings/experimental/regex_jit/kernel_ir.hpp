@@ -13,7 +13,7 @@
 #include <string>
 #include <string_view>
 
-namespace cudf::experimental::detail::regex_jit {
+namespace cudf::strings::detail::regex_jit::codegen {
 
 /**
  * @brief One literal or capture component of a replacement template
@@ -207,4 +207,4 @@ struct replacement_piece {
                                                         std::int32_t match_limit,
                                                         std::string_view kernel_name);
 
-}  // namespace cudf::experimental::detail::regex_jit
+}  // namespace cudf::strings::detail::regex_jit::codegen

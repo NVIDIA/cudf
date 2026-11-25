@@ -7,7 +7,6 @@
 #include <benchmarks/common/memory_stats.hpp>
 
 #include <cudf/strings/contains.hpp>
-#include <cudf/strings/experimental/regex.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -51,9 +50,11 @@ static void bench_contains(nvbench::state& state)
   auto input = cudf::strings_column_view(col->view());
 
   auto pattern = patterns[pattern_index];
-  auto program = backend == "interpreter" ? cudf::strings::regex_program::create(pattern) : nullptr;
-  auto jit_program =
-    backend == "jit" ? cudf::experimental::regex_jit_program::create_contains(pattern) : nullptr;
+  auto program = cudf::strings::regex_program::create(
+    pattern,
+    backend == "jit" ? cudf::strings::regex_backend::EXPERIMENTAL_JIT
+                     : cudf::strings::regex_backend::INTERPRETER);
+
   state.add_global_memory_reads<nvbench::int8_t>(col->alloc_size());
   state.add_global_memory_writes<nvbench::int32_t>(input.size());
 
@@ -61,11 +62,7 @@ static void bench_contains(nvbench::state& state)
   auto const mem_stats_logger = cudf::memory_stats_logger();
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
     auto const stream = cuda::stream_ref{launch.get_stream().get_stream()};
-    if (backend == "jit") {
-      static_cast<void>(cudf::experimental::contains_re(input, *jit_program, stream));
-    } else {
-      static_cast<void>(cudf::strings::contains_re(input, *program, stream));
-    }
+    static_cast<void>(cudf::strings::contains_re(input, *program, stream));
   });
   state.add_buffer_size(
     mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");

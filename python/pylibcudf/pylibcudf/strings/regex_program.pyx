@@ -5,10 +5,14 @@
 from libcpp.memory cimport unique_ptr
 from libcpp.string cimport string
 from libcpp.utility cimport move
-from pylibcudf.libcudf.strings.regex_flags cimport regex_flags
+from pylibcudf.libcudf.strings.regex_flags cimport capture_groups, regex_backend, regex_flags
 from pylibcudf.libcudf.strings.regex_program cimport regex_program
 
-__all__ = ["RegexProgram"]
+from pylibcudf.libcudf.strings.regex_flags import (
+    regex_backend as RegexBackend,  # no-cython-lint
+)
+
+__all__ = ["RegexBackend", "RegexProgram"]
 
 cdef class RegexProgram:
     """Regex program class.
@@ -25,10 +29,14 @@ cdef class RegexProgram:
     __hash__ = None
 
     @staticmethod
-    def create(str pattern, regex_flags flags) -> RegexProgram:
+    def create(
+        str pattern,
+        regex_flags flags,
+        regex_backend backend=regex_backend.INTERPRETER,
+    ) -> RegexProgram:
         """Create a program from a pattern.
 
-        For detils, see :cpp:func:`create`.
+        For details, see :cpp:func:`create`.
 
         Parameters
         ----------
@@ -36,6 +44,8 @@ cdef class RegexProgram:
             Regex pattern
         flags : RegexFlags
             Regex flags for interpreting special characters in the pattern
+        backend : RegexBackend, default RegexBackend.INTERPRETER
+            Select the interpreter or experimental JIT execution backend.
 
         Returns
         -------
@@ -47,7 +57,9 @@ cdef class RegexProgram:
 
         cdef RegexProgram ret = RegexProgram.__new__(RegexProgram)
         with nogil:
-            c_prog = regex_program.create(c_pattern, flags)
+            c_prog = regex_program.create(
+                c_pattern, backend, flags, capture_groups.EXTRACT
+            )
 
         ret.c_obj = move(c_prog)
         return ret

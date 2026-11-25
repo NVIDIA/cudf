@@ -7,7 +7,6 @@
 #include <benchmarks/common/memory_stats.hpp>
 
 #include <cudf/scalar/scalar.hpp>
-#include <cudf/strings/experimental/regex.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/replace_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -54,15 +53,10 @@ static void bench_replace(nvbench::state& state)
   // Wrap in a capture group for backref replace so \1 references the whole match
   auto const pat =
     (rtype == "backref") ? "(" + patterns[pattern_index] + ")" : patterns[pattern_index];
-  auto program     = backend == "interpreter" ? cudf::strings::regex_program::create(pat) : nullptr;
-  auto jit_options = cudf::experimental::regex_jit_program_options{
-    .replacement = rtype == "backref" ? "#\\1X" : "77"};
-  auto jit_program =
-    backend == "jit"
-      ? (rtype == "backref"
-           ? cudf::experimental::regex_jit_program::create_replace_with_backrefs(pat, jit_options)
-           : cudf::experimental::regex_jit_program::create_replace(pat, jit_options))
-      : nullptr;
+  auto program = cudf::strings::regex_program::create(
+    pat,
+    backend == "jit" ? cudf::strings::regex_backend::EXPERIMENTAL_JIT
+                     : cudf::strings::regex_backend::INTERPRETER);
 
   auto const data_size = column->alloc_size();
   state.add_global_memory_reads<nvbench::int8_t>(data_size);
@@ -74,25 +68,14 @@ static void bench_replace(nvbench::state& state)
     auto replacement = std::string("#\\1X");
     state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
       auto const stream = cuda::stream_ref{launch.get_stream().get_stream()};
-      if (backend == "jit") {
-        static_cast<void>(
-          cudf::experimental::replace_with_backrefs(input, *jit_program, replacement, stream));
-      } else {
-        static_cast<void>(
-          cudf::strings::replace_with_backrefs(input, *program, replacement, stream));
-      }
+      static_cast<void>(cudf::strings::replace_with_backrefs(input, *program, replacement, stream));
     });
   } else {
     auto replacement = cudf::string_scalar("77");
     state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
       auto const stream = cuda::stream_ref{launch.get_stream().get_stream()};
-      if (backend == "jit") {
-        static_cast<void>(
-          cudf::experimental::replace_re(input, *jit_program, replacement, std::nullopt, stream));
-      } else {
-        static_cast<void>(
-          cudf::strings::replace_re(input, *program, replacement, std::nullopt, stream));
-      }
+      static_cast<void>(
+        cudf::strings::replace_re(input, *program, replacement, std::nullopt, stream));
     });
   }
   state.add_buffer_size(

@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "regex_test_utilities.hpp"
 #include "special_chars.h"
 
 #include <cudf_test/base_fixture.hpp>
@@ -11,18 +10,25 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 
+#include <cudf/strings/contains.hpp>
+#include <cudf/strings/extract.hpp>
 #include <cudf/strings/findall.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
+#include <cudf/strings/replace_re.hpp>
+#include <cudf/strings/split/split_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
 #include <cuda/iterator>
 
-template <typename RegexBackend>
-struct StringsFindallTests : public cudf::test::BaseFixture {};
+struct StringsFindallTests : public cudf::test::BaseFixture,
+                             public ::testing::WithParamInterface<cudf::strings::regex_backend> {};
 
-TYPED_TEST_SUITE(StringsFindallTests, cudf::test::regex_backends);
+INSTANTIATE_TEST_SUITE_P(Backends,
+                         StringsFindallTests,
+                         ::testing::Values(cudf::strings::regex_backend::INTERPRETER,
+                                           cudf::strings::regex_backend::EXPERIMENTAL_JIT));
 
-TYPED_TEST(StringsFindallTests, FindallTest)
+TEST_P(StringsFindallTests, FindallTest)
 {
   std::array valids{true, true, true, true, true, false, true, true};
   cudf::test::strings_column_wrapper input(
@@ -36,12 +42,12 @@ TYPED_TEST(StringsFindallTests, FindallTest)
   LCW expected(
     {{"3-A"}, {"4-May", "5-Day", "6-Hay"}, {"12-Dec", "2021-Jan"}, {}, {}, {}, {}, {"25-9000"}},
     valids.data());
-  auto prog    = TypeParam::create_findall(pattern);
-  auto results = TypeParam::findall(sv, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, Multiline)
+TEST_P(StringsFindallTests, Multiline)
 {
   cudf::test::strings_column_wrapper input({"abc\nfff\nabc", "fff\nabc\nlll", "abc", "", "abc\n"});
   auto view = cudf::strings_column_view(input);
@@ -49,12 +55,13 @@ TYPED_TEST(StringsFindallTests, Multiline)
   auto pattern = std::string("^abc$");
   using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{"abc", "abc"}, {"abc"}, {"abc"}, {}, {"abc"}});
-  auto prog    = TypeParam::create_findall(pattern, cudf::strings::regex_flags::MULTILINE);
-  auto results = TypeParam::findall(view, *prog);
+  auto prog = cudf::strings::regex_program::create(
+    pattern, GetParam(), cudf::strings::regex_flags::MULTILINE);
+  auto results = cudf::strings::findall(view, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, DotAll)
+TEST_P(StringsFindallTests, DotAll)
 {
   cudf::test::strings_column_wrapper input({"abc\nfa\nef", "fff\nabbc\nfff", "abcdéf", ""});
   auto view = cudf::strings_column_view(input);
@@ -62,12 +69,13 @@ TYPED_TEST(StringsFindallTests, DotAll)
   auto pattern = std::string("b.*f");
   using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{"bc\nfa\nef"}, {"bbc\nfff"}, {"bcdéf"}, {}});
-  auto prog    = TypeParam::create_findall(pattern, cudf::strings::regex_flags::DOTALL);
-  auto results = TypeParam::findall(view, *prog);
+  auto prog =
+    cudf::strings::regex_program::create(pattern, GetParam(), cudf::strings::regex_flags::DOTALL);
+  auto results = cudf::strings::findall(view, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, SpecialNewLines)
+TEST_P(StringsFindallTests, SpecialNewLines)
 {
   auto input = cudf::test::strings_column_wrapper({"zzé" PARAGRAPH_SEPARATOR "qqq\nzzé",
                                                    "qqq\nzzé" PARAGRAPH_SEPARATOR "lll",
@@ -77,42 +85,43 @@ TYPED_TEST(StringsFindallTests, SpecialNewLines)
                                                    "zzé" LINE_SEPARATOR "zzé" NEXT_LINE});
   auto view  = cudf::strings_column_view(input);
 
-  auto prog    = TypeParam::create_findall("^zzé$", cudf::strings::regex_flags::EXT_NEWLINE);
-  auto results = TypeParam::findall(view, *prog);
+  auto prog = cudf::strings::regex_program::create(
+    "^zzé$", GetParam(), cudf::strings::regex_flags::EXT_NEWLINE);
+  auto results = cudf::strings::findall(view, *prog);
   using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{}, {}, {"zzé"}, {}, {"zzé"}, {}});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view(), expected);
 
   auto both_flags = static_cast<cudf::strings::regex_flags>(
     cudf::strings::regex_flags::EXT_NEWLINE | cudf::strings::regex_flags::MULTILINE);
-  auto prog_ml = TypeParam::create_findall("^zzé$", both_flags);
-  results      = TypeParam::findall(view, *prog_ml);
+  auto prog_ml = cudf::strings::regex_program::create("^zzé$", GetParam(), both_flags);
+  results      = cudf::strings::findall(view, *prog_ml);
   LCW expected_ml({{"zzé", "zzé"}, {"zzé"}, {"zzé"}, {}, {"zzé"}, {"zzé", "zzé"}});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_ml);
 }
 
-TYPED_TEST(StringsFindallTests, MediumRegex)
+TEST_P(StringsFindallTests, MediumRegex)
 {
   // This results in 15 regex instructions and falls in the 'medium' range.
   std::string medium_regex = R"(\w+ \w+ \d+)";
-  auto prog                = TypeParam::create_findall(medium_regex);
+  auto prog                = cudf::strings::regex_program::create(medium_regex, GetParam());
 
   cudf::test::strings_column_wrapper input({"first words 1234 and just numbers 9876", "neither"});
   auto strings_view = cudf::strings_column_view(input);
-  auto results      = TypeParam::findall(strings_view, *prog);
+  auto results      = cudf::strings::findall(strings_view, *prog);
 
   using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{"first words 1234", "just numbers 9876"}, {}});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, LargeRegex)
+TEST_P(StringsFindallTests, LargeRegex)
 {
   // This results in 115 regex instructions and falls in the 'large' range.
   std::string large_regex =
     "hello @abc @def world The quick brown @fox jumps over the lazy @dog hello "
     "http://www.world.com I'm here @home zzzz";
-  auto prog = TypeParam::create_findall(large_regex);
+  auto prog = cudf::strings::regex_program::create(large_regex, GetParam());
 
   cudf::test::strings_column_wrapper input(
     {"hello @abc @def world The quick brown @fox jumps over the lazy @dog hello "
@@ -125,14 +134,14 @@ TYPED_TEST(StringsFindallTests, LargeRegex)
      "qrstuvwxyzabcdefghijklmnopqrstuvwxyzabcdefghijklmnopqrstuvwxyz"});
 
   auto strings_view = cudf::strings_column_view(input);
-  auto results      = TypeParam::findall(strings_view, *prog);
+  auto results      = cudf::strings::findall(strings_view, *prog);
 
   using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{large_regex.c_str()}, {}, {}});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, FindTest)
+TEST_P(StringsFindallTests, FindTest)
 {
   auto const valids = cudf::test::iterators::null_at(5);
   cudf::test::strings_column_wrapper input(
@@ -141,14 +150,14 @@ TYPED_TEST(StringsFindallTests, FindTest)
 
   auto pattern = std::string("\\d+");
 
-  auto prog    = TypeParam::create_find(pattern);
-  auto results = TypeParam::find_re(sv, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::find_re(sv, *prog);
   auto expected =
     cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 3, 3, -1, 1, 0, -1, 15}, valids);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, NoMatches)
+TEST_P(StringsFindallTests, NoMatches)
 {
   cudf::test::strings_column_wrapper input({"abc\nfff\nabc", "fff\nabc\nlll", "abc", "", "abc\n"});
   auto sv = cudf::strings_column_view{input};
@@ -156,34 +165,34 @@ TYPED_TEST(StringsFindallTests, NoMatches)
   auto pattern = std::string("^zzz$");
   using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{}, {}, {}, {}, {}});
-  auto prog    = TypeParam::create_findall(pattern);
-  auto results = TypeParam::findall(sv, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, EmptyTest)
+TEST_P(StringsFindallTests, EmptyTest)
 {
   std::string pattern = R"(\w+)";
 
-  auto prog = TypeParam::create_findall(pattern);
+  auto prog = cudf::strings::regex_program::create(pattern, GetParam());
 
   cudf::test::strings_column_wrapper input;
   auto sv = cudf::strings_column_view(input);
   {
-    auto results = TypeParam::findall(sv, *prog);
+    auto results = cudf::strings::findall(sv, *prog);
     using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
     LCW expected;
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
   }
   {
-    prog          = TypeParam::create_find(pattern);
-    auto results  = TypeParam::find_re(sv, *prog);
+    prog          = cudf::strings::regex_program::create(pattern, GetParam());
+    auto results  = cudf::strings::find_re(sv, *prog);
     auto expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>{};
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
   }
 }
 
-TYPED_TEST(StringsFindallTests, OneCaptureGroup)
+TEST_P(StringsFindallTests, OneCaptureGroup)
 {
   std::array valids{true, true, true, true, true, false, true, true};
   cudf::test::strings_column_wrapper input(
@@ -195,62 +204,67 @@ TYPED_TEST(StringsFindallTests, OneCaptureGroup)
 
   using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{"3"}, {"4", "5", "6"}, {"12", "2021"}, {}, {}, {}, {}, {"25"}}, valids.data());
-  auto prog    = TypeParam::create_findall(pattern);
-  auto results = TypeParam::findall(sv, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 
   expected =
     LCW({{"3-A"}, {"4-May", "5-Day", "6-Hay"}, {"12-Dec", "2021-Jan"}, {}, {}, {}, {}, {"25-9000"}},
         valids.data());
-  prog = TypeParam::create_findall(
-    pattern, cudf::strings::regex_flags::DEFAULT, cudf::strings::capture_groups::NON_CAPTURE);
-  results = TypeParam::findall(sv, *prog);
+  prog    = cudf::strings::regex_program::create(pattern,
+                                              GetParam(),
+                                              cudf::strings::regex_flags::DEFAULT,
+                                              cudf::strings::capture_groups::NON_CAPTURE);
+  results = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, AlternationPriorityFirstWins)
+TEST_P(StringsFindallTests, AlternationPriorityFirstWins)
 {
   // Leftmost-first (first-alternative-wins): "foo" is found instead of "foobar" when both
   // alternatives start at the same position.
   auto input =
     cudf::test::strings_column_wrapper({"foo", "foobar", "foobarbaz", "bar", "xfoobar", ""});
-  auto sv   = cudf::strings_column_view(input);
-  auto prog = TypeParam::create_findall(
-    "foo|foobar", cudf::strings::regex_flags::DEFAULT, cudf::strings::capture_groups::NON_CAPTURE);
-  auto results = TypeParam::findall(sv, *prog);
+  auto sv      = cudf::strings_column_view(input);
+  auto prog    = cudf::strings::regex_program::create("foo|foobar",
+                                                   GetParam(),
+                                                   cudf::strings::regex_flags::DEFAULT,
+                                                   cudf::strings::capture_groups::NON_CAPTURE);
+  auto results = cudf::strings::findall(sv, *prog);
 
   using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW expected({{"foo"}, {"foo"}, {"foo"}, {}, {"foo"}, {}});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, EmptyMatch)
+TEST_P(StringsFindallTests, EmptyMatch)
 {
   auto input = cudf::test::strings_column_wrapper({" ", "hello world", "é\r\ny"});
   auto sv    = cudf::strings_column_view(input);
   using LCW  = cudf::test::lists_column_wrapper<cudf::string_view>;
 
   auto expected = LCW({{}, {}, {}});
-  auto prog     = TypeParam::create_findall("^$", cudf::strings::regex_flags::MULTILINE);
-  auto results  = TypeParam::findall(sv, *prog);
+  auto prog =
+    cudf::strings::regex_program::create("^$", GetParam(), cudf::strings::regex_flags::MULTILINE);
+  auto results = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 
   expected = LCW({{}, {"", "", "", ""}, {"", "", "", ""}});
-  prog     = TypeParam::create_findall("\\b");
-  results  = TypeParam::findall(sv, *prog);
+  prog     = cudf::strings::regex_program::create("\\b", GetParam());
+  results  = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 
   expected = LCW({{}, {"", "", "", ""}, {"", "", "", ""}});
-  prog     = TypeParam::create_findall("(\\b)");
-  results  = TypeParam::findall(sv, *prog);
+  prog     = cudf::strings::regex_program::create("(\\b)", GetParam());
+  results  = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsFindallTests, Errors)
+TEST_P(StringsFindallTests, Errors)
 {
   auto input   = cudf::test::strings_column_wrapper({"1 One", "2 Two", "3 Three 4 Four", ""});
   auto sv      = cudf::strings_column_view(input);
   auto pattern = std::string("(\\d+)-(\\w+)");
-  auto prog    = TypeParam::create_findall(pattern);
-  EXPECT_THROW(TypeParam::findall(sv, *prog), cudf::logic_error);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  EXPECT_THROW(cudf::strings::findall(sv, *prog), cudf::logic_error);
 }

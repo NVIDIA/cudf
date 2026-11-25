@@ -78,6 +78,11 @@ std::unique_ptr<table> extract(strings_column_view const& input,
                                cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr)
 {
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    auto const jit = regex_device_builder::jit_program(prog, regex_jit::operation::EXTRACT);
+    return regex_jit::execute_table(input, *jit, stream, mr);
+  }
+
   // create device object from regex_program
   auto d_prog = regex_device_builder::create_prog_device(prog, stream);
 
@@ -154,6 +159,13 @@ std::unique_ptr<column> extract_single(strings_column_view const& input,
                                        rmm::device_async_resource_ref mr)
 {
   if (input.is_empty()) { return make_empty_column(type_id::STRING); }
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    regex_jit::execution_options options;
+    options.group = group;
+    auto const jit =
+      regex_device_builder::jit_program(prog, regex_jit::operation::EXTRACT_SINGLE, options);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
 
   // create device object from regex_program
   auto d_prog = regex_device_builder::create_prog_device(prog, stream);

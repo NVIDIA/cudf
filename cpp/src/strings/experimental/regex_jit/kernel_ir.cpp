@@ -11,7 +11,7 @@
 #include <format>
 #include <stdexcept>
 
-namespace cudf::experimental::detail::regex_jit {
+namespace cudf::strings::detail::regex_jit::codegen {
 namespace {
 using regex_ir::matcher_abi;
 
@@ -25,8 +25,8 @@ std::string preamble(bool offset64, std::optional<matcher_abi> abi = std::nullop
   if (abi) {
     auto symbol     = *abi == matcher_abi::LIMITED_SPLIT ? "split_limited" : "regex_ir_execute";
     auto const call = *abi == matcher_abi::COUNT || *abi == matcher_abi::BUILTIN_COUNT
-                        ? "d_regex_ir::count_for_offsets<pattern, input_offset>("
-                          "{data, size}, reinterpret_cast<i64*>(workspace), args...)"
+                        ? "d_regex_ir::count_for_offsets<pattern, input_offset, regex_ir_execute>("
+                          "workspace, data, size, args...)"
                         : std::format("{}(workspace, data, size, args...)", symbol);
     result += std::format(
       R"CUDA(struct matcher {{
@@ -405,4 +405,4 @@ std::string make_span_cache_sample_kernel(
                 std::ranges::max(slots, 2),
                 limit));
 }
-}  // namespace cudf::experimental::detail::regex_jit
+}  // namespace cudf::strings::detail::regex_jit::codegen

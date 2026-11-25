@@ -670,7 +670,8 @@ if (pos < 0 || pos > input_value.size || input_value.size - pos < {}) return fal
                      predicate(suffix.predicates.front(), "input_value.byte(pos)"));
       }
       output_.emit("bool matched = true;");
-      for (std::size_t index = case_folded_first ? 0 : 1; index < suffix.predicates.size(); ++index) {
+      for (std::size_t index = case_folded_first ? 0 : 1; index < suffix.predicates.size();
+           ++index) {
         output_.emit(
           "matched &= {};",
           predicate(suffix.predicates[index], std::format("input_value.byte(pos + {})", index)));
@@ -1139,7 +1140,8 @@ __device__ __forceinline__ static reverse_match_result reverse_summary(
     }
     std::vector<std::uint32_t> forbidden;
     for (std::uint32_t byte = 0; byte < 128; ++byte) {
-      if (std::ranges::find(run.classes, machine.alphabet.byte_classes[byte]) == run.classes.end()) {
+      if (std::ranges::find(run.classes, machine.alphabet.byte_classes[byte]) ==
+          run.classes.end()) {
         forbidden.push_back(byte);
       }
     }
@@ -1830,7 +1832,8 @@ __device__ __forceinline__ static i32 dispatch(
         }
       };
       write(slot, "pos");
-      if (node.capture->action == (plan_.ir_.reverse ? capture_action::END : capture_action::BEGIN)) {
+      if (node.capture->action ==
+          (plan_.ir_.reverse ? capture_action::END : capture_action::BEGIN)) {
         write(plan_.ir_.reverse ? slot - 1 : slot + 1, "-1");
       }
     }
@@ -2161,8 +2164,7 @@ compile_result render_cuda(instruction_ir const& ir,
   // Decomposition is a fallback for patterns without a selected native executor.
   // Replacing a whole-pattern automaton can rescan the input once per branch and
   // discard its shared-prefix transitions and restart acceleration.
-  if (options.split_boolean_alternation &&
-      plan.executor_ == executor_kind::ITERATIVE_THOMPSON &&
+  if (options.split_boolean_alternation && plan.executor_ == executor_kind::ITERATIVE_THOMPSON &&
       ir.lookarounds.empty() && !ir.assertion_program &&
       ir.control.result == result_shape::BOOLEAN && ir.blocks.size() >= 80 &&
       ir.entry < ir.blocks.size() && ir.blocks[ir.entry].instructions.empty() &&

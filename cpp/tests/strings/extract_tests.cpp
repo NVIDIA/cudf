@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "regex_test_utilities.hpp"
 #include "special_chars.h"
 
 #include <cudf_test/base_fixture.hpp>
@@ -11,8 +10,12 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/table_utilities.hpp>
 
+#include <cudf/strings/contains.hpp>
 #include <cudf/strings/extract.hpp>
+#include <cudf/strings/findall.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
+#include <cudf/strings/replace_re.hpp>
+#include <cudf/strings/split/split_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 
@@ -20,12 +23,15 @@
 
 #include <vector>
 
-template <typename RegexBackend>
-struct StringsExtractTests : public cudf::test::BaseFixture {};
+struct StringsExtractTests : public cudf::test::BaseFixture,
+                             public ::testing::WithParamInterface<cudf::strings::regex_backend> {};
 
-TYPED_TEST_SUITE(StringsExtractTests, cudf::test::regex_backends);
+INSTANTIATE_TEST_SUITE_P(Backends,
+                         StringsExtractTests,
+                         ::testing::Values(cudf::strings::regex_backend::INTERPRETER,
+                                           cudf::strings::regex_backend::EXPERIMENTAL_JIT));
 
-TYPED_TEST(StringsExtractTests, ExtractTest)
+TEST_P(StringsExtractTests, ExtractTest)
 {
   std::vector<char const*> h_strings{
     "First Last", "Joe Schmoe", "John Smith", "Jane Smith", "Beyonce", "Sting", nullptr, ""};
@@ -69,12 +75,12 @@ TYPED_TEST(StringsExtractTests, ExtractTest)
   columns.push_back(expected2.release());
   cudf::table expected(std::move(columns));
 
-  auto prog    = TypeParam::create_extract(pattern);
-  auto results = TypeParam::extract(strings_view, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::extract(strings_view, *prog);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsExtractTests, ExtractDomainTest)
+TEST_P(StringsExtractTests, ExtractDomainTest)
 {
   cudf::test::strings_column_wrapper strings({"http://www.google.com",
                                               "gmail.com",
@@ -112,12 +118,12 @@ TYPED_TEST(StringsExtractTests, ExtractDomainTest)
   });
   cudf::table_view expected{{expected1}};
 
-  auto prog    = TypeParam::create_extract(pattern);
-  auto results = TypeParam::extract(strings_view, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::extract(strings_view, *prog);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsExtractTests, ExtractEventTest)
+TEST_P(StringsExtractTests, ExtractEventTest)
 {
   std::vector<std::string> patterns({"(^[0-9]+\\.?[0-9]*),",
                                      R"(search_name="([0-9A-Za-z\s\-\(\)]+))",
@@ -144,13 +150,13 @@ TYPED_TEST(StringsExtractTests, ExtractEventTest)
   for (std::size_t idx = 0; idx < patterns.size(); ++idx) {
     auto pattern = patterns[idx];
     cudf::test::strings_column_wrapper expected({expecteds[idx]});
-    auto prog    = TypeParam::create_extract(pattern);
-    auto results = TypeParam::extract(strings_view, *prog);
+    auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+    auto results = cudf::strings::extract(strings_view, *prog);
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view().column(0), expected);
   }
 }
 
-TYPED_TEST(StringsExtractTests, MultiLine)
+TEST_P(StringsExtractTests, MultiLine)
 {
   auto input = cudf::test::strings_column_wrapper(
     {"abc\nfff\nabc", "fff\nabc\nlll", "abc", "", "abc\n", "abé\nabc\n"});
@@ -160,26 +166,27 @@ TYPED_TEST(StringsExtractTests, MultiLine)
   cudf::test::strings_column_wrapper expected_multiline({"abc", "abc", "abc", "", "abc", "abc"},
                                                         {true, true, true, false, true, true});
   auto expected = cudf::table_view{{expected_multiline}};
-  auto prog     = TypeParam::create_extract(pattern, cudf::strings::regex_flags::MULTILINE);
-  auto results  = TypeParam::extract(view, *prog);
+  auto prog     = cudf::strings::regex_program::create(
+    pattern, GetParam(), cudf::strings::regex_flags::MULTILINE);
+  auto results = cudf::strings::extract(view, *prog);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 
   pattern = std::string("^([a-c]+)$");
   cudf::test::strings_column_wrapper expected_default({"", "", "abc", "", "abc", ""},
                                                       {false, false, true, false, true, false});
   expected = cudf::table_view{{expected_default}};
-  prog     = TypeParam::create_extract(pattern);
-  results  = TypeParam::extract(view, *prog);
+  prog     = cudf::strings::regex_program::create(pattern, GetParam());
+  results  = cudf::strings::extract(view, *prog);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsExtractTests, InlineFlags)
+TEST_P(StringsExtractTests, InlineFlags)
 {
   auto input = cudf::test::strings_column_wrapper({"ABC-123", "abc-456", "xyz\nAbc-789", "abc"});
   auto view  = cudf::strings_column_view(input);
 
-  auto prog    = TypeParam::create_extract("(?im)^([a-c]+)-(\\d+)");
-  auto results = TypeParam::extract(view, *prog);
+  auto prog    = cudf::strings::regex_program::create("(?im)^([a-c]+)-(\\d+)", GetParam());
+  auto results = cudf::strings::extract(view, *prog);
   cudf::test::strings_column_wrapper expected1({"ABC", "abc", "Abc", ""},
                                                {true, true, true, false});
   cudf::test::strings_column_wrapper expected2({"123", "456", "789", ""},
@@ -187,15 +194,15 @@ TYPED_TEST(StringsExtractTests, InlineFlags)
   auto expected = cudf::table_view{{expected1, expected2}};
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 
-  prog    = TypeParam::create_extract("((?i:a)bc)-(\\d+)");
-  results = TypeParam::extract(view, *prog);
+  prog    = cudf::strings::regex_program::create("((?i:a)bc)-(\\d+)", GetParam());
+  results = cudf::strings::extract(view, *prog);
   cudf::test::strings_column_wrapper expected3({"", "abc", "Abc", ""}, {false, true, true, false});
   cudf::test::strings_column_wrapper expected4({"", "456", "789", ""}, {false, true, true, false});
   expected = cudf::table_view{{expected3, expected4}};
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsExtractTests, DotAll)
+TEST_P(StringsExtractTests, DotAll)
 {
   auto input = cudf::test::strings_column_wrapper({"abc\nfa\nef", "fff\nabbc\nfff", "abcdef", ""});
   auto view  = cudf::strings_column_view(input);
@@ -204,19 +211,20 @@ TYPED_TEST(StringsExtractTests, DotAll)
   cudf::test::strings_column_wrapper expected_dotall({"abc\nfa\nef", "abbc\nfff", "abcdef", ""},
                                                      {true, true, true, false});
   auto expected = cudf::table_view{{expected_dotall}};
-  auto prog     = TypeParam::create_extract(pattern, cudf::strings::regex_flags::DOTALL);
-  auto results  = TypeParam::extract(view, *prog);
+  auto prog =
+    cudf::strings::regex_program::create(pattern, GetParam(), cudf::strings::regex_flags::DOTALL);
+  auto results = cudf::strings::extract(view, *prog);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 
   cudf::test::strings_column_wrapper expected_default({"", "", "abcdef", ""},
                                                       {false, false, true, false});
   expected = cudf::table_view{{expected_default}};
-  prog     = TypeParam::create_extract(pattern);
-  results  = TypeParam::extract(view, *prog);
+  prog     = cudf::strings::regex_program::create(pattern, GetParam());
+  results  = cudf::strings::extract(view, *prog);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsExtractTests, SpecialNewLines)
+TEST_P(StringsExtractTests, SpecialNewLines)
 {
   auto input = cudf::test::strings_column_wrapper({"zzé" NEXT_LINE "qqq" LINE_SEPARATOR "zzé",
                                                    "qqq" LINE_SEPARATOR "zzé\rlll",
@@ -226,33 +234,35 @@ TYPED_TEST(StringsExtractTests, SpecialNewLines)
                                                    "abc" PARAGRAPH_SEPARATOR "zzé\n"});
   auto view  = cudf::strings_column_view(input);
 
-  auto prog    = TypeParam::create_extract("(^zzé$)", cudf::strings::regex_flags::EXT_NEWLINE);
-  auto results = TypeParam::extract(view, *prog);
+  auto prog = cudf::strings::regex_program::create(
+    "(^zzé$)", GetParam(), cudf::strings::regex_flags::EXT_NEWLINE);
+  auto results = cudf::strings::extract(view, *prog);
   auto expected =
     cudf::test::strings_column_wrapper({"", "", "zzé", "", "zzé", ""}, {0, 0, 1, 0, 1, 0});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view().column(0), expected);
 
   auto both_flags = static_cast<cudf::strings::regex_flags>(
     cudf::strings::regex_flags::EXT_NEWLINE | cudf::strings::regex_flags::MULTILINE);
-  auto prog_ml = TypeParam::create_extract("^(zzé)$", both_flags);
-  results      = TypeParam::extract(view, *prog_ml);
+  auto prog_ml = cudf::strings::regex_program::create("^(zzé)$", GetParam(), both_flags);
+  results      = cudf::strings::extract(view, *prog_ml);
   expected =
     cudf::test::strings_column_wrapper({"zzé", "zzé", "zzé", "", "zzé", "zzé"}, {1, 1, 1, 0, 1, 1});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view().column(0), expected);
 
-  prog     = TypeParam::create_extract("q(q.*l)l");
+  prog     = cudf::strings::regex_program::create("q(q.*l)l", GetParam());
   expected = cudf::test::strings_column_wrapper({"", "qq" LINE_SEPARATOR "zzé\rll", "", "", "", ""},
                                                 {0, 1, 0, 0, 0, 0});
-  results  = TypeParam::extract(view, *prog);
+  results  = cudf::strings::extract(view, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view().column(0), expected);
   // expect no matches here since the newline(s) interrupts the pattern
-  prog     = TypeParam::create_extract("q(q.*l)l", cudf::strings::regex_flags::EXT_NEWLINE);
+  prog = cudf::strings::regex_program::create(
+    "q(q.*l)l", GetParam(), cudf::strings::regex_flags::EXT_NEWLINE);
   expected = cudf::test::strings_column_wrapper({"", "", "", "", "", ""}, {0, 0, 0, 0, 0, 0});
-  results  = TypeParam::extract(view, *prog);
+  results  = cudf::strings::extract(view, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view().column(0), expected);
 }
 
-TYPED_TEST(StringsExtractTests, NestedQuantifier)
+TEST_P(StringsExtractTests, NestedQuantifier)
 {
   auto input   = cudf::test::strings_column_wrapper({"TEST12 1111 2222 3333 4444 5555",
                                                      "0000 AAAA 9999 BBBB 8888",
@@ -260,14 +270,14 @@ TYPED_TEST(StringsExtractTests, NestedQuantifier)
                                                      "12345 3333 4444 1111 ABCD"});
   auto sv      = cudf::strings_column_view(input);
   auto pattern = std::string(R"((\d{4}\s){4})");
-  auto prog    = TypeParam::create_extract(pattern);
-  auto results = TypeParam::extract(sv, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::extract(sv, *prog);
   // fixed quantifier on capture group only honors the last group
   auto expected = cudf::test::strings_column_wrapper({"4444 ", "", "", "1111 "}, {1, 0, 0, 1});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view().column(0), expected);
 }
 
-TYPED_TEST(StringsExtractTests, EmptyExtractTest)
+TEST_P(StringsExtractTests, EmptyExtractTest)
 {
   std::vector<char const*> h_strings{nullptr, "AAA", "AAA_A", "AAA_AAA_", "A__", ""};
   cudf::test::strings_column_wrapper strings(
@@ -286,20 +296,20 @@ TYPED_TEST(StringsExtractTests, EmptyExtractTest)
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(expected.release());
   cudf::table table_expected(std::move(columns));
-  auto prog    = TypeParam::create_extract(pattern);
-  auto results = TypeParam::extract(strings_view, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::extract(strings_view, *prog);
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, table_expected);
 }
 
-TYPED_TEST(StringsExtractTests, NonParticipatingGroup)
+TEST_P(StringsExtractTests, NonParticipatingGroup)
 {
   auto input = cudf::test::strings_column_wrapper({"A1", "B2", "C"});
   auto sv    = cudf::strings_column_view(input);
 
   // the optional group does not participate in the match for "C" and must
   // result in null, not an empty string
-  auto prog    = TypeParam::create_extract("(\\D)(\\d)?");
-  auto results = TypeParam::extract(sv, *prog);
+  auto prog    = cudf::strings::regex_program::create("(\\D)(\\d)?", GetParam());
+  auto results = cudf::strings::extract(sv, *prog);
 
   std::vector<std::unique_ptr<cudf::column>> columns;
   columns.push_back(cudf::test::strings_column_wrapper({"A", "B", "C"}).release());
@@ -308,8 +318,8 @@ TYPED_TEST(StringsExtractTests, NonParticipatingGroup)
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected);
 
   // a group that participates with an empty match remains an empty string
-  auto prog2    = TypeParam::create_extract("(\\D)(\\d*)");
-  auto results2 = TypeParam::extract(sv, *prog2);
+  auto prog2    = cudf::strings::regex_program::create("(\\D)(\\d*)", GetParam());
+  auto results2 = cudf::strings::extract(sv, *prog2);
 
   std::vector<std::unique_ptr<cudf::column>> columns2;
   columns2.push_back(cudf::test::strings_column_wrapper({"A", "B", "C"}).release());
@@ -318,7 +328,7 @@ TYPED_TEST(StringsExtractTests, NonParticipatingGroup)
   CUDF_TEST_EXPECT_TABLES_EQUAL(*results2, expected2);
 }
 
-TYPED_TEST(StringsExtractTests, ExtractAllTest)
+TEST_P(StringsExtractTests, ExtractAllTest)
 {
   std::vector<char const*> h_input(
     {"123 banana 7 eleven", "41 apple", "6 péar 0 pair", nullptr, "", "bees", "4 paré"});
@@ -339,12 +349,12 @@ TYPED_TEST(StringsExtractTests, ExtractAllTest)
                 {},
                 {"4", "paré"}},
                valids.data());
-  auto prog    = TypeParam::create_extract_all_record(pattern);
-  auto results = TypeParam::extract_all_record(sv, *prog);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::extract_all_record(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
-TYPED_TEST(StringsExtractTests, ExtractSingle)
+TEST_P(StringsExtractTests, ExtractSingle)
 {
   auto input = cudf::test::strings_column_wrapper(
     {"123 banana 7 eleven", "41 apple", "6 péar 0 pair", "", "", "bees", "4 paré"},
@@ -352,75 +362,63 @@ TYPED_TEST(StringsExtractTests, ExtractSingle)
   auto sv = cudf::strings_column_view(input);
 
   auto pattern = std::string("(\\d+) (\\w+)");
-  auto prog    = TypeParam::create_extract_single(pattern,
-                                               cudf::strings::regex_flags::DEFAULT,
-                                               cudf::strings::capture_groups::EXTRACT,
-                                                  {.group = 1});
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
 
-  auto results  = TypeParam::extract_single(sv, *prog, 1);
+  auto results  = cudf::strings::extract_single(sv, *prog, 1);
   auto expected = cudf::test::strings_column_wrapper(
     {"banana", "apple", "péar", "", "", "", "paré"}, {1, 1, 1, 0, 0, 0, 1});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 
-  prog    = TypeParam::create_extract_single(pattern,
-                                          cudf::strings::regex_flags::DEFAULT,
-                                          cudf::strings::capture_groups::EXTRACT,
-                                             {.group = 0});
-  results = TypeParam::extract_single(sv, *prog, 0);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  results = cudf::strings::extract_single(sv, *prog, 0);
   expected =
     cudf::test::strings_column_wrapper({"123", "41", "6", "", "", "", "4"}, {1, 1, 1, 0, 0, 0, 1});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 
-  prog = TypeParam::create_extract_single(pattern,
-                                          cudf::strings::regex_flags::DEFAULT,
-                                          cudf::strings::capture_groups::EXTRACT,
-                                          {.group = 2});
-  EXPECT_THROW(TypeParam::extract_single(sv, *prog, 2), std::invalid_argument);
+  prog = cudf::strings::regex_program::create(pattern, GetParam());
+  EXPECT_THROW(cudf::strings::extract_single(sv, *prog, 2), std::invalid_argument);
 }
 
-TYPED_TEST(StringsExtractTests, Errors)
+TEST_P(StringsExtractTests, Errors)
 {
   cudf::test::strings_column_wrapper input({"this column intentionally left blank"});
   auto sv = cudf::strings_column_view(input);
 
   auto pattern = std::string("\\w+");
-  auto prog    = TypeParam::create_extract(pattern);
-  EXPECT_THROW(TypeParam::extract(sv, *prog), cudf::logic_error);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  EXPECT_THROW(cudf::strings::extract(sv, *prog), cudf::logic_error);
 
-  prog = TypeParam::create_extract_all_record(pattern);
-  EXPECT_THROW(TypeParam::extract_all_record(sv, *prog), cudf::logic_error);
+  prog = cudf::strings::regex_program::create(pattern, GetParam());
+  EXPECT_THROW(cudf::strings::extract_all_record(sv, *prog), cudf::logic_error);
 }
 
-TYPED_TEST(StringsExtractTests, EmptyInput)
+TEST_P(StringsExtractTests, EmptyInput)
 {
   auto const input   = cudf::test::strings_column_wrapper();
   auto const sv      = cudf::strings_column_view(input);
   auto const pattern = std::string("(\\w+)");
-  auto prog          = TypeParam::create_extract(pattern);
+  auto prog          = cudf::strings::regex_program::create(pattern, GetParam());
 
-  auto rt = TypeParam::extract(sv, *prog);
+  auto rt = cudf::strings::extract(sv, *prog);
   EXPECT_EQ(1, rt->num_columns());
   EXPECT_EQ(0, rt->num_rows());
 
-  prog    = TypeParam::create_extract_all_record(pattern);
-  auto rl = TypeParam::extract_all_record(sv, *prog);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto rl = cudf::strings::extract_all_record(sv, *prog);
   EXPECT_EQ(0, rl->size());
 
-  prog    = TypeParam::create_extract_single(pattern,
-                                          cudf::strings::regex_flags::DEFAULT,
-                                          cudf::strings::capture_groups::EXTRACT,
-                                             {.group = 1});
-  auto rs = TypeParam::extract_single(sv, *prog, 1);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto rs = cudf::strings::extract_single(sv, *prog, 1);
   EXPECT_EQ(0, rs->size());
 }
 
-TYPED_TEST(StringsExtractTests, MediumRegex)
+TEST_P(StringsExtractTests, MediumRegex)
 {
   // This results in 95 regex instructions and falls in the 'medium' range.
   std::string medium_regex =
     "hello @abc @def (world) The quick brown @fox jumps over the lazy @dog hello "
     "http://www.world.com";
-  auto prog = TypeParam::create_extract(medium_regex);
+  auto prog = cudf::strings::regex_program::create(medium_regex, GetParam());
 
   std::vector<char const*> h_strings{
     "hello @abc @def world The quick brown @fox jumps over the lazy @dog hello "
@@ -435,7 +433,7 @@ TYPED_TEST(StringsExtractTests, MediumRegex)
     }));
 
   auto strings_view = cudf::strings_column_view(strings);
-  auto results      = TypeParam::extract(strings_view, *prog);
+  auto results      = cudf::strings::extract(strings_view, *prog);
   std::vector<char const*> h_expected{"world", nullptr, nullptr};
   cudf::test::strings_column_wrapper expected(
     h_expected.begin(),
@@ -444,13 +442,13 @@ TYPED_TEST(StringsExtractTests, MediumRegex)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->get_column(0), expected);
 }
 
-TYPED_TEST(StringsExtractTests, LargeRegex)
+TEST_P(StringsExtractTests, LargeRegex)
 {
   // This results in 115 regex instructions and falls in the 'large' range.
   std::string large_regex =
     "hello @abc @def world The (quick) brown @fox jumps over the lazy @dog hello "
     "http://www.world.com I'm here @home zzzz";
-  auto prog = TypeParam::create_extract(large_regex);
+  auto prog = cudf::strings::regex_program::create(large_regex, GetParam());
 
   std::vector<char const*> h_strings{
     "hello @abc @def world The quick brown @fox jumps over the lazy @dog hello "
@@ -465,7 +463,7 @@ TYPED_TEST(StringsExtractTests, LargeRegex)
     }));
 
   auto strings_view = cudf::strings_column_view(strings);
-  auto results      = TypeParam::extract(strings_view, *prog);
+  auto results      = cudf::strings::extract(strings_view, *prog);
   std::vector<char const*> h_expected{"quick", nullptr, nullptr};
   cudf::test::strings_column_wrapper expected(
     h_expected.begin(),
@@ -474,27 +472,28 @@ TYPED_TEST(StringsExtractTests, LargeRegex)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->get_column(0), expected);
 }
 
-TYPED_TEST(StringsExtractTests, CrlfLineAnchorExtNewline)
+TEST_P(StringsExtractTests, CrlfLineAnchorExtNewline)
 {
   // extract group 1 of ([a-z]+)$ at \r\n line ends; null where no match.
   // Verified vs OpenJDK 17 group(1) of first match.
-  auto input   = cudf::test::strings_column_wrapper({"abc\r\n",
-                                                     "abc\n",
-                                                     "abc\r",
-                                                     "abc",
-                                                     "a\r\nb",
-                                                     "abc\r\n\r\n",
-                                                     "",
-                                                     "abc" NEXT_LINE,
-                                                     "a\nb\r\nc",
-                                                     "\r\n",
-                                                     "\r\nabc",
-                                                     "x\n\r",
-                                                     "a\r\rb",
-                                                     "a\n\nb"});
-  auto view    = cudf::strings_column_view(input);
-  auto prog    = TypeParam::create_extract("([a-z]+)$", cudf::strings::regex_flags::EXT_NEWLINE);
-  auto results = TypeParam::extract(view, *prog);
+  auto input = cudf::test::strings_column_wrapper({"abc\r\n",
+                                                   "abc\n",
+                                                   "abc\r",
+                                                   "abc",
+                                                   "a\r\nb",
+                                                   "abc\r\n\r\n",
+                                                   "",
+                                                   "abc" NEXT_LINE,
+                                                   "a\nb\r\nc",
+                                                   "\r\n",
+                                                   "\r\nabc",
+                                                   "x\n\r",
+                                                   "a\r\rb",
+                                                   "a\n\nb"});
+  auto view  = cudf::strings_column_view(input);
+  auto prog  = cudf::strings::regex_program::create(
+    "([a-z]+)$", GetParam(), cudf::strings::regex_flags::EXT_NEWLINE);
+  auto results = cudf::strings::extract(view, *prog);
 
   std::vector<char const*> h_expected{"abc",
                                       "abc",

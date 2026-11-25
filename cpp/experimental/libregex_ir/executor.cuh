@@ -1228,8 +1228,8 @@ __device__ __forceinline__ bool dfa_find(
     }
     if constexpr (Pattern::assertion_aware) {
       if (pos == input_value.size &&
-          Pattern::boundary_accept(state,
-                                   boundary<Pattern>(input_value, pos, previous_code_point, 0, 0))) {
+          Pattern::boundary_accept(
+            state, boundary<Pattern>(input_value, pos, previous_code_point, 0, 0))) {
         accepted = pos;
       }
     }
@@ -1948,7 +1948,8 @@ __device__ __forceinline__ bool position_oracle(input text, u8* storage)
     auto pos = positions[index];
     if (Pattern::scan_input || index == 0) { current |= Pattern::oracle_entry(root); }
     current = oracle_close<Pattern>(root, false, current, text, pos, answers);
-    if ((current & Pattern::oracle_accepting(root)) && (!Pattern::require_end || pos == text.size)) {
+    if ((current & Pattern::oracle_accepting(root)) &&
+        (!Pattern::require_end || pos == text.size)) {
       return true;
     }
     if (index == count || (!current && !Pattern::scan_input)) { break; }

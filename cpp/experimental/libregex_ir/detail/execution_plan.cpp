@@ -1270,7 +1270,8 @@ std::optional<tagged_dfa_machine> make_tagged_dfa(instruction_ir const& ir,
   // The existing straight-line capture emitter already avoids frontiers and
   // per-character state dispatch. Keep that specialization for linear graphs.
   if (ir.control.result == result_shape::CAPTURES &&
-      std::ranges::all_of(graph->nodes, [](auto const& node) { return node.targets.size() <= 1; })) {
+      std::ranges::all_of(graph->nodes,
+                          [](auto const& node) { return node.targets.size() <= 1; })) {
     return reject("existing linear capture path");
   }
   tagged_dfa_machine machine;
@@ -1834,7 +1835,8 @@ std::optional<deterministic_machine> make_deterministic_machine(instruction_ir c
 
 std::optional<position_oracle_machine> make_position_oracle(instruction_ir const& ir)
 {
-  if (ir.assertion_program || ir.control.result != result_shape::BOOLEAN || ir.lookarounds.empty()) {
+  if (ir.assertion_program || ir.control.result != result_shape::BOOLEAN ||
+      ir.lookarounds.empty()) {
     return std::nullopt;
   }
   position_oracle_machine result;

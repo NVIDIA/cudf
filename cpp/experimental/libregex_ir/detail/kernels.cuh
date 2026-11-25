@@ -194,14 +194,16 @@ __device__ void cache_match(i64* cache,
 
 // Nonnegative 32-bit offsets bound each row's bytes and nonempty-match count.
 // Positions and counters for wide-offset columns remain 64-bit.
-template <typename Pattern, typename InputOffset, typename... Args>
-__device__ __forceinline__ i64 count_for_offsets(input text, i64* workspace, Args... args)
+template <typename Pattern, typename InputOffset, auto Fallback, typename... Args>
+__device__ __forceinline__ i64
+count_for_offsets(char* workspace, char const* data, i64 size, Args... args)
 {
+  input text{data, size};
   if constexpr (sizeof(InputOffset) == sizeof(i32) &&
                 requires { Pattern::template reverse_count<i32>(text); }) {
-    return count<Pattern, i32>(text, workspace, args...);
+    return count<Pattern, i32>(text, reinterpret_cast<i64*>(workspace), args...);
   } else {
-    return count<Pattern>(text, workspace, args...);
+    return Fallback(workspace, data, size, args...);
   }
 }
 

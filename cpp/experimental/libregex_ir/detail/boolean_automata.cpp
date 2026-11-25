@@ -478,7 +478,7 @@ boolean_nfa_machine construct_follow(position_sets const& positions,
 
   boolean_nfa_machine result;
   result.alphabet         = alphabet;
-  result.states   = family.size();
+  result.states           = family.size();
   auto const& expressions = positions.expressions;
   for (std::uint64_t state = 0; state < family.size(); ++state) {
     if (family[state] & marker) { result.accept_mask |= std::uint64_t{1} << state; }

@@ -212,6 +212,14 @@ std::unique_ptr<table> split_re(strings_column_view const& input,
                                 rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    regex_jit::execution_options options;
+    options.maxsplit   = maxsplit;
+    auto const forward = direction == split_direction::FORWARD;
+    auto const jit     = regex_device_builder::jit_program(
+      prog, forward ? regex_jit::operation::SPLIT : regex_jit::operation::RSPLIT, options);
+    return regex_jit::execute_table(input, *jit, stream, mr);
+  }
 
   // Fast-path: literal-only patterns bypass the regex engine entirely
   auto const [fp, literal] = prog.get_literal_fast_path();
@@ -286,6 +294,16 @@ std::unique_ptr<column> split_record_re(strings_column_view const& input,
                                         rmm::device_async_resource_ref mr)
 {
   CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    regex_jit::execution_options options;
+    options.maxsplit   = maxsplit;
+    auto const forward = direction == split_direction::FORWARD;
+    auto const jit     = regex_device_builder::jit_program(
+      prog,
+      forward ? regex_jit::operation::SPLIT_RECORD : regex_jit::operation::RSPLIT_RECORD,
+      options);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
 
   // Fast-path: literal-only patterns bypass the regex engine entirely
   auto const [fp, literal] = prog.get_literal_fast_path();

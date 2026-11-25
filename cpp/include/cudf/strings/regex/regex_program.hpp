@@ -7,6 +7,7 @@
 #include <cudf/strings/regex/flags.hpp>
 #include <cudf/types.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -17,6 +18,12 @@ namespace strings {
  * @addtogroup strings_regex
  * @{
  */
+
+/** @brief Execution backend for regular expression programs. */
+enum class regex_backend : int8_t {
+  INTERPRETER,       ///< Existing regex execution, including built-in fast paths
+  EXPERIMENTAL_JIT,  ///< Experimental operation-specialized JIT kernels
+};
 
 /**
  * @brief Regex program class
@@ -42,6 +49,29 @@ struct regex_program {
   static std::unique_ptr<regex_program> create(std::string_view pattern,
                                                regex_flags flags      = regex_flags::DEFAULT,
                                                capture_groups capture = capture_groups::EXTRACT);
+
+  /**
+   * @brief Create a program with an execution backend
+   *
+   * The existing regex dialect and validation apply. With EXPERIMENTAL_JIT,
+   * operation-specific kernels are compiled lazily and cached per device,
+   * operation and operation parameters in the shared JIT cache.
+   * Each call holds its execution spec only for that call.
+   * Compilation errors are reported to the caller; execution does not fall back.
+   *
+   * @param pattern Regex pattern
+   * @param backend Execution backend
+   * @param flags Regex flags
+   * @param capture Capture-group policy
+   * @return Regex program
+   */
+  static std::unique_ptr<regex_program> create(std::string_view pattern,
+                                               regex_backend backend,
+                                               regex_flags flags      = regex_flags::DEFAULT,
+                                               capture_groups capture = capture_groups::EXTRACT);
+
+  /** @brief Return the selected execution backend. @return Execution backend */
+  [[nodiscard]] regex_backend backend() const;
 
   regex_program()                                = delete;
   regex_program(regex_program const&)            = delete;
@@ -125,7 +155,10 @@ struct regex_program {
    *
    * Called by create()
    */
-  regex_program(std::string_view pattern, regex_flags flags, capture_groups capture);
+  regex_program(std::string_view pattern,
+                regex_flags flags,
+                capture_groups capture,
+                regex_backend backend);
 
   friend struct regex_device_builder;
 };

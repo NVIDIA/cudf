@@ -3,7 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "regex_test_utilities.hpp"
 #include "special_chars.h"
 
 #include <cudf_test/base_fixture.hpp>
@@ -11,8 +10,12 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 
+#include <cudf/strings/contains.hpp>
+#include <cudf/strings/extract.hpp>
+#include <cudf/strings/findall.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/replace_re.hpp>
+#include <cudf/strings/split/split_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
 #include <cuda/iterator>
@@ -21,12 +24,16 @@
 #include <span>
 #include <vector>
 
-template <typename RegexBackend>
-struct StringsReplaceRegexTest : public cudf::test::BaseFixture {};
+struct StringsReplaceRegexTest
+  : public cudf::test::BaseFixture,
+    public ::testing::WithParamInterface<cudf::strings::regex_backend> {};
 
-TYPED_TEST_SUITE(StringsReplaceRegexTest, cudf::test::regex_backends);
+INSTANTIATE_TEST_SUITE_P(Backends,
+                         StringsReplaceRegexTest,
+                         ::testing::Values(cudf::strings::regex_backend::INTERPRETER,
+                                           cudf::strings::regex_backend::EXPERIMENTAL_JIT));
 
-TYPED_TEST(StringsReplaceRegexTest, ReplaceRegexTest)
+TEST_P(StringsReplaceRegexTest, ReplaceRegexTest)
 {
   std::vector<char const*> h_strings{"the quick brown fox jumps over the lazy dog",
                                      "the fat cat lays next to the other accénted cat",
@@ -52,26 +59,23 @@ TYPED_TEST(StringsReplaceRegexTest, ReplaceRegexTest)
   auto repl    = cudf::string_scalar("=");
   cudf::test::strings_column_wrapper expected(
     h_expected.begin(), h_expected.end(), cudf::test::iterators::nulls_from_nullptrs(h_expected));
-  auto prog = TypeParam::create_replace(
-    pattern,
-    {.replacement       = "=",
-     .span_cache_policy = cudf::experimental::regex_jit_span_cache_policy::FORCE});
-  auto results = TypeParam::replace_re(strings_view, *prog, repl);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_re(strings_view, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, InvalidRegex)
+TEST_P(StringsReplaceRegexTest, InvalidRegex)
 {
   // these are quantifiers that do not have a preceding character/class
-  EXPECT_THROW(TypeParam::create_replace("*"), cudf::logic_error);
-  EXPECT_THROW(TypeParam::create_replace("|"), cudf::logic_error);
-  EXPECT_THROW(TypeParam::create_replace("+"), cudf::logic_error);
-  EXPECT_THROW(TypeParam::create_replace("ab(*)"), cudf::logic_error);
-  EXPECT_THROW(TypeParam::create_replace("\\"), cudf::logic_error);
-  EXPECT_THROW(TypeParam::create_replace("\\p"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("*", GetParam()), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("|", GetParam()), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("+", GetParam()), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("ab(*)", GetParam()), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("\\", GetParam()), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("\\p", GetParam()), cudf::logic_error);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, WithEmptyPattern)
+TEST_P(StringsReplaceRegexTest, WithEmptyPattern)
 {
   std::vector<char const*> h_strings{"asd", "xcv"};
   cudf::test::strings_column_wrapper strings(
@@ -80,12 +84,12 @@ TYPED_TEST(StringsReplaceRegexTest, WithEmptyPattern)
 
   auto empty_pattern = std::string("");
   auto repl          = cudf::string_scalar("bbb");
-  auto prog          = TypeParam::create_replace(empty_pattern, {.replacement = "bbb"});
-  auto results       = TypeParam::replace_re(strings_view, *prog, repl);
+  auto prog          = cudf::strings::regex_program::create(empty_pattern, GetParam());
+  auto results       = cudf::strings::replace_re(strings_view, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, strings);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, MultiReplacement)
+TEST_P(StringsReplaceRegexTest, MultiReplacement)
 {
   cudf::test::strings_column_wrapper input({"aba bcd aba", "abababa abababa"});
   auto sv = cudf::strings_column_view(input);
@@ -93,16 +97,16 @@ TYPED_TEST(StringsReplaceRegexTest, MultiReplacement)
   auto pattern = std::string("aba");
   auto repl    = cudf::string_scalar("_");
   cudf::test::strings_column_wrapper expected({"_ bcd _", "_b_ abababa"});
-  auto prog    = TypeParam::create_replace(pattern, {.replacement = "_", .max_replace_count = 2});
-  auto results = TypeParam::replace_re(sv, *prog, repl, 2);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_re(sv, *prog, repl, 2);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
-  prog    = TypeParam::create_replace(pattern, {.replacement = "_", .max_replace_count = 0});
-  results = TypeParam::replace_re(sv, *prog, repl, 0);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  results = cudf::strings::replace_re(sv, *prog, repl, 0);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, input);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, WordBoundary)
+TEST_P(StringsReplaceRegexTest, WordBoundary)
 {
   cudf::test::strings_column_wrapper input({"aba bcd\naba", "zéz", "A1B2-é3", "e é", "_", "a_b"});
   auto sv = cudf::strings_column_view(input);
@@ -111,19 +115,19 @@ TYPED_TEST(StringsReplaceRegexTest, WordBoundary)
   auto repl     = cudf::string_scalar("X");
   auto expected = cudf::test::strings_column_wrapper(
     {"XabaX XbcdX\nXabaX", "XzézX", "XA1B2X-Xé3X", "XeX XéX", "X_X", "Xa_bX"});
-  auto prog    = TypeParam::create_replace(pattern, {.replacement = "X"});
-  auto results = TypeParam::replace_re(sv, *prog, repl);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
   pattern  = std::string("\\B");
   expected = cudf::test::strings_column_wrapper(
     {"aXbXa bXcXd\naXbXa", "zXéXz", "AX1XBX2-éX3", "e é", "_", "aX_Xb"});
-  prog    = TypeParam::create_replace(pattern, {.replacement = "X"});
-  results = TypeParam::replace_re(sv, *prog, repl);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, Alternation)
+TEST_P(StringsReplaceRegexTest, Alternation)
 {
   cudf::test::strings_column_wrapper input(
     {"16  6  brr  232323  1  hello  90", "123 ABC 00 2022", "abé123  4567  89xyz"});
@@ -133,17 +137,17 @@ TYPED_TEST(StringsReplaceRegexTest, Alternation)
   auto repl    = cudf::string_scalar("_");
   auto expected =
     cudf::test::strings_column_wrapper({"__ brr __ hello _", "_ABC_2022", "abé123 _ 89xyz"});
-  auto prog    = TypeParam::create_replace(pattern, {.replacement = "_"});
-  auto results = TypeParam::replace_re(sv, *prog, repl);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
   pattern = std::string(R"((\s|^)\d+($|\s))");
-  prog    = TypeParam::create_replace(pattern, {.replacement = "_"});
-  results = TypeParam::replace_re(sv, *prog, repl);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ZeroLengthMatch)
+TEST_P(StringsReplaceRegexTest, ZeroLengthMatch)
 {
   cudf::test::strings_column_wrapper input({"DD", "zéz", "DsDs", ""});
   auto sv = cudf::strings_column_view(input);
@@ -151,46 +155,46 @@ TYPED_TEST(StringsReplaceRegexTest, ZeroLengthMatch)
   auto pattern  = std::string("D*");
   auto repl     = cudf::string_scalar("_");
   auto expected = cudf::test::strings_column_wrapper({"__", "_z_é_z_", "__s__s_", "_"});
-  auto prog     = TypeParam::create_replace(pattern, {.replacement = "_"});
-  auto results  = TypeParam::replace_re(sv, *prog, repl);
+  auto prog     = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results  = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
   pattern  = std::string("D?s?");
   expected = cudf::test::strings_column_wrapper({"___", "_z_é_z_", "___", "_"});
-  prog     = TypeParam::create_replace(pattern, {.replacement = "_"});
-  results  = TypeParam::replace_re(sv, *prog, repl);
+  prog     = cudf::strings::regex_program::create(pattern, GetParam());
+  results  = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ZeroRangeQuantifier)
+TEST_P(StringsReplaceRegexTest, ZeroRangeQuantifier)
 {
   auto input = cudf::test::strings_column_wrapper({"a", "", "123", "XYAZ", "abc", "zéyab"});
   auto sv    = cudf::strings_column_view(input);
 
   auto pattern  = std::string("A{0,5}");
-  auto prog     = TypeParam::create_replace(pattern, {.replacement = "_"});
+  auto prog     = cudf::strings::regex_program::create(pattern, GetParam());
   auto repl     = cudf::string_scalar("_");
   auto expected = cudf::test::strings_column_wrapper(
     {"_a_", "_", "_1_2_3_", "_X_Y__Z_", "_a_b_c_", "_z_é_y_a_b_"});
-  auto results = TypeParam::replace_re(sv, *prog, repl);
+  auto results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 
   pattern = std::string("[a0-9]{0,2}");
-  prog    = TypeParam::create_replace(pattern, {.replacement = "_"});
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
   expected =
     cudf::test::strings_column_wrapper({"__", "_", "___", "_X_Y_A_Z_", "__b_c_", "_z_é_y__b_"});
-  results = TypeParam::replace_re(sv, *prog, repl);
+  results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 
   pattern = std::string("(?:ab){0,3}");
-  prog    = TypeParam::create_replace(pattern, {.replacement = "_"});
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
   expected =
     cudf::test::strings_column_wrapper({"_a_", "_", "_1_2_3_", "_X_Y_A_Z_", "__c_", "_z_é_y__"});
-  results = TypeParam::replace_re(sv, *prog, repl);
+  results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, Multiline)
+TEST_P(StringsReplaceRegexTest, Multiline)
 {
   auto const multiline = cudf::strings::regex_flags::MULTILINE;
 
@@ -201,13 +205,13 @@ TYPED_TEST(StringsReplaceRegexTest, Multiline)
   auto pattern = std::string("^aba$");
   auto repl    = cudf::string_scalar("_");
   cudf::test::strings_column_wrapper expected_ml({"bcd\n_\nefg", "_\naba abab\n_", "_"});
-  auto prog    = TypeParam::create_replace(pattern, {.replacement = "_"}, multiline);
-  auto results = TypeParam::replace_re(sv, *prog, repl);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam(), multiline);
+  auto results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_ml);
 
   cudf::test::strings_column_wrapper expected({"bcd\naba\nefg", "aba\naba abab\naba", "_"});
-  prog    = TypeParam::create_replace(pattern, {.replacement = "_"});
-  results = TypeParam::replace_re(sv, *prog, repl);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  results = cudf::strings::replace_re(sv, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
   // backref-replace
@@ -215,19 +219,18 @@ TYPED_TEST(StringsReplaceRegexTest, Multiline)
   pattern            = std::string("(^aba)");
   cudf::test::strings_column_wrapper br_expected_ml(
     {"bcd\n[aba]\nefg", "[aba]\n[aba] abab\n[aba]", "[aba]"});
-  prog =
-    TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template}, multiline);
-  results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam(), multiline);
+  results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, br_expected_ml);
 
   cudf::test::strings_column_wrapper br_expected(
     {"bcd\naba\nefg", "[aba]\naba abab\naba", "[aba]"});
-  prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, br_expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, SpecialNewLines)
+TEST_P(StringsReplaceRegexTest, SpecialNewLines)
 {
   auto input   = cudf::test::strings_column_wrapper({"zzé" NEXT_LINE "qqq" NEXT_LINE "zzé",
                                                      "qqq" NEXT_LINE "zzé" NEXT_LINE "lll",
@@ -238,9 +241,9 @@ TYPED_TEST(StringsReplaceRegexTest, SpecialNewLines)
   auto view    = cudf::strings_column_view(input);
   auto repl    = cudf::string_scalar("_");
   auto pattern = std::string("^zzé$");
-  auto prog    = TypeParam::create_replace(
-    pattern, {.replacement = "_"}, cudf::strings::regex_flags::EXT_NEWLINE);
-  auto results  = TypeParam::replace_re(view, *prog, repl);
+  auto prog    = cudf::strings::regex_program::create(
+    pattern, GetParam(), cudf::strings::regex_flags::EXT_NEWLINE);
+  auto results  = cudf::strings::replace_re(view, *prog, repl);
   auto expected = cudf::test::strings_column_wrapper({"zzé" NEXT_LINE "qqq" NEXT_LINE "zzé",
                                                       "qqq" NEXT_LINE "zzé" NEXT_LINE "lll",
                                                       "_",
@@ -251,8 +254,8 @@ TYPED_TEST(StringsReplaceRegexTest, SpecialNewLines)
 
   auto both_flags = static_cast<cudf::strings::regex_flags>(
     cudf::strings::regex_flags::EXT_NEWLINE | cudf::strings::regex_flags::MULTILINE);
-  auto prog_ml = TypeParam::create_replace(pattern, {.replacement = "_"}, both_flags);
-  results      = TypeParam::replace_re(view, *prog_ml, repl);
+  auto prog_ml = cudf::strings::regex_program::create(pattern, GetParam(), both_flags);
+  results      = cudf::strings::replace_re(view, *prog_ml, repl);
   expected     = cudf::test::strings_column_wrapper({"_" NEXT_LINE "qqq" NEXT_LINE "_",
                                                      "qqq" NEXT_LINE "_" NEXT_LINE "lll",
                                                      "_",
@@ -263,9 +266,8 @@ TYPED_TEST(StringsReplaceRegexTest, SpecialNewLines)
 
   auto repl_template = std::string("[\\1]");
   pattern            = std::string("(^zzé$)");
-  prog =
-    TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template}, both_flags);
-  results  = TypeParam::replace_with_backrefs(view, *prog, repl_template);
+  prog               = cudf::strings::regex_program::create(pattern, GetParam(), both_flags);
+  results            = cudf::strings::replace_with_backrefs(view, *prog, repl_template);
   expected = cudf::test::strings_column_wrapper({"[zzé]" NEXT_LINE "qqq" NEXT_LINE "[zzé]",
                                                  "qqq" NEXT_LINE "[zzé]" NEXT_LINE "lll",
                                                  "[zzé]",
@@ -275,7 +277,7 @@ TYPED_TEST(StringsReplaceRegexTest, SpecialNewLines)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view(), expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexTest)
+TEST_P(StringsReplaceRegexTest, ReplaceBackrefsRegexTest)
 {
   std::vector<char const*> h_strings{"the quick brown fox jumps over the lazy dog",
                                      "the fat cat lays next to the other accénted cat",
@@ -301,12 +303,12 @@ TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexTest)
   auto repl_template = std::string("\\1-\\2");
   cudf::test::strings_column_wrapper expected(
     h_expected.begin(), h_expected.end(), cudf::test::iterators::nulls_from_nullptrs(h_expected));
-  auto prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  auto results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexAltIndexPatternTest)
+TEST_P(StringsReplaceRegexTest, ReplaceBackrefsRegexAltIndexPatternTest)
 {
   cudf::test::strings_column_wrapper input({"12-3 34-5 67-89", "0-99: 777-888:: 5673-0"});
   auto sv = cudf::strings_column_view(input);
@@ -316,12 +318,12 @@ TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexAltIndexPatternTest)
 
   cudf::test::strings_column_wrapper expected(
     {"3 X 120 5 X 340 89 X 670", "99 X 00: 888 X 7770:: 0 X 56730"});
-  auto prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  auto results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexReversedTest)
+TEST_P(StringsReplaceRegexTest, ReplaceBackrefsRegexReversedTest)
 {
   cudf::test::strings_column_wrapper strings(
     {"A543", "Z756", "", "tést-string", "two-thréé four-fivé", "abcd-éfgh", "tést-string-again"});
@@ -337,12 +339,12 @@ TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexReversedTest)
                                                "twXt+oZhréé fouXf+rZivé",
                                                "abcXé+dZfgh",
                                                "tésXs+tZtrinXa+gZgain"});
-  auto prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  auto results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, BackrefWithGreedyQuantifier)
+TEST_P(StringsReplaceRegexTest, BackrefWithGreedyQuantifier)
 {
   cudf::test::strings_column_wrapper input(
     {"<h1>title</h1><h2>ABC</h2>", "<h1>1234567</h1><h2>XYZ</h2>"});
@@ -353,17 +355,17 @@ TYPED_TEST(StringsReplaceRegexTest, BackrefWithGreedyQuantifier)
 
   cudf::test::strings_column_wrapper expected(
     {"<h2>title</h2><p>ABC</p>", "<h2>1234567</h2><p>XYZ</p>"});
-  auto prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  auto results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
   pattern = std::string("<h1>([a-z\\d]+)</h1><h2>([A-Z]+)</h2>");
-  prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexZeroIndexTest)
+TEST_P(StringsReplaceRegexTest, ReplaceBackrefsRegexZeroIndexTest)
 {
   cudf::test::strings_column_wrapper strings(
     {"TEST123", "TEST1TEST2", "TEST2-TEST1122", "TEST1-TEST-T", "TES3"});
@@ -379,12 +381,12 @@ TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexZeroIndexTest)
     "TEST1: TEST, 1; -TEST-T",
     "TES3",
   });
-  auto prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  auto results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsWithEmptyCapture)
+TEST_P(StringsReplaceRegexTest, ReplaceBackrefsWithEmptyCapture)
 {
   cudf::test::strings_column_wrapper input({"one\ntwo", "three\n\n", "four\r\n"});
   auto sv = cudf::strings_column_view(input);
@@ -394,39 +396,39 @@ TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsWithEmptyCapture)
   auto repl_template = std::string("[\\1]");
   auto expected =
     cudf::test::strings_column_wrapper({"one\ntwo[]", "three\n[]\n[]", "four[\r\n][]"});
-  auto prog    = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  auto results = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  auto prog    = cudf::strings::regex_program::create(pattern, GetParam());
+  auto results = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
   // https://github.com/NVIDIA/cudf/issues/22707
   pattern  = std::string("^(a?)");
   expected = cudf::test::strings_column_wrapper({"[]one\ntwo", "[]three\n\n", "[]four\r\n"});
-  prog     = TypeParam::create_replace_with_backrefs(pattern, {.replacement = repl_template});
-  results  = TypeParam::replace_with_backrefs(sv, *prog, repl_template);
+  prog     = cudf::strings::regex_program::create(pattern, GetParam());
+  results  = cudf::strings::replace_with_backrefs(sv, *prog, repl_template);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, ReplaceBackrefsRegexErrorTest)
+TEST_P(StringsReplaceRegexTest, ReplaceBackrefsRegexErrorTest)
 {
   cudf::test::strings_column_wrapper strings({"this string left intentionally blank"});
   auto view = cudf::strings_column_view(strings);
 
   // group index(3) exceeds the group count(2)
-  auto prog = TypeParam::create_replace_with_backrefs("(\\w).(\\w)", {.replacement = "\\3"});
-  EXPECT_THROW(TypeParam::replace_with_backrefs(view, *prog, "\\3"), cudf::logic_error);
-  prog = TypeParam::create_replace_with_backrefs("", {.replacement = "\\1"});
-  EXPECT_THROW(TypeParam::replace_with_backrefs(view, *prog, "\\1"), cudf::logic_error);
-  prog = TypeParam::create_replace_with_backrefs("(\\w)", {.replacement = ""});
-  EXPECT_THROW(TypeParam::replace_with_backrefs(view, *prog, ""), cudf::logic_error);
+  auto prog = cudf::strings::regex_program::create("(\\w).(\\w)", GetParam());
+  EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, "\\3"), cudf::logic_error);
+  prog = cudf::strings::regex_program::create("", GetParam());
+  EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, "\\1"), cudf::logic_error);
+  prog = cudf::strings::regex_program::create("(\\w)", GetParam());
+  EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, ""), cudf::logic_error);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, MediumReplaceRegex)
+TEST_P(StringsReplaceRegexTest, MediumReplaceRegex)
 {
   // This results in 95 regex instructions and falls in the 'medium' range.
   std::string medium_regex =
     "hello @abc @def world The quick brown @fox jumps over the lazy @dog hello "
     "http://www.world.com";
-  auto prog = TypeParam::create_replace(medium_regex, {.replacement = ""});
+  auto prog = cudf::strings::regex_program::create(medium_regex, GetParam());
 
   std::vector<char const*> h_strings{
     "hello @abc @def world The quick brown @fox jumps over the lazy @dog hello "
@@ -439,7 +441,7 @@ TYPED_TEST(StringsReplaceRegexTest, MediumReplaceRegex)
     }));
 
   auto strings_view = cudf::strings_column_view(strings);
-  auto results      = TypeParam::replace_re(strings_view, *prog);
+  auto results      = cudf::strings::replace_re(strings_view, *prog);
   std::vector<char const*> h_expected{
     " thats all", "12345678901234567890", "abcdefghijklmnopqrstuvwxyz"};
   cudf::test::strings_column_wrapper expected(
@@ -449,13 +451,13 @@ TYPED_TEST(StringsReplaceRegexTest, MediumReplaceRegex)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, LargeReplaceRegex)
+TEST_P(StringsReplaceRegexTest, LargeReplaceRegex)
 {
   // This results in 117 regex instructions and falls in the 'large' range.
   std::string large_regex =
     "hello @abc @def world The (quick) brown @fox jumps over the lazy @dog hello "
     "http://www.world.com I'm here @home zzzz";
-  auto prog = TypeParam::create_replace(large_regex, {.replacement = ""});
+  auto prog = cudf::strings::regex_program::create(large_regex, GetParam());
 
   std::vector<char const*> h_strings{
     "zzzz hello @abc @def world The quick brown @fox jumps over the lazy @dog hello "
@@ -468,7 +470,7 @@ TYPED_TEST(StringsReplaceRegexTest, LargeReplaceRegex)
     }));
 
   auto strings_view = cudf::strings_column_view(strings);
-  auto results      = TypeParam::replace_re(strings_view, *prog);
+  auto results      = cudf::strings::replace_re(strings_view, *prog);
   std::vector<char const*> h_expected{
     "zzzz ", "12345678901234567890", "abcdefghijklmnopqrstuvwxyz"};
   cudf::test::strings_column_wrapper expected(
@@ -478,24 +480,24 @@ TYPED_TEST(StringsReplaceRegexTest, LargeReplaceRegex)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, CrlfLineAnchorExtNewline)
+TEST_P(StringsReplaceRegexTest, CrlfLineAnchorExtNewline)
 {
   // \r\n is a single terminator: regexp_replace("abc\r\n","abc$","[X]") -> "[X]\r\n".
   // Expected values verified against OpenJDK 17 java.util.regex replaceAll (default flags).
   auto input = cudf::test::strings_column_wrapper(
     {"abc\r\n", "abc\n", "abc\r", "abc", "a\r\nb", "abc\r\n\r\n", "", "abc" NEXT_LINE});
   auto view = cudf::strings_column_view(input);
-  auto prog = TypeParam::create_replace(
-    "abc$", {.replacement = "[X]"}, cudf::strings::regex_flags::EXT_NEWLINE);
+  auto prog = cudf::strings::regex_program::create(
+    "abc$", GetParam(), cudf::strings::regex_flags::EXT_NEWLINE);
   auto repl = cudf::string_scalar("[X]");
 
-  auto results  = TypeParam::replace_re(view, *prog, repl);
+  auto results  = cudf::strings::replace_re(view, *prog, repl);
   auto expected = cudf::test::strings_column_wrapper(
     {"[X]\r\n", "[X]\n", "[X]\r", "[X]", "a\r\nb", "abc\r\n\r\n", "", "[X]" NEXT_LINE});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
-TYPED_TEST(StringsReplaceRegexTest, CrlfEdgeCasesExtNewline)
+TEST_P(StringsReplaceRegexTest, CrlfEdgeCasesExtNewline)
 {
   // Full edge column; expecteds verified vs OpenJDK 17 replaceAll (default flags).
   // Each row bundles every replacement output for one input, so adding an input or
@@ -535,19 +537,19 @@ TYPED_TEST(StringsReplaceRegexTest, CrlfEdgeCasesExtNewline)
   };
 
   {  // replace_re  abc$ -> [X]   (\r\n preserved as a unit)
-    auto p = TypeParam::create_replace("abc$", {.replacement = "[X]"}, EXT);
+    auto p = cudf::strings::regex_program::create("abc$", GetParam(), EXT);
     auto r = cudf::string_scalar("[X]");
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*TypeParam::replace_re(view, *p, r),
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::replace_re(view, *p, r),
                                    str_col(&edge_case::exp_abc_dollar_X));
   }
   {  // replace_with_backrefs  (abc)$ -> [\1]   (the spark-rapids scenario, native pattern)
-    auto p = TypeParam::create_replace_with_backrefs("(abc)$", {.replacement = "[\\1]"}, EXT);
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*TypeParam::replace_with_backrefs(view, *p, "[\\1]"),
+    auto p = cudf::strings::regex_program::create("(abc)$", GetParam(), EXT);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::replace_with_backrefs(view, *p, "[\\1]"),
                                    str_col(&edge_case::exp_abc_backref));
   }
 }
 
-TYPED_TEST(StringsReplaceRegexTest, AlternationPriorityFirstWins)
+TEST_P(StringsReplaceRegexTest, AlternationPriorityFirstWins)
 {
   // Leftmost-first (first-alternative-wins): when a shorter first alternative is a prefix of a
   // longer second, the shorter match is consumed and the remainder is left for the next search.
@@ -558,8 +560,8 @@ TYPED_TEST(StringsReplaceRegexTest, AlternationPriorityFirstWins)
     auto input =
       cudf::test::strings_column_wrapper({"foo", "foobar", "foobarbaz", "bar", "xfoobar", ""});
     auto sv      = cudf::strings_column_view(input);
-    auto prog    = TypeParam::create_replace("foo|foobar", {.replacement = "X"});
-    auto results = TypeParam::replace_re(sv, *prog, repl);
+    auto prog    = cudf::strings::regex_program::create("foo|foobar", GetParam());
+    auto results = cudf::strings::replace_re(sv, *prog, repl);
     cudf::test::strings_column_wrapper expected({"X", "Xbar", "Xbarbaz", "bar", "xXbar", ""});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
@@ -567,8 +569,8 @@ TYPED_TEST(StringsReplaceRegexTest, AlternationPriorityFirstWins)
     // "cat" wins over "catch": "catch" becomes "Xch".
     auto input   = cudf::test::strings_column_wrapper({"cat", "catch", "catfish", "dog", ""});
     auto sv      = cudf::strings_column_view(input);
-    auto prog    = TypeParam::create_replace("cat|catch", {.replacement = "X"});
-    auto results = TypeParam::replace_re(sv, *prog, repl);
+    auto prog    = cudf::strings::regex_program::create("cat|catch", GetParam());
+    auto results = cudf::strings::replace_re(sv, *prog, repl);
     cudf::test::strings_column_wrapper expected({"X", "Xch", "Xfish", "dog", ""});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }

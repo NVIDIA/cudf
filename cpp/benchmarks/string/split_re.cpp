@@ -8,7 +8,6 @@
 
 #include <cudf_test/column_wrapper.hpp>
 
-#include <cudf/strings/experimental/regex.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/split/split_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -45,10 +44,10 @@ static void bench_split_re(nvbench::state& state)
   }
 
   auto& pattern = patterns[pattern_index];
-  auto prog = backend == "interpreter" ? cudf::strings::regex_program::create(pattern) : nullptr;
-  auto jit_program = backend == "jit"
-                       ? cudf::experimental::regex_jit_program::create_split_record(pattern)
-                       : nullptr;
+  auto prog     = cudf::strings::regex_program::create(
+    pattern,
+    backend == "jit" ? cudf::strings::regex_backend::EXPERIMENTAL_JIT
+                         : cudf::strings::regex_backend::INTERPRETER);
 
   data_profile const profile = data_profile_builder().distribution(
     cudf::type_id::STRING, distribution_id::NORMAL, min_width, max_width);
@@ -63,11 +62,7 @@ static void bench_split_re(nvbench::state& state)
   auto const mem_stats_logger = cudf::memory_stats_logger();
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
     auto const stream = cuda::stream_ref{launch.get_stream().get_stream()};
-    if (backend == "jit") {
-      static_cast<void>(cudf::experimental::split_record_re(input, *jit_program, -1, stream));
-    } else {
-      static_cast<void>(cudf::strings::split_record_re(input, *prog, -1, stream));
-    }
+    static_cast<void>(cudf::strings::split_record_re(input, *prog, -1, stream));
   });
   state.add_buffer_size(
     mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");

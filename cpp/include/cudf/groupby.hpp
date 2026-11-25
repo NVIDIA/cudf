@@ -431,7 +431,9 @@ struct streaming_aggregation_request {
  *
  * The `max_distinct_keys` parameter sets the upper bound on the number of distinct key
  * combinations across the lifetime of this object. The hash set and companion key-index
- * storage have fixed capacities determined by this bound. Aggregate capacity grows
+ * storage never exceed the capacities determined by this bound: they are sized from the first
+ * batch and rebuilt once at those capacities when the stored keys and a later batch no longer
+ * fit. Aggregate capacity grows
  * with observed groups and may hold multiple partials per group, with the number of
  * partials bounded based on batch size. Stored distinct keys grow with the number of
  * distinct keys actually seen, so incremental key storage is O(`distinct_keys()` × key_size)
@@ -477,9 +479,9 @@ class streaming_groupby {
    * @param key_indices Indices of columns in the data table that serve as groupby keys
    * @param requests The aggregations to perform and which columns to aggregate
    * @param max_distinct_keys Upper bound on distinct key combinations. The hash set is sized to
-   *        approximately twice this bound and companion vectors to this bound. Aggregate state
-   *        grows with observed groups and uses bounded partials based on batch size. Cumulative
-   *        input rows are not bounded.
+   *        at most approximately twice this bound and companion vectors to at most this bound.
+   *        Aggregate state grows with observed groups and uses bounded partials based on batch
+   *        size. Cumulative input rows are not bounded.
    * @param null_handling Indicates whether rows in keys that contain NULL values should be included
    * @param mr Device memory resource used to allocate all persistent state, including the hash
    *        table, stored keys, and aggregate results. Temporary allocations made by aggregate()

@@ -24,6 +24,7 @@
 #include <cuda/stream>
 
 #include <atomic>
+#include <cstddef>
 #include <memory>
 #include <mutex>
 #include <vector>
@@ -249,7 +250,7 @@ struct aggregate_state {
   std::vector<int8_t> _is_agg_intermediate;
   bool _has_compound_aggs{false};
 
-  // Result columns grow geometrically with observed groups; lookup capacity stays fixed.
+  // Result columns grow geometrically with observed groups.
   size_type _aggregate_capacity{0};
   // Physical partial row = partial * _aggregate_capacity + group. Budget counts partial rows,
   // growing only when an observed batch budget at least doubles the previous one.
@@ -337,7 +338,7 @@ struct streaming_groupby::impl : aggregate_state {
   /// no batches produced any groups (e.g. first batch empty or fully null-excluded).
   std::unique_ptr<table> _empty_key_schema;
 
-  /// Companion vector indexed by dense ID, sized to max_distinct_keys.
+  /// Companion vector indexed by dense ID, with an entry for every key the hash set can hold.
   /// Each entry identifies the compacted batch containing this dense ID.
   std::unique_ptr<cuda::device_buffer<size_type>> _key_batch_ids;
 
@@ -352,7 +353,11 @@ struct streaming_groupby::impl : aggregate_state {
        cuda::mr::any_resource<cuda::mr::device_accessible> mr);
 
   void initialize(table_view const& data, cuda::stream_ref stream);
-  void create_key_set(cuda::stream_ref stream);
+  [[nodiscard]] std::size_t full_key_set_capacity() const;
+  [[nodiscard]] std::size_t key_set_capacity(size_type batch_size) const;
+  void create_key_set(std::size_t capacity, cuda::stream_ref stream);
+  /// Replaces the hash set with one of full capacity that holds the stored keys.
+  void rebuild_key_set(cuda::stream_ref stream);
   void ensure_aggregate_capacity(size_type required,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr);

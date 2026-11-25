@@ -809,6 +809,50 @@ TEST_F(StreamingGroupbyTest, NewKeysInLaterBatches)
   auto [keys, results] = streaming_agg.finalize();
 
   verify_against_groupby(keys, results, {batch1, batch2, batch3}, KEY_COL, reqs);
+
+  // The key set is sized from the first batch, so the second batch still fits and the third does
+  // not: the set is then rebuilt at the size of the bound from the keys of both stored batches.
+  constexpr cudf::size_type max_distinct_keys = 1 << 21;
+  constexpr int64_t full_key_set_bytes        = 2LL * sizeof(cudf::size_type) * max_distinct_keys;
+  std::vector<K> key_data;
+  for (K i = 0; i < 1'000; ++i) {
+    key_data.push_back(i % 10);
+  }
+  for (K i = 0; i < 100'000; ++i) {
+    key_data.push_back(i);
+  }
+  // Keys of both stored batches and new ones.
+  for (K i = 0; i < 40'000; ++i) {
+    key_data.push_back(3 * i);
+  }
+  // The null key is stored by the first batch and looked up again by the third. The nested
+  // keys have no nulls, so only their nesting makes the hashes check validity.
+  std::vector<bool> validity(key_data.size(), true);
+  validity.front() = validity.back() = false;
+  cudf::test::fixed_width_column_wrapper<K> nullable_keys(
+    key_data.begin(), key_data.end(), validity.begin());
+  cudf::test::fixed_width_column_wrapper<K> child(key_data.begin(), key_data.end());
+  cudf::test::structs_column_wrapper nested_keys{{child}};
+  cudf::test::fixed_width_column_wrapper<V> values(key_data.begin(), key_data.end());
+
+  for (auto const& key_column :
+       {cudf::column_view{nullable_keys}, cudf::column_view{nested_keys}}) {
+    SCOPED_TRACE(key_column.type().id() == cudf::type_id::STRUCT ? "nested keys" : "nullable keys");
+    auto const batches = cudf::split(cudf::table_view{{key_column, values}}, {1'000, 101'000});
+    auto mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+    cudf::groupby::streaming_groupby large_bound_agg(
+      KEY_COL, reqs, max_distinct_keys, cudf::null_policy::INCLUDE, mr);
+    auto const is_full_size = [&] { return mr.get_bytes_counter().value >= full_key_set_bytes; };
+    large_bound_agg.aggregate(batches[0]);
+    large_bound_agg.aggregate(batches[1]);
+    EXPECT_FALSE(is_full_size());
+    large_bound_agg.aggregate(batches[2]);
+    EXPECT_TRUE(is_full_size());
+
+    auto [large_bound_keys, large_bound_results] = large_bound_agg.finalize();
+    verify_against_groupby(
+      large_bound_keys, large_bound_results, batches, KEY_COL, reqs, cudf::null_policy::INCLUDE);
+  }
 }
 
 TEST_F(StreamingGroupbyTest, MultipleRequestsOnDifferentColumns)

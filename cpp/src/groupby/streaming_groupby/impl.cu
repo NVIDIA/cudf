@@ -158,6 +158,27 @@ struct is_atomic_aggregation_supported {
   }
 };
 
+/*
+ * Inserts a compacted batch key into an emptied hash set and records its compacted batch ID.
+ * Stored keys are distinct, so each takes the first empty slot of its probe sequence.
+ */
+template <typename Hasher>
+struct reinsert_stored_key_fn {
+  detail::hash::hash_set_ref set;
+  Hasher hasher;
+  size_type* key_batch_ids;
+  size_type batch_id;
+  size_type dense_id_offset;
+
+  __device__ void operator()(size_type row) const
+  {
+    auto const never_equal = [](size_type, size_type) { return false; };
+    size_type representative{};
+    set.insert(dense_id_offset + row, hasher(row), never_equal, representative);
+    key_batch_ids[dense_id_offset + row] = batch_id;
+  }
+};
+
 void validate_requests(host_span<streaming_aggregation_request const> requests)
 {
   for (auto const& req : requests) {
@@ -249,10 +270,6 @@ void streaming_groupby::impl::initialize(table_view const& data, cuda::stream_re
   _empty_key_schema = std::make_unique<table>(std::move(empty_key_cols));
 
   initialize_aggregates(data, stream, mr);
-
-  // Companion vector: one compacted batch ID per dense group.
-  _key_batch_ids = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), _max_distinct_keys, cuda::no_init);
 
   _initialized = true;
 }
@@ -453,15 +470,62 @@ void aggregate_state::reshape_aggregate_results(size_type old_groups,
   _partials_per_group = next_partials_per_group;
 }
 
-void streaming_groupby::impl::create_key_set(cuda::stream_ref stream)
+std::size_t streaming_groupby::impl::full_key_set_capacity() const
 {
   // Space for up to twice the bound also lets an over-capacity batch finish
   // insertion before the existing distinct-key check invalidates the object.
-  auto const capacity = static_cast<std::size_t>(
+  return static_cast<std::size_t>(
     std::ceil(_max_distinct_keys / cudf::detail::CUCO_DESIRED_LOAD_FACTOR));
-  _key_set = std::make_unique<cuda::device_buffer<size_type>>(stream, _mr, capacity, cuda::no_init);
-  CUDF_CUDA_TRY(
-    cudaMemsetAsync(_key_set->data(), 0xff, capacity * sizeof(size_type), stream.get()));
+}
+
+std::size_t streaming_groupby::impl::key_set_capacity(size_type batch_size) const
+{
+  // Twice the slots the first batch needs, so that later batches and the stored keys fit too.
+  auto const capacity =
+    static_cast<std::size_t>(2 * std::ceil(batch_size / cudf::detail::CUCO_DESIRED_LOAD_FACTOR));
+  return std::min(full_key_set_capacity(),
+                  std::max<std::size_t>(detail::hash::hash_csr_min_estimated_capacity, capacity));
+}
+
+void streaming_groupby::impl::create_key_set(std::size_t capacity, cuda::stream_ref stream)
+{
+  // Every stored key owns a slot, so there are never more dense IDs than slots.
+  auto key_batch_ids = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, _mr, std::min<std::size_t>(_max_distinct_keys, capacity), cuda::no_init);
+  auto key_set =
+    std::make_unique<cuda::device_buffer<size_type>>(stream, _mr, capacity, cuda::no_init);
+  CUDF_CUDA_TRY(cudaMemsetAsync(key_set->data(), 0xff, capacity * sizeof(size_type), stream.get()));
+  _key_set       = std::move(key_set);
+  _key_batch_ids = std::move(key_batch_ids);
+}
+
+void streaming_groupby::impl::rebuild_key_set(cuda::stream_ref stream)
+{
+  // Earlier insertions precede `stream`. Finish them, then free the arrays they use on this
+  // drained stream before allocating, so that both capacities never coexist.
+  stream.sync();
+  _key_set->set_stream(stream);
+  _key_batch_ids->set_stream(stream);
+  _key_set.reset();
+  _key_batch_ids.reset();
+  create_key_set(full_key_set_capacity(), stream);
+
+  auto const capacity       = static_cast<cuda::std::uint32_t>(_key_set->size());
+  auto const set            = detail::hash::hash_set_ref{_key_set->data(), capacity, capacity};
+  auto const has_null       = cudf::nullate::DYNAMIC{_has_nested_keys || _has_nullable_keys};
+  auto const num_batches    = static_cast<size_type>(_compacted_batches.size());
+  size_type dense_id_offset = 0;
+  for (size_type batch_id = 0; batch_id < num_batches; ++batch_id) {
+    auto const hasher =
+      cudf::detail::row::hash::row_hasher{_preprocessed_batches[batch_id]}.device_hasher(has_null);
+    auto const num_keys = _compacted_batches[batch_id]->num_rows();
+    thrust::for_each_n(
+      rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      cuda::counting_iterator<size_type>{0},
+      num_keys,
+      reinsert_stored_key_fn{set, hasher, _key_batch_ids->data(), batch_id, dense_id_offset});
+    dense_id_offset += num_keys;
+  }
 }
 
 void streaming_groupby::impl::update_nullable_state(table_view const& batch_keys)
@@ -638,6 +702,12 @@ streaming_groupby::impl::do_finalize_and_release(cuda::stream_ref stream, cudf::
 cuda::device_buffer<size_type> streaming_groupby::impl::probe_and_insert(
   table_view const& batch_keys, cuda::stream_ref stream)
 {
+  // A set sized from the first batch must still hold the stored keys and this batch.
+  auto const num_keys = _distinct_keys.load(std::memory_order_relaxed) + batch_keys.num_rows();
+  if (_key_set->size() < full_key_set_capacity() &&
+      num_keys > _key_set->size() * cudf::detail::CUCO_DESIRED_LOAD_FACTOR) {
+    rebuild_key_set(stream);
+  }
   if (_has_nested_keys) { return probe_and_insert_impl<true>(batch_keys, stream); }
   return probe_and_insert_impl<false>(batch_keys, stream);
 }

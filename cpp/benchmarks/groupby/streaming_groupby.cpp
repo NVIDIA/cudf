@@ -163,7 +163,9 @@ void bench_dense_keys(nvbench::state& state, bool direct)
     return;
   }
   // Streaming groupby also requires capacity for every row in an individual batch.
-  run_streaming_groupby(state, batches, {0}, requests, std::max(batch_size, cardinality));
+  auto const max_distinct_keys = static_cast<cudf::size_type>(
+    state.get_int64_or_default("max_distinct_keys", std::max(batch_size, cardinality)));
+  run_streaming_groupby(state, batches, {0}, requests, max_distinct_keys);
 }
 
 void bench_streaming_groupby(nvbench::state& state) { bench_dense_keys(state, false); }
@@ -345,6 +347,15 @@ NVBENCH_BENCH(bench_streaming_groupby)
   .add_int64_axis("cardinality", {32, 256, 512, 65'536, 1'048'576})
   .add_string_axis("key_order", {"uniform_random", "round_robin", "sorted"})
   .add_string_axis("aggs", {"sum", "mixed"});
+
+NVBENCH_BENCH(bench_streaming_groupby)
+  .set_name("streaming_groupby_loose_bound")
+  .add_int64_axis("num_rows", {100'000'000})
+  .add_int64_axis("batch_size", {2'000'000})
+  .add_int64_axis("cardinality", {65'536, 1'048'576})
+  .add_int64_axis("max_distinct_keys", {100'000'000})
+  .add_string_axis("key_order", {"uniform_random"})
+  .add_string_axis("aggs", {"sum"});
 
 NVBENCH_BENCH(bench_direct_groupby)
   .set_name("direct_groupby")

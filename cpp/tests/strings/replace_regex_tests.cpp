@@ -10,6 +10,7 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 
+#include <cudf/copying.hpp>
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/extract.hpp>
 #include <cudf/strings/findall.hpp>
@@ -87,6 +88,23 @@ TEST_P(StringsReplaceRegexTest, WithEmptyPattern)
   auto prog          = cudf::strings::regex_program::create(empty_pattern, GetParam());
   auto results       = cudf::strings::replace_re(strings_view, *prog, repl);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, strings);
+}
+
+TEST_P(StringsReplaceRegexTest, EmptyInput)
+{
+  auto const input = cudf::test::strings_column_wrapper();
+  auto const sv    = cudf::strings_column_view(input);
+
+  auto prog    = cudf::strings::regex_program::create("\\d+", GetParam());
+  auto results = cudf::strings::replace_re(sv, *prog, cudf::string_scalar("#"));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, input);
+
+  results = cudf::strings::replace_re(sv, *prog, cudf::string_scalar("#"), 1);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, input);
+
+  prog    = cudf::strings::regex_program::create("(\\d+)", GetParam());
+  results = cudf::strings::replace_with_backrefs(sv, *prog, "<\\1>");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, input);
 }
 
 TEST_P(StringsReplaceRegexTest, MultiReplacement)
@@ -574,4 +592,30 @@ TEST_P(StringsReplaceRegexTest, AlternationPriorityFirstWins)
     cudf::test::strings_column_wrapper expected({"X", "Xch", "Xfish", "dog", ""});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
+}
+
+TEST_P(StringsReplaceRegexTest, SlicedWithNulls)
+{
+  // rows 0 and 7 are outside the slice and would match if the offset were ignored
+  auto const input = cudf::test::strings_column_wrapper(
+    {"a1 outside", "", "b22 c333", "", "", "d4", "no digits", "e5 outside"},
+    cudf::test::iterators::nulls_at({1, 4}));
+  auto const sliced = cudf::slice(input, {1, 7}).front();
+  auto const sv     = cudf::strings_column_view(sliced);
+  auto const nulls  = cudf::test::iterators::nulls_at({0, 3});
+
+  auto prog    = cudf::strings::regex_program::create("\\d+", GetParam());
+  auto results = cudf::strings::replace_re(sv, *prog, cudf::string_scalar("#"));
+  auto expected =
+    cudf::test::strings_column_wrapper({"", "b# c#", "", "", "d#", "no digits"}, nulls);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  results  = cudf::strings::replace_re(sv, *prog, cudf::string_scalar("#"), 1);
+  expected = cudf::test::strings_column_wrapper({"", "b# c333", "", "", "d#", "no digits"}, nulls);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("([a-z])(\\d+)", GetParam());
+  results  = cudf::strings::replace_with_backrefs(sv, *prog, "\\2\\1");
+  expected = cudf::test::strings_column_wrapper({"", "22b 333c", "", "", "4d", "no digits"}, nulls);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }

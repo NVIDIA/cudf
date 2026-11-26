@@ -9,15 +9,37 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/groupby.hpp>
+#include <cudf/null_mask.hpp>
 
 #include <nvbench/nvbench.cuh>
 
 #include <algorithm>
+#include <cstdint>
 #include <limits>
+#include <memory>
 #include <random>
+#include <utility>
 #include <vector>
 
 namespace {
+
+void execute_benchmark(nvbench::state& state,
+                       cudf::size_type num_rows,
+                       cudf::column_view keys,
+                       std::vector<cudf::groupby::aggregation_request> const& requests)
+{
+  auto const mem_stats_logger = cudf::memory_stats_logger();
+  state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
+  state.exec(nvbench::exec_tag::sync, [&](nvbench::launch&) {
+    auto gb_obj                        = cudf::groupby::groupby(cudf::table_view({keys}));
+    [[maybe_unused]] auto const result = gb_obj.aggregate(requests);
+  });
+
+  auto const elapsed_time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");
+  state.add_element_count(static_cast<double>(num_rows) / elapsed_time, "rows/s");
+  state.add_buffer_size(
+    mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");
+}
 
 template <typename Type, cudf::aggregation::Kind Agg>
 void run_benchmark(nvbench::state& state,
@@ -60,17 +82,7 @@ void run_benchmark(nvbench::state& state,
     requests.emplace_back(std::move(request));
   }
 
-  auto const mem_stats_logger = cudf::memory_stats_logger();
-  state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
-  state.exec(nvbench::exec_tag::sync, [&](nvbench::launch&) {
-    auto gb_obj                        = cudf::groupby::groupby(cudf::table_view({keys}));
-    [[maybe_unused]] auto const result = gb_obj.aggregate(requests);
-  });
-
-  auto const elapsed_time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");
-  state.add_element_count(static_cast<double>(num_rows) / elapsed_time, "rows/s");
-  state.add_buffer_size(
-    mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");
+  execute_benchmark(state, num_rows, keys, requests);
 }
 
 }  // namespace
@@ -127,6 +139,30 @@ std::unique_ptr<cudf::column> make_controlled_keys(cudf::size_type num_rows,
     cudf::host_span<int32_t const>{host_keys.data(), host_keys.size()},
     cudf::get_default_stream());
   return keys;
+}
+
+// A structs column of partial (count, mean, M2) states, as produced by COUNT_VALID/MEAN/M2.
+template <typename CountT>
+std::unique_ptr<cudf::column> make_merge_m2_partials(cudf::size_type num_rows)
+{
+  data_profile const counts_profile =
+    data_profile_builder().no_validity().distribution(cudf::type_to_id<CountT>(),
+                                                      distribution_id::UNIFORM,
+                                                      static_cast<CountT>(1),
+                                                      static_cast<CountT>(100));
+  data_profile const means_profile = data_profile_builder().no_validity().distribution(
+    cudf::type_id::FLOAT64, distribution_id::UNIFORM, -1000.0, 1000.0);
+  data_profile const m2s_profile = data_profile_builder().no_validity().distribution(
+    cudf::type_id::FLOAT64, distribution_id::UNIFORM, 0.0, 1e6);
+  std::vector<std::unique_ptr<cudf::column>> children;
+  children.emplace_back(
+    create_random_column(cudf::type_to_id<CountT>(), row_count{num_rows}, counts_profile));
+  children.emplace_back(
+    create_random_column(cudf::type_id::FLOAT64, row_count{num_rows}, means_profile));
+  children.emplace_back(
+    create_random_column(cudf::type_id::FLOAT64, row_count{num_rows}, m2s_profile));
+  return cudf::make_structs_column(
+    num_rows, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 }  // namespace
@@ -195,3 +231,50 @@ NVBENCH_BENCH_TYPES(bench_groupby_m2_distribution, NVBENCH_TYPE_AXES(Types, AggK
   .add_int64_axis("num_rows", {100'000, 10'000'000})
   .add_float64_axis("null_probability", {0, 0.5})
   .add_int64_axis("num_aggs", {1, 10});
+
+template <typename CountT>
+void bench_groupby_merge_m2(nvbench::state& state, nvbench::type_list<CountT>)
+{
+  auto const distribution = state.get_string("distribution");
+  CUDF_EXPECTS(distribution == "balanced" || distribution == "hot_90_percent",
+               "Unknown key distribution");
+  auto const skewed = distribution == "hot_90_percent";
+  auto const rows   = state.get_int64("num_rows");
+  CUDF_EXPECTS(rows > 0 && rows <= std::numeric_limits<cudf::size_type>::max(),
+               "Require 0 < num_rows <= size_type max");
+  auto const num_rows = static_cast<cudf::size_type>(rows);
+  cudf::size_type num_groups{1};
+  if (!skewed) {
+    auto const group_size = state.get_int64("group_size");
+    CUDF_EXPECTS(group_size > 0, "group_size must be positive");
+    if (group_size > rows) {
+      state.skip("group_size exceeds num_rows");
+      return;
+    }
+    num_groups = static_cast<cudf::size_type>((rows + group_size - 1) / group_size);
+  }
+
+  auto const keys     = make_controlled_keys(num_rows, num_groups, skewed);
+  auto const partials = make_merge_m2_partials<CountT>(num_rows);
+
+  std::vector<cudf::groupby::aggregation_request> requests(1);
+  requests[0].values = partials->view();
+  requests[0].aggregations.push_back(cudf::make_merge_m2_aggregation<cudf::groupby_aggregation>());
+  execute_benchmark(state, num_rows, keys->view(), requests);
+}
+
+// Spark merges with FLOAT64 counts; cudf-polars with INT64.
+using MergeM2CountTypes = nvbench::type_list<int64_t, double>;
+
+NVBENCH_BENCH_TYPES(bench_groupby_merge_m2, NVBENCH_TYPE_AXES(MergeM2CountTypes))
+  .set_name("groupby_merge_m2")
+  .set_type_axes_names({"CountT"})
+  .add_string_axis("distribution", {"balanced"})
+  .add_int64_axis("group_size", {1, 2, 8, 64, 1024, 65536, 10'000'000})
+  .add_int64_axis("num_rows", {100'000, 10'000'000});
+
+NVBENCH_BENCH_TYPES(bench_groupby_merge_m2, NVBENCH_TYPE_AXES(MergeM2CountTypes))
+  .set_name("groupby_merge_m2_skew")
+  .set_type_axes_names({"CountT"})
+  .add_string_axis("distribution", {"hot_90_percent"})
+  .add_int64_axis("num_rows", {100'000, 10'000'000});

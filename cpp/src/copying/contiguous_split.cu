@@ -2595,13 +2595,11 @@ using io::detail::codec_status;
          compression == pack_compression::cascaded_symmetric;
 }
 
-[[nodiscard]] io::detail::nvcomp::cascaded_format cascaded_format_of(pack_compression compression,
-                                                                     type_id value_type)
+[[nodiscard]] io::detail::nvcomp::cascaded_mode cascaded_mode_of(pack_compression compression)
 {
   using io::detail::nvcomp::cascaded_mode;
-  return {value_type,
-          compression == pack_compression::cascaded_symmetric ? cascaded_mode::SYMMETRIC
-                                                              : cascaded_mode::ASYMMETRIC};
+  return compression == pack_compression::cascaded_symmetric ? cascaded_mode::SYMMETRIC
+                                                             : cascaded_mode::ASYMMETRIC;
 }
 
 [[nodiscard]] io::compression_type to_io_compression(pack_compression compression)
@@ -2699,7 +2697,7 @@ struct block_batch {
 {
   if (is_cascaded(batch.codec)) {
     return io::detail::nvcomp::cascaded_compress_max_output_chunk_size(
-      cascaded_format_of(batch.codec, batch.cascaded_type), batch.max_block_bytes);
+      {batch.cascaded_type, cascaded_mode_of(batch.codec)}, batch.max_block_bytes);
   }
   return io::detail::max_compressed_size(to_io_compression(batch.codec), batch.max_block_bytes);
 }
@@ -2776,7 +2774,7 @@ void compress_batch(block_batch const& batch,
 {
   if (is_cascaded(batch.codec)) {
     return io::detail::nvcomp::batched_cascaded_compress(
-      cascaded_format_of(batch.codec, batch.cascaded_type),
+      {batch.cascaded_type, cascaded_mode_of(batch.codec)},
       inputs,
       outputs,
       results,
@@ -4282,7 +4280,7 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
       auto const [d_in, d_out, d_results] = spans(0, task_offsets[num_cascaded]);
       std::vector<io::detail::nvcomp::cascaded_format> formats;
       for (auto const& task : std::span{tasks}.first(num_cascaded)) {
-        formats.push_back(cascaded_format_of(task.codec, task.cascaded_type));
+        formats.push_back({task.cascaded_type, cascaded_mode_of(task.codec)});
       }
       io::detail::nvcomp::batched_cascaded_decompress(
         d_in, d_out, d_results, {task_offsets.data(), num_cascaded + 1}, formats, stream, mr);

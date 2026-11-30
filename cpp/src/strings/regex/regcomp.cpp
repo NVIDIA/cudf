@@ -653,6 +653,9 @@ class regex_parser {
       return CHAR;
     }
 
+    // handle alternation instruction; an alternative may be empty (e.g. `|a`)
+    if (chr == '|') return OR;
+
     // The quantifiers require at least one "real" previous item.
     // We are throwing errors for invalid quantifiers.
     // Another option is to just return CHAR silently here which effectively
@@ -660,9 +663,6 @@ class regex_parser {
     // This could lead to confusion where sometimes unescaped quantifier characters
     // are treated as regex expressions and sometimes they are not.
     CUDF_EXPECTS(!_items.empty(), "invalid regex pattern: nothing to repeat at position 0");
-
-    // handle alternation instruction
-    if (chr == '|') return OR;
 
     // Check that the previous item can be used with quantifiers.
     // If the previous item is a capture group, we need to check items inside the
@@ -1099,12 +1099,19 @@ class regex_compiler {
         token      = LBRA;
       }
 
+      // An empty alternative (e.g. `a|`, `(a|)`, or `(|a)`) has no operand.
+      // Add an empty one so the OR uses the correct operands in the correct order.
+      if ((token == OR || token == RBRA) && !_last_was_and) { handle_operand(NOP, push_subid); }
+
       if ((token & ITEM_MASK) == OPERATOR_MASK) {
         handle_operator(token, push_subid);
       } else {
         handle_operand(token, push_subid, item.d.chr, item.d.cclass_id);
       }
     }
+
+    // The last alternative may be empty (e.g. `a|`)
+    if (!items.empty() && !_last_was_and) { handle_operand(NOP, push_subid); }
 
     // Close with a low priority operator
     eval_until(START);

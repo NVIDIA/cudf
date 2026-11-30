@@ -1,10 +1,10 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from rapidsmpf.memory.reservation_events import ReservationContext
 from collections.abc import Iterable
 
 from cudf_streaming.table_chunk import TableChunk
+from rapidsmpf.memory.reservation_events import ReservationContext
 from rapidsmpf.streaming.chunks.partition import (
     PartitionMapChunk,
     PartitionVectorChunk,

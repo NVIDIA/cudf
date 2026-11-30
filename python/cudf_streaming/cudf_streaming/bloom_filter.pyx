@@ -12,10 +12,10 @@ from libcpp.vector cimport vector
 from pylibcudf.libcudf.types cimport size_type
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
+from rapidsmpf.communicator.communicator cimport Communicator
 from rapidsmpf.memory.reservation_events cimport (ReservationContext,
                                                   cpp_ReservationContext,
                                                   unwrap_reservation_context)
-from rapidsmpf.communicator.communicator cimport Communicator
 from rapidsmpf.owning_wrapper cimport cpp_OwningWrapper
 from rapidsmpf.streaming._detail.libcoro_spawn_task cimport cpp_set_py_future
 from rapidsmpf.streaming.chunks.utils cimport py_deleter

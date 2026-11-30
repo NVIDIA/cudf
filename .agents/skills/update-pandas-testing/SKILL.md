@@ -167,42 +167,41 @@ Remove each listed entry from the dictionary named first on its line. The one ex
 
 ### Run the tests with sharding
 
-PR CI assigns most files to one shard and splits the heaviest files by node ID. When updating the pandas version, wait for the unsharded run to pass and use its complete report to refresh the PR weights. For marker-only updates, use the existing snapshot. Run the commands from the same working directory as the unsharded run, with `repo` set to the absolute path of the cuDF checkout.
+PR CI uses hybrid sharding and nightly CI uses node-ID sharding. When updating pandas, generate candidate weights from the complete, passing unsharded report before testing either layout. For marker-only updates, point `timings` at the existing snapshot. Run from the unsharded run's working directory with `repo` set to the absolute cuDF checkout path.
 
 ```bash
-timings="$repo/ci/cudf_pandas_scripts/pandas-tests/shard-file-timings.json"
+timings="$PWD/shard-file-timings.json"
 python "$repo/ci/cudf_pandas_scripts/pandas-tests/generate-shard-file-timings.py" \
   --output "$timings" pandas-testing/pr.json
 ```
 
-Use the shard count from `pandas-tests-shards` in `.github/workflows/pr.yaml` and the heavy-file split count from `ci/cudf_pandas_scripts/pandas-tests/run.sh` (currently three shards and six split files). Compare collection with node-ID sharding on the same pandas version. Both layouts must use sharding arguments so the same sharded-only skip rules apply.
+Run both layouts using the shard count in `.github/workflows/pr.yaml` (currently three). Compare collected node IDs and skip/xfail markers from the actual eight-worker runs. A green run can still lose tests if file assignment changes import-time parametrization.
 
 ```bash
-set -e
+set -eo pipefail
 runner="$repo/python/cudf/cudf/pandas/scripts/run-pandas-tests.sh"
 scripts="$repo/.agents/skills/update-pandas-testing/scripts"
 num_shards=3
-split_count=6
-hybrid_args=(--shard-by-file "--shard-file-timings=$timings" "--shard-split-heavy-files=$split_count")
-for ((shard=0; shard<num_shards; shard++)); do
-  for layout in node hybrid; do
-    layout_args=()
-    if [[ $layout == hybrid ]]; then layout_args=("${hybrid_args[@]}"); fi
+for layout in node hybrid; do
+  layout_args=()
+  if [[ $layout == hybrid ]]; then layout_args=("--shard-file-timings=$timings"); fi
+  for ((shard=0; shard<num_shards; shard++)); do
+    output="$layout-$shard"
     PYTHONPATH="$scripts${PYTHONPATH:+:$PYTHONPATH}" bash "$runner" \
-      --collect-only -q -p check_shard_coverage \
+      --numprocesses 8 --tb=line --max-worker-restart=3 --dist worksteal \
       --shard-id "$shard" --num-shards "$num_shards" "${layout_args[@]}" \
-      --shard-coverage-output="$PWD/$layout-$shard.json" \
-      --report-log=coverage-session.json > "$layout-$shard-collection.txt" 2>&1
+      -p check_shard_coverage --shard-coverage-output="$PWD/$output.jsonl" \
+      --report-log="$output.json" > "$output.txt" 2>&1
+    test -s "$output.jsonl"
   done
+  LC_ALL=C sort "$layout"-[0-9]*.jsonl > "$layout.coverage"
+  jq -c '.[0]' "$layout.coverage" | uniq -d > "$layout.duplicates"
+  test ! -s "$layout.duplicates"
 done
-python "$scripts/check_shard_coverage.py" --node node-[0-9]*.json --hybrid hybrid-[0-9]*.json
+diff -u node.coverage hybrid.coverage
 ```
 
-Investigate any missing or extra node IDs, duplicates, or marker differences before committing the snapshot. File assignment can change which modules run their import-time registrations before another test parametrizes from the registry. Identical passing exit codes can conceal missing tests.
-
-Run all hybrid shards with the same eight-worker options as the unsharded run, adding `--shard-id "$shard" --num-shards "$num_shards" "${hybrid_args[@]}"` and using distinct report and output filenames. If a test fails only in a sharded run, investigate the ordering dependency before adding it to `NODEIDS_TO_SKIP_WHEN_SHARDED`. If markers change during a version upgrade, regenerate the snapshot from the final passing unsharded report and repeat the checks.
-
-Commit the snapshot with the pandas update. Record the pandas version, runner, and slowest hybrid shard time when reporting the update.
+Investigate coverage or marker differences and sharding-only failures before changing skip rules. If markers change during a version upgrade, regenerate from the final passing unsharded report and repeat the checks. After both layouts pass and agree, copy the candidate to `ci/cudf_pandas_scripts/pandas-tests/shard-file-timings.json` and commit it with the pandas update. Report the pandas version, runner, and slowest hybrid shard time.
 
 Importantly when evaluating failing tests, do **not** attempt to fix cudf.pandas to solve the failures. This is out of scope.
 

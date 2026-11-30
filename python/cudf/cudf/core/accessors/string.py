@@ -26,6 +26,7 @@ from cudf.core.accessors.lists import ListMethods
 from cudf.core.column.column import ColumnBase, as_column, column_empty
 from cudf.core.dtypes import ListDtype
 from cudf.errors import MixedTypeError
+from cudf.options import _allow_pandas_fallback
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     can_convert_to_column,
@@ -152,7 +153,7 @@ class StringMethods(BaseAccessor):
         return (
             isinstance(dtype, pd.StringDtype)
             and dtype.storage == "pyarrow"
-            and cudf.get_option("mode.pandas_compatible")
+            and _allow_pandas_fallback()
         )
 
     def _check_pandas_end_anchor(self, pat: str) -> None:
@@ -161,14 +162,16 @@ class StringMethods(BaseAccessor):
             and self._pandas_arrow_strings()
             and any(
                 match[1]
-                for match in re.finditer(r"\\.|\[(?:\\.|[^\\\]])*\]|(\$)", pat)
+                for match in re.finditer(
+                    r"\\.|\[\^?\]?(?:\\.|[^\\\]])*\]|(\$)", pat
+                )
             )
         ):
             raise NotImplementedError("Arrow regex end anchors require pandas")
 
     def _check_pandas_list_result(self) -> None:
-        if isinstance(self._column.dtype, pd.StringDtype) and cudf.get_option(
-            "mode.pandas_compatible"
+        if _allow_pandas_fallback() and isinstance(
+            self._column.dtype, pd.StringDtype
         ):
             # Keep Python lists and their original missing-value sentinel.
             raise MixedTypeError(
@@ -3791,8 +3794,8 @@ class StringMethods(BaseAccessor):
                 "unsupported value for `flags` parameter"
             )
         self._check_pandas_end_anchor(pat)
-        if self._column.dtype == np.dtype("object") and cudf.get_option(
-            "mode.pandas_compatible"
+        if _allow_pandas_fallback() and self._column.dtype == np.dtype(
+            "object"
         ):
             raise NotImplementedError(
                 "Pandas object string counts require pandas"
@@ -4559,7 +4562,7 @@ class StringMethods(BaseAccessor):
             na is no_default
             and self._column.dtype == np.dtype("object")
             and self._column.has_nulls()
-            and cudf.get_option("mode.pandas_compatible")
+            and _allow_pandas_fallback()
         ):
             raise MixedTypeError(
                 "Pandas match can return booleans and nulls in object results"

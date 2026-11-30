@@ -14,8 +14,10 @@ from statistics import median
 
 import pytest
 
-_EXCLUDED_SHARD_FILES = pytest.StashKey[set[Path]]()
-_NODE_SHARDED_FILES = pytest.StashKey[set[Path]]()
+_FILE_OWNERS = pytest.StashKey[dict[Path, int]]()
+_HEAVY_FILE_COUNT = 6
+_DECIMAL_REGISTRAR = "tests/arrays/test_array.py"
+_DECIMAL_CONSUMER = "tests/frame/indexing/test_setitem.py"
 
 
 def positive_int(value):
@@ -49,20 +51,9 @@ def pytest_addoption(parser):
         help="Total number of shards.",
     )
     group.addoption(
-        "--shard-by-file",
-        action="store_true",
-        help="Assign test files to shards before importing them.",
-    )
-    group.addoption(
         "--shard-file-timings",
         type=Path,
-        help="JSON mapping of test file paths to previous test durations in seconds.",
-    )
-    group.addoption(
-        "--shard-split-heavy-files",
-        type=positive_int,
-        default=0,
-        help="Split this many of the slowest files by node ID in file-sharded runs.",
+        help="Enable hybrid sharding with a JSON mapping of test paths to durations.",
     )
 
 
@@ -70,79 +61,68 @@ def _sha256_hash(value: str) -> int:
     return int.from_bytes(hashlib.sha256(value.encode()).digest(), "little")
 
 
-def partition_items_by_shard(items, shard_id, num_shards):
-    """Split ``items`` into those assigned to ``shard_id`` and the rest.
-
-    Assignment is by a stable hash of each item's node id, so every pytest
-    worker (and every shard) partitions the suite identically and the shards
-    are disjoint and collectively exhaustive.
-    """
+def partition_items_by_shard(items, shard_id, num_shards, owners):
+    """Keep files together where assigned, and hash remaining tests by node ID."""
     selected, deselected = [], []
     for item in items:
-        target = (
-            selected
-            if (_sha256_hash(item.nodeid) % num_shards == shard_id)
-            else deselected
-        )
-        target.append(item)
+        owner = owners.get(item.path)
+        if owner is None:
+            owner = _sha256_hash(item.nodeid) % num_shards
+        (selected if owner == shard_id else deselected).append(item)
     return selected, deselected
 
 
-def plan_file_shard(root, shard_id, num_shards, timings, split_count):
+def plan_file_shards(root, num_shards, timings):
+    try:
+        weights = json.loads(timings.read_text())
+    except (OSError, ValueError) as error:
+        raise pytest.UsageError(
+            f"Cannot read shard timings {timings}: {error}"
+        ) from error
+    if not isinstance(weights, dict) or any(
+        not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+        for value in weights.values()
+    ):
+        raise pytest.UsageError(
+            "Shard timings must map paths to nonnegative seconds"
+        )
+
     files = sorted(
         path.relative_to(root).as_posix()
         for path in (root / "tests").rglob("*.py")
         if path.name.startswith("test_") or path.name.endswith("_test.py")
     )
-    if not files:
+    known = {path: weights[path] for path in files if weights.get(path, 0) > 0}
+    # The consumer parametrizes from dtypes registered when the registrar is imported.
+    together = {_DECIMAL_REGISTRAR, _DECIMAL_CONSUMER}.intersection(files)
+    measured = sorted(
+        known.keys() - together, key=lambda path: (-known[path], path)
+    )
+    if len(measured) < _HEAVY_FILE_COUNT:
         raise pytest.UsageError(
-            "--shard-by-file requires the staged pandas tests"
+            "Hybrid sharding requires at least six timed files to split"
         )
-    weights = {}
-    if timings is not None:
-        try:
-            weights = json.loads(timings.read_text())
-        except (OSError, ValueError) as error:
-            raise pytest.UsageError(
-                f"Cannot read shard timings {timings}: {error}"
-            ) from error
-        if not isinstance(weights, dict) or any(
-            not isinstance(value, (int, float))
-            or not math.isfinite(value)
-            or value < 0
-            for value in weights.values()
-        ):
-            raise pytest.UsageError(
-                "Shard timings must map paths to nonnegative seconds"
-            )
-    known = [weights[path] for path in files if weights.get(path, 0) > 0]
-    if split_count > len(known):
-        raise pytest.UsageError(
-            "--shard-split-heavy-files exceeds the number of staged tests "
-            "with positive file timings"
-        )
-    default = median(known) if known else 1.0
-    costs = {path: weights.get(path, default) or default for path in files}
-    ordered = sorted(files, key=lambda path: -costs[path])
-    measured = [path for path in ordered if weights.get(path, 0) > 0]
-    split = set(measured[:split_count])
+    split = set(measured[:_HEAVY_FILE_COUNT])
+    default = median(known.values())
     totals = [0.0] * num_shards
-    excluded = set()
-    # Assign the slowest files first so unusually expensive modules are spread
-    # across shards. The sorted paths and lowest shard index break ties.
-    for path in ordered:
-        if path in split:
-            continue
-        shard = min(range(num_shards), key=totals.__getitem__)
-        totals[shard] += costs[path]
-        if shard != shard_id:
-            excluded.add(root / path)
-    return excluded, {root / path for path in split}
+    owners = {}
+    # Break equal costs by path and equal shard loads by shard index.
+    for path in sorted(files, key=lambda path: -known.get(path, default)):
+        if path not in split:
+            shard = min(range(num_shards), key=totals.__getitem__)
+            totals[shard] += known.get(path, default)
+            owners[root / path] = shard
+    if len(together) == 2:
+        owners[root / _DECIMAL_REGISTRAR] = owners[root / _DECIMAL_CONSUMER]
+    return owners
 
 
 @pytest.hookimpl(tryfirst=True)
 def pytest_ignore_collect(collection_path, config):
-    if collection_path in config.stash.get(_EXCLUDED_SHARD_FILES, ()):
+    owner = config.stash.get(_FILE_OWNERS, {}).get(collection_path)
+    if owner is not None and owner != config.getoption("shard_id"):
         return True
     return None
 
@@ -12586,22 +12566,11 @@ def pytest_configure(config):
             f"--shard-id ({shard_id}) must be in "
             f"[0, --num-shards ({num_shards}))"
         )
-    shard_by_file = config.getoption("shard_by_file")
-    split_count = config.getoption("shard_split_heavy_files")
-    if split_count and (not shard_by_file or num_shards == 1):
-        raise pytest.UsageError(
-            "--shard-split-heavy-files requires file sharding with multiple shards"
+    timings = config.getoption("shard_file_timings")
+    if num_shards > 1 and timings is not None:
+        config.stash[_FILE_OWNERS] = plan_file_shards(
+            config.rootpath, num_shards, timings
         )
-    if num_shards > 1 and shard_by_file:
-        excluded, split = plan_file_shard(
-            config.rootpath,
-            shard_id,
-            num_shards,
-            config.getoption("shard_file_timings"),
-            split_count,
-        )
-        config.stash[_EXCLUDED_SHARD_FILES] = excluded
-        config.stash[_NODE_SHARDED_FILES] = split
 
 
 @pytest.hookimpl(trylast=True)
@@ -12610,24 +12579,9 @@ def pytest_collection_modifyitems(session, config, items):
     sharded = num_shards > 1
     if sharded:
         shard_id = config.getoption("shard_id")
-        if config.getoption("shard_by_file"):
-            # Pytest bypasses the ignore hook for explicitly requested files.
-            excluded = config.stash[_EXCLUDED_SHARD_FILES]
-            split = config.stash[_NODE_SHARDED_FILES]
-            selected, deselected = [], []
-            for item in items:
-                if item.path in excluded or (
-                    item.path in split
-                    and _sha256_hash(item.nodeid) % num_shards != shard_id
-                ):
-                    deselected.append(item)
-                else:
-                    selected.append(item)
-            items[:] = selected
-        else:
-            items[:], deselected = partition_items_by_shard(
-                items, shard_id, num_shards
-            )
+        items[:], deselected = partition_items_by_shard(
+            items, shard_id, num_shards, config.stash.get(_FILE_OWNERS, {})
+        )
         if deselected:
             # Tell pytest what the other shards took, so reporting plugins
             # account for them instead of seeing them vanish at collection.

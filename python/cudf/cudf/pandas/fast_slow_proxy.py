@@ -20,7 +20,7 @@ from rmm import RMMError
 
 import cudf
 
-from ..options import _env_get_bool
+from ..options import _IN_ACCELERATED_CALL, _env_get_bool
 from ..testing import assert_eq
 from .annotation import nvtx
 from .proxy_base import ProxyNDarrayBase
@@ -1506,7 +1506,11 @@ def _fast_slow_function_call(
             domain="cudf_pandas",
         ):
             fast_args, fast_kwargs = _fast_arg(args), _fast_arg(kwargs)
-            result = func(*fast_args, **fast_kwargs)
+            token = _IN_ACCELERATED_CALL.set(True)
+            try:
+                result = func(*fast_args, **fast_kwargs)
+            finally:
+                _IN_ACCELERATED_CALL.reset(token)
             if result is NotImplemented:
                 # try slow path
                 raise Exception()

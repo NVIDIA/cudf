@@ -27,7 +27,7 @@ if [[ -n "${NUM_SHARDS}" ]]; then
     if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
         # Keep the timings path out of pytest's rootdir discovery.
         shard_timings=$(realpath "$(dirname "$0")/shard-file-timings.json")
-        SHARD_ARGS+=(--shard-by-file "--shard-file-timings=${shard_timings}" --shard-split-heavy-files=6)
+        SHARD_ARGS+=("--shard-file-timings=${shard_timings}")
     fi
 fi
 RAPIDS_FULL_VERSION=$(<./VERSION)

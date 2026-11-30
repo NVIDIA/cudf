@@ -7,6 +7,7 @@ from __future__ import annotations
 import os
 import textwrap
 from contextlib import ContextDecorator
+from contextvars import ContextVar
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +26,12 @@ class Option:
 
 
 _OPTIONS: dict[str, Option] = {}
+# Standalone compatibility mode has no dispatcher to handle pandas fallback.
+_IN_ACCELERATED_CALL = ContextVar("_IN_ACCELERATED_CALL", default=False)
+
+
+def _allow_pandas_fallback() -> bool:
+    return _IN_ACCELERATED_CALL.get() and get_option("mode.pandas_compatible")
 
 
 def _env_get_int(name, default):

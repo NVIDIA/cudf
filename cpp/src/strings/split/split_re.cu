@@ -62,7 +62,11 @@ struct token_reader_fn {
     auto const token_count  = d_token_offsets[idx + 1] - token_offset;
     auto const d_result     = d_tokens + token_offset;  // store tokens here
     if (nchars == 0) {
-      d_result[0] = string_index_pair{"", 0};
+      // every token of an empty string is empty; there is more than one token
+      // if the pattern matches the empty string
+      for (auto t = 0L; t < token_count; ++t) {
+        d_result[t] = string_index_pair{"", 0};
+      }
       return;
     }
 
@@ -211,8 +215,6 @@ std::unique_ptr<table> split_re(strings_column_view const& input,
                                 cuda::stream_ref stream,
                                 cudf::memory_resources mr)
 {
-  CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
-
   // Fast-path: literal-only patterns bypass the regex engine entirely
   auto const [fp, literal] = prog.get_literal_fast_path();
   if (fp == literal_fast_path::LITERAL_ONLY) {
@@ -285,8 +287,6 @@ std::unique_ptr<column> split_record_re(strings_column_view const& input,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
 {
-  CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
-
   // Fast-path: literal-only patterns bypass the regex engine entirely
   auto const [fp, literal] = prog.get_literal_fast_path();
   if (fp == literal_fast_path::LITERAL_ONLY) {

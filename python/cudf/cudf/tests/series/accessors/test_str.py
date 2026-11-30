@@ -2532,7 +2532,7 @@ def test_string_replace(
         assert_eq(expect, got)
 
 
-@pytest.mark.parametrize("pat", ["A*", "F?H?"])
+@pytest.mark.parametrize("pat", ["A*", "F?H?", "", "(?:)"])
 def test_string_replace_zero_length(ps_gs, pat):
     _, gs = ps_gs
     # https://github.com/pandas-dev/pandas/issues/64872

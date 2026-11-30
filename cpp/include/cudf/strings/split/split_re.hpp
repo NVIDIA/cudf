@@ -61,8 +61,6 @@ struct regex_program;
  *       ["bc def_g", "_bc", "ab cd", "cd "] ]
  * @endcode
  *
- * @throw cudf::logic_error if `pattern` is empty.
- *
  * @param input A column of string elements to be split
  * @param prog Regex program instance
  * @param maxsplit Maximum number of splits to perform.
@@ -117,8 +115,6 @@ std::unique_ptr<table> split_re(
  *       ["g", "bc", "cd", "cd "] ]
  * @endcode
  *
- * @throw cudf::logic_error if `pattern` is empty.
- *
  * @param input A column of string elements to be split
  * @param prog Regex program instance
  * @param maxsplit Maximum number of splits to perform.
@@ -172,8 +168,6 @@ std::unique_ptr<table> rsplit_re(
  *       ["", "ab cd"],
  *       ["ab", "cd "] ]
  * @endcode
- *
- * @throw cudf::logic_error if `pattern` is empty.
  *
  * See the @ref md_regex "Regex Features" page for details on patterns supported by this API.
  *
@@ -234,8 +228,6 @@ std::unique_ptr<column> split_record_re(
  * @endcode
  *
  * See the @ref md_regex "Regex Features" page for details on patterns supported by this API.
- *
- * @throw cudf::logic_error if `pattern` is empty.
  *
  * @param input A column of string elements to be split
  * @param prog Regex program instance

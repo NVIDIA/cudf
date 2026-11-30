@@ -784,6 +784,14 @@ class RunConfig:
             roles=roles,
         )
 
+    def require_streaming_options(self) -> StreamingOptions:
+        """Return the streaming options, which only the GPU frontends have."""
+        if self.streaming_options is None:
+            raise ValueError(
+                f"The '{self.frontend}' frontend has no streaming options."
+            )
+        return self.streaming_options
+
     def serialize(
         self, engine: pl.GPUEngine | None, quent_archive: Path | None
     ) -> dict:
@@ -877,7 +885,7 @@ class RunConfig:
             print(f"scale_factor: {self.scale_factor}")
             print(f"frontend: {self.frontend}")
             if self.frontend in _STREAMING_FRONTENDS:
-                opts = self.streaming_options.to_executor_options()
+                opts = self.require_streaming_options().to_executor_options()
                 print(f"n_workers: {self.n_workers}")
                 print(f"target_partition_size: {opts.get('target_partition_size')}")
                 print(f"broadcast_limit: {opts.get('broadcast_limit')}")
@@ -906,7 +914,7 @@ def get_executor_options(
 ) -> dict[str, Any]:
     """Generate executor_options for GPUEngine."""
     executor_options: dict[str, Any] = (
-        run_config.streaming_options.to_executor_options()
+        run_config.require_streaming_options().to_executor_options()
     )
     if run_config.collect_traces:
         executor_options["quent_context"] = cudf_polars.quent.QuentConfig(
@@ -1638,7 +1646,7 @@ def run_polars_in_memory(
     """Run benchmark queries using a single-process GPU in-memory engine."""
     run_options = RunOptions.from_args(args)
     engine_options = {
-        **run_config.streaming_options.to_engine_options(),
+        **run_config.require_streaming_options().to_engine_options(),
         "parquet_options": parquet_options,
     }
     engine_options.setdefault("raise_on_fail", True)
@@ -1686,13 +1694,13 @@ def run_polars_spmd(
     # "cluster" is reserved — SPMDEngine sets it
     executor_options.pop("cluster", None)
     engine_options = {
-        **run_config.streaming_options.to_engine_options(),
+        **run_config.require_streaming_options().to_engine_options(),
         "parquet_options": parquet_options,
     }
     engine_options.setdefault("raise_on_fail", True)
     start_time_begin = time.monotonic()
     with SPMDEngine(
-        rapidsmpf_options=run_config.streaming_options.to_rapidsmpf_options(),
+        rapidsmpf_options=run_config.require_streaming_options().to_rapidsmpf_options(),
         executor_options=executor_options,
         engine_options=engine_options,
     ) as engine:
@@ -1772,7 +1780,7 @@ def run_polars_ray(
     # "cluster" is reserved — RayEngine sets it
     executor_options.pop("cluster", None)
     engine_options: dict[str, Any] = {
-        **run_config.streaming_options.to_engine_options(),
+        **run_config.require_streaming_options().to_engine_options(),
         "parquet_options": parquet_options,
     }
     engine_options.setdefault("raise_on_fail", True)
@@ -1784,7 +1792,7 @@ def run_polars_ray(
 
     start_time_begin = time.monotonic()
     with RayEngine(
-        rapidsmpf_options=run_config.streaming_options.to_rapidsmpf_options(),
+        rapidsmpf_options=run_config.require_streaming_options().to_rapidsmpf_options(),
         executor_options=executor_options,
         engine_options=engine_options,
         ray_init_options=ray_init_options,
@@ -1850,7 +1858,7 @@ def run_polars_dask(
     # "cluster" is reserved — DaskEngine sets it
     executor_options.pop("cluster", None)
     engine_options: dict[str, Any] = {
-        **run_config.streaming_options.to_engine_options(),
+        **run_config.require_streaming_options().to_engine_options(),
         "parquet_options": parquet_options,
     }
     engine_options.setdefault("raise_on_fail", True)
@@ -1870,7 +1878,7 @@ def run_polars_dask(
     artifact_error = None
     try:
         with DaskEngine(
-            rapidsmpf_options=run_config.streaming_options.to_rapidsmpf_options(),
+            rapidsmpf_options=run_config.require_streaming_options().to_rapidsmpf_options(),
             executor_options=executor_options,
             engine_options=engine_options,
             dask_client=dask_client,

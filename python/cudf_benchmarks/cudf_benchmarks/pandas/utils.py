@@ -871,7 +871,7 @@ def _cudf_pandas_loaded() -> bool:
     return cudf.pandas.LOADED
 
 
-def _without_cudf_pandas() -> contextlib.AbstractContextManager[None]:
+def _without_cudf_pandas() -> contextlib.AbstractContextManager[Any]:
     """Run the enclosed code on real pandas if cudf.pandas is on, else unchanged."""
     if not _cudf_pandas_loaded():
         return contextlib.nullcontext()

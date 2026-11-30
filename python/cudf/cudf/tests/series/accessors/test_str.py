@@ -2551,6 +2551,31 @@ def test_string_replace_zero_length(ps_gs, pat):
     assert_eq(expect, got)
 
 
+# n=0 with regex=True is not included: pandas uses re.sub(count=0) for an
+# empty pattern which replaces every match but replaces nothing for other patterns
+@pytest.mark.parametrize(
+    "n,regex",
+    [
+        (-1, True),
+        (1, True),
+        (2, True),
+        (-1, False),
+        (0, False),
+        (1, False),
+        (2, False),
+    ],
+)
+def test_string_replace_empty_pattern(n, regex):
+    data = ["bab", "", "日a", "x y", None]
+    ps = pd.Series(data)
+    gs = cudf.Series(data)
+
+    expect = ps.str.replace("", "-", n=n, regex=regex)
+    got = gs.str.replace("", "-", n=n, regex=regex)
+
+    assert_eq(expect, got)
+
+
 @pytest.mark.parametrize("n", [-1, 0, 1])
 def test_string_replace_n(n):
     data = ["a,b,c", "d,e,f,g"]

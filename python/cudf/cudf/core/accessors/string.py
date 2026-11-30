@@ -1138,7 +1138,9 @@ class StringMethods(BaseAccessor):
         if not isinstance(repl, str):
             raise TypeError(f"repl must be a str, not {type(repl).__name__}.")
 
-        if regex is True:
+        # An empty pattern is the same as a regex or a literal and the
+        # literal replace does not support an empty target
+        if regex is True or pat == "":
             result = self._column.replace_re(
                 pat,  # type: ignore[arg-type]
                 repl,

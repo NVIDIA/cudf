@@ -366,9 +366,10 @@ TEST_F(JITExpressionTest, UdfErrorReportsContext)
       EXPECT_EQ(e.expression_id(), -73);
       EXPECT_EQ(e.op_name(), "lto_checked_hundred_over");
       EXPECT_FALSE(e.op().has_value());
-      EXPECT_STREQ(e.what(),
-                   "Transform UDF evaluation failed at row 0 at operator `"
-                         "lto_checked_hundred_over` with error `ARITHMETIC_OVERFLOW` (2)");
+      EXPECT_STREQ(
+        e.what(),
+        "Transform UDF evaluation failed at row 0 at operator `"
+              "lto_checked_hundred_over` (expression ID: -73) with error `ARITHMETIC_OVERFLOW` (2)");
     }
   };
   check([&] { return run_column(table, call); });
@@ -437,6 +438,12 @@ TEST_F(JITExpressionTest, ErrorReportsExpressionId)
         EXPECT_EQ(error.row_index(), 1);
         EXPECT_EQ(error.op(), DIV_OVERFLOW);
         EXPECT_EQ(error.expression_id(), first_fails ? 0 : 1);
+        auto const expected =
+          std::string{
+            "Transform UDF evaluation failed at row 1 at operator `"
+            "ast::jit::op::DIV_OVERFLOW` (expression ID: "} +
+          std::to_string(first_fails ? 0 : 1) + ") with error `DIVISION_BY_ZERO` (1)";
+        EXPECT_STREQ(error.what(), expected.c_str());
       }
     };
     auto program = [&] {

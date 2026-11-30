@@ -2424,9 +2424,10 @@ TEST_P(FilterJoinJitErrorTest, AstErrorHandling)
       EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
       EXPECT_EQ(error.row_index(), 2);
       EXPECT_EQ(error.expression_id(), 91);
-      EXPECT_STREQ(error.what(),
-                   "Join filter evaluation failed at left row 2 at operator `"
-                   "ast::jit::op::DIV_OVERFLOW` with error `DIVISION_BY_ZERO` (1)");
+      EXPECT_STREQ(
+        error.what(),
+        "Join filter evaluation failed at left row 2 at operator `"
+        "cudf::ast::jit::op::DIV_OVERFLOW` (expression ID: 91) with error `DIVISION_BY_ZERO` (1)");
       EXPECT_EQ(error.op_name(), "DIV_OVERFLOW");
       EXPECT_EQ(error.op(), cudf::ast::jit::op::DIV_OVERFLOW);
     }

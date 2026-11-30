@@ -50,7 +50,12 @@ void handle_evaluation_status(packed_evaluation_status packed,
     } else {
       name = std::get<std::string>(entry.op);
     }
-    location += std::format(" at operator `{}{}`", op.has_value() ? "ast::jit::op::" : "", *name);
+    location +=
+      std::format(" at operator `{}{}`", op.has_value() ? "cudf::ast::jit::op::" : "", *name);
+
+    if (expression_id.has_value()) {
+      location += std::format(" (expression ID: {})", *expression_id);
+    }
   }
 
   throw evaluation_error(error,

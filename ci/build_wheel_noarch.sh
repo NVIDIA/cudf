@@ -18,4 +18,15 @@ dask_pid=$!
 SCCACHE_SERVER_PORT=4229 run_logged_build cudf-polars-parallel-build.log \
   build_noarch_wheel cudf_polars cudf-polars python/cudf_polars 2M &
 polars_pid=$!
-wait_for_builds "${cudf_pid}" cudf-parallel-build.log "${dask_pid}" dask-cudf-parallel-build.log "${polars_pid}" cudf-polars-parallel-build.log
+SCCACHE_SERVER_PORT=4230 run_logged_build cudf-benchmarks-parallel-build.log \
+  build_noarch_wheel cudf_benchmarks cudf-benchmarks python/cudf_benchmarks 1M &
+benchmarks_pid=$!
+# The CPU wheel is CUDA-agnostic: build it once, on the newest CUDA major, so the nightly
+# publish does not upload identical files from several matrix entries.
+cpu_args=()
+if [[ "${RAPIDS_CUDA_VERSION%%.*}" == "13" ]]; then
+  SCCACHE_SERVER_PORT=4231 run_logged_build cudf-benchmarks-cpu-parallel-build.log \
+    build_noarch_wheel cudf_benchmarks_cpu cudf-benchmarks-cpu python/cudf_benchmarks_cpu 1M &
+  cpu_args=("$!" cudf-benchmarks-cpu-parallel-build.log)
+fi
+wait_for_builds "${cudf_pid}" cudf-parallel-build.log "${dask_pid}" dask-cudf-parallel-build.log "${polars_pid}" cudf-polars-parallel-build.log "${benchmarks_pid}" cudf-benchmarks-parallel-build.log ${cpu_args[@]+"${cpu_args[@]}"}

@@ -415,6 +415,47 @@ jobs:
       package-type: python
       # trailing underscore to avoid collision with `cudf-polars-quent`
       publish-wheel-search-key: cudf_wheel_python_cudf-polars_
+  wheel-publish-cudf-benchmarks:
+    # The benchmark wheels are published nightly-only, not to the release index.
+    if: inputs.build_type == 'nightly'
+    needs: wheel-python-build-noarch
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    secrets: inherit # zizmor: ignore[secrets-inherit]
+    uses: rapidsai/shared-workflows/.github/workflows/wheels-publish.yaml@main
+    with:
+      build_type: ${{ inputs.build_type || 'branch' }}
+      branch: ${{ inputs.branch }}
+      sha: ${{ inputs.sha }}
+      date: ${{ inputs.date }}
+      package-name: cudf_benchmarks
+      package-type: python
+      # trailing underscore to avoid collision with `cudf-benchmarks-cpu`
+      publish-wheel-search-key: cudf_wheel_python_cudf-benchmarks_
+  wheel-publish-cudf-benchmarks-cpu:
+    # The benchmark wheels are published nightly-only, not to the release index.
+    if: inputs.build_type == 'nightly'
+    needs: wheel-python-build-noarch
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    secrets: inherit # zizmor: ignore[secrets-inherit]
+    uses: rapidsai/shared-workflows/.github/workflows/wheels-publish.yaml@main
+    with:
+      build_type: ${{ inputs.build_type || 'branch' }}
+      branch: ${{ inputs.branch }}
+      sha: ${{ inputs.sha }}
+      date: ${{ inputs.date }}
+      package-name: cudf_benchmarks_cpu
+      package-type: python
+      publish-wheel-search-key: cudf_wheel_python_cudf-benchmarks-cpu_
   trigger-pandas-tests:
     if: inputs.build_type == 'nightly'
     needs: wheel-build

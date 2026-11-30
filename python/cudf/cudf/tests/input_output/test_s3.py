@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import uuid
+from contextlib import nullcontext
 from io import BytesIO, StringIO
 
 import pandas as pd
@@ -347,9 +348,16 @@ def test_read_parquet_filters(s3_bucket_public, s3so, pdf_ext):
     assert_eq(pdf_ext.iloc[:0], got.reset_index(drop=True))
 
 
+@pytest.mark.parametrize("in_transaction", [False, True])
 @pytest.mark.parametrize("partition_cols", [None, ["String"]])
 def test_write_parquet(
-    s3_bucket_public, s3so, fs_kwargs, pdf, partition_cols, monkeypatch
+    s3_bucket_public,
+    s3so,
+    fs_kwargs,
+    pdf,
+    partition_cols,
+    in_transaction,
+    monkeypatch,
 ):
     s3fs = pytest.importorskip("s3fs")
     fname_cudf = "test_parquet_writer_cudf"
@@ -357,23 +365,32 @@ def test_write_parquet(
     gdf = cudf.from_pandas(pdf)
 
     calls = []
-    with monkeypatch.context() as m:
-        for name in ("mkdirs", "pipe"):
-            orig = getattr(s3fs.S3FileSystem, name)
+    orig_mkdirs = s3fs.S3FileSystem.mkdirs
+    orig_pipe_file = s3fs.S3FileSystem._pipe_file
 
-            def record(self, path, *args, _name=name, _orig=orig, **kwargs):
-                calls.append((_name, path))
-                return _orig(self, path, *args, **kwargs)
+    def mkdirs(self, path, *args, **kwargs):
+        calls.append(("mkdirs", path))
+        return orig_mkdirs(self, path, *args, **kwargs)
 
-            m.setattr(s3fs.S3FileSystem, name, record)
+    async def _pipe_file(self, path, *args, **kwargs):
+        calls.append(("pipe", path))
+        return await orig_pipe_file(self, path, *args, **kwargs)
+
+    fs = get_fs_token_paths("s3://", storage_options=s3so)[0]
+    with (
+        monkeypatch.context() as m,
+        fs.transaction if in_transaction else nullcontext(),
+    ):
+        m.setattr(s3fs.S3FileSystem, "mkdirs", mkdirs)
+        m.setattr(s3fs.S3FileSystem, "_pipe_file", _pipe_file)
         gdf.to_parquet(
             f"s3://{s3_bucket_public.name}/{fname_cudf}",
             partition_cols=partition_cols,
             **fs_kwargs,
         )
 
-    # Partitioned writes skip per-partition `mkdirs` and upload with one
-    # `pipe`; single files stream
+    # Partitioned writes skip per-partition `mkdirs` and upload with `pipe`;
+    # single files and transactional writes stream
     pipes = [path for name, path in calls if name == "pipe"]
     if partition_cols:
         root = f"{s3_bucket_public.name}/{fname_cudf}"
@@ -382,7 +399,9 @@ def test_write_parquet(
             for name, path in calls
             if name == "mkdirs"
         } == {root}
-        assert len(pipes) == 1
+        assert len(pipes) == (
+            0 if in_transaction else pdf[partition_cols[0]].nunique()
+        )
     else:
         assert not pipes
     pdf.to_parquet(

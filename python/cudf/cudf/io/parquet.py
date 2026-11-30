@@ -13,6 +13,7 @@ import tempfile
 import warnings
 from collections import defaultdict
 from collections.abc import Hashable, Sequence
+from contextlib import ExitStack
 from functools import partial, reduce
 from typing import TYPE_CHECKING, Any, Literal
 from uuid import uuid4
@@ -334,12 +335,18 @@ def _write_parquet(
         "page_level_compression": page_level_compression,
     }
     if all(ioutils.is_fsspec_open_file(buf) for buf in paths_or_bufs):
-        if len(paths_or_bufs) == 1:
-            with paths_or_bufs[0] as file:
+        # Stream single files, and files in an active filesystem transaction,
+        # which must be opened through the filesystem to join it
+        if len(paths_or_bufs) == 1 or any(
+            getattr(file.fs, "_intrans", False) for file in paths_or_bufs
+        ):
+            with ExitStack() as stack:
+                file_objs = [
+                    ioutils.get_IOBase_writer(stack.enter_context(file))
+                    for file in paths_or_bufs
+                ]
                 write_parquet_res = _plc_write_parquet(
-                    df,
-                    filepaths_or_buffers=[ioutils.get_IOBase_writer(file)],
-                    **common_args,
+                    df, filepaths_or_buffers=file_objs, **common_args
                 )
         else:
             # Closing fsspec files one by one issues a blocking upload per

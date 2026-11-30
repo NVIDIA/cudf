@@ -106,7 +106,7 @@ std::unique_ptr<column> make_numeric_column(
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     std::forward<B>(null_mask),
     null_count);
 }
@@ -169,7 +169,7 @@ std::unique_ptr<column> make_fixed_point_column(
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     std::forward<B>(null_mask),
     null_count);
 }
@@ -234,7 +234,7 @@ std::unique_ptr<column> make_timestamp_column(
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     std::forward<B>(null_mask),
     null_count);
 }
@@ -299,7 +299,7 @@ std::unique_ptr<column> make_duration_column(
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     std::forward<B>(null_mask),
     null_count);
 }

@@ -3030,7 +3030,7 @@ std::unique_ptr<column> allocate_materialized_column(
       cuda::no_init,
       cuda::std::execution::prop{
         cuda::allocation_alignment,
-        is_fixed_width(metadata.type()) ? size_of(metadata.type()) : std::size_t{1}});
+        is_fixed_width(metadata.type()) ? align_of(metadata.type()) : std::size_t{1}});
     source.fill(data_offset, {reinterpret_cast<uint8_t*>(data.data()), bytes});
   }
 

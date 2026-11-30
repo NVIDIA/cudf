@@ -122,7 +122,7 @@ std::unique_ptr<column> allocate_like(column_view const& input,
       mr.get_output_mr(),
       size * size_of(input.type()),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, size_of(input.type())}),
+      cuda::std::execution::prop{cuda::allocation_alignment, align_of(input.type())}),
     cudf::detail::create_null_mask(size, allocate_mask, stream, mr),
     0);
 }

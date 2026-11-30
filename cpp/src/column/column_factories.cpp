@@ -12,6 +12,7 @@
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/std/execution>
 
@@ -45,6 +46,19 @@ std::size_t size_of(data_type element_type)
 {
   CUDF_EXPECTS(is_fixed_width(element_type), "Invalid element type.");
   return cudf::type_dispatcher(element_type, size_of_helper{element_type});
+}
+
+std::size_t align_of(data_type element_type)
+{
+  CUDF_EXPECTS(is_fixed_width(element_type), "Invalid element type.");
+  return cudf::type_dispatcher<dispatch_storage_type>(
+    element_type, []<typename T>() -> std::size_t {
+      if constexpr (cudf::is_fixed_width<T>()) {
+        return alignof(T);
+      } else {
+        CUDF_FAIL("Invalid, non fixed-width element type.");
+      }
+    });
 }
 
 // Empty column of specified type
@@ -86,7 +100,7 @@ std::unique_ptr<column> make_numeric_column(data_type type,
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     detail::create_null_mask(size, state, stream, mr),
     state == mask_state::UNINITIALIZED ? 0 : state_null_count(state, size),
     std::vector<std::unique_ptr<column>>{});
@@ -111,7 +125,7 @@ std::unique_ptr<column> make_fixed_point_column(data_type type,
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     detail::create_null_mask(size, state, stream, mr),
     state == mask_state::UNINITIALIZED ? 0 : state_null_count(state, size),
     std::vector<std::unique_ptr<column>>{});
@@ -136,7 +150,7 @@ std::unique_ptr<column> make_timestamp_column(data_type type,
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     detail::create_null_mask(size, state, stream, mr),
     state == mask_state::UNINITIALIZED ? 0 : state_null_count(state, size),
     std::vector<std::unique_ptr<column>>{});
@@ -161,7 +175,7 @@ std::unique_ptr<column> make_duration_column(data_type type,
       mr.get_output_mr(),
       size * cudf::size_of(type),
       cuda::no_init,
-      cuda::std::execution::prop{cuda::allocation_alignment, cudf::size_of(type)}},
+      cuda::std::execution::prop{cuda::allocation_alignment, cudf::align_of(type)}},
     detail::create_null_mask(size, state, stream, mr),
     state == mask_state::UNINITIALIZED ? 0 : state_null_count(state, size),
     std::vector<std::unique_ptr<column>>{});

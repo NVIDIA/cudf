@@ -49,7 +49,7 @@ inline cuda::device_buffer<std::byte> create_data(data_type type,
     mr.get_output_mr(),
     data_size,
     cuda::no_init,
-    cuda::std::execution::prop{cuda::allocation_alignment, size_of(type)});
+    cuda::std::execution::prop{cuda::allocation_alignment, align_of(type)});
   if (memset_data) { CUDF_CUDA_TRY(cudaMemsetAsync(data.data(), 0, data_size, stream.get())); }
   return data;
 }

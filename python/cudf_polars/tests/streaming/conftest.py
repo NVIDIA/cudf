@@ -13,7 +13,8 @@ import polars as pl
 from polars.testing import assert_frame_equal
 
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.engine.spmd import SPMDEngine
+from cudf_polars.engine.spmd import SPMDEngine, allgather_polars_dataframe
+from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
 from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
 from cudf_polars.streaming.benchmarks.utils import (
@@ -167,6 +168,13 @@ def tpc_assert_sql_matches_cpu(
             for message in TPC_SQL_ALLOWED_WARNINGS:
                 warnings.filterwarnings("ignore", message=message, category=UserWarning)
             gpu = frame.collect(engine=tpc_spmd_engine)
+        # Each rank holds only its slice of the result: gather it before comparing
+        # with the full CPU result. Every rank must make this call.
+        if tpc_spmd_engine.nranks > 1:  # pragma: no cover
+            with reserve_op_id() as op_id:
+                gpu = allgather_polars_dataframe(
+                    engine=tpc_spmd_engine, local_df=gpu, op_id=op_id
+                )
         # Ties at a LIMIT can differ between the engines, see #24883.
         assert_frame_equal(
             gpu,

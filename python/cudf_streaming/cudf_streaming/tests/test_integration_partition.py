@@ -243,6 +243,7 @@ def test_reservation_context(
     if operation == "partition_and_pack":
         reservation = br.reserve_device_memory_and_spill(
             partition_and_pack_cost(expect, stream, br),
+            allow_overbooking=True,
             reservation_context=passed_context,
         )
         partition_and_pack(
@@ -256,6 +257,7 @@ def test_reservation_context(
     elif operation == "split_and_pack":
         reservation = br.reserve_device_memory_and_spill(
             split_and_pack_cost(expect, stream, br),
+            allow_overbooking=True,
             reservation_context=passed_context,
         )
         split_and_pack(
@@ -268,6 +270,7 @@ def test_reservation_context(
     else:
         reservation = br.reserve_device_memory_and_spill(
             unpack_and_concat_cost(packed),
+            allow_overbooking=True,
             reservation_context=passed_context,
         )
         got = unpack_and_concat(

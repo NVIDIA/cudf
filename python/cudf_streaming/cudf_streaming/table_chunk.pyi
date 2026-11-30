@@ -6,6 +6,7 @@ from collections.abc import Iterable
 from typing import Self, overload
 
 from pylibcudf.table import Table
+
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import BufferResource
 from rapidsmpf.memory.memory_reservation import MemoryReservation

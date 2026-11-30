@@ -493,11 +493,11 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_s
       auto const mask_state =
         col.nullable() and not col.has_nulls() ? mask_state::ALL_VALID : mask_state::UNALLOCATED;
       auto output           = make_fixed_width_column(col.type(), num_rows, mask_state, stream, mr);
-      auto const size       = static_cast<size_type>(size_of(col.type()));
+      auto const size       = size_of(col.type());
       fixed_width_copies[i] = {
         static_cast<cuda::std::byte const*>(col.head()) + col.offset() * size,
         output->mutable_view().head(),
-        size};
+        static_cast<size_type>(size)};
       fixed_width_output.push_back(std::move(output));
     }
 

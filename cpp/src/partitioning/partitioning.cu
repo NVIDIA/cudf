@@ -618,7 +618,7 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_g
     });
 
   // Scatter input rows into partitioned output
-  auto output = detail::scatter(input, scatter_map, input, stream, mr.get_output_mr());
+  auto output = detail::scatter(input, scatter_map, input, stream, mr);
 
   stream.sync();  // Pinned async D2H copy must finish before returning host vec
 

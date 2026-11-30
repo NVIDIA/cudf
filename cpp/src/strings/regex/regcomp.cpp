@@ -1205,17 +1205,20 @@ void reprog::collapse_nops()
 void reprog::build_start_ids()
 {
   _startinst_ids.clear();
+  // each instruction is only expanded once; paths through OR instructions
+  // may converge (e.g. `(?:|)(?:|)`) and would otherwise be expanded repeatedly
+  std::vector<bool> visited(_insts.size(), false);
   std::stack<int> ids;
   ids.push(_startinst_id);
   while (!ids.empty()) {
     int const id = ids.top();
     ids.pop();
+    if (visited[id]) { continue; }
+    visited[id]        = true;
     reinst const& inst = _insts[id];
     if (inst.type == OR) {
-      if (inst.u2.left_id != id)  // prevents infinite while-loop here
-        ids.push(inst.u2.left_id);
-      if (inst.u1.right_id != id)  // prevents infinite while-loop here
-        ids.push(inst.u1.right_id);
+      ids.push(inst.u2.left_id);
+      ids.push(inst.u1.right_id);
     } else {
       _startinst_ids.push_back(id);
     }
@@ -1224,7 +1227,7 @@ void reprog::build_start_ids()
 }
 
 /**
- * @brief Check a specific instruction for errors.
+ * @brief Check regex instruction set for any errors.
  *
  * Currently this is checking for an infinite-loop condition as documented in this issue:
  * https://github.com/NVIDIA/cudf/issues/10006
@@ -1239,48 +1242,55 @@ void reprog::build_start_ids()
  *   5:     END
  * ```
  *
- * Following the example above, the instruction at `id==1` (OR)
- * is being checked. If the instruction path returns to `id==1`
- * without including the `0==CHAR` or `5==END` as in this example,
+ * Following the example above, if the instruction path from the OR at `id==1`
+ * returns to `id==1` without including the `0==CHAR` or `5==END` as in this example,
  * then this would cause the runtime to go into an infinite-loop.
  *
  * It appears this example pattern is not valid. But Python interprets
  * its behavior similarly to pattern `(A*)`. Handling this in the same
  * way does not look feasible with the current implementation.
  *
+ * The OR instructions connected through only capture group instructions form a graph
+ * and any cycle in this graph is an error. The cycles are found with a single depth-first
+ * search so paths that converge (e.g. `(?:|)(?:|)`) are only visited once.
+ *
  * @throw cudf::logic_error if instruction logic error is found
- *
- * @param id Instruction to check if repeated.
- * @param next_id Next instruction to process.
- */
-void reprog::check_for_errors(int32_t id, int32_t next_id)
-{
-  auto inst = inst_at(next_id);
-  while (inst.type == LBRA || inst.type == RBRA) {
-    next_id = inst.u2.next_id;
-    inst    = inst_at(next_id);
-  }
-  if (inst.type == OR) {
-    CUDF_EXPECTS(next_id != id, "Unsupported regex pattern");
-    check_for_errors(id, inst.u2.left_id);
-    check_for_errors(id, inst.u1.right_id);
-  }
-}
-
-/**
- * @brief Check regex instruction set for any errors.
- *
- * Currently, this checks for OR instructions that eventually point back to themselves with only
- * intervening capture group instructions between causing an infinite-loop during runtime
- * evaluation.
  */
 void reprog::check_for_errors()
 {
-  for (auto id = 0; id < insts_count(); ++id) {
-    auto const inst = inst_at(id);
-    if (inst.type == OR) {
-      check_for_errors(id, inst.u2.left_id);
-      check_for_errors(id, inst.u1.right_id);
+  auto const count = insts_count();
+  // returns the OR instruction reached from id through only capture group instructions or -1
+  auto next_or = [this](int32_t id) {
+    auto inst = inst_at(id);
+    while (inst.type == LBRA || inst.type == RBRA) {
+      id   = inst.u2.next_id;
+      inst = inst_at(id);
+    }
+    return inst.type == OR ? id : -1;
+  };
+
+  enum class state : uint8_t { UNVISITED, ACTIVE, DONE };
+  std::vector<state> states(count, state::UNVISITED);
+  std::stack<std::pair<int32_t, int32_t>> path;  // (OR instruction id, next branch to visit)
+  for (auto root = 0; root < count; ++root) {
+    if (inst_at(root).type != OR || states[root] != state::UNVISITED) { continue; }
+    states[root] = state::ACTIVE;
+    path.push({root, 0});
+    while (!path.empty()) {
+      auto& [id, branch] = path.top();
+      if (branch == 2) {
+        states[id] = state::DONE;
+        path.pop();
+        continue;
+      }
+      auto const inst = inst_at(id);
+      auto const next = next_or(branch++ == 0 ? inst.u2.left_id : inst.u1.right_id);
+      if (next < 0) { continue; }
+      CUDF_EXPECTS(states[next] != state::ACTIVE, "Unsupported regex pattern");
+      if (states[next] == state::UNVISITED) {
+        states[next] = state::ACTIVE;
+        path.push({next, 0});
+      }
     }
   }
 }

@@ -301,6 +301,15 @@ TEST_F(StringsFindallTests, EmptyAlternative)
   auto results_empty = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results_empty->view(), expected);
 
+  // many converging empty alternatives should not take exponential time to compile
+  std::string pattern("|");
+  for (int i = 0; i < 1000; ++i) {
+    pattern += "(?:|)";
+  }
+  prog          = cudf::strings::regex_program::create(pattern);
+  results_empty = cudf::strings::findall(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results_empty->view(), expected);
+
   // empty capture group alternative
   prog     = cudf::strings::regex_program::create("x(a|)");
   results  = cudf::strings::findall(sv, *prog);

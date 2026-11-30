@@ -954,17 +954,17 @@ namespace {
 
 nvcompCascadedCommonOpts_t cascaded_common_options(cascaded_format format)
 {
-  auto options = nvcompBatchedCascadedCompressDefaultOpts.common_opts;
-  auto& type   = options.data_type;
+  auto options    = nvcompBatchedCascadedCompressDefaultOpts.common_opts;
+  auto& data_type = options.data_type;
   switch (format.value_type) {
-    case type_id::INT8: type = NVCOMP_TYPE_CHAR; break;
-    case type_id::UINT8: type = NVCOMP_TYPE_UCHAR; break;
-    case type_id::INT16: type = NVCOMP_TYPE_SHORT; break;
-    case type_id::UINT16: type = NVCOMP_TYPE_USHORT; break;
-    case type_id::INT32: type = NVCOMP_TYPE_INT; break;
-    case type_id::UINT32: type = NVCOMP_TYPE_UINT; break;
-    case type_id::INT64: type = NVCOMP_TYPE_LONGLONG; break;
-    case type_id::UINT64: type = NVCOMP_TYPE_ULONGLONG; break;
+    case type_id::INT8: data_type = NVCOMP_TYPE_CHAR; break;
+    case type_id::UINT8: data_type = NVCOMP_TYPE_UCHAR; break;
+    case type_id::INT16: data_type = NVCOMP_TYPE_SHORT; break;
+    case type_id::UINT16: data_type = NVCOMP_TYPE_USHORT; break;
+    case type_id::INT32: data_type = NVCOMP_TYPE_INT; break;
+    case type_id::UINT32: data_type = NVCOMP_TYPE_UINT; break;
+    case type_id::INT64: data_type = NVCOMP_TYPE_LONGLONG; break;
+    case type_id::UINT64: data_type = NVCOMP_TYPE_ULONGLONG; break;
     default: CUDF_FAIL("Cascaded compression supports only integral value types");
   }
   if (format.mode == cascaded_mode::SYMMETRIC) {

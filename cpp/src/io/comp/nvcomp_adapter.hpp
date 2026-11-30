@@ -193,8 +193,6 @@ enum class cascaded_mode : uint8_t {
 struct cascaded_format {
   type_id value_type;
   cascaded_mode mode;
-
-  bool operator==(cascaded_format const&) const = default;
 };
 
 /**

@@ -360,7 +360,9 @@ outputs:
   - package:
       name: libcudf-tests
       version: ${{ version }}
-    inherit: libcudf-build
+    inherit:
+      from: libcudf-build
+      run_exports: false
     build:
       skip: not build_cpp_tests
       script:
@@ -372,39 +374,20 @@ outputs:
     requirements:
       build:
         - cmake ${{ cmake_version }}
+        - ${{ compiler("cxx") }}
         - ${{ stdlib("c") }}
       host:
         - ${{ pin_subpackage("libcudf", exact=True) }}
         - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
-        - cuda-version =${{ cuda_version }}
-        - cuda-cudart-dev
-        - croaring ${{ croaring_version }}
-        - cuda-profiler-api
-        - cuda-sanitizer-api
       run:
-        - libkvikio =${{ minor_version }}
-        - librmm =${{ minor_version }}
-        - rapids-logger =0.3
-        - libzlib ${{ zlib_version }}
-        - ${{ pin_compatible("cuda-version", upper_bound="x", lower_bound="x") }}
         - ${{ pin_subpackage("libcudf", exact=True) }}
         - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
-        - cuda-sanitizer-api
+        - croaring ${{ croaring_version }}
+        - librmm =${{ minor_version }}
+        - rapids-logger =0.3
       ignore_run_exports:
         by_name:
-          - cuda-cudart
-          - cuda-nvrtc
-          - cuda-nvtx
-          - cuda-sanitizer-api
-          - cuda-version
-          - flatbuffers
           - libcudf
-          - libcufile
-          - libkvikio
-          - librdkafka
-          - librmm
-          - libzlib
-          - libnvcomp
     about:
       homepage: ${{ load_from_file("python/libcudf/pyproject.toml").project.urls.Homepage }}
       license: ${{ load_from_file("python/libcudf/pyproject.toml").project.license }}

@@ -38,11 +38,11 @@ rapidsmpf::streaming::Actor partition_and_pack(
       table.make_available_cost(), rapidsmpf::AllowOverbooking::NO, reservation_context);
     auto tbl = table.make_available(reservation);
 
+    auto const packed_bytes = cudf_streaming::partition_and_pack_cost(
+                                tbl.table_view(), tbl.stream(), ctx->br()->device_mr()) /
+                              2;
     auto pack_reservation = ctx->br()->reserve_device_memory_and_spill(
-      cudf_streaming::partition_and_pack_cost(
-        tbl.table_view(), tbl.stream(), ctx->br()->device_mr()),
-      rapidsmpf::AllowOverbooking::YES,
-      reservation_context);
+      2 * packed_bytes, rapidsmpf::AllowOverbooking::YES, reservation_context);
     rapidsmpf::streaming::PartitionMapChunk partition_map{
       .data = cudf_streaming::partition_and_pack(tbl.table_view(),
                                                  columns_to_hash,
@@ -50,7 +50,8 @@ rapidsmpf::streaming::Actor partition_and_pack(
                                                  hash_function,
                                                  seed,
                                                  tbl.stream(),
-                                                 pack_reservation)};
+                                                 pack_reservation,
+                                                 packed_bytes)};
 
     co_await ch_out->send(to_message(
       msg.sequence_number(),

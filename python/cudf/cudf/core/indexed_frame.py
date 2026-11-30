@@ -2273,8 +2273,11 @@ class IndexedFrame(Frame):
             is_valid = is_valid | col.notnull()
         values = is_valid.values
         if how == "last":
+            # The first valid row in reverse order is the last valid row.
             values = values[::-1]
         idxpos = int(values.argmax())
+        # argmax returns 0 for an all-False mask; no row is valid in that case.
+        # Reading the position and the validity flag synchronizes with the host.
         if not values[idxpos]:
             return None
         if how == "last":

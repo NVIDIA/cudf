@@ -1275,7 +1275,7 @@ void reprog::check_for_errors()
   for (auto root = 0; root < count; ++root) {
     if (inst_at(root).type != OR || states[root] != state::UNVISITED) { continue; }
     states[root] = state::ACTIVE;
-    path.push({root, 0});
+    path.emplace(root, 0);
     while (!path.empty()) {
       auto& [id, branch] = path.top();
       if (branch == 2) {
@@ -1289,7 +1289,7 @@ void reprog::check_for_errors()
       CUDF_EXPECTS(states[next] != state::ACTIVE, "Unsupported regex pattern");
       if (states[next] == state::UNVISITED) {
         states[next] = state::ACTIVE;
-        path.push({next, 0});
+        path.emplace(next, 0);
       }
     }
   }

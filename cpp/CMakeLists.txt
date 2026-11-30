@@ -1571,26 +1571,23 @@ if(CUDF_BUILD_TESTUTIL)
 
   # Each install component carries its runtime so it can be installed independently.
   function(cudf_configure_test_library target component)
-    set(frameworks GTest::gmock GTest::gtest ${ARGN})
-    target_sources(${target} PRIVATE $<TARGET_OBJECTS:cudftestutil_objects>)
     target_link_libraries(${target} PUBLIC cudf::cudftestutil)
     if(BUILD_SHARED_LIBS)
-      foreach(framework IN LISTS frameworks)
+      foreach(framework IN LISTS ARGN)
         get_target_property(framework_type ${framework} TYPE)
         if(NOT framework_type STREQUAL "STATIC_LIBRARY")
           message(FATAL_ERROR "The private cuDF test runtime requires a static ${framework}")
         endif()
       endforeach()
-      set_target_properties(cudftestutil_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
       set_target_properties(${target} PROPERTIES INSTALL_RPATH "\$ORIGIN")
       # An executable and its helpers must use the same framework state.
-      string(JOIN "," framework_archives ${frameworks})
+      string(JOIN "," framework_archives ${ARGN})
       set_property(
         TARGET ${target} PROPERTY LINK_LIBRARY_OVERRIDE "WHOLE_ARCHIVE,${framework_archives}"
       )
       target_link_libraries(
         ${target}
-        PUBLIC "$<COMPILE_ONLY:${frameworks}>"
+        PUBLIC "$<COMPILE_ONLY:${ARGN}>"
         PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${framework_archives}>"
       )
       target_link_options(${target} PRIVATE "LINKER:-z,defs")
@@ -1601,7 +1598,7 @@ if(CUDF_BUILD_TESTUTIL)
                 EXCLUDE_FROM_ALL
       )
     else()
-      target_link_libraries(${target} PUBLIC ${frameworks})
+      target_link_libraries(${target} PUBLIC ${ARGN})
     endif()
   endfunction()
 

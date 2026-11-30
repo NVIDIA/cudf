@@ -119,6 +119,12 @@ std::unique_ptr<column> extract_all_record(strings_column_view const& input,
   auto [null_mask, null_count] = cudf::detail::valid_if(
     d_counts, d_counts + strings_count, [] __device__(auto v) { return v > 0; }, stream, mr);
 
+  // Return all null rows if there are no matches
+  if (null_count == strings_count) {
+    return cudf::lists::detail::make_all_nulls_lists_column(
+      strings_count, data_type{type_id::STRING}, stream, mr);
+  }
+
   // Convert counts into offsets.
   // Multiply each count by the number of groups.
   auto sizes_itr = cudf::detail::make_counting_transform_iterator(

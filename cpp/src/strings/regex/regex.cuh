@@ -274,7 +274,10 @@ __device__ __forceinline__ string_view string_from_match(match_pair const result
                                                          string_view::const_iterator last)
 {
   auto const [begin, end] = match_positions_to_bytes(result, d_str, last);
-  return {d_str.data() + begin, end - begin};
+  // the chars buffer of a column of only empty strings may have no allocation;
+  // return a non-null pointer so an empty match is not interpreted as a null element
+  auto const d_data = d_str.data() != nullptr ? d_str.data() + begin : "";
+  return {d_data, end - begin};
 }
 
 }  // namespace detail

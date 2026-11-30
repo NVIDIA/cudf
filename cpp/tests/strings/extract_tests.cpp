@@ -372,6 +372,25 @@ TEST_F(StringsExtractTests, ExtractAllEmptyMatch)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_nulls->view());
 }
 
+TEST_F(StringsExtractTests, ExtractAllEmptyInputStrings)
+{
+  // all-empty strings means the chars buffer has no allocation
+  auto input = cudf::test::strings_column_wrapper({"", ""});
+  auto sv    = cudf::strings_column_view(input);
+
+  auto prog    = cudf::strings::regex_program::create("(a*)");
+  auto results = cudf::strings::extract_all_record(sv, *prog);
+  using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
+  LCW expected({{""}, {""}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  auto expected_strings = cudf::test::strings_column_wrapper({"", ""});
+  auto result_single    = cudf::strings::extract_single(sv, *prog, 0);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result_single->view(), expected_strings);
+  auto result_table = cudf::strings::extract(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result_table->get_column(0).view(), expected_strings);
+}
+
 TEST_F(StringsExtractTests, ExtractAllOptionalGroup)
 {
   auto input = cudf::test::strings_column_wrapper({"1ab", "b", "2c3d"});

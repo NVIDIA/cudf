@@ -93,11 +93,13 @@ def test_partition_and_pack_unpack(
         assert_eq(tbl.table_view(), expect, sort_rows=0)
 
 
+@pytest.mark.parametrize("with_context", [True, False])
 def test_partition_and_pack_unpack_reservation_context(
-    context: Context, stream: Stream
+    context: Context, stream: Stream, *, with_context: bool
 ) -> None:
     """The actors' reservations carry the given reservation context."""
     reservation_context = ReservationContextCreator().create()
+    passed_context = reservation_context if with_context else None
     expect = plc.Table(
         [
             plc.Column.from_iterable_of_py(
@@ -124,7 +126,7 @@ def test_partition_and_pack_unpack_reservation_context(
         ch_out=ch2,
         columns_to_hash=(1,),
         num_partitions=2,
-        reservation_context=reservation_context,
+        reservation_context=passed_context,
     )
 
     ch3: Channel[TableChunk] = context.create_channel()
@@ -132,7 +134,7 @@ def test_partition_and_pack_unpack_reservation_context(
         context,
         ch_in=ch2,
         ch_out=ch3,
-        reservation_context=reservation_context,
+        reservation_context=passed_context,
     )
 
     actor4, output = pull_from_channel(context, ch_in=ch3)
@@ -143,8 +145,14 @@ def test_partition_and_pack_unpack_reservation_context(
     (result,) = output.release()
     tbl = TableChunk.from_message(result, br=context.br())
     assert_eq(tbl.table_view(), expect, sort_rows=0)
-    assert any(
-        event.reservation_context == reservation_context
-        and event.byte_delta > 0
-        for event in events
-    )
+    assert events
+    if with_context:
+        assert any(
+            event.reservation_context == reservation_context
+            and event.byte_delta > 0
+            for event in events
+        )
+    else:
+        assert not any(
+            event.reservation_context.is_attributed for event in events
+        )

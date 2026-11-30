@@ -9,6 +9,7 @@
 #include "tests/io/parquet_common.hpp"
 
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
@@ -16,21 +17,48 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/io/parquet_io_utils.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_buffer.hpp>
 
 #include <cuda/iterator>
 
 #include <algorithm>
+#include <cstddef>
+#include <cstdint>
 #include <format>
 #include <iterator>
+#include <map>
 #include <string>
 #include <tuple>
 #include <type_traits>
 
 namespace {
+
+using stats_fixture     = std::pair<std::unique_ptr<cudf::table const>, std::vector<char>>;
+using stats_fixture_key = std::tuple<cudf::type_id,
+                                     std::size_t,
+                                     bool,
+                                     bool,
+                                     cudf::size_type,
+                                     cudf::io::compression_type,
+                                     std::vector<std::string>,
+                                     std::vector<cudf::size_type>,
+                                     std::uintptr_t>;
+
+/** @brief Amortize identical input construction across hybrid-scan suites. */
+struct HybridScanStatsFixtures : ::testing::Environment {
+  std::map<stats_fixture_key, stats_fixture> inputs;
+
+  // Device allocations must be released before the test runner resets its memory resource.
+  void TearDown() override { inputs.clear(); }
+};
+
+auto* const stats_fixtures = static_cast<HybridScanStatsFixtures*>(
+  ::testing::AddGlobalTestEnvironment(new HybridScanStatsFixtures));
 
 /**
  * @brief Creates a strings column with a constant stringified value between 0 and 9999
@@ -52,7 +80,6 @@ cudf::test::strings_column_wrapper constant_strings(cudf::size_type value)
  */
 template <typename T>
 cudf::test::fixed_width_column_wrapper<T> descending_low_cardinality()
-  requires(not cudf::is_chrono<T>() and not cudf::is_fixed_point<T>())
 {
   static_assert(
     cudf::is_chrono<T>() or cudf::is_fixed_point<T>(),
@@ -66,9 +93,8 @@ cudf::test::fixed_width_column_wrapper<T> descending_low_cardinality()
  * @tparam T Fixed-point type
  * @return Column wrapper
  */
-template <typename T>
+template <cudf::concepts::fixed_point T>
 cudf::test::fixed_width_column_wrapper<T> descending_low_cardinality()
-  requires(cudf::is_fixed_point<T>())
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T((num_ordered_rows / 2 - i) / 100, numeric::scale_type{0}); });
@@ -81,9 +107,8 @@ cudf::test::fixed_width_column_wrapper<T> descending_low_cardinality()
  * @tparam T Duration type
  * @return Column wrapper
  */
-template <typename T>
+template <cudf::concepts::duration T>
 cudf::test::fixed_width_column_wrapper<T> descending_low_cardinality()
-  requires(cudf::is_duration<T>())
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T((num_ordered_rows - i) / 100); });
@@ -96,9 +121,8 @@ cudf::test::fixed_width_column_wrapper<T> descending_low_cardinality()
  * @tparam T Timestamp type
  * @return Column wrapper
  */
-template <typename T>
+template <cudf::concepts::timestamp T>
 cudf::test::fixed_width_column_wrapper<T> descending_low_cardinality()
-  requires(cudf::is_timestamp<T>())
 {
   auto elements = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return T(typename T::duration((num_ordered_rows - i) / 100)); });
@@ -337,7 +361,7 @@ std::vector<std::vector<cudf::size_type>> filter_row_groups_with_dictionaries(
 }
 
 template <typename T, size_t NumTableConcats, bool IsConstantStrings, bool IsNullable>
-std::pair<std::unique_ptr<cudf::table>, std::vector<char>> create_parquet_with_stats(
+std::pair<std::unique_ptr<cudf::table const>, std::vector<char>> const& create_parquet_with_stats(
   cudf::size_type str_col_value,
   cudf::io::compression_type compression,
   std::vector<std::string> column_names,
@@ -349,6 +373,19 @@ std::pair<std::unique_ptr<cudf::table>, std::vector<char>> create_parquet_with_s
   CUDF_EXPECTS(column_names.size() == column_order.size(),
                "Column names and column order must have the same size");
   CUDF_EXPECTS(column_order.size() == 3, "Column order must include all three test columns");
+
+  auto key = stats_fixture_key{cudf::type_to_id<T>(),
+                               NumTableConcats,
+                               IsConstantStrings,
+                               IsNullable,
+                               str_col_value,
+                               compression,
+                               column_names,
+                               column_order,
+                               reinterpret_cast<std::uintptr_t>(stream.get())};
+  if (auto const it = stats_fixtures->inputs.find(key); it != stats_fixtures->inputs.end()) {
+    return it->second;
+  }
 
   auto col0 = testdata::ascending<T>();
   auto col1 = []() {
@@ -443,11 +480,13 @@ std::pair<std::unique_ptr<cudf::table>, std::vector<char>> create_parquet_with_s
 
   cudf::io::write_parquet(out_opts, stream);
 
-  return std::pair{std::move(table), std::move(buffer)};
+  return stats_fixtures->inputs
+    .emplace(std::move(key), std::pair{std::move(table), std::move(buffer)})
+    .first->second;
 }
 
 #define INSTANTIATE_CREATE_PARQUET_WITH_STATS(T, NUM_CONCATS, CONSTANT_STRINGS, NULLABLE) \
-  template std::pair<std::unique_ptr<cudf::table>, std::vector<char>>                     \
+  template std::pair<std::unique_ptr<cudf::table const>, std::vector<char>> const&        \
   create_parquet_with_stats<T, NUM_CONCATS, CONSTANT_STRINGS, NULLABLE>(                  \
     cudf::size_type,                                                                      \
     cudf::io::compression_type,                                                           \

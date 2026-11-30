@@ -14,10 +14,12 @@
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <cuda/std/type_traits>
+#include <cuda/std/utility>
 
+#include <functional>
 #include <random>
 #include <string>
 #include <string_view>
@@ -134,6 +136,18 @@ void read_footer(std::unique_ptr<cudf::io::datasource> const& source,
                  cudf::io::parquet::FileMetaData* file_meta_data);
 
 /**
+ * @brief Rewrites the footer of an in-memory Parquet file
+ *
+ * Decodes the trailing footer of `buffer`, applies `edit` to it, and replaces it with the
+ * re-encoded footer, keeping the data pages as is.
+ *
+ * @param buffer Parquet file bytes to update in place
+ * @param edit Callable that modifies the decoded footer
+ */
+void edit_footer(std::vector<char>& buffer,
+                 std::function<void(cudf::io::parquet::FileMetaData&)> const& edit);
+
+/**
  * @brief Returns the number of bits used for dictionary encoding the uncompressed page at
  * `page_loc`
  *
@@ -162,6 +176,14 @@ cudf::io::parquet::OffsetIndex read_offset_index(
  * @brief Returns the statistics of a column chunk
  */
 cudf::io::parquet::Statistics const& get_statistics(cudf::io::parquet::ColumnChunk const& chunk);
+
+/**
+ * @brief Encodes an INT96 timestamp as in Parquet statistics
+ *
+ * @param int96 Nanoseconds of the day and Julian day number
+ * @return The 12 bytes of the INT96 value
+ */
+std::vector<uint8_t> to_int96_bytes(cuda::std::pair<int64_t, int32_t> int96);
 
 /**
  * @brief Reads and parses the page header at `page_loc`
@@ -245,7 +267,7 @@ cudf::table_view get_row_group_slice(ordered_rg_source const& src, cudf::size_ty
  * inner vector contributes nothing). `sources[i]` pairs with `rg_selection[i]`; pointers must be
  * non-null.
  */
-std::unique_ptr<cudf::table> build_expected_ordered_table(
+std::unique_ptr<cudf::table> create_expected_ordered_table(
   cudf::host_span<ordered_rg_source const* const> sources,
   cudf::host_span<std::vector<cudf::size_type> const> rg_selection);
 
@@ -272,79 +294,69 @@ static constexpr int page_size_for_ordered_tests = 5000;
 namespace testdata {
 
 // ----- most numerics
-template <typename T>
-std::enable_if_t<cuda::std::is_arithmetic_v<T> && !std::is_same_v<T, bool>,
-                 cudf::test::fixed_width_column_wrapper<T>>
-ascending();
+template <cudf::concepts::arithmetic_not_bool T>
+cudf::test::fixed_width_column_wrapper<T> ascending();
 
-template <typename T>
-std::enable_if_t<cuda::std::is_arithmetic_v<T> && !std::is_same_v<T, bool>,
-                 cudf::test::fixed_width_column_wrapper<T>>
-descending();
+template <cudf::concepts::arithmetic_not_bool T>
+cudf::test::fixed_width_column_wrapper<T> descending();
 
-template <typename T>
-std::enable_if_t<cuda::std::is_arithmetic_v<T> && !std::is_same_v<T, bool>,
-                 cudf::test::fixed_width_column_wrapper<T>>
-unordered();
+template <cudf::concepts::arithmetic_not_bool T>
+cudf::test::fixed_width_column_wrapper<T> unordered();
 
 // ----- bool
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, bool>, cudf::test::fixed_width_column_wrapper<bool>> ascending();
+template <cudf::concepts::boolean T>
+cudf::test::fixed_width_column_wrapper<bool> ascending();
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, bool>, cudf::test::fixed_width_column_wrapper<bool>>
-descending();
+template <cudf::concepts::boolean T>
+cudf::test::fixed_width_column_wrapper<bool> descending();
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, bool>, cudf::test::fixed_width_column_wrapper<bool>> unordered();
+template <cudf::concepts::boolean T>
+cudf::test::fixed_width_column_wrapper<bool> unordered();
 
 // ----- fixed point types
 
-template <typename T>
-std::enable_if_t<cudf::is_fixed_point<T>(), cudf::test::fixed_width_column_wrapper<T>> ascending();
+template <cudf::concepts::fixed_point T>
+cudf::test::fixed_width_column_wrapper<T> ascending();
 
-template <typename T>
-std::enable_if_t<cudf::is_fixed_point<T>(), cudf::test::fixed_width_column_wrapper<T>> descending();
+template <cudf::concepts::fixed_point T>
+cudf::test::fixed_width_column_wrapper<T> descending();
 
-template <typename T>
-std::enable_if_t<cudf::is_fixed_point<T>(), cudf::test::fixed_width_column_wrapper<T>> unordered();
+template <cudf::concepts::fixed_point T>
+cudf::test::fixed_width_column_wrapper<T> unordered();
 
 // ----- chrono types
 // ----- timstamp
 
-template <typename T>
-std::enable_if_t<cudf::is_timestamp<T>(), cudf::test::fixed_width_column_wrapper<T>> ascending();
+template <cudf::concepts::timestamp T>
+cudf::test::fixed_width_column_wrapper<T> ascending();
 
-template <typename T>
-std::enable_if_t<cudf::is_timestamp<T>(), cudf::test::fixed_width_column_wrapper<T>> descending();
+template <cudf::concepts::timestamp T>
+cudf::test::fixed_width_column_wrapper<T> descending();
 
-template <typename T>
-std::enable_if_t<cudf::is_timestamp<T>(), cudf::test::fixed_width_column_wrapper<T>> unordered();
+template <cudf::concepts::timestamp T>
+cudf::test::fixed_width_column_wrapper<T> unordered();
 
 // ----- duration
 
-template <typename T>
-std::enable_if_t<cudf::is_duration<T>(), cudf::test::fixed_width_column_wrapper<T>> ascending();
+template <cudf::concepts::duration T>
+cudf::test::fixed_width_column_wrapper<T> ascending();
 
-template <typename T>
-std::enable_if_t<cudf::is_duration<T>(), cudf::test::fixed_width_column_wrapper<T>> descending();
+template <cudf::concepts::duration T>
+cudf::test::fixed_width_column_wrapper<T> descending();
 
-template <typename T>
-std::enable_if_t<cudf::is_duration<T>(), cudf::test::fixed_width_column_wrapper<T>> unordered();
+template <cudf::concepts::duration T>
+cudf::test::fixed_width_column_wrapper<T> unordered();
 
 // ----- string_view
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, cudf::string_view>, cudf::test::strings_column_wrapper>
-ascending();
+template <cudf::concepts::string_view T>
+cudf::test::strings_column_wrapper ascending();
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, cudf::string_view>, cudf::test::strings_column_wrapper>
-descending();
+template <cudf::concepts::string_view T>
+cudf::test::strings_column_wrapper descending();
 
-template <typename T>
-std::enable_if_t<std::is_same_v<T, cudf::string_view>, cudf::test::strings_column_wrapper>
-unordered();
+template <cudf::concepts::string_view T>
+cudf::test::strings_column_wrapper unordered();
 
 }  // namespace testdata

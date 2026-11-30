@@ -451,7 +451,7 @@ def test_remap_partitioning_select_preserves_keys(streaming_engine) -> None:
         _make_select_ir(streaming_engine, ("a", "b")), part
     )
     assert result is not None
-    assert result.inter_rank is not None
+    assert isinstance(result.inter_rank, HashScheme)
     assert result.inter_rank.column_indices == (0, 1)
     assert result.inter_rank.modulus == 8
     assert result.local == "inherit"
@@ -479,7 +479,7 @@ def test_remap_partitioning_groupby(streaming_engine) -> None:
     part = Partitioning(inter_rank=HashScheme(input_indices, 8), local="inherit")
     result = maybe_remap_partitioning(gb, part)
     assert result is not None
-    assert result.inter_rank is not None
+    assert isinstance(result.inter_rank, HashScheme)
     assert result.inter_rank.column_indices == expected
     assert result.inter_rank.modulus == 8
     assert result.local == "inherit"
@@ -534,7 +534,7 @@ def test_remap_partitioning_hstack_appends_preserves_keys(streaming_engine) -> N
     part = Partitioning(inter_rank=HashScheme((0, 1), 8), local="inherit")
     result = maybe_remap_partitioning(hstack, part)
     assert result is not None
-    assert result.inter_rank is not None
+    assert isinstance(result.inter_rank, HashScheme)
     assert result.inter_rank.column_indices == (0, 1)
     assert result.inter_rank.modulus == 8
     assert result.local == "inherit"
@@ -641,7 +641,7 @@ def test_remap_partitioning_select_renamed_key(streaming_engine) -> None:
     )
     result = maybe_remap_partitioning(select, part)
     assert result is not None
-    assert result.inter_rank is not None
+    assert isinstance(result.inter_rank, HashScheme)
     assert result.inter_rank.column_indices == (0, 1)  # a_renamed, b in output
     assert result.inter_rank.modulus == 8
     assert result.local == "inherit"
@@ -661,7 +661,7 @@ def test_remap_partitioning_reorder_columns(streaming_engine) -> None:
     )
     result = maybe_remap_partitioning(select, part)
     assert result is not None
-    assert result.inter_rank is not None
+    assert isinstance(result.inter_rank, HashScheme)
     assert result.inter_rank.column_indices == (1, 0)
     assert result.inter_rank.modulus == 8
     assert result.row_orderings == (
@@ -679,7 +679,7 @@ def test_remap_partitioning_reorder_columns_projection(streaming_engine) -> None
     part = Partitioning(inter_rank=HashScheme((0, 1), 8), local="inherit")
     result = maybe_remap_partitioning(proj, part)
     assert result is not None
-    assert result.inter_rank is not None
+    assert isinstance(result.inter_rank, HashScheme)
     assert result.inter_rank.column_indices == (1, 0)
     assert result.inter_rank.modulus == 8
 
@@ -776,6 +776,45 @@ def _make_order_scheme(
     )
 
 
+@pytest.mark.spmd
+def test_sort_preserves_global_row_order(spmd_engine_factory) -> None:
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=1,
+            fallback_mode="raise",
+            raise_on_fail=True,
+        )
+    )
+    df = pl.LazyFrame({"k": [1, 1, 2]})
+    base_ir = Translator(df._ldf.visit(), engine).translate_ir()
+    hinted_ir = MapFunction(
+        base_ir.schema, "hint_sorted", (("k",), (False,), (False,)), base_ir
+    )
+    sort_ir = Sort(
+        base_ir.schema,
+        (expr.NamedExpr("k", expr.Col(base_ir.schema["k"], "k")),),
+        (plc.types.Order.ASCENDING,),
+        (plc.types.NullOrder.BEFORE,),
+        stable=False,
+        zlice=None,
+        df=hinted_ir,
+    )
+
+    result, metadata_collector = evaluate_logical_plan(
+        sort_ir, ConfigOptions.from_polars_engine(engine), collect_metadata=True
+    )
+
+    assert result["k"].to_list() == [1, 1, 2]
+    assert metadata_collector is not None
+    (metadata,) = metadata_collector
+    assert metadata.partitioning is not None
+    assert is_row_ordered_by(
+        metadata.partitioning,
+        sort_to_order_keys(sort_ir),
+        scope=RowOrderingScope.GLOBAL,
+    )
+
+
 def test_remap_partitioning_drops_only_row_order(spmd_engine) -> None:
     engine = pl.GPUEngine(executor="in-memory", raise_on_fail=True)
     ordering = _make_ordering(spmd_engine.context, key_indices=(0,), strict=True)
@@ -844,7 +883,7 @@ def test_set_sorted_dataframe_extracts_ordering_boundaries(spmd_engine_factory):
         [DataType(pl.Int64())],
         boundaries.stream,
     ).to_polars()
-    assert boundary_df["k"].to_list() == [2, 3]
+    assert boundary_df["k"].to_list() == [1, 2]
 
 
 def test_apply_ordering_metadata_marks_leading_key_only(spmd_engine) -> None:

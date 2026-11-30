@@ -30,7 +30,7 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/algorithm>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/optional>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -186,6 +186,30 @@ __device__ cuda::std::pair<int32_t, size_type> parse_int(char const* str, size_t
 }
 
 /**
+ * @brief Parse a year value which may include a leading '-' sign character.
+ *
+ * Years before 0001 are represented using astronomical year numbering
+ * where year 0 is 1 BC, year -1 is 2 BC, etc.
+ *
+ * @param str Beginning of characters to read.
+ * @param length Number of bytes available in str.
+ * @param digits Maximum number of digits to read after an optional sign.
+ * @return Year value and number of bytes consumed; 0 bytes consumed if no digits were found
+ */
+__device__ cuda::std::pair<int32_t, size_type> parse_year(char const* str,
+                                                          size_type length,
+                                                          size_type digits)
+{
+  auto const negative     = (length > 0) && (*str == '-');
+  auto const sign_size    = static_cast<size_type>(negative);
+  auto const bytes        = cuda::std::min(digits, length - sign_size);
+  auto const [year, left] = parse_int(str + sign_size, bytes);
+  auto const consumed     = bytes - left;
+  if (consumed <= 0) { return cuda::std::make_pair(0, 0); }
+  return cuda::std::make_pair(negative ? -year : year, consumed + sign_size);
+}
+
+/**
  * @brief This parses date/time characters into a timestamp integer
  *
  * @tparam T cudf::timestamp type
@@ -229,9 +253,9 @@ struct parse_datetime {
       // special logic for each specifier
       switch (item.value) {
         case 'Y': {
-          auto const [year, left] = parse_int(ptr, item.length);
-          timeparts.year          = static_cast<int16_t>(year);
-          bytes_read -= left;
+          auto const [year, consumed] = parse_year(ptr, length, item.length);
+          timeparts.year              = static_cast<int16_t>(year);
+          bytes_read                  = consumed;
           break;
         }
         case 'y': {
@@ -425,7 +449,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
                                             data_type timestamp_type,
                                             std::string_view format,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   if (input.is_empty()) { return make_empty_column(timestamp_type); }
 
@@ -532,10 +556,10 @@ struct check_datetime_format {
       size_type bytes_read = item.length;
       switch (item.value) {
         case 'Y': {
-          auto const [year, left] = parse_int(ptr, item.length);
-          result                  = (left < item.length) && (year <= 9999);
-          dateparts.year          = static_cast<int16_t>(year);
-          bytes_read -= left;
+          auto const [year, consumed] = parse_year(ptr, length, item.length);
+          result                      = (consumed > 0) && (year <= 9999);
+          dateparts.year              = static_cast<int16_t>(year);
+          bytes_read                  = consumed;
           break;
         }
         case 'y': {
@@ -663,7 +687,7 @@ struct check_datetime_format {
 std::unique_ptr<cudf::column> is_timestamp(strings_column_view const& input,
                                            std::string_view const& format,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
   size_type strings_count = input.size();
   if (strings_count == 0) return make_empty_column(type_id::BOOL8);
@@ -699,7 +723,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
                                             data_type timestamp_type,
                                             std::string_view format,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::to_timestamps(input, timestamp_type, format, stream, mr);
@@ -708,7 +732,7 @@ std::unique_ptr<cudf::column> to_timestamps(strings_column_view const& input,
 std::unique_ptr<cudf::column> is_timestamp(strings_column_view const& input,
                                            std::string_view format,
                                            cuda::stream_ref stream,
-                                           rmm::device_async_resource_ref mr)
+                                           cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::is_timestamp(input, format, stream, mr);
@@ -1095,7 +1119,7 @@ struct dispatch_from_timestamps_fn {
                               column_device_view const& d_format_names,
                               device_span<format_item const> d_format_items,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr) const
+                              cudf::memory_resources mr) const
   {
     return make_strings_children(
       datetime_formatter_fn<T>{d_timestamps, d_format_names, d_format_items},
@@ -1119,7 +1143,7 @@ std::unique_ptr<column> from_timestamps(column_view const& timestamps,
                                         std::string_view format,
                                         strings_column_view const& names,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   if (timestamps.is_empty()) return make_empty_column(type_id::STRING);
 
@@ -1162,7 +1186,7 @@ std::unique_ptr<column> from_timestamps(column_view const& timestamps,
                                         std::string_view format,
                                         strings_column_view const& names,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::from_timestamps(timestamps, format, names, stream, mr);

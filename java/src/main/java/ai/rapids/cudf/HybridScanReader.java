@@ -215,6 +215,33 @@ public class HybridScanReader implements AutoCloseable {
   }
 
   /**
+   * Create a hybrid scan reader from an already parsed Parquet file footer.
+   *
+   * <p>The reader shares the parsed footer with {@code metadata} rather than parsing it again,
+   * and keeps it alive on its own, so {@code metadata} may be closed before this reader.
+   * Otherwise behaves as {@link #HybridScanReader(HostMemoryBuffer, ParquetOptions)}.
+   *
+   * @param metadata the parsed footer
+   * @param opts     Parquet reader options. {@link ParquetOptions#DEFAULT} by default.
+   */
+  public HybridScanReader(HybridScanMetadata metadata, ParquetOptions opts) {
+    if (metadata == null) {
+      throw new IllegalArgumentException("metadata must not be null");
+    }
+    if (opts == null) {
+      opts = ParquetOptions.DEFAULT;
+    }
+    long handle = createFromMetadata(
+        metadata.getNativeHandle(),
+        opts.getIncludeColumnNames(),
+        opts.getReadBinaryAsString(),
+        opts.timeUnit().getTypeId().getNativeId());
+    this.cleaner = new HybridScanReaderCleaner(handle);
+    MemoryCleaner.register(this, cleaner);
+    cleaner.addRef();
+  }
+
+  /**
    * Install or replace the filter expression used by all subsequent filter-related APIs on
    * this reader; pass {@code null} to clear. Cheap to call, so callers can sweep the same
    * file with several candidate predicates in a loop.
@@ -226,7 +253,13 @@ public class HybridScanReader implements AutoCloseable {
    */
   public void setFilter(CompiledExpression filter) {
     assertNotClosed();
-    long filterHandle = (filter != null) ? filter.getNativeHandle() : 0;
+    long filterHandle = 0;
+    if (filter != null) {
+      filterHandle = filter.getNativeHandle();
+      if (filterHandle == 0) {
+        throw new IllegalStateException("filter is closed");
+      }
+    }
     setFilter(cleaner.nativeHandle, filterHandle);
     this.filter = filter;
   }
@@ -567,7 +600,7 @@ public class HybridScanReader implements AutoCloseable {
     long[] addrs = bufferAddrs(columnChunkData);
     long[] lens = bufferLens(columnChunkData);
     long[] handles = materializeAllColumns(cleaner.nativeHandle, rowGroupIndices, addrs, lens);
-    return new Table(handles);
+    return Table.fromRowCountAndColumns(handles);
   }
 
   // ----------------------------------------------------------------------
@@ -636,7 +669,7 @@ public class HybridScanReader implements AutoCloseable {
   public Table materializeFilterColumnsChunk() {
     assertNotClosed();
     long[] handles = materializeFilterColumnsChunk(cleaner.nativeHandle);
-    return new Table(handles);
+    return Table.fromRowCountAndColumns(handles);
   }
 
   /**
@@ -707,7 +740,7 @@ public class HybridScanReader implements AutoCloseable {
     requireNonNullRowMask(rowMask);
     long[] handles = materializePayloadColumnsChunk(cleaner.nativeHandle,
         rowMask.getNativeView());
-    return new Table(handles);
+    return Table.fromRowCountAndColumns(handles);
   }
 
   /**
@@ -748,7 +781,7 @@ public class HybridScanReader implements AutoCloseable {
   public Table materializeAllColumnsChunk() {
     assertNotClosed();
     long[] handles = materializeAllColumnsChunk(cleaner.nativeHandle);
-    return new Table(handles);
+    return Table.fromRowCountAndColumns(handles);
   }
 
   /** @return {@code true} when a subsequent {@code materialize*Chunk} call would return data. */
@@ -873,6 +906,11 @@ public class HybridScanReader implements AutoCloseable {
                                               String[] columnNames,
                                               boolean[] readBinaryAsString,
                                               int timeUnitTypeId);
+
+  private static native long createFromMetadata(long metadataHandle,
+                                                String[] columnNames,
+                                                boolean[] readBinaryAsString,
+                                                int timeUnitTypeId);
 
   private static native void setFilter(long handle, long filterHandle);
 

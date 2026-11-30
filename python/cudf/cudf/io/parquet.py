@@ -334,17 +334,26 @@ def _write_parquet(
         "page_level_compression": page_level_compression,
     }
     if all(ioutils.is_fsspec_open_file(buf) for buf in paths_or_bufs):
-        # Closing fsspec files one by one issues a blocking upload per file;
-        # buffer in host memory and upload them together with `pipe` instead.
-        host_bufs = [io.BytesIO() for _ in paths_or_bufs]
-        write_parquet_res = _plc_write_parquet(
-            df, filepaths_or_buffers=host_bufs, **common_args
-        )
-        files_by_fs: dict[Any, dict[str, bytes]] = defaultdict(dict)
-        for file, buf in zip(paths_or_bufs, host_bufs, strict=True):
-            files_by_fs[file.fs][file.path] = buf.getvalue()
-        for fs, files in files_by_fs.items():
-            fs.pipe(files)
+        if len(paths_or_bufs) == 1:
+            with paths_or_bufs[0] as file:
+                write_parquet_res = _plc_write_parquet(
+                    df,
+                    filepaths_or_buffers=[ioutils.get_IOBase_writer(file)],
+                    **common_args,
+                )
+        else:
+            # Closing fsspec files one by one issues a blocking upload per
+            # file; buffer partitions in host memory and upload them together.
+            host_bufs = [io.BytesIO() for _ in paths_or_bufs]
+            write_parquet_res = _plc_write_parquet(
+                df, filepaths_or_buffers=host_bufs, **common_args
+            )
+            files_by_fs: dict[Any, dict[str, bytes]] = defaultdict(dict)
+            for file, buf in zip(paths_or_bufs, host_bufs, strict=True):
+                files_by_fs[file.fs][file.path] = buf.getvalue()
+                buf.close()
+            for fs, files in files_by_fs.items():
+                fs.pipe(files)
     else:
         write_parquet_res = _plc_write_parquet(
             df, filepaths_or_buffers=paths_or_bufs, **common_args
@@ -496,8 +505,7 @@ def write_to_dataset(
         ioutils._validate_filesystem(filesystem, storage_options)
         fs = fs if fs is not None else filesystem
     fs = ioutils._ensure_filesystem(fs, root_path, storage_options)
-    if not ioutils._is_object_store(fs):
-        fs.mkdirs(root_path, exist_ok=True)
+    fs.mkdirs(root_path, exist_ok=True)
 
     if partition_cols is not None and len(partition_cols) > 0:
         (
@@ -1769,9 +1777,8 @@ def _get_partitioned(
     fs = ioutils._ensure_filesystem(
         fs, root_path, storage_options=storage_options
     )
+    fs.mkdirs(root_path, exist_ok=True)
     make_dirs = not ioutils._is_object_store(fs)
-    if make_dirs:
-        fs.mkdirs(root_path, exist_ok=True)
 
     part_names, grouped_df, part_offsets = _get_groups_and_offsets(
         df, partition_cols, preserve_index

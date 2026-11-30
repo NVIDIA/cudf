@@ -7,7 +7,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/utilities/error.hpp>
 
 #include <rmm/exec_policy.hpp>
 
@@ -138,10 +138,12 @@ std::unique_ptr<cudf::column> redact_strings(cudf::column_view const& names,
   // last element is the total output size
   // (device-to-host copy of 1 integer -- includes syncing the stream)
   cudf::size_type output_size;
-  cudf::detail::cuda_memcpy(
-    cudf::host_span<cudf::size_type>{&output_size, 1},
-    cudf::device_span<cudf::size_type const>{offsets.data() + names.size(), 1},
-    stream);
+  CUDF_CUDA_TRY(cudaMemcpyAsync(&output_size,
+                                offsets.data() + names.size(),
+                                sizeof(output_size),
+                                cudaMemcpyDefault,
+                                stream.get()));
+  stream.sync();
 
   //  create chars vector
   cuda::device_buffer<char> chars(

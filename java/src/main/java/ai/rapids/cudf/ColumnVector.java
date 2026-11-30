@@ -1026,7 +1026,7 @@ public final class ColumnVector extends ColumnView {
     }
 
     @Override
-    public void noWarnLeakExpected() {
+    public synchronized void noWarnLeakExpected() {
       super.noWarnLeakExpected();
       if (singleToClose != null) {
         singleToClose.noWarnLeakExpected();
@@ -1096,7 +1096,7 @@ public final class ColumnVector extends ColumnView {
         }
         neededCleanup = true;
       }
-      if (toClose != null && !toClose.isEmpty()) {
+      if (toClose != null) {
         try {
           for (MemoryBuffer toCloseBuff : toClose) {
             if (toCloseBuff != null) {
@@ -1112,7 +1112,6 @@ public final class ColumnVector extends ColumnView {
             }
           }
         } finally {
-          toClose.clear();
           toClose = null;
         }
         neededCleanup = true;
@@ -1131,8 +1130,7 @@ public final class ColumnVector extends ColumnView {
 
     @Override
     public boolean isClean() {
-      return viewHandle == 0 && columnHandle == 0 && singleToClose == null
-          && (toClose == null || toClose.isEmpty());
+      return viewHandle == 0 && columnHandle == 0 && singleToClose == null && toClose == null;
     }
   }
 

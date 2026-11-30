@@ -222,7 +222,7 @@ def test_reservation_context(
     *,
     with_context: bool,
 ) -> None:
-    """The internal reservation carries the given reservation context."""
+    """A caller-provided reservation carries its reservation context."""
     br = BufferResource(device_mr)
     stream = DEFAULT_STREAM
     expect = _make_table([[1, 2, 3, 4], [5, 6, 7, 8]])
@@ -241,28 +241,40 @@ def test_reservation_context(
 
     br.start_reservation_event_recording()
     if operation == "partition_and_pack":
+        reservation = br.reserve_device_memory_and_spill(
+            partition_and_pack_cost(expect, stream, br),
+            reservation_context=passed_context,
+        )
         partition_and_pack(
             expect,
             columns_to_hash=(0,),
             num_partitions=2,
             stream=stream,
             br=br,
-            reservation_context=passed_context,
+            reservation=reservation,
         )
     elif operation == "split_and_pack":
+        reservation = br.reserve_device_memory_and_spill(
+            split_and_pack_cost(expect, stream, br),
+            reservation_context=passed_context,
+        )
         split_and_pack(
             expect,
             splits=[2],
             stream=stream,
             br=br,
-            reservation_context=passed_context,
+            reservation=reservation,
         )
     else:
+        reservation = br.reserve_device_memory_and_spill(
+            unpack_and_concat_cost(packed),
+            reservation_context=passed_context,
+        )
         got = unpack_and_concat(
             packed,
             stream=stream,
             br=br,
-            reservation_context=passed_context,
+            reservation=reservation,
         )
         assert_eq(expect, got, sort_rows=0)
     events = br.stop_reservation_event_recording().events

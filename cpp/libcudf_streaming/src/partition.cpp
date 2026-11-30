@@ -38,6 +38,11 @@ rapidsmpf::streaming::Actor partition_and_pack(
       table.make_available_cost(), rapidsmpf::AllowOverbooking::NO, reservation_context);
     auto tbl = table.make_available(reservation);
 
+    auto pack_reservation = ctx->br()->reserve_device_memory_and_spill(
+      cudf_streaming::partition_and_pack_cost(
+        tbl.table_view(), tbl.stream(), ctx->br()->device_mr()),
+      rapidsmpf::AllowOverbooking::YES,
+      reservation_context);
     rapidsmpf::streaming::PartitionMapChunk partition_map{
       .data = cudf_streaming::partition_and_pack(tbl.table_view(),
                                                  columns_to_hash,
@@ -45,9 +50,7 @@ rapidsmpf::streaming::Actor partition_and_pack(
                                                  hash_function,
                                                  seed,
                                                  tbl.stream(),
-                                                 ctx->br().get(),
-                                                 rapidsmpf::AllowOverbooking::YES,
-                                                 reservation_context)};
+                                                 pack_reservation)};
 
     co_await ch_out->send(to_message(
       msg.sequence_number(),
@@ -81,13 +84,14 @@ rapidsmpf::streaming::Actor unpack_and_concat(std::shared_ptr<rapidsmpf::streami
     // Get a stream for the concatenated table chunk.
     auto stream = ctx->br()->stream_pool()->get_stream();
 
-    std::unique_ptr<cudf::table> ret = cudf_streaming::unpack_and_concat(
-      rapidsmpf::unspill_partitions(
-        std::move(data), ctx->br().get(), rapidsmpf::AllowOverbooking::NO, reservation_context),
-      stream,
-      ctx->br().get(),
-      rapidsmpf::AllowOverbooking::YES,
-      reservation_context);
+    auto partitions = rapidsmpf::unspill_partitions(
+      std::move(data), ctx->br().get(), rapidsmpf::AllowOverbooking::NO, reservation_context);
+    auto concat_reservation =
+      ctx->br()->reserve_device_memory_and_spill(cudf_streaming::unpack_and_concat_cost(partitions),
+                                                 rapidsmpf::AllowOverbooking::YES,
+                                                 reservation_context);
+    std::unique_ptr<cudf::table> ret =
+      cudf_streaming::unpack_and_concat(std::move(partitions), stream, concat_reservation);
     co_await ch_out->send(to_message(seq, std::make_unique<table_chunk>(std::move(ret), stream)));
   }
   co_await ch_out->drain(ctx->executor());

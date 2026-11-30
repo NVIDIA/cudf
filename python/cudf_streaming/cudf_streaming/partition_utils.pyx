@@ -19,9 +19,6 @@ from rmm.librmm.device_buffer cimport device_buffer
 from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
-from rapidsmpf.memory.reservation_events cimport (ReservationContext,
-                                                  cpp_ReservationContext,
-                                                  unwrap_reservation_context)
 from rapidsmpf.memory.buffer_resource cimport (
     AllowOverbooking,
     BufferResource,
@@ -52,7 +49,6 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             stream_ref stream,
             cpp_BufferResource* br,
             AllowOverbooking allow_overbooking,
-            cpp_ReservationContext reservation_context,
         ) except +ex_handler
 
     cdef size_t cpp_partition_and_pack_cost \
@@ -80,7 +76,6 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             stream_ref stream,
             cpp_BufferResource* br,
             AllowOverbooking allow_overbooking,
-            cpp_ReservationContext reservation_context,
         ) except +ex_handler
 
     cdef size_t cpp_split_and_pack_cost \
@@ -144,7 +139,6 @@ cpdef object partition_and_pack(
     BufferResource br,
     uint32_t seed = cpp_DEFAULT_HASH_SEED,
     MemoryReservation reservation=None,
-    ReservationContext reservation_context=None,
 ):
     """
     Partition rows from the input table into multiple packed tables.
@@ -167,8 +161,6 @@ cpdef object partition_and_pack(
         Device memory reservation covering :func:`partition_and_pack_cost`. It is
         consumed as the allocations land, leaving it empty on return. If not given,
         the memory is reserved internally instead.
-    reservation_context
-        Opaque telemetry context attached to the internal memory reservation request.
 
     Returns
     -------
@@ -197,9 +189,6 @@ cpdef object partition_and_pack(
     cdef unordered_map[uint32_t, cpp_PackedData] _ret
     cdef table_view tbl = table.view()
     cdef cpp_MemoryReservation* _reservation = NULL
-    cdef cpp_ReservationContext cpp_reservation_context = (
-        unwrap_reservation_context(reservation_context)
-    )
     if reservation is not None:
         _reservation = reservation._handle.get()
     with nogil:
@@ -213,7 +202,6 @@ cpdef object partition_and_pack(
                 _stream,
                 _br,
                 AllowOverbooking.YES,
-                move(cpp_reservation_context),
             )
         else:
             _ret = cpp_partition_and_pack_reserved(
@@ -278,7 +266,6 @@ cpdef object split_and_pack(
     Stream stream,
     BufferResource br,
     MemoryReservation reservation=None,
-    ReservationContext reservation_context=None,
 ):
     """
     Split rows from the input table into multiple packed tables.
@@ -298,8 +285,6 @@ cpdef object split_and_pack(
         Device memory reservation covering :func:`split_and_pack_cost`. It is
         consumed as the allocation lands. If not given, the memory is reserved
         internally instead.
-    reservation_context
-        Opaque telemetry context attached to the internal memory reservation request.
 
     Returns
     -------
@@ -327,9 +312,6 @@ cpdef object split_and_pack(
     cdef unordered_map[uint32_t, cpp_PackedData] _ret
     cdef table_view tbl = table.view()
     cdef cpp_MemoryReservation* _reservation = NULL
-    cdef cpp_ReservationContext cpp_reservation_context = (
-        unwrap_reservation_context(reservation_context)
-    )
     if reservation is not None:
         _reservation = reservation._handle.get()
     with nogil:
@@ -340,7 +322,6 @@ cpdef object split_and_pack(
                 _stream,
                 _br,
                 AllowOverbooking.YES,
-                move(cpp_reservation_context),
             )
         else:
             _ret = cpp_split_and_pack_reserved(
@@ -377,7 +358,6 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             stream_ref stream,
             cpp_BufferResource* br,
             AllowOverbooking allow_overbooking,
-            cpp_ReservationContext reservation_context,
         ) except +ex_handler
 
     cdef size_t cpp_unpack_and_concat_cost \
@@ -445,7 +425,6 @@ cpdef object unpack_and_concat(
     Stream stream,
     BufferResource br,
     MemoryReservation reservation=None,
-    ReservationContext reservation_context=None,
 ):
     """
     Unpack input partitions and concatenate them into a single table.
@@ -474,8 +453,6 @@ cpdef object unpack_and_concat(
         Device memory reservation covering :func:`unpack_and_concat_cost`. It is
         consumed as the allocations land, leaving it empty on return. If not given,
         the memory is reserved internally instead.
-    reservation_context
-        Opaque telemetry context attached to the internal memory reservation request.
 
     Returns
     -------
@@ -500,9 +477,6 @@ cpdef object unpack_and_concat(
     cdef vector[cpp_PackedData] _partitions = _partitions_py_to_cpp(partitions)
     cdef unique_ptr[cpp_table] _ret
     cdef cpp_MemoryReservation* _reservation = NULL
-    cdef cpp_ReservationContext cpp_reservation_context = (
-        unwrap_reservation_context(reservation_context)
-    )
     if reservation is not None:
         _reservation = reservation._handle.get()
     with nogil:
@@ -512,7 +486,6 @@ cpdef object unpack_and_concat(
                 _stream,
                 _br,
                 AllowOverbooking.YES,
-                move(cpp_reservation_context),
             )
         else:
             _ret = cpp_unpack_and_concat_reserved(

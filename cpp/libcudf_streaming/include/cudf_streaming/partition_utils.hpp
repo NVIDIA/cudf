@@ -89,7 +89,6 @@ partition_and_split(
  * @param br Buffer resource for memory allocations.
  * @param allow_overbooking If true, allow overbooking (true by default). TODO: disable this by
  * default https://github.com/rapidsmpf/rapidsmpf/issues/449
- * @param reservation_context Opaque telemetry context attached to the memory reservation request.
  * @return A map of partition IDs and their packed tables.
  *
  * @throws std::out_of_range if index is `columns_to_hash` is invalid
@@ -99,15 +98,15 @@ partition_and_split(
  * @see cudf::pack
  */
 [[nodiscard]] std::unordered_map<rapidsmpf::shuffler::PartID, rapidsmpf::PackedData>
-partition_and_pack(cudf::table_view const& table,
-                   std::vector<cudf::size_type> const& columns_to_hash,
-                   int num_partitions,
-                   cudf::hash_id hash_function,
-                   std::uint32_t seed,
-                   cuda::stream_ref stream,
-                   rapidsmpf::BufferResource* br,
-                   rapidsmpf::AllowOverbooking allow_overbooking = rapidsmpf::AllowOverbooking::YES,
-                   rapidsmpf::ReservationContext reservation_context = {});
+partition_and_pack(
+  cudf::table_view const& table,
+  std::vector<cudf::size_type> const& columns_to_hash,
+  int num_partitions,
+  cudf::hash_id hash_function,
+  std::uint32_t seed,
+  cuda::stream_ref stream,
+  rapidsmpf::BufferResource* br,
+  rapidsmpf::AllowOverbooking allow_overbooking = rapidsmpf::AllowOverbooking::YES);
 
 /**
  * @brief Partitions rows from the input table into multiple packed (serialized) tables,
@@ -181,7 +180,6 @@ partition_and_pack(cudf::table_view const& table,
  * @param br Buffer resource for memory allocations.
  * @param allow_overbooking If true, allow overbooking (true by default). TODO: disable this by
  * default https://github.com/rapidsmpf/rapidsmpf/issues/449
- * @param reservation_context Opaque telemetry context attached to the memory reservation request.
  * @return A map of partition IDs and their packed tables.
  *
  * @throws std::out_of_range if the splits are invalid.
@@ -195,8 +193,7 @@ partition_and_pack(cudf::table_view const& table,
   std::vector<cudf::size_type> const& splits,
   cuda::stream_ref stream,
   rapidsmpf::BufferResource* br,
-  rapidsmpf::AllowOverbooking allow_overbooking     = rapidsmpf::AllowOverbooking::YES,
-  rapidsmpf::ReservationContext reservation_context = {});
+  rapidsmpf::AllowOverbooking allow_overbooking = rapidsmpf::AllowOverbooking::YES);
 
 /**
  * @brief Splits rows from the input table into multiple packed (serialized) tables,
@@ -281,7 +278,6 @@ partition_and_pack(cudf::table_view const& table,
  * table is ordered.
  * @param br Buffer resource used for memory allocations.
  * @param allow_overbooking If true, allow overbooking (true by default).
- * @param reservation_context Opaque telemetry context attached to the memory reservation request.
  * @return The concatenated table resulting from unpacking the input partitions.
  *
  * @throws rapidsmpf::reservation_error If the buffer resource cannot reserve enough
@@ -296,8 +292,7 @@ partition_and_pack(cudf::table_view const& table,
   std::vector<rapidsmpf::PackedData>&& partitions,
   cuda::stream_ref stream,
   rapidsmpf::BufferResource* br,
-  rapidsmpf::AllowOverbooking allow_overbooking     = rapidsmpf::AllowOverbooking::YES,
-  rapidsmpf::ReservationContext reservation_context = {});
+  rapidsmpf::AllowOverbooking allow_overbooking = rapidsmpf::AllowOverbooking::YES);
 
 /**
  * @brief Unpack (deserialize) input partitions and concatenate them into a single table,

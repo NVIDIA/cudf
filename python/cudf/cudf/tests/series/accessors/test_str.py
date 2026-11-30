@@ -1880,6 +1880,11 @@ def test_string_rsplit_re(n, expand):
     got = gs.str.rsplit(pat="\\s", n=n, expand=expand, regex=True)
     assert_eq(expect, got)
 
+    # no pattern splits on whitespace even when regex=True
+    expect = ps.str.rsplit(n=n, expand=expand)
+    got = gs.str.rsplit(n=n, expand=expand, regex=True)
+    assert_eq(expect, got)
+
 
 @pytest.mark.parametrize(
     "data, delimiter, index, expected",

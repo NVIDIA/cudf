@@ -9,6 +9,4 @@
 
 #pragma nv_hdrstop  // Only callback symbols and physical signatures vary per dispatcher.
 
-namespace cudf_udf_abi {
 #include <cudf/detail/udf_dispatch.cuh>
-}  // namespace cudf_udf_abi

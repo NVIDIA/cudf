@@ -31,6 +31,8 @@ import nvtx
 
 import polars as pl
 
+from cudf_benchmarks.polars.asserts import ValidationError, assert_tpch_result_equal
+
 __all__: list[str] = [
     "COUNT_DTYPE",
     "FailedRecord",
@@ -75,10 +77,6 @@ except ImportError:
 
 try:
     import cudf_polars.quent
-    from cudf_benchmarks.polars.asserts import (
-        ValidationError,
-        assert_tpch_result_equal,
-    )
     from cudf_polars.dsl.ir import IRExecutionContext
     from cudf_polars.dsl.translate import Translator
     from cudf_polars.engine.core import StreamingEngine
@@ -978,18 +976,30 @@ def drop_file_page_cache_recursively(path: os.PathLike | str) -> None:
         return
     try:
         import kvikio
-    except ImportError as err:
-        raise RuntimeError(
-            "kvikio is required for cold-run page cache dropping. "
-            "Install it or switch to --io-mode lukewarm."
-        ) from err
+    except ImportError:
+        # The CPU wheel does not install kvikio: ask the kernel to drop the pages
+        # of each file instead.
+        if not hasattr(os, "posix_fadvise"):
+            raise RuntimeError(
+                "Dropping the page cache requires kvikio or a platform with "
+                "os.posix_fadvise. Install kvikio or use --io-mode hot."
+            ) from None
+
+        def drop(file: Path) -> None:
+            fd = os.open(file, os.O_RDONLY)
+            try:
+                os.posix_fadvise(fd, 0, 0, os.POSIX_FADV_DONTNEED)
+            finally:
+                os.close(fd)
+    else:
+        drop = kvikio.drop_file_page_cache
     p = Path(path).expanduser()
     if p.is_file():
-        kvikio.drop_file_page_cache(p)
+        drop(p)
         return
     for f in p.rglob("*"):
         if f.is_file():
-            kvikio.drop_file_page_cache(f)
+            drop(f)
 
 
 def execute_query(

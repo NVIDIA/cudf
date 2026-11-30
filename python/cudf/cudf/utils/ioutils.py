@@ -1720,6 +1720,16 @@ def _is_local_filesystem(fs):
     return isinstance(fs, LocalFileSystem)
 
 
+def _is_object_store(fs):
+    # Object stores have no real directories, so `mkdirs` is a wasted request
+    protocols = (
+        (fs.protocol,) if isinstance(fs.protocol, str) else fs.protocol
+    )
+    return not {"s3", "s3a", "gs", "gcs", "abfs", "abfss", "az"}.isdisjoint(
+        protocols
+    )
+
+
 def _validate_filesystem(filesystem, storage_options=None):
     """Validate a user-provided ``filesystem`` object.
 

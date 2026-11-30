@@ -5,10 +5,10 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/is_element_valid.hpp>
+#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/strings/combine.hpp>
 #include <cudf/strings/detail/combine.hpp>
@@ -21,11 +21,11 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/utility>
 #include <cuda/stream>
+#include <thrust/reduce.h>
 
 namespace cudf {
 namespace strings {
@@ -49,11 +49,12 @@ struct join_base_fn {
   column_device_view const d_strings;
   string_view d_separator;
   string_scalar_device_view d_narep;
+  size_type separator_cutoff;
 
   __device__ cuda::std::pair<string_view, string_view> process_string(size_type idx) const
   {
     string_view d_str{};
-    string_view d_sep = (idx + 1 < d_strings.size()) ? d_separator : d_str;
+    string_view d_sep = (idx < separator_cutoff) ? d_separator : d_str;
     if (d_strings.is_null(idx)) {
       if (d_narep.is_valid()) {
         d_str = d_narep.value();
@@ -80,8 +81,9 @@ struct join_fn : public join_base_fn {
 
   join_fn(column_device_view const d_strings,
           string_view d_separator,
-          string_scalar_device_view d_narep)
-    : join_base_fn{d_strings, d_separator, d_narep}
+          string_scalar_device_view d_narep,
+          size_type separator_cutoff)
+    : join_base_fn{d_strings, d_separator, d_narep, separator_cutoff}
   {
   }
 
@@ -104,8 +106,9 @@ struct join_fn : public join_base_fn {
 struct join_gather_fn : public join_base_fn {
   join_gather_fn(column_device_view const d_strings,
                  string_view d_separator,
-                 string_scalar_device_view d_narep)
-    : join_base_fn{d_strings, d_separator, d_narep}
+                 string_scalar_device_view d_narep,
+                 size_type separator_cutoff)
+    : join_base_fn{d_strings, d_separator, d_narep, separator_cutoff}
   {
   }
 
@@ -134,34 +137,42 @@ std::unique_ptr<column> join_strings(strings_column_view const& input,
 
   auto d_strings = column_device_view::create(input.parent(), stream);
 
+  auto const narep_valid      = narep.is_valid(stream);
+  auto const separator_cutoff = [&] {
+    if (narep_valid || !input.has_nulls()) { return input.size() - 1; }
+    if (input.null_count() == input.size()) { return size_type{-1}; }
+    auto const valid_indices = cudf::detail::make_counting_transform_iterator(
+      0, [d_strings = *d_strings] __device__(size_type idx) -> size_type {
+        return d_strings.is_valid(idx) ? idx : size_type{-1};
+      });
+    return thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr),
+                          valid_indices,
+                          valid_indices + input.size(),
+                          size_type{-1},
+                          cuda::maximum{});
+  }();
+
   auto chars = [&] {
     // build the strings column and commandeer the chars column
     if ((input.size() == input.null_count()) ||
         ((input.chars_size(stream) / (input.size() - input.null_count())) <=
          AVG_CHAR_BYTES_THRESHOLD)) {
-      return std::get<1>(make_strings_children(
-                           join_fn{*d_strings, d_separator, d_narep}, input.size(), stream, mr))
+      return std::get<1>(
+               make_strings_children(join_fn{*d_strings, d_separator, d_narep, separator_cutoff},
+                                     input.size(),
+                                     stream,
+                                     mr))
         .template as_bytes<std::byte>();
     }
     // dynamically feeds index pairs to build the output
     auto indices = cudf::detail::make_counting_transform_iterator(
-      0, join_gather_fn{*d_strings, d_separator, d_narep});
+      0, join_gather_fn{*d_strings, d_separator, d_narep, separator_cutoff});
     auto joined_col = make_strings_column(indices, indices + (input.size() * 2), stream, mr);
     auto chars_data = joined_col->release().data;
     return std::move(*chars_data);
   }();
 
-  auto chars_size = chars.size();
-
-  // Null rows are skipped when no narep is specified but a separator is still
-  // written after the last valid row if it is followed by only null rows.
-  // Exclude this trailing separator from the logical output size.
-  if (!narep.is_valid(stream) && input.has_nulls() && input.null_count() < input.size() &&
-      !cudf::detail::is_element_valid_sync(input.parent(), input.size() - 1, stream)) {
-    // TODO Keep the allocation until CCCL supports resizing without copying:
-    // https://github.com/NVIDIA/cccl/issues/12051
-    chars_size -= separator.size();
-  }
+  auto const chars_size = chars.size();
 
   // API returns a single output row which cannot exceed row limit(max of size_type).
   CUDF_EXPECTS(chars_size < static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
@@ -175,7 +186,7 @@ std::unique_ptr<column> join_strings(strings_column_view const& input,
 
   // build the null mask: only one output row so it is either all-valid or all-null
   auto const null_count =
-    static_cast<size_type>(input.null_count() == input.size() && !narep.is_valid(stream));
+    static_cast<size_type>(input.null_count() == input.size() && !narep_valid);
   auto null_mask = null_count
                      ? cudf::detail::create_null_mask(1, cudf::mask_state::ALL_NULL, stream, mr)
                      : cudf::detail::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr);

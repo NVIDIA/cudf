@@ -4,13 +4,15 @@
 from __future__ import annotations
 
 import argparse
+import dataclasses
+import re
 import warnings
+from types import MappingProxyType
 from typing import TYPE_CHECKING, Any
 
 import pytest
 
 import polars as pl
-from polars.testing import assert_frame_equal
 
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.engine.spmd import SPMDEngine, allgather_polars_dataframe
@@ -19,16 +21,18 @@ from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
 from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
 from cudf_polars.streaming.benchmarks.utils import (
     POLARS_VALIDATION_OPTIONS,
+    FailedRecord,
     RunOptions,
     ValidationMethod,
     _add_dataset_args,
     get_data,
+    run_polars_query,
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator
+    from collections.abc import Callable, Generator, Mapping
 
-    from cudf_polars.streaming.benchmarks.utils import RunConfig
+    from cudf_polars.streaming.benchmarks.utils import QueryResult, RunConfig
 
 # Warnings about partitioning rather than fallback to the CPU.
 TPC_SQL_ALLOWED_WARNINGS = (
@@ -139,50 +143,122 @@ def tpc_spmd_engine(
         yield engine
 
 
+class TPCSQLQueries:
+    """
+    The DuckDB-dialect SQL of a benchmark, planned with ``polars.SQLContext``.
+
+    The SQL has no sort metadata, so each query takes ``sort_by``, ``limit`` and
+    ``sort_keys`` from the LazyFrame query of the same number.
+    """
+
+    EXPECTED_CASTS: Mapping[int, list[pl.Expr]] = MappingProxyType({})
+    EXPECTED_CASTS_DECIMAL: Mapping[int, list[pl.Expr]] = MappingProxyType({})
+    EXPECTED_CASTS_TIMESTAMP: Mapping[int, list[pl.Expr]] = MappingProxyType({})
+
+    def __init__(
+        self, polars_queries: Any, duckdb_queries: Any, table_names: list[str]
+    ) -> None:
+        self.polars_queries = polars_queries
+        self.duckdb_queries = duckdb_queries
+        self.table_names = table_names
+
+    def __getattr__(self, attr: str) -> Callable[[RunConfig], QueryResult]:
+        if re.fullmatch(r"q\d+", attr) is None:
+            raise AttributeError(attr)
+
+        def query(run_config: RunConfig) -> QueryResult:
+            context = pl.SQLContext(
+                {
+                    table: get_data(run_config.dataset_path, table, run_config.suffix)
+                    for table in self.table_names
+                }
+            )
+            frame = context.execute(getattr(self.duckdb_queries, attr)(run_config))
+            result = getattr(self.polars_queries, attr)(run_config)
+            # Polars SQL names an unaliased expression such as ``count(*)`` or
+            # ``substr(x, 1, 20)`` differently from DuckDB, which names the columns
+            # in ``sort_by``. The columns are in the same order in both.
+            expected_names = result.frame.collect_schema().names()
+            names = frame.collect_schema().names()
+            sort_by = result.sort_by
+            if sort_by is not None and len(names) == len(expected_names):
+                rename = dict(zip(expected_names, names, strict=True))
+                sort_by = [(rename.get(col, col), desc) for col, desc in sort_by]
+            return dataclasses.replace(result, frame=frame, sort_by=sort_by)
+
+        return query
+
+
 @pytest.fixture(scope="session")
-def tpc_sql_frame() -> Callable[[Any, list[str], int, RunConfig], pl.LazyFrame]:
-    """Plan the DuckDB-dialect SQL of a benchmark query with ``polars.SQLContext``."""
-
-    def plan(
-        queries: Any, table_names: list[str], q_id: int, run_config: RunConfig
-    ) -> pl.LazyFrame:
-        context = pl.SQLContext(
-            {
-                table: get_data(run_config.dataset_path, table, run_config.suffix)
-                for table in table_names
-            }
-        )
-        return context.execute(getattr(queries, f"q{q_id}")(run_config))
-
-    return plan
+def tpc_sql_validation_method(tpc_run_options: RunOptions) -> ValidationMethod:
+    # DuckDB returns different dtypes for some SQL queries, see #24882, so compare
+    # with the CPU result of the same SQL.
+    return ValidationMethod(
+        expected_source="polars-cpu",
+        comparison_method="polars",
+        comparison_options={
+            **POLARS_VALIDATION_OPTIONS,
+            "abs_tol": tpc_run_options.validation_abs_tol,
+        },
+        expected_location=None,
+    )
 
 
 @pytest.fixture(scope="session")
-def tpc_assert_sql_matches_cpu(
-    tpc_spmd_engine: SPMDEngine, tpc_run_options: RunOptions
-) -> Callable[[pl.LazyFrame], None]:
-    """Check that a SQL query runs on the GPU and gives the CPU result."""
+def tpc_run_sql_query(
+    tpc_spmd_engine: SPMDEngine,
+    tpc_run_options: RunOptions,
+    tpc_sql_validation_method: ValidationMethod,
+) -> Callable[[Any, Any, list[str], int, RunConfig, str, str], None]:
+    """Run a SQL query on the GPU and check it against the CPU result."""
 
-    def check(frame: pl.LazyFrame) -> None:
-        with warnings.catch_warnings():
-            for message in TPC_SQL_ALLOWED_WARNINGS:
-                warnings.filterwarnings("ignore", message=message, category=UserWarning)
-            gpu = frame.collect(engine=tpc_spmd_engine)
+    def gather(df: pl.DataFrame) -> pl.DataFrame:
         # Each rank holds only its slice of the result: gather it before comparing
         # with the full CPU result. Every rank must make this call.
         if tpc_spmd_engine.nranks > 1:  # pragma: no cover
             with reserve_op_id() as op_id:
-                gpu = allgather_polars_dataframe(
-                    engine=tpc_spmd_engine, local_df=gpu, op_id=op_id
+                return allgather_polars_dataframe(
+                    engine=tpc_spmd_engine, local_df=df, op_id=op_id
                 )
-        # Ties at a LIMIT can differ between the engines, see #24883.
-        assert_frame_equal(
-            gpu,
-            frame.collect(),
-            check_row_order=False,
-            check_exact=False,
-            rel_tol=POLARS_VALIDATION_OPTIONS["rel_tol"],
-            abs_tol=tpc_run_options.validation_abs_tol,
-        )
+        return df
 
-    return check
+    def run(
+        polars_queries: Any,
+        duckdb_queries: Any,
+        table_names: list[str],
+        q_id: int,
+        run_config: RunConfig,
+        numeric_type: str,
+        date_type: str,
+    ) -> None:
+        benchmark = TPCSQLQueries(polars_queries, duckdb_queries, table_names)
+        run_config = dataclasses.replace(
+            run_config, validation_method=tpc_sql_validation_method
+        )
+        with warnings.catch_warnings():
+            for message in TPC_SQL_ALLOWED_WARNINGS:
+                warnings.filterwarnings("ignore", message=message, category=UserWarning)
+            qr = run_polars_query(
+                q_id=q_id,
+                query_result=getattr(benchmark, f"q{q_id}")(run_config),
+                benchmark=benchmark,
+                run_config=run_config,
+                run_options=tpc_run_options,
+                engine=tpc_spmd_engine,
+                numeric_type=numeric_type,
+                date_type=date_type,
+                prepare_validation_result=gather,
+            )
+        for record in qr.query_records:
+            if isinstance(record, FailedRecord):
+                pytest.fail(record.traceback, pytrace=False)
+            if (
+                record.validation_result is not None
+                and record.validation_result.status == "Failed"
+            ):
+                pytest.fail(
+                    record.validation_result.message or "Validation failed",
+                    pytrace=False,
+                )
+
+    return run

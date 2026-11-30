@@ -32,8 +32,6 @@ if TYPE_CHECKING:
 
     from pytest_subtests import SubTests
 
-    import polars as pl
-
     from cudf_polars.engine.spmd import SPMDEngine
     from cudf_polars.streaming.benchmarks.utils import RunOptions, ValidationMethod
 
@@ -215,12 +213,20 @@ def test_tpcds_sql_query(
     request: pytest.FixtureRequest,
     q_id: int,
     tpcds_run_config: RunConfig,
-    tpc_sql_frame: Callable[..., pl.LazyFrame],
-    tpc_assert_sql_matches_cpu: Callable[[pl.LazyFrame], None],
+    tpcds_numeric_type: str,
+    tpcds_date_type: str,
+    tpc_run_sql_query: Callable[..., None],
 ) -> None:
     reason = EXPECTED_SQL_FAILURES.get(q_id)
     if reason is not None:
         request.applymarker(pytest.mark.xfail(reason=reason))
 
-    frame = tpc_sql_frame(PDSDSDuckDBQueries, PDSDS_TABLE_NAMES, q_id, tpcds_run_config)
-    tpc_assert_sql_matches_cpu(frame)
+    tpc_run_sql_query(
+        PDSDSPolarsQueries,
+        PDSDSDuckDBQueries,
+        PDSDS_TABLE_NAMES,
+        q_id,
+        tpcds_run_config,
+        tpcds_numeric_type,
+        tpcds_date_type,
+    )

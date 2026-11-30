@@ -861,6 +861,29 @@ def test_groupby_unique_unsupported_raises(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+@pytest.mark.filterwarnings(
+    "ignore:`is_in` with a collection of the same datatype:DeprecationWarning"
+)
+@pytest.mark.parametrize("maintain_order", [False, True])
+def test_groupby_unique_is_in_haystack_falls_back(
+    in_memory_engine: pl.GPUEngine,
+    *,
+    maintain_order: bool,
+) -> None:
+    q = (
+        pl.LazyFrame({"g": [1, 1, 2, 2], "x": [1, 1, 2, 2]})
+        .group_by("g")
+        .agg(
+            pl.lit(2)
+            .is_in(pl.col("x").unique(maintain_order=maintain_order))
+            .alias("out")
+        )
+        .sort("g")
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+    assert_frame_equal(q.collect(engine=pl.GPUEngine(raise_on_fail=False)), q.collect())
+
+
 def test_groupby_agg_broadcast_raises(engine: pl.GPUEngine, df):
     q = df.group_by("key1").agg(pl.col("int") + pl.col("float").max())
     assert_ir_translation_raises(q, engine, NotImplementedError)

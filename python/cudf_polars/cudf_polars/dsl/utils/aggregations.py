@@ -412,6 +412,13 @@ def decompose_single_agg(
                 node == unique or isinstance(node, expr.Literal)
                 for node in agg.children
             ):
+                if (
+                    isinstance(agg, expr.BooleanFunction)
+                    and agg.name is expr.BooleanFunction.Name.IsIn
+                    and agg.children[1] == unique
+                ):
+                    # IsIn searches the entire flattened haystack, crossing group boundaries.
+                    raise NotImplementedError("Grouped unique as an is_in haystack")
                 lists_aggs, lists = decompose_single_agg(
                     expr.NamedExpr(next(name_generator), unique),
                     name_generator,

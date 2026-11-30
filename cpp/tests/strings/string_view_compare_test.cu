@@ -14,7 +14,7 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
-#include <thrust/iterator/counting_iterator.h>
+#include <cuda/iterator>
 #include <thrust/transform.h>
 
 #include <string>
@@ -129,8 +129,8 @@ TEST_F(StringViewCompareTest, AlignmentsAndMismatchPositions)
   auto const d_cases = cudf::detail::make_device_uvector(cases, stream, mr);
   auto d_results     = rmm::device_uvector<int>(cases.size(), stream);
   thrust::transform(rmm::exec_policy_nosync(stream),
-                    thrust::counting_iterator<cudf::size_type>(0),
-                    thrust::counting_iterator<cudf::size_type>(cases.size()),
+                    cuda::counting_iterator<cudf::size_type>(0),
+                    cuda::counting_iterator<cudf::size_type>(cases.size()),
                     d_results.begin(),
                     compare_fn{d_chars.data(), d_cases.data()});
   auto const results = cudf::detail::make_std_vector(d_results, stream);

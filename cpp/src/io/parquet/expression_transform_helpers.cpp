@@ -568,10 +568,9 @@ void parquet_expression_simplifier::validate_operands(ast::expression const& exp
   // Validate column references and traverse operations. Literals don't really need validation.
   if (auto const* col_ref = dynamic_cast<ast::column_reference const*>(&expr); col_ref != nullptr) {
     validate_column_reference(*col_ref);
-    CUDF_EXPECTS(
-      not cudf::is_nested(_output_dtypes[col_ref->get_column_index()]),
-      "Nested columns are only supported as operands of `IS_NULL` in Parquet filters",
-      std::invalid_argument);
+    CUDF_EXPECTS(not cudf::is_nested(_output_dtypes[col_ref->get_column_index()]),
+                 "Nested columns are only supported as operands of `IS_NULL` in Parquet filters",
+                 std::invalid_argument);
   } else if (auto const* operation = dynamic_cast<ast::operation const*>(&expr);
              operation != nullptr) {
     auto const is_null = operation->get_operator() == ast::ast_operator::IS_NULL;

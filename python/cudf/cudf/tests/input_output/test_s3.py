@@ -348,16 +348,43 @@ def test_read_parquet_filters(s3_bucket_public, s3so, pdf_ext):
 
 
 @pytest.mark.parametrize("partition_cols", [None, ["String"]])
-def test_write_parquet(s3_bucket_public, s3so, fs_kwargs, pdf, partition_cols):
+def test_write_parquet(
+    s3_bucket_public, s3so, fs_kwargs, pdf, partition_cols, monkeypatch
+):
+    s3fs = pytest.importorskip("s3fs")
     fname_cudf = "test_parquet_writer_cudf"
     fname_pandas = "test_parquet_writer_pandas"
     gdf = cudf.from_pandas(pdf)
 
-    gdf.to_parquet(
-        f"s3://{s3_bucket_public.name}/{fname_cudf}",
-        partition_cols=partition_cols,
-        **fs_kwargs,
-    )
+    calls = []
+    with monkeypatch.context() as m:
+        for name in ("mkdirs", "pipe"):
+            orig = getattr(s3fs.S3FileSystem, name)
+
+            def record(self, path, *args, _name=name, _orig=orig, **kwargs):
+                calls.append((_name, path))
+                return _orig(self, path, *args, **kwargs)
+
+            m.setattr(s3fs.S3FileSystem, name, record)
+        gdf.to_parquet(
+            f"s3://{s3_bucket_public.name}/{fname_cudf}",
+            partition_cols=partition_cols,
+            **fs_kwargs,
+        )
+
+    # Partitioned writes skip per-partition `mkdirs` and upload with one
+    # `pipe`; single files stream
+    pipes = [path for name, path in calls if name == "pipe"]
+    if partition_cols:
+        root = f"{s3_bucket_public.name}/{fname_cudf}"
+        assert {
+            path.removeprefix("s3://")
+            for name, path in calls
+            if name == "mkdirs"
+        } == {root}
+        assert len(pipes) == 1
+    else:
+        assert not pipes
     pdf.to_parquet(
         f"s3://{s3_bucket_public.name}/{fname_pandas}",
         partition_cols=partition_cols,

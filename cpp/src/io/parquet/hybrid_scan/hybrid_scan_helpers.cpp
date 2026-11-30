@@ -208,8 +208,8 @@ void setup_page_indexes(std::span<std::shared_ptr<metadata_base> const> per_file
     auto const& [pgidx_bytes, file_metadata] = pair;
     auto const& row_groups                   = file_metadata->row_groups;
 
-    // Return early if empty page index buffer span
-    if (pgidx_bytes.empty()) { return; }
+    // Return early if empty page index buffer span or if the page index is already set up
+    if (pgidx_bytes.empty() or file_metadata->is_page_index_setup()) { return; }
 
     // Check for empty parquet file
     CUDF_EXPECTS(not row_groups.empty() and not row_groups.front().columns.empty(),

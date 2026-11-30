@@ -253,7 +253,13 @@ public class HybridScanReader implements AutoCloseable {
    */
   public void setFilter(CompiledExpression filter) {
     assertNotClosed();
-    long filterHandle = (filter != null) ? filter.getNativeHandle() : 0;
+    long filterHandle = 0;
+    if (filter != null) {
+      filterHandle = filter.getNativeHandle();
+      if (filterHandle == 0) {
+        throw new IllegalStateException("filter is closed");
+      }
+    }
     setFilter(cleaner.nativeHandle, filterHandle);
     this.filter = filter;
   }

@@ -38,7 +38,6 @@ jobs:
       - wheel-build
       - wheel-tests-cudf
       - wheel-tests-cudf-polars
-      - tpc-tests-cudf-polars  # TEMPORARY: remove with the job
       - cudf-polars-polars-tests
       - cudf-polars-test-summary
       - wheel-python-build-noarch

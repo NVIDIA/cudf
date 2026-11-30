@@ -19,7 +19,6 @@ from cudf_polars.dsl import expr, ir
 from cudf_polars.dsl.expressions.aggregation import (
     ListReduction,
     ListSingleton,
-    ListUnique,
     UniqueLiteral,
 )
 from cudf_polars.dsl.expressions.base import ExecutionContext
@@ -387,16 +386,13 @@ def decompose_single_agg(
             )
         request = expr.Agg(
             dtype,
-            "collect_list" if maintain_order else "collect_set",
+            "collect_ordered_set" if maintain_order else "collect_set",
             None,
             context,
             child,
         )
-        unique_result: expr.Expr = expr.Col(dtype, name)
-        if maintain_order:
-            unique_result = ListUnique(dtype, unique_result)
         return [(named_expr.reconstruct(request), True)], named_expr.reconstruct(
-            unique_result
+            expr.Col(dtype, name)
         )
     if context == ExecutionContext.GROUPBY and (
         isinstance(agg, expr.Agg) or (is_top and agg.is_pointwise)

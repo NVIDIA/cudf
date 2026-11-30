@@ -12,6 +12,8 @@ import pytest
 import polars as pl
 from polars.testing import assert_frame_equal
 
+import pylibcudf as plc
+
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expressions.aggregation import Agg, SortedAgg
@@ -841,6 +843,43 @@ def test_groupby_unique_merges_partitions(streaming_engine_factory) -> None:
         value.unique().sum().alias("sum_unique"),
     )
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
+def test_groupby_unique_deduplicates_before_merge(
+    spmd_engine_factory, monkeypatch: pytest.MonkeyPatch, *, dynamic: bool
+) -> None:
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=8,
+            fallback_mode="raise",
+            dynamic_planning={"infer_ordering": False} if dynamic else None,
+        )
+    )
+    concatenate = plc.concatenate.concatenate
+    list_sizes = []
+
+    def record_list_sizes(objects, **kwargs):
+        result = concatenate(objects, **kwargs)
+        if isinstance(result, plc.Table):
+            list_sizes.extend(
+                column.child(1).size()
+                for column in result.columns()
+                if column.type().id() == plc.TypeId.LIST
+            )
+        return result
+
+    monkeypatch.setattr(plc.concatenate, "concatenate", record_list_sizes)
+    query = (
+        pl.LazyFrame({"key": [1] * 320, "value": [4, 4, 3, 3, None, None, 2, 2] * 40})
+        .group_by("key")
+        .agg(pl.col("value").unique(maintain_order=True))
+    )
+    assert_gpu_result_equal(query, engine=engine)
+    # Each partial list should contain four values rather than eight. The
+    # static tree additionally deduplicates before its final concatenate.
+    assert list_sizes
+    assert max(list_sizes) <= (160 if dynamic else 80)
 
 
 @pytest.mark.parametrize(

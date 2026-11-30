@@ -63,7 +63,7 @@ _GB_AGG_SUPPORTED = (
     "last",
     "first_non_null",
     "collect_set",
-    "collect_list",
+    "collect_ordered_set",
 )
 
 _GB_AGG_REDUCTIONS = {
@@ -77,7 +77,7 @@ _GB_AGG_REDUCTIONS = {
     "last": "last",
     "first_non_null": "first_non_null",
     "collect_set": "merge_sets",
-    "collect_list": "merge_lists",
+    "collect_ordered_set": "merge_ordered_sets",
 }
 
 
@@ -150,7 +150,7 @@ def _has_order_sensitive_agg(exprs: Iterable[NamedExpr]) -> bool:
     """Return True if reducing an aggregation must preserve input order."""
     return any(
         isinstance(expr, Agg)
-        and expr.name in {"first", "last", "first_non_null", "collect_list"}
+        and expr.name in {"first", "last", "first_non_null", "collect_ordered_set"}
         for ne in exprs
         for expr in traversal([ne.value])
     )

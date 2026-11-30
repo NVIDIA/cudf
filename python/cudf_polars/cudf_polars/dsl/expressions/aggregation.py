@@ -34,7 +34,6 @@ __all__ = [
     "Kurtosis",
     "ListReduction",
     "ListSingleton",
-    "ListUnique",
     "Skew",
     "SortedAgg",
     "UniqueLiteral",
@@ -169,41 +168,28 @@ class ListReduction(Expr):
         return self.result.evaluate(grouped)
 
 
-class ListUnique(Expr):
-    """Keep the first occurrence of each value in a collected group."""
-
-    __slots__ = ()
-
-    def __init__(self, dtype: DataType, child: Expr) -> None:
-        self.dtype = dtype
-        self.children = (child,)
-        self.is_pointwise = True
-
-    def do_evaluate(
-        self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
-    ) -> Column:
-        """Deduplicate each group while preserving input order."""
-        values = self.children[0].evaluate(df, context=context)
-        if values.size == 0:
-            return values
-        # Each input list comes from a non-empty group. Exploding gives ordered
-        # (group, value) pairs, so stable distinct keeps each group's first occurrences.
-        pairs = _explode_groups(values.obj, df.stream)
-        keys, distinct = plc.stream_compaction.stable_distinct(
-            pairs,
-            [0, 1],
-            plc.stream_compaction.DuplicateKeepOption.KEEP_FIRST,
-            plc.types.NullEquality.EQUAL,
-            plc.types.NanEquality.ALL_EQUAL,
-            stream=df.stream,
-        ).columns()
-        _, (result,) = plc.groupby.GroupBy(
-            plc.Table([keys]), keys_are_sorted=plc.types.Sorted.YES
-        ).aggregate(
-            [plc.groupby.GroupByRequest(distinct, [plc.aggregation.collect_list()])],
-            stream=df.stream,
-        )
-        return Column(result.columns()[0], dtype=self.dtype)
+def stable_unique_lists(values: Column, stream: Stream) -> Column:
+    """Keep each value's first occurrence in each nonempty group list."""
+    if values.size == 0:
+        return values
+    # Each input list comes from a non-empty group. Exploding gives ordered
+    # (group, value) pairs, so stable distinct keeps each group's first occurrences.
+    pairs = _explode_groups(values.obj, stream)
+    keys, distinct = plc.stream_compaction.stable_distinct(
+        pairs,
+        [0, 1],
+        plc.stream_compaction.DuplicateKeepOption.KEEP_FIRST,
+        plc.types.NullEquality.EQUAL,
+        plc.types.NanEquality.ALL_EQUAL,
+        stream=stream,
+    ).columns()
+    _, (result,) = plc.groupby.GroupBy(
+        plc.Table([keys]), keys_are_sorted=plc.types.Sorted.YES
+    ).aggregate(
+        [plc.groupby.GroupByRequest(distinct, [plc.aggregation.collect_list()])],
+        stream=stream,
+    )
+    return Column(result.columns()[0], name=values.name, dtype=values.dtype)
 
 
 class Item(Expr):
@@ -343,7 +329,7 @@ class Agg(Expr):
             )
         elif name in {"first", "last", "item", "first_non_null"}:
             req = None
-        elif name in {"implode", "collect_list"}:
+        elif name in {"implode", "collect_ordered_set"}:
             req = plc.aggregation.collect_list(plc.types.NullPolicy.INCLUDE)
         elif name == "collect_set":
             req = plc.aggregation.collect_set(
@@ -355,7 +341,7 @@ class Agg(Expr):
             req = plc.aggregation.merge_sets(
                 plc.types.NullEquality.EQUAL, plc.types.NanEquality.ALL_EQUAL
             )
-        elif name == "merge_lists":
+        elif name == "merge_ordered_sets":
             req = plc.aggregation.merge_lists()
         elif name == "mean":
             req = plc.aggregation.mean()
@@ -446,9 +432,9 @@ class Agg(Expr):
             "implode",
             "last",
             "collect_set",
-            "collect_list",
+            "collect_ordered_set",
             "merge_sets",
-            "merge_lists",
+            "merge_ordered_sets",
             "mean",
             "m2",
             "merge_m2",

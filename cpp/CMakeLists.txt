@@ -355,19 +355,6 @@ endif()
 # add third party dependencies using CPM
 rapids_cpm_init()
 
-# Check after CPM initialization so environment-provided download overrides are honored.
-if(NOT BUILD_SHARED_LIBS
-   AND NOT CUDF_DOWNLOAD_ZSTD
-   AND NOT CPM_DOWNLOAD_zstd
-   AND NOT CPM_DOWNLOAD_ALL
-   AND NOT CPM_zstd_SOURCE
-)
-  message(
-    FATAL_ERROR
-      "Static cuDF builds require source Zstd because the packaged Zstd target and tracing shim are not exported."
-  )
-endif()
-
 include(${rapids-cmake-dir}/cpm/rapids_logger.cmake)
 set(_rapids_logger_args)
 if(NOT CUDF_BUILD_STATIC_DEPS STREQUAL "OFF")

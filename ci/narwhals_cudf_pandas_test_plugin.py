@@ -58,6 +58,8 @@ EXPECTED_FAILURES: Mapping[str, str] = {
     "tests/expr_and_series/pandas_str_dtypes_test.py::test_pandas_str_types[left_dtype29-right_dtype29-result_dtype29]": "cudf.pandas returns a different pandas string dtype than the test expects.",
     "tests/expr_and_series/pandas_str_dtypes_test.py::test_pandas_str_types[left_dtype30-right_dtype30-result_dtype30]": "cudf.pandas returns a different pandas string dtype than the test expects.",
     "tests/expr_and_series/pandas_str_dtypes_test.py::test_pandas_str_types[left_dtype31-right_dtype31-result_dtype31]": "cudf.pandas returns a different pandas string dtype than the test expects.",
+    "tests/expr_and_series/str/contains_test.py::test_pandas_object_dtype_contains_null": "cudf.pandas returns null where pandas gives False for a string predicate on an object-dtype column with None (narwhals-dev/narwhals#3850).",
+    "tests/expr_and_series/str/starts_with_ends_with_test.py::test_pandas_object_dtype_starts_with_null": "cudf.pandas returns null where pandas gives False for a string predicate on an object-dtype column with None (narwhals-dev/narwhals#3850).",
     "tests/expr_and_series/str/strip_chars_test.py::test_str_strip_chars[pandas--expected2]": "AssertionError: Mismatch at index 1, key a: bar != bar",
     "tests/expr_and_series/str/strip_chars_test.py::test_str_strip_chars_series[pandas--expected2]": "AssertionError: Mismatch at index 1, key a: bar != bar",
     "tests/expr_and_series/str/to_datetime_test.py::test_to_datetime_invalid_raises[pandas-trailing]": "Failed: DID NOT RAISE <class 'Exception'>",

@@ -1229,7 +1229,6 @@ struct dictionary_caster {
 
     // Device buffers to store the dictionary membership results for all predicates
     std::vector<cuda::device_buffer<bool>> results_buffers;
-    results_buffers.reserve(total_num_literals);
     // Host vector of pointers to the result buffers
     auto host_results_ptrs = cudf::detail::make_host_vector<bool*>(total_num_literals, stream);
     std::for_each(cuda::counting_iterator<cudf::size_type>{0},

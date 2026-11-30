@@ -2031,16 +2031,14 @@ std::unique_ptr<column> get_variant_type_id(column_view const& values,
                         : cudf::create_null_mask(num_rows, mask_state::ALL_VALID, stream, mr);
   auto* d_null_mask = null_mask.data();
 
-  cuda::device_buffer<std::byte> data{stream,
-                                      mr.get_output_mr(),
-                                      static_cast<std::size_t>(num_rows) * sizeof(uint8_t),
-                                      cuda::no_init};
+  cuda::device_buffer<uint8_t> data{
+    stream, mr.get_output_mr(), static_cast<std::size_t>(num_rows), cuda::no_init};
 
   thrust::transform(
     rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
     cuda::counting_iterator<size_type>(0),
     cuda::counting_iterator<size_type>(num_rows),
-    reinterpret_cast<uint8_t*>(data.data()),
+    data.data(),
     [values = val_lists_device_view, d_null_mask] __device__(size_type row) -> uint8_t {
       if (!cudf::bit_is_set(d_null_mask, row)) { return 0; }
       auto const ltype = logical_type_of(list_row_span(values, row));

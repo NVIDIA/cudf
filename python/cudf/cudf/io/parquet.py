@@ -1858,12 +1858,12 @@ class ParquetWriter:
     store_schema : bool, default False
         If ``True``, enable computing and writing arrow schema to Parquet
         file footer's key-value metadata section for faithful round-tripping.
-    utc_timestamps : bool, default True
+    write_time_adjusted_to_utc : bool, default False
         Value of ``isAdjustedToUTC`` in the Parquet logical type of
         timestamp columns, and of duration columns written as ``TIME``
         (with ``store_schema=True``, durations other than days are written
         as unannotated ``INT64`` and are unaffected). The values themselves
-        are not shifted. Set to ``False`` to match ``DataFrame.to_parquet``.
+        are not shifted.
 
     See Also
     --------
@@ -1883,7 +1883,7 @@ class ParquetWriter:
         max_dictionary_size: int = 1048576,
         use_dictionary: bool = True,
         store_schema: bool = False,
-        utc_timestamps: bool = True,
+        write_time_adjusted_to_utc: bool = False,
     ):
         filepaths_or_buffers = (
             list(filepath_or_buffer)
@@ -1902,7 +1902,7 @@ class ParquetWriter:
         self.max_dictionary_size = max_dictionary_size
         self.use_dictionary = use_dictionary
         self.write_arrow_schema = store_schema
-        self.utc_timestamps = utc_timestamps
+        self.write_time_adjusted_to_utc = write_time_adjusted_to_utc
 
     def write_table(self, table, partitions_info=None) -> None:
         """Writes a single table to the file"""
@@ -2009,7 +2009,7 @@ class ParquetWriter:
             .max_page_size_rows(self.max_page_size_rows)
             .max_dictionary_size(self.max_dictionary_size)
             .write_arrow_schema(self.write_arrow_schema)
-            .utc_timestamps(self.utc_timestamps)
+            .utc_timestamps(self.write_time_adjusted_to_utc)
             .build()
         )
         options.set_dictionary_policy(dict_policy)

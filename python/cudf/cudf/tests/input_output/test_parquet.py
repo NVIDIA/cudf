@@ -1928,9 +1928,10 @@ def test_parquet_writer_int96_timestamps(tmp_path, pdf, gdf):
 
 @pytest.mark.parametrize("store_schema", [False, True])
 @pytest.mark.parametrize(
-    "kwargs, expected", [({}, True), ({"utc_timestamps": False}, False)]
+    "kwargs, expected",
+    [({}, False), ({"write_time_adjusted_to_utc": True}, True)],
 )
-def test_parquet_writer_chunked_utc_timestamps(
+def test_parquet_writer_chunked_write_time_adjusted_to_utc(
     tmp_path, kwargs, expected, store_schema
 ):
     gdf = cudf.DataFrame(

@@ -28,7 +28,7 @@ enum regex_flags : uint32_t {
   IGNORECASE  = 2,    ///< ignore case on matching all literal characters
   MULTILINE   = 8,    ///< the '^' and '$' honor new-line characters
   DOTALL      = 16,   ///< the '.' matching includes new-line characters
-  ASCII       = 256,  ///< use only ASCII when matching built-in character classes
+  ASCII       = 256,  ///< use only ASCII for built-in character classes and word boundaries
   EXT_NEWLINE = 512   ///< new-line matches extended characters
 };
 

@@ -378,6 +378,30 @@ jobs:
       node_type: cpu8
       pure-wheel: true
       matrix_type: nightly
+  wheel-python-build-benchmarks:
+    # The benchmark wheels are published nightly only.
+    if: inputs.build_type == 'nightly'
+    needs: ["build-details"]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    secrets: inherit # zizmor: ignore[secrets-inherit]
+    uses: $/.github/workflows/wheels-build-stage.yaml
+    with:
+      # This selects "ARCH=amd64 + the latest supported Python + CUDA".
+      matrix_filter: map(select(.ARCH == "amd64")) | group_by(.CUDA_VER|split(".")|map(tonumber)|.[0]) | map(max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))]))
+      build_type: ${{ inputs.build_type || 'branch' }}
+      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
+      branch: ${{ inputs.branch }}
+      sha: ${{ inputs.sha }}
+      date: ${{ inputs.date }}
+      node_type: cpu8
+      pure-wheel: true
+      package-set: benchmarks
+      matrix_type: nightly
   wheel-publish-dask-cudf:
     needs: wheel-python-build-noarch
     permissions:
@@ -418,7 +442,7 @@ jobs:
   wheel-publish-cudf-benchmarks:
     # The benchmark wheels are published nightly-only, not to the release index.
     if: inputs.build_type == 'nightly'
-    needs: wheel-python-build-noarch
+    needs: wheel-python-build-benchmarks
     permissions:
       actions: read
       contents: read
@@ -439,7 +463,7 @@ jobs:
   wheel-publish-cudf-benchmarks-cpu:
     # The benchmark wheels are published nightly-only, not to the release index.
     if: inputs.build_type == 'nightly'
-    needs: wheel-python-build-noarch
+    needs: wheel-python-build-benchmarks
     permissions:
       actions: read
       contents: read

@@ -653,6 +653,16 @@ def test_max_concurrent_io_tasks_rejects_non_int(value: object) -> None:
         )
 
 
+def test_quent_context_device_memory_poll_interval_raises() -> None:
+    msg = "device_memory_poll_interval_s must be finite and positive, or None."
+    with pytest.raises(ValueError, match=msg):
+        cudf_polars.quent.QuentConfig(device_memory_poll_interval_s=-1)
+    with pytest.raises(ValueError, match=msg):
+        cudf_polars.quent.QuentConfig(device_memory_poll_interval_s=float("inf"))
+    with pytest.raises(ValueError, match=msg):
+        cudf_polars.quent.QuentConfig(device_memory_poll_interval_s=float("nan"))
+
+
 def test_quent_context_from_env_disabled(monkeypatch: pytest.MonkeyPatch) -> None:
     with monkeypatch.context() as m:
         m.setenv("CUDF_POLARS__EXECUTOR__QUENT_CONTEXT", "0")

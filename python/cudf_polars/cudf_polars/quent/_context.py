@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import threading
 import uuid
 from pathlib import Path
@@ -91,13 +92,13 @@ class QuentConfig:
         object.__setattr__(
             self, "output_root", resolve_quent_output_root(self.output_root)
         )
-        if (
-            self.device_memory_poll_interval_s is not None
-            and self.device_memory_poll_interval_s <= 0
+        if self.device_memory_poll_interval_s is not None and (
+            self.device_memory_poll_interval_s <= 0
+            or not math.isfinite(self.device_memory_poll_interval_s)
         ):
             raise ValueError(
-                "device_memory_poll_interval_s must be positive or None, "
-                f"got {self.device_memory_poll_interval_s}"
+                "device_memory_poll_interval_s must be finite and positive, or None. "
+                f"Got {self.device_memory_poll_interval_s} instead."
             )
 
     @property

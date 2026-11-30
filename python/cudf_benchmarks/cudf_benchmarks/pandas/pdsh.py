@@ -28,7 +28,7 @@ if frontend == "in-memory":
     except ImportError as e:
         raise ImportError(
             "The 'in-memory' frontend uses cudf.pandas, which requires cudf. "
-            "Install cudf (https://docs.rapids.ai/install), or run with "
+            "Install cudf (https://docs.nvidia.com/datascience/install/), or run with "
             "'--frontend pandas-cpu' to benchmark pandas without a GPU."
         ) from e
     cudf.pandas.install()

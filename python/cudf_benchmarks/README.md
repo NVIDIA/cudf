@@ -25,12 +25,3 @@ The wheels are published nightly-only. The GPU extras on `cudf-benchmarks` are:
 | `pandas` | cudf, pandas, tpchgen-cli |
 | `dask` | rapids-dask-dependency (multi-GPU / multi-node, with `polars`) |
 | `ray` | ray (multi-GPU / multi-node, with `polars`) |
-
-## Status
-
-This package is a copy of the benchmarks in `cudf_polars.streaming.benchmarks` and
-`cudf.pandas._benchmarks`, which are still in place. Install it from source
-(`pip install -e python/cudf_benchmarks[polars]` or `[pandas]`) or from a nightly wheel, and run
-the benchmarks as `python -m cudf_benchmarks.polars.pdsh` or
-`python -m cudf_benchmarks.pandas.pdsh`. The copies in the library packages will be removed once
-these wheels have been tested.

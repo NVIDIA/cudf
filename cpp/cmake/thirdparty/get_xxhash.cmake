@@ -22,7 +22,8 @@ function(find_and_configure_xxhash)
       list(JOIN version_parts "." header_version)
       if(header_version VERSION_EQUAL "0.8.3")
         message(STATUS "Using packaged xxHash headers: ${xxhash_package_include_dir}")
-        # cuDF and RTCX use the header-only API, so do not link the packaged library.
+        # Provide a target for compatible headers even if the package has no CMake config. cuDF and
+        # RTCX use the header-only API, so do not link the packaged library.
         add_library(xxhash INTERFACE IMPORTED GLOBAL)
         set_target_properties(
           xxhash PROPERTIES INTERFACE_INCLUDE_DIRECTORIES "${xxhash_package_include_dir}"

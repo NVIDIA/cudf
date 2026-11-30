@@ -8,9 +8,12 @@
 # Use CPM to find or clone libzstd
 function(find_and_configure_zstd)
 
-  set(CPM_DOWNLOAD_zstd ON)
-  if(DEFINED CUDF_DOWNLOAD_ZSTD)
-    set(CPM_DOWNLOAD_zstd ${CUDF_DOWNLOAD_ZSTD})
+  if(NOT DEFINED CUDF_DOWNLOAD_ZSTD
+     OR CUDF_DOWNLOAD_ZSTD
+     OR CPM_DOWNLOAD_ALL
+     OR CPM_zstd_SOURCE
+  )
+    set(CPM_DOWNLOAD_zstd ON)
   endif()
 
   if(NOT CPM_DOWNLOAD_zstd)

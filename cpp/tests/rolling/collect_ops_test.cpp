@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "rolling_test.hpp"
+
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
@@ -40,8 +42,8 @@ TYPED_TEST(TypedCollectListTest, BasicRollingWindow)
 
   auto const input_column = cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 11, 12, 13, 14};
 
-  auto const prev_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 2, 2};
-  auto const foll_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
             static_cast<cudf::column_view>(foll_column).size());
@@ -86,10 +88,8 @@ TYPED_TEST(TypedCollectListTest, RollingWindowWithEmptyOutputLists)
   auto const input_column =
     cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 11, 12, 13, 14, 15};
 
-  auto const prev_column =
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 0, 2, 2};
-  auto const foll_column =
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 0, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 0, 2, 2}, {1, 1, 1, 0, 1, 0});
 
   EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
             static_cast<cudf::column_view>(foll_column).size());
@@ -130,9 +130,8 @@ TYPED_TEST(TypedCollectListTest, RollingWindowWithEmptyOutputListsAtEnds)
 
   auto const input_column = cudf::test::fixed_width_column_wrapper<T, int32_t>{0, 1, 2, 3, 4, 5};
 
-  auto const prev_column =
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>{0, 2, 2, 2, 2, 0};
-  auto foll_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{0, 1, 1, 1, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({0, 2, 2, 2, 2, 0}, {0, 1, 1, 1, 1, 0});
 
   auto const result =
     cudf::rolling_window(input_column,
@@ -1365,8 +1364,8 @@ TYPED_TEST(TypedCollectSetTest, BasicRollingWindow)
 
   auto const input_column = cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 10, 11, 12, 11};
 
-  auto const prev_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 2, 2};
-  auto const foll_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
             static_cast<cudf::column_view>(foll_column).size());
@@ -1411,10 +1410,8 @@ TYPED_TEST(TypedCollectSetTest, RollingWindowWithEmptyOutputLists)
   auto const input_column =
     cudf::test::fixed_width_column_wrapper<T, int32_t>{10, 11, 11, 11, 14, 15};
 
-  auto const prev_column =
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 0, 2, 2};
-  auto const foll_column =
-    cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 0, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 0, 2, 2}, {1, 1, 1, 0, 1, 0});
 
   EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
             static_cast<cudf::column_view>(foll_column).size());
@@ -2015,8 +2012,8 @@ TEST_F(CollectSetTest, BoolRollingWindow)
   auto const input_column =
     cudf::test::fixed_width_column_wrapper<bool>{false, false, true, true, true};
 
-  auto const prev_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 2, 2};
-  auto const foll_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
             static_cast<cudf::column_view>(foll_column).size());
@@ -2163,8 +2160,8 @@ TEST_F(CollectSetTest, BasicRollingWindowWithNaNs)
   auto const input_column = cudf::test::fixed_width_column_wrapper<double>{
     1.23, 0.2341, std::nan("1"), std::nan("1"), -5.23e9};
 
-  auto const prev_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 2, 2};
-  auto const foll_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   EXPECT_EQ(static_cast<cudf::column_view>(prev_column).size(),
             static_cast<cudf::column_view>(foll_column).size());
@@ -2235,8 +2232,8 @@ TEST_F(CollectSetTest, StructTypeRollingWindow)
   auto col1               = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5};
   auto col2               = cudf::test::strings_column_wrapper{"a", "b", "c", "d", "e"};
   auto const input_column = cudf::test::structs_column_wrapper{{col1, col2}};
-  auto const prev_column  = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 2, 2};
-  auto const foll_column  = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   auto const expected = [] {
     auto child1 =
@@ -2264,8 +2261,8 @@ TEST_F(CollectSetTest, ListTypeRollingWindow)
   auto const input_column =
     cudf::test::lists_column_wrapper<int32_t>{{1, 2, 3}, {4, 5}, {6}, {7, 8, 9}, {10}};
 
-  auto const prev_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 2, 2, 2, 2};
-  auto const foll_column = cudf::test::fixed_width_column_wrapper<cudf::size_type>{1, 1, 1, 1, 0};
+  auto const [prev_column, foll_column] =
+    relative_to_absolute_windows({1, 2, 2, 2, 2}, {1, 1, 1, 1, 0});
 
   auto const expected = [] {
     auto data = cudf::test::fixed_width_column_wrapper<int32_t>{

@@ -25,10 +25,10 @@ namespace ops {
  */
 template <typename To, typename From>
 __device__ To cast(From a)
-  requires(!(concepts::chrono<From> && concepts::chrono<To>) &&
-           !(concepts::duration<To> && concepts::arithmetic<From>) &&
-           !(concepts::duration<From> && concepts::arithmetic<To>) && !concepts::fixed_point<To> &&
-           !(concepts::fixed_point<From> && cuda::std::floating_point<To>) &&
+  requires(!((concepts::chrono<From> && concepts::chrono<To>) ||
+             (concepts::duration<To> && concepts::arithmetic<From>) ||
+             (concepts::duration<From> && concepts::arithmetic<To>) || concepts::fixed_point<To> ||
+             (concepts::fixed_point<From> && cuda::std::floating_point<To>)) &&
            requires { static_cast<To>(a); })
 {
   return static_cast<To>(a);

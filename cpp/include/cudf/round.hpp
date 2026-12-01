@@ -42,6 +42,11 @@ enum class rounding_method : int32_t { HALF_UP, HALF_EVEN };
  *
  * For integer columns, if the requested power of ten is too large for the column's type, the
  * result is zero. For example, rounding an INT8 value of 100 to the nearest 1000 returns 0.
+ * Overflow of the rounded result is unchecked. Unsigned results wrap; for example,
+ * rounding UINT8{255} to the nearest 100 returns 44.
+ * For floating-point columns, large magnitudes of `decimal_places` can overflow the rounding
+ * factor and produce NaN, even for finite inputs. `INT32_MIN` is unsupported for floating-point
+ * columns because computing its absolute value overflows.
  * Null values remain null.
  *
  * Example:
@@ -85,6 +90,8 @@ enum class rounding_method : int32_t { HALF_UP, HALF_EVEN };
  *
  * For integer columns, if the requested power of ten is too large for the column's type, the
  * result is zero. For example, rounding an INT8 value of 100 to the nearest 1000 returns 0.
+ * Overflow of the rounded result is unchecked. Unsigned results wrap; for example,
+ * rounding UINT8{255} to the nearest 100 returns 44.
  * Null values remain null.
  *
  * Example:

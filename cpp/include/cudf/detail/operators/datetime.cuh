@@ -94,10 +94,6 @@ __device__ auto round_datetime_to(datetime_rounding kind, Timestamp ts)
   }
 }
 
-static __device__ constexpr int16_t days_until_month[2][13] = {
-  {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365},
-  {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366}};
-
 }  // namespace detail
 
 /**
@@ -184,12 +180,15 @@ __device__ int16_t day_of_year(Timestamp ts)
 {
   using namespace cuda::std::chrono;
 
+  static constexpr int16_t days_until_month[2][13] = {
+    {0, 31, 59, 90, 120, 151, 181, 212, 243, 273, 304, 334, 365},
+    {0, 31, 60, 91, 121, 152, 182, 213, 244, 274, 305, 335, 366}};
+
   // Only has the days - time component is chopped off, which is what we want
   auto const days_since_epoch = cuda::std::chrono::floor<days>(ts);
   auto const date             = year_month_day(days_since_epoch);
 
-  return detail::days_until_month[date.year().is_leap()][unsigned{date.month()} - 1] +
-         unsigned{date.day()};
+  return days_until_month[date.year().is_leap()][unsigned{date.month()} - 1] + unsigned{date.day()};
 }
 
 /**

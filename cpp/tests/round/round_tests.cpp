@@ -5,6 +5,7 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
@@ -407,6 +408,22 @@ TEST_F(RoundTests, SimpleNegativeIntegerWithUnsignedNumbersHalfUp)
   auto const result   = cudf::round_decimal(input, -2, cudf::rounding_method::HALF_UP);
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(RoundTests, UnsignedRoundingResultOverflow)
+{
+  using fw_wrapper   = cudf::test::fixed_width_column_wrapper<uint8_t>;
+  auto const input   = fw_wrapper{{255, 0}, {true, false}};
+  auto const wrapped = fw_wrapper{{44, 0}, {true, false}};
+  auto const zero    = fw_wrapper{{0, 0}, {true, false}};
+  for (auto method : {cudf::rounding_method::HALF_UP, cudf::rounding_method::HALF_EVEN}) {
+    auto const boundary =
+      cudf::round_decimal(input, -std::numeric_limits<uint8_t>::digits10, method);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(wrapped, boundary->view());
+    auto const beyond =
+      cudf::round_decimal(input, -(std::numeric_limits<uint8_t>::digits10 + 1), method);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(zero, beyond->view());
+  }
 }
 
 TYPED_TEST(RoundTestsIntegralTypes, UnrepresentableRoundingIncrement)

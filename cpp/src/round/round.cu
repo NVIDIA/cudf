@@ -155,11 +155,10 @@ std::unique_ptr<column> round_with(column_view const& input,
   // Compare before negating decimal_places so INT32_MIN is also handled safely.
   if constexpr (cuda::std::integral<T>) {
     if (decimal_places < -cuda::std::numeric_limits<T>::digits10) {
-      thrust::uninitialized_fill(
-        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-        out_view.begin<T>(),
-        out_view.end<T>(),
-        T{0});
+      thrust::uninitialized_fill(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+                                 out_view.begin<T>(),
+                                 out_view.end<T>(),
+                                 T{0});
       return result;
     }
   }

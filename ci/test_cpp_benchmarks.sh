@@ -4,6 +4,11 @@
 
 set -euo pipefail
 
+if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
+  echo "Skipping benchmark smoke tests because PR artifacts omit libcudf-benchmarks."
+  exit 0
+fi
+
 # Support invoking test_cpp_benchmarks.sh outside the script directory
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../
 

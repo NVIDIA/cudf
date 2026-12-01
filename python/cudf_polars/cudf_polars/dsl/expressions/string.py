@@ -1350,7 +1350,9 @@ _INFER_FORMATS: dict[str, list[str]] = {
 
 def _format_regex(fmt: str) -> str:
     """Return a regex that matches a whole string in the layout of fmt."""
-    specifiers = {"Y": r"\d{4}", "f": r"\d{1,9}", "z": r"([+-]\d{2}(:?\d{2})?|Z)"}
+    # polars infers a format from a value with more than 9 fraction digits,
+    # then fails to convert it. So any number of digits can set the format.
+    specifiers = {"Y": r"\d{4}", "f": r"\d+", "z": r"([+-]\d{2}(:?\d{2})?|Z)"}
     # re.split puts the letter after each "%" at the odd positions.
     parts = re.split(r"%(.)", fmt)
     return (

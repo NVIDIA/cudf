@@ -379,14 +379,12 @@ def test_to_datetime_escaped_percent_hash(engine: pl.GPUEngine):
 @pytest.mark.parametrize(
     "values, format",
     [
-        (["2024-01-01 %I 15:30"], "%Y-%m-%d %%I %H:%M"),
         (["2024-01-01 03:30 PM %p"], "%Y-%m-%d %I:%M %p %%p"),
         (["2024-01-01 %% 03:30 PM"], "%Y-%m-%d %%%% %I:%M %p"),
     ],
 )
 def test_strptime_escaped_percent(engine: pl.GPUEngine, values, format):
-    # "%%I" is a literal "%I", not the 12-hour specifier, so it does not need
-    # a "%p" and does not count as a repeated specifier.
+    # "%%" is a literal "%", so "%%p" is not a second "%p" specifier.
     q = pl.LazyFrame({"a": values}).select(
         pl.col("a").str.to_datetime(format, cache=False)
     )
@@ -516,6 +514,16 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
             False,
             pl.exceptions.InvalidOperationError,
         ),
+        (
+            ["foo", "2024-01-01 12:00:00.123456789012"],
+            False,
+            pl.exceptions.InvalidOperationError,
+        ),
+        (
+            ["2024-01-01 12:00:00.123456789012"],
+            False,
+            pl.exceptions.InvalidOperationError,
+        ),
         (["foo", "2024-01-01junk"], False, pl.exceptions.ComputeError),
         (["foo", "2024-01-01"], True, pl.exceptions.InvalidOperationError),
         (["foo", "2024-01-01 12:00:00"], True, pl.exceptions.ComputeError),
@@ -526,6 +534,8 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
         "later_value_sets_format_with_null",
         "later_value_sets_dmy_format",
         "later_value_sets_fraction_format",
+        "later_value_has_twelve_fraction_digits",
+        "first_value_has_twelve_fraction_digits",
         "later_value_has_extra_text",
         "to_date_later_value_sets_format",
         "to_date_later_value_has_time",

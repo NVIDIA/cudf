@@ -466,6 +466,9 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
     Source buffers must be valid on ``source.stream``. Copies run on
     ``df.stream`` and may synchronize it for variable-width columns.
     """
+    # IR nodes can rebuild views through exporters that hide the original
+    # allocation owner. Aliased views can have different owner objects and
+    # starting addresses, so compare the live buffer ranges directly.
     source_ranges = sorted(
         interval
         for column in source.table.columns()

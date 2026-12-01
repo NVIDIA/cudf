@@ -1570,12 +1570,9 @@ if(CUDF_BUILD_TESTUTIL)
   )
   add_library(cudf::cudftestutil_objects ALIAS cudftestutil_objects)
 
-  # Each install component carries its runtime so it can be installed independently.
-  function(cudf_configure_test_library target component)
-    target_link_libraries(${target} PUBLIC cudf::cudftestutil)
-    if(BUILD_SHARED_LIBS)
-      set_target_properties(${target} PROPERTIES INSTALL_RPATH "\$ORIGIN")
-      # An executable and its helpers must use the same framework state.
+  # Share a single framework runtime between a shared helper and its executables.
+  function(cudf_link_test_frameworks target build_shared)
+    if(build_shared)
       string(JOIN "," framework_archives ${ARGN})
       target_link_libraries(
         ${target}
@@ -1583,12 +1580,6 @@ if(CUDF_BUILD_TESTUTIL)
         PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${framework_archives}>"
       )
       target_link_options(${target} PRIVATE "LINKER:-z,defs")
-      install(
-        TARGETS ${target}
-        LIBRARY DESTINATION ${lib_dir}
-                COMPONENT ${component}
-                EXCLUDE_FROM_ALL
-      )
     else()
       target_link_libraries(${target} PUBLIC ${ARGN})
     endif()

@@ -16,9 +16,20 @@ rapids_cmake_install_lib_dir(lib_dir)
 
 add_library(cudf_test_support utilities/testing_main.cpp)
 target_sources(cudf_test_support PRIVATE $<TARGET_OBJECTS:cudftestutil_objects>)
-cudf_configure_test_library(cudf_test_support testing GTest::gmock GTest::gtest)
+set_target_properties(cudf_test_support PROPERTIES INSTALL_RPATH "\$ORIGIN")
+target_link_libraries(cudf_test_support PUBLIC cudf::cudftestutil)
+cudf_link_test_frameworks(cudf_test_support ${BUILD_SHARED_LIBS} GTest::gmock GTest::gtest)
 target_compile_features(cudf_test_support PRIVATE cxx_std_20)
 target_compile_definitions(cudf_test_support PUBLIC CUDF_USE_PRIVATE_TEST_STARTUP)
+
+if(BUILD_SHARED_LIBS)
+  install(
+    TARGETS cudf_test_support
+    LIBRARY DESTINATION ${lib_dir}
+            COMPONENT testing
+            EXCLUDE_FROM_ALL
+  )
+endif()
 
 # ##################################################################################################
 # **Note about test memory usage:**

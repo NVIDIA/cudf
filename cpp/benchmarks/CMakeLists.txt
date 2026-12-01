@@ -11,7 +11,9 @@ add_library(
   cudf_benchmark_helpers common/generate_input.cu common/generate_skewed_data.cpp
                          common/generate_nested_types.cpp
 )
-cudf_configure_test_library(cudf_benchmark_helpers benchmarking nvbench::nvbench)
+set_target_properties(cudf_benchmark_helpers PROPERTIES INSTALL_RPATH "\$ORIGIN")
+target_link_libraries(cudf_benchmark_helpers PUBLIC cudf::cudftestutil)
+cudf_link_test_frameworks(cudf_benchmark_helpers ${BUILD_SHARED_LIBS} nvbench::nvbench)
 
 target_compile_features(cudf_benchmark_helpers PUBLIC cxx_std_20 cuda_std_20)
 target_compile_options(
@@ -29,6 +31,15 @@ target_include_directories(
   PUBLIC "$<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}>" "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}>"
          "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>"
 )
+
+if(BUILD_SHARED_LIBS)
+  install(
+    TARGETS cudf_benchmark_helpers
+    LIBRARY DESTINATION ${lib_dir}
+            COMPONENT benchmarking
+            EXCLUDE_FROM_ALL
+  )
+endif()
 
 add_library(
   ndsh_data_generator STATIC

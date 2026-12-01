@@ -164,7 +164,9 @@ void bench_read_encoding(nvbench::state& state,
       cudf::io::parquet_writer_options::builder(source_sink.make_sink_info(), view)
         .metadata(std::move(metadata))
         .compression(cudf::io::compression_type::NONE)
-        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+        .dictionary_policy(encoding == cudf::io::column_encoding::DICTIONARY
+                             ? cudf::io::dictionary_policy::ALWAYS
+                             : cudf::io::dictionary_policy::NEVER)
         .write_v2_headers(true);
     if (use_nullable_page_size_matrix) { write_opts.set_max_page_size_rows(page_rows); }
     cudf::io::write_parquet(write_opts);
@@ -192,6 +194,11 @@ void bench_read_large_pages(nvbench::state& state, std::vector<cudf::type_id> co
   auto const run_length  = static_cast<cudf::size_type>(state.get_int64("run_length"));
   auto const is_dict     = encoding == cudf::io::column_encoding::DICTIONARY;
 
+  if (encoding != cudf::io::column_encoding::PLAIN and not is_dict and
+      encoding != cudf::io::column_encoding::BYTE_STREAM_SPLIT) {
+    state.skip("large-page benchmarks cover PLAIN, DICTIONARY and BYTE_STREAM_SPLIT only");
+    return;
+  }
   auto const has_type = [&](cudf::type_id id) {
     return std::ranges::find(d_types, id) != d_types.end();
   };

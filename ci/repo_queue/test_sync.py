@@ -231,7 +231,12 @@ class SyncTests(unittest.TestCase):
 
     def test_dm_batch_cap_preserves_unsent_work(self):
         cards, plan = self.sync()
-        oldest = min(plan["actions"], key=lambda action: action["key"])
+        newer, oldest = sorted(
+            plan["actions"], key=lambda action: action["key"]
+        )
+        newer["since"] = "2026-11-06T12:00:00Z"
+        oldest["since"] = "2026-11-05T12:00:00Z"
+        plan["actions"] = [newer, oldest]
         messages = []
 
         def send(token, message):

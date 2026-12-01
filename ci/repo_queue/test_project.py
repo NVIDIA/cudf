@@ -146,6 +146,16 @@ class ProjectTests(unittest.TestCase):
         apply_setup(github, {"id": "project"}, state, SCHEMA, "readme")
         github.graphql.assert_not_called()
 
+    def test_missing_builtin_view_field_blocks_all_migration_writes(self):
+        state = configured_state()
+        state["fields"] = [
+            field for field in state["fields"] if field["name"] != "Updated"
+        ]
+        github = Mock()
+        with self.assertRaisesRegex(ValueError, r"\+ menu.*Updated"):
+            apply_setup(github, {"id": "project"}, state, SCHEMA, "new readme")
+        github.graphql.assert_not_called()
+
     def test_incompatible_field_type_is_rejected_during_planning(self):
         state = configured_state()
         state["fields"][2]["dataType"] = "TEXT"

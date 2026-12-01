@@ -456,7 +456,9 @@ New issue triage still uses its separate issue-open workflow.
    The private `result.json` reports total open PRs, deferred action cards,
    due previews, and the number the next DM pass can admit under its cap.
    `dm-plan.json` contains the proposed actions and message text.
-2. Apply the Project migration with `python3 ci/repo_queue/project.py --apply`.
+2. Make sure the Project has the **Updated** field. If it is missing, add it
+   from the Project table's **+** menu. Apply the Project migration with
+   `python3 ci/repo_queue/project.py --apply`.
    This adds **Late reviews**, **All PRs**, and the select options they need
    while preserving existing option IDs. Confirm the views on the private
    board. Full refresh refuses to write before this migration is in place.
@@ -472,7 +474,11 @@ New issue triage still uses its separate issue-open workflow.
    first capped batch to the primary contact's bot DM. The scheduled run
    continues to use the explicit selection until the repository Actions
    variable `CUDF_WORK_TRACKING_SCOPE` is set to `all-open-prs`. Remove that
-   variable to return the schedule to the explicit selection.
+   variable to return the schedule to the explicit selection. This only
+   changes future collection. Trial-only action cards can remain visible with
+   their last recorded status. Run a final full refresh to reconcile current
+   evidence, then archive any trial-only cards you no longer want in the views
+   once their pending deliveries, if any, are resolved.
 
 The first full collection and refresh can take several minutes. A large
 inventory import (more than 100 native rows to add or restore) admits at most
@@ -483,6 +489,11 @@ Project mutations and stops after 425 mutations per run, keeping completed
 writes. Allow at least an hour between manual full refreshes so GitHub's
 shared hourly content creation budget can recover. For a large initial
 backlog, let the scheduled run drain it after checking a preview and refresh.
+If the refresh reaches its write limit, it stops before Slack delivery. The
+next successful refresh skips native PRs already linked. If any PR's evidence
+cannot be collected, the full run stops before reconciliation so it cannot
+resolve actions or send reminders from a partial snapshot. Retry after the
+API recovers, or use the explicit selection for a narrower run.
 
 A full DM run sends at most 10 due previews, ordered by initial handoff or
 scheduled follow-up time. The board can fill faster than the DM backlog

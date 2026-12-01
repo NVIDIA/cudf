@@ -4436,10 +4436,14 @@ TEST_F(ParquetReaderTest, FilterProjectedNestedNulls)
       CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view({expected_rows, expected_ids}),
                                          *result.tbl);
     };
+    auto const valid_in_first_group = operation{ast_operator::LOGICAL_AND, is_valid, first_group};
+    auto const repeated_null_check =
+      operation{ast_operator::LOGICAL_OR, is_null, valid_in_first_group};
     for (auto const use_jit : {false, true}) {
       SCOPED_TRACE(use_jit);
       check(is_null, {0, 2}, {10, 30}, 2, use_jit);
       check(is_valid, {1, 3}, {20, 40}, 2, use_jit);
+      check(repeated_null_check, {0, 1, 2}, {10, 20, 30}, 2, use_jit);
     }
     auto const null_in_first_group = operation{ast_operator::LOGICAL_AND, is_null, first_group};
     check(operation{ast_operator::LOGICAL_AND, null_in_first_group, other_is_valid}, {0}, {10}, 1);

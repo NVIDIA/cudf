@@ -1574,18 +1574,9 @@ if(CUDF_BUILD_TESTUTIL)
   function(cudf_configure_test_library target component)
     target_link_libraries(${target} PUBLIC cudf::cudftestutil)
     if(BUILD_SHARED_LIBS)
-      foreach(framework IN LISTS ARGN)
-        get_target_property(framework_type ${framework} TYPE)
-        if(NOT framework_type STREQUAL "STATIC_LIBRARY")
-          message(FATAL_ERROR "The private cuDF test runtime requires a static ${framework}")
-        endif()
-      endforeach()
       set_target_properties(${target} PROPERTIES INSTALL_RPATH "\$ORIGIN")
       # An executable and its helpers must use the same framework state.
       string(JOIN "," framework_archives ${ARGN})
-      set_property(
-        TARGET ${target} PROPERTY LINK_LIBRARY_OVERRIDE "WHOLE_ARCHIVE,${framework_archives}"
-      )
       target_link_libraries(
         ${target}
         PUBLIC "$<COMPILE_ONLY:${ARGN}>"

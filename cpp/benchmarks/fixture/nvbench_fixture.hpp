@@ -20,6 +20,7 @@
 
 #include <cuda/memory_resource>
 
+#include <set>
 #include <string>
 
 namespace cudf {
@@ -97,28 +98,38 @@ struct nvbench_base_fixture {
       }
     }
 
-    // nvbench may run on any device (`-d N`), so install a resource on every device
-    for (int device = 0; device < rmm::get_num_cuda_devices(); ++device) {
-      rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};
-      rmm::mr::set_per_device_resource(rmm::cuda_device_id{device},
-                                       create_memory_resource(rmm_mode));
-    }
     std::cout << "RMM memory resource = " << rmm_mode << "\n";
 
     cudf::set_pinned_memory_resource(create_cuio_host_memory_resource(cuio_host_mode));
     std::cout << "CUIO host memory resource = " << cuio_host_mode << "\n";
   }
 
+  /**
+   * @brief Install the memory resource on each device the benchmarks will run on (`-d`)
+   *
+   * @param devices Device ids the benchmarks will run on
+   */
+  void set_device_resources(std::set<int> const& devices)
+  {
+    for (auto device : devices) {
+      rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};
+      rmm::mr::set_per_device_resource(rmm::cuda_device_id{device},
+                                       create_memory_resource(rmm_mode));
+    }
+    device_ids = devices;
+  }
+
   ~nvbench_base_fixture()
   {
     // Ensure the pools are freed before the CUDA contexts are destroyed
-    for (int device = 0; device < rmm::get_num_cuda_devices(); ++device) {
+    for (auto device : device_ids) {
       rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};
       rmm::mr::reset_per_device_resource(rmm::cuda_device_id{device});
     }
     cudf::set_pinned_memory_resource(this->make_cuio_host_pinned());
   }
 
+  std::set<int> device_ids;
   std::string rmm_mode{"async"};
 
   std::string cuio_host_mode{"pinned_pool"};

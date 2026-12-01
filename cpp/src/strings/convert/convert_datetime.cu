@@ -876,13 +876,13 @@ struct datetime_formatter_fn {
         case 'Y':    // year
         case 'G': {  // ISO year
           bytes += item.length;
-          // only timestamps before the epoch can have a negative year
+          // skip computing the year when the timestamp is not before the epoch
           if (tstamp.time_since_epoch().count() < 0) {
             if (!days.has_value()) { days = days_from_timestamp(); }
             auto const ymd = cuda::std::chrono::year_month_day(days.value());
             auto const year =
               item.value == 'G' ? get_iso_week_year(ymd).second : static_cast<int32_t>(ymd.year());
-            bytes += static_cast<size_type>(year < 0);  // for the '-' sign
+            bytes += static_cast<size_type>(is_negative_year(tstamp, year));  // for the '-' sign
           }
           break;
         }
@@ -961,6 +961,19 @@ struct datetime_formatter_fn {
                  .count();
   }
 
+  /**
+   * @brief Returns true if a '-' sign should be written for the given year.
+   *
+   * Only timestamps before the epoch can have a negative year.
+   * Checking the timestamp also keeps the output size consistent for years
+   * outside the range of `cuda::std::chrono::year` which may wrap to a negative value.
+   * The same check must be used by both the size computation and the writer.
+   */
+  __device__ bool is_negative_year(T const tstamp, int32_t const year) const
+  {
+    return (tstamp.time_since_epoch().count() < 0) && (year < 0);
+  }
+
   __device__ int32_t get_day_of_year(cuda::std::chrono::year_month_day const& ymd) const
   {
     auto const month               = static_cast<uint32_t>(ymd.month());
@@ -995,7 +1008,7 @@ struct datetime_formatter_fn {
         case 'Y':  // 4-digit year
         {
           auto const year = static_cast<int32_t>(ymd.year());
-          if (year < 0) { *ptr++ = '-'; }
+          if (is_negative_year(tstamp, year)) { *ptr++ = '-'; }
           copy_value = cuda::std::abs(year);
           break;
         }
@@ -1085,7 +1098,7 @@ struct datetime_formatter_fn {
         case 'V':    // ISO week number
         case 'G': {  // ISO year number
           auto const [week, year] = get_iso_week_year(ymd);
-          if (item.value == 'G' && year < 0) { *ptr++ = '-'; }
+          if (item.value == 'G' && is_negative_year(tstamp, year)) { *ptr++ = '-'; }
           copy_value = item.value == 'G' ? cuda::std::abs(year) : week;
           break;
         }

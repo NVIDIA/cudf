@@ -661,6 +661,19 @@ TEST_F(StringsDatetimeTest, FromTimestampNegativeYear)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
 
+TEST_F(StringsDatetimeTest, FromTimestampYearOutOfRange)
+{
+  // years beyond the cuda::std::chrono::year range may wrap to negative values;
+  // the output is undefined but must not be larger than the computed size
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> input{14000000,
+                                                                                          14000000};
+  auto results = cudf::strings::from_timestamps(input, "%Y %G");
+  auto const h = cudf::test::to_host<std::string>(*results).first;
+  for (auto const& str : h) {
+    EXPECT_EQ(str.size(), 9);
+  }
+}
+
 TEST_F(StringsDatetimeTest, ZeroSizeStringsColumn)
 {
   auto const zero_size_column = cudf::make_empty_column(cudf::type_id::TIMESTAMP_SECONDS)->view();

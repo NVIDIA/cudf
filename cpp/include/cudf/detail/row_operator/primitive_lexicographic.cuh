@@ -108,8 +108,8 @@ class row_lexicographic_comparator {
                                         size_type lhs_index,
                                         size_type rhs_index) const noexcept
     {
-      return lexicographic::sorting_physical_element_comparator{}(col.element<Element>(lhs_index),
-                                                                  col.element<Element>(rhs_index));
+      return lexicographic::sorting_physical_element_comparator<>{}(
+        col.element<Element>(lhs_index), col.element<Element>(rhs_index));
     }
 
     template <typename Element>

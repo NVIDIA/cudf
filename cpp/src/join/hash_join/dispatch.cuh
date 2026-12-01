@@ -21,8 +21,7 @@ namespace cudf::detail {
 // Construction compares the build table with itself; every probe entry point
 // validates exact recursive types, including decimal scales.
 using hash_csr_physical_equality_comparator =
-  cudf::detail::row::equality::equal_scale_physical_equality_comparator<
-    cudf::detail::row::equality::nan_equal_physical_equality_comparator>;
+  cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
 
 /**
  * @brief Equality comparator for hash table probing with row-level equality.

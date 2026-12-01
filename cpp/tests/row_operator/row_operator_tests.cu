@@ -101,7 +101,7 @@ TYPED_TEST(TypedTableViewTest, TestLexicographicalComparatorTwoTables)
     two_table_comparison(lhs,
                          rhs,
                          column_order,
-                         cudf::detail::row::lexicographic::physical_element_comparator{},
+                         cudf::detail::row::lexicographic::physical_element_comparator<>{},
                          stream,
                          mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -111,7 +111,7 @@ TYPED_TEST(TypedTableViewTest, TestLexicographicalComparatorTwoTables)
     two_table_comparison(lhs,
                          rhs,
                          column_order,
-                         cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
+                         cudf::detail::row::lexicographic::sorting_physical_element_comparator<>{},
                          stream,
                          mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -131,18 +131,19 @@ TYPED_TEST(TypedTableViewTest, TestLexicographicalComparatorSameTable)
 
   auto const expected = cudf::test::fixed_width_column_wrapper<bool>{{0, 0, 0, 0}, stream, mr};
   auto const guard    = this->harness().fail_on_current_device_resource_use();
-  auto const got      = self_comparison(input_table,
-                                   column_order,
-                                   cudf::detail::row::lexicographic::physical_element_comparator{},
-                                   stream,
-                                   mr);
+  auto const got =
+    self_comparison(input_table,
+                    column_order,
+                    cudf::detail::row::lexicographic::physical_element_comparator<>{},
+                    stream,
+                    mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
     expected, got->view(), cudf::test::debug_output_level::FIRST_ERROR, stream, mr);
 
   auto const sorting_got =
     self_comparison(input_table,
                     column_order,
-                    cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
+                    cudf::detail::row::lexicographic::sorting_physical_element_comparator<>{},
                     stream,
                     mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -176,21 +177,21 @@ TYPED_TEST(TypedTableViewTest, TestSortSameTableFromTwoTables)
     auto const expected_lhs = int32s_col{{3, 1, 4, 0, 2}, stream, mr};
     test_sort(preprocessed_lhs,
               lhs,
-              cudf::detail::row::lexicographic::physical_element_comparator{},
+              cudf::detail::row::lexicographic::physical_element_comparator<>{},
               expected_lhs);
     test_sort(preprocessed_lhs,
               lhs,
-              cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
+              cudf::detail::row::lexicographic::sorting_physical_element_comparator<>{},
               expected_lhs);
 
     auto const expected_empty_rhs = int32s_col{};
     test_sort(preprocessed_empty_rhs,
               empty_rhs,
-              cudf::detail::row::lexicographic::physical_element_comparator{},
+              cudf::detail::row::lexicographic::physical_element_comparator<>{},
               expected_empty_rhs);
     test_sort(preprocessed_empty_rhs,
               empty_rhs,
-              cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
+              cudf::detail::row::lexicographic::sorting_physical_element_comparator<>{},
               expected_empty_rhs);
   };
 
@@ -266,23 +267,23 @@ TYPED_TEST(TypedTableViewTest, TestSortSameTableFromTwoTablesWithListsOfStructs)
     auto const expected_lhs = int32s_col{{1, 0}, stream, mr};
     test_sort(preprocessed_lhs,
               lhs,
-              cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
+              cudf::detail::row::lexicographic::sorting_physical_element_comparator<>{},
               expected_lhs);
 
     auto const expected_empty_rhs = int32s_col{};
     test_sort(preprocessed_empty_rhs,
               empty_rhs,
-              cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
+              cudf::detail::row::lexicographic::sorting_physical_element_comparator<>{},
               expected_empty_rhs);
 
     EXPECT_THROW(test_sort(preprocessed_lhs,
                            lhs,
-                           cudf::detail::row::lexicographic::physical_element_comparator{},
+                           cudf::detail::row::lexicographic::physical_element_comparator<>{},
                            expected_lhs),
                  cudf::logic_error);
     EXPECT_THROW(test_sort(preprocessed_empty_rhs,
                            empty_rhs,
-                           cudf::detail::row::lexicographic::physical_element_comparator{},
+                           cudf::detail::row::lexicographic::physical_element_comparator<>{},
                            expected_empty_rhs),
                  cudf::logic_error);
   };
@@ -331,7 +332,7 @@ TYPED_TEST(NaNTableViewTest, TestLexicographicalComparatorTwoTableNaNCase)
     two_table_comparison(lhs,
                          rhs,
                          column_order,
-                         cudf::detail::row::lexicographic::physical_element_comparator{},
+                         cudf::detail::row::lexicographic::physical_element_comparator<>{},
                          stream,
                          mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -343,7 +344,7 @@ TYPED_TEST(NaNTableViewTest, TestLexicographicalComparatorTwoTableNaNCase)
     two_table_comparison(lhs,
                          rhs,
                          column_order,
-                         cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
+                         cudf::detail::row::lexicographic::sorting_physical_element_comparator<>{},
                          stream,
                          mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -370,7 +371,7 @@ TYPED_TEST(NaNTableViewTest, TestEqualityComparatorTwoTableNaNCase)
   auto const got      = two_table_equality(lhs,
                                       rhs,
                                       column_order,
-                                      cudf::detail::row::equality::physical_equality_comparator{},
+                                      cudf::detail::row::equality::physical_equality_comparator<>{},
                                       stream,
                                       mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -382,7 +383,7 @@ TYPED_TEST(NaNTableViewTest, TestEqualityComparatorTwoTableNaNCase)
     two_table_equality(lhs,
                        rhs,
                        column_order,
-                       cudf::detail::row::equality::nan_equal_physical_equality_comparator{},
+                       cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{},
                        stream,
                        mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(nan_equal_expected,

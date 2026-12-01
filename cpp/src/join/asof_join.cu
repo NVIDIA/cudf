@@ -320,8 +320,7 @@ cuda::device_buffer<size_type> asof_join_impl::probe(table_view const& left_by,
       _right_lex_preprocessed, std::move(left_lex)};
     // join() requires exact grouping-key types, and construction admits only flat keys.
     using physical_order =
-      cudf::detail::row::lexicographic::equal_scale_physical_element_comparator<
-        cudf::detail::row::lexicographic::sorting_physical_element_comparator>;
+      cudf::detail::row::lexicographic::sorting_physical_element_comparator<true>;
     auto const right_group_rows =
       cuda::transform_iterator(_right_group_offsets.begin(), to_lhs_index{});
     thrust::lower_bound(rmm::exec_policy_nosync(stream, temp_mr),
@@ -337,8 +336,8 @@ cuda::device_buffer<size_type> asof_join_impl::probe(table_view const& left_by,
       cudf::detail::row::equality::preprocessed_table::create(left_by, stream, mr.as_temporary());
     auto const row_equal =
       cudf::detail::row::equality::two_table_comparator{_right_eq_preprocessed, std::move(left_eq)};
-    using physical_equality = cudf::detail::row::equality::equal_scale_physical_equality_comparator<
-      cudf::detail::row::equality::nan_equal_physical_equality_comparator>;
+    using physical_equality =
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
     auto const equal = row_equal.equal_to<false>(
       nullate::DYNAMIC{has_nulls}, null_equality::UNEQUAL, physical_equality{});
     launch_probe(group_positions.data(), equal);

@@ -185,7 +185,7 @@ auto build_cross_comparators(
   using eq_t = cudf::detail::row::equality::device_row_comparator<
     has_nested_columns,
     cudf::nullate::DYNAMIC,
-    cudf::detail::row::equality::nan_equal_physical_equality_comparator>;
+    cudf::detail::row::equality::nan_equal_physical_equality_comparator<>>;
 
   auto const num_batches = static_cast<size_type>(preprocessed_batches.size());
 

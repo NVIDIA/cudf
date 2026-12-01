@@ -113,8 +113,7 @@ struct contains_scalar_dispatch {
 
     // have_same_types() above includes the scales of nested decimal leaves.
     using physical_comparator =
-      cudf::detail::row::equality::equal_scale_physical_equality_comparator<
-        cudf::detail::row::equality::nan_equal_physical_equality_comparator>;
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
     auto const d_comp = comparator.equal_to<true>(
       nullate::DYNAMIC{has_nulls}, null_equality::EQUAL, physical_comparator{});
 

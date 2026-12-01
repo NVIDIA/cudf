@@ -5,6 +5,8 @@
 
 from __future__ import annotations
 
+import ctypes
+import errno
 import importlib
 import os
 import threading
@@ -30,6 +32,10 @@ __all__ = [
 
 _MAX_OPEN_THREADS = 32
 _EXTENSION = "cudf_polars_cucascade"
+# io_uring_setup has this number on every Linux architecture.
+_SYS_IO_URING_SETUP = 425
+# sizeof(struct io_uring_params)
+_IO_URING_PARAMS_BYTES = 120
 
 _lock = threading.Lock()
 _cache: Any = None
@@ -75,6 +81,47 @@ def _load_extension() -> types.ModuleType:
             "python/cudf_polars/cucascade/README.md."
         )
     return module
+
+
+def _io_uring_errno() -> int:
+    """Create and close a one-entry io_uring; return 0, or the errno if that fails."""
+    libc = ctypes.CDLL(None, use_errno=True)
+    params = ctypes.create_string_buffer(_IO_URING_PARAMS_BYTES)
+    fd = libc.syscall(_SYS_IO_URING_SETUP, ctypes.c_uint(1), params)
+    if fd < 0:
+        return ctypes.get_errno()
+    os.close(fd)
+    return 0
+
+
+def _check_io_uring() -> None:
+    """
+    Refuse the cache in a process that cannot use io_uring.
+
+    cuCascade reads S3 over io_uring and has no other transport. Without this
+    check the cache is created, its reactors fail to start on their own threads,
+    and the error surfaces at the first read.
+    """
+    err = _io_uring_errno()
+    if err == 0:
+        return
+    if err == errno.EPERM:
+        reason = (
+            "io_uring is not permitted in this process. The usual cause is a "
+            "container seccomp profile that blocks it: the default profiles of "
+            "Docker 25 and later and of containerd (Kubernetes' RuntimeDefault) do. "
+            "Run with a profile that allows io_uring_setup, io_uring_enter and "
+            "io_uring_register. The kernel.io_uring_disabled sysctl causes the same "
+            "error."
+        )
+    elif err == errno.ENOSYS:
+        reason = "this kernel does not support io_uring."
+    else:
+        reason = f"io_uring_setup failed: {os.strerror(err)}."
+    raise RuntimeError(
+        f"cucascade_cache_bytes is set, but the cache reads S3 over io_uring and {reason} "
+        "Set cucascade_cache_bytes to 0 to read without the cache."
+    )
 
 
 def check_single_rank(cache_bytes: int, nranks: int) -> None:
@@ -125,6 +172,7 @@ def configure_cucascade(cache_bytes: int) -> None:
         if _cache is not None:
             return
         module = _load_extension()
+        _check_io_uring()
         _cache = module.ScanCache(
             module.ScanCacheConfig(cache_bytes=cache_bytes, **_s3_settings())
         )

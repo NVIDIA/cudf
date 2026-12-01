@@ -57,6 +57,12 @@ roles are not used, and an expiring session token is not refreshed. The region c
 `AWS_DEFAULT_REGION` or `AWS_REGION`, and `AWS_ENDPOINT_URL` points it at another S3-compatible
 store, as it does for the standard read path.
 
+cuCascade reads S3 over io_uring and has no other transport. The default seccomp profiles of Docker
+25 and later and of containerd (Kubernetes' `RuntimeDefault`) block io_uring, so in such a container
+engine creation fails with an error saying so. Run the container with a seccomp profile that allows
+`io_uring_setup`, `io_uring_enter` and `io_uring_register` (or `--security-opt seccomp=unconfined`
+with Docker), or leave the cache off.
+
 The SPMD, Ray and Dask engines support the cache with a single rank, which creates it in the process
 that runs the rank. An engine with more than one rank refuses the option: each rank would pin its
 own cache, and that has not been measured.
@@ -68,7 +74,8 @@ pytest python/cudf_polars/cucascade/tests
 ```
 
 The tests need a GPU (the cache is pinned host memory) and no network. The read test runs a local
-S3 server with `moto` and is skipped without it; the engine tests need `ray` and `distributed`.
+S3 server with `moto` and is skipped without it, and needs io_uring (see above); the engine tests
+need `ray` and `distributed`.
 
 ## Layout
 

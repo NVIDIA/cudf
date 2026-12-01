@@ -1246,9 +1246,11 @@ class StreamingExecutor:
         parquet reads through cuCascade, so a column read by one query is served
         from host memory by the next. 0 (default) disables the cache and reads
         through kvikio. The cache is pinned when the engine is created. Requires
-        the ``cudf_polars_cucascade`` extension and AWS credentials in the
-        environment. Only supported with a single rank, with any engine. This
-        can be set via
+        the ``cudf_polars_cucascade`` extension, AWS credentials in the
+        environment, and io_uring, which the default seccomp profiles of Docker
+        25 and later and of Kubernetes (``RuntimeDefault``) block; engine
+        creation fails with an error saying so when it is unavailable. Only
+        supported with a single rank, with any engine. This can be set via
 
         - ``executor_options`` passed to ``polars.GPUEngine``
         - the ``CUDF_POLARS__EXECUTOR__CUCASCADE_CACHE_BYTES`` environment variable

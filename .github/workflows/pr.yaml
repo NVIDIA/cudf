@@ -682,6 +682,9 @@ jobs:
     with:
       build_type: pull-request
       script: "ci/test_python_cudf_polars_cucascade.sh"
+      # cuCascade reads S3 over io_uring, which Docker's default seccomp profile blocks
+      # since Docker 25 (moby/moby#46762).
+      container-options: "--security-opt seccomp=unconfined"
       # The extension is built from source in the job, so one configuration is enough.
       matrix_filter: map(select(.ARCH == "amd64" and .GPU != "gb300" and .GPU != "gh200")) | [max_by([(.PY_VER|split(".")|map(tonumber)), (.CUDA_VER|split(".")|map(tonumber))])]
       matrix_type: pull-request

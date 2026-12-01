@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import errno
 import sys
 import types
 from pathlib import Path
@@ -109,6 +110,7 @@ def recording_extension(disabled, monkeypatch):
     module.ScanCacheConfig = dict
     module.ScanCache = lambda config: types.SimpleNamespace(config=config)
     monkeypatch.setitem(sys.modules, "cudf_polars_cucascade", module)
+    monkeypatch.setattr(cucascade, "_io_uring_errno", lambda: 0)
     for name in (
         "AWS_ENDPOINT_URL",
         "AWS_DEFAULT_REGION",
@@ -119,6 +121,22 @@ def recording_extension(disabled, monkeypatch):
     monkeypatch.setenv("AWS_ACCESS_KEY_ID", "key")
     monkeypatch.setenv("AWS_SECRET_ACCESS_KEY", "secret")
     return monkeypatch
+
+
+@pytest.mark.parametrize(
+    "err, match",
+    [
+        (errno.EPERM, "seccomp profile"),
+        (errno.ENOSYS, "does not support io_uring"),
+        (errno.ENOMEM, "io_uring_setup failed"),
+    ],
+)
+def test_cache_is_refused_without_io_uring(recording_extension, err, match):
+    recording_extension.setattr(cucascade, "_io_uring_errno", lambda: err)
+    with pytest.raises(RuntimeError, match=match) as excinfo:
+        cucascade.configure_cucascade(1 << 30)
+    assert "Set cucascade_cache_bytes to 0" in str(excinfo.value)
+    assert cucascade._cache is None
 
 
 def test_cache_uses_the_regional_aws_endpoint(recording_extension):

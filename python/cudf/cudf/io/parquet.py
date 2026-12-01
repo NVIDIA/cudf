@@ -335,14 +335,32 @@ def _write_parquet(
         "page_level_compression": page_level_compression,
     }
     if all(ioutils.is_fsspec_open_file(buf) for buf in paths_or_bufs):
-        with ExitStack() as stack:
-            fsspec_objs = [stack.enter_context(file) for file in paths_or_bufs]
-            file_objs = [
-                ioutils.get_IOBase_writer(file_obj) for file_obj in fsspec_objs
-            ]
+        # Stream single files, and files in an active filesystem transaction,
+        # which must be opened through the filesystem to join it
+        if len(paths_or_bufs) == 1 or any(
+            getattr(file.fs, "_intrans", False) for file in paths_or_bufs
+        ):
+            with ExitStack() as stack:
+                file_objs = [
+                    ioutils.get_IOBase_writer(stack.enter_context(file))
+                    for file in paths_or_bufs
+                ]
+                write_parquet_res = _plc_write_parquet(
+                    df, filepaths_or_buffers=file_objs, **common_args
+                )
+        else:
+            # Closing fsspec files one by one issues a blocking upload per
+            # file; buffer partitions in host memory and upload them together.
+            host_bufs = [io.BytesIO() for _ in paths_or_bufs]
             write_parquet_res = _plc_write_parquet(
-                df, filepaths_or_buffers=file_objs, **common_args
+                df, filepaths_or_buffers=host_bufs, **common_args
             )
+            files_by_fs: dict[Any, dict[str, bytes]] = defaultdict(dict)
+            for file, buf in zip(paths_or_bufs, host_bufs, strict=True):
+                files_by_fs[file.fs][file.path] = buf.getvalue()
+                buf.close()
+            for fs, files in files_by_fs.items():
+                fs.pipe(files)
     else:
         write_parquet_res = _plc_write_parquet(
             df, filepaths_or_buffers=paths_or_bufs, **common_args
@@ -1767,6 +1785,7 @@ def _get_partitioned(
         fs, root_path, storage_options=storage_options
     )
     fs.mkdirs(root_path, exist_ok=True)
+    make_dirs = not ioutils._is_object_store(fs)
 
     part_names, grouped_df, part_offsets = _get_groups_and_offsets(
         df, partition_cols, preserve_index
@@ -1782,7 +1801,8 @@ def _get_partitioned(
             ]
         )
         prefix = fs.sep.join([root_path, subdir])
-        fs.mkdirs(prefix, exist_ok=True)
+        if make_dirs:
+            fs.mkdirs(prefix, exist_ok=True)
         filename = filename or _generate_filename()
         full_path = fs.sep.join([prefix, filename])
         full_paths.append(full_path)
@@ -2158,10 +2178,11 @@ class ParquetDatasetWriter:
 
         # libcudf's chunked sinks only take local paths, so remote output is
         # staged in a temp dir and uploaded in `close()`.
-        is_remote = (
-            filesystem is not None
-            and not ioutils._is_local_filesystem(filesystem)
-        ) or (isinstance(path, str) and path.startswith("s3://"))
+        is_remote = not ioutils._is_local_filesystem(
+            ioutils._ensure_filesystem(
+                filesystem, ioutils.stringify_pathlike(path), storage_options
+            )
+        )
 
         if is_remote:
             self.fs_meta = {"is_remote": True, "actual_path": path}

@@ -460,7 +460,12 @@ def _column_buffer_ranges(column: plc.Column) -> Iterator[tuple[int, int]]:
 
 
 def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
-    """Give spillable results independent ownership of their input buffers."""
+    """
+    Copy output columns that share source buffers so the output can spill.
+
+    Source buffers must be valid on ``source.stream``. Copies run on
+    ``df.stream`` and may synchronize it for variable-width columns.
+    """
     source_ranges = sorted(
         interval
         for column in source.table.columns()
@@ -485,9 +490,13 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
     if not any(shared):
         return df.table
 
-    # The copy may read an input view on another stream. Keep input
-    # deallocation ordered after that read as well.
-    with stream_ordered_after(lambda: df.stream, upstreams=(source.stream,)) as stream:
+    # A cross-stream copy must finish before its source can be freed.
+    ordered = (
+        contextlib.nullcontext(df.stream)
+        if df.stream is source.stream
+        else stream_ordered_after(lambda: df.stream, upstreams=(source.stream,))
+    )
+    with ordered as stream:
         return plc.Table(
             [
                 column.copy(stream=stream) if aliases_input else column
@@ -543,7 +552,7 @@ def _evaluate_chunk_chain_sync(
     ordering_metadata: OrderingMetadata | None = None,
 ) -> TableChunk:
     """Evaluate a chain of IR nodes and return an independently spillable chunk."""
-    source = result = chunk_to_frame(
+    handoff_input = result = chunk_to_frame(
         chunk, irs[0].children[0], ordering_metadata=ordering_metadata
     )
     for i, ir in enumerate(irs):
@@ -553,20 +562,25 @@ def _evaluate_chunk_chain_sync(
             result = DataFrame.from_table(
                 result.table, list(schema), list(schema.values()), result.stream
             )
-        previous = result
-        result = evaluate_ir(ir, previous, context=ir_context)
-        if result.stream != previous.stream:
-            if i == len(irs) - 1:
-                source = previous
-                break
-            # Later GPU work on the new stream can outlive this node's input.
-            table = _copy_shared_output_columns(result, previous)
-            if table is not result.table:
-                result = DataFrame.from_table(
-                    table, result.column_names, result.dtypes, result.stream
-                )
+        node_input = result
+        result = evaluate_ir(ir, node_input, context=ir_context)
+        if result.stream == node_input.stream:
+            continue
+        if i == len(irs) - 1:
+            # The final handoff can detach buffers from the old stream directly.
+            handoff_input = node_input
+            continue
+        # Later GPU work on the new stream can outlive this node's input.
+        table = _copy_shared_output_columns(result, node_input)
+        if table is not result.table:
+            result = DataFrame.from_table(
+                table, result.column_names, result.dtypes, result.stream
+            )
+        del table
 
-    output = _copy_shared_output_columns(result, source)
+    # Drop buffers the last node discarded before allocating the output chunk.
+    del node_input
+    output = _copy_shared_output_columns(result, handoff_input)
     return TableChunk.from_pylibcudf_table(
         output, result.stream, exclusive_view=True, br=br
     )

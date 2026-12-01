@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import asyncio
 from types import SimpleNamespace
 
 import pytest
@@ -13,6 +14,7 @@ import pylibcudf as plc
 from cudf_streaming.table_chunk import TableChunk
 
 from cudf_polars.containers import DataFrame, DataType
+from cudf_polars.dsl.ir import IRExecutionContext
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph import utils
 
@@ -25,7 +27,9 @@ from cudf_polars.streaming.actor_graph import utils
 def test_evaluated_chunk_owns_shared_output_columns(
     spmd_engine_factory, monkeypatch, chain_length, stream_change
 ):
-    br = spmd_engine_factory(StreamingOptions()).context.br()
+    engine = spmd_engine_factory(StreamingOptions())
+    context = engine.context
+    br = context.br()
     producer, consumer = (br.stream_pool.get_stream() for _ in range(2))
     table = DataFrame.from_polars(pl.DataFrame({"x": [1, None, 3]}), producer).table
     original_ptr = table.columns()[0].data().ptr
@@ -63,7 +67,10 @@ def test_evaluated_chunk_owns_shared_output_columns(
         result = utils._evaluate_chunk_sync(chunk, ir, None, br)
     else:
         irs = (ir,) + (subsequent_ir,) * (chain_length - 1)
-        result = utils._evaluate_chunk_chain_sync(chunk, irs, None, br)
+        ir_context = IRExecutionContext(py_executor=engine.py_executor)
+        result = asyncio.run(
+            utils.evaluate_chunk(context, chunk, *irs, ir_context=ir_context)
+        )
     del chunk
 
     assert result.is_spillable()

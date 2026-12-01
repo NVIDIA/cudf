@@ -725,15 +725,19 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * `preceding_window[i] >= following_window[i]` the window is empty (matching SQL semantics for
  * frames whose start lies after their end).
  *
+ * Aggregations that refer to the current row (LEAD, LAG, and ROW_NUMBER) are only defined when
+ * there is exactly one window per input row, i.e. `preceding_window.size() == input.size()`.
+ *
  * @throws cudf::logic_error if window column type is not INT32
+ * @throws cudf::logic_error if `preceding_window` and `following_window` have different sizes
+ * @throws cudf::logic_error if `agg` is LEAD, LAG, or ROW_NUMBER and
+ * `preceding_window.size() != input.size()`
  *
  * @param[in] input The input column
- * @param[in] preceding_window A non-nullable column of INT32 window sizes in the forward direction.
- *                             `preceding_window[i]` specifies preceding window offset for
- *                             element `i`.
- * @param[in] following_window A non-nullable column of INT32 window sizes in the backward
- *                             direction. `following_window[i]` specifies following window offset
- *                             for element `i`.
+ * @param[in] preceding_window A non-nullable column of INT32 absolute row indices.
+ *                             `preceding_window[i]` is the (inclusive) start of window `i`.
+ * @param[in] following_window A non-nullable column of INT32 absolute row indices.
+ *                             `following_window[i]` is the (exclusive) end of window `i`.
  * @param[in] min_periods Minimum number of valid (non-null) observations in window required to
  *                        produce a valid result. If the number of valid observations is less than
  *                        `min_periods`, the result for element `i` is null, except when
@@ -745,7 +749,8 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  * @param[in] mr Device memory resource used to allocate the returned column's device memory
  *
- * @returns   A nullable output column containing the rolling window results
+ * @returns   A nullable output column with `preceding_window.size()` rows containing the rolling
+ *            window results
  */
 std::unique_ptr<column> rolling_window(
   column_view const& input,

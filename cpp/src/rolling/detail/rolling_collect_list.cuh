@@ -18,6 +18,7 @@
 
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/iterator>
 #include <cuda/stream>
 #include <thrust/transform.h>
 
@@ -35,8 +36,8 @@ namespace detail {
  * is set to `0` (since the result is `null`).
  */
 template <typename PrecedingIter, typename FollowingIter>
-std::unique_ptr<column> create_collect_offsets(size_type input_size,
-                                               PrecedingIter preceding_begin,
+std::unique_ptr<column> create_collect_offsets(PrecedingIter preceding_begin,
+                                               PrecedingIter preceding_end,
                                                FollowingIter following_begin,
                                                size_type min_periods,
                                                cuda::stream_ref stream,
@@ -44,27 +45,29 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
 {
   // Materialize offsets column.
   auto static constexpr size_data_type = data_type{type_to_id<size_type>()};
-  auto sizes                           = make_fixed_width_column(size_data_type,
-                                       input_size,
+  auto const num_windows =
+    static_cast<size_type>(cuda::std::distance(preceding_begin, preceding_end));
+  auto sizes         = make_fixed_width_column(size_data_type,
+                                       num_windows,
                                        mask_state::UNALLOCATED,
                                        stream,
                                        cudf::get_current_device_resource_ref());
-  auto mutable_sizes                   = sizes->mutable_view();
+  auto mutable_sizes = sizes->mutable_view();
 
-  // Consider the following preceding/following values:
-  //    preceding = [1,2,2,2,2]
-  //    following = [1,1,1,1,0]
-  // The sum of the vectors should yield the window sizes:
-  //  prec + foll = [2,3,3,3,2]
+  // Consider the following absolute window bounds:
+  //    preceding = [0,0,1,2,3]
+  //    following = [2,3,4,5,5]
+  // The difference yields the window sizes:
+  //  foll - prec = [2,3,3,3,2]
   //
   // If min_periods=2, all rows have at least `min_periods` observations.
   // But if min_periods=3, rows at indices 0 and 4 have too few observations, and must return
   // null. The sizes at these positions must be 0, i.e.
-  //  prec + foll = [0,3,3,3,0]
+  //        sizes = [0,3,3,3,0]
   thrust::transform(
     rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
     preceding_begin,
-    preceding_begin + input_size,
+    preceding_end,
     following_begin,
     mutable_sizes.begin<size_type>(),
     cuda::proclaim_return_type<size_type>(
@@ -85,8 +88,8 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
  *
  *  If
  *         input col == [A,B,C,D,E]
- *    and  preceding == [1,2,2,2,2],
- *    and  following == [1,1,1,1,0],
+ *    and  preceding == [0,0,1,2,3],
+ *    and  following == [2,3,4,5,5],
  *  then,
  *        collect result       == [ [A,B], [A,B,C], [B,C,D], [C,D,E], [D,E] ]
  *   i.e. result offset column == [0,2,5,8,11,13],
@@ -155,6 +158,7 @@ template <typename PrecedingIter, typename FollowingIter>
 std::unique_ptr<column> rolling_collect_list(column_view const& input,
                                              column_view const& default_outputs,
                                              PrecedingIter preceding_begin,
+                                             PrecedingIter preceding_end,
                                              FollowingIter following_begin,
                                              size_type min_periods,
                                              null_policy null_handling,
@@ -164,11 +168,12 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
   CUDF_EXPECTS(default_outputs.is_empty(),
                "COLLECT_LIST window function does not support default values.");
 
-  if (input.is_empty()) return empty_like(input);
+  auto const num_windows =
+    static_cast<size_type>(cuda::std::distance(preceding_begin, preceding_end));
 
   // Materialize collect list's offsets.
-  auto offsets =
-    create_collect_offsets(input.size(), preceding_begin, following_begin, min_periods, stream, mr);
+  auto offsets = create_collect_offsets(
+    preceding_begin, preceding_end, following_begin, min_periods, stream, mr);
 
   // Map each element of the collect() result's child column
   // to the index where it appears in the input.
@@ -202,14 +207,14 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
 
   auto [null_mask, null_count] = valid_if(
     cuda::counting_iterator<size_type>{0},
-    cuda::counting_iterator<size_type>{input.size()},
+    cuda::counting_iterator<size_type>{num_windows},
     [preceding_begin, following_begin, min_periods] __device__(auto i) {
       return rolling::window_size(preceding_begin[i], following_begin[i]) >= min_periods;
     },
     stream,
     mr);
 
-  return make_lists_column(input.size(),
+  return make_lists_column(num_windows,
                            std::move(offsets),
                            std::move(gather_output->release()[0]),
                            null_count,

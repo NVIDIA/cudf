@@ -230,7 +230,10 @@ cpdef Column rolling_window(
     Returns
     -------
     Column
-        The result of the rolling window operation.
+        The result of the rolling window operation. If the windows are given
+        as columns, the result has one row per window, which need not match
+        the number of rows in ``source``; LEAD, LAG and ROW_NUMBER require
+        exactly one window per row of ``source``.
     """
     cdef unique_ptr[column] result
     # TODO: Consider making all the conversion functions nogil functions that

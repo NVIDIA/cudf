@@ -235,8 +235,10 @@ public class WindowOptions implements AutoCloseable {
     }
 
     /**
-     * Set the extent of the window, one entry per row, as absolute row indices into the input
-     * column. Output row {@code i} aggregates input rows in the half-open interval
+     * Set the extent of each window as absolute row indices into the input column. There is one
+     * output row per window, so the result has {@code precedingCol.getRowCount()} rows, which
+     * need not match the input; LEAD, LAG and ROW_NUMBER require exactly one window per input
+     * row. Output row {@code i} aggregates input rows in the half-open interval
      * {@code [precedingCol[i], followingCol[i])}. It is required that, for all {@code i},
      * {@code 0 <= precedingCol[i] <= input.getRowCount()} and
      * {@code 0 <= followingCol[i] <= input.getRowCount()}; this is not checked and violating it

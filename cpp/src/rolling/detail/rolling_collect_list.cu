@@ -133,9 +133,9 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> purge_null_entries(
                               stream,
                               mrs.as_temporary());
 
-  // Recalculate offsets after null entries are purged.
+  // Recalculate offsets after null entries are purged, one size per output (window) row.
   auto new_sizes = make_fixed_width_column(data_type{type_to_id<size_type>()},
-                                           input.size(),
+                                           offsets.size() - 1,
                                            mask_state::UNALLOCATED,
                                            stream,
                                            cudf::get_current_device_resource_ref());

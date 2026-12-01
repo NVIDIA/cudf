@@ -671,6 +671,8 @@ TEST_F(StringsDatetimeTest, FromTimestampYearOutOfRange)
   auto const h = cudf::test::to_host<std::string>(*results).first;
   for (auto const& str : h) {
     EXPECT_EQ(str.size(), 9);
+    EXPECT_EQ(str[4], ' ');
+    EXPECT_EQ(str.find('-'), std::string::npos);
   }
 }
 

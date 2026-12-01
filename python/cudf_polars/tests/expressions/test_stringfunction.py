@@ -525,6 +525,19 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
             pl.exceptions.InvalidOperationError,
         ),
         (["foo", "2024-01-01junk"], False, pl.exceptions.ComputeError),
+        (["2024-01-01T12:00:00Z"], False, pl.exceptions.ComputeError),
+        (["2024-01-01 12:00:00+01:00", None], False, pl.exceptions.ComputeError),
+        (["foo", "2024-01-01T12:00:00Z"], False, pl.exceptions.ComputeError),
+        (
+            ["foo", "2024-01-01T12:00:00Z", "2024-01-01"],
+            False,
+            pl.exceptions.ComputeError,
+        ),
+        (
+            ["foo", "2024-01-01", "2024-01-01T12:00:00Z"],
+            False,
+            pl.exceptions.InvalidOperationError,
+        ),
         (["foo", "2024-01-01"], True, pl.exceptions.InvalidOperationError),
         (["foo", "2024-01-01 12:00:00"], True, pl.exceptions.ComputeError),
     ],
@@ -537,13 +550,19 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
         "later_value_has_twelve_fraction_digits",
         "first_value_has_twelve_fraction_digits",
         "later_value_has_extra_text",
+        "first_value_has_time_zone",
+        "first_value_has_offset",
+        "later_value_has_time_zone",
+        "time_zone_before_later_format",
+        "later_format_before_time_zone",
         "to_date_later_value_sets_format",
         "to_date_later_value_has_time",
     ],
 )
 def test_strptime_infer_error_type(engine: pl.GPUEngine, values, to_date, error):
-    # polars raises ComputeError when no value can set the format, and
-    # InvalidOperationError when a later value sets it.
+    # polars raises ComputeError when no value can set the format, or when the
+    # first value that can has a time zone. It raises InvalidOperationError
+    # when a later value sets the format.
     s = pl.col("a").str
     expr = s.to_date(cache=False) if to_date else s.to_datetime(cache=False)
     q = pl.LazyFrame({"a": values}).select(expr)

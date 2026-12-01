@@ -1163,16 +1163,26 @@ class StringFunction(Expr):
                     # parse, so a later value can set the format. Then the
                     # first value fails the strict check. If no value can set
                     # the format, polars raises ComputeError instead.
-                    if _any_value_infers_format(
-                        valid, date_only=date_only, stream=df.stream
+                    first_naive = _first_value_inferring_format(
+                        valid, date_only=date_only, time_zone=False, stream=df.stream
+                    )
+                    first_tz = _first_value_inferring_format(
+                        valid, date_only=date_only, time_zone=True, stream=df.stream
+                    )
+                    if first_naive is not None and (
+                        first_tz is None or first_naive < first_tz
                     ):
                         raise InvalidOperationError(
                             "Unable to infer datetime format from data"
                         )
+                    if first_tz is not None:
+                        raise ComputeError(_STRPTIME_TIME_ZONE_IN_DATA)
                     raise ComputeError(
                         "could not find an appropriate format to parse dates, "
                         "please define a format"
                     )
+                if "%z" in format:
+                    raise ComputeError(_STRPTIME_TIME_ZONE_IN_DATA)
                 has_fraction = format.endswith(".%f")
                 if has_fraction:
                     # libcudf reads only 6 digits for %f. %9f reads up to 9
@@ -1315,6 +1325,13 @@ class StringFunction(Expr):
         )  # pragma: no cover; handled by init raising
 
 
+# polars raises this when it infers a format with a UTC offset, but the
+# dtype has no time zone.
+_STRPTIME_TIME_ZONE_IN_DATA = (
+    "`strptime` / `to_datetime` was called with no format and no time zone, "
+    "but a time zone is part of the data"
+)
+
 _INFER_FORMATS: dict[str, list[str]] = {
     "DATETIME_DMY": [
         "%d-%m-%Y",
@@ -1365,14 +1382,19 @@ def _format_regex(fmt: str) -> str:
     )
 
 
-def _any_value_infers_format(
-    column: plc.Column, *, date_only: bool, stream: Stream
-) -> bool:
-    """Return whether any value in column parses with a format from _INFER_FORMATS."""
+def _first_value_inferring_format(
+    column: plc.Column, *, date_only: bool, time_zone: bool, stream: Stream
+) -> int | None:
+    """
+    Return the index of the first value that parses with a format from _INFER_FORMATS.
+
+    Only formats with a UTC offset are checked if time_zone is True, and only
+    formats without one otherwise. Return None if no value parses.
+    """
     any_match: plc.Column | None = None
     for formats in _INFER_FORMATS.values():
         for fmt in formats:
-            if date_only and "%H" in fmt:
+            if (date_only and "%H" in fmt) or (("%z" in fmt) != time_zone):
                 continue
             # is_timestamp ignores characters after the format, so the regex
             # checks that the value has no extra text.
@@ -1402,16 +1424,23 @@ def _any_value_infers_format(
                     stream=stream,
                 )
             )
-    assert any_match is not None
-    # Reduce once, so only one result is copied to the host.
-    return bool(
-        plc.reduce.reduce(
-            any_match,
-            plc.aggregation.any(),
-            plc.DataType(plc.TypeId.BOOL8),
-            stream=stream,
-        ).to_py(stream=stream)
+    if any_match is None:
+        # date_only with time_zone leaves no formats to check.
+        return None
+    size_type = plc.DataType(plc.TypeId.INT32)
+    indices = plc.filling.sequence(
+        column.size(),
+        plc.Scalar.from_py(0, size_type, stream=stream),
+        plc.Scalar.from_py(1, size_type, stream=stream),
+        stream=stream,
     )
+    (matching,) = plc.stream_compaction.apply_retention_mask(
+        plc.Table([indices]), any_match, stream=stream
+    ).columns()
+    # Reduce on the GPU, so only one value is copied to the host.
+    return plc.reduce.reduce(
+        matching, plc.aggregation.min(), size_type, stream=stream
+    ).to_py(stream=stream)
 
 
 def _infer_datetime_format(val: str, *, date_only: bool) -> str | None:

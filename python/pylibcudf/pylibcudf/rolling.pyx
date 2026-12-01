@@ -210,11 +210,13 @@ cpdef Column rolling_window(
     source : Column
         The column to perform the rolling window operation on.
     preceding_window : Union[Column, size_type]
-        The column containing the preceding window sizes or a scalar value
-        indicating the sizes of all windows.
+        Either a column of absolute row indices giving the (inclusive) start
+        of each row's window, or a scalar giving the number of rows preceding
+        and including each row in its window.
     following_window : Union[Column, size_type]
-        The column containing the following window sizes or a scalar value
-        indicating the sizes of all windows.
+        Either a column of absolute row indices giving the (exclusive) end of
+        each row's window, or a scalar giving the number of rows following
+        each row in its window.
     min_periods : int
         The minimum number of periods to include in the result.
     agg : Aggregation
@@ -319,8 +321,9 @@ cpdef tuple[Column, Column] make_range_windows(
     Returns
     -------
     tuple[Column, Column]
-        A tuple of preceding and following columns that define the window bounds
-        for each row suitable for passing to `rolling_window`.
+        A tuple of preceding and following columns giving each row's window as
+        absolute row indices ``[preceding[i], following[i])``, suitable for
+        passing to `rolling_window`.
     """
     cdef pair[unique_ptr[column], unique_ptr[column]] result
 

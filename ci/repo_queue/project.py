@@ -154,10 +154,11 @@ def plan_setup(state, schema, readme):
     for spec in schema["fields"]:
         if not field_matches(spec, fields.get(spec["name"])):
             changes.append({"kind": "field", "name": spec["name"]})
-    visible = [
-        fields.get(name, {}).get("id") for name in schema["visible_fields"]
-    ]
     for spec in schema["views"]:
+        visible = [
+            fields.get(name, {}).get("id")
+            for name in spec.get("visible_fields", schema["visible_fields"])
+        ]
         if not view_matches(spec, view_for(spec, state["views"]), visible):
             changes.append({"kind": "view", "name": spec["name"]})
     return changes
@@ -213,8 +214,11 @@ def apply_setup(github, project, state, schema, readme):
             {"input": value},
         )
         fields[spec["name"]] = response[mutation]["projectV2Field"]
-    visible = [fields[name]["id"] for name in schema["visible_fields"]]
     for spec in schema["views"]:
+        visible = [
+            fields[name]["id"]
+            for name in spec.get("visible_fields", schema["visible_fields"])
+        ]
         view = view_for(spec, state["views"])
         if view_matches(spec, view, visible):
             continue

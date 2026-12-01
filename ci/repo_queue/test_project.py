@@ -42,15 +42,23 @@ def configured_state():
                 ],
             }
         )
+    fields.extend(
+        {"id": name, "name": name}
+        for name in ("Reviewers", "Labels", "Milestone", "Updated")
+    )
     by_name = {field["name"]: field for field in fields}
-    visible = [by_name[name]["id"] for name in SCHEMA["visible_fields"]]
     views = [
         {
             **spec,
             "id": spec["name"],
             "configuration": {
                 "visibleFields": {
-                    "nodes": [{"id": value} for value in visible],
+                    "nodes": [
+                        {"id": by_name[name]["id"]}
+                        for name in spec.get(
+                            "visible_fields", SCHEMA["visible_fields"]
+                        )
+                    ],
                     "pageInfo": {"hasNextPage": False},
                 }
             },
@@ -153,7 +161,9 @@ class ProjectTests(unittest.TestCase):
         self.assertIn({"kind": "view", "name": "Action board"}, changes)
 
     def test_adopt_only_an_unfiltered_default_view(self):
-        spec = SCHEMA["views"][0]
+        spec = next(
+            spec for spec in SCHEMA["views"] if spec.get("adopt_default")
+        )
         default = {"name": "View 1", "filter": ""}
         self.assertIs(view_for(spec, [default]), default)
         default["filter"] = "assignee:someone"

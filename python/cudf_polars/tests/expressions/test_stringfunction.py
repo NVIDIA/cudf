@@ -683,6 +683,7 @@ def test_strptime_infer_error_type(engine: pl.GPUEngine, values, to_date, error)
         (["2024-01-01 03:30 PM", "2024-01-01 03:30 PMx"], "%Y-%m-%d %I:%M %p"),
         (["2024-01-01", "2024-01-01\n"], "%Y-%m-%d"),
         (["2024-01-01", "2024-01-1\uff12"], "%Y-%m-%d"),
+        (["2024-01-01 00:00:00", "2024-01-01 "], "%Y-%m-%d %H:%M:%S"),
     ],
     ids=[
         "letters",
@@ -692,6 +693,7 @@ def test_strptime_infer_error_type(engine: pl.GPUEngine, values, to_date, error)
         "after_meridiem",
         "newline",
         "fullwidth_digit",
+        "missing_time",
     ],
 )
 @pytest.mark.parametrize("strict", [True, False])

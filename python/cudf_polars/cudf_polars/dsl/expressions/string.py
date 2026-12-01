@@ -1412,13 +1412,7 @@ def _parse_with_format(
             f"%{part}" if i % 2 else part.translate(_ASCII_UPPER)
             for i, part in enumerate(parts)
         )
-    matches = plc.binaryop.binary_operation(
-        plc.strings.convert.convert_datetime.is_timestamp(column, fmt, stream=stream),
-        matches_layout,
-        plc.binaryop.BinaryOperator.LOGICAL_AND,
-        plc.DataType(plc.TypeId.BOOL8),
-        stream=stream,
-    )
+    matches = _is_timestamp_in_layout(column, matches_layout, fmt, stream=stream)
     # to_timestamps expects values that match the format. It can read past
     # the end of a short value, such as "%p" on a value that ends in "P".
     # So every other value is null before it is parsed.
@@ -1430,6 +1424,37 @@ def _parse_with_format(
     )
     return matches, plc.strings.convert.convert_datetime.to_timestamps(
         column, dtype, fmt, stream=stream
+    )
+
+
+def _is_timestamp_in_layout(
+    column: plc.Column, layout: plc.Column, fmt: str, *, stream: Stream
+) -> plc.Column:
+    """
+    Return a boolean column that is True where a value is a timestamp in fmt.
+
+    layout says which values match the layout of fmt, from _format_regex.
+    Only those values are passed to is_timestamp. The others are False, and
+    null values stay null.
+    """
+    # is_timestamp can read past the end of a value that is shorter than
+    # fmt. With "%Y-%m-%d %H:%M:%S" on "2024-01-01 ", it reads a byte after
+    # the value for %H. A value that matches the layout has every field of
+    # fmt, so the other values are null before is_timestamp runs.
+    masked = plc.copying.copy_if_else(
+        column,
+        plc.Scalar.from_py(None, column.type(), stream=stream),
+        layout,
+        stream=stream,
+    )
+    # Where layout is False, the result is False, not the null that
+    # is_timestamp returns for the masked value. A strict check reduces with
+    # all(), which skips nulls.
+    return plc.copying.copy_if_else(
+        plc.strings.convert.convert_datetime.is_timestamp(masked, fmt, stream=stream),
+        layout,
+        layout,
+        stream=stream,
     )
 
 
@@ -1503,12 +1528,8 @@ def _first_value_inferring_format(
                 )
             # is_timestamp ignores characters after the format, so the regex
             # checks that the value has no extra text.
-            matches = plc.binaryop.binary_operation(
-                plc.strings.convert.convert_datetime.is_timestamp(
-                    candidate,
-                    fmt.removesuffix("%z").replace("%f", "%9f"),
-                    stream=stream,
-                ),
+            matches = _is_timestamp_in_layout(
+                candidate,
                 plc.strings.contains.contains_re(
                     column,
                     plc.strings.regex_program.RegexProgram.create(
@@ -1516,8 +1537,7 @@ def _first_value_inferring_format(
                     ),
                     stream=stream,
                 ),
-                plc.binaryop.BinaryOperator.LOGICAL_AND,
-                plc.DataType(plc.TypeId.BOOL8),
+                fmt.removesuffix("%z").replace("%f", "%9f"),
                 stream=stream,
             )
             any_match = (

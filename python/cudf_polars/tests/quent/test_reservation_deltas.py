@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import uuid
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 from rapidsmpf.memory.buffer import MemoryType
@@ -16,6 +17,9 @@ from rapidsmpf.memory.reservation_events import (
 from cudf_polars.quent._context import ReservationContextRegistry
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.quent._reservation_sites import ReservationSite
+
+if TYPE_CHECKING:
+    import pytest
 
 
 def _batch(
@@ -68,16 +72,18 @@ def test_ingests_checked_aggregate_balances_including_zero() -> None:
     handle.released_at.assert_called_once()
 
 
-def test_unattributed_context_is_valid() -> None:
+def test_unattributed_context_is_valid(caplog: pytest.LogCaptureFixture) -> None:
     ingestor, _, handle, _ = _ingestor()
     ingestor.ingest(_batch((100, ReservationContext(), 1)))
     handle.created_at.assert_called_once_with(
         100, worker=uuid.UUID(int=1), actor=None, site=None
     )
-    assert ingestor.diagnostics() == []
+    assert caplog.records == []
 
 
-def test_diagnostics_are_nonfatal_and_preserve_checked_balance() -> None:
+def test_warnings_are_nonfatal_and_preserve_checked_balance(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
     ingestor, registry, handle, _ = _ingestor()
     token = registry.token(uuid.uuid4(), ReservationSite.EVALUATE_MAIN)
     unknown = ReservationContextCreator().create()
@@ -92,11 +98,9 @@ def test_diagnostics_are_nonfatal_and_preserve_checked_balance() -> None:
 
     ingestor.ingest(batch)
 
-    diagnostics = "; ".join(ingestor.diagnostics())
-    assert "3 dropped reservation telemetry event" in diagnostics
-    assert "unknown reservation context token" in diagnostics
-    assert "underflow" in diagnostics
-    assert "overflow" in diagnostics
+    assert "Unknown reservation context token" in caplog.text
+    assert "underflow" in caplog.text
+    assert "overflow" in caplog.text
     assert ingestor.dropped_event_count == 3
     assert handle.held_at.call_count == 2
 
@@ -108,7 +112,6 @@ def test_accumulates_dropped_events_across_batches() -> None:
     ingestor.ingest(_batch(dropped_event_count=5))
 
     assert ingestor.dropped_event_count == 8
-    assert "8 dropped reservation telemetry event(s)" in ingestor.diagnostics()
 
 
 def test_completed_actor_releases_at_zero_and_prunes_registry() -> None:
@@ -163,11 +166,15 @@ def test_runtime_recreation_does_not_reuse_occupancy_identifier() -> None:
     assert identifiers[0] != identifiers[1]
 
 
-def test_diagnostics_are_bounded_by_category() -> None:
+def test_repeated_warnings_are_logged(caplog: pytest.LogCaptureFixture) -> None:
     ingestor, _, _, _ = _ingestor()
     creator = ReservationContextCreator()
     ingestor.ingest(_batch(*((index, creator.create(), 1) for index in range(100))))
 
-    diagnostics = ingestor.diagnostics()
-    assert len(diagnostics) == 1
-    assert "100 occurrences" in diagnostics[0]
+    assert (
+        sum(
+            record.message.startswith("Unknown reservation context token")
+            for record in caplog.records
+        )
+        == 100
+    )

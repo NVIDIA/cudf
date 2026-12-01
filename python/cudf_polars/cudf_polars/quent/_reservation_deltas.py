@@ -6,6 +6,7 @@
 from __future__ import annotations
 
 import dataclasses
+import logging
 import uuid
 from typing import TYPE_CHECKING
 
@@ -23,6 +24,8 @@ if TYPE_CHECKING:
 
 _MEMORY_TYPES = {int(member): member.name.lower() for member in MemoryType}
 _U64_MAX = 2**64 - 1
+
+logger = logging.getLogger(__name__)
 
 
 @dataclasses.dataclass
@@ -44,6 +47,10 @@ class ReservationTotal:
     @property
     def key(self) -> tuple[ReservationContext, int]:
         return (self.token, self.memory_type)
+
+    @property
+    def memory_payload(self) -> quent_bindings.ReservableMemoryUsageRefDict:
+        return {"target": self.memory_id, "data": {"bytes": self.total}}
 
 
 class ReservationDeltaIngestor:
@@ -69,13 +76,12 @@ class ReservationDeltaIngestor:
             tuple[ReservationContext, int],
             quent_bindings.ReservationOccupancyDynamicFsmHandle,
         ] = {}
+
+        # TODO: Work to remove this _completed_tokens state.
+        # It's around in case reservations events for an actor arrive "late", after
+        # the Actor has already completed.
         self._completed_tokens: set[ReservationContext] = set()
         self._dropped_event_count = 0
-        self._diagnostics: dict[str, tuple[int, str]] = {}
-
-    def _diagnose(self, category: str, message: str) -> None:
-        count, _ = self._diagnostics.get(category, (0, message))
-        self._diagnostics[category] = (count + 1, message)
 
     def ingest(self, batch: ReservationEventBatch) -> None:
         """Ingest a batch; malformed telemetry remains non-fatal."""
@@ -88,26 +94,19 @@ class ReservationDeltaIngestor:
                     event.memory_type,
                     event.byte_delta,
                 )
-            except Exception as error:
-                self._diagnose(
-                    "discarded-delta", f"discarded reservation delta {index}: {error}"
-                )
+            except Exception:
+                logger.exception("Error ingesting reservation delta %d", index)
 
     def _validate(
         self, token: ReservationContext, memory_type: int, delta: int
     ) -> ReservationTotal | None:
         attribution = self._registry.resolve(token)
         if attribution is None:
-            self._diagnose(
-                "unknown-context", f"unknown reservation context token {token}"
-            )
+            logger.warning("Unknown reservation context token %s", token)
             return None
         memory_id = self._memory_ids.get(memory_type)
         if memory_id is None:
-            self._diagnose(
-                "unknown-memory-type",
-                f"unknown reservation memory type {memory_type}",
-            )
+            logger.warning("Unknown reservation memory type %d", memory_type)
             return None
         key = (token, memory_type)
         previous = self._balances.get(key, 0)
@@ -115,19 +114,21 @@ class ReservationDeltaIngestor:
         if total < 0:
             # Preserve the last valid balance; applying a malformed delta would
             # make every subsequent aggregate transition unreliable.
-            self._diagnose(
-                "underflow",
-                f"reservation occupancy underflow for token {token}, "
-                f"memory type {memory_type}: {previous} + {delta}",
+            logger.warning(
+                "Reservation occupancy underflow. token=%s, memory_type=%d, previous=%d delta=%d",
+                token,
+                memory_type,
+                previous,
+                delta,
             )
             return None
         if total > _U64_MAX:
-            # As with underflow, keep the last valid balance rather than resync
-            # to a value that cannot be represented by the telemetry schema.
-            self._diagnose(
-                "overflow",
-                f"reservation occupancy overflow for token {token}, "
-                f"memory type {memory_type}: {previous} + {delta}",
+            logger.warning(
+                "Reservation occupancy overflow. token=%s, memory_type=%d, previous=%d delta=%d",
+                token,
+                memory_type,
+                previous,
+                delta,
             )
             return None
 
@@ -157,10 +158,7 @@ class ReservationDeltaIngestor:
             self._handles[reservation_total.key] = handle
         handle.held_at(
             timestamp,
-            memory={
-                "target": reservation_total.memory_id,
-                "data": {"bytes": reservation_total.total},
-            },
+            memory=reservation_total.memory_payload,
         )
         self._balances[reservation_total.key] = reservation_total.total
         if (
@@ -168,19 +166,6 @@ class ReservationDeltaIngestor:
             and reservation_total.token in self._completed_tokens
         ):
             self._release(reservation_total.key, timestamp)
-
-    def diagnostics(self) -> list[str]:
-        """Return accumulated non-fatal telemetry diagnostics."""
-        diagnostics = [
-            message if count == 1 else f"{message} ({count} occurrences)"
-            for count, message in self._diagnostics.values()
-        ]
-        if self._dropped_event_count:
-            diagnostics.insert(
-                0,
-                f"{self._dropped_event_count} dropped reservation telemetry event(s)",
-            )
-        return diagnostics
 
     @property
     def dropped_event_count(self) -> int:
@@ -211,11 +196,8 @@ class ReservationDeltaIngestor:
         self._balances.pop(key, None)
         try:
             handle.released_at(timestamp)
-        except Exception as error:
-            self._diagnose(
-                "release-failure",
-                f"failed to release reservation occupancy {key}: {error}",
-            )
+        except Exception:
+            logger.exception("Failed to release reservation occupancy %s", key)
         self._forget_if_finished(token)
 
     def _forget_if_finished(self, token: ReservationContext) -> None:
@@ -233,11 +215,8 @@ class ReservationDeltaIngestor:
         for key, handle in list(self._handles.items()):
             try:
                 handle.released_at(timestamp)
-            except Exception as error:
-                self._diagnose(
-                    "release-failure",
-                    f"failed to release reservation occupancy {key}: {error}",
-                )
+            except Exception:
+                logger.exception("failed to release reservation occupancy %s", key)
         self._handles.clear()
         self._balances.clear()
         for token in self._completed_tokens:

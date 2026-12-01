@@ -537,18 +537,6 @@ class QuentWorkerRuntime:
                         "Failed to close reservation delta ingestion",
                         exc_info=True,
                     )
-                try:
-                    diagnostics = ingestor.diagnostics()
-                    if diagnostics:
-                        _logger.warning(
-                            "Reservation event diagnostics: %s",
-                            "; ".join(diagnostics),
-                        )
-                except Exception:
-                    _logger.warning(
-                        "Failed to read reservation event diagnostics",
-                        exc_info=True,
-                    )
 
             finalize_reservation_events()
             self.worker_handle = None

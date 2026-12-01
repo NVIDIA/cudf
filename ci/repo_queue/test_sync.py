@@ -79,6 +79,22 @@ class FakeGitHub:
             return {"user": {"id": "UID:" + variables["login"]}}
         self.mutations.append(query)
         value = variables["input"]
+        if "addProjectV2ItemById(" in query:
+            item_id = str(len(self.items) + 1)
+            self.items[item_id] = {
+                "id": item_id,
+                "isArchived": False,
+                "content": {
+                    "__typename": "PullRequest",
+                    "id": value["contentId"],
+                },
+            }
+            return {"addProjectV2ItemById": {"item": {"id": item_id}}}
+        if "unarchiveProjectV2Item(" in query:
+            self.items[value["itemId"]]["isArchived"] = False
+            return {
+                "unarchiveProjectV2Item": {"item": {"id": value["itemId"]}}
+            }
         if "addProjectV2DraftIssue(" in query:
             item_id = str(len(self.items) + 1)
             self.items[item_id] = {
@@ -153,6 +169,105 @@ class FakeGitHub:
 
 
 class SyncTests(unittest.TestCase):
+    def test_native_inventory_includes_drafts_and_is_idempotent(self):
+        self.github.items["1"] = {
+            "id": "1",
+            "isArchived": True,
+            "content": {"__typename": "PullRequest", "id": "draft"},
+        }
+        saved = {
+            "items": [
+                {
+                    "pull_request": {
+                        "number": 1,
+                        "node_id": "draft",
+                        "state": "open",
+                        "draft": True,
+                    }
+                },
+                {
+                    "pull_request": {
+                        "number": 2,
+                        "node_id": "fresh",
+                        "state": "open",
+                    }
+                },
+                {
+                    "pull_request": {
+                        "number": 3,
+                        "node_id": "closed",
+                        "state": "closed",
+                    }
+                },
+            ]
+        }
+        preview_cards = self.cards(apply=False)
+        preview_cards.reconcile_inventory(saved)
+        self.assertEqual(len(preview_cards.changes), 2)
+        self.assertEqual(self.github.mutations, [])
+        applied = self.cards()
+        applied.reconcile_inventory(saved)
+        verification = self.cards(apply=False)
+        verification.reconcile_inventory(saved)
+        self.assertEqual(verification.changes, [])
+        self.assertEqual(set(verification.pull_requests), {"draft", "fresh"})
+        self.assertEqual(verification.cards, {})
+
+    def test_trial_admits_new_actions_over_multiple_passes(self):
+        saved = snapshot(self.data)
+        plan = preview(saved, POLICY, self.config)
+        first = ProjectCards(
+            self.github, self.config, STATE, True, new_card_limit=1
+        )
+        first.reconcile(plan, saved)
+        self.assertEqual(len(first.cards), 1)
+        self.assertEqual(len(first.deferred_creations), 1)
+        second = ProjectCards(
+            self.github, self.config, STATE, True, new_card_limit=1
+        )
+        second.reconcile(plan, saved)
+        self.assertEqual(len(second.cards), 2)
+        self.assertEqual(second.deferred_creations, set())
+
+    def test_dm_batch_cap_preserves_unsent_work(self):
+        cards, plan = self.sync()
+        newer, oldest = sorted(
+            plan["actions"], key=lambda action: action["key"]
+        )
+        newer["since"] = "2026-11-06T12:00:00Z"
+        oldest["since"] = "2026-11-05T12:00:00Z"
+        plan["actions"] = [newer, oldest]
+        messages = []
+
+        def send(token, message):
+            messages.append(message)
+            return {"channel": "D123", "ts": "1.0"}
+
+        with tempfile.TemporaryDirectory() as directory:
+            sent = send_notifications(
+                cards,
+                plan,
+                ROUTE,
+                "U01PXPJ5741",
+                "secret",
+                {},
+                Path(directory) / "receipts.json",
+                limit=1,
+                post_message=send,
+            )
+        self.assertEqual(sent, [oldest["key"]])
+        self.assertEqual(
+            [message["channel"] for message in messages], ["U01PXPJ5741"]
+        )
+        self.assertEqual(
+            {
+                key
+                for key, record in delivery_history(cards, ROUTE).items()
+                if record
+            },
+            set(sent),
+        )
+
     def test_automatic_dispositions_resume_but_manual_statuses_survive(self):
         for transition in ("draft", "closed", "parked"):
             with self.subTest(transition=transition):

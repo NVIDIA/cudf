@@ -65,6 +65,10 @@ DATE_STRING_COMPARISON = (
     "Polars SQL cannot compare a Date to a string, so the CPU fails too"
 )
 INT_RANGE = "RangeFunction.IntRange is not supported, #25397"
+GROUPED_WINDOW = (
+    "GroupedWindow with non-Col partition-by keys is not supported for "
+    "multiple partitions"
+)
 
 # The DuckDB-dialect SQL queries, run with Polars SQL, that do not yet run on the GPU, with the reason. The
 # tests are strict: fixing one fails its test until the entry is removed.
@@ -72,6 +76,11 @@ EXPECTED_SQL_FAILURES: dict[int, str] = {
     4: DECIMAL_DIVISOR,
     16: DATE_STRING_COMPARISON,
     23: f"{DECIMAL_SCALE}; broadcasting aggregated expressions in groupby, #20565",
+    34: (
+        "The ORDER BY mixes ASC (NULLS LAST) and DESC (NULLS FIRST), and the "
+        "sortedness check takes one NULL placement for all columns"
+    ),
+    36: GROUPED_WINDOW,
     45: "ListFunction.Contains and ListFunction.Length are not supported, #25398",
     47: INT_RANGE,
     51: "fill_null over(...) of a non-pointwise expression other than cum_sum, #23606",
@@ -79,8 +88,10 @@ EXPECTED_SQL_FAILURES: dict[int, str] = {
     57: INT_RANGE,
     58: f"{DECIMAL_DIVISOR}; {DECIMAL_SCALE}",
     66: DECIMAL_DIVISOR,
+    70: GROUPED_WINDOW,
     72: "Adding an integer number of days to a Date is not supported, #25400",
     78: DECIMAL_DIVISOR,
+    86: GROUPED_WINDOW,
     94: DATE_STRING_COMPARISON,
     95: DATE_STRING_COMPARISON,
 }

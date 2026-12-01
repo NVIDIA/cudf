@@ -1562,10 +1562,7 @@ if(CUDF_BUILD_TESTUTIL)
   # cudf::cudftestutil_impl and should instead link to an OBJECT library that contains the compiled
   # test utilities first
   add_library(cudftestutil_objects OBJECT)
-  if(BUILD_SHARED_LIBS AND CUDF_BUILD_TESTS)
-    # The shared test helper reuses these object files.
-    set_target_properties(cudftestutil_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  endif()
+  set_target_properties(cudftestutil_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
   target_link_libraries(
     cudftestutil_objects
     PUBLIC cudf::cudftestutil GTest::gmock GTest::gtest

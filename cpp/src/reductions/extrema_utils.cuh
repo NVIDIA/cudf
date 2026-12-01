@@ -8,6 +8,7 @@
 #include "nested_types_extrema_utils.cuh"
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/dictionary/detail/iterator.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
@@ -71,12 +72,28 @@ struct arithmetic_extremum_less {
     }
   }
 
+  // Elements from `make_pair_iterator`
+  template <typename T>
+  __device__ bool operator()(cudf::detail::value_and_validity<T> const& lhs,
+                             cudf::detail::value_and_validity<T> const& rhs) const
+  {
+    return compare(lhs.value, lhs.is_valid, rhs.value, rhs.is_valid);
+  }
+
+  // Elements from `make_dictionary_pair_iterator`
   template <typename T>
   __device__ bool operator()(cuda::std::pair<T, bool> const& lhs,
                              cuda::std::pair<T, bool> const& rhs) const
   {
-    if (lhs.second && rhs.second) { return (*this)(lhs.first, rhs.first); }
-    return K == aggregation::ARGMIN ? (lhs.second && !rhs.second) : (!lhs.second && rhs.second);
+    return compare(lhs.first, lhs.second, rhs.first, rhs.second);
+  }
+
+ private:
+  template <typename T>
+  __device__ bool compare(T const& lhs, bool lhs_valid, T const& rhs, bool rhs_valid) const
+  {
+    if (lhs_valid && rhs_valid) { return (*this)(lhs, rhs); }
+    return K == aggregation::ARGMIN ? (lhs_valid && !rhs_valid) : (!lhs_valid && rhs_valid);
   }
 };
 
@@ -99,6 +116,13 @@ struct totally_ordered_argmin_key_fn {
     return cudf::detail::ordered_bits(value);
   }
 
+  // Elements from `pair_begin`
+  __device__ key_type operator()(cudf::detail::value_and_validity<T> const& p) const
+  {
+    return (*this)(p.value, p.is_valid);
+  }
+
+  // Elements from `make_dictionary_pair_iterator`
   __device__ key_type operator()(cuda::std::pair<T, bool> const& p) const
   {
     return (*this)(p.first, p.second);

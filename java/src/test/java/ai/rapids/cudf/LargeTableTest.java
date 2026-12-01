@@ -6,7 +6,7 @@ package ai.rapids.cudf;
 
 import org.junit.jupiter.api.Test;
 
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static ai.rapids.cudf.AssertUtils.assertThrowsWithMessageMatching;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -40,7 +40,9 @@ public class LargeTableTest extends CudfTestBase {
     // in the child column. This should cause an overflow exception.
     boolean [] arrBools = new boolean[arraySize];
     for (char i = 0; i < arraySize; ++i) { arrBools[i] = false; }
-    assertThatThrownBy(() -> {
+    assertThrowsWithMessageMatching(CudfColumnSizeOverflowException.class,
+        "CUDF failure at: \\S+:\\d+: Size of output exceeds the column size limit",
+        () -> {
         try (Scalar strScalar = Scalar.fromString(str);
              ColumnVector arrRow = ColumnVector.fromBooleans(arrBools);
              Scalar arrScalar = Scalar.listFromColumnView(arrRow);
@@ -50,8 +52,6 @@ public class LargeTableTest extends CudfTestBase {
              Table outputTable = inputTable.explode(1)) {
           assertEquals(outputTable.getColumns()[0].getRowCount(), numRows * arraySize);
           fail("Exploding this large table should have caused a CudfColumnSizeOverflowException.");
-        }})
-        .isInstanceOf(CudfColumnSizeOverflowException.class)
-        .hasMessageMatching("CUDF failure at: \\S+:\\d+: Size of output exceeds the column size limit");
+        }});
   }
 }

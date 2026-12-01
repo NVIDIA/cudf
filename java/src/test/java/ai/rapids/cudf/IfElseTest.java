@@ -15,7 +15,7 @@ import org.junit.jupiter.params.provider.MethodSource;
 import java.util.stream.Stream;
 
 import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
-import static org.assertj.core.api.Assertions.assertThatThrownBy;
+import static ai.rapids.cudf.AssertUtils.assertThrowsWithMessageMatching;
 
 public class IfElseTest extends CudfTestBase {
   private static Stream<Arguments> createBooleanVVParams() {
@@ -1137,9 +1137,9 @@ public class IfElseTest extends CudfTestBase {
     try (ColumnVector pred = ColumnVector.fromBoxedBooleans(true, false, false, true);
          ColumnVector trueVec = ColumnVector.fromBoxedInts(1, 2, 3, 4);
          ColumnVector falseVec = ColumnVector.fromBoxedLongs(5L, 6L, 7L, 8L)) {
-      assertThatThrownBy(() -> pred.ifElse(trueVec, falseVec))
-          .isInstanceOf(CudfException.class)
-          .hasMessageMatching("CUDF failure at: \\S+:\\d+: Both inputs must be of the same type");
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Both inputs must be of the same type",
+          () -> pred.ifElse(trueVec, falseVec));
     }
   }
 
@@ -1148,9 +1148,9 @@ public class IfElseTest extends CudfTestBase {
     try (ColumnVector pred = ColumnVector.fromBoxedBooleans(true, false, false, true);
          ColumnVector trueVec = ColumnVector.fromBoxedLongs(1L, 2L, 3L, 4L);
          Scalar falseScalar = Scalar.fromString("hey")) {
-      assertThatThrownBy(() -> pred.ifElse(trueVec, falseScalar))
-          .isInstanceOf(CudfException.class)
-          .hasMessageMatching("CUDF failure at: \\S+:\\d+: Both inputs must be of the same type");
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Both inputs must be of the same type",
+          () -> pred.ifElse(trueVec, falseScalar));
     }
   }
 
@@ -1159,9 +1159,9 @@ public class IfElseTest extends CudfTestBase {
     try (ColumnVector pred = ColumnVector.fromBoxedBooleans(true, false, false, true);
          Scalar trueScalar = Scalar.fromByte((byte) 1);
          ColumnVector falseVec = ColumnVector.fromBoxedInts(0, 2, 4, 6)) {
-      assertThatThrownBy(() -> pred.ifElse(trueScalar, falseVec))
-          .isInstanceOf(CudfException.class)
-          .hasMessageMatching("CUDF failure at: \\S+:\\d+: Both inputs must be of the same type");
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Both inputs must be of the same type",
+          () -> pred.ifElse(trueScalar, falseVec));
     }
   }
 
@@ -1170,9 +1170,9 @@ public class IfElseTest extends CudfTestBase {
     try (ColumnVector pred = ColumnVector.fromBoxedBooleans(true, false, false, true);
          Scalar trueScalar = Scalar.fromByte((byte) 1);
          Scalar falseScalar = Scalar.fromString("hey")) {
-      assertThatThrownBy(() -> pred.ifElse(trueScalar, falseScalar))
-          .isInstanceOf(CudfException.class)
-          .hasMessageMatching("CUDF failure at: \\S+:\\d+: Both inputs must be of the same type");
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Both inputs must be of the same type",
+          () -> pred.ifElse(trueScalar, falseScalar));
     }
   }
 }

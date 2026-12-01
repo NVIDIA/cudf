@@ -27,7 +27,7 @@ The library-owned kernel TU declares the device-function entry point it calls. U
        UserIR --> Link
 
 The following example supports three non-nullable, fixed-width arithmetic inputs and one output.
-The example UDF uses three ``FLOAT64`` inputs and a ``FLOAT64`` output. It follows the :doc:`device UDF ABI <udf_abi>`
+The example UDF uses three ``FLOAT64`` inputs and a ``FLOAT64`` output. It follows the :doc:`device UDF ABI <udf_abi>`.
 
 .. _jit-authoring-kernel:
 

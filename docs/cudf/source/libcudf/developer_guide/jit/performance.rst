@@ -7,11 +7,11 @@ When to Use JIT
 1. Dynamic Expressions
 ~~~~~~~~~~~~~~~~~~~~~~
 
-Kernels generated from dynamic expressions, such as SQL expressions and UDFs, can benefit from JIT compilation when those expressions are not known at compile time. JIT compilation can specialize the kernel for the specific expression and input types, potentially improving performance. This benefit is especially important for expressions that run repeatedly because the compilation overhead can be amortized across many executions.
+Kernels generated from dynamic expressions, such as SQL expressions and UDFs, can benefit from Just-In-Time (JIT) compilation when those expressions are not known at compile time. JIT compilation can specialize the kernel for the specific expression and input types, potentially improving performance. This benefit is especially important for expressions that run repeatedly because the compilation overhead can be amortized across many executions.
 
-The JIT compiler can optimize for the arithmetic intensity and memory access patterns of each expression. Static expressions known at compile time benefit most from standard AOT kernel compilation.
+The JIT compiler can optimize for the arithmetic intensity and memory access patterns of each expression. Static expressions known at compile time benefit most from standard Ahead-of-Time (AOT) kernel compilation.
 
-libcudf also provides a precompiled AST interpreter that evaluates expressions without JIT compilation. Although the interpreter is generally slower than JIT-compiled code, it provides lower cold-start latency for one-time expression evaluation. Its limitations include:
+libcudf also provides a precompiled Abstract Syntax Tree (AST) interpreter that evaluates expressions without JIT compilation. Although the interpreter is generally slower than JIT-compiled code, it provides lower cold-start latency for one-time expression evaluation. Its limitations include:
 
 - The expression types it supports
 - The input types it supports
@@ -142,7 +142,7 @@ This environment variable requests compiler/linker timing output for debugging a
 ``LIBCUDF_JIT_DUMP_TIME_PROFILE:bool``
 ^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^^
 
-This environment variable requests an NVRTC device compilation time trace in Perfetto JSON format. It requires an NVRTC version supporting ``--fdevice-time-trace``. The output is named ``cudf_kernel_${kernel_name}_trace.json`` (for example, ``cudf_kernel_transform_trace.json`` or ``cudf_kernel_filter_join_indices_trace.json``) and is written to the current working directory. Open the file with Chrome's tracing tool or the Perfetto UI. This setting is independent of ``LIBCUDF_JIT_DUMP_TRACE``; both can be enabled together.
+This environment variable requests an NVRTC device compilation time trace in Perfetto JSON format. It requires an NVRTC version supporting ``--fdevice-time-trace`` (CUDA 12.8 or newer). The output is named ``cudf_kernel_${kernel_name}_trace.json`` (for example, ``cudf_kernel_transform_trace.json`` or ``cudf_kernel_filter_join_indices_trace.json``) and is written to the current working directory. Open the file with Chrome's tracing tool or the Perfetto UI. This setting is independent of ``LIBCUDF_JIT_DUMP_TRACE``; both can be enabled together.
 
 Programmatic Cache Controls
 ~~~~~~~~~~~~~~~~~~~~~~~~~~~

@@ -27,6 +27,8 @@ The cuDF's UDF ABI is specified as:
 
 It has the following properties:
 
+- The `Output` parameters represent the type of the output values for the UDF.
+- The `Input` parameters represent the type of the input values for the UDF.
 - The return type is ``cudf::errc``, represented by a signed 32-bit integer.
 - Indexed UDFs have logical row indices before the output pointers. e.g. one transform row index or two left/right join row indices.
 - The output pointers come before the input values in the parameter list.
@@ -129,7 +131,7 @@ In addition, the LTO IR and PTX fragments must meet their respective CUDA toolch
 Numba's ABI
 -----------
 
-Numba's ``abi="numba"`` device calling convention already separates the Python result from the function status. For a scalar-returning function:
+The traditional numba-cuda ``abi="numba"`` device calling convention separates the Python result from the function status. For a scalar-returning function:
 
 .. code-block:: python
 
@@ -142,7 +144,7 @@ When compiled for two ``float32`` inputs and a ``float32`` result, its lowered s
 
    int32_t numba_magnitude(float* result, float x, float y);
 
-This has the same parameter shape as a non-indexed, non-null-aware cuDF UDF. The integer return carries status, while the magnitude is written through ``result``. See `Numba's device ABI examples <https://nvidia.github.io/numba-cuda/user/cuda_compilation.html#c-and-numba-abi-examples>`__.
+This has the same parameter shape as a non-indexed, non-null-aware cuDF UDF. The integer return carries status, while the magnitude is written through ``result``. See `numba-cuda's device ABI examples <https://nvidia.github.io/numba-cuda/user/cuda_compilation.html#c-and-numba-abi-examples>`__.
 
 .. list-table::
    :header-rows: 1
@@ -159,33 +161,48 @@ This has the same parameter shape as a non-indexed, non-null-aware cuDF UDF. The
      - Explicit ``transform_udf.symbol``
 
 Python UDF Interop with cuDF
---------------------------------------
+----------------------------
 
-For example, Python can compile a Numba device function to LTO IR and pass its exported symbol to cuDF:
+Do not assume that numba-cuda-mlir exports the traditional numba-cuda ABI. In
+numba-cuda-mlir 0.6.0, the scalar-returning device function above exports a direct ``float``
+return with no output pointer. That entry point does not match cuDF's UDF ABI.
+
+Python can compile a numba-cuda-mlir device function to LTO IR and pass its exported symbol to cuDF.
+This example uses the C ABI with an explicit output pointer and a signed 32-bit status return,
+matching cuDF's UDF ABI. Returning zero reports ``cudf::errc::SUCCESS``:
 
 .. code-block:: python
 
    from math import sqrt
 
-   from numba import cuda, float32
+   from numba_cuda_mlir import cuda, types
 
    import pylibcudf as plc
    from pylibcudf.udf import LTOBinaryType, LTOFragment, TransformUDF
 
 
-   @cuda.jit(device=True, lto=True)
-   def magnitude(x, y):
-       return sqrt(x * x + y * y)
+   def magnitude(result, x, y):
+       output = cuda.carray(result, 1)
+       output[0] = sqrt(x * x + y * y)
+       return 0
 
 
-   compiled = magnitude.compile_device((float32, float32), return_type=float32)
+   lto_ir, _ = cuda.compile(
+       magnitude,
+       types.int32(
+           types.CPointer(types.float32), types.float32, types.float32
+       ),
+       device=True,
+       abi="c",
+       abi_info={"abi_name": "magnitude"},
+       output="ltoir",
+       cc=(7, 5),
+   )
 
-   lto_ir = bytes(compiled.library.get_ltoir(cc=(7, 5)))
-
-   fragment = LTOFragment(LTOBinaryType.LTO_IR, lto_ir)
+   fragment = LTOFragment(LTOBinaryType.LTO_IR, bytes(lto_ir))
 
    udf = TransformUDF(
-       compiled.fndesc.llvm_func_name,
+       "magnitude",
        (fragment,),
        is_null_aware=False,
        indexed=False,

@@ -155,9 +155,8 @@ __device__ cuda::std::pair<bool, size_type> compare_literal(char const* target_i
       target_itr += bytes_in_utf8_byte(*target_itr);
       continue;
     }
-    auto const target_char = target_itr < target_end ? *target_itr++ : 0;
-
-    result = (pattern_char == target_char);
+    // Exhausted input cannot match a literal, including a NUL byte.
+    result = target_itr < target_end && (pattern_char == *target_itr++);
   }
   return {result, cuda::std::distance(target_itr_start, target_itr)};
 }

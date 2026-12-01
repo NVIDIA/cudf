@@ -524,6 +524,11 @@ class parquet_reader_options {
    * Only references to `filter` and its operands are stored, so they must outlive these options
    * and any reader created from them.
    *
+   * Struct and list columns are supported only as direct operands of `IS_NULL`.
+   *
+   * @throws std::invalid_argument During reader filter validation if the filter uses a struct or
+   * list column as anything other than a direct operand of `IS_NULL`.
+   *
    * @param filter AST expression to use as filter
    */
   void set_filter(ast::expression const& filter) { _filter = filter; }

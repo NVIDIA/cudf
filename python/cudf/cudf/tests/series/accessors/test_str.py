@@ -2551,12 +2551,11 @@ def test_string_replace_zero_length(ps_gs, pat):
     assert_eq(expect, got)
 
 
-# n=0 with regex=True is not included: pandas uses re.sub(count=0) for an
-# empty pattern which replaces every match but replaces nothing for other patterns
 @pytest.mark.parametrize(
     "n,regex",
     [
         (-1, True),
+        (0, True),
         (1, True),
         (2, True),
         (-1, False),

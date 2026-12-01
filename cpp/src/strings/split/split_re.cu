@@ -22,6 +22,7 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/algorithm.fill_n.h>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/iterator>
 #include <cuda/std/tuple>
@@ -64,9 +65,7 @@ struct token_reader_fn {
     if (nchars == 0) {
       // every token of an empty string is empty; there is more than one token
       // if the pattern matches the empty string
-      for (auto t = 0L; t < token_count; ++t) {
-        d_result[t] = string_index_pair{"", 0};
-      }
+      cuda::std::fill_n(d_result, token_count, string_index_pair{"", 0});
       return;
     }
 

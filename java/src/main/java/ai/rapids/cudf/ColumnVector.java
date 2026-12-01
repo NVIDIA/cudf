@@ -933,8 +933,8 @@ public final class ColumnVector extends ColumnView {
     public static final long UNKNOWN_NULL_COUNT = -1;
     private long columnHandle;
     private long viewHandle = 0;
-    private MemoryBuffer singleToClose = null;
-    private List<MemoryBuffer> toClose = null;
+    private volatile MemoryBuffer singleToClose;
+    private volatile List<MemoryBuffer> toClose;
 
 
     /**
@@ -964,19 +964,20 @@ public final class ColumnVector extends ColumnView {
           this.singleToClose = buffers.get(0);
         }
       } else if (count > 1) {
-        this.toClose = new ArrayList<>(count);
+        List<MemoryBuffer> list = new ArrayList<>(count);
         if (data != null) {
-          this.toClose.add(data);
+          list.add(data);
         }
         if (valid != null) {
-          this.toClose.add(valid);
+          list.add(valid);
         }
         if (offsets != null) {
-          this.toClose.add(offsets);
+          list.add(offsets);
         }
         if (buffers != null) {
-          this.toClose.addAll(buffers);
+          list.addAll(buffers);
         }
+        this.toClose = list;
       }
       this.viewHandle = viewHandle;
     }
@@ -1017,13 +1018,16 @@ public final class ColumnVector extends ColumnView {
     }
 
     @Override
-    public synchronized void noWarnLeakExpected() {
+    public void noWarnLeakExpected() {
       super.noWarnLeakExpected();
-      if (singleToClose != null) {
-        singleToClose.noWarnLeakExpected();
+      MemoryBuffer single = singleToClose;
+      if (single != null) {
+        single.noWarnLeakExpected();
       }
-      if (toClose != null) {
-        for (MemoryBuffer buff : toClose) {
+      List<MemoryBuffer> list = toClose;
+      if (list != null) {
+        for (int i = 0; i < list.size(); i++) {
+          MemoryBuffer buff = list.get(i);
           if (buff != null) {
             buff.noWarnLeakExpected();
           }
@@ -1073,9 +1077,10 @@ public final class ColumnVector extends ColumnView {
         }
         neededCleanup = true;
       }
-      if (singleToClose != null) {
+      MemoryBuffer single = singleToClose;
+      if (single != null) {
         try {
-          singleToClose.close();
+          single.close();
         } catch (Throwable t) {
           if (toThrow != null) {
             toThrow.addSuppressed(t);
@@ -1087,9 +1092,10 @@ public final class ColumnVector extends ColumnView {
         }
         neededCleanup = true;
       }
-      if (toClose != null) {
+      List<MemoryBuffer> list = toClose;
+      if (list != null) {
         try {
-          for (MemoryBuffer toCloseBuff : toClose) {
+          for (MemoryBuffer toCloseBuff : list) {
             if (toCloseBuff != null) {
               try {
                 toCloseBuff.close();

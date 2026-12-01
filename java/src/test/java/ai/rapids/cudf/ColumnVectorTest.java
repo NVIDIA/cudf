@@ -23,9 +23,12 @@ import java.util.Collections;
 import java.util.EnumSet;
 import java.util.List;
 import java.util.Optional;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
 import java.util.concurrent.atomic.AtomicReference;
+import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
 import java.util.stream.Collectors;
 import java.util.stream.IntStream;
@@ -7905,6 +7908,93 @@ void testGetJSONObjectWithInvalidQueries() {
       assertTrue(state.isClean());
     }
   }
+
+  @Test
+  public void testOffHeapStateNoWarnLeakExpectedNoDeadlockWithSharedBuffer()
+      throws InterruptedException {
+    try (Table input = new Table.TestBuilder()
+             .column("a", null, "bc")
+             .build();
+         ContiguousTable packed = input.contiguousSplit()[0]) {
+      DeviceMemoryBuffer copiedBuf =
+          packed.getBuffer().sliceWithCopy(0, packed.getBuffer().getLength());
+      Table unpacked = null;
+      Thread columnCloser = null;
+      Thread bufferCloser = null;
+      try {
+        unpacked = Table.fromPackedTable(packed.getMetadataDirectBuffer(), copiedBuf);
+        Table unpackedRef = unpacked;
+        ColumnVector strCol = unpacked.getColumn(0);
+        ColumnVector.OffHeapState packedColState = strCol.offHeap;
+        CountDownLatch inEventHandler = new CountDownLatch(1);
+        AtomicBoolean sawBlocked = new AtomicBoolean(false);
+        AtomicReference<Throwable> failure = new AtomicReference<>();
+
+        Thread colCloser = new Thread(() -> {
+          try {
+            assertTrue(inEventHandler.await(5, TimeUnit.SECONDS),
+                "Timed out waiting for buffer close EventHandler");
+            unpackedRef.close();
+          } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+          }
+        });
+        colCloser.setDaemon(true);
+        columnCloser = colCloser;
+
+        copiedBuf.setEventHandler(refCount -> {
+          if (refCount == 1) {
+            inEventHandler.countDown();
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(5);
+            while (System.nanoTime() < deadline && failure.get() == null) {
+              if (colCloser.getState() == Thread.State.BLOCKED) {
+                sawBlocked.set(true);
+                break;
+              }
+              LockSupport.parkNanos(100_000L);
+            }
+            strCol.noWarnLeakExpected();
+          }
+        });
+
+        bufferCloser = new Thread(() -> {
+          try {
+            copiedBuf.close();
+          } catch (Throwable t) {
+            failure.compareAndSet(null, t);
+          }
+        });
+        bufferCloser.setDaemon(true);
+
+        columnCloser.start();
+        bufferCloser.start();
+        columnCloser.join(10_000);
+        bufferCloser.join(10_000);
+
+        assertFalse(columnCloser.isAlive(), "columnCloser deadlocked");
+        assertFalse(bufferCloser.isAlive(), "bufferCloser deadlocked");
+        assertNull(failure.get(), () -> "Unexpected concurrent failure: " + failure.get());
+        assertTrue(sawBlocked.get(), "Expected columnCloser to block on shared buffer lock");
+        assertTrue(packedColState.isClean());
+        assertTrue(packedColState.isLeakExpected());
+        assertTrue(copiedBuf.cleaner.isLeakExpected());
+        assertTrue(copiedBuf.closed);
+      } finally {
+        boolean threadsDone = (columnCloser == null || !columnCloser.isAlive())
+            && (bufferCloser == null || !bufferCloser.isAlive());
+        if (threadsDone) {
+          copiedBuf.setEventHandler(null);
+          if (unpacked != null) {
+            unpacked.close();
+          }
+          if (!copiedBuf.closed) {
+            copiedBuf.close();
+          }
+        }
+      }
+    }
+  }
+
 
   @Test
   public void testOffHeapStateConcurrentIsCleanAndNoWarnLeakExpected() throws InterruptedException {

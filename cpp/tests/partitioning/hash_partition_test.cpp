@@ -262,9 +262,10 @@ TEST_F(HashPartition, LargePartitionCountWithNulls)
 
 TEST_F(HashPartition, ManyBlocksSlicedMixedTypes)
 {
-  // More rows than a thread block processes, with an offset in every column. The offset keeps the
-  // decimal128 data 128-byte aligned, which thrust::scatter needs to copy it correctly on sm_90.
-  cudf::size_type const num_rows = 100'016;
+  // Enough rows for each thread to process several of them, with an offset in every column. The
+  // offset keeps the decimal128 data 128-byte aligned, which thrust::scatter needs to copy it
+  // correctly on sm_90.
+  cudf::size_type const num_rows = 1'000'016;
   auto const iter                = cuda::counting_iterator<int64_t>{0};
   auto const valids   = cuda::transform_iterator(iter, [](auto i) { return i % 7 != 0; });
   auto const str_iter = cuda::transform_iterator(iter, [](auto i) { return std::to_string(i); });
@@ -280,7 +281,8 @@ TEST_F(HashPartition, ManyBlocksSlicedMixedTypes)
     cudf::slice(cudf::table_view({row_ids, bytes, shorts, decimals, strings}), {8, num_rows - 8})
       .front();
 
-  for (cudf::size_type const num_partitions : {13, 1024, 2049}) {
+  for (cudf::size_type const num_partitions :
+       {13, 1024, 2049, partitions_exceeding_shared_memory()}) {
     auto [output, offsets] = cudf::hash_partition(input, {0, 1}, num_partitions);
 
     EXPECT_EQ(static_cast<size_t>(num_partitions + 1), offsets.size());

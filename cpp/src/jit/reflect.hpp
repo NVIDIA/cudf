@@ -21,10 +21,14 @@ namespace cudf::jit {
 transform_input_spec make_input_spec(column_view const& column, bool is_scalar);
 
 /// @brief Reflects accessor storage types, including dictionary indices and keys.
-std::string reflect_input_element(transform_input_spec const& spec, bool use_physical_type);
+std::string reflect_input_element(transform_input_spec const& spec,
+                                  bool use_physical_type,
+                                  bool use_abi);
 
 /// @brief Reflects decoded values, using dictionary keys rather than their indices.
-std::string reflect_input_value_type(transform_input_spec const& spec, bool use_physical_type);
+std::string reflect_input_value_type(transform_input_spec const& spec,
+                                     bool use_physical_type,
+                                     bool use_abi);
 
 struct transform_reflection {
   std::string input_accessors;

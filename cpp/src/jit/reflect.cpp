@@ -10,6 +10,7 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <jit/abi_traits.cuh>
 #include <jit/helpers.hpp>
 #include <jit/reflect.hpp>
 #include <jit/util.hpp>
@@ -28,24 +29,32 @@ namespace {
 
 struct reflect_input_element_fn {
   template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
+  std::string operator()(transform_input_spec const& spec,
+                         bool use_physical_type,
+                         bool use_abi) const
     requires(cudf::concepts::fixed_width<T> || cudf::concepts::string_view<T>)
   {
     auto type = data_type{spec.type};
-    return type_to_name(use_physical_type ? jit::physical_type_of(type) : type);
+    auto const names =
+      get_abi_type_names((use_physical_type ? jit::physical_type_of(type) : type).id());
+    return use_abi ? names.abi_name : names.cudf_name;
   }
 
   template <cudf::concepts::dictionary T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
+  std::string operator()(transform_input_spec const& spec,
+                         bool use_physical_type,
+                         bool use_abi) const
   {
     return std::format(
       "cudf::dictionary_element<{}, {}>",
-      reflect_input_element(spec.children.at(dictionary_indices_column_index), use_physical_type),
-      reflect_input_element(spec.children.at(dictionary_keys_column_index), use_physical_type));
+      reflect_input_element(
+        spec.children.at(dictionary_indices_column_index), use_physical_type, use_abi),
+      reflect_input_element(
+        spec.children.at(dictionary_keys_column_index), use_physical_type, use_abi));
   }
 
   template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool) const
+  std::string operator()(transform_input_spec const& spec, bool, bool) const
   {
     CUDF_FAIL(std::format("Unsupported input element type for JIT input: {}",
                           type_to_name(data_type{spec.type})),
@@ -91,21 +100,28 @@ struct reflect_output_element_fn {
 
 struct reflect_input_value_fn {
   template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
+  std::string operator()(transform_input_spec const& spec,
+                         bool use_physical_type,
+                         bool use_abi) const
     requires(cudf::concepts::fixed_width<T> || cudf::concepts::string_view<T>)
   {
     auto type = data_type{spec.type};
-    return type_to_name(use_physical_type ? jit::physical_type_of(type) : type);
+    auto const names =
+      get_abi_type_names((use_physical_type ? jit::physical_type_of(type) : type).id());
+    return use_abi ? names.abi_name : names.cudf_name;
   }
 
   template <cudf::concepts::dictionary T>
-  std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
+  std::string operator()(transform_input_spec const& spec,
+                         bool use_physical_type,
+                         bool use_abi) const
   {
-    return reflect_input_element(spec.children.at(dictionary_keys_column_index), use_physical_type);
+    return reflect_input_value_type(
+      spec.children.at(dictionary_keys_column_index), use_physical_type, use_abi);
   }
 
   template <typename T>
-  std::string operator()(transform_input_spec const& spec, bool) const
+  std::string operator()(transform_input_spec const& spec, bool, bool) const
   {
     CUDF_FAIL(std::format("Unsupported input value type for JIT input: {}",
                           type_to_name(data_type{spec.type})),
@@ -187,14 +203,20 @@ transform_output_spec make_output_spec(mutable_strings_column const& output)
 
 }  // namespace
 
-std::string reflect_input_element(transform_input_spec const& spec, bool use_physical_type)
+std::string reflect_input_element(transform_input_spec const& spec,
+                                  bool use_physical_type,
+                                  bool use_abi)
 {
-  return type_dispatcher(data_type{spec.type}, reflect_input_element_fn{}, spec, use_physical_type);
+  return type_dispatcher(
+    data_type{spec.type}, reflect_input_element_fn{}, spec, use_physical_type, use_abi);
 }
 
-std::string reflect_input_value_type(transform_input_spec const& spec, bool use_physical_type)
+std::string reflect_input_value_type(transform_input_spec const& spec,
+                                     bool use_physical_type,
+                                     bool use_abi)
 {
-  return type_dispatcher(data_type{spec.type}, reflect_input_value_fn{}, spec, use_physical_type);
+  return type_dispatcher(
+    data_type{spec.type}, reflect_input_value_fn{}, spec, use_physical_type, use_abi);
 }
 
 transform_input_spec make_input_spec(column_view const& column, bool is_scalar)
@@ -243,7 +265,7 @@ transform_reflection reflect(std::variant<udf_source_type, lto_binary_type> sour
                             std::get<udf_source_type>(source_type) == udf_source_type::PTX;
   for (int32_t i = 0; i < std::ssize(inputs); i++) {
     auto& in       = inputs[i];
-    auto element   = reflect_input_element(in, use_physical_types);
+    auto element   = reflect_input_element(in, use_physical_types, false);
     bool as_scalar = in.is_scalar;
     auto accessor  = rtcx::reflect_template(
       "cudf::jit::column_accessor",
@@ -347,7 +369,7 @@ std::string reflect_udf_signature(bool is_null_aware,
   std::vector<std::string> in_types;
 
   for (auto const& input : inputs) {
-    auto element = reflect_input_value_type(input, use_physical_types);
+    auto element = reflect_input_value_type(input, use_physical_types, false);
     in_types.push_back(is_null_aware ? std::format("cuda::std::optional<{}>", element) : element);
   }
 

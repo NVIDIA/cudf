@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/random.hpp>
 #include <cudf_test/table_utilities.hpp>
@@ -14,11 +15,13 @@
 
 #include <cudf/transform.hpp>
 
-#include <cudf_test_fragments.hpp>
+#include <cuda/std/optional>
+#include <cuda/std/type_traits>
 
-#include <format>
+#include <cudf_test_fragments.hpp>
+#include <jit/abi_traits.cuh>
+
 #include <memory>
-#include <string>
 #include <utility>
 #include <vector>
 
@@ -29,66 +32,6 @@ using column_wrapper = cudf::test::fixed_width_column_wrapper<T>;
 
 template <typename T>
 using decimal_wrapper = cudf::test::fixed_point_column_wrapper<typename T::rep>;
-
-TEST_F(TransformLTOTest, UdfAbiLayouts)
-{
-  // Canonical physical types and the additional values used in callback signatures.
-  constexpr char const* types[]{"uint8_t",
-                                "uint16_t",
-                                "uint32_t",
-                                "uint64_t",
-                                "numeric::decimal32",
-                                "numeric::decimal64",
-                                "numeric::decimal128",
-                                "cudf::string_view",
-                                "cuda::std::span<char>",
-                                "cudf::size_type",
-                                "cudf::errc",
-                                "cudf::voidptr_t"};
-  std::string source = R"CUDA(
-#include <cudf/errc.hpp>
-#include <cudf/fixed_point/fixed_point.hpp>
-#include <cudf/strings/string_view.cuh>
-#include <cudf/user_data.hpp>
-#include <cuda/std/optional>
-#include <cuda/std/span>
-#include "jit/udf_abi.cuh"
-#pragma nv_hdrstop
-)CUDA";
-  for (auto const* type : types) {
-    source += std::format(R"CUDA(
-static_assert(sizeof({0}) == sizeof({1}), "ABI size: {0}");
-static_assert(alignof({0}) == alignof({1}), "ABI alignment: {0}");
-static_assert(sizeof(cuda::std::optional<{0}>) ==
-              sizeof(cudf_udf_abi::cuda::std::optional<{1}>), "optional ABI size: {0}");
-static_assert(alignof(cuda::std::optional<{0}>) ==
-              alignof(cudf_udf_abi::cuda::std::optional<{1}>), "optional ABI alignment: {0}");
-)CUDA",
-                          type,
-                          std::format("cudf_udf_abi::{}", type));
-  }
-  EXPECT_NO_THROW(static_cast<void>(cudf::compile_cuda_to_lto_ir(source.c_str(), {}, {}, {})));
-
-  // optional privately inherits its storage. Expose that storage only in this compilation.
-  constexpr char optional_offsets[] = R"CUDA(
-#include <cuda/std/cstddef>
-#define private public
-#include <cuda/std/optional>
-#undef private
-#include "jit/udf_abi.cuh"
-using uint128_t = unsigned __int128;
-using actual_optional = cuda::std::optional<uint128_t>;
-using forwarding_optional = cudf_udf_abi::cuda::std::optional<uint128_t>;
-static_assert(offsetof(actual_optional, __storage_.__val_) == 0);
-static_assert(offsetof(actual_optional, __engaged_) == sizeof(uint128_t));
-static_assert(offsetof(actual_optional, __storage_.__val_) ==
-              offsetof(forwarding_optional, value));
-static_assert(offsetof(actual_optional, __engaged_) ==
-              offsetof(forwarding_optional, engaged));
-)CUDA";
-  EXPECT_NO_THROW(
-    static_cast<void>(cudf::compile_cuda_to_lto_ir(optional_offsets, {}, {}, {}, false)));
-}
 
 TEST_F(TransformLTOTest, CompileUdfWithIncludes)
 {
@@ -362,6 +305,66 @@ TEST_F(TransformLTOTest, BankersRounding)
   decimal_wrapper<T> expected{{124, 126, 126, 128, -124, -126, -126, -128}, numeric::scale_type{0}};
 
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->get_column(0), expected);
+}
+
+template <typename Abi, typename Cudf>
+constexpr void expect_abi_layout()
+{
+  static_assert(sizeof(Abi) == sizeof(Cudf), "Size mismatch between ABI and cuDF types");
+  static_assert(alignof(Abi) == alignof(Cudf), "Alignment mismatch between ABI and cuDF types");
+}
+
+template <typename Abi, typename Cudf>
+constexpr void expect_abi_mapping()
+{
+  static_assert(cuda::std::is_same_v<typename cudf::cudf_to_abi_type_impl<Cudf>::type, Abi>,
+                "cuDF to ABI type mapping failed");
+  expect_abi_layout<Abi, Cudf>();
+}
+
+TEST_F(TransformLTOTest, AbiTypes)
+{
+#define CHECK_ABI_TYPE(Abi, Cudf) expect_abi_mapping<cudf_abi::Abi, Cudf>()
+  CHECK_ABI_TYPE(int8_t, int8_t);
+  CHECK_ABI_TYPE(int16_t, int16_t);
+  CHECK_ABI_TYPE(int32_t, int32_t);
+  CHECK_ABI_TYPE(int64_t, int64_t);
+  CHECK_ABI_TYPE(uint8_t, uint8_t);
+  CHECK_ABI_TYPE(uint16_t, uint16_t);
+  CHECK_ABI_TYPE(uint32_t, uint32_t);
+  CHECK_ABI_TYPE(uint64_t, uint64_t);
+  CHECK_ABI_TYPE(float32_t, float);
+  CHECK_ABI_TYPE(float64_t, double);
+  CHECK_ABI_TYPE(bool8_t, bool);
+  CHECK_ABI_TYPE(size_type, cudf::size_type);
+  CHECK_ABI_TYPE(voidptr_t, cudf::voidptr_t);
+  CHECK_ABI_TYPE(error_int, cudf::error_int);
+  CHECK_ABI_TYPE(bitmask_type, cudf::bitmask_type);
+  CHECK_ABI_TYPE(errc, cudf::errc);
+  CHECK_ABI_TYPE(string_view, cudf::string_view);
+  CHECK_ABI_TYPE(mutable_string_view, cudf::mutable_string_view);
+  CHECK_ABI_TYPE(duration_D, cudf::duration_D);
+  CHECK_ABI_TYPE(duration_h, cudf::duration_h);
+  CHECK_ABI_TYPE(duration_m, cudf::duration_m);
+  CHECK_ABI_TYPE(duration_s, cudf::duration_s);
+  CHECK_ABI_TYPE(duration_ms, cudf::duration_ms);
+  CHECK_ABI_TYPE(duration_us, cudf::duration_us);
+  CHECK_ABI_TYPE(duration_ns, cudf::duration_ns);
+  CHECK_ABI_TYPE(timestamp_D, cudf::timestamp_D);
+  CHECK_ABI_TYPE(timestamp_h, cudf::timestamp_h);
+  CHECK_ABI_TYPE(timestamp_m, cudf::timestamp_m);
+  CHECK_ABI_TYPE(timestamp_s, cudf::timestamp_s);
+  CHECK_ABI_TYPE(timestamp_ms, cudf::timestamp_ms);
+  CHECK_ABI_TYPE(timestamp_us, cudf::timestamp_us);
+  CHECK_ABI_TYPE(timestamp_ns, cudf::timestamp_ns);
+  CHECK_ABI_TYPE(decimal32, numeric::decimal32);
+  CHECK_ABI_TYPE(decimal64, numeric::decimal64);
+  CHECK_ABI_TYPE(decimal128, numeric::decimal128);
+#undef CHECK_ABI_TYPE
+
+  expect_abi_layout<cudf_abi::optional<cudf_abi::int64_t>, cuda::std::optional<int64_t>>();
+  expect_abi_layout<cudf_abi::optional<cudf_abi::mutable_string_view>,
+                    cuda::std::optional<cudf::mutable_string_view>>();
 }
 
 CUDF_TEST_PROGRAM_MAIN()

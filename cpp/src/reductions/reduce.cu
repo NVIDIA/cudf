@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "jit/abi_traits.cuh"
 #include "jit/cache.hpp"
 #include "jit/helpers.hpp"
 #include "jit/reflect.hpp"
@@ -75,37 +76,28 @@ struct reduction_launch_config {
   bool warp_reduce   = true;
 };
 
-struct kernel_reflection {
-  std::vector<std::string> input_types{};
-  std::vector<std::string> filter_input_types{};
-  std::vector<std::string> output_types{};
-  std::vector<std::string> state_types{};
-  std::string inputs{};
-  std::string filter_inputs{};
-  std::string outputs{};
-  std::string state{};
-  detail::layout state_layout{};
-  int32_t block_size = default_block_size;
-  bool warp_reduce   = true;
-};
-
-struct callback_reflection {
-  std::string_view target{};
-  std::string_view type_macro{};
-  std::vector<std::string> parameters{};
-  std::string signature{};
-  std::string symbol{};
-};
-
 struct reduction_shape {
   std::optional<size_type> rows = std::nullopt;
 };
 
-reduction_shape validate_reduce(std::span<reduce_input const> inputs,
+reduction_shape validate_reduce(reduce_udf const& udf,
+                                std::span<reduce_input const> inputs,
                                 std::span<reduce_input const> filter_inputs,
                                 std::span<data_type const> states,
                                 std::span<data_type const> outputs)
 {
+  CUDF_EXPECTS(filter_inputs.empty() || !udf.filter.empty(),
+               "A filter symbol is required when filter inputs are specified",
+               std::invalid_argument);
+  CUDF_EXPECTS(
+    !udf.init.empty() && !udf.update.empty() && !udf.merge.empty() && !udf.finalize.empty(),
+    "The init, update, merge, and finalize symbols are required",
+    std::invalid_argument);
+  CUDF_EXPECTS(!udf.init.starts_with("cudf_") && !udf.update.starts_with("cudf_") &&
+                 !udf.merge.starts_with("cudf_") && !udf.finalize.starts_with("cudf_"),
+               "UDF symbols must not begin with 'cudf_'",
+               std::invalid_argument);
+
   auto supported_type = [](data_type type) {
     return type.id() != type_id::EMPTY && (is_fixed_width(type) || type.id() == type_id::STRING);
   };
@@ -132,19 +124,6 @@ reduction_shape validate_reduce(std::span<reduce_input const> inputs,
   return result;
 }
 
-std::vector<std::string> reflect_value_parameters(std::span<std::string const> types,
-                                                  std::span<uint8_t const> is_optional)
-{
-  std::vector<std::string> result;
-  for (size_t i = 0; i < types.size(); ++i) {
-    auto type = types[i];
-    result.push_back(is_optional[i] && type != "cudf::voidptr_t"
-                       ? rtcx::reflect_template("cuda::std::optional", type)
-                       : type);
-  }
-  return result;
-}
-
 using jit::as_column_view;
 
 column_view as_column_view(user_data const& value)
@@ -155,76 +134,6 @@ column_view as_column_view(user_data const& value)
 column_view as_column_view(reduce_input const& input)
 {
   return std::visit([](auto const& value) { return as_column_view(value); }, input);
-}
-
-std::pair<std::vector<std::string>, std::string> reflect_inputs(
-  std::span<reduce_input const> inputs, std::span<uint8_t const> is_optional)
-{
-  std::vector<std::string> input_types;
-  std::vector<std::string> accessors;
-  for (size_t i = 0; i < inputs.size(); ++i) {
-    if (std::holds_alternative<user_data>(inputs[i])) {
-      input_types.push_back("cudf::voidptr_t");
-      accessors.push_back(
-        rtcx::reflect_template("::cudf::jit::user_data_accessor", rtcx::reflect(i)));
-      continue;
-    }
-    auto scalar = std::holds_alternative<scalar_column_view>(inputs[i]);
-    auto input  = jit::make_input_spec(as_column_view(inputs[i]), scalar);
-    auto type   = jit::reflect_input_element(input, true);
-    input_types.push_back(jit::reflect_input_value_type(input, true));
-    accessors.push_back(rtcx::reflect_template("::cudf::jit::column_accessor",
-                                               rtcx::reflect(i),
-                                               type,
-                                               rtcx::reflect(scalar),
-                                               rtcx::reflect(reduction_table_index)));
-  }
-
-  return {reflect_value_parameters(input_types, is_optional),
-          rtcx::reflect_template("::cudf::jit::type_list", accessors)};
-}
-
-std::pair<std::vector<std::string>, std::string> reflect_outputs(
-  std::span<data_type const> outputs, std::span<uint8_t const> is_optional)
-{
-  std::vector<std::string> output_types;
-  std::vector<std::string> accessors;
-  for (size_t i = 0; i < outputs.size(); ++i) {
-    auto type = type_to_name(jit::physical_type_of(outputs[i]));
-    output_types.push_back(type);
-    accessors.push_back(rtcx::reflect_template(
-      "::cudf::jit::column_accessor",
-      rtcx::reflect(i),
-      outputs[i].id() == type_id::STRING ? rtcx::reflect_template("cudf::repr_element", type)
-                                         : type,
-      rtcx::reflect(false),
-      rtcx::reflect(reduction_table_index)));
-  }
-  return {reflect_value_parameters(output_types, is_optional),
-          rtcx::reflect_template("::cudf::jit::type_list", accessors)};
-}
-
-// Reflect the layout and types of the reduction state fields.
-std::tuple<detail::layout, std::vector<std::string>> reflect_state(
-  std::span<data_type const> states, std::span<uint8_t const> is_optional)
-{
-  // An empty tuple is still a member object and occupies storage before the error code.
-  std::vector<std::string> state_types;
-
-  auto layout = states.empty() ? detail::layout_of<cuda::std::tuple<>> : detail::layout{};
-
-  for (size_t i = 0; i < states.size(); ++i) {
-    auto physical = jit::physical_type_of(states[i]);
-    state_types.push_back(type_to_name(physical));
-    auto field_layout = type_dispatcher(physical, [&]<typename T> {
-      return is_optional[i] ? detail::layout_of<cuda::std::optional<T>> : detail::layout_of<T>;
-    });
-    layout            = layout.extend(field_layout);
-  }
-
-  layout = layout.aligned().extend(detail::layout_of<errc>).aligned();
-
-  return {layout, reflect_value_parameters(state_types, is_optional)};
 }
 
 constexpr int32_t block_size_from_layout(detail::layout const& layout)
@@ -241,148 +150,239 @@ bool use_warp_reduce(detail::layout const& layout)
   return layout.size <= max_shuffle_state_bytes;
 }
 
-kernel_reflection reflect_kernel(std::span<reduce_input const> inputs,
-                                 std::span<reduce_input const> filter_inputs,
-                                 std::span<data_type const> states,
-                                 std::span<data_type const> outputs,
-                                 std::span<uint8_t const> input_is_optional,
-                                 std::span<uint8_t const> filter_input_is_optional,
-                                 std::span<uint8_t const> state_is_optional,
-                                 std::span<uint8_t const> output_is_optional)
-{
-  auto [input_types, input_accessors]   = reflect_inputs(inputs, input_is_optional);
-  auto [filter_types, filter_accessors] = reflect_inputs(filter_inputs, filter_input_is_optional);
-  auto [output_types, output_accessors] = reflect_outputs(outputs, output_is_optional);
-  auto [state_layout, state_types]      = reflect_state(states, state_is_optional);
+struct reflection {
+  struct callback {
+    std::string_view target{};
+    std::string_view type_macro{};
+    std::vector<std::string> parameters{};
+    std::string signature{};
+    std::string symbol{};
+  };
 
-  return kernel_reflection{
-    .input_types        = input_types,
-    .filter_input_types = filter_types,
-    .output_types       = output_types,
-    .state_types        = state_types,
-    .inputs             = input_accessors,
-    .filter_inputs      = filter_accessors,
-    .outputs            = output_accessors,
-    .state              = rtcx::reflect_template("::cudf::jit::reduce::state", state_types),
-    .state_layout       = state_layout,
-    .block_size         = block_size_from_layout(state_layout),
-    .warp_reduce        = use_warp_reduce(state_layout)};
-}
+  struct kernel {
+    std::vector<std::string> input_types{};
+    std::vector<std::string> filter_input_types{};
+    std::vector<std::string> output_types{};
+    std::vector<std::string> state_types{};
+    detail::layout state_layout{};
+    int32_t block_size = default_block_size;
+    bool warp_reduce   = true;
+    std::string instance{};
+    std::vector<struct callback> callbacks{};
+  };
 
-kernel_reflection reflect_kernel(std::span<reduce_input const> inputs,
-                                 std::span<reduce_input const> filter_inputs,
-                                 std::span<data_type const> states,
-                                 std::span<data_type const> outputs,
-                                 bool optional_values)
-{
-  std::vector<uint8_t> input_is_optional(inputs.size(), optional_values);
-  std::vector<uint8_t> filter_input_is_optional(filter_inputs.size(), optional_values);
-  std::vector<uint8_t> output_is_optional(outputs.size(), optional_values);
-  std::vector<uint8_t> state_is_optional(states.size(), optional_values);
-  return reflect_kernel(inputs,
-                        filter_inputs,
-                        states,
-                        outputs,
-                        input_is_optional,
-                        filter_input_is_optional,
-                        state_is_optional,
-                        output_is_optional);
-}
-
-template <typename... Args>
-std::string reflect_kernel_instance(std::string_view name,
-                                    kernel_reflection const& spec,
-                                    bool optional_values,
-                                    Args const&... args)
-{
-  return rtcx::reflect_template(name,
-                                rtcx::reflect(optional_values),
-                                spec.inputs,
-                                spec.filter_inputs,
-                                spec.outputs,
-                                rtcx::reflect(spec.block_size),
-                                args...);
-}
-
-std::string reflect_reduce_kernel(kernel_reflection const& spec, bool optional_values)
-{
-  return reflect_kernel_instance(
-    "cudf::jit::reduce_kernel", spec, optional_values, rtcx::reflect(spec.warp_reduce), spec.state);
-}
-
-callback_reflection reflect_callback(std::string_view target,
-                                     std::string_view type_macro,
-                                     bool indexed,
-                                     std::ranges::input_range auto&& first,
-                                     std::span<std::string const> second,
-                                     std::string_view symbol)
-{
-  std::vector<std::string> parameters;
-  if (indexed) { parameters.push_back("cudf::size_type"); }
-  std::ranges::copy(first, std::back_inserter(parameters));
-  parameters.insert(parameters.end(), second.begin(), second.end());
-  auto signature = std::format("cudf::errc({})", detail::string_join(parameters, {}, ", "));
-  return {.target     = target,
-          .type_macro = type_macro,
-          .parameters = std::move(parameters),
-          .signature  = std::move(signature),
-          .symbol     = std::string{symbol}};
-}
-
-std::vector<callback_reflection> reflect_callbacks(std::span<std::string const> input_types,
-                                                   std::span<std::string const> filter_input_types,
-                                                   std::span<std::string const> output_types,
-                                                   std::span<std::string const> state_types,
-                                                   reduce_udf const& udf)
-{
-  auto pointer_type   = [](auto const& type) { return type + "*"; };
-  auto outputs        = output_types | std::views::transform(pointer_type);
-  auto state_pointers = state_types | std::views::transform(pointer_type);
-  std::string const filter_outputs[]{"bool*"};
-
-  return {reflect_callback(
-            "cudf_reduce_init", "CUDF_REDUCE_INIT_UDF_TYPE", false, state_pointers, {}, udf.init),
-          reflect_callback("cudf_reduce_update",
-                           "CUDF_REDUCE_UPDATE_UDF_TYPE",
-                           udf.indexed_update,
-                           state_pointers,
-                           input_types,
-                           udf.update),
-          reflect_callback("cudf_reduce_merge",
-                           "CUDF_REDUCE_MERGE_UDF_TYPE",
-                           false,
-                           state_pointers,
-                           state_types,
-                           udf.merge),
-          reflect_callback("cudf_reduce_finalize",
-                           "CUDF_REDUCE_FINALIZE_UDF_TYPE",
-                           false,
-                           outputs,
-                           state_types,
-                           udf.finalize),
-          reflect_callback("cudf_reduce_filter",
-                           "CUDF_REDUCE_FILTER_UDF_TYPE",
-                           udf.indexed_filter,
-                           filter_outputs,
-                           filter_input_types,
-                           udf.filter.empty()
-                             ? (udf.indexed_filter ? "cudf_all_true_indexed" : "cudf_all_true")
-                             : udf.filter)};
-}
-
-std::optional<rtcx::blob> compile_udf_dispatcher(std::span<callback_reflection const> callbacks)
-{
-  if (std::ranges::all_of(callbacks, [](callback_reflection const& callback) {
-        return callback.symbol == callback.target;
-      })) {
-    return std::nullopt;
+  static std::vector<std::string> value_parameters(std::span<std::string const> types,
+                                                   std::span<uint8_t const> is_optional,
+                                                   bool use_abi)
+  {
+    using traits       = cudf_to_abi_type_impl<voidptr_t>;
+    auto voidptr_type  = use_abi ? traits::abi_name : traits::cudf_name;
+    auto optional_type = use_abi ? "cudf_abi::optional" : "cuda::std::optional";
+    std::vector<std::string> result;
+    for (size_t i = 0; i < types.size(); ++i) {
+      auto type = types[i];
+      result.push_back(is_optional[i] && type != voidptr_type
+                         ? rtcx::reflect_template(optional_type, types[i])
+                         : type);
+    }
+    return result;
   }
 
-  std::string source;
+  static std::pair<std::vector<std::string>, std::string> inputs(
+    std::span<reduce_input const> inputs, std::span<uint8_t const> is_optional, bool use_abi)
+  {
+    std::vector<std::string> input_types;
+    std::vector<std::string> accessors;
+    for (size_t i = 0; i < inputs.size(); ++i) {
+      if (std::holds_alternative<user_data>(inputs[i])) {
+        using traits = cudf_to_abi_type_impl<voidptr_t>;
+        input_types.push_back(use_abi ? traits::abi_name : traits::cudf_name);
+        accessors.push_back(
+          rtcx::reflect_template("cudf::jit::user_data_accessor", rtcx::reflect(i)));
+        continue;
+      }
+      auto scalar = std::holds_alternative<scalar_column_view>(inputs[i]);
+      auto input  = jit::make_input_spec(as_column_view(inputs[i]), scalar);
+      input_types.push_back(jit::reflect_input_value_type(input, true, use_abi));
+      auto type = jit::reflect_input_element(input, true, use_abi);
+      accessors.push_back(rtcx::reflect_template("cudf::jit::column_accessor",
+                                                 rtcx::reflect(i),
+                                                 type,
+                                                 rtcx::reflect(scalar),
+                                                 rtcx::reflect(reduction_table_index)));
+    }
+
+    return {value_parameters(input_types, is_optional, use_abi),
+            rtcx::reflect_template("cudf::jit::type_list", accessors)};
+  }
+
+  static std::pair<std::vector<std::string>, std::string> outputs(
+    std::span<data_type const> outputs, std::span<uint8_t const> is_optional, bool use_abi)
+  {
+    std::vector<std::string> output_types;
+    std::vector<std::string> accessors;
+    for (size_t i = 0; i < outputs.size(); ++i) {
+      auto names = get_abi_type_names(jit::physical_type_of(outputs[i]).id());
+      auto type  = use_abi ? names.abi_name : names.cudf_name;
+      output_types.push_back(type);
+      accessors.push_back(rtcx::reflect_template(
+        "cudf::jit::column_accessor",
+        rtcx::reflect(i),
+        outputs[i].id() == type_id::STRING ? rtcx::reflect_template("cudf::repr_element", type)
+                                           : type,
+        rtcx::reflect(false),
+        rtcx::reflect(reduction_table_index)));
+    }
+    return {value_parameters(output_types, is_optional, use_abi),
+            rtcx::reflect_template("cudf::jit::type_list", accessors)};
+  }
+
+  static std::vector<std::string> state(std::span<data_type const> states,
+                                        std::span<uint8_t const> is_optional,
+                                        bool use_abi)
+  {
+    std::vector<std::string> state_types;
+    for (auto type : states) {
+      auto names = get_abi_type_names(jit::physical_type_of(type).id());
+      state_types.push_back(use_abi ? names.abi_name : names.cudf_name);
+    }
+    return value_parameters(state_types, is_optional, use_abi);
+  }
+
+  static detail::layout state_layout(std::span<data_type const> states,
+                                     std::span<uint8_t const> is_optional)
+  {
+    // An empty tuple is still a member object and occupies storage before the error code.
+    auto layout = states.empty() ? detail::layout_of<cuda::std::tuple<>> : detail::layout{};
+    for (size_t i = 0; i < states.size(); ++i) {
+      auto field_layout = type_dispatcher(jit::physical_type_of(states[i]), [&]<typename T> {
+        return is_optional[i] ? detail::layout_of<cuda::std::optional<T>> : detail::layout_of<T>;
+      });
+      layout            = layout.extend(field_layout);
+    }
+    return layout.aligned().extend(detail::layout_of<errc>).aligned();
+  }
+
+  static struct callback callback(std::string_view target,
+                                  std::string_view type_macro,
+                                  bool indexed,
+                                  std::ranges::input_range auto&& first,
+                                  std::span<std::string const> second,
+                                  std::string_view symbol,
+                                  bool use_abi)
+  {
+    std::vector<std::string> parameters;
+    if (indexed) { parameters.push_back(use_abi ? "cudf_abi::size_type" : "cudf::size_type"); }
+    std::ranges::copy(first, std::back_inserter(parameters));
+    parameters.insert(parameters.end(), second.begin(), second.end());
+    using traits   = cudf_to_abi_type_impl<errc>;
+    auto signature = std::format("{}({})",
+                                 use_abi ? traits::abi_name : traits::cudf_name,
+                                 detail::string_join(parameters, {}, ", "));
+    return {.target     = target,
+            .type_macro = type_macro,
+            .parameters = std::move(parameters),
+            .signature  = std::move(signature),
+            .symbol     = std::string{symbol}};
+  }
+
+  static struct kernel kernel(reduce_udf const& udf,
+                              std::span<reduce_input const> inputs,
+                              std::span<reduce_input const> filter_inputs,
+                              std::span<data_type const> states,
+                              std::span<data_type const> outputs,
+                              bool optional_values,
+                              bool use_abi)
+  {
+    std::vector<uint8_t> input_is_optional(inputs.size(), optional_values);
+    std::vector<uint8_t> filter_input_is_optional(filter_inputs.size(), optional_values);
+    std::vector<uint8_t> state_is_optional(states.size(), optional_values);
+    std::vector<uint8_t> output_is_optional(outputs.size(), optional_values);
+
+    auto [input_types, input_accessors] = reflection::inputs(inputs, input_is_optional, use_abi);
+    auto [filter_types, filter_accessors] =
+      reflection::inputs(filter_inputs, filter_input_is_optional, use_abi);
+    auto [output_types, output_accessors] =
+      reflection::outputs(outputs, output_is_optional, use_abi);
+    auto state_types = reflection::state(states, state_is_optional, use_abi);
+    auto layout      = reflection::state_layout(states, state_is_optional);
+    auto block_size  = block_size_from_layout(layout);
+    auto warp_reduce = use_warp_reduce(layout);
+
+    auto pointer_type    = [](auto const& type) { return type + "*"; };
+    auto output_pointers = output_types | std::views::transform(pointer_type);
+    auto state_pointers  = state_types | std::views::transform(pointer_type);
+
+    using filter_traits = cudf_to_abi_type_impl<bool>;
+
+    std::string const filter_outputs[]{
+      std::format("{}*", use_abi ? filter_traits::abi_name : filter_traits::cudf_name)};
+
+    return {
+      .input_types        = input_types,
+      .filter_input_types = filter_types,
+      .output_types       = output_types,
+      .state_types        = state_types,
+      .state_layout       = layout,
+      .block_size         = block_size,
+      .warp_reduce        = warp_reduce,
+      .instance =
+        rtcx::reflect_template("cudf::jit::reduce_kernel",
+                               rtcx::reflect(optional_values),
+                               input_accessors,
+                               filter_accessors,
+                               output_accessors,
+                               rtcx::reflect(block_size),
+                               rtcx::reflect(warp_reduce),
+                               rtcx::reflect_template("cudf::jit::reduce::state", state_types)),
+      .callbacks = {callback("cudf_reduce_init",
+                             "CUDF_REDUCE_INIT_UDF_TYPE",
+                             false,
+                             state_pointers,
+                             {},
+                             udf.init,
+                             use_abi),
+                    callback("cudf_reduce_update",
+                             "CUDF_REDUCE_UPDATE_UDF_TYPE",
+                             udf.indexed_update,
+                             state_pointers,
+                             input_types,
+                             udf.update,
+                             use_abi),
+                    callback("cudf_reduce_merge",
+                             "CUDF_REDUCE_MERGE_UDF_TYPE",
+                             false,
+                             state_pointers,
+                             state_types,
+                             udf.merge,
+                             use_abi),
+                    callback("cudf_reduce_finalize",
+                             "CUDF_REDUCE_FINALIZE_UDF_TYPE",
+                             false,
+                             output_pointers,
+                             state_types,
+                             udf.finalize,
+                             use_abi),
+                    callback("cudf_reduce_filter",
+                             "CUDF_REDUCE_FILTER_UDF_TYPE",
+                             udf.indexed_filter,
+                             filter_outputs,
+                             filter_types,
+                             udf.filter.empty()
+                               ? (udf.indexed_filter ? "cudf_all_true_indexed" : "cudf_all_true")
+                               : udf.filter,
+                             use_abi)}};
+  }
+};
+
+std::optional<rtcx::blob> get_udf_adapter(std::span<struct reflection::callback const> callbacks)
+{
+  std::string source = R"CUDA(
+#include <jit/cudf_abi.cuh>
+#pragma nv_hdrstop
+
+)CUDA";
   for (auto& callback : callbacks) {
-    // The early return handles only all-default callbacks. For mixed default/custom symbols,
-    // skip matching callbacks to avoid duplicate definitions and wrappers that call themselves.
-    if (callback.symbol == callback.target) { continue; }
     auto parameter_types = detail::string_join(callback.parameters, {}, ", ");
     auto indices         = std::views::iota(size_t{0}, callback.parameters.size());
     auto declarations    = detail::string_join(
@@ -390,12 +390,12 @@ std::optional<rtcx::blob> compile_udf_dispatcher(std::span<callback_reflection c
     auto arguments =
       detail::string_join(indices, [](size_t i) { return std::format("arg{}", i); }, ", ");
     source += std::format(R"CUDA(
-extern "C" __device__ cudf::errc {}({});
+extern "C" __device__ cudf_abi::errc {}({});
 )CUDA",
                           callback.symbol,
                           parameter_types);
     source += std::format(R"CUDA(
-extern "C" __device__ cudf::errc {}({})
+extern "C" __device__ cudf_abi::errc {}({})
 {{
   return ::{}({});
 }}
@@ -406,26 +406,30 @@ extern "C" __device__ cudf::errc {}({})
                           arguments);
   }
 
-  char const* const names[]{"cudf/detail/udf_dispatch.cuh"};
-  char const* const headers[]{source.c_str()};
-
-  return get_kernel_fragment(
-    "cudf/cpp/src/jit/udf_abi.cu", "cudf/cpp/src/jit/udf_abi.cu", names, headers, "");
+  return get_user_fragment("cudf_reduce_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
 }
 
-kernel get_kernel(kernel_reflection const& spec, reduce_udf const& udf, std::string const& instance)
+std::pair<kernel, reduction_launch_config> get_kernel(reduce_udf const& udf,
+                                                      std::span<reduce_input const> inputs,
+                                                      std::span<reduce_input const> filter_inputs,
+                                                      std::span<data_type const> state_types,
+                                                      std::span<data_type const> types)
 {
   CUDF_FUNC_RANGE();
 
-  auto callbacks = reflect_callbacks(
-    spec.input_types, spec.filter_input_types, spec.output_types, spec.state_types, udf);
+  auto optional_values = udf.is_null_aware == null_aware::YES;
+
+  auto spec =
+    reflection::kernel(udf, inputs, filter_inputs, state_types, types, optional_values, false);
+  auto abi_spec =
+    reflection::kernel(udf, inputs, filter_inputs, state_types, types, optional_values, true);
 
   // The kernel depends only on canonical physical types and fixed callback entry points.
   // Symbol forwarding is compiled separately; user-supplied UDF fragments are linked unchanged.
 
   auto type_defines = detail::string_join(
-    callbacks,
-    [](callback_reflection const& callback) {
+    spec.callbacks,
+    [](auto const& callback) {
       return std::format("#define {} {}", callback.type_macro, callback.signature);
     },
     "\n");
@@ -440,20 +444,20 @@ kernel get_kernel(kernel_reflection const& spec, reduce_udf const& udf, std::str
 #define CUDF_REDUCE_FILTER_INDEXED {}
 #define CUDF_KERNEL_INSTANCE {}
   )CUDA",
-    spec.state,
+    rtcx::reflect_template("cudf::jit::reduce::state", spec.state_types),
     spec.state_layout.size,
     spec.state_layout.alignment,
     type_defines,
     udf.indexed_update,
     udf.indexed_filter,
-    instance);
+    spec.instance);
 
   char const* const names[]{"cudf/detail/kernel_instance.cuh"};
   char const* const headers[]{source.c_str()};
 
   std::string const path{"cudf/cpp/src/reductions/jit/reduce_kernel.cu"};
-  auto object   = get_kernel_fragment(path, path, names, headers, instance);
-  auto dispatch = compile_udf_dispatcher(callbacks);
+  auto object   = get_kernel_fragment(path, path, names, headers, spec.instance);
+  auto dispatch = get_udf_adapter(abi_spec.callbacks);
 
   std::vector<rtcx::memory_fragment> fragments{
     {object->view(), rtcx::binary_type::LTO_IR, nullptr}};
@@ -466,7 +470,8 @@ kernel get_kernel(kernel_reflection const& spec, reduce_udf const& udf, std::str
     fragments.push_back({fragment.data, jit::as_rtcx_binary_type(fragment.type), nullptr});
   }
 
-  return get_lto_linked_kernel(path, {}, fragments);
+  return {get_lto_linked_kernel(path, {}, fragments),
+          {spec.block_size, spec.state_layout.size, spec.warp_reduce}};
 }
 
 // Own all staging and device storage until output metadata has been read back.
@@ -746,25 +751,14 @@ std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
 {
   CUDF_FUNC_RANGE();
 
-  CUDF_EXPECTS(filter_inputs.empty() || !udf.filter.empty(),
-               "A filter symbol is required when filter inputs are specified",
-               std::invalid_argument);
-  CUDF_EXPECTS(
-    !udf.init.empty() && !udf.update.empty() && !udf.merge.empty() && !udf.finalize.empty(),
-    "The init, update, merge, and finalize symbols are required",
-    std::invalid_argument);
-
-  auto optional_values = udf.is_null_aware == null_aware::YES;
-  auto shape           = validate_reduce(inputs, filter_inputs, state_types, types);
-  auto spec            = reflect_kernel(inputs, filter_inputs, state_types, types, optional_values);
-  auto rows            = shape.rows.value_or(0);
-  auto instance        = reflect_reduce_kernel(spec, optional_values);
-  auto compiled        = get_kernel(spec, udf, instance);
+  auto optional_values    = udf.is_null_aware == null_aware::YES;
+  auto shape              = validate_reduce(udf, inputs, filter_inputs, state_types, types);
+  auto rows               = shape.rows.value_or(0);
+  auto [compiled, config] = get_kernel(udf, inputs, filter_inputs, state_types, types);
 
   scope_t scope(inputs, filter_inputs, types, 1, optional_values, is_fallible, stream, mr);
 
-  launch_reduce(
-    compiled.get(), {spec.block_size, spec.state_layout.size, spec.warp_reduce}, rows, scope);
+  launch_reduce(compiled.get(), config, rows, scope);
 
   return scope.finalize();
 }

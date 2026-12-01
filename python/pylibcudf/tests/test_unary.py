@@ -1,7 +1,16 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pylibcudf as plc
+
+
+def test_bit_cast_shares_input_data():
+    col = plc.Column.from_iterable_of_py([1, 2, 3])
+    result = plc.unary.bit_cast(col, plc.DataType(plc.TypeId.UINT64))
+
+    assert result.type().id() == plc.TypeId.UINT64
+    assert col.data().ptr != 0
+    assert result.data().ptr == col.data().ptr
 
 
 def test_is_supported_cast():

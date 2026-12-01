@@ -365,10 +365,11 @@ __launch_bounds__(block_size) CUDF_KERNEL
     // The caller is required to provide window bounds that will
     // result in indexing that is in-bounds for the column. Therefore all
     // of these calculations cannot overflow and we can do everything
-    // in size_type arithmetic. Moreover, we require that start <=
-    // end, i.e., the window is never "reversed" though it may be empty.
+    // in size_type arithmetic. A reversed window (start > end) is
+    // empty (SQL semantics), so normalise it to [start, start) here
+    // and the operators may assume start <= end.
     size_type const start = preceding_window_begin[i];
-    size_type const end   = following_window_begin[i];
+    size_type const end   = cuda::std::max(start, size_type{following_window_begin[i]});
 
     // aggregate
     // TODO: We should explore using shared memory to avoid redundant loads.

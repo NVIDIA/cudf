@@ -236,6 +236,8 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> make_range_windows(
  *   this function updates the valid bitmask of the column to indicate which elements are valid.
  *
  * @note Windows near the endpoints of the input are automatically clamped to be in-bounds.
+ * @note If the window start lies after its end (`following_window < 1 - preceding_window`), the
+ * window is empty, matching SQL semantics for such frames.
  *
  * Notes on return column types:
  * - The returned column for count aggregation always has `INT32` type.
@@ -419,6 +421,9 @@ struct window_bounds {
  *   1. preceding=1  => Window starts at the current row.
  *   2. preceding=0  => Window starts at 1 past the current row.
  *   3. preceding=-1 => Window starts at 2 past the current row. Etc.
+ *
+ * If the window start lies after its end (`following_window < 1 - preceding_window`), the window
+ * is empty, matching SQL semantics for such frames.
  *
  * @param[in] group_keys The (pre-sorted) grouping columns
  * @param[in] input The input column (to be aggregated)
@@ -716,7 +721,9 @@ std::unique_ptr<table> grouped_range_rolling_window(
  * specification, and not the input column. That is, each output row `i` is an aggregation
  * over a window of @p input defined by the half-open interval `[preceding_window[i],
  * following_window[i])`. Thus, it is required that, for all `i`, `0 <=
- * preceding_window[i] <= following_window[i] <= input.size()`.
+ * preceding_window[i] <= input.size()` and `0 <= following_window[i] <= input.size()`. If
+ * `preceding_window[i] >= following_window[i]` the window is empty (matching SQL semantics for
+ * frames whose start lies after their end).
  *
  * @throws cudf::logic_error if window column type is not INT32
  *

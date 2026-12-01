@@ -216,7 +216,8 @@ cpdef Column rolling_window(
     following_window : Union[Column, size_type]
         Either a column of absolute row indices giving the (exclusive) end of
         each row's window, or a scalar giving the number of rows following
-        each row in its window.
+        each row in its window. A window whose start is at or after its end
+        is empty.
     min_periods : int
         The minimum number of periods to include in the result.
     agg : Aggregation

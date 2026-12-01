@@ -65,9 +65,6 @@ std::unique_ptr<column> grouped_rolling_window(table_view const& group_keys,
   auto const preceding_window = preceding_window_bounds.value();
   auto const following_window = following_window_bounds.value();
 
-  CUDF_EXPECTS(-(preceding_window - 1) <= following_window,
-               "Preceding window bounds must precede the following window bounds.");
-
   if (group_keys.num_columns() == 0) {
     // No Groupby columns specified. Treat as one big group.
     return detail::rolling_window(

@@ -238,8 +238,10 @@ public class WindowOptions implements AutoCloseable {
      * Set the extent of the window, one entry per row, as absolute row indices into the input
      * column. Output row {@code i} aggregates input rows in the half-open interval
      * {@code [precedingCol[i], followingCol[i])}. It is required that, for all {@code i},
-     * {@code 0 <= precedingCol[i] <= followingCol[i] <= input.getRowCount()}; this is not
-     * checked and violating it is undefined behaviour.
+     * {@code 0 <= precedingCol[i] <= input.getRowCount()} and
+     * {@code 0 <= followingCol[i] <= input.getRowCount()}; this is not checked and violating it
+     * is undefined behaviour. If {@code precedingCol[i] >= followingCol[i]} the window is empty
+     * (matching SQL semantics for frames whose start lies after their end).
      *
      * Note that, unlike {@link #window(Scalar, Scalar)}, these are not window sizes relative
      * to the current row.

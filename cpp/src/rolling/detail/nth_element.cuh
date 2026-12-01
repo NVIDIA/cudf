@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "rolling_utils.cuh"
+
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/detail/gather.hpp>
@@ -84,7 +86,7 @@ struct gather_index_calculator {
 
   size_type __device__ operator()(size_type i) const
   {
-    auto const window_size = following[i] - preceding[i];
+    auto const window_size = rolling::window_size(preceding[i], following[i]);
     if (min_periods > window_size) { return NULL_INDEX; }
 
     auto const wrapped_n = n >= 0 ? n : (window_size + n);

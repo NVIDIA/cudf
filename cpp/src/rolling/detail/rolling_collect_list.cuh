@@ -5,6 +5,8 @@
 
 #pragma once
 
+#include "rolling_utils.cuh"
+
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/gather.hpp>
@@ -59,15 +61,17 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
   // But if min_periods=3, rows at indices 0 and 4 have too few observations, and must return
   // null. The sizes at these positions must be 0, i.e.
   //  prec + foll = [0,3,3,3,0]
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                    preceding_begin,
-                    preceding_begin + input_size,
-                    following_begin,
-                    mutable_sizes.begin<size_type>(),
-                    cuda::proclaim_return_type<size_type>(
-                      [min_periods] __device__(auto const preceding, auto const following) {
-                        return (following - preceding) < min_periods ? 0 : (following - preceding);
-                      }));
+  thrust::transform(
+    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    preceding_begin,
+    preceding_begin + input_size,
+    following_begin,
+    mutable_sizes.begin<size_type>(),
+    cuda::proclaim_return_type<size_type>(
+      [min_periods] __device__(size_type const preceding, size_type const following) {
+        auto const size = rolling::window_size(preceding, following);
+        return size < min_periods ? 0 : size;
+      }));
 
   // Convert `sizes` to an offsets column, via inclusive_scan():
   auto offsets_column = std::get<0>(cudf::detail::make_offsets_child_column(
@@ -200,7 +204,7 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
     cuda::counting_iterator<size_type>{0},
     cuda::counting_iterator<size_type>{input.size()},
     [preceding_begin, following_begin, min_periods] __device__(auto i) {
-      return (following_begin[i] - preceding_begin[i]) >= min_periods;
+      return rolling::window_size(preceding_begin[i], following_begin[i]) >= min_periods;
     },
     stream,
     mr);

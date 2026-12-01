@@ -226,6 +226,21 @@ template <direction Direction, typename Grouping>
 }
 
 /**
+ * @brief Number of rows in the half-open window `[start, end)`.
+ *
+ * Following SQL semantics, a reversed window (`start > end`) is empty rather than an error.
+ *
+ * @param start The inclusive start of the window (absolute row index).
+ * @param end The exclusive end of the window (absolute row index).
+ * @return `max(end - start, 0)`.
+ */
+[[nodiscard]] __device__ constexpr inline size_type window_size(size_type start,
+                                                                size_type end) noexcept
+{
+  return cuda::std::max(end - start, size_type{0});
+}
+
+/**
  * @brief Compute the source row for a LEAD/LAG aggregation, given an absolute window.
  *
  * For a half-open window `[start, end)` around `current`, LEAD reads row `current + row_offset`

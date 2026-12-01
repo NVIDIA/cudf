@@ -1137,7 +1137,6 @@ class StringFunction(Expr):
                     ),
                     self.dtype,
                 )
-            has_fraction = False
             if format is None:
                 # Polars begins inference with the first non null value
                 if plc_col.null_mask() is not None:
@@ -1162,7 +1161,8 @@ class StringFunction(Expr):
                     # polars guesses the format from the first value it can
                     # parse, so a later value can set the format. Then the
                     # first value fails the strict check. If no value can set
-                    # the format, polars raises ComputeError instead.
+                    # the format, or the first value that can has a time zone,
+                    # polars raises ComputeError instead.
                     first_naive = _first_value_inferring_format(
                         valid, date_only=date_only, time_zone=False, stream=df.stream
                     )
@@ -1183,34 +1183,33 @@ class StringFunction(Expr):
                     )
                 if "%z" in format:
                     raise ComputeError(_STRPTIME_TIME_ZONE_IN_DATA)
-                has_fraction = format.endswith(".%f")
-                if has_fraction:
-                    # libcudf reads only 6 digits for %f. %9f reads up to 9
-                    # digits, so nanoseconds keep full precision.
-                    format = format.removesuffix("%f") + "%9f"
+            layout = format
+            if format.endswith(".%f"):
+                # libcudf reads only 6 digits for %f. %9f reads up to 9
+                # digits, so nanoseconds keep full precision.
+                format = format.removesuffix("%f") + "%9f"
 
-            is_timestamps = plc.strings.convert.convert_datetime.is_timestamp(
-                plc_col, format, stream=df.stream
+            # is_timestamp ignores any text after the format, so it accepts
+            # "2024-01-01junk" for "%Y-%m-%d". With "%9f" it also accepts
+            # "12:00:00." with no digits. polars rejects both, so the whole
+            # value must also match the layout of the format.
+            matches_layout = plc.strings.contains.contains_re(
+                plc_col,
+                plc.strings.regex_program.RegexProgram.create(
+                    _format_regex(layout, year=r"-?\d{1,4}"),
+                    plc.strings.regex_flags.RegexFlags.DEFAULT,
+                ),
+                stream=df.stream,
             )
-            if has_fraction:
-                # is_timestamp accepts "12:00:00." with no digits after the
-                # ".". It also ignores anything after the ninth digit, so it
-                # accepts "12:00:00.123456789x". polars rejects both. The
-                # seconds must end the string with only digits after the ".".
-                ends_with_fraction = plc.strings.contains.contains_re(
-                    plc_col,
-                    plc.strings.regex_program.RegexProgram.create(
-                        r":\d{1,2}\.\d+$", plc.strings.regex_flags.RegexFlags.DEFAULT
-                    ),
-                    stream=df.stream,
-                )
-                is_timestamps = plc.binaryop.binary_operation(
-                    is_timestamps,
-                    ends_with_fraction,
-                    plc.binaryop.BinaryOperator.LOGICAL_AND,
-                    plc.DataType(plc.TypeId.BOOL8),
-                    stream=df.stream,
-                )
+            is_timestamps = plc.binaryop.binary_operation(
+                plc.strings.convert.convert_datetime.is_timestamp(
+                    plc_col, format, stream=df.stream
+                ),
+                matches_layout,
+                plc.binaryop.BinaryOperator.LOGICAL_AND,
+                plc.DataType(plc.TypeId.BOOL8),
+                stream=df.stream,
+            )
             if strict:
                 if not plc.reduce.reduce(
                     is_timestamps,
@@ -1365,17 +1364,25 @@ _INFER_FORMATS: dict[str, list[str]] = {
 }
 
 
-def _format_regex(fmt: str) -> str:
+def _format_regex(fmt: str, *, year: str = r"\d{4}") -> str:
     """Return a regex that matches a whole string in the layout of fmt."""
-    # polars infers a format from a value with more than 9 fraction digits,
-    # then fails to convert it. So any number of digits can set the format.
-    specifiers = {"Y": r"\d{4}", "f": r"\d+", "z": r"([+-]\d{2}(:?\d{2})?|Z)"}
+    specifiers = {
+        "Y": year,
+        # Any number of fraction digits matches. When polars converts, it
+        # ignores digits after the ninth, and so does is_timestamp with %9f.
+        "f": r"\d+",
+        "p": "[AaPp][Mm]",
+        "z": r"([+-]\d{2}(:?\d{2})?|Z)",
+        "%": "%",
+    }
     # re.split puts the letter after each "%" at the odd positions.
     parts = re.split(r"%(.)", fmt)
     return (
         "^"
         + "".join(
-            specifiers.get(part, r"\d{1,2}") if i % 2 else part.replace(".", r"\.")
+            specifiers.get(part, r"\d{1,2}")
+            if i % 2
+            else re.sub(StringFunction._ESCAPE_REGEX_PATTERN, r"\\\1", part)
             for i, part in enumerate(parts)
         )
         + "$"
@@ -1438,9 +1445,12 @@ def _first_value_inferring_format(
         plc.Table([indices]), any_match, stream=stream
     ).columns()
     # Reduce on the GPU, so only one value is copied to the host.
-    return plc.reduce.reduce(
-        matching, plc.aggregation.min(), size_type, stream=stream
-    ).to_py(stream=stream)
+    return cast(
+        "int | None",
+        plc.reduce.reduce(
+            matching, plc.aggregation.min(), size_type, stream=stream
+        ).to_py(stream=stream),
+    )
 
 
 def _infer_datetime_format(val: str, *, date_only: bool) -> str | None:

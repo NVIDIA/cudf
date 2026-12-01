@@ -525,6 +525,7 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
             pl.exceptions.InvalidOperationError,
         ),
         (["foo", "2024-01-01junk"], False, pl.exceptions.ComputeError),
+        (["2024-01-01", "2024-01-01junk"], False, pl.exceptions.InvalidOperationError),
         (["2024-01-01T12:00:00Z"], False, pl.exceptions.ComputeError),
         (["2024-01-01 12:00:00+01:00", None], False, pl.exceptions.ComputeError),
         (["foo", "2024-01-01T12:00:00Z"], False, pl.exceptions.ComputeError),
@@ -550,6 +551,7 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
         "later_value_has_twelve_fraction_digits",
         "first_value_has_twelve_fraction_digits",
         "later_value_has_extra_text",
+        "later_value_has_extra_text_after_format",
         "first_value_has_time_zone",
         "first_value_has_offset",
         "later_value_has_time_zone",
@@ -574,6 +576,43 @@ def test_strptime_infer_error_type(engine: pl.GPUEngine, values, to_date, error)
     else:
         with pytest.raises(error):
             q.collect(engine=engine)
+
+
+@pytest.mark.parametrize(
+    "values, format",
+    [
+        (["2024-01-01", "2024-01-01junk"], "%Y-%m-%d"),
+        (["2024-01-01", "2024-01-01 "], "%Y-%m-%d"),
+        (["2024-01-01", "2024-01-01-05"], "%Y-%m-%d"),
+        (["01.02.2024", "01.02.20240"], "%d.%m.%Y"),
+        (["2024-01-01 03:30 PM", "2024-01-01 03:30 PMx"], "%Y-%m-%d %I:%M %p"),
+    ],
+    ids=["letters", "space", "digits", "year_digit", "after_meridiem"],
+)
+@pytest.mark.parametrize("strict", [True, False])
+def test_strptime_extra_text(engine: pl.GPUEngine, values, format, strict):
+    # polars rejects a value with text after the format. libcudf's
+    # is_timestamp ignores that text.
+    q = pl.LazyFrame({"a": values}).select(
+        pl.col("a").str.to_datetime(format, strict=strict, cache=False)
+    )
+    if not strict:
+        assert_gpu_result_equal(q, engine=engine)
+        return
+    with pytest.raises(pl.exceptions.InvalidOperationError):
+        q.collect(engine="in-memory")
+    if is_streaming_engine(engine):
+        with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
+    else:
+        with pytest.raises(pl.exceptions.InvalidOperationError):
+            q.collect(engine=engine)
+
+
+def test_strptime_regex_characters_in_format(engine: pl.GPUEngine):
+    df = pl.LazyFrame({"a": ["(2024) [01] 05+", "(2023) [12] 31+"]})
+    q = df.select(pl.col("a").str.to_date("(%Y) [%m] %d+", cache=False))
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_strptime_leap_second(engine: pl.GPUEngine):

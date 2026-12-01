@@ -14,11 +14,15 @@ include(rapids-test)
 rapids_test_init()
 
 add_library(cudf_test_support utilities/testing_main.cpp)
-target_sources(cudf_test_support PRIVATE $<TARGET_OBJECTS:cudftestutil_objects>)
-set_target_properties(cudf_test_support PROPERTIES INSTALL_RPATH "\$ORIGIN")
-target_link_libraries(cudf_test_support PUBLIC cudf::cudftestutil)
+set_target_properties(
+  cudf_test_support PROPERTIES INSTALL_RPATH "\$ORIGIN" POSITION_INDEPENDENT_CODE ON
+)
+target_link_libraries(
+  cudf_test_support
+  PUBLIC cudf::cudftestutil
+  PRIVATE cudf::cudftestutil_impl
+)
 cudf_link_test_frameworks(cudf_test_support ${BUILD_SHARED_LIBS} GTest::gmock GTest::gtest)
-target_compile_features(cudf_test_support PRIVATE cxx_std_20)
 target_compile_definitions(cudf_test_support PUBLIC CUDF_USE_PRIVATE_TEST_STARTUP)
 
 if(BUILD_SHARED_LIBS)

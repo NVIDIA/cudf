@@ -1559,18 +1559,6 @@ if(CUDF_BUILD_TESTUTIL)
   target_link_libraries(cudftestutil_impl INTERFACE cudf::cudftestutil)
   target_compile_features(cudftestutil_impl INTERFACE cxx_std_20)
 
-  # Base library for linking to cudf::cudftestutil, Note that targets should not directly link to
-  # cudf::cudftestutil_impl and should instead link to an OBJECT library that contains the compiled
-  # test utilities first
-  add_library(cudftestutil_objects OBJECT)
-  set_target_properties(cudftestutil_objects PROPERTIES POSITION_INDEPENDENT_CODE ON)
-  target_link_libraries(
-    cudftestutil_objects
-    PUBLIC cudf::cudftestutil GTest::gmock GTest::gtest
-    PRIVATE cudf::cudftestutil_impl
-  )
-  add_library(cudf::cudftestutil_objects ALIAS cudftestutil_objects)
-
   # Share a single framework runtime between a shared helper and its executables.
   function(cudf_link_test_frameworks target build_shared)
     if(build_shared)

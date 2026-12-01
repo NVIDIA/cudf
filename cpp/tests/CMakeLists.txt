@@ -13,21 +13,21 @@ enable_testing()
 include(rapids-test)
 rapids_test_init()
 
-add_library(cudf_test_support utilities/testing_main.cpp)
+add_library(cudf_test_helpers utilities/testing_main.cpp)
 set_target_properties(
-  cudf_test_support PROPERTIES INSTALL_RPATH "\$ORIGIN" POSITION_INDEPENDENT_CODE ON
+  cudf_test_helpers PROPERTIES INSTALL_RPATH "\$ORIGIN" POSITION_INDEPENDENT_CODE ON
 )
 target_link_libraries(
-  cudf_test_support
+  cudf_test_helpers
   PUBLIC cudf::cudftestutil
   PRIVATE cudf::cudftestutil_impl
 )
-cudf_link_test_frameworks(cudf_test_support ${BUILD_SHARED_LIBS} GTest::gmock GTest::gtest)
-target_compile_definitions(cudf_test_support PUBLIC CUDF_USE_PRIVATE_TEST_STARTUP)
+cudf_link_test_frameworks(cudf_test_helpers ${BUILD_SHARED_LIBS} GTest::gmock GTest::gtest)
+target_compile_definitions(cudf_test_helpers PUBLIC CUDF_USE_PRIVATE_TEST_STARTUP)
 
 if(BUILD_SHARED_LIBS)
   install(
-    TARGETS cudf_test_support
+    TARGETS cudf_test_helpers
     LIBRARY DESTINATION ${lib_dir}
             COMPONENT testing
             EXCLUDE_FROM_ALL
@@ -101,7 +101,7 @@ function(ConfigureTest CMAKE_TEST_NAME)
   )
 
   target_link_libraries(
-    ${CMAKE_TEST_NAME} PRIVATE cudf_test_support nvtx3::nvtx3-cpp
+    ${CMAKE_TEST_NAME} PRIVATE cudf_test_helpers nvtx3::nvtx3-cpp
                                $<TARGET_NAME_IF_EXISTS:conda_env> "${_CUDF_TEST_EXTRA_LIBS}"
   )
   rapids_cuda_set_runtime(${CMAKE_TEST_NAME} USE_STATIC ON)

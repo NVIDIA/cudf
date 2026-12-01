@@ -5,6 +5,7 @@
 
 from __future__ import annotations
 
+import dataclasses
 import uuid
 from typing import TYPE_CHECKING
 
@@ -22,6 +23,27 @@ if TYPE_CHECKING:
 
 _MEMORY_TYPES = {int(member): member.name.lower() for member in MemoryType}
 _U64_MAX = 2**64 - 1
+
+
+@dataclasses.dataclass
+class ReservationTotal:
+    """
+    A validated reservation total.
+
+    Notes
+    -----
+    `total` is validated to be in the range [0, _U64_MAX].
+    """
+
+    token: ReservationContext
+    attribution: tuple[uuid.UUID | None, str | None]
+    memory_id: uuid.UUID
+    memory_type: int
+    total: int
+
+    @property
+    def key(self) -> tuple[ReservationContext, int]:
+        return (self.token, self.memory_type)
 
 
 class ReservationDeltaIngestor:
@@ -48,8 +70,6 @@ class ReservationDeltaIngestor:
             quent_bindings.ReservationOccupancyDynamicFsmHandle,
         ] = {}
         self._completed_tokens: set[ReservationContext] = set()
-        self._generation_namespace = uuid.uuid4()
-        self._next_generation = 0
         self._dropped_event_count = 0
         self._diagnostics: dict[str, tuple[int, str]] = {}
 
@@ -73,26 +93,22 @@ class ReservationDeltaIngestor:
                     "discarded-delta", f"discarded reservation delta {index}: {error}"
                 )
 
-    def _ingest_one(
-        self,
-        timestamp: int,
-        token: ReservationContext,
-        memory_type: int,
-        delta: int,
-    ) -> None:
+    def _validate(
+        self, token: ReservationContext, memory_type: int, delta: int
+    ) -> ReservationTotal | None:
         attribution = self._registry.resolve(token)
         if attribution is None:
             self._diagnose(
                 "unknown-context", f"unknown reservation context token {token}"
             )
-            return
+            return None
         memory_id = self._memory_ids.get(memory_type)
         if memory_id is None:
             self._diagnose(
                 "unknown-memory-type",
                 f"unknown reservation memory type {memory_type}",
             )
-            return
+            return None
         key = (token, memory_type)
         previous = self._balances.get(key, 0)
         total = previous + delta
@@ -104,7 +120,7 @@ class ReservationDeltaIngestor:
                 f"reservation occupancy underflow for token {token}, "
                 f"memory type {memory_type}: {previous} + {delta}",
             )
-            return
+            return None
         if total > _U64_MAX:
             # As with underflow, keep the last valid balance rather than resync
             # to a value that cannot be represented by the telemetry schema.
@@ -113,32 +129,45 @@ class ReservationDeltaIngestor:
                 f"reservation occupancy overflow for token {token}, "
                 f"memory type {memory_type}: {previous} + {delta}",
             )
+            return None
+
+        return ReservationTotal(token, attribution, memory_id, memory_type, total)
+
+    def _ingest_one(
+        self,
+        timestamp: int,
+        token: ReservationContext,
+        memory_type: int,
+        delta: int,
+    ) -> None:
+        reservation_total = self._validate(token, memory_type, delta)
+        if reservation_total is None:
             return
 
-        handle = self._handles.get(key)
+        handle = self._handles.get(reservation_total.key)
         if handle is None:
-            actor, site = attribution
-            generation = self._next_generation
-            self._next_generation += 1
-            identifier = uuid.uuid5(
-                self._generation_namespace,
-                f"reservation-occupancy:{generation}:{memory_type}",
-            )
-            handle = self._observer.handle(identifier).into_dynamic()
+            actor, site = reservation_total.attribution
+            handle = self._observer.handle(uuid.uuid4()).into_dynamic()
             handle.created_at(
                 timestamp,
                 worker=self._worker_id,
                 actor=actor,
                 site=site,
             )
-            self._handles[key] = handle
+            self._handles[reservation_total.key] = handle
         handle.held_at(
             timestamp,
-            memory={"target": memory_id, "data": {"bytes": total}},
+            memory={
+                "target": reservation_total.memory_id,
+                "data": {"bytes": reservation_total.total},
+            },
         )
-        self._balances[key] = total
-        if total == 0 and token in self._completed_tokens:
-            self._release(key, timestamp)
+        self._balances[reservation_total.key] = reservation_total.total
+        if (
+            reservation_total.total == 0
+            and reservation_total.token in self._completed_tokens
+        ):
+            self._release(reservation_total.key, timestamp)
 
     def diagnostics(self) -> list[str]:
         """Return accumulated non-fatal telemetry diagnostics."""

@@ -10,7 +10,6 @@ import itertools
 import math
 import operator
 import struct
-from bisect import bisect_left
 from collections import deque
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -64,6 +63,7 @@ if TYPE_CHECKING:
     import cudf_polars_quent as _quent
 
     from cudf_streaming import CardinalityEstimator
+    from pylibcudf.span import Span
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
@@ -451,12 +451,35 @@ async def run_with_reservation[**P, T](
         return await ir_context.to_thread(func, *args, **kwargs)
 
 
-def _column_buffer_ranges(column: plc.Column) -> Iterator[tuple[int, int]]:
+def _column_buffer_tokens(column: plc.Column) -> Iterator[int]:
     for buffer in (column.data(), column.null_mask()):
-        if buffer is not None and buffer.ptr and buffer.size:
-            yield buffer.ptr, buffer.ptr + buffer.size
+        if buffer is not None and buffer.size:
+            yield _buffer_token(buffer)
     for child in column.children():
-        yield from _column_buffer_ranges(child)
+        yield from _column_buffer_tokens(child)
+
+
+def _buffer_token(buffer: Span) -> int:
+    # Column views and reused masks keep the same span. A byte view retains
+    # its parent span, so follow that link through additional views. The
+    # live columns keep these objects alive throughout the comparison.
+    while isinstance(buffer, plc.gpumemoryview) and isinstance(
+        buffer.obj, plc.gpumemoryview
+    ):
+        buffer = buffer.obj
+    return id(buffer)
+
+
+def _shared_output_columns(df: DataFrame, source: DataFrame) -> list[bool]:
+    input_tokens = {
+        token
+        for column in source.table.columns()
+        for token in _column_buffer_tokens(column)
+    }
+    return [
+        any(token in input_tokens for token in _column_buffer_tokens(column))
+        for column in df.table.columns()
+    ]
 
 
 def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
@@ -466,30 +489,7 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
     Source buffers must be valid on ``source.stream``. Copies run on
     ``df.stream`` and may synchronize it for variable-width columns.
     """
-    # IR nodes can rebuild views through exporters that hide the original
-    # allocation owner. Aliased views can have different owner objects and
-    # starting addresses, so compare the live buffer ranges directly.
-    source_ranges = sorted(
-        interval
-        for column in source.table.columns()
-        for interval in _column_buffer_ranges(column)
-    )
-    if not source_ranges:
-        return df.table
-
-    starts, ends = zip(*source_ranges, strict=True)
-    max_ends = tuple(itertools.accumulate(ends, max))
-
-    def shares_input(column: plc.Column) -> bool:
-        for start, end in _column_buffer_ranges(column):
-            # Any intersecting source range must start before the output ends.
-            index = bisect_left(starts, end) - 1
-            if index >= 0 and max_ends[index] > start:
-                return True
-        return False
-
-    columns = df.table.columns()
-    shared = [shares_input(column) for column in columns]
+    shared = _shared_output_columns(df, source)
     if not any(shared):
         return df.table
 
@@ -503,7 +503,9 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
         return plc.Table(
             [
                 column.copy(stream=stream) if aliases_input else column
-                for column, aliases_input in zip(columns, shared, strict=True)
+                for column, aliases_input in zip(
+                    df.table.columns(), shared, strict=True
+                )
             ],
             num_rows=df.num_rows,
         )

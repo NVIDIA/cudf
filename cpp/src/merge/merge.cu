@@ -54,8 +54,7 @@ template <bool has_nulls>
 struct row_lexicographic_tagged_comparator {
   // merge() requires identical recursive types before constructing the merge queue.
   using physical_comparator =
-    cudf::detail::row::lexicographic::equal_scale_physical_element_comparator<
-      cudf::detail::row::lexicographic::sorting_physical_element_comparator>;
+    cudf::detail::row::lexicographic::sorting_physical_element_comparator<true>;
 
   row_lexicographic_tagged_comparator(table_device_view const lhs,
                                       table_device_view const rhs,

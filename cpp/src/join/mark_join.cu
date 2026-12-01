@@ -728,7 +728,7 @@ mark_join::mark_join(cudf::table_view const& left,
       cudf::detail::row::equality::self_comparator{_preprocessed_left}.equal_to<true>(
         nullate::YES{},
         compare_nulls,
-        cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+        cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
     auto const d_left_hasher =
       cudf::detail::row::hash::row_hasher{_preprocessed_left}.device_hasher(nullate::YES{});
     do_build_and_filter(d_left_hasher, d_left_comparator);
@@ -737,7 +737,7 @@ mark_join::mark_join(cudf::table_view const& left,
       cudf::detail::row::equality::self_comparator{_preprocessed_left}.equal_to<false>(
         nullate::YES{},
         compare_nulls,
-        cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+        cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
     auto const d_left_hasher =
       cudf::detail::row::hash::row_hasher{_preprocessed_left}.device_hasher(nullate::YES{});
     do_build_and_filter(d_left_hasher, d_left_comparator);
@@ -775,7 +775,7 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_anti_join(
       auto d_left_right_nan_comparator = d_left_right_comparator.equal_to<true>(
         nullate::YES{},
         _nulls_equal,
-        cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+        cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
       return mark_probe_and_retrieve(right,
                                      preprocessed_right,
                                      kind,
@@ -786,7 +786,7 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_anti_join(
       auto d_left_right_nan_comparator = d_left_right_comparator.equal_to<false>(
         nullate::YES{},
         _nulls_equal,
-        cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+        cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
       return mark_probe_and_retrieve(right,
                                      preprocessed_right,
                                      kind,

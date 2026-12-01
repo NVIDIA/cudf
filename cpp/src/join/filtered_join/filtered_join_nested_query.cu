@@ -37,7 +37,7 @@ void filtered_join::query_right_table_nested(
     cudf::detail::row::equality::two_table_comparator{_preprocessed_right, preprocessed_left}
       .equal_to<true>(nullate::YES{},
                       _nulls_equal,
-                      cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+                      cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
   cuco::static_set_ref set_ref{empty_sentinel_key,
                                comparator_adapter{comparator},
                                nested_probing_scheme{},

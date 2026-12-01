@@ -371,7 +371,7 @@ TYPED_TEST(NaNTableViewTest, TestEqualityComparatorTwoTableNaNCase)
   auto const got      = two_table_equality(lhs,
                                       rhs,
                                       column_order,
-                                      cudf::detail::row::equality::physical_equality_comparator{},
+                                      cudf::detail::row::equality::physical_equality_comparator<>{},
                                       stream,
                                       mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(
@@ -383,7 +383,7 @@ TYPED_TEST(NaNTableViewTest, TestEqualityComparatorTwoTableNaNCase)
     two_table_equality(lhs,
                        rhs,
                        column_order,
-                       cudf::detail::row::equality::nan_equal_physical_equality_comparator{},
+                       cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{},
                        stream,
                        mr);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(nan_equal_expected,

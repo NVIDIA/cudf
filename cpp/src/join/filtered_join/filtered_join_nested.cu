@@ -27,7 +27,7 @@ void filtered_join::insert_right_table_nested(cuda::stream_ref stream)
     cudf::detail::row::equality::self_comparator{_preprocessed_right}.equal_to<true>(
       nullate::YES{},
       _nulls_equal,
-      cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
   cuco::static_set_ref set_ref{empty_sentinel_key,
                                insertion_adapter{comparator},
                                nested_probing_scheme{},

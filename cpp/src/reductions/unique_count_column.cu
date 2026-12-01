@@ -66,7 +66,7 @@ cudf::size_type unique_count(column_view const& input,
   auto const comp = comparator.equal_to<false>(
     nullate::DYNAMIC{cudf::has_nulls(input_table_view)},
     null_equality::EQUAL,
-    cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
+    cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
 
   return thrust::count_if(
     rmm::exec_policy_nosync(stream, temp_mr),

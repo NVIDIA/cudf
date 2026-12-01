@@ -423,8 +423,7 @@ class key_remap_table : public key_remap_table_interface {
         cudf::detail::row::equality::two_table_comparator(preprocessed_left, _preprocessed_right);
       // key_remapping_impl::probe rejects unequal recursive types before reaching this path.
       using physical_comparator =
-        cudf::detail::row::equality::equal_scale_physical_equality_comparator<
-          cudf::detail::row::equality::nan_equal_physical_equality_comparator>;
+        cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
 
       auto const left_row_hasher = cudf::detail::row::hash::row_hasher{preprocessed_left};
       auto const d_left_hasher   = left_row_hasher.device_hasher(cudf::nullate::DYNAMIC{HAS_NULLS});

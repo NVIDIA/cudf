@@ -130,7 +130,7 @@ struct struct_equality_functor {
 };
 
 template <
-  typename PhysicalEqualityComparator = cudf::detail::row::equality::physical_equality_comparator>
+  typename PhysicalEqualityComparator = cudf::detail::row::equality::physical_equality_comparator<>>
 void apply_struct_equality_op(mutable_column_view& out,
                               column_view const& lhs,
                               column_view const& rhs,

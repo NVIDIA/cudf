@@ -76,8 +76,10 @@ __device__ void update_row(State& state,
     }
     return filter(context..., row, &selected, load.template operator()<A>(filter_inputs)...);
   });
-  state.error       = cuda::std::max(state.error, filter_error);
-  if (filter_error != errc::SUCCESS || !selected) { return; }
+
+  state.error = cuda::std::max(state.error, filter_error);
+
+  if (!selected) { return; }
 
   auto update_error = Inputs::map([&]<typename... A> {
     return [&]<int... I>(cuda::std::integer_sequence<int, I...>, auto... context) {
@@ -87,7 +89,8 @@ __device__ void update_row(State& state,
                     load.template operator()<A>(inputs)...);
     }(State::types::indexed, context...);
   });
-  state.error       = cuda::std::max(state.error, update_error);
+
+  state.error = cuda::std::max(state.error, update_error);
 }
 
 template <typename State, typename Merge, typename... Context>

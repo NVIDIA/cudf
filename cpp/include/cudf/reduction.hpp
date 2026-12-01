@@ -302,6 +302,12 @@ using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
  * `cudf::size_type` and are passed only when `indexed_filter` or `indexed_update` is true for the
  * corresponding callback.
  *
+ * Callback error codes are merged as returned using the maximum error code and propagated
+ * alongside state as values. Errors from initialization, update, or merge do not short-circuit
+ * later callbacks or trigger conditional error handling. UDFs decide how to handle errors and
+ * must leave state safe for subsequent callbacks to consume, even when returning an error. With @c
+ * fallible::YES, the merged error is reported after device execution completes.
+ *
  * Inputs follow transform's decoded types, including dictionary keys and @c cudf::string_view.
  * State and outputs support fixed-width types and strings.
  * Update receives only `inputs`; filter receives only `filter_inputs`. Column lengths must match

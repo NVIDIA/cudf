@@ -93,10 +93,6 @@ reduction_shape validate_reduce(reduce_udf const& udf,
     !udf.init.empty() && !udf.update.empty() && !udf.merge.empty() && !udf.finalize.empty(),
     "The init, update, merge, and finalize symbols are required",
     std::invalid_argument);
-  CUDF_EXPECTS(!udf.init.starts_with("cudf_") && !udf.update.starts_with("cudf_") &&
-                 !udf.merge.starts_with("cudf_") && !udf.finalize.starts_with("cudf_"),
-               "UDF symbols must not begin with 'cudf_'",
-               std::invalid_argument);
 
   auto supported_type = [](data_type type) {
     return type.id() != type_id::EMPTY && (is_fixed_width(type) || type.id() == type_id::STRING);

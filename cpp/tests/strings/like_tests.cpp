@@ -38,6 +38,11 @@ TEST_F(StringsLikeTests, TrailingNullCharacter)
     results =
       cudf::strings::like(sv, cudf::strings_column_view(patterns), cudf::string_scalar("\\"));
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_patterns);
+
+    auto const expected_mid =
+      cudf::test::fixed_width_column_wrapper<bool>({false, true, true, false, false});
+    results = cudf::strings::like(sv, std::string_view("%a" + nul + "%"), "\\");
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_mid);
   }
 }
 

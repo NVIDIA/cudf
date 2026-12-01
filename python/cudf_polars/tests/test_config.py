@@ -1198,7 +1198,7 @@ def test_kvikio_nthreads_default(monkeypatch: pytest.MonkeyPatch) -> None:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
         m.delenv("KVIKIO_NTHREADS", raising=False)
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
-        assert config.executor.kvikio_nthreads == 32
+        assert config.executor.kvikio_nthreads == 16
 
     with monkeypatch.context() as m:
         m.delenv("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS", raising=False)
@@ -1369,7 +1369,7 @@ def test_configure_kvikio_multi_poll_resolves_default_threads(
         cudf_polars.utils.config.pylibcudf.utils, "_set_up_kvikio", lambda _: None
     )
     configure_kvikio(None)
-    assert kvikio.defaults.get("num_threads") == 32
+    assert kvikio.defaults.get("num_threads") == 16
 
 
 def test_configure_kvikio_multi_poll_does_not_reset_reactor_settings(

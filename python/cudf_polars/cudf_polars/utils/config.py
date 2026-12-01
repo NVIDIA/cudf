@@ -292,7 +292,7 @@ def resolve_kvikio_nthreads(
 
     Defaults to 256 for the ``EASY_THREADPOOL`` backend (tuned for cloud
     object-store IO). Under ``MULTI_POLL``, this pool is only used for local
-    (non-remote) I/O and defaults to 32, enough to keep a local NVMe drive
+    (non-remote) I/O and defaults to 16, enough to keep a local NVMe drive
     busy. Either default can be overridden with the ``KVIKIO_NTHREADS``
     environment variable. ``remote_io_backend`` should be the already-resolved
     backend (e.g. via :func:`resolve_kvikio_remote_io_backend`); if omitted, it
@@ -305,7 +305,7 @@ def resolve_kvikio_nthreads(
         return int(value)
     if remote_io_backend is None:
         remote_io_backend = resolve_kvikio_remote_io_backend(executor_options)
-    default = 32 if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL else 256
+    default = 16 if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL else 256
     return int(os.environ.get("KVIKIO_NTHREADS", default))
 
 
@@ -1159,7 +1159,7 @@ class StreamingExecutor:
         ``EASY_THREADPOOL``; ``MULTI_POLL`` remote I/O uses the reactor threads
         instead, controlled separately by ``kvikio_reactor_count``). Defaults
         to 256 (tuned for cloud object-store IO) when
-        ``kvikio_remote_io_backend`` is ``EASY_THREADPOOL``, and to 32 under
+        ``kvikio_remote_io_backend`` is ``EASY_THREADPOOL``, and to 16 under
         ``MULTI_POLL``, where the pool only serves local file I/O. This can be
         set via
 

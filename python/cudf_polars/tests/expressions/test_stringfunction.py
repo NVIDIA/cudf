@@ -743,6 +743,14 @@ def test_strptime_time_zone(engine: pl.GPUEngine, time_zone):
         assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
+def test_strptime_time_zone_infer_format_raises(engine: pl.GPUEngine):
+    # polars can infer formats with a UTC offset, like "+10:00", for a
+    # datetime with a time zone. cudf-polars can't.
+    df = pl.LazyFrame({"a": ["2024-01-01 10:30:00+10:00", None]})
+    q = df.select(pl.col("a").str.to_datetime(time_zone="UTC", cache=False))
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
 @pytest.mark.parametrize(
     "target, repl",
     [("a", "a"), ("Wı", "☺"), ("FG", ""), ("doesnotexist", "blahblah")],  # noqa: RUF001

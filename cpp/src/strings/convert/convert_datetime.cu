@@ -31,6 +31,7 @@
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.min.h>
+#include <cuda/std/cstdlib>
 #include <cuda/std/optional>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -872,6 +873,19 @@ struct datetime_formatter_fn {
             bytes += d_format_names.element<cudf::string_view>(month_idx).size_bytes();
           break;
         }
+        case 'Y':    // year
+        case 'G': {  // ISO year
+          bytes += item.length;
+          // only timestamps before the epoch can have a negative year
+          if (tstamp.time_since_epoch().count() < 0) {
+            if (!days.has_value()) { days = days_from_timestamp(); }
+            auto const ymd = cuda::std::chrono::year_month_day(days.value());
+            auto const year =
+              item.value == 'G' ? get_iso_week_year(ymd).second : static_cast<int32_t>(ymd.year());
+            bytes += static_cast<size_type>(year < 0);  // for the '-' sign
+          }
+          break;
+        }
         case 'p':  // AM/PM
         {
           auto const times = get_time_components(tstamp.time_since_epoch().count());
@@ -979,13 +993,16 @@ struct datetime_formatter_fn {
       // special logic for each specifier
       switch (item.value) {
         case 'Y':  // 4-digit year
-          copy_value = static_cast<int32_t>(ymd.year());
+        {
+          auto const year = static_cast<int32_t>(ymd.year());
+          if (year < 0) { *ptr++ = '-'; }
+          copy_value = cuda::std::abs(year);
           break;
+        }
         case 'y':  // 2-digit year
         {
-          auto year = static_cast<int32_t>(ymd.year());
-          // remove hundredths digits and above
-          copy_value = year - ((year / 100) * 100);
+          // last 2 digits of the year
+          copy_value = cuda::std::abs(static_cast<int32_t>(ymd.year())) % 100;
           break;
         }
         case 'm':  // month
@@ -1068,7 +1085,8 @@ struct datetime_formatter_fn {
         case 'V':    // ISO week number
         case 'G': {  // ISO year number
           auto const [week, year] = get_iso_week_year(ymd);
-          copy_value              = item.value == 'G' ? year : week;
+          if (item.value == 'G' && year < 0) { *ptr++ = '-'; }
+          copy_value = item.value == 'G' ? cuda::std::abs(year) : week;
           break;
         }
         case 'a':    // abbreviated day of the week

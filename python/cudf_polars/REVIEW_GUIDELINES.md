@@ -373,13 +373,51 @@ if left_count == 1 or right_count == 1:
     return broadcast_join(...)
 ```
 
-### Empty ranks and side-effecting actors
+### Require empty chunks only for a specific semantic or protocol reason
 
-- A rank or channel with no chunks must still send a correctly typed empty
-  chunk (`empty_table_chunk(ir, context, stream)`) and still take part in
-  collectives.
-- Sink, write, and callback actors must act on one rank only when the input
-  metadata is `duplicated`. The other ranks must still drain their input.
+A data channel may send metadata and then end without sending any data
+chunks. Distinguish **zero chunks**, **a zero-row chunk with a schema**, and
+**a zero-column table**. They are not always interchangeable, but an empty
+rank does not by itself require a data chunk.
+`ChannelMetadata.local_count` is an estimate, not an exact message-count
+promise: `local_count=1` alone does not require emitting an empty chunk.
+
+Require a correctly typed empty chunk only when a concrete consumer or
+operation needs it:
+
+- **Evaluation on empty input must still produce a result.** Global reductions
+  such as `len()` and `sum()`, and scalar selections, can produce a row even
+  when their input has no rows. Evaluate the operation on a typed empty
+  input at the boundary responsible for that result; merely forwarding an
+  empty output chunk would lose the scalar result. `chunkwise_evaluate`
+  supports this through `handle_empty_input=True`.
+- **A protocol requires a data item for a partition, sequence slot, or
+  completion result.** For example, paired chunkwise joins require matching
+  partition sequence numbers, and sink actors emit an empty result chunk on
+  completion. Preserve the specific protocol; do not apply its requirement
+  to unrelated channels.
+- **Materialization needs the schema after receiving no data.** An AllGather
+  with no inserted chunks can produce a zero-column table. Restore the
+  expected schema with `empty_table_chunk` where that result becomes a typed
+  table. This does not require every input rank to insert an empty chunk.
+
+Otherwise, metadata followed by end-of-stream is sufficient. Pass-through,
+fanout, and replay actors do not need to manufacture data for an empty
+input. The final result collector can construct a typed empty result from
+`ir.schema` when no chunks arrive. Multi-input consumers may construct an
+empty operand locally, as `default_node_multi` does when another input has
+rows; upstream producers need not all emit placeholders.
+
+All ranks must still participate in required collectives and finish
+insertion, including ranks that insert zero chunks. A reviewer requesting
+an empty chunk must identify the consumer or protocol and explain the
+incorrect result or failure without it. An empty local rank or an estimated
+chunk count is insufficient evidence.
+
+### Drain duplicated input in side-effecting actors
+
+Sink, write, and callback actors must act on one rank only when the input
+metadata is `duplicated`. The other ranks must still drain their input.
 
 ## Translation
 

@@ -21,6 +21,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/io/experimental/parquet_footer.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/null_mask.hpp>
@@ -39,6 +40,7 @@
 
 #include <src/io/parquet/parquet_gpu.hpp>
 #include <src/io/parquet/stats_filter_helpers.hpp>
+#include <src/io/utilities/base64_utilities.hpp>
 
 #include <algorithm>
 #include <array>
@@ -7197,6 +7199,100 @@ TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
   }
 }
 
+TEST_F(ParquetReaderTest, DictionaryPageStringSizeOverflowThrows)
+{
+  namespace pq = cudf::io::parquet;
+
+  // Every row references the same 1 MiB dictionary entry, so the file is small but its single data
+  // page decodes to 4 GiB of string data, more than a page's 32-bit string size can hold
+  auto constexpr num_rows   = 4096;
+  auto constexpr string_len = int32_t{1} << 20;
+
+  // PLAIN dictionary page with one entry: [4-byte length][string bytes]
+  std::vector<uint8_t> dict_body(sizeof(int32_t) + string_len, 'x');
+  std::memcpy(dict_body.data(), &string_len, sizeof(string_len));
+  pq::PageHeader dict_header;
+  dict_header.type                              = pq::PageType::DICTIONARY_PAGE;
+  dict_header.uncompressed_page_size            = static_cast<int32_t>(dict_body.size());
+  dict_header.compressed_page_size              = static_cast<int32_t>(dict_body.size());
+  dict_header.dictionary_page_header.num_values = 1;
+  dict_header.dictionary_page_header.encoding   = pq::Encoding::PLAIN;
+  std::vector<uint8_t> dict_header_bytes;
+  pq::detail::CompactProtocolWriter{&dict_header_bytes}.write(dict_header);
+
+  // RLE_DICTIONARY data page: a 1-bit index width, then one RLE run of `num_rows` zero indices
+  std::vector<uint8_t> data_body{1};
+  append_uleb128(data_body, num_rows << 1);
+  data_body.push_back(0);
+  auto const data_header_bytes = parquet_delta_test::serialize_data_page_header(
+    num_rows, pq::Encoding::RLE_DICTIONARY, data_body.size());
+
+  int64_t const dict_page_offset = 4;  // immediately after the leading "PAR1" magic
+  int64_t const data_page_offset = dict_page_offset + dict_header_bytes.size() + dict_body.size();
+  int64_t const chunk_size =
+    data_page_offset - dict_page_offset + data_header_bytes.size() + data_body.size();
+
+  pq::FileMetaData file_metadata;
+  file_metadata.version  = 1;
+  file_metadata.num_rows = num_rows;
+  file_metadata.schema.reserve(2);
+  auto& root           = file_metadata.schema.emplace_back();
+  root.name            = "schema";
+  root.num_children    = 1;
+  root.repetition_type = pq::FieldRepetitionType::UNSPECIFIED;
+  auto& col            = file_metadata.schema.emplace_back();
+  col.type             = pq::Type::BYTE_ARRAY;
+  col.repetition_type  = pq::FieldRepetitionType::REQUIRED;
+  col.name             = "a";
+  col.converted_type   = pq::ConvertedType::UTF8;
+
+  auto& row_group              = file_metadata.row_groups.emplace_back();
+  row_group.total_byte_size    = chunk_size;
+  row_group.num_rows           = num_rows;
+  auto& chunk                  = row_group.columns.emplace_back();
+  chunk.file_offset            = dict_page_offset;
+  auto& meta                   = chunk.meta_data;
+  meta.type                    = pq::Type::BYTE_ARRAY;
+  meta.encodings               = {pq::Encoding::PLAIN, pq::Encoding::RLE_DICTIONARY};
+  meta.path_in_schema          = {"a"};
+  meta.codec                   = pq::Compression::UNCOMPRESSED;
+  meta.num_values              = num_rows;
+  meta.total_uncompressed_size = chunk_size;
+  meta.total_compressed_size   = chunk_size;
+  meta.dictionary_page_offset  = dict_page_offset;
+  meta.data_page_offset        = data_page_offset;
+  auto const footer            = parquet_delta_test::serialize_footer(file_metadata);
+
+  std::vector<uint8_t> file{'P', 'A', 'R', '1'};
+  auto append = [&file](auto const& bytes) { file.insert(file.end(), bytes.begin(), bytes.end()); };
+  append(dict_header_bytes);
+  append(dict_body);
+  append(data_header_bytes);
+  append(data_body);
+  append(footer);
+  auto const footer_len    = static_cast<uint32_t>(footer.size());
+  auto const* footer_len_p = reinterpret_cast<uint8_t const*>(&footer_len);
+  file.insert(file.end(), footer_len_p, footer_len_p + sizeof(footer_len));
+  file.insert(file.end(), {'P', 'A', 'R', '1'});
+
+  auto const read_opts = cudf::io::parquet_reader_options::builder(
+                           cudf::io::source_info{cudf::host_span<std::byte const>{
+                             reinterpret_cast<std::byte const*>(file.data()), file.size()}})
+                           .build();
+  EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+
+  // The chunked reader computes string sizes in a separate preprocessing step
+  EXPECT_THROW(
+    {
+      auto reader =
+        cudf::io::chunked_parquet_reader(std::size_t{1} << 30, std::size_t{1} << 30, read_opts);
+      while (reader.has_next()) {
+        std::ignore = reader.read_chunk();
+      }
+    },
+    cudf::logic_error);
+}
+
 template <typename T>
 struct ParquetReaderDecimalWidthTest : public ParquetReaderTest {
   static constexpr auto scale = numeric::scale_type{-2};
@@ -8523,4 +8619,58 @@ TEST_F(ParquetReaderTest, RequiredStringLeafWithNullableAncestorUnderList)
 
   // Compare
   CUDF_TEST_EXPECT_TABLES_EQUAL(table_view{{expected->view()}}, result.tbl->view());
+}
+
+TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
+{
+  // Second-resolution durations are only read back as such when the arrow schema is applied
+  auto const durations =
+    cudf::test::fixed_width_column_wrapper<cudf::duration_s, int64_t>{{1, 2, 3}};
+  auto const input = table_view{{durations}};
+
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+      .write_arrow_schema(true)
+      .build());
+  auto const sources = cudf::io::make_datasources(
+    cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}});
+  auto const footers = cudf::io::read_parquet_footers(sources);
+  ASSERT_EQ(footers.size(), 1);
+  auto const& kv_metadata = footers[0].key_value_metadata;
+  auto const kv_idx       = std::distance(
+    kv_metadata.begin(),
+    std::ranges::find(kv_metadata, "ARROW:schema", &cudf::io::parquet::KeyValue::key));
+  ASSERT_LT(kv_idx, std::ssize(kv_metadata));
+
+  // Parquet files end with the footer, a 4-byte footer length, and the 4-byte "PAR1" magic
+  uint32_t footer_len = 0;
+  std::memcpy(&footer_len, buffer.data() + buffer.size() - 8, sizeof(footer_len));
+  auto const data_end = buffer.begin() + (buffer.size() - 8 - footer_len);
+
+  // Reads the file back with `append` added to the end of the arrow:schema message
+  auto const read_type_with_appended_bytes = [&](std::string const& append) {
+    auto footer    = footers[0];
+    auto& kv_value = footer.key_value_metadata[kv_idx].value;
+    kv_value =
+      cudf::io::detail::base64_encode(cudf::io::detail::base64_decode(kv_value.value()) + append);
+    auto const footer_bytes = cudf::io::parquet::experimental::write_parquet_footer_bytes(footer);
+
+    std::vector<char> file(buffer.begin(), data_end);
+    file.insert(file.end(), footer_bytes.begin(), footer_bytes.end());
+    auto const new_footer_len = static_cast<uint32_t>(footer_bytes.size());
+    auto const* len_bytes     = reinterpret_cast<char const*>(&new_footer_len);
+    file.insert(file.end(), len_bytes, len_bytes + sizeof(new_footer_len));
+    file.insert(file.end(), {'P', 'A', 'R', '1'});
+
+    auto const result = cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(
+        cudf::io::source_info{cudf::host_span<char const>{file.data(), file.size()}})
+        .build());
+    return result.tbl->get_column(0).type().id();
+  };
+
+  EXPECT_EQ(read_type_with_appended_bytes(""), cudf::type_id::DURATION_SECONDS);
+  // The arrow:schema message has no body, so trailing bytes make it invalid and it is ignored
+  EXPECT_NE(read_type_with_appended_bytes(std::string(8, '\0')), cudf::type_id::DURATION_SECONDS);
 }

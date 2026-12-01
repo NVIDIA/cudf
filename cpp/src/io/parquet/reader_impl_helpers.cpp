@@ -1271,10 +1271,8 @@ std::optional<std::string_view> decode_ipc_message(std::string_view const serial
     return std::nullopt;
   }
 
-  // Check if the remaining message size is smaller than the expected metadata length
-  // TODO: Since the arrow:schema message doesn't have a body,
-  // the following check may be made tighter from < to ==
-  if (message_size < metadata_len) {
+  // The arrow:schema message has no body, so the metadata must span the rest of the message
+  if (message_size != metadata_len) {
     CUDF_LOG_WARN("Parquet reader encountered unexpected arrow:schema message length.",
                   "arrow:schema not processed.");
     return std::nullopt;

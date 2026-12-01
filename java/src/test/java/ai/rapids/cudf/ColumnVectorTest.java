@@ -7793,6 +7793,7 @@ void testGetJSONObjectWithInvalidQueries() {
     try {
       try (ColumnVector cv = new ColumnVector(DType.INT32, 4, Optional.of(0L), singleData, null, null)) {
         singleState = cv.offHeap;
+        singleData.setEventHandler(refCount -> assertFalse(singleState.isClean()));
         assertFalse(singleState.isClean());
         assertFalse(singleData.cleaner.isLeakExpected());
         cv.noWarnLeakExpected();
@@ -7837,6 +7838,7 @@ void testGetJSONObjectWithInvalidQueries() {
       try (ColumnVector cv = new ColumnVector(
           DType.INT32, 4, Optional.empty(), multiData, multiValid, null)) {
         multiState = cv.offHeap;
+        multiData.setEventHandler(refCount -> assertFalse(multiState.isClean()));
         assertFalse(multiState.isClean());
         assertEquals(0L, cv.getNullCount());
         assertTrue(cv.hasValidityVector());
@@ -7886,6 +7888,25 @@ void testGetJSONObjectWithInvalidQueries() {
   }
 
   @Test
+  public void testNativeOwnedOffHeapStateCleanup() {
+    ColumnVector.OffHeapState state;
+    try (ColumnVector input = ColumnVector.fromStrings("a", null, "bc");
+         ColumnVector expected = ColumnVector.fromStrings("A", null, "BC")) {
+      try (ColumnVector result = input.upper()) {
+        state = result.offHeap;
+        assertColumnsAreEqual(expected, result);
+        assertEquals(1L, result.getNullCount());
+        assertTrue(result.hasValidityVector());
+        assertFalse(state.isClean());
+        assertFalse(state.isLeakExpected());
+        result.noWarnLeakExpected();
+        assertTrue(state.isLeakExpected());
+      }
+      assertTrue(state.isClean());
+    }
+  }
+
+  @Test
   public void testOffHeapStateConcurrentIsCleanAndNoWarnLeakExpected() throws InterruptedException {
     DeviceMemoryBuffer b1 = new DeviceMemoryBuffer(1L, 8L, (MemoryBuffer.MemoryBufferCleaner) null);
     DeviceMemoryBuffer b2 = new DeviceMemoryBuffer(2L, 8L, (MemoryBuffer.MemoryBufferCleaner) null);
@@ -7893,12 +7914,23 @@ void testGetJSONObjectWithInvalidQueries() {
     AtomicReference<Throwable> failure = new AtomicReference<>();
     AtomicBoolean stop = new AtomicBoolean(false);
 
-    Thread reader = new Thread(() -> {
+    Thread cleanReader = new Thread(() -> {
       try {
         while (!stop.get()) {
           ColumnVector.OffHeapState state = current.get();
           if (state != null) {
             state.isClean();
+          }
+        }
+      } catch (Throwable t) {
+        failure.compareAndSet(null, t);
+      }
+    });
+    Thread leakReader = new Thread(() -> {
+      try {
+        while (!stop.get()) {
+          ColumnVector.OffHeapState state = current.get();
+          if (state != null) {
             state.noWarnLeakExpected();
           }
         }
@@ -7906,18 +7938,21 @@ void testGetJSONObjectWithInvalidQueries() {
         failure.compareAndSet(null, t);
       }
     });
-    reader.start();
+    cleanReader.start();
+    leakReader.start();
     try {
       for (int i = 0; i < 20_000 && failure.get() == null; i++) {
         long viewHandle = ColumnVector.initViewHandle(DType.INT32, 0, 0, null, null, null, null);
-        ColumnVector.OffHeapState state = new ColumnVector.OffHeapState(b1, b2, null, null, viewHandle);
+        ColumnVector.OffHeapState state = new ColumnVector.OffHeapState(
+            b1, i % 2 == 0 ? null : b2, null, null, viewHandle);
         current.set(state);
         state.cleanImpl(false);
         assertTrue(state.isClean());
       }
     } finally {
       stop.set(true);
-      reader.join();
+      cleanReader.join();
+      leakReader.join();
     }
     assertNull(failure.get(), () -> "Unexpected concurrent failure: " + failure.get());
   }

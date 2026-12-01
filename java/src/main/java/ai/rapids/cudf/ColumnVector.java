@@ -909,8 +909,6 @@ public final class ColumnVector extends ColumnView {
    */
   static native void deleteCudfColumn(long cudfColumnHandle) throws CudfException;
 
-  private static native int getNativeNullCountColumn(long cudfColumnHandle) throws CudfException;
-
   private static native void setNativeNullCountColumn(long cudfColumnHandle, int nullCount) throws CudfException;
 
   /**
@@ -998,13 +996,6 @@ public final class ColumnVector extends ColumnView {
         viewHandle = ColumnVector.getNativeColumnView(columnHandle);
       }
       return viewHandle;
-    }
-
-    public long getNativeNullCount() {
-      if (viewHandle != 0) {
-        return ColumnView.getNativeNullCount(getViewHandle());
-      }
-      return getNativeNullCountColumn(columnHandle);
     }
 
     private void setNativeNullCount(int nullCount) throws CudfException {

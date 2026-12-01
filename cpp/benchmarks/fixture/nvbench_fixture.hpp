@@ -14,6 +14,7 @@
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/cuda_memory_resource.hpp>
 #include <rmm/mr/managed_memory_resource.hpp>
+#include <rmm/mr/per_device_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/mr/pool_memory_resource.hpp>
 
@@ -96,8 +97,12 @@ struct nvbench_base_fixture {
       }
     }
 
-    mr = create_memory_resource(rmm_mode);
-    cudf::set_current_device_resource(mr);
+    // nvbench may run on any device (`-d N`), so install a resource on every device
+    for (int device = 0; device < rmm::get_num_cuda_devices(); ++device) {
+      rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};
+      rmm::mr::set_per_device_resource(rmm::cuda_device_id{device},
+                                       create_memory_resource(rmm_mode));
+    }
     std::cout << "RMM memory resource = " << rmm_mode << "\n";
 
     cudf::set_pinned_memory_resource(create_cuio_host_memory_resource(cuio_host_mode));
@@ -106,12 +111,14 @@ struct nvbench_base_fixture {
 
   ~nvbench_base_fixture()
   {
-    // Ensure the the pool is freed before the CUDA context is destroyed
-    rmm::mr::reset_current_device_resource();
+    // Ensure the pools are freed before the CUDA contexts are destroyed
+    for (int device = 0; device < rmm::get_num_cuda_devices(); ++device) {
+      rmm::cuda_set_device_raii dev{rmm::cuda_device_id{device}};
+      rmm::mr::reset_per_device_resource(rmm::cuda_device_id{device});
+    }
     cudf::set_pinned_memory_resource(this->make_cuio_host_pinned());
   }
 
-  cuda::mr::any_resource<cuda::mr::device_accessible> mr;
   std::string rmm_mode{"async"};
 
   std::string cuio_host_mode{"pinned_pool"};

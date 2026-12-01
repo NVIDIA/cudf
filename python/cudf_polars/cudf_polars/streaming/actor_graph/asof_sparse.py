@@ -21,6 +21,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     CUDF_ROW_LIMIT,
     ChunkStore,
     run_with_reservation,
+    search_bound_positions,
 )
 from cudf_polars.streaming.utils import _concat
 from cudf_polars.utils.cuda_stream import stream_ordered_after
@@ -233,7 +234,7 @@ class SparseAsofInput:
             )
 
     def _positions(self, chunk: TableChunk) -> tuple[list[int], list[int]]:
-        """Find split points and synchronize before reading them on the host."""
+        """Find the rank boundary positions in a right chunk."""
         assert self.starts is not None
         keys = plc.Table(
             [chunk.table_view().columns()[index] for index in self.right_indices]
@@ -244,14 +245,9 @@ class SparseAsofInput:
         ) as stream:
             order = [plc.types.Order.ASCENDING] * len(self.right_indices)
             null_order = [plc.types.NullOrder.BEFORE] * len(self.right_indices)
-            lower = plc.search.lower_bound(
-                keys, self.starts.table_view(), order, null_order, stream=stream
+            return search_bound_positions(
+                keys, self.starts.table_view(), order, null_order, stream
             )
-            upper = plc.search.upper_bound(
-                keys, self.starts.table_view(), order, null_order, stream=stream
-            )
-            stream.synchronize()
-            return lower.to_pylist(), upper.to_pylist()
 
     def _last_by_group(self, frame: DataFrame) -> DataFrame:
         """Keep the final right row for each group in source order."""

@@ -11,6 +11,7 @@
 #include <cudf_test/type_list_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/context.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/dictionary/dictionary_factories.hpp>
@@ -27,6 +28,50 @@
 constexpr cudf::test::debug_output_level verbosity{cudf::test::debug_output_level::ALL_ERRORS};
 
 class MurmurHashTest : public cudf::test::BaseFixtureWithParam<cudf::use_jit> {};
+
+class HashJitTest : public cudf::test::BaseFixture {};
+
+TEST_F(HashJitTest, NullListChildPayloads)
+{
+  auto const check_type = []<typename T>() {
+    auto const make_list = [](T payload) {
+      // Keep the physical payloads distinct beneath the null child elements.
+      cudf::test::fixed_width_column_wrapper<T> values{{payload, T{7}, payload},
+                                                       {false, true, false}};
+      return cudf::make_lists_column(
+        1,
+        cudf::test::fixed_width_column_wrapper<int32_t>{0, 3}.release(),
+        values.release(),
+        0,
+        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+    };
+    auto const first  = make_list(T{11});
+    auto const second = make_list(T{99});
+    cudf::test::fixed_width_column_wrapper<int32_t> const indices{0};
+    auto const first_dictionary  = cudf::make_dictionary_column(first->view(), indices);
+    auto const second_dictionary = cudf::make_dictionary_column(second->view(), indices);
+
+    auto const check = [](cudf::column_view lhs, cudf::column_view rhs) {
+      auto const left         = cudf::table_view{{lhs}};
+      auto const right        = cudf::table_view{{rhs}};
+      auto const check_column = [&](auto hash) {
+        auto const a = hash(left, 42, cudf::use_jit::YES);
+        auto const b = hash(right, 42, cudf::use_jit::YES);
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(a->view(), b->view());
+      };
+      check_column([](auto... args) { return cudf::hashing::xxhash_64(args...); });
+      check_column([](auto... args) { return cudf::hashing::murmurhash3_x86_32(args...); });
+      check_column([](auto... args) { return cudf::hashing::spark_murmurhash3_x86_32(args...); });
+      auto const a = cudf::hashing::murmurhash3_x64_128(left, 42, cudf::use_jit::YES);
+      auto const b = cudf::hashing::murmurhash3_x64_128(right, 42, cudf::use_jit::YES);
+      CUDF_TEST_EXPECT_TABLES_EQUAL(a->view(), b->view());
+    };
+    check(first->view(), second->view());
+    check(first_dictionary->view(), second_dictionary->view());
+  };
+  check_type.template operator()<int32_t>();
+  check_type.template operator()<int64_t>();
+}
 
 TEST_P(MurmurHashTest, NonCanonicalBool)
 {

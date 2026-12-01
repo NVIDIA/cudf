@@ -51,7 +51,9 @@ __device__ Hash hash(
   auto const begin  = lists.offset_at(row);
   auto const end    = lists.offset_at(row + 1);
   auto const values = lists.child();
-  using type        = abi_to_cudf_type<Element>;
+  // Valid list rows, including dictionary keys, can still contain null elements.
+  auto const child_has_nulls = values.nullable();
+  using type                 = abi_to_cudf_type<Element>;
   if constexpr (SeedChaining && sizeof(device_storage_type_t<type>) >= sizeof(int64_t)) {
     // Overlap later value loads with dependent seed updates. Narrow scalars do not benefit from
     // batching; cap the cached element storage to limit register pressure for larger value types.
@@ -64,7 +66,7 @@ __device__ Hash hash(
       bool valid[batch_size];
 #pragma unroll
       for (int j = 0; j < batch_size; ++j) {
-        valid[j] = j < count && (!has_nulls || values.is_valid(i + j));
+        valid[j] = j < count && (!child_has_nulls || values.is_valid(i + j));
         if (valid[j]) { cached[j] = values.element<type>(i + j); }
       }
 #pragma unroll
@@ -77,10 +79,11 @@ __device__ Hash hash(
     for (auto i = begin; i < end; ++i) {
       if constexpr (SeedChaining) {
         result = hash<true, Hash, Hasher>(
-          values, i, static_cast<decltype(seed)>(result), has_nulls, plain_layout<Element>{});
+          values, i, static_cast<decltype(seed)>(result), child_has_nulls, plain_layout<Element>{});
       } else {
         result = hash_combine(
-          result, hash<false, Hash, Hasher>(values, i, seed, has_nulls, plain_layout<Element>{}));
+          result,
+          hash<false, Hash, Hasher>(values, i, seed, child_has_nulls, plain_layout<Element>{}));
       }
     }
   }

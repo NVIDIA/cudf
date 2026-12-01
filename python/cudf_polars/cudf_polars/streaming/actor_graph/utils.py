@@ -529,11 +529,46 @@ def _evaluate_chunk_sync(
     -------
     The resulting table chunk after evaluation.
     """
-    df_in = chunk_to_frame(chunk, ir.children[0], ordering_metadata=ordering_metadata)
-    df = evaluate_ir(ir, df_in, context=ir_context)
-    output = _copy_shared_output_columns(df, df_in)
+    return _evaluate_chunk_chain_sync(
+        chunk, (ir,), ir_context, br, ordering_metadata=ordering_metadata
+    )
+
+
+def _evaluate_chunk_chain_sync(
+    chunk: TableChunk,
+    irs: tuple[IR, ...],
+    ir_context: IRExecutionContext,
+    br: BufferResource,
+    *,
+    ordering_metadata: OrderingMetadata | None = None,
+) -> TableChunk:
+    """Evaluate a chain of IR nodes and return an independently spillable chunk."""
+    source = result = chunk_to_frame(
+        chunk, irs[0].children[0], ordering_metadata=ordering_metadata
+    )
+    for i, ir in enumerate(irs):
+        if i:
+            # Preserve the child schema and metadata reset of a chunk handoff.
+            schema = ir.children[0].schema
+            result = DataFrame.from_table(
+                result.table, list(schema), list(schema.values()), result.stream
+            )
+        previous = result
+        result = evaluate_ir(ir, previous, context=ir_context)
+        if result.stream != previous.stream:
+            if i == len(irs) - 1:
+                source = previous
+                break
+            # Later GPU work on the new stream can outlive this node's input.
+            table = _copy_shared_output_columns(result, previous)
+            if table is not result.table:
+                result = DataFrame.from_table(
+                    table, result.column_names, result.dtypes, result.stream
+                )
+
+    output = _copy_shared_output_columns(result, source)
     return TableChunk.from_pylibcudf_table(
-        output, df.stream, exclusive_view=True, br=br
+        output, result.stream, exclusive_view=True, br=br
     )
 
 
@@ -620,17 +655,14 @@ async def evaluate_chunk(
             ir_context, rank_local_cpu_compute=RankLocalCPUComputeMode.ALWAYS
         )
     with opaque_memory_usage(reservation):
-        for single_ir in irs:
-            chunk = await ir_context.to_thread(
-                _evaluate_chunk_sync,
-                chunk,
-                single_ir,
-                ir_context,
-                context.br(),
-                ordering_metadata=ordering_metadata,
-            )
-            ordering_metadata = None
-        return chunk
+        return await ir_context.to_thread(
+            _evaluate_chunk_chain_sync,
+            chunk,
+            irs,
+            ir_context,
+            context.br(),
+            ordering_metadata=ordering_metadata,
+        )
 
 
 async def allgather_and_reduce(

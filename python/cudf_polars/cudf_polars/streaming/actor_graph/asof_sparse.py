@@ -71,12 +71,13 @@ async def _non_null_right_chunk(
 
 class SparseAsofInput:
     """
-    Prepare rank-ordered right context for left-owned as-of output.
+    Route right rows and predecessor state to ranks that own left rows.
 
-    The next nonempty left rank's first key bounds each rank's demand from
-    above. Right rows equal to a rank start cross that boundary. Each right
-    sender also supplies its last preceding row per group, or one row without
-    groups.
+    Each rank contributes its first usable left key, if any. The next
+    nonempty rank's start bounds the current rank from above. Right rows
+    equal to that start are copied across the boundary. Time-major grouped
+    joins need the last earlier right row per group.
+    Key-major and ungrouped joins need only the last earlier right row.
     """
 
     def __init__(
@@ -444,7 +445,7 @@ class SparseAsofInput:
                 await self._send_predecessor(rank, predecessor, local, exchange)
 
     async def right_chunks(self) -> AsyncGenerator[TableChunk]:
-        """Exchange right slices on all ranks, then yield in source-rank order."""
+        """Yield exchanged predecessor and right-row chunks in source-rank order."""
         local = ChunkStore(self.context)
         destinations = tuple(rank for rank in self.ranks if rank != self.comm.rank)
         sources = (

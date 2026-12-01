@@ -865,8 +865,8 @@ async def asof_join_actor(
                 await sparse_input.prepare()
                 right_source = sparse_input.right_chunks()
             else:
-                # TODO: Discover left rank bounds when compatible global ordering
-                # is unavailable, so this path can avoid broadcasting the right side.
+                # TODO: Bound the broadcast fallback when compatible global
+                # ordering is unavailable.
                 right_store = await _gather_right(
                     context, comm, ch_right, collective_id=right_gather_id
                 )

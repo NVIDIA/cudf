@@ -12,7 +12,6 @@ enable_testing()
 
 include(rapids-test)
 rapids_test_init()
-rapids_cmake_install_lib_dir(lib_dir)
 
 add_library(cudf_test_support utilities/testing_main.cpp)
 target_sources(cudf_test_support PRIVATE $<TARGET_OBJECTS:cudftestutil_objects>)

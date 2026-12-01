@@ -6,7 +6,6 @@
 # =============================================================================
 
 find_package(Threads REQUIRED)
-rapids_cmake_install_lib_dir(lib_dir)
 
 add_library(
   cudf_benchmark_helpers common/generate_input.cu common/generate_skewed_data.cpp

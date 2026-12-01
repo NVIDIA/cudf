@@ -2,7 +2,10 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Keep the embedded copy independent of tracing callbacks supplied by other loaded libraries.
+// The packaged static archive contains optional weak tracing references. Hiding its definitions
+// alone does not hide these references, so they could bind to callbacks in another loaded library.
+// Hidden weak declarations keep our embedded copy private and resolve absent callbacks to null,
+// disabling tracing without rebuilding Zstd.
 extern "C" {
 void ZSTD_trace_compress_begin() __attribute__((weak, visibility("hidden")));
 void ZSTD_trace_compress_end() __attribute__((weak, visibility("hidden")));

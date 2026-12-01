@@ -6,7 +6,7 @@
 # =============================================================================
 
 # Keep JIT cache-key behavior consistent when using installed xxHash headers.
-function(find_and_configure_xxhash)
+function(find_and_configure_xxhash VERSION)
 
   if(NOT TARGET xxhash
      AND NOT CPM_DOWNLOAD_ALL
@@ -20,7 +20,7 @@ function(find_and_configure_xxhash)
       )
       list(TRANSFORM version_parts REPLACE "^.* +([0-9]+)$" "\\1")
       list(JOIN version_parts "." header_version)
-      if(header_version VERSION_EQUAL "0.8.3")
+      if(header_version VERSION_EQUAL VERSION)
         message(STATUS "Using packaged xxHash headers: ${xxhash_package_include_dir}")
         # Provide a target for compatible headers even if the package has no CMake config. cuDF and
         # RTCX use the header-only API, so do not link the packaged library.
@@ -42,7 +42,7 @@ function(find_and_configure_xxhash)
 
   set(CPM_DOWNLOAD_xxhash ON)
   rapids_cpm_find(
-    xxhash 0.8.3
+    xxhash ${VERSION}
     GLOBAL_TARGETS xxhash
     CPM_ARGS
     GIT_REPOSITORY https://github.com/Cyan4973/xxHash.git
@@ -74,4 +74,4 @@ function(find_and_configure_xxhash)
   endif()
 endfunction()
 
-find_and_configure_xxhash()
+find_and_configure_xxhash(0.8.3)

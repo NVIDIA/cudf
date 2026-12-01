@@ -110,8 +110,8 @@ outputs:
         - flatbuffers =${{ flatbuffers_version }}
         - rapids-logger =0.3
         - zlib ${{ zlib_version }}
-        - zstd-static =1.5.7
-        - xxhash =0.8.3
+        - zstd-static ${{ zstd_version }}
+        - xxhash ${{ xxhash_version }}
       ignore_run_exports:
         by_name:
           - zstd
@@ -331,8 +331,8 @@ outputs:
         - cuda-cudart-dev
         - cuda-nvrtc-dev
         - libnvjitlink-dev
-        - zstd-static =1.5.7
-        - xxhash =0.8.3
+        - zstd-static ${{ zstd_version }}
+        - xxhash ${{ xxhash_version }}
       run:
         - librmm =${{ minor_version }}
         - rapids-logger =0.3

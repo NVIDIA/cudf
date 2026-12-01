@@ -1222,7 +1222,7 @@ dependencies:
           - duckdb
           # duckdb's ``.pl()`` needs pyarrow
           - pyarrow>=19.0.0
-          - tpchgen-cli>=3.0.0
+          - tpcgen-cli>=4.0.0
   run_cudf_benchmarks_pandas:
     common:
       - output_types: [conda, requirements, pyproject]
@@ -1230,7 +1230,7 @@ dependencies:
           - pandas
           # duckdb's ``.pl()`` and ``pandas.read_parquet`` need pyarrow
           - pyarrow>=19.0.0
-          - tpchgen-cli>=3.0.0
+          - tpcgen-cli>=4.0.0
   run_cudf_benchmarks_dask:
     common:
       - output_types: [conda, requirements, pyproject]
@@ -1246,7 +1246,7 @@ dependencies:
           - pandas
           # duckdb's ``.pl()`` and ``pandas.read_parquet`` need pyarrow
           - pyarrow>=19.0.0
-          - tpchgen-cli>=3.0.0
+          - tpcgen-cli>=4.0.0
   run_dask_cudf:
     common:
       - output_types: [conda, requirements, constraints, pyproject]

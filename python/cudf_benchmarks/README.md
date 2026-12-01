@@ -21,7 +21,7 @@ The wheels are published nightly-only. The GPU extras on `cudf-benchmarks` are:
 
 | Extra | Installs |
 |-------|----------|
-| `polars` | cudf-polars, rapidsmpf, kvikio, duckdb, tpchgen-cli |
-| `pandas` | cudf, pandas, tpchgen-cli |
+| `polars` | cudf-polars, rapidsmpf, kvikio, duckdb, tpcgen-cli |
+| `pandas` | cudf, pandas, tpcgen-cli |
 | `dask` | rapids-dask-dependency (multi-GPU / multi-node, with `polars`) |
 | `ray` | ray (multi-GPU / multi-node, with `polars`) |

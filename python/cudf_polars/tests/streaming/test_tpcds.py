@@ -67,7 +67,7 @@ DATE_STRING_COMPARISON = (
 INT_RANGE = "RangeFunction.IntRange is not supported, #25397"
 GROUPED_WINDOW = (
     "GroupedWindow with non-Col partition-by keys is not supported for "
-    "multiple partitions"
+    "multiple partitions, #25641"
 )
 
 # The DuckDB-dialect SQL queries, run with Polars SQL, that do not yet run on the GPU, with the reason. The

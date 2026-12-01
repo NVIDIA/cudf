@@ -758,8 +758,8 @@ class DynamicPlanningOptions:
     at runtime using metadata or sampled chunks.
 
     To tune dynamic planning, pass a ``DynamicPlanningOptions`` instance
-    to ``StreamingExecutor(dynamic_planning=...)``. Planning is mandatory;
-    explicitly passing ``None`` raises a ValueError.
+    to ``StreamingExecutor(dynamic_planning=...)``. Dynamic planning cannot
+    be disabled. Explicitly passing ``None`` raises a ValueError.
 
     These options can be configured via environment variables
     with the prefix ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__``.

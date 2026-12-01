@@ -27,6 +27,7 @@ import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.TimeUnit;
 import java.util.concurrent.atomic.AtomicBoolean;
 import java.util.concurrent.atomic.AtomicInteger;
+import java.util.concurrent.atomic.AtomicLong;
 import java.util.concurrent.atomic.AtomicReference;
 import java.util.concurrent.locks.LockSupport;
 import java.util.function.Supplier;
@@ -7891,6 +7892,74 @@ void testGetJSONObjectWithInvalidQueries() {
   }
 
   @Test
+  public void testOffHeapStateCleanupWhenBufferCloseThrows() {
+    DeviceMemoryBuffer singleData = DeviceMemoryBuffer.allocate(4L * DType.INT32.getSizeInBytes());
+    ColumnVector.OffHeapState singleState;
+    AtomicInteger singleCloseCalls = new AtomicInteger(0);
+    IllegalStateException singleBoom = new IllegalStateException("single buffer close failed");
+    try {
+      ColumnVector cv = new ColumnVector(DType.INT32, 4, Optional.of(0L), singleData, null, null);
+      singleState = cv.offHeap;
+      singleData.setEventHandler(refCount -> {
+        singleCloseCalls.incrementAndGet();
+        throw singleBoom;
+      });
+      RuntimeException ex = assertThrows(RuntimeException.class, cv::close);
+      assertSame(singleBoom, ex.getCause());
+      assertTrue(singleState.isClean());
+      assertTrue(singleData.closed);
+      assertEquals(1, singleCloseCalls.get());
+      assertFalse(singleState.clean(false));
+      assertEquals(1, singleCloseCalls.get());
+    } finally {
+      singleData.setEventHandler(null);
+      if (!singleData.closed) {
+        singleData.close();
+      }
+    }
+
+    DeviceMemoryBuffer multiData = DeviceMemoryBuffer.allocate(4L * DType.INT32.getSizeInBytes());
+    DeviceMemoryBuffer multiValid = null;
+    ColumnVector.OffHeapState multiState;
+    AtomicInteger dataCloseCalls = new AtomicInteger(0);
+    AtomicInteger validCloseCalls = new AtomicInteger(0);
+    IllegalStateException multiBoom = new IllegalStateException("multi buffer close failed");
+    try {
+      multiValid = DeviceMemoryBuffer.allocate(ColumnView.getValidityBufferSize(4));
+      Cuda.memset(multiValid.getAddress(), (byte) 0xFF, multiValid.getLength());
+      ColumnVector cv = new ColumnVector(
+          DType.INT32, 4, Optional.of(0L), multiData, multiValid, null);
+      multiState = cv.offHeap;
+      multiData.setEventHandler(refCount -> {
+        dataCloseCalls.incrementAndGet();
+        throw multiBoom;
+      });
+      multiValid.setEventHandler(refCount -> validCloseCalls.incrementAndGet());
+      RuntimeException ex = assertThrows(RuntimeException.class, cv::close);
+      assertSame(multiBoom, ex.getCause());
+      assertTrue(multiState.isClean());
+      assertTrue(multiData.closed);
+      assertTrue(multiValid.closed);
+      assertEquals(1, dataCloseCalls.get());
+      assertEquals(1, validCloseCalls.get());
+      assertFalse(multiState.clean(false));
+      assertEquals(1, dataCloseCalls.get());
+      assertEquals(1, validCloseCalls.get());
+    } finally {
+      multiData.setEventHandler(null);
+      if (multiValid != null) {
+        multiValid.setEventHandler(null);
+        if (!multiValid.closed) {
+          multiValid.close();
+        }
+      }
+      if (!multiData.closed) {
+        multiData.close();
+      }
+    }
+  }
+
+  @Test
   public void testNativeOwnedOffHeapStateCleanup() {
     ColumnVector.OffHeapState state;
     try (ColumnVector input = ColumnVector.fromStrings("a", null, "bc");
@@ -7995,7 +8064,6 @@ void testGetJSONObjectWithInvalidQueries() {
     }
   }
 
-
   @Test
   public void testOffHeapStateConcurrentIsCleanAndNoWarnLeakExpected() throws InterruptedException {
     DeviceMemoryBuffer b1 = new DeviceMemoryBuffer(1L, 8L, (MemoryBuffer.MemoryBufferCleaner) null);
@@ -8003,34 +8071,53 @@ void testGetJSONObjectWithInvalidQueries() {
     AtomicReference<ColumnVector.OffHeapState> current = new AtomicReference<>();
     AtomicReference<Throwable> failure = new AtomicReference<>();
     AtomicBoolean stop = new AtomicBoolean(false);
+    CountDownLatch readersReady = new CountDownLatch(2);
+    CountDownLatch cleanObserved = new CountDownLatch(1);
+    CountDownLatch leakObserved = new CountDownLatch(1);
+    AtomicLong cleanReads = new AtomicLong(0);
+    AtomicLong leakReads = new AtomicLong(0);
 
     Thread cleanReader = new Thread(() -> {
+      readersReady.countDown();
       try {
         while (!stop.get()) {
           ColumnVector.OffHeapState state = current.get();
           if (state != null) {
             state.isClean();
+            if (cleanReads.incrementAndGet() == 1) {
+              cleanObserved.countDown();
+            }
           }
         }
       } catch (Throwable t) {
         failure.compareAndSet(null, t);
+        cleanObserved.countDown();
       }
     });
     Thread leakReader = new Thread(() -> {
+      readersReady.countDown();
       try {
         while (!stop.get()) {
           ColumnVector.OffHeapState state = current.get();
           if (state != null) {
             state.noWarnLeakExpected();
+            if (leakReads.incrementAndGet() == 1) {
+              leakObserved.countDown();
+            }
           }
         }
       } catch (Throwable t) {
         failure.compareAndSet(null, t);
+        leakObserved.countDown();
       }
     });
+    cleanReader.setDaemon(true);
+    leakReader.setDaemon(true);
     cleanReader.start();
     leakReader.start();
     try {
+      assertTrue(readersReady.await(5, TimeUnit.SECONDS),
+          "Timed out waiting for reader threads to start");
       for (int i = 0; i < 20_000 && failure.get() == null; i++) {
         long viewHandle = ColumnVector.initViewHandle(DType.INT32, 0, 0, null, null, null, null);
         ColumnVector.OffHeapState state = new ColumnVector.OffHeapState(
@@ -8039,12 +8126,22 @@ void testGetJSONObjectWithInvalidQueries() {
         state.cleanImpl(false);
         assertTrue(state.isClean());
       }
+      if (failure.get() == null) {
+        assertTrue(cleanObserved.await(5, TimeUnit.SECONDS),
+            "Timed out waiting for isClean() reader");
+        assertTrue(leakObserved.await(5, TimeUnit.SECONDS),
+            "Timed out waiting for noWarnLeakExpected() reader");
+      }
     } finally {
       stop.set(true);
-      cleanReader.join();
-      leakReader.join();
+      cleanReader.join(5_000);
+      leakReader.join(5_000);
     }
+    assertFalse(cleanReader.isAlive(), "cleanReader did not terminate");
+    assertFalse(leakReader.isAlive(), "leakReader did not terminate");
     assertNull(failure.get(), () -> "Unexpected concurrent failure: " + failure.get());
+    assertTrue(cleanReads.get() > 0, "Expected at least one isClean() read");
+    assertTrue(leakReads.get() > 0, "Expected at least one noWarnLeakExpected() read");
   }
 
   @Test

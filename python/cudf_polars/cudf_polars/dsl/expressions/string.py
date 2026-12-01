@@ -1202,19 +1202,20 @@ class StringFunction(Expr):
             else:
                 formats = [format]
 
-            is_timestamps: plc.Column | None = None
-            timestamps: plc.Column | None = None
-            for i, fmt in enumerate(formats):
-                matches, parsed = _parse_with_format(
-                    plc_col,
-                    fmt,
-                    self.dtype.plc_type,
-                    skip_unmatched=i > 0,
-                    stream=df.stream,
-                )
-                if is_timestamps is None or timestamps is None:
-                    is_timestamps, timestamps = matches, parsed
-                elif parsed is not None:
+            # A value that matches no format is null in timestamps.
+            is_timestamps, timestamps = _parse_with_format(
+                plc_col, formats[0], self.dtype.plc_type, stream=df.stream
+            )
+            # Only format inference has more than one format, and it is
+            # always strict, so this is the only check in the usual case.
+            all_valid = (strict or len(formats) > 1) and _all_true(
+                is_timestamps, stream=df.stream
+            )
+            if not all_valid and len(formats) > 1:
+                for fmt in formats[1:]:
+                    matches, parsed = _parse_with_format(
+                        plc_col, fmt, self.dtype.plc_type, stream=df.stream
+                    )
                     timestamps = plc.copying.copy_if_else(
                         parsed, timestamps, matches, stream=df.stream
                     )
@@ -1225,25 +1226,11 @@ class StringFunction(Expr):
                         plc.DataType(plc.TypeId.BOOL8),
                         stream=df.stream,
                     )
-            assert is_timestamps is not None
-            assert timestamps is not None
-            if strict:
-                if not plc.reduce.reduce(
-                    is_timestamps,
-                    plc.aggregation.all(),
-                    plc.DataType(plc.TypeId.BOOL8),
-                    stream=df.stream,
-                ).to_py(stream=df.stream):
-                    raise InvalidOperationError(
-                        "conversion from `str` to "
-                        f"`{self.dtype.polars_type._string_repr()}` failed"
-                    )
-            else:
-                timestamps = plc.copying.copy_if_else(
-                    timestamps,
-                    plc.Scalar.from_py(None, self.dtype.plc_type, stream=df.stream),
-                    is_timestamps,
-                    stream=df.stream,
+                all_valid = _all_true(is_timestamps, stream=df.stream)
+            if strict and not all_valid:
+                raise InvalidOperationError(
+                    "conversion from `str` to "
+                    f"`{self.dtype.polars_type._string_repr()}` failed"
                 )
             return Column(timestamps, dtype=self.dtype)
         elif self.name is StringFunction.Name.Replace:
@@ -1377,7 +1364,9 @@ _INFER_FORMATS: dict[str, list[str]] = {
 
 # Maps ASCII lowercase letters to uppercase. Works with str.translate and
 # plc.strings.translate.translate.
-_ASCII_UPPER = str.maketrans(string.ascii_lowercase, string.ascii_uppercase)
+_ASCII_UPPER: dict[int | str, int | str] = {
+    ord(c): ord(c.upper()) for c in string.ascii_lowercase
+}
 
 
 def _parse_with_format(
@@ -1385,15 +1374,13 @@ def _parse_with_format(
     fmt: str,
     dtype: plc.DataType,
     *,
-    skip_unmatched: bool,
     stream: Stream,
-) -> tuple[plc.Column, plc.Column | None]:
+) -> tuple[plc.Column, plc.Column]:
     """
     Parse a strings column with a strptime format.
 
     Return a boolean column that is True where the value matches fmt, and
-    the parsed timestamps, which are only meaningful where it is True. If
-    skip_unmatched is True and no value matches, the timestamps are None.
+    the parsed timestamps, which are null where it is not True.
     """
     # is_timestamp ignores any text after the format, so it accepts
     # "2024-01-01junk" for "%Y-%m-%d". With "%9f" it also accepts
@@ -1432,12 +1419,26 @@ def _parse_with_format(
         plc.DataType(plc.TypeId.BOOL8),
         stream=stream,
     )
-    if skip_unmatched and not plc.reduce.reduce(
-        matches, plc.aggregation.any(), plc.DataType(plc.TypeId.BOOL8), stream=stream
-    ).to_py(stream=stream):
-        return matches, None
+    # to_timestamps expects values that match the format. It can read past
+    # the end of a short value, such as "%p" on a value that ends in "P".
+    # So every other value is null before it is parsed.
+    column = plc.copying.copy_if_else(
+        column,
+        plc.Scalar.from_py(None, column.type(), stream=stream),
+        matches,
+        stream=stream,
+    )
     return matches, plc.strings.convert.convert_datetime.to_timestamps(
         column, dtype, fmt, stream=stream
+    )
+
+
+def _all_true(column: plc.Column, *, stream: Stream) -> bool:
+    """Return whether every non-null value in a boolean column is True."""
+    return bool(
+        plc.reduce.reduce(
+            column, plc.aggregation.all(), plc.DataType(plc.TypeId.BOOL8), stream=stream
+        ).to_py(stream=stream)
     )
 
 

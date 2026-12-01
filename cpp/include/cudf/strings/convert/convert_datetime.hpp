@@ -69,6 +69,8 @@ namespace strings {
  * use "%3f" for milliseconds, "%6f" for microseconds and "%9f" for nanoseconds.
  *
  * No checking is performed on the "%S" value. A leap second of 60 rolls over to the next minute.
+ * A timestamp_D result uses only the date, so the time, including a leap second, does not
+ * change the day.
  * The cudf::strings::is_timestamp can be used to verify the valid range of values.
  *
  * If "%W"/"%w" (or "%U/%u") and "%m"/"%d" are both specified, the "%W"/%U and "%w"/%u values

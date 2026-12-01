@@ -450,8 +450,9 @@ def test_strptime_meridiem_any_case(engine: pl.GPUEngine, strict):
         (["03:30 Pm on 2024-01-01", "03:30 PM ON 2024-01-01"], "%I:%M %p on %Y-%m-%d"),
         (["2024-01-01 03:30 aM %p", "2024-01-01 03:30 PM %P"], "%Y-%m-%d %I:%M %p %%p"),
         (["2024-01-01 \U00010428 03:30 pM"], "%Y-%m-%d \U00010428 %I:%M %p"),
+        (["2024-01-01 03:30 PM", "2024-01-01 03:30 P"], "%Y-%m-%d %I:%M %p"),
     ],
-    ids=["literal_text", "escaped_percent", "non_ascii_literal"],
+    ids=["literal_text", "escaped_percent", "non_ascii_literal", "short_meridiem"],
 )
 def test_strptime_meridiem_literal_case(engine: pl.GPUEngine, values, format):
     # Literal text must match the case in the format, even with %p.

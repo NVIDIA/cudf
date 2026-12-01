@@ -412,12 +412,15 @@ def test_strptime_escaped_percent(engine: pl.GPUEngine, values, format):
         (["2024-01-01 03:30"], "%Y-%m-%d %I:%M"),
         (["2024-01-01 PM"], "%Y-%m-%d %p"),
         (["2024-01-01 03:30 PM 03"], "%Y-%m-%d %I:%M %p %I"),
+        (["2024-01-01"], ""),
     ],
 )
-def test_strptime_unsupported_format_raises(engine: pl.GPUEngine, values, format):
+def test_strptime_unsupported_format_raises(
+    in_memory_engine: pl.GPUEngine, values, format
+):
     df = pl.LazyFrame({"a": values})
     q = df.select(pl.col("a").str.to_datetime(format, cache=False))
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
 def test_strptime_12_hour_clock(engine: pl.GPUEngine):
@@ -425,6 +428,35 @@ def test_strptime_12_hour_clock(engine: pl.GPUEngine):
         {"a": ["2024-01-01 03:30 PM", "2024-01-01 12:15 AM", "2024-01-01 12:45 pm"]}
     )
     q = df.select(pl.col("a").str.to_datetime("%Y-%m-%d %I:%M %p", cache=False))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("strict", [True, False])
+def test_strptime_meridiem_any_case(engine: pl.GPUEngine, strict):
+    # polars reads the meridiem in any case. libcudf reads only "AM", "am",
+    # "PM" and "pm".
+    df = pl.LazyFrame(
+        {"a": ["2024-01-01 03:30 Am", "2024-01-01 03:30 pM", "2024-01-01 12:15 aM"]}
+    )
+    q = df.select(
+        pl.col("a").str.to_datetime("%Y-%m-%d %I:%M %p", strict=strict, cache=False)
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "values, format",
+    [
+        (["03:30 Pm on 2024-01-01", "03:30 PM ON 2024-01-01"], "%I:%M %p on %Y-%m-%d"),
+        (["2024-01-01 03:30 aM %p", "2024-01-01 03:30 PM %P"], "%Y-%m-%d %I:%M %p %%p"),
+    ],
+    ids=["literal_text", "escaped_percent"],
+)
+def test_strptime_meridiem_literal_case(engine: pl.GPUEngine, values, format):
+    # Literal text must match the case in the format, even with %p.
+    q = pl.LazyFrame({"a": values}).select(
+        pl.col("a").str.to_datetime(format, strict=False, cache=False)
+    )
     assert_gpu_result_equal(q, engine=engine)
 
 
@@ -539,6 +571,28 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
             False,
             pl.exceptions.InvalidOperationError,
         ),
+        (
+            ["foo", "2024-01-01 12:00:00+01:00", "2024-01-01"],
+            False,
+            pl.exceptions.ComputeError,
+        ),
+        (
+            ["foo", "2024-01-01T12:00:00+05", "2024-01-01"],
+            False,
+            pl.exceptions.ComputeError,
+        ),
+        (
+            ["foo", "2024-01-01T12:00:00.123Z", "2024-01-01"],
+            False,
+            pl.exceptions.ComputeError,
+        ),
+        (
+            ["foo", "2024-01-01 12:00:00.123Z", "2024-01-01"],
+            False,
+            pl.exceptions.ComputeError,
+        ),
+        (["2024-01-01\n"], False, pl.exceptions.ComputeError),
+        (["2024-01-01", "2024-01-01\n"], False, pl.exceptions.InvalidOperationError),
         (["foo", "2024-01-01"], True, pl.exceptions.InvalidOperationError),
         (["foo", "2024-01-01 12:00:00"], True, pl.exceptions.ComputeError),
     ],
@@ -557,6 +611,12 @@ def test_to_date_infer_with_time_raises(engine: pl.GPUEngine, value):
         "later_value_has_time_zone",
         "time_zone_before_later_format",
         "later_format_before_time_zone",
+        "time_zone_with_colon_before_later_format",
+        "time_zone_hours_only_before_later_format",
+        "time_zone_with_fraction_before_later_format",
+        "time_zone_after_space_with_fraction_before_later_format",
+        "first_value_has_trailing_newline",
+        "later_value_has_trailing_newline",
         "to_date_later_value_sets_format",
         "to_date_later_value_has_time",
     ],
@@ -586,8 +646,9 @@ def test_strptime_infer_error_type(engine: pl.GPUEngine, values, to_date, error)
         (["2024-01-01", "2024-01-01-05"], "%Y-%m-%d"),
         (["01.02.2024", "01.02.20240"], "%d.%m.%Y"),
         (["2024-01-01 03:30 PM", "2024-01-01 03:30 PMx"], "%Y-%m-%d %I:%M %p"),
+        (["2024-01-01", "2024-01-01\n"], "%Y-%m-%d"),
     ],
-    ids=["letters", "space", "digits", "year_digit", "after_meridiem"],
+    ids=["letters", "space", "digits", "year_digit", "after_meridiem", "newline"],
 )
 @pytest.mark.parametrize("strict", [True, False])
 def test_strptime_extra_text(engine: pl.GPUEngine, values, format, strict):

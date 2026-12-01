@@ -317,7 +317,11 @@ class StringFunction(Expr):
             )
         elif self.name is StringFunction.Name.Strptime:
             format, strict, exact, cache = self.options
-            if not format and not strict:
+            if format == "":
+                # libcudf raises ValueError for an empty format at evaluation
+                # time, too late to fall back.
+                raise NotImplementedError("Strptime does not support an empty format")
+            if format is None and not strict:
                 raise NotImplementedError("format inference requires strict checking")
             if cache:
                 raise NotImplementedError("Strptime cache is a CPU feature")
@@ -1201,6 +1205,19 @@ class StringFunction(Expr):
                 ),
                 stream=df.stream,
             )
+            # re.split puts the letter after each "%" at the odd positions.
+            parts = re.split(r"%(.)", format)
+            if "p" in parts[1::2]:
+                # polars reads the meridiem in any case, such as "Am", but
+                # libcudf reads only "AM", "am", "PM" and "pm". So the values
+                # and the literal text of the format are uppercased. The
+                # layout check above already ran on the original values, so
+                # the case of literal text is still checked.
+                plc_col = plc.strings.case.to_upper(plc_col, stream=df.stream)
+                format = "".join(
+                    f"%{part}" if i % 2 else part.upper()
+                    for i, part in enumerate(parts)
+                )
             is_timestamps = plc.binaryop.binary_operation(
                 plc.strings.convert.convert_datetime.is_timestamp(
                     plc_col, format, stream=df.stream
@@ -1360,6 +1377,7 @@ _INFER_FORMATS: dict[str, list[str]] = {
         "%Y-%m-%dT%H:%M:%S%z",
         "%Y-%m-%dT%H:%M:%S.%f%z",
         "%Y-%m-%d %H:%M:%S%z",
+        "%Y-%m-%d %H:%M:%S.%f%z",
     ],
 }
 
@@ -1377,15 +1395,17 @@ def _format_regex(fmt: str, *, year: str = r"\d{4}") -> str:
     }
     # re.split puts the letter after each "%" at the odd positions.
     parts = re.split(r"%(.)", fmt)
+    # "$" also matches before a newline at the end, so "2024-01-01\n" would
+    # match "%Y-%m-%d". "\Z" matches only at the end of the string.
     return (
-        "^"
+        r"\A"
         + "".join(
             specifiers.get(part, r"\d{1,2}")
             if i % 2
             else re.sub(StringFunction._ESCAPE_REGEX_PATTERN, r"\\\1", part)
             for i, part in enumerate(parts)
         )
-        + "$"
+        + r"\Z"
     )
 
 
@@ -1403,11 +1423,27 @@ def _first_value_inferring_format(
         for fmt in formats:
             if (date_only and "%H" in fmt) or (("%z" in fmt) != time_zone):
                 continue
+            candidate = column
+            if "%z" in fmt:
+                # libcudf's %z reads only "+HHMM" and "Z", but polars also
+                # infers "+HH:MM" and "+HH". The regex below checks the
+                # offset, so is_timestamp checks the rest without it.
+                candidate = plc.strings.replace_re.replace_re(
+                    column,
+                    plc.strings.regex_program.RegexProgram.create(
+                        _format_regex("%z").removeprefix(r"\A"),
+                        plc.strings.regex_flags.RegexFlags.DEFAULT,
+                    ),
+                    plc.Scalar.from_py("", stream=stream),
+                    stream=stream,
+                )
             # is_timestamp ignores characters after the format, so the regex
             # checks that the value has no extra text.
             matches = plc.binaryop.binary_operation(
                 plc.strings.convert.convert_datetime.is_timestamp(
-                    column, fmt.replace("%f", "%9f"), stream=stream
+                    candidate,
+                    fmt.removesuffix("%z").replace("%f", "%9f"),
+                    stream=stream,
                 ),
                 plc.strings.contains.contains_re(
                     column,
@@ -1478,7 +1514,7 @@ def _infer_datetime_format(val: str, *, date_only: bool) -> str | None:
             )?
         )?
         ['"]?
-        $
+        \Z
     """,
         re.VERBOSE,
     )
@@ -1506,7 +1542,7 @@ def _infer_datetime_format(val: str, *, date_only: bool) -> str | None:
             )?
         )?
         ['"]?
-        $
+        \Z
     """,
         re.VERBOSE,
     )
@@ -1535,7 +1571,7 @@ def _infer_datetime_format(val: str, *, date_only: bool) -> str | None:
             [+-](\d{2})(:?(\d{2}))? | Z
         )
         ['"]?
-        $
+        \Z
     """,
         re.VERBOSE,
     )

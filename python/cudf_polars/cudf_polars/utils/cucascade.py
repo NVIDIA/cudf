@@ -100,7 +100,8 @@ def _check_io_uring() -> None:
 
     cuCascade reads S3 over io_uring and has no other transport. Without this
     check the cache is created, its reactors fail to start on their own threads,
-    and the error surfaces at the first read.
+    and the error surfaces at the first read. NVIDIA/cuCascade#317 proposes a
+    check in cuCascade that would replace this one.
     """
     err = _io_uring_errno()
     if err == 0:

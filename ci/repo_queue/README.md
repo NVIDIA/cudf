@@ -413,7 +413,10 @@ issue. Run it with a GitHub login that can read the codeowner team rosters:
 python3 ci/repo_queue/triage.py --numbers 20188 --output /tmp/cudf-queue/issue-triage.json
 ```
 
-Existing component labels take precedence. Otherwise the script checks the
+Existing component labels take precedence. When the only two component labels
+are `Python` and one Python specialty, the specialty determines routing and
+both labels appear in the preview evidence. Other combinations of multiple
+component labels stay in manual triage. Otherwise the script checks the
 title, the problem or requested behavior, and then supporting details for
 component-specific identifiers. Only the strongest tier with evidence is
 used; conflicting signals within that tier leave the issue for manual triage.

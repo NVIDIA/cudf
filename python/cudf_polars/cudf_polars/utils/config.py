@@ -1171,9 +1171,8 @@ class StreamingExecutor:
 
             kvikio uses a single process-wide thread pool. When a streaming
             engine is created, it configures that pool to ``kvikio_nthreads``
-            threads. This
-            operation blocks until all in-flight kvikio IO in the process
-            completes and then rebuilds the pool. As a result:
+            threads. This operation blocks until all in-flight kvikio IO in the
+            process completes and then rebuilds the pool. As a result:
 
             - Any code in the same process that is using kvikio concurrently at
               engine creation time will be disrupted.

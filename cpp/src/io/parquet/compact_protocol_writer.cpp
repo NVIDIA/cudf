@@ -398,6 +398,12 @@ void CompactProtocolFieldWriter::put_byte(uint8_t const* raw, uint32_t len)
     writer.m_buf.push_back(raw[i]);
 }
 
+void CompactProtocolFieldWriter::put_byte(std::string_view str)
+{
+  for (char const c : str)
+    writer.m_buf.push_back(static_cast<uint8_t>(c));
+}
+
 uint32_t CompactProtocolFieldWriter::put_uint(uint64_t v)
 {
   int l = 1;
@@ -544,8 +550,7 @@ inline void CompactProtocolFieldWriter::field_string(int field, std::string cons
 {
   put_field_header(field, current_field_value, FieldType::BINARY);
   put_uint(val.size());
-  // FIXME : replace reinterpret_cast
-  put_byte(reinterpret_cast<uint8_t const*>(val.data()), static_cast<uint32_t>(val.size()));
+  put_byte(val);
   current_field_value = field;
 }
 
@@ -557,8 +562,7 @@ inline void CompactProtocolFieldWriter::field_string_list(int field,
   if (val.size() >= 0xf) put_uint(val.size());
   for (auto& v : val) {
     put_uint(v.size());
-    // FIXME : replace reinterpret_cast
-    put_byte(reinterpret_cast<uint8_t const*>(v.data()), static_cast<uint32_t>(v.size()));
+    put_byte(v);
   }
   current_field_value = field;
 }

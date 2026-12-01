@@ -12,6 +12,7 @@
 #include <cstddef>
 #include <cstdint>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace CUDF_EXPORT cudf {
@@ -71,6 +72,8 @@ class CompactProtocolFieldWriter {
   void put_byte(uint8_t v);
 
   void put_byte(uint8_t const* raw, uint32_t len);
+
+  void put_byte(std::string_view str);
 
   uint32_t put_uint(uint64_t v);
 

@@ -20,6 +20,7 @@ from cudf_polars.streaming.actor_graph.collectives.slice_exchange import (
 from cudf_polars.streaming.actor_graph.utils import (
     CUDF_ROW_LIMIT,
     ChunkStore,
+    concat_batch,
     run_with_reservation,
     search_bound_positions,
 )
@@ -188,37 +189,20 @@ class SparseAsofInput:
                 await inserter.insert(0, first)
             gathered = await gather.extract_chunks(ordered=True)
         assert len(gathered) == self.comm.nranks
-        available = []
-        for rank, chunk in enumerate(gathered):
-            if chunk.shape[0]:
-                available_chunk, _ = await make_table_chunks_available_or_wait(
-                    self.context, chunk, reserve_extra=0, net_memory_delta=0
-                )
-                available.append((rank, available_chunk))
-        self.ranks = tuple(rank for rank, _ in available)
-        if len(available) == 1:
-            self.starts = available[0][1]
-        elif available:
-            self.starts = await run_with_reservation(
-                self.context,
-                self.ir_context,
-                sum(chunk.data_alloc_size() for _, chunk in available),
-                self._combine_starts,
-                tuple(chunk for _, chunk in available),
-            )
-
-    def _combine_starts(self, chunks: tuple[TableChunk, ...]) -> TableChunk:
-        """Keep rank starts in their original device dtypes."""
-        with stream_ordered_after(
-            self.ir_context.get_cuda_stream,
-            upstreams=tuple(chunk.stream for chunk in chunks),
-        ) as stream:
-            table = plc.concatenate.concatenate(
-                [chunk.table_view() for chunk in chunks], stream=stream
-            )
-        return TableChunk.from_pylibcudf_table(
-            table, stream, exclusive_view=True, br=self.context.br()
+        self.ranks = tuple(
+            rank for rank, chunk in enumerate(gathered) if chunk.shape[0]
         )
+        if self.ranks:
+            # Give each key column a distinct name, even if by and on overlap.
+            self.starts = await concat_batch(
+                [gathered[rank] for rank in self.ranks],
+                self.context,
+                {
+                    f"key_{index}": self.ir.children[0].schema[name]
+                    for index, name in enumerate(self.left_names)
+                },
+                self.ir_context,
+            )
 
     async def left_chunks(self) -> AsyncGenerator[tuple[int, TableChunk]]:
         """Replay sampled left chunks, then read the rest on demand."""

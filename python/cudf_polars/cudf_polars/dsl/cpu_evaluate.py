@@ -493,14 +493,63 @@ def _polars_join(
     return apply
 
 
+def _join_keys(
+    keys: Sequence[expr.NamedExpr], *, coalesce: bool
+) -> tuple[list[pl.Expr], list[pl.Expr]]:
+    """
+    Convert the keys of one input of a join.
+
+    Polars coalesces only keys that are columns. When ``coalesce`` is set, a
+    key that is a cast of a column replaces that column, and the join is on
+    the column.
+
+    Parameters
+    ----------
+    keys
+        The keys of the input.
+    coalesce
+        Whether the join coalesces its keys.
+
+    Returns
+    -------
+    The columns to add to the input before the join, and the keys to join on.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``coalesce`` is set and a key is neither a column nor a cast of a
+        column with the same name.
+    """
+    if not coalesce:
+        return [], [expr_to_polars(ne.value) for ne in keys]
+    columns: list[pl.Expr] = []
+    for ne in keys:
+        if isinstance(ne.value, expr.Col):
+            continue
+        # Polars turns off coalescing for other expression keys, so a
+        # coalescing join only has the casts Polars adds to give the keys of
+        # the two inputs a common type.
+        (child,) = ne.value.children if isinstance(ne.value, expr.Cast) else (None,)
+        if not (isinstance(child, expr.Col) and child.name == ne.name):
+            raise NotImplementedError("Coalescing join on an expression key")
+        columns.append(expr_to_polars(ne.value).alias(ne.name))
+    return columns, [_col(ne.name) for ne in keys]
+
+
 @_ir_to_polars.register
 def _(node: ir.Join) -> Callable[..., pl.LazyFrame]:
-    return _polars_join(
+    coalesce = node.options[4]
+    left_columns, left_on = _join_keys(node.left_on, coalesce=coalesce)
+    right_columns, right_on = _join_keys(node.right_on, coalesce=coalesce)
+    join = _polars_join(
         node,
         cast("JoinStrategy", node.options[0].lower()),
-        [expr_to_polars(ne.value) for ne in node.left_on],
-        [expr_to_polars(ne.value) for ne in node.right_on],
+        left_on,
+        right_on,
         None if node.predicate is None else expr_to_polars(node.predicate.mask),
+    )
+    return lambda left, right: join(
+        left.with_columns(left_columns), right.with_columns(right_columns)
     )
 
 

@@ -215,6 +215,19 @@ def test_join(left, right, engine, cpu_calls, how, coalesce):
 
 
 @pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+@pytest.mark.parametrize("on", [["a"], ["a", "b"]])
+def test_join_mixed_key_dtypes(engine, cpu_calls, how, on):
+    # Polars casts the Int32 and Int64 keys to Int64 and coalesces them.
+    left = pl.LazyFrame({"a": pl.Series([1, 2, 3], dtype=pl.Int32), "b": [1, 2, 3]})
+    right = pl.LazyFrame(
+        {"a": pl.Series([1, 4, 3, 7], dtype=pl.Int64), "b": [1, 4, 3, 7]}
+    )
+    q = left.join(right, on=on, how=how, coalesce=True)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["Join"] > 0
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
 @pytest.mark.parametrize("coalesce", [False, True])
 def test_join_expression_keys(left, right, engine, cpu_calls, how, coalesce):
     q = left.join(

@@ -348,15 +348,17 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
                 plc.rolling.BoundedClosed(plc.Scalar.from_py(fwd)),
             )
         elif isinstance(self.window, BaseIndexer):
+            n = len(self.obj)
+            # get_window_bounds returns absolute [start, end) row indices.
             start, end = self.window.get_window_bounds(
-                num_values=len(self.obj),
+                num_values=n,
                 min_periods=self.min_periods,
                 center=self.center,
                 closed=None,
                 step=None,
             )
-            # TODO: Should we clip out of bounds windows?
-            # get_window_bounds returns absolute [start, end) row indices.
+            start = np.clip(start, 0, n)
+            end = np.clip(end, 0, n)
             return (
                 as_column(start, dtype=SIZE_TYPE_DTYPE).plc_column,
                 as_column(end, dtype=SIZE_TYPE_DTYPE).plc_column,

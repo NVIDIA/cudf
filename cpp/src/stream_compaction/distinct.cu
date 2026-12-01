@@ -62,13 +62,13 @@ rmm::device_uvector<cudf::size_type> dispatch_row_equal(
     auto const d_equal = row_equal.equal_to<HasNested>(
       nullate::DYNAMIC{has_nulls},
       compare_nulls,
-      cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{});
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
     return func(d_equal);
   } else {
     auto const d_equal =
       row_equal.equal_to<HasNested>(nullate::DYNAMIC{has_nulls},
                                     compare_nulls,
-                                    cudf::detail::row::equality::physical_equality_comparator<>{});
+                                    cudf::detail::row::equality::physical_equality_comparator{});
     return func(d_equal);
   }
 }

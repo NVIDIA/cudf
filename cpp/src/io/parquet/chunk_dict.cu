@@ -49,7 +49,7 @@ struct equality_functor {
   __device__ bool operator()(key_type lhs_idx, key_type rhs_idx) const
   {
     // We don't call this for nulls so this is fine.
-    auto constexpr equal = cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{};
+    auto constexpr equal = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
     return equal(col.element<T>(lhs_idx), col.element<T>(rhs_idx));
   }
 };

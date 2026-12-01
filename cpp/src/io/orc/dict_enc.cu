@@ -77,7 +77,7 @@ struct equality_functor {
   __device__ bool operator()(size_type lhs_idx, size_type rhs_idx) const
   {
     // We don't call this for nulls so this is fine
-    auto const equal = cudf::detail::row::equality::nan_equal_physical_equality_comparator<>{};
+    auto const equal = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
     return equal(col.element<string_view>(lhs_idx), col.element<string_view>(rhs_idx));
   }
 };

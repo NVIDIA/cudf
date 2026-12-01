@@ -101,7 +101,7 @@ std::unique_ptr<cudf::column> generate_random_string_column(cudf::size_type lowe
 
   return cudf::make_strings_column(num_rows,
                                    std::move(offsets_column),
-                                   std::move(chars),
+                                   std::move(chars).template as_bytes<std::byte>(),
                                    0,
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

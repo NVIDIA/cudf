@@ -137,6 +137,15 @@ std::unique_ptr<table> murmurhash3_x64_128(table_view const& input,
 
 std::unique_ptr<table> murmurhash3_x64_128(table_view const& input,
                                            uint64_t seed,
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return murmurhash3_x64_128(input, seed, use_jit::NO, stream, mr);
+}
+
+std::unique_ptr<table> murmurhash3_x64_128(table_view const& input,
+                                           uint64_t seed,
                                            use_jit jit,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)

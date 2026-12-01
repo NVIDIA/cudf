@@ -53,6 +53,15 @@ std::unique_ptr<column> xxhash_32(table_view const& input,
 
 std::unique_ptr<column> xxhash_32(table_view const& input,
                                   uint32_t seed,
+                                  cuda::stream_ref stream,
+                                  cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return xxhash_32(input, seed, use_jit::NO, stream, mr);
+}
+
+std::unique_ptr<column> xxhash_32(table_view const& input,
+                                  uint32_t seed,
                                   use_jit jit,
                                   cuda::stream_ref stream,
                                   cudf::memory_resources mr)

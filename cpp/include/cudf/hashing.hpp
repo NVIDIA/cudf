@@ -51,7 +51,6 @@ namespace hashing {
  *
  * @param input The table of columns to hash
  * @param seed Optional seed value to use for the hash function
- * @param jit Whether to use JIT execution
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column's device memory
  *
@@ -60,7 +59,18 @@ namespace hashing {
 std::unique_ptr<column> murmurhash3_x86_32(
   table_view const& input,
   uint32_t seed             = DEFAULT_HASH_SEED,
-  use_jit jit               = use_jit::NO,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @copydoc murmurhash3_x86_32(table_view const&, uint32_t, cuda::stream_ref,
+ * cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> murmurhash3_x86_32(
+  table_view const& input,
+  uint32_t seed,
+  use_jit jit,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
@@ -88,7 +98,6 @@ std::unique_ptr<column> murmurhash3_x86_32(
  * @param seed Optional initial seed value, interpreted as unsigned. Defaults to `DEFAULT_HASH_SEED`
  *             (`0`), matching other libcudf hash functions and cudf-spark-jni. Pass `42` explicitly
  *             to match Spark's SQL `hash()`. Negative Spark seeds are passed as unsigned.
- * @param jit Whether to use JIT execution
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column device memory
  *
@@ -100,7 +109,18 @@ std::unique_ptr<column> murmurhash3_x86_32(
 std::unique_ptr<column> spark_murmurhash3_x86_32(
   table_view const& input,
   uint32_t seed             = DEFAULT_HASH_SEED,
-  use_jit jit               = use_jit::NO,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @copydoc spark_murmurhash3_x86_32(table_view const&, uint32_t, cuda::stream_ref,
+ * cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> spark_murmurhash3_x86_32(
+  table_view const& input,
+  uint32_t seed,
+  use_jit jit,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
@@ -112,7 +132,6 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(
  *
  * @param input The table of columns to hash
  * @param seed Optional seed value to use for the hash function
- * @param jit Whether to use JIT execution
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column's device memory
  *
@@ -121,7 +140,18 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(
 std::unique_ptr<table> murmurhash3_x64_128(
   table_view const& input,
   uint64_t seed             = DEFAULT_HASH_SEED,
-  use_jit jit               = use_jit::NO,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @copydoc murmurhash3_x64_128(table_view const&, uint64_t, cuda::stream_ref,
+ * cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<table> murmurhash3_x64_128(
+  table_view const& input,
+  uint64_t seed,
+  use_jit jit,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
@@ -212,7 +242,6 @@ std::unique_ptr<column> sha512(table_view const& input,
  *
  * @param input The table of columns to hash
  * @param seed Optional seed value to use for the hash function
- * @param jit Whether to use JIT execution
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column's device memory
  *
@@ -221,7 +250,17 @@ std::unique_ptr<column> sha512(table_view const& input,
 std::unique_ptr<column> xxhash_32(
   table_view const& input,
   uint32_t seed             = DEFAULT_HASH_SEED,
-  use_jit jit               = use_jit::NO,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @copydoc xxhash_32(table_view const&, uint32_t, cuda::stream_ref, cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> xxhash_32(
+  table_view const& input,
+  uint32_t seed,
+  use_jit jit,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
@@ -232,7 +271,6 @@ std::unique_ptr<column> xxhash_32(
  *
  * @param input The table of columns to hash
  * @param seed Optional seed value to use for the hash function
- * @param jit Whether to use JIT execution
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column's device memory
  *
@@ -241,7 +279,17 @@ std::unique_ptr<column> xxhash_32(
 std::unique_ptr<column> xxhash_64(
   table_view const& input,
   uint64_t seed             = DEFAULT_HASH_SEED,
-  use_jit jit               = use_jit::NO,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @copydoc xxhash_64(table_view const&, uint64_t, cuda::stream_ref, cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> xxhash_64(
+  table_view const& input,
+  uint64_t seed,
+  use_jit jit,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 

@@ -32,13 +32,13 @@ from cudf_polars.utils.config import RankLocalCPUComputeMode
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
-    from polars._typing import JoinStrategy
-
     from cudf_polars.containers import DataType
     from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.typing import Schema
 
 __all__ = ["cpu_evaluate", "evaluate_ir", "expr_to_polars", "is_cpu_capable"]
+
+type JoinStrategy = Literal["inner", "left", "right", "full", "semi", "anti", "cross"]
 
 
 @functools.singledispatch
@@ -298,7 +298,7 @@ def _conform(df: pl.LazyFrame, schema: Schema) -> pl.LazyFrame:
 
 
 @functools.singledispatch
-def _ir_to_polars(node: IR) -> Callable[..., pl.LazyFrame]:  # pragma: no cover
+def _ir_to_cpu_polars(node: IR) -> Callable[..., pl.LazyFrame]:  # pragma: no cover
     """
     Return a function that evaluates ``node`` on Polars lazy frames.
 
@@ -309,31 +309,31 @@ def _ir_to_polars(node: IR) -> Callable[..., pl.LazyFrame]:  # pragma: no cover
     raise NotImplementedError(f"No Polars evaluation for {type(node).__name__}")
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.Select) -> Callable[..., pl.LazyFrame]:
     exprs = _named(node.exprs)
     return lambda df: _select(df, exprs)
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.HStack) -> Callable[..., pl.LazyFrame]:
     exprs = _named(node.columns)
     return lambda df: df.with_columns(exprs)
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.Filter) -> Callable[..., pl.LazyFrame]:
     mask = expr_to_polars(node.mask.value)
     return lambda df: df.filter(mask)
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.Projection) -> Callable[..., pl.LazyFrame]:
     columns = [_col(name) for name in node.schema]
     return lambda df: _select(df, columns)
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.GroupBy) -> Callable[..., pl.LazyFrame]:
     keys = _named(node.keys)
     aggs = _named(node.agg_requests)
@@ -347,7 +347,7 @@ def _(node: ir.GroupBy) -> Callable[..., pl.LazyFrame]:
     return apply
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.Sort) -> Callable[..., pl.LazyFrame]:
     by = [expr_to_polars(ne.value) for ne in node.by]
     descending = [o == plc.types.Order.DESCENDING for o in node.order]
@@ -368,7 +368,7 @@ def _(node: ir.Sort) -> Callable[..., pl.LazyFrame]:
     return apply
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.Distinct) -> Callable[..., pl.LazyFrame]:
     subset = None if node.subset is None else sorted(node.subset)
     # The Polars name of the keep option, the inverse of Distinct._KEEP_MAP.
@@ -383,7 +383,7 @@ def _(node: ir.Distinct) -> Callable[..., pl.LazyFrame]:
     return apply
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.Slice) -> Callable[..., pl.LazyFrame]:
     offset, length = node.offset, node.length
     return lambda df: df.slice(offset, length)
@@ -445,7 +445,7 @@ def _polars_join(
     left_on: list[pl.Expr],
     right_on: list[pl.Expr],
     mask: pl.Expr | None,
-) -> Callable[..., pl.LazyFrame]:
+) -> Callable[[pl.LazyFrame, pl.LazyFrame], pl.LazyFrame]:
     """
     Return a function that evaluates a join with Polars.
 
@@ -536,7 +536,7 @@ def _join_keys(
     return columns, [_col(ne.name) for ne in keys]
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.Join) -> Callable[..., pl.LazyFrame]:
     coalesce = node.options[4]
     left_columns, left_on = _join_keys(node.left_on, coalesce=coalesce)
@@ -553,7 +553,7 @@ def _(node: ir.Join) -> Callable[..., pl.LazyFrame]:
     )
 
 
-@_ir_to_polars.register
+@_ir_to_cpu_polars.register
 def _(node: ir.ConditionalJoin) -> Callable[..., pl.LazyFrame]:
     # A cross join followed by a filter, which Polars turns into a nonequi
     # join. The right columns that clash with left ones get the suffix.
@@ -578,21 +578,21 @@ def _(node: ir.ConditionalJoin) -> Callable[..., pl.LazyFrame]:
     return _polars_join(node, "cross", [], [], expr_to_polars(mask))
 
 
-def _ir_to_polars_or_none(node: IR) -> Callable[..., pl.LazyFrame] | None:
+def _ir_to_cpu_polars_or_none(node: IR) -> Callable[..., pl.LazyFrame] | None:
     """
-    Convert ``node`` with :func:`_ir_to_polars`, or return None if it cannot be converted.
+    Convert ``node`` with :func:`_ir_to_cpu_polars`, or return None if it cannot be converted.
 
     The function is not cached, since a cache keyed on the node would keep the
     node and its children, including their data, alive after the query.
     """
     # Exact type match, streaming specific subclasses are not supported.
-    if type(node) not in _ir_to_polars.registry:
+    if type(node) not in _ir_to_cpu_polars.registry:
         return None
     if any(isinstance(dtype.polars_type, pl.Time) for dtype in node.schema.values()):
         # DataFrame.from_polars does not import Time columns.
         return None
     try:
-        return _ir_to_polars(node)
+        return _ir_to_cpu_polars(node)
     except NotImplementedError:
         return None
 
@@ -610,7 +610,7 @@ def is_cpu_capable(node: IR) -> bool:
     -------
     True if :func:`cpu_evaluate` supports ``node`` and all its expressions.
     """
-    return _ir_to_polars_or_none(node) is not None
+    return _ir_to_cpu_polars_or_none(node) is not None
 
 
 def cpu_evaluate(node: IR, *dfs: DataFrame, context: IRExecutionContext) -> DataFrame:
@@ -633,7 +633,7 @@ def cpu_evaluate(node: IR, *dfs: DataFrame, context: IRExecutionContext) -> Data
     -------
     The result, on a stream from ``context``.
     """
-    apply = _ir_to_polars_or_none(node)
+    apply = _ir_to_cpu_polars_or_none(node)
     if apply is None:
         raise ValueError(f"{type(node).__name__} is not CPU capable")
     inputs = [df.to_polars().lazy() for df in dfs]

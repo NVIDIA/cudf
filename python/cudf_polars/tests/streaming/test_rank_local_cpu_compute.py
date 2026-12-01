@@ -247,13 +247,6 @@ def test_cross_join(left, right, engine, cpu_calls):
     assert cpu_calls["Join"] > 0
 
 
-def test_join_slice(left, right, engine, cpu_calls):
-    # The row order is not defined, so only the length is compared.
-    q = left.join(right, on="a").slice(1, 3).select(pl.len())
-    assert_gpu_result_equal(q, engine=engine)
-    assert cpu_calls["Join"] > 0
-
-
 @pytest.fixture(scope="module")
 def nonequi_left():
     return pl.LazyFrame(

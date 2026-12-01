@@ -640,7 +640,6 @@ async def _global_shuffle(
 async def shuffle_actor(
     context: Context,
     comm: Communicator,
-    ir: Shuffle,
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
     ch_out: Channel[TableChunk],
@@ -662,8 +661,6 @@ async def shuffle_actor(
         The rapidsmpf context.
     comm
         The communicator.
-    ir
-        The Shuffle IR node.
     ir_context
         The execution context for the IR node.
     ch_in
@@ -683,7 +680,6 @@ async def shuffle_actor(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
@@ -727,7 +723,6 @@ def _(
         shuffle_actor(
             context,
             rec.state["comm"],
-            ir,
             ir_context,
             ch_in=channels[child].reserve_output_slot(),
             ch_out=channels[ir].reserve_input_slot(),

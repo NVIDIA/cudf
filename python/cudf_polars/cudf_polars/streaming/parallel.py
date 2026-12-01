@@ -21,7 +21,6 @@ import cudf_polars.streaming.io
 import cudf_polars.streaming.join
 import cudf_polars.streaming.rolling
 import cudf_polars.streaming.select
-import cudf_polars.streaming.shuffle
 import cudf_polars.streaming.sort  # noqa: F401
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expr import Col, Literal, NamedExpr
@@ -48,7 +47,6 @@ from cudf_polars.streaming.plan_metadata import PlanMetadata
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import (
     _contains_over,
-    _dynamic_planning_on,
     _lower_ir_fallback,
 )
 
@@ -423,21 +421,16 @@ def _(
 def _(
     ir: Slice, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Check for dynamic planning - may have more partitions at runtime
-    config_options = rec.state["config_options"]
-    dynamic_planning = _dynamic_planning_on(config_options)
-
     if ir.offset == 0:
         # Taking the first N rows.
         # We don't know how large each partition is, so we reduce.
         new_node, partition_info = _lower_ir_pwise(ir, rec)
-        if partition_info[new_node].count > 1 or dynamic_planning:
-            # Collapse down to single partition
-            inter = Repartition(new_node.schema, new_node)
-            partition_info[inter] = PartitionInfo(count=1)
-            # Slice reduced partition
-            new_node = ir.reconstruct([inter])
-            partition_info[new_node] = PartitionInfo(count=1)
+        # Collapse down to single partition
+        inter = Repartition(new_node.schema, new_node)
+        partition_info[inter] = PartitionInfo(count=1)
+        # Slice reduced partition
+        new_node = ir.reconstruct([inter])
+        partition_info[new_node] = PartitionInfo(count=1)
         return new_node, partition_info
 
     # Fallback

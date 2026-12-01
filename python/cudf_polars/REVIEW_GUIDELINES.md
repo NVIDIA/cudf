@@ -88,7 +88,9 @@ replay channels, and side or filter channels. Side channels go in
 ```python
 # Bad: the replay channel is not shut down on error, so peers hang
 ch_replay = context.create_channel()
-async with shutdown_on_error(context, chs_in=(ch_in,), chs_out=(ch_out,), trace_ir=ir):
+async with shutdown_on_error(
+    context, chs_in=(ch_in,), chs_out=(ch_out,), ir_context=ir_context
+):
     ...
 
 # Good
@@ -98,7 +100,6 @@ async with shutdown_on_error(
     chs_in=(ch_in,),
     chs_out=(ch_out,),
     chs_aux=(ch_replay,),
-    trace_ir=ir,
     ir_context=ir_context,
 ) as actor_scope:
     ...

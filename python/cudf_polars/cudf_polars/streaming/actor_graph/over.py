@@ -742,7 +742,6 @@ async def _shuffle_and_reassemble(
                     ch_in,
                     sample.local_sample.chunks,
                     metadata_in,
-                    trace_ir=ir,
                 ),
             )
 
@@ -813,7 +812,6 @@ async def over_actor(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -891,17 +889,7 @@ def _(
     actors, channels = process_children(ir, rec)
     channels[ir] = ChannelManager(rec.state["context"])
     collective_ids = list(rec.state["collective_id_map"].get(ir, []))
-    if not ir.is_scalar and executor.dynamic_planning is None:
-        raise ValueError(
-            "Non-scalar over() requires dynamic planning to size the forward "
-            "shuffle. Enable it via StreamingExecutor(dynamic_planning=...) "
-            "or the --dynamic-planning CLI flag."
-        )
-    sample_byte_count = (
-        executor.dynamic_planning.sample_byte_count
-        if executor.dynamic_planning is not None
-        else 0
-    )
+    sample_byte_count = executor.dynamic_planning.sample_byte_count
     scalar_plan = _build_scalar_over_plan(ir) if ir.is_scalar else None
     ir_context = ir_context_for_node(rec, ir)
     actors[ir] = [

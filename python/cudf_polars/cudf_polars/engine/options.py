@@ -22,7 +22,6 @@ from cudf_polars.engine.hardware_binding import (
 )
 from cudf_polars.utils.config import (
     UNSPECIFIED,
-    DynamicPlanningOptions,
     MaxConcurrentIOTasks,
     MemoryResourceConfig,
     Unspecified,
@@ -33,6 +32,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.quent import QuentConfig
     from cudf_polars.utils.config import (
+        DynamicPlanningOptions,
         JoinFilterPushdownOptions,
         ParquetOptions,
     )
@@ -306,8 +306,10 @@ class StreamingOptions:
         Category: executor.
     dynamic_planning
         Dynamic planning config, dict or
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`. ``None`` disables.
-        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING``.
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`. Planning is required.
+        ``from_dict`` treats ``None`` as unspecified, as for other fields.
+        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT``
+        and ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING``.
         Default: enabled.
         Category: executor.
     join_filter_pushdown
@@ -613,20 +615,6 @@ class StreamingOptions:
             v = getattr(args, attr, None)
             return UNSPECIFIED if v is None else v
 
-        # dynamic_planning is a BooleanOptionalAction with default=None, so
-        # dyn is True only when --dynamic-planning was passed explicitly,
-        # False only for --no-dynamic-planning, and None when absent.
-        # An explicit True must be preserved (not UNSPECIFIED), otherwise an
-        # env var disabling dynamic planning would silently override it.
-        dyn = getattr(args, "dynamic_planning", None)
-        dynamic_planning: Any = (
-            UNSPECIFIED
-            if dyn is None
-            else None
-            if dyn is False
-            else DynamicPlanningOptions()
-        )
-
         # target_partition_size: canonical dest from _add_cli_args; fall back to
         # "blocksize" for legacy benchmark scripts that predate this module.
         target_partition_size = (
@@ -644,7 +632,6 @@ class StreamingOptions:
         }
         special_cased = {
             "target_partition_size": target_partition_size,
-            "dynamic_planning": dynamic_planning,
         }
         kwargs: dict[str, Any] = {
             f.name: special_cased.get(
@@ -908,15 +895,6 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Target IO partition size in bytes. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE. Built-in default: auto."""),
-        )
-        g.add_argument(
-            "--dynamic-planning",
-            dest="dynamic_planning",
-            default=None,
-            action=argparse.BooleanOptionalAction,
-            help=textwrap.dedent("""\
-                Enable dynamic planning. Use --no-dynamic-planning to disable.
-                Env: CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING. Built-in default: enabled."""),
         )
         g.add_argument(
             "--parquet-options",

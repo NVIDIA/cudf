@@ -19,6 +19,7 @@
 #include <cudf/detail/aggregation/result_cache.hpp>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
@@ -69,11 +70,11 @@ struct m2_functor {
     CUDF_FAIL("Invalid source type for M2 aggregation.");
   }
 
-  template <typename Target, typename SumSqrType, typename SumType, typename CountType>
+  template <typename Target, typename SumSqrType, typename SumType>
   void evaluate(Target* target,
                 SumSqrType const* sum_sqr,
                 SumType const* sum,
-                CountType const* count,
+                cudf::detail::input_offsetalator count,
                 size_type size,
                 cuda::stream_ref stream) const noexcept
   {
@@ -102,14 +103,13 @@ struct m2_functor {
     using Target     = cudf::detail::target_type_t<Source, aggregation::M2>;
     using SumSqrType = cudf::detail::target_type_t<Source, aggregation::SUM_OF_SQUARES>;
     using SumType    = cudf::detail::target_type_t<Source, aggregation::SUM>;
-    using CountType  = cudf::detail::target_type_t<Source, aggregation::COUNT_VALID>;
 
     // Separate the implementation into another function, which has fewer instantiations since
-    // the data types (target/sum/count etc) are mostly the same.
+    // the data types (target/sum etc) are mostly the same.
     evaluate(target.begin<Target>(),
              sum_sqr.begin<SumSqrType>(),
              sum.begin<SumType>(),
-             count.begin<CountType>(),
+             cudf::detail::offsetalator_factory::make_input_iterator(count, count.offset()),
              target.size(),
              stream);
   }
@@ -170,6 +170,13 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
                  "Unsupported aggregation kind. "
                  "ARGMIN/ARGMAX are not supported because row indices are batch-local.",
                  std::invalid_argument);
+    auto const kind = req.aggregation->kind;
+    auto const type = req.output_type.id();
+    CUDF_EXPECTS(type == type_id::EMPTY ||
+                   ((kind == aggregation::COUNT_VALID || kind == aggregation::COUNT_ALL) &&
+                    (type == type_id::INT32 || type == type_id::INT64)),
+                 "Unsupported output type for the aggregation.",
+                 cudf::data_type_error);
   }
 }
 
@@ -211,6 +218,11 @@ streaming_groupby::impl::impl(host_span<size_type const> key_indices,
     _null_handling{null_handling}
 {
   CUDF_EXPECTS(max_distinct_keys > 0, "max_distinct_keys must be positive.", std::invalid_argument);
+  CUDF_EXPECTS(std::all_of(requests.begin(),
+                           requests.end(),
+                           [](auto const& req) { return req.output_type.id() == type_id::EMPTY; }),
+               "streaming_groupby does not support output types.",
+               std::invalid_argument);
   if (!key_indices.empty()) { _key_indices.assign(key_indices.begin(), key_indices.end()); }
 }
 
@@ -223,6 +235,7 @@ aggregate_state::aggregate_state(host_span<streaming_aggregation_request const> 
   for (auto const& req : requests) {
     streaming_aggregation_request clone;
     clone.column_index = req.column_index;
+    clone.output_type  = req.output_type;
     clone.aggregation  = std::unique_ptr<groupby_aggregation>{
       dynamic_cast<groupby_aggregation*>(req.aggregation->clone().release())};
     _requests_clone.push_back(std::move(clone));
@@ -305,10 +318,16 @@ void aggregate_state::initialize_aggregates(table_view const& data,
                                        ? cudf::dictionary_column_view(values).keys().type()
                                        : values.type());
   }
-  _agg_results = make_aggregate_results(0, 0, _agg_kinds.size(), stream, mr);
-
   _d_agg_kinds = std::make_unique<cuda::device_buffer<aggregation::Kind>>(
     cudf::detail::make_device_buffer_async(_agg_kinds, stream, mr));
+
+  auto const default_output_type = [&](std::size_t i) {
+    return cudf::detail::target_type(_aggregate_input_types[i], _agg_kinds[i]);
+  };
+  _aggregate_output_types.reserve(_agg_kinds.size());
+  for (std::size_t i = 0; i < _agg_kinds.size(); ++i) {
+    _aggregate_output_types.push_back(default_output_type(i));
+  }
 
   // Map each column in `values_view` back to its index in `data`.
   _value_col_indices.reserve(values_view.num_columns());
@@ -328,6 +347,7 @@ void aggregate_state::initialize_aggregates(table_view const& data,
   // For each user streaming request, locate the offset in the dedup'd `_agg_kinds`
   // where its first decomposed simple agg lives (matched by kind + column identity).
   _request_first_agg_offset.reserve(_requests_clone.size());
+  std::vector<bool> is_requested(_agg_kinds.size(), false);
   for (auto const& req : _requests_clone) {
     auto const& target_col = data.column(req.column_index);
     auto const first_kind =
@@ -339,12 +359,22 @@ void aggregate_state::initialize_aggregates(table_view const& data,
       if (_agg_kinds[k] == first_kind &&
           cudf::detail::is_shallow_equivalent(values_view.column(k), target_col)) {
         _request_first_agg_offset.push_back(k);
-        found = true;
+        auto const output_type =
+          req.output_type.id() == type_id::EMPTY ? default_output_type(k) : req.output_type;
+        CUDF_EXPECTS(!is_requested[k] || _aggregate_output_types[k] == output_type,
+                     "Requests for the same aggregation of a column must have the same output "
+                     "type.",
+                     std::invalid_argument);
+        _aggregate_output_types[k] = output_type;
+        is_requested[k]            = true;
+        found                      = true;
         break;
       }
     }
     CUDF_EXPECTS(found, "Internal error: request's first simple agg not found.");
   }
+
+  _agg_results = make_aggregate_results(0, 0, _agg_kinds.size(), stream, mr);
 }
 
 std::unique_ptr<table> aggregate_state::make_aggregate_results(size_type capacity,
@@ -364,8 +394,10 @@ std::unique_ptr<table> aggregate_state::make_aggregate_results(size_type capacit
     schema_columns.push_back(cudf::make_empty_column(type));
   }
   auto const schema = table{std::move(schema_columns)};
-  auto results      = detail::hash::create_results_table(
-    capacity, schema.view(), kinds, intermediates, stream, mr.get_output_mr());
+  auto const output_types =
+    std::span<data_type const>{_aggregate_output_types}.subspan(first_column, num_columns);
+  auto results = detail::hash::create_results_table(
+    capacity, schema.view(), kinds, intermediates, output_types, stream, mr.get_output_mr());
   // Future batches may introduce all-null groups even when the first values were valid.
   for (size_type i = 0; i < results->num_columns(); ++i) {
     auto& result = results->get_column(i);

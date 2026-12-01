@@ -403,10 +403,19 @@ class groupby {
  * to `streaming_groupby::aggregate()` or `direct_groupby::aggregate()`.  Multiple aggregations
  * on the same column are expressed as separate requests (e.g., `[{col, sum}, {col, mean}]`).
  * Internal deduplication ensures redundant computations are shared automatically.
+ *
+ * `output_type` names the type of the result. It is supported by `direct_groupby` for COUNT_VALID
+ * and COUNT_ALL, which accept INT32 and INT64. Counts accumulate across `aggregate()` calls, so
+ * use INT64 when a group can receive more than `std::numeric_limits<size_type>::max()` rows.
+ * MEAN, M2, VARIANCE and STD use the COUNT_VALID of their column, which is INT32 unless a
+ * COUNT_VALID request for that column names INT64. The MEAN of a DECIMAL32 column divides in 32
+ * bits and stays limited to INT32 counts.
  */
 struct streaming_aggregation_request {
   size_type column_index;                            ///< Index of the value column
   std::unique_ptr<groupby_aggregation> aggregation;  ///< Desired aggregation
+  /// Type of the result, or EMPTY for the default type of the aggregation
+  data_type output_type = data_type{type_id::EMPTY};
 };
 
 /**
@@ -487,6 +496,7 @@ class streaming_groupby {
    *
    * @throws std::invalid_argument if `max_distinct_keys <= 0`
    * @throws std::invalid_argument if any requested aggregation kind is unsupported
+   * @throws std::invalid_argument if any request names an output type
    */
   explicit streaming_groupby(host_span<size_type const> key_indices,
                              host_span<streaming_aggregation_request const> requests,
@@ -662,6 +672,7 @@ class direct_groupby {
    *
    * @throws std::invalid_argument if `num_groups <= 0`
    * @throws std::invalid_argument if any requested aggregation kind is unsupported
+   * @throws cudf::data_type_error if any request names an unsupported output type
    */
   explicit direct_groupby(size_type num_groups,
                           host_span<streaming_aggregation_request const> requests,
@@ -698,6 +709,8 @@ class direct_groupby {
    *         column that is not fixed-width
    * @throws std::invalid_argument if the first non-empty batch has any other unsupported
    *         combination of value type and aggregation kind
+   * @throws std::invalid_argument if requests for the same aggregation of a column name
+   *         different output types
    * @throws cudf::logic_error if an earlier `aggregate()` call failed while it changed the
    *         aggregate state
    */

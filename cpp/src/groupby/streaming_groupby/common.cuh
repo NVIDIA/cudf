@@ -256,6 +256,8 @@ struct aggregate_state {
   size_type _partial_budget{0};
   size_type _partials_per_group{1};
   std::vector<data_type> _aggregate_input_types;
+  // The default type of each aggregation unless a request names an output type.
+  std::vector<data_type> _aggregate_output_types;
   std::unique_ptr<table> _agg_results;
   // Own columns during incremental growth. A failed allocation can leave a grown prefix and
   // an unchanged suffix; finalize() recovers both without assuming a uniform partial layout.

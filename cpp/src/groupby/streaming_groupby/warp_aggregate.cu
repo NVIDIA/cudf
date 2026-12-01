@@ -48,6 +48,7 @@ constexpr bool is_warp_aggregation_supported = [] {
 struct aggregation_column {
   void* output{};
   bitmask_type* validity{};
+  bool is_int64{};  ///< Whether a count column is INT64 instead of `size_type`
 };
 
 struct aggregation_columns {
@@ -146,8 +147,13 @@ __device__ void aggregate_count(cg::coalesced_group const& thread_group,
                                 aggregation_column column)
 {
   if (column.output != nullptr && thread_group.thread_rank() == 0) {
-    cudf::detail::atomic_add(static_cast<size_type*>(column.output) + target,
-                             static_cast<size_type>(thread_group.size()));
+    if (column.is_int64) {
+      cudf::detail::atomic_add(static_cast<int64_t*>(column.output) + target,
+                               static_cast<int64_t>(thread_group.size()));
+    } else {
+      cudf::detail::atomic_add(static_cast<size_type*>(column.output) + target,
+                               static_cast<size_type>(thread_group.size()));
+    }
   }
 }
 
@@ -273,7 +279,9 @@ void compute_warp_aggregates(table_view const& values,
       auto& column = columns[kinds[end]];
       // Separate requests can alias the same input. Keep both outputs for repeated kinds.
       if (column.output != nullptr) { break; }
-      column = {output.column(end).head(), output.column(end).null_mask()};
+      column = {output.column(end).head(),
+                output.column(end).null_mask(),
+                output.column(end).type().id() == type_id::INT64};
       ++end;
     }
     auto const type = cudf::is_dictionary(input.type())

@@ -52,8 +52,7 @@ struct unbounded_distance_fn {
     size_type i) const noexcept
   {
     auto const row_info = groups.row_info(i);
-    return cuda::std::tuple<size_type, size_type>{i - row_info.group_start() + 1,
-                                                  row_info.group_end() - i - 1};
+    return cuda::std::tuple<size_type, size_type>{row_info.group_start(), row_info.group_end()};
   }
 };
 
@@ -65,8 +64,8 @@ struct directional_unbounded_distance_fn {
   [[nodiscard]] __device__ size_type operator()(size_type i) const noexcept
   {
     auto const row_info = groups.row_info(i);
-    return direction == rolling::direction::PRECEDING ? i - row_info.group_start() + 1
-                                                      : row_info.group_end() - i - 1;
+    return direction == rolling::direction::PRECEDING ? row_info.group_start()
+                                                      : row_info.group_end();
   }
 };
 

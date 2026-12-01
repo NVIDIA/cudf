@@ -367,11 +367,8 @@ __launch_bounds__(block_size) CUDF_KERNEL
     // of these calculations cannot overflow and we can do everything
     // in size_type arithmetic. Moreover, we require that start <=
     // end, i.e., the window is never "reversed" though it may be empty.
-    auto const preceding_window = preceding_window_begin[i];
-    auto const following_window = following_window_begin[i];
-
-    size_type const start = i - preceding_window + 1;
-    size_type const end   = i + following_window + 1;
+    size_type const start = preceding_window_begin[i];
+    size_type const end   = following_window_begin[i];
 
     // aggregate
     // TODO: We should explore using shared memory to avoid redundant loads.

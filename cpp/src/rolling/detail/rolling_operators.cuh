@@ -6,6 +6,7 @@
 #pragma once
 
 #include "rolling.hpp"
+#include "rolling_utils.cuh"
 
 #include <cudf/aggregation.hpp>
 #include <cudf/column/column_device_view.cuh>
@@ -559,11 +560,13 @@ struct DeviceRollingLead {
                              size_type end_index,
                              size_type current_index)
   {
-    // Offsets have already been normalized.
+    // Sentinel local to this operator (never escapes), any value outside [0, input.size()).
+    auto constexpr null_index = size_type{-1};
+    auto const index          = rolling::lead_lag_source_index<aggregation::LEAD>(
+      current_index, end_index, row_offset, null_index);
 
-    // Check if row is invalid.
-    if (row_offset > (end_index - current_index - 1)) {
-      // Invalid row marked. Use default value, if available.
+    // Source row is outside the window. Use default value, if available.
+    if (index == null_index) {
       if (default_outputs.size() == 0 || default_outputs.is_null(current_index)) { return false; }
 
       output.element<OutputType>(current_index) =
@@ -571,8 +574,6 @@ struct DeviceRollingLead {
       return true;
     }
 
-    // Not an invalid row.
-    auto index   = current_index + row_offset;
     auto is_null = has_nulls && input.is_null_nocheck(index);
     if (!is_null) {
       if constexpr (cudf::is_dictionary<InputType>()) {
@@ -622,11 +623,13 @@ struct DeviceRollingLag {
                              size_type,
                              size_type current_index)
   {
-    // Offsets have already been normalized.
+    // Sentinel local to this operator (never escapes), any value outside [0, input.size()).
+    auto constexpr null_index = size_type{-1};
+    auto const index          = rolling::lead_lag_source_index<aggregation::LAG>(
+      current_index, start_index, row_offset, null_index);
 
-    // Check if row is invalid.
-    if (row_offset > (current_index - start_index)) {
-      // Invalid row marked. Use default value, if available.
+    // Source row is outside the window. Use default value, if available.
+    if (index == null_index) {
       if (default_outputs.size() == 0 || default_outputs.is_null(current_index)) { return false; }
 
       output.element<OutputType>(current_index) =
@@ -634,8 +637,6 @@ struct DeviceRollingLag {
       return true;
     }
 
-    // Not an invalid row.
-    auto index   = current_index - row_offset;
     auto is_null = has_nulls && input.is_null_nocheck(index);
     if (!is_null) {
       if constexpr (cudf::is_dictionary<InputType>()) {

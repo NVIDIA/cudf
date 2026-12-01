@@ -84,8 +84,7 @@ struct gather_index_calculator {
 
   size_type __device__ operator()(size_type i) const
   {
-    // preceding[i] includes the current row.
-    auto const window_size = preceding[i] + following[i];
+    auto const window_size = following[i] - preceding[i];
     if (min_periods > window_size) { return NULL_INDEX; }
 
     auto const wrapped_n = n >= 0 ? n : (window_size + n);
@@ -95,7 +94,7 @@ struct gather_index_calculator {
 
     // Out of short-circuit exits.
     // If nulls don't need to be excluded, a fixed window offset calculation is sufficient.
-    auto const window_start = i - preceding[i] + 1;
+    auto const window_start = preceding[i];
     if (not exclude_nulls) { return window_start + wrapped_n; }
 
     // Must exclude nulls. Must examine each row in the window.

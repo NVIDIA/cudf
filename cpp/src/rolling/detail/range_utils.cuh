@@ -286,9 +286,10 @@ struct saturating {
 };
 
 /**
- * @brief Functor to compute distance from current row for `unbounded` windows.
+ * @brief Functor to compute the absolute window bound for `unbounded` windows.
  *
- * An `unbounded` window runs to the boundary of the current row's group (inclusive).
+ * An `unbounded` window runs to the boundary of the current row's group. PRECEDING returns the
+ * (inclusive) group start, FOLLOWING the (exclusive) group end.
  *
  * @tparam Grouping (inferred) type of object defining groups in the orderby column.
  * @param groups object defining groups in the orderby column.
@@ -302,9 +303,9 @@ struct unbounded_distance_functor {
   {
     auto const row_info = groups.row_info(i);
     if (direction == direction::PRECEDING) {
-      return i - row_info.group_start() + 1;
+      return row_info.group_start();
     } else {
-      return row_info.group_end() - i - 1;
+      return row_info.group_end();
     }
   }
 };
@@ -313,9 +314,11 @@ template <typename Grouping>
 unbounded_distance_functor(Grouping, direction) -> unbounded_distance_functor<Grouping>;
 
 /**
- * @brief Functor to compute distance from current row for `current_row` windows.
+ * @brief Functor to compute the absolute window bound for `current_row` windows.
  *
- * A `current_row` window contains all rows whose value is the same as the current row.
+ * A `current_row` window contains all rows whose value is the same as the current row. PRECEDING
+ * returns the (inclusive) index of the first such row, FOLLOWING the (exclusive) index one past
+ * the last.
  *
  * @tparam Grouping (inferred) type of object defining groups in the orderby column.
  * @tparam OrderbyT (inferred) type of the entries in the orderby column
@@ -336,21 +339,19 @@ struct current_row_distance_functor {
     using Comp          = comparator_t<OrderbyT, current_row>;
     auto const row_info = groups.row_info(i);
     if (row_info.is_null(i)) {
-      return direction == direction::PRECEDING ? i - row_info.null_start() + 1
-                                               : row_info.null_end() - i - 1;
+      return direction == direction::PRECEDING ? row_info.null_start() : row_info.null_end();
     }
+    // Window is the half-open interval [first peer of row i, one past the last peer of row i).
     if (direction == direction::PRECEDING) {
-      return 1 +
-             cuda::std::distance(
-               thrust::lower_bound(
-                 thrust::seq, begin + row_info.non_null_start(), begin + i, begin[i], Comp{order}),
-               begin + i);
+      return static_cast<size_type>(cuda::std::distance(
+        begin,
+        thrust::lower_bound(
+          thrust::seq, begin + row_info.non_null_start(), begin + i, begin[i], Comp{order})));
     } else {
-      return cuda::std::distance(
-               begin + i,
-               thrust::upper_bound(
-                 thrust::seq, begin + i, begin + row_info.non_null_end(), begin[i], Comp{order})) -
-             1;
+      return static_cast<size_type>(cuda::std::distance(
+        begin,
+        thrust::upper_bound(
+          thrust::seq, begin + i, begin + row_info.non_null_end(), begin[i], Comp{order})));
     }
   }
 };
@@ -399,8 +400,11 @@ template <typename DeltaT>
 column_delta(DeltaT const*) -> column_delta<DeltaT>;
 
 /**
- * @brief Functor to compute distance from current row for `bounded_open` and `bounded_closed`
- * windows.
+ * @brief Functor to compute the absolute window bound for `bounded_open` and `bounded_closed`
+ * windows (scalar- or column-valued).
+ *
+ * PRECEDING returns the (inclusive) window start and FOLLOWING the (exclusive) window end, as
+ * absolute row indices into the orderby column.
  *
  * A `bounded_open` window contains all rows up to but not including the computed endpoint.
  * A `bounded_closed` window contains all rows up to and including the computed endpoint.
@@ -445,10 +449,10 @@ struct bounded_distance_functor {
   DeltaAccessor const row_delta;
 
   /**
-   * @brief Compute the offset to the end of the window.
+   * @brief Compute the absolute row index of the window endpoint.
    *
    * @param i The current row index.
-   * @return Offset to the current row's window endpoint.
+   * @return Inclusive start (PRECEDING) or exclusive end (FOLLOWING) of row `i`'s window.
    */
   [[nodiscard]] __device__ size_type operator()(size_type i) const
   {
@@ -460,8 +464,7 @@ struct bounded_distance_functor {
       // TODO: If the window is BOUNDED_OPEN, what does it mean for a row to fall in the null
       // group? Not that important because only spark allows nulls in the orderby column, and it
       // doesn't have BOUNDED_OPEN windows.
-      return direction == direction::PRECEDING ? i - row_info.null_start() + 1
-                                               : row_info.null_end() - i - 1;
+      return direction == direction::PRECEDING ? row_info.null_start() : row_info.null_end();
     }
     // The delta accessor decides whether the same value is broadcast to every row (scalar delta)
     // or each row reads its own delta at index `i` (column-valued delta).
@@ -475,20 +478,15 @@ struct bounded_distance_functor {
     OrderbyT const offset_value = cuda::std::get<0>(offset_value_did_overflow);
     bool const did_overflow     = cuda::std::get<1>(offset_value_did_overflow);
     auto const distance         = [preceding    = direction == direction::PRECEDING,
-                           current      = begin + i,
+                           origin       = begin,
                            start        = begin + row_info.non_null_start(),
                            end          = begin + row_info.non_null_end(),
-                           offset_value = offset_value](auto&& cmp) {
-      if (preceding) {
-        // Search for first slot we can place the offset value
-        return 1 + cuda::std::distance(
-                     thrust::lower_bound(thrust::seq, start, end, offset_value, cmp), current);
-      } else {
-        // Search for last slot we can place the offset value
-        return cuda::std::distance(
-                 current, thrust::upper_bound(thrust::seq, start, end, offset_value, cmp)) -
-               1;
-      }
+                           offset_value = offset_value](auto&& cmp) -> size_type {
+      // PRECEDING: first slot we can place the offset value (inclusive window start).
+      // FOLLOWING: last slot we can place the offset value (exclusive window end).
+      auto const it = preceding ? thrust::lower_bound(thrust::seq, start, end, offset_value, cmp)
+                                        : thrust::upper_bound(thrust::seq, start, end, offset_value, cmp);
+      return static_cast<size_type>(cuda::std::distance(origin, it));
     };
     if (did_overflow) {
       // If computing the offset row value overflowed then we must

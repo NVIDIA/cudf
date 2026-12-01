@@ -66,7 +66,7 @@ std::unique_ptr<column> create_collect_offsets(size_type input_size,
                     mutable_sizes.begin<size_type>(),
                     cuda::proclaim_return_type<size_type>(
                       [min_periods] __device__(auto const preceding, auto const following) {
-                        return (preceding + following) < min_periods ? 0 : (preceding + following);
+                        return (following - preceding) < min_periods ? 0 : (following - preceding);
                       }));
 
   // Convert `sizes` to an offsets column, via inclusive_scan():
@@ -124,7 +124,7 @@ std::unique_ptr<column> create_collect_gather_map(column_view const& child_offse
         auto group_start_offset = d_offsets[group];
         auto relative_index     = i - group_start_offset;
 
-        return (group - d_prev[group] + 1) + relative_index;
+        return d_prev[group] + relative_index;
       }));
   return gather_map;
 }
@@ -200,7 +200,7 @@ std::unique_ptr<column> rolling_collect_list(column_view const& input,
     cuda::counting_iterator<size_type>{0},
     cuda::counting_iterator<size_type>{input.size()},
     [preceding_begin, following_begin, min_periods] __device__(auto i) {
-      return (preceding_begin[i] + following_begin[i]) >= min_periods;
+      return (following_begin[i] - preceding_begin[i]) >= min_periods;
     },
     stream,
     mr);

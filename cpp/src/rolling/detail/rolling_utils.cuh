@@ -5,6 +5,7 @@
 
 #pragma once
 
+#include <cudf/aggregation.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/rolling.hpp>
 #include <cudf/types.hpp>
@@ -186,7 +187,7 @@ struct grouped_with_nulls {
 template <direction Direction, typename Grouping>
 struct fixed_window_clamper {
   Grouping groups;
-  cudf::size_type delta;
+  cuda::std::int64_t delta;
   static_assert(cuda::std::is_same_v<Grouping, ungrouped> ||
                   cuda::std::is_same_v<Grouping, grouped>,
                 "Invalid grouping descriptor");
@@ -194,13 +195,16 @@ struct fixed_window_clamper {
   [[nodiscard]] __device__ constexpr cudf::size_type operator()(cudf::size_type i) const
   {
     group_info const row_info = groups.row_info(i);
+    cuda::std::int64_t row    = i;
     if constexpr (Direction == direction::PRECEDING) {
-      return cuda::std::min(i + 1 - row_info.group_start(),
-                            cuda::std::max(delta, i + 1 - row_info.group_end()));
+      row = row - delta + 1;
     } else {
-      return cuda::std::max(row_info.group_start() - i - 1,
-                            cuda::std::min(delta, row_info.group_end() - i - 1));
+      row = row + delta + 1;
     }
+    return static_cast<cudf::size_type>(
+      cuda::std::clamp(row,
+                       static_cast<cuda::std::int64_t>(row_info.group_start()),
+                       static_cast<cuda::std::int64_t>(row_info.group_end())));
   }
 };
 
@@ -219,6 +223,41 @@ template <direction Direction, typename Grouping>
 {
   return cudf::detail::make_counting_transform_iterator(
     cudf::size_type{0}, fixed_window_clamper<Direction, Grouping>{grouper, delta});
+}
+
+/**
+ * @brief Compute the source row for a LEAD/LAG aggregation, given an absolute window.
+ *
+ * For a half-open window `[start, end)` around `current`, LEAD reads row `current + row_offset`
+ * provided it is `< end`, and LAG reads row `current - row_offset` provided it is `>= start`.
+ * Otherwise `null_index` is returned. Only the window bound in the direction of travel is needed,
+ * so the caller passes `end` for LEAD and `start` for LAG.
+ *
+ * The comparison is deliberately written as `row_offset > end - current - 1` (resp.
+ * `row_offset > current - start`) rather than `current + row_offset >= end`: given
+ * `0 <= start <= current < end <= INT32_MAX` both sides stay within `size_type` for every
+ * `row_offset` in `[0, INT32_MAX]`, and `current + row_offset` is only evaluated once it is known
+ * to be less than `end`.
+ *
+ * @tparam Kind `aggregation::LEAD` or `aggregation::LAG`.
+ * @param current The current row index.
+ * @param bound For LEAD, the exclusive end of the window; for LAG, the inclusive start of the
+ * window (absolute row indices).
+ * @param row_offset Non-negative LEAD/LAG offset (as normalized by `lead_lag_aggregation`).
+ * @param null_index Value to return if the source row lies outside the window.
+ * @return The absolute index of the source row, or `null_index`.
+ */
+template <aggregation::Kind Kind>
+[[nodiscard]] __device__ constexpr inline size_type lead_lag_source_index(
+  size_type current, size_type bound, size_type row_offset, size_type null_index) noexcept
+{
+  static_assert(Kind == aggregation::LEAD || Kind == aggregation::LAG,
+                "Only valid for LEAD or LAG aggregations");
+  if constexpr (Kind == aggregation::LEAD) {
+    return row_offset > bound - current - 1 ? null_index : current + row_offset;
+  } else {
+    return row_offset > current - bound ? null_index : current - row_offset;
+  }
 }
 }  // namespace detail::rolling
 }  // namespace cudf

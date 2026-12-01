@@ -23,16 +23,17 @@ std::unique_ptr<column> rolling_window(column_view const& input,
 {
   CUDF_FUNC_RANGE();
 
-  if (preceding_window.is_empty() || following_window.is_empty() || input.is_empty()) {
-    return cudf::detail::empty_output_for_rolling_aggregation(input, agg);
-  }
-
+  CUDF_EXPECTS(preceding_window.size() == following_window.size(),
+               "preceding_and following windows must be the same size");
+  // TODO: relax this restriction
+  CUDF_EXPECTS(preceding_window.size() == input.size(), "Input must be same size as windows");
   CUDF_EXPECTS(preceding_window.type().id() == type_id::INT32 &&
                  following_window.type().id() == type_id::INT32,
                "preceding_window/following_window must have type_id::INT32 type");
 
-  CUDF_EXPECTS(preceding_window.size() == input.size() && following_window.size() == input.size(),
-               "preceding_window/following_window size must match input size");
+  if (preceding_window.is_empty() || following_window.is_empty()) {
+    return cudf::detail::empty_output_for_rolling_aggregation(input, agg);
+  }
 
   auto defaults_col =
     cudf::is_dictionary(input.type()) ? dictionary_column_view(input).indices() : input;

@@ -561,8 +561,11 @@ class lead_lag_aggregation final
   : public clonable<lead_lag_aggregation>::derived_from<rolling_aggregation> {
  public:
   lead_lag_aggregation(Kind kind, size_type offset)
-    : aggregation{offset < 0 ? (kind == LAG ? LEAD : LAG) : kind}, row_offset{std::abs(offset)}
+    : aggregation{offset < 0 ? (kind == LAG ? LEAD : LAG) : kind}
   {
+    CUDF_EXPECTS(offset != std::numeric_limits<size_type>::min(),
+                 "Offset cannot be INT32_MIN for lead/lag aggregation");
+    row_offset = std::abs(offset);
   }
 
   [[nodiscard]] bool is_equal(aggregation const& _other) const override

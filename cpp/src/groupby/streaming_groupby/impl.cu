@@ -218,11 +218,6 @@ streaming_groupby::impl::impl(host_span<size_type const> key_indices,
     _null_handling{null_handling}
 {
   CUDF_EXPECTS(max_distinct_keys > 0, "max_distinct_keys must be positive.", std::invalid_argument);
-  CUDF_EXPECTS(std::all_of(requests.begin(),
-                           requests.end(),
-                           [](auto const& req) { return req.output_type.id() == type_id::EMPTY; }),
-               "streaming_groupby does not support output types.",
-               std::invalid_argument);
   if (!key_indices.empty()) { _key_indices.assign(key_indices.begin(), key_indices.end()); }
 }
 
@@ -571,17 +566,27 @@ std::unique_ptr<table> streaming_groupby::impl::gather_distinct_keys(
 std::vector<aggregation_result> aggregate_state::finalize_gathered(
   std::unique_ptr<table> agg_gathered, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
+  // Empty columns of one type are indistinguishable as cache identities, so an empty result
+  // takes its type from its request. A compound result such as VARIANCE is not a state column.
+  if (agg_gathered->num_rows() == 0) {
+    std::vector<aggregation_result> results(_requests_clone.size());
+    for (std::size_t i = 0; i < results.size(); ++i) {
+      auto const offset = _request_first_agg_offset[i];
+      auto const kind   = _requests_clone[i].aggregation->kind;
+      results[i].results.push_back(cudf::make_empty_column(
+        _agg_kinds[offset] == kind
+          ? _aggregate_output_types[offset]
+          : cudf::detail::target_type(_aggregate_input_types[offset], kind)));
+    }
+    return results;
+  }
+
   // Each input column needs one cache identity shared by all of its simple and compound
-  // aggregations. Prefer a result retaining the input type (e.g. SUM for decimal/duration
-  // MEAN), even when COUNT was requested first. For promoted numeric results, the compound
-  // output types are independent of the original integer width.
+  // aggregations.
   auto const agg_gathered_view = agg_gathered->view();
   std::unordered_map<size_type, size_type> input_offsets;
   for (size_type i = 0; i < agg_gathered_view.num_columns(); ++i) {
-    auto const [it, inserted] = input_offsets.try_emplace(_value_col_indices[i], i);
-    if (!inserted && agg_gathered_view.column(i).type() == _aggregate_input_types[i]) {
-      it->second = i;
-    }
+    input_offsets.try_emplace(_value_col_indices[i], i);
   }
   std::vector<column_view> cache_keys;
   cache_keys.reserve(_agg_kinds.size());

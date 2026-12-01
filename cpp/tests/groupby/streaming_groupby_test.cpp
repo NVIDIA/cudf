@@ -358,17 +358,28 @@ TEST_F(StreamingGroupbyTest, EmptyResultsPreserveDistinctInputTypes)
   cudf::test::fixed_width_column_wrapper<int32_t> input_keys{{0, 1}, {false, false}};
   cudf::test::fixed_width_column_wrapper<int8_t> values1{1, 2};
   cudf::test::fixed_width_column_wrapper<int16_t> values2{3, 4};
+  cudf::test::fixed_width_column_wrapper<int8_t> values3{5, 6};
   std::vector<cudf::groupby::streaming_aggregation_request> requests;
   requests.push_back(make_req(1, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(1, cudf::make_min_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(2, cudf::make_max_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(2, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
+  // Two columns of one input type whose counts differ in output type.
+  requests.push_back(make_req(1, cudf::make_count_aggregation<cudf::groupby_aggregation>()));
+  requests.back().output_type = cudf::data_type{cudf::type_id::INT64};
+  requests.push_back(make_req(3, cudf::make_min_aggregation<cudf::groupby_aggregation>()));
+  requests.push_back(make_req(3, cudf::make_count_aggregation<cudf::groupby_aggregation>()));
   cudf::groupby::streaming_groupby streaming_agg(KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
-  streaming_agg.aggregate(cudf::table_view{{input_keys, values1, values2}});
+  streaming_agg.aggregate(cudf::table_view{{input_keys, values1, values2, values3}});
   auto [keys, results] = streaming_agg.finalize();
   EXPECT_EQ(keys->num_rows(), 0);
-  std::vector<cudf::type_id> const expected_types{
-    cudf::type_id::INT64, cudf::type_id::INT8, cudf::type_id::INT16, cudf::type_id::INT64};
+  std::vector<cudf::type_id> const expected_types{cudf::type_id::INT64,
+                                                  cudf::type_id::INT8,
+                                                  cudf::type_id::INT16,
+                                                  cudf::type_id::INT64,
+                                                  cudf::type_id::INT64,
+                                                  cudf::type_id::INT8,
+                                                  cudf::type_id::INT32};
   ASSERT_EQ(results.size(), expected_types.size());
   for (std::size_t i = 0; i < expected_types.size(); ++i) {
     ASSERT_EQ(results[i].results.size(), 1);
@@ -1235,11 +1246,6 @@ TEST_F(StreamingGroupbyTest, UnsupportedAggThrows)
   auto reqs = single_agg_req(1, cudf::make_collect_list_aggregation<cudf::groupby_aggregation>());
   EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
                std::invalid_argument);
-
-  reqs = single_agg_req(1, cudf::make_count_aggregation<cudf::groupby_aggregation>());
-  reqs.front().output_type = cudf::data_type{cudf::type_id::INT64};
-  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
-               std::invalid_argument);
 }
 
 TEST_F(StreamingGroupbyTest, BatchExceedsMaxDistinctKeysThrows)
@@ -1653,6 +1659,22 @@ TEST_F(StreamingGroupbyTest, MergeCountTwoBatches)
   cudf::table_view batch1{{keys1, vals1}};
   cudf::table_view batch2{{keys2, vals2}};
   verify_against_groupby(keys, results, {batch1, batch2}, KEY_COL, reqs1);
+
+  // Each self-merge doubles the counts, so 31 of them exceed the INT32 range.
+  auto int64_reqs = single_agg_req(
+    1, cudf::make_count_aggregation<cudf::groupby_aggregation>(cudf::null_policy::EXCLUDE));
+  int64_reqs[0].output_type = cudf::data_type{cudf::type_id::INT64};
+  cudf::groupby::streaming_groupby int64_worker(KEY_COL, int64_reqs, DEFAULT_MAX_DISTINCT_KEYS);
+  int64_worker.aggregate(batch1);
+  EXPECT_THROW(int64_worker.merge(worker2), std::invalid_argument);
+  for (int i = 0; i < 31; ++i) {
+    int64_worker.merge(int64_worker);
+  }
+  auto [int64_keys, int64_results] = int64_worker.finalize();
+  cudf::test::fixed_width_column_wrapper<K> expected_keys{1, 2};
+  cudf::test::fixed_width_column_wrapper<int64_t> expected_counts{int64_t{3} << 31,
+                                                                  int64_t{1} << 31};
+  check(int64_keys, int64_results, cudf::table_view{{expected_keys}}, {expected_counts});
 }
 
 // Test merge with VARIANCE aggregation (compound: SUM_OF_SQUARES + SUM + COUNT intermediates).

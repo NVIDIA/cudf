@@ -52,6 +52,9 @@ void streaming_groupby::impl::do_merge(impl const& other, cuda::stream_ref strea
   CUDF_EXPECTS(other._agg_kinds == _agg_kinds,
                "Cannot merge streaming_groupby objects with different aggregation schemas.",
                std::invalid_argument);
+  CUDF_EXPECTS(other._aggregate_output_types == _aggregate_output_types,
+               "Cannot merge streaming_groupby objects with different output types.",
+               std::invalid_argument);
   CUDF_EXPECTS(other._key_indices == _key_indices,
                "Cannot merge streaming_groupby objects with different key column indices.",
                std::invalid_argument);

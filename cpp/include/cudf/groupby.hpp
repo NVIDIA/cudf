@@ -404,8 +404,8 @@ class groupby {
  * on the same column are expressed as separate requests (e.g., `[{col, sum}, {col, mean}]`).
  * Internal deduplication ensures redundant computations are shared automatically.
  *
- * `output_type` names the type of the result. It is supported by `direct_groupby` for COUNT_VALID
- * and COUNT_ALL, which accept INT32 and INT64. Counts accumulate across `aggregate()` calls, so
+ * `output_type` names the type of the result. It is supported for COUNT_VALID and COUNT_ALL,
+ * which accept INT32 and INT64. Counts accumulate across `aggregate()` and `merge()` calls, so
  * use INT64 when a group can receive more than `std::numeric_limits<size_type>::max()` rows.
  * MEAN, M2, VARIANCE and STD use the COUNT_VALID of their column, which is INT32 unless a
  * COUNT_VALID request for that column names INT64. The MEAN of a DECIMAL32 column divides in 32
@@ -446,7 +446,8 @@ struct streaming_aggregation_request {
  * distinct keys actually seen, so incremental key storage is O(`distinct_keys()` × key_size)
  * and does not scale with cumulative input rows.
  *
- * Cumulative input rows are not bounded — only cumulative distinct keys.  A single
+ * Cumulative input rows are not bounded — only cumulative distinct keys. The rows of a single
+ * group are bounded by the type of its counts, see `streaming_aggregation_request`.  A single
  * batch may also not exceed `max_distinct_keys` rows; this is an implementation
  * limit because each in-flight batch row is encoded as `max_distinct_keys + row_idx`
  * inside the hash set, which must fit in `cudf::size_type`.
@@ -496,7 +497,7 @@ class streaming_groupby {
    *
    * @throws std::invalid_argument if `max_distinct_keys <= 0`
    * @throws std::invalid_argument if any requested aggregation kind is unsupported
-   * @throws std::invalid_argument if any request names an output type
+   * @throws cudf::data_type_error if any request names an unsupported output type
    */
   explicit streaming_groupby(host_span<size_type const> key_indices,
                              host_span<streaming_aggregation_request const> requests,
@@ -523,6 +524,8 @@ class streaming_groupby {
    * @param stream CUDA stream used for device memory operations and kernel launches
    *
    * @throws std::invalid_argument if `data.num_rows()` exceeds `max_distinct_keys`
+   * @throws std::invalid_argument if requests for the same aggregation of a column name
+   *         different output types
    * @throws cudf::logic_error if cumulative distinct keys exceed `max_distinct_keys`
    */
   void aggregate(table_view const& data, cuda::stream_ref stream = cudf::get_default_stream());
@@ -544,6 +547,8 @@ class streaming_groupby {
    *
    * @throws std::invalid_argument if the other object has more distinct keys than
    * `max_distinct_keys`
+   * @throws std::invalid_argument if the other object differs in key indices, null handling,
+   * aggregation kinds or output types
    * @throws cudf::logic_error if this object has not been initialized via `aggregate()`
    * @throws cudf::logic_error if distinct keys exceed `max_distinct_keys` after merge
    */

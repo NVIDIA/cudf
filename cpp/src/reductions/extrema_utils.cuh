@@ -116,6 +116,13 @@ struct totally_ordered_argmin_key_fn {
     return cudf::detail::ordered_bits(value);
   }
 
+  // Elements from `pair_begin`
+  __device__ key_type operator()(cudf::detail::value_and_validity<T> const& p) const
+  {
+    return (*this)(p.value, p.is_valid);
+  }
+
+  // Elements from `make_dictionary_pair_iterator`
   __device__ key_type operator()(cuda::std::pair<T, bool> const& p) const
   {
     return (*this)(p.first, p.second);

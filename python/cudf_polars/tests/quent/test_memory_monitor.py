@@ -51,11 +51,13 @@ def test_samples_multiple_resources_on_one_thread(
     assert all(count >= 2 for count in read_counts)
 
 
-def test_stops_started_samplers_when_a_later_reader_fails() -> None:
-    first_fsm = MagicMock()
+def test_stops_started_metrics_when_a_later_reader_fails() -> None:
+    first_metric = MagicMock()
     session = MagicMock()
-    observer = session.binding_context.memory_resource_sampler_observer.return_value
-    observer.handle.return_value.sampling.return_value = first_fsm
+    observer = session.binding_context.memory_resource_occupancy_observer.return_value
+    observer.handle.return_value = first_metric
+    first_resource_id = uuid.uuid4()
+    query_id = uuid.uuid4()
 
     def fail() -> int:
         raise RuntimeError("host reader failed")
@@ -64,26 +66,30 @@ def test_stops_started_samplers_when_a_later_reader_fails() -> None:
         pytest.raises(RuntimeError, match="host reader failed"),
         _memory_monitor.memory_resource_sampler(
             {
-                uuid.uuid4(): lambda: 1,
+                first_resource_id: lambda: 1,
                 uuid.uuid4(): fail,
             },
             interval_s=0.1,
             quent_session=session,
-            query_id=uuid.uuid4(),
+            query_id=query_id,
         ),
     ):
         pytest.fail("sampler startup should fail")
 
-    first_fsm.stopped.assert_called_once_with()
+    first_metric.started.assert_called_once_with(
+        query=query_id, memory=first_resource_id
+    )
+    first_metric.sampled.assert_called_once_with(value=1)
+    first_metric.stopped.assert_called_once_with()
 
 
 def test_does_not_join_thread_when_start_fails(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    fsms = [MagicMock(), MagicMock()]
+    metrics = [MagicMock(), MagicMock()]
     session = MagicMock()
-    observer = session.binding_context.memory_resource_sampler_observer.return_value
-    observer.handle.return_value.sampling.side_effect = fsms
+    observer = session.binding_context.memory_resource_occupancy_observer.return_value
+    observer.handle.side_effect = metrics
     thread = MagicMock()
     thread.start.side_effect = RuntimeError("thread start failed")
     monkeypatch.setattr(
@@ -105,5 +111,5 @@ def test_does_not_join_thread_when_start_fails(
         pytest.fail("sampler startup should fail")
 
     thread.join.assert_not_called()
-    for fsm in fsms:
-        fsm.stopped.assert_called_once_with()
+    for metric in metrics:
+        metric.stopped.assert_called_once_with()

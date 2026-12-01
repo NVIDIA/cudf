@@ -3,14 +3,10 @@
 
 //! Sampled memory resource occupancy readings.
 //!
-//! One `MemoryResourceSampler` FSM covers one query on one worker. Each of its
-//! `sampling` transitions is a reading of memory resource occupancy that holds a
-//! `SampledMemoryResource` usage until the next transition (the next reading, or
-//! `stopped`). Summed over the resource, consecutive readings form a step
-//! function.
-//!
-//! The FSM sequence number is a `u16` that wraps on long sampling runs, so
-//! readings are ordered by timestamp rather than by sequence number.
+//! One `MemoryResourceOccupancy` metric stream covers one query and memory
+//! resource on one worker. Each `sampled` event is a reading that holds until
+//! the next sample or `stopped`. Summed over the resource, consecutive readings
+//! form a step function.
 
 use quent_analyzer::{
     AnalyzerError, AnalyzerResult,
@@ -19,7 +15,7 @@ use quent_analyzer::{
 use quent_time::{TimeUnixNanoSec, span::SpanUnixNanoSec};
 use uuid::Uuid;
 
-use crate::generated::MemoryResourceSamplerEvent;
+use crate::generated::MemoryResourceOccupancyEvent;
 
 struct Reading {
     timestamp: TimeUnixNanoSec,
@@ -35,28 +31,34 @@ pub(crate) struct MemorySampleBuilder {
 }
 
 impl MemorySampleBuilder {
-    pub(crate) fn push(&mut self, timestamp: TimeUnixNanoSec, event: &MemoryResourceSamplerEvent) {
+    pub(crate) fn push(
+        &mut self,
+        timestamp: TimeUnixNanoSec,
+        event: &MemoryResourceOccupancyEvent,
+    ) {
         match event {
-            MemoryResourceSamplerEvent::Sampling { query, memory, .. } => {
+            MemoryResourceOccupancyEvent::Started { query, memory } => {
                 self.query_id = Some(query.target);
                 self.memory_id = Some(memory.target);
+            }
+            MemoryResourceOccupancyEvent::Sampled { value } => {
                 self.readings.push(Reading {
                     timestamp,
-                    bytes: memory.data.bytes,
+                    bytes: *value,
                 });
             }
-            MemoryResourceSamplerEvent::Stopped { .. } => self.stopped_at = Some(timestamp),
+            MemoryResourceOccupancyEvent::Stopped => self.stopped_at = Some(timestamp),
         }
     }
 
     /// Build one span per reading whose end is known.
     ///
-    /// A reading ends at the next reading, or when the sampler stops. If the
-    /// sampler never stopped (e.g. the process died), its last reading has no
+    /// A reading ends at the next reading, or when the metric stream stops. If
+    /// the stream never stopped (e.g. the process died), its last reading has no
     /// known end and is dropped; the earlier readings are kept.
     pub(crate) fn try_build(mut self, id: Uuid) -> AnalyzerResult<Vec<MemorySampleSpan>> {
         let incomplete = |field| {
-            AnalyzerError::IncompleteEntity(format!("memory sampler {id} is missing {field}"))
+            AnalyzerError::IncompleteEntity(format!("memory metric {id} is missing {field}"))
         };
         let query_id = self.query_id.ok_or_else(|| incomplete("query"))?;
         let memory_id = self.memory_id.ok_or_else(|| incomplete("memory"))?;
@@ -117,26 +119,28 @@ mod tests {
     use quent_events::EntityRef;
 
     use super::*;
-    use crate::generated::SampledMemoryResourceUsage;
 
-    fn sampling(bytes: u64, query: Uuid, memory: Uuid) -> MemoryResourceSamplerEvent {
-        MemoryResourceSamplerEvent::Sampling {
-            seq: 0,
+    fn started(query: Uuid, memory: Uuid) -> MemoryResourceOccupancyEvent {
+        MemoryResourceOccupancyEvent::Started {
             query: EntityRef::new(query, ()),
-            memory: EntityRef::new(memory, SampledMemoryResourceUsage { bytes }),
+            memory: EntityRef::new(memory, ()),
         }
     }
 
+    fn sampled(value: u64) -> MemoryResourceOccupancyEvent {
+        MemoryResourceOccupancyEvent::Sampled { value }
+    }
+
     #[test]
-    fn rejects_sampler_without_readings() {
+    fn rejects_metric_without_readings() {
         let id = Uuid::now_v7();
         let mut builder = MemorySampleBuilder::default();
-        builder.push(1, &MemoryResourceSamplerEvent::Stopped { seq: 1 });
+        builder.push(1, &MemoryResourceOccupancyEvent::Stopped);
 
         let error = builder
             .try_build(id)
             .err()
-            .expect("sampler should be incomplete");
+            .expect("metric should be incomplete");
         assert!(
             matches!(error, AnalyzerError::IncompleteEntity(message) if message.contains(&id.to_string()))
         );
@@ -146,10 +150,11 @@ mod tests {
     fn each_reading_ends_at_the_next_transition() {
         let (query, memory) = (Uuid::now_v7(), Uuid::now_v7());
         let mut builder = MemorySampleBuilder::default();
-        builder.push(10, &sampling(1, query, memory));
-        builder.push(20, &sampling(2, query, memory));
-        builder.push(35, &sampling(3, query, memory));
-        builder.push(40, &MemoryResourceSamplerEvent::Stopped { seq: 3 });
+        builder.push(5, &started(query, memory));
+        builder.push(10, &sampled(1));
+        builder.push(20, &sampled(2));
+        builder.push(35, &sampled(3));
+        builder.push(40, &MemoryResourceOccupancyEvent::Stopped);
 
         let spans = builder.try_build(Uuid::now_v7()).unwrap();
         let bounds: Vec<_> = spans
@@ -165,8 +170,9 @@ mod tests {
     fn drops_only_the_unterminated_last_reading() {
         let (query, memory) = (Uuid::now_v7(), Uuid::now_v7());
         let mut builder = MemorySampleBuilder::default();
-        builder.push(10, &sampling(1, query, memory));
-        builder.push(20, &sampling(2, query, memory));
+        builder.push(5, &started(query, memory));
+        builder.push(10, &sampled(1));
+        builder.push(20, &sampled(2));
 
         let spans = builder.try_build(Uuid::now_v7()).unwrap();
         assert_eq!(spans.len(), 1);

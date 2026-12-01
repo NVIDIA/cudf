@@ -26,9 +26,9 @@ update and verification checklist.
 - `model.rs` builds the query-engine model (the struct `CudfPolarsModel` and the
    traits implements).
 - `actor.rs`, `evaluate.rs`, `memory_sample.rs`, and `resource.rs` reconstruct
-   execution spans and resource usage. `memory_sample.rs` turns the `sampling`
-   transitions of each `MemoryResourceSampler` FSM into `SampledMemoryResource`
-   occupancy usages.
+  execution spans and resource usage. `memory_sample.rs` turns the `sampled`
+  events of each `MemoryResourceOccupancy` metric stream into
+  `SampledMemoryResource` occupancy usages.
 - `analyzer/` converts imported events into Quent UI query bundles, entity
   lists, and resource timelines:
   - `construction.rs` assembles the model, execution spans, and declared

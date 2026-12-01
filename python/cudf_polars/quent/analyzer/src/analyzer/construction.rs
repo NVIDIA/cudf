@@ -14,7 +14,7 @@ use crate::{
     evaluate::{EvaluateBuilder, EvaluateSpan},
     generated::{
         ActorEvent, CudfPolarsEvent, DataChannelEvent, DeviceMemoryEvent, EngineEvent,
-        EvaluateEvent, MemoryResourceSamplerEvent, OperatorEvent, PlanEvent, PortEvent,
+        EvaluateEvent, MemoryResourceOccupancyEvent, OperatorEvent, PlanEvent, PortEvent,
         ProcessorEvent, QueryEvent, QueryGroupEvent, SampledMemoryResourceEvent, StorageEvent,
         ThreadPoolEvent, WorkerEvent,
     },
@@ -52,7 +52,7 @@ impl CudfPolarsUiAnalyzer {
                         .or_default()
                         .push(event.timestamp, evaluate_event);
                 }
-                CudfPolarsEvent::MemoryResourceSampler(sample_event) => {
+                CudfPolarsEvent::MemoryResourceOccupancy(sample_event) => {
                     memory_sample_builders
                         .entry(event.id)
                         .or_default()
@@ -255,10 +255,9 @@ fn events_for_engine(
                 CudfPolarsEvent::Evaluate(EvaluateEvent::Queued { actor, .. }) => {
                     Some(actor.target)
                 }
-                CudfPolarsEvent::MemoryResourceSampler(MemoryResourceSamplerEvent::Sampling {
-                    query,
-                    ..
-                }) => Some(query.target),
+                CudfPolarsEvent::MemoryResourceOccupancy(
+                    MemoryResourceOccupancyEvent::Started { query, .. },
+                ) => Some(query.target),
                 _ => None,
             };
             parent_id.map(|parent_id| (event.id, parent_id))

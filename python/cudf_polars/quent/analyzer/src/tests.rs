@@ -19,10 +19,10 @@ use crate::{
     CudfPolarsUiAnalyzer, Viewer,
     generated::{
         ActorEvent, ColumnSchema, CudfPolars, CudfPolarsEvent, DataFrameSchema, EngineEvent,
-        EvaluateEvent, Implementation, JoinFilterPushdownDetails, MemoryResourceSamplerEvent,
+        EvaluateEvent, Implementation, JoinFilterPushdownDetails, MemoryResourceOccupancyEvent,
         OperatorEvent, OperatorSchemas, OperatorStatistics, PlanEvent, ProcessorEvent, QueryEvent,
-        QueryGroupEvent, RuntimePrefilterStatistics, SampledMemoryResourceEvent,
-        SampledMemoryResourceUsage, ThreadPoolEvent, WorkerEvent,
+        QueryGroupEvent, RuntimePrefilterStatistics, SampledMemoryResourceEvent, ThreadPoolEvent,
+        WorkerEvent,
     },
     resource::{EVALUATE_ENTITY_TYPE, PROCESSOR_RESOURCE_TYPE},
 };
@@ -96,7 +96,7 @@ fn builds_query_bundle_from_generated_events() {
     let evaluate_id = Uuid::now_v7();
     let incomplete_evaluate_id = Uuid::now_v7();
     let sampled_memory_id = Uuid::now_v7();
-    let memory_sampler_id = Uuid::now_v7();
+    let memory_occupancy_id = Uuid::now_v7();
     let events = vec![
         Event::new(
             engine_id,
@@ -285,15 +285,18 @@ fn builds_query_bundle_from_generated_events() {
             CudfPolarsEvent::Actor(ActorEvent::Running { seq: 1 }),
         ),
         Event::new(
-            memory_sampler_id,
-            10,
-            CudfPolarsEvent::MemoryResourceSampler(MemoryResourceSamplerEvent::Sampling {
-                seq: 0,
+            memory_occupancy_id,
+            9,
+            CudfPolarsEvent::MemoryResourceOccupancy(MemoryResourceOccupancyEvent::Started {
                 query: EntityRef::new(query_id, ()),
-                memory: EntityRef::new(
-                    sampled_memory_id,
-                    SampledMemoryResourceUsage { bytes: 1024 },
-                ),
+                memory: EntityRef::new(sampled_memory_id, ()),
+            }),
+        ),
+        Event::new(
+            memory_occupancy_id,
+            10,
+            CudfPolarsEvent::MemoryResourceOccupancy(MemoryResourceOccupancyEvent::Sampled {
+                value: 1024,
             }),
         ),
         Event::new(
@@ -372,9 +375,9 @@ fn builds_query_bundle_from_generated_events() {
             }),
         ),
         Event::new(
-            memory_sampler_id,
+            memory_occupancy_id,
             20,
-            CudfPolarsEvent::MemoryResourceSampler(MemoryResourceSamplerEvent::Stopped { seq: 1 }),
+            CudfPolarsEvent::MemoryResourceOccupancy(MemoryResourceOccupancyEvent::Stopped),
         ),
         Event::new(
             operator_id,

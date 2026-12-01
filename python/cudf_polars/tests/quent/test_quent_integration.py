@@ -334,35 +334,43 @@ def test_quent_lifecycle(
         for memory_types in memory_types_by_worker.values()
     )
 
-    # One sampler FSM per query, rank, and memory resource. Both FSMs are
+    # One metric stream per query, rank, and memory resource. Both streams are
     # advanced by one background thread. Even a query shorter than the sampling
-    # interval is sampled once, and each FSM is stopped when the query finishes.
-    sampler_events = _of_type(events, "MemoryResourceSampler")
-    assert sampler_events
-    sampler_states: dict[str, list[str]] = {}
-    for event in sampler_events:
-        sampler_states.setdefault(event["id"], []).append(
-            next(iter(event["data"]["MemoryResourceSampler"]))
+    # interval is sampled once, and each stream is stopped when the query finishes.
+    metric_events = _of_type(events, "MemoryResourceOccupancy")
+    assert metric_events
+    metric_event_names: dict[str, list[str]] = {}
+    for event in metric_events:
+        metric_event = event["data"]["MemoryResourceOccupancy"]
+        metric_event_names.setdefault(event["id"], []).append(
+            metric_event if isinstance(metric_event, str) else next(iter(metric_event))
         )
-    for states in sampler_states.values():
-        assert states[:-1] == ["Sampling"] * (len(states) - 1)
-        assert states[-1] == "Stopped"
-        assert len(states) >= 2
-    queries_by_sampler: dict[str, set[str]] = {}
+    for event_names in metric_event_names.values():
+        assert event_names[0] == "Started"
+        assert event_names[1:-1] == ["Sampled"] * (len(event_names) - 2)
+        assert event_names[-1] == "Stopped"
+        assert len(event_names) >= 3
+    queries_by_metric: dict[str, set[str]] = {}
     memory_types_by_query: dict[str, set[str]] = {}
-    for event in sampler_events:
-        sampling = event["data"]["MemoryResourceSampler"].get("Sampling")
-        if sampling is not None:
-            query_id = sampling["query"]["target"]
-            memory_id = sampling["memory"]["target"]
-            queries_by_sampler.setdefault(event["id"], set()).add(query_id)
+    for event in metric_events:
+        metric_event = event["data"]["MemoryResourceOccupancy"]
+        if isinstance(metric_event, str):
+            assert metric_event == "Stopped"
+            continue
+        started = metric_event.get("Started")
+        if started is not None:
+            query_id = started["query"]["target"]
+            memory_id = started["memory"]["target"]
+            queries_by_metric.setdefault(event["id"], set()).add(query_id)
             assert memory_id in sampled_memory_ids
             memory_types_by_query.setdefault(query_id, set()).add(
                 sampled_memory_declarations[memory_id]["memory_type"]
             )
-            assert sampling["memory"]["data"]["bytes"] >= 0
-    assert all(len(queries) == 1 for queries in queries_by_sampler.values())
-    assert set().union(*queries_by_sampler.values()) <= query_ids
+        sampled = metric_event.get("Sampled")
+        if sampled is not None:
+            assert sampled["value"] >= 0
+    assert all(len(queries) == 1 for queries in queries_by_metric.values())
+    assert set().union(*queries_by_metric.values()) <= query_ids
     assert all(
         memory_types == {"device", "host"}
         for memory_types in memory_types_by_query.values()

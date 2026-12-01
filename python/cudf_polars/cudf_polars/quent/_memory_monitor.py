@@ -20,15 +20,6 @@ if TYPE_CHECKING:
 __all__ = ["memory_resource_sampler"]
 
 
-def memory_resource_usage(
-    target: uuid.UUID, nbytes: int
-) -> quent_bindings.SampledMemoryResourceUsageRefDict:
-    return {
-        "target": target,
-        "data": {"bytes": nbytes},
-    }
-
-
 @contextlib.contextmanager
 def memory_resource_sampler(
     resources: Mapping[uuid.UUID, Callable[[], int]],
@@ -48,7 +39,7 @@ def memory_resource_sampler(
     interval_s
         Seconds between readings. Must be positive.
     quent_session
-        Quent session to use for declaring the sampler FSM.
+        Quent session to use for declaring the metric stream.
     query_id
         UUID identifier for the query. The lifetime of this context should match
         the lifetime of the query execution.
@@ -56,7 +47,7 @@ def memory_resource_sampler(
     Notes
     -----
     This function handles the declaration, sampling, and finalization of the
-    sampler FSM.
+    metric stream.
 
     - The declaration happens on the main thread upon entry.
     - The sampling happens on a background thread.
@@ -70,7 +61,7 @@ def memory_resource_sampler(
         If the background thread raises an exception.
     """
     stop_event = threading.Event()
-    fsms: dict[uuid.UUID, quent_bindings.MemoryResourceSamplerSamplingHandle] = {}
+    metrics: dict[uuid.UUID, quent_bindings.MemoryResourceOccupancyHandle] = {}
     errors: list[BaseException] = []
     thread: threading.Thread | None = None
     thread_started = False
@@ -79,10 +70,7 @@ def memory_resource_sampler(
         try:
             while not stop_event.wait(interval_s):
                 for resource_id, read_allocated in resources.items():
-                    fsms[resource_id] = fsms[resource_id].sampling(
-                        query=query_id,
-                        memory=memory_resource_usage(resource_id, read_allocated()),
-                    )
+                    metrics[resource_id].sampled(value=read_allocated())
         except BaseException as error:
             errors.append(error)
             stop_event.set()
@@ -95,26 +83,25 @@ def memory_resource_sampler(
                 thread.join()
             except BaseException as error:
                 errors.append(error)
-        for fsm in fsms.values():
+        for metric in metrics.values():
             try:
-                fsm.stopped()
+                metric.stopped()
             except BaseException as error:
                 errors.append(error)
 
     try:
-        # Declare one sampler FSM per resource on the main thread, recording
+        # Declare one metric stream per resource on the main thread, recording
         # each one before starting the next. A single background thread
-        # advances all of them.
+        # samples all of them.
         for resource_id, read_allocated in resources.items():
-            fsm = (
-                quent_session.binding_context.memory_resource_sampler_observer()
-                .handle()
-                .sampling(
-                    query=query_id,
-                    memory=memory_resource_usage(resource_id, read_allocated()),
-                )
+            allocated = read_allocated()
+            metric = quent_session.binding_context.memory_resource_occupancy_observer().handle()
+            metric.started(
+                query=query_id,
+                memory=resource_id,
             )
-            fsms[resource_id] = fsm
+            metrics[resource_id] = metric
+            metric.sampled(value=allocated)
 
         thread = threading.Thread(
             target=run, name="cudf-polars-memory-sampler", daemon=True

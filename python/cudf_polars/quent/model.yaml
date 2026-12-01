@@ -324,6 +324,24 @@ entities:
           source: ref
           target: ref
 
+metrics:
+  MemoryResourceOccupancy:
+    doc: >-
+      Sampling of the memory resource's occupancy on one worker for the
+      duration of one query. Each `sampled` event is one reading, held until
+      the next sample replaces it, so consecutive readings form a step
+      function over the SampledMemoryResource resource.
+    type: u64
+    unit: By
+    events:
+      started:
+        attributes:
+          query: { scope-ref: Query }
+          memory: { ref: SampledMemoryResource }
+      stopped: {}
+    samples:
+      sampled: {}
+
 fsms:
   Engine:
     doc: A cudf-polars streaming engine.
@@ -390,21 +408,6 @@ fsms:
       failed:
         attributes:
           error: string
-
-  MemoryResourceSampler:
-    doc: >-
-      Sampling of the memory resource's occupancy on one worker for the
-      duration of one query. Each `sampling` transition is one reading, held until the
-      next transition replaces it, so consecutive readings form a step
-      function over the SampledMemoryResource resource.
-    states:
-      sampling:
-        initial: true
-        attributes:
-          query: { scope-ref: Query }
-          memory: { uses: SampledMemoryResource }
-        to: [sampling, stopped]
-      stopped: {}
 
   Actor:
     doc: Lifetime of one rapidsmpf streaming actor for an operator.

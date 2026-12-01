@@ -407,7 +407,7 @@ TEST_F(JITExpressionTest, OperatorErrorReportsContext)
         EXPECT_EQ(error.op(), cudf::ast::jit::op::DIV_OVERFLOW);
         EXPECT_STREQ(error.what(),
                      "Transform UDF evaluation failed at row 1 at operator `"
-                       "ast::jit::op::DIV_OVERFLOW` with error `DIVISION_BY_ZERO` (1)");
+                       "cudf::ast::jit::op::DIV_OVERFLOW` with error `DIVISION_BY_ZERO` (1)");
       }
     };
     check([&] { return run_column(table, output); });
@@ -441,7 +441,7 @@ TEST_F(JITExpressionTest, ErrorReportsExpressionId)
         auto const expected =
           std::string{
             "Transform UDF evaluation failed at row 1 at operator `"
-            "ast::jit::op::DIV_OVERFLOW` (expression ID: "} +
+            "cudf::ast::jit::op::DIV_OVERFLOW` (expression ID: "} +
           std::to_string(first_fails ? 0 : 1) + ") with error `DIVISION_BY_ZERO` (1)";
         EXPECT_STREQ(error.what(), expected.c_str());
       }

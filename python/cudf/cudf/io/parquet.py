@@ -113,6 +113,7 @@ def _plc_write_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     write_arrow_schema: bool = False,
     page_level_compression: bool = False,
 ) -> np.ndarray | None:
@@ -172,6 +173,7 @@ def _plc_write_parquet(
                 column_encoding,
                 column_type_length,
                 output_as_binary,
+                file_columns,
             )
         if partitions_info is not None:
             user_data = [
@@ -284,6 +286,7 @@ def _write_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     write_arrow_schema: bool = True,
     page_level_compression: bool = False,
     filesystem=None,
@@ -331,6 +334,7 @@ def _write_parquet(
         "column_encoding": column_encoding,
         "column_type_length": column_type_length,
         "output_as_binary": output_as_binary,
+        "file_columns": file_columns,
         "write_arrow_schema": write_arrow_schema,
         "page_level_compression": page_level_compression,
     }
@@ -389,6 +393,7 @@ def write_to_dataset(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     store_schema=False,
     page_level_compression: bool = False,
     filesystem=None,
@@ -480,6 +485,9 @@ def write_to_dataset(
     output_as_binary : set, optional, default None
         If a column name is present in the set, that column will be output as
         unannotated binary, rather than the default 'UTF-8'.
+    file_columns : set, optional, default None
+        If a struct column name is present in the set, that column will be
+        output with the Parquet ``FILE`` logical type.
     store_schema : bool, default False
         If ``True``, enable computing and writing arrow schema to Parquet
         file footer's key-value metadata section for faithful round-tripping.
@@ -535,6 +543,7 @@ def write_to_dataset(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             store_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -565,6 +574,7 @@ def write_to_dataset(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             store_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -1592,6 +1602,7 @@ def to_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     store_schema=False,
     page_level_compression: bool = False,
     *args,
@@ -1651,6 +1662,7 @@ def to_parquet(
                 column_encoding=column_encoding,
                 column_type_length=column_type_length,
                 output_as_binary=output_as_binary,
+                file_columns=file_columns,
                 store_schema=store_schema,
                 page_level_compression=page_level_compression,
             )
@@ -1683,6 +1695,7 @@ def to_parquet(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             write_arrow_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -2458,12 +2471,14 @@ def _set_col_metadata(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
 ) -> None:
     need_path = (
         skip_compression is not None
         or column_encoding is not None
         or column_type_length is not None
         or output_as_binary is not None
+        or file_columns is not None
     )
     name = col_meta.get_name() if need_path else None
     full_path = (
@@ -2496,6 +2511,9 @@ def _set_col_metadata(
     if output_as_binary is not None and full_path in output_as_binary:
         col_meta.set_output_as_binary(True)
 
+    if file_columns is not None and full_path in file_columns:
+        col_meta.set_struct_column_as_file()
+
     if isinstance(dtype, StructDtype):
         for i, (name, field_dtype) in enumerate(dtype.fields.items()):
             col_meta.child(i).set_name(name)
@@ -2508,6 +2526,7 @@ def _set_col_metadata(
                 column_encoding,
                 column_type_length,
                 output_as_binary,
+                file_columns,
             )
     elif isinstance(dtype, ListDtype):
         if full_path is not None:
@@ -2522,6 +2541,7 @@ def _set_col_metadata(
             column_encoding,
             column_type_length,
             output_as_binary,
+            file_columns,
         )
     elif isinstance(dtype, DecimalDtype):
         col_meta.set_decimal_precision(dtype.precision)

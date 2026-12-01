@@ -7898,6 +7898,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         column_encoding=None,
         column_type_length=None,
         output_as_binary=None,
+        file_columns=None,
         *args,
         filesystem=None,
         **kwargs,
@@ -7930,6 +7931,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             *args,
             **kwargs,
         )

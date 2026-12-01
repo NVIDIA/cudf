@@ -631,7 +631,7 @@ def test_parquet_reader_spark_decimals(datadir):
     assert_eq(expect, got)
 
 
-def test_parquet_reader_file_logical_type(datadir):
+def test_parquet_file_logical_type(datadir):
     # Written with arrow-rs (parquet 60.1.0), one column per way a FILE value
     # can appear: inline_only {inline, content_type}, external_whole {uri,
     # content_type, checksum}, external_prefix {uri, size}, external_range
@@ -772,6 +772,24 @@ def test_parquet_reader_file_logical_type(datadir):
     )
 
     assert_eq(cudf.DataFrame.from_arrow(expect), got)
+
+    # `inline` reads back as binary only if every group is written as FILE
+    buffer = BytesIO()
+    got.to_parquet(
+        buffer,
+        file_columns={
+            "inline_only",
+            "external_whole",
+            "external_prefix",
+            "external_range",
+            "inline_and_locator",
+            "repeated_file.list.element",
+            "file_list.list.element",
+            "nested.file",
+            "required_file",
+        },
+    )
+    assert_eq(cudf.read_parquet(buffer), got)
 
 
 @pytest.mark.parametrize(

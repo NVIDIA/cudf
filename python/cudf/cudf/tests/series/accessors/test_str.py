@@ -2566,8 +2566,9 @@ def test_string_replace_zero_length(ps_gs, pat):
 )
 def test_string_replace_empty_pattern(n, regex):
     data = ["bab", "", "日a", "x y", None]
-    ps = pd.Series(data)
-    gs = cudf.Series(data)
+    # pandas<3.0.3 passes an empty pattern to pyarrow for the default dtype
+    gs = cudf.Series(data).astype(pd.StringDtype("python"))
+    ps = gs.to_pandas()
 
     expect = ps.str.replace("", "-", n=n, regex=regex)
     got = gs.str.replace("", "-", n=n, regex=regex)

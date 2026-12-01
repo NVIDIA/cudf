@@ -109,6 +109,7 @@ std::unique_ptr<cudf::column> make_text_column(std::string const& text,
   auto stream         = cudf::get_default_stream();
   auto d_chars        = cuda::device_buffer<char>(
     stream, cudf::get_current_device_resource_ref(), chars.begin(), chars.end());
+  stream.sync();
   auto d_offsets = [&]() -> std::unique_ptr<cudf::column> {
     if (size < std::numeric_limits<int32_t>::max()) {
       std::vector<int32_t> offsets32(offsets.begin(), offsets.end());

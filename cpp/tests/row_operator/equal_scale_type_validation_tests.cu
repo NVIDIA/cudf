@@ -38,6 +38,8 @@ struct EqualScaleTypeValidationTest : cudf::test::BaseFixtureWithHarness {};
 
 TYPED_TEST_SUITE(EqualScaleTypeValidationTest, cudf::test::FixedPointTypes);
 
+// Equal-scale pruning relies on recursive type checks rejecting different decimal scales.
+// Outside that gate, general comparison must still recognize equal values at different scales.
 TYPED_TEST(EqualScaleTypeValidationTest, ExactTypeGateIncludesRecursiveDecimalScales)
 {
   using Rep         = cudf::device_storage_type_t<TypeParam>;

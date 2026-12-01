@@ -51,6 +51,8 @@ template <typename T>
 struct EqualScaleOrderingTest : cudf::test::BaseFixtureWithHarness {};
 TYPED_TEST_SUITE(EqualScaleOrderingTest, cudf::test::FixedPointTypes);
 
+// Same-table comparisons can skip rescaling, but only for built-in comparators.
+// Custom comparators may depend on the decimal type, scale, and their own stored state.
 TYPED_TEST(EqualScaleOrderingTest, CustomComparatorPreservesDecimalTypeAndScale)
 {
   using Rep         = cudf::device_storage_type_t<TypeParam>;

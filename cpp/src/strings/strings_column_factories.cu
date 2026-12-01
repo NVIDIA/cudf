@@ -89,7 +89,7 @@ std::unique_ptr<column> make_strings_column(device_span<string_view const> strin
 
 std::unique_ptr<column> make_strings_column(size_type num_strings,
                                             std::unique_ptr<column> offsets_column,
-                                            cuda::device_buffer<std::byte>&& chars_buffer,
+                                            cuda::device_buffer<char>&& chars_buffer,
                                             size_type null_count,
                                             cuda::device_buffer<cudf::bitmask_type>&& null_mask)
 {

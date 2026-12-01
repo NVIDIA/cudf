@@ -143,12 +143,11 @@ TEST_F(StringsFactoriesTest, CreateColumnFromOffsets)
       h_offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref()),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
     0);
-  auto d_nulls = cudf::copy_bitmask(h_nulls.data(), 0, count);
-  auto column  = cudf::make_strings_column(count,
-                                          std::move(d_offsets),
-                                          std::move(d_buffer).template as_bytes<std::byte>(),
-                                          null_count,
-                                          std::move(d_nulls));
+  auto d_nulls          = cudf::copy_bitmask(h_nulls.data(), 0, count);
+  auto const* chars_ptr = d_buffer.data();
+  auto column           = cudf::make_strings_column(
+    count, std::move(d_offsets), std::move(d_buffer), null_count, std::move(d_nulls));
+  EXPECT_EQ(column->view().head(), static_cast<void const*>(chars_ptr));
   EXPECT_EQ(column->type(), cudf::data_type{cudf::type_id::STRING});
   EXPECT_EQ(column->null_count(), null_count);
   EXPECT_EQ(1, column->num_children());
@@ -196,11 +195,8 @@ TEST_F(StringsFactoriesTest, EmptyStringsColumn)
     0);
   auto d_nulls = cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
 
-  auto results = cudf::make_strings_column(0,
-                                           std::move(d_offsets),
-                                           std::move(d_chars).template as_bytes<std::byte>(),
-                                           0,
-                                           std::move(d_nulls));
+  auto results =
+    cudf::make_strings_column(0, std::move(d_offsets), std::move(d_chars), 0, std::move(d_nulls));
   cudf::test::expect_column_empty(results->view());
 
   cuda::device_buffer<string_pair> d_strings{cudf::get_default_stream(),

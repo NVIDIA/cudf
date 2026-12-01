@@ -120,7 +120,7 @@ struct mutable_strings_column {
   std::unique_ptr<column> _col = nullptr;
 
   [[nodiscard]] static auto make(size_type size,
-                                 cuda::device_buffer<std::byte> chars,
+                                 cuda::device_buffer<char> chars,
                                  std::unique_ptr<column> offsets,
                                  cuda::device_buffer<cudf::bitmask_type> null_mask,
                                  size_type null_count)

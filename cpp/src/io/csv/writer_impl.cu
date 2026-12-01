@@ -306,7 +306,7 @@ struct column_to_strings_fn {
 
     return make_strings_column(column_v.size(),
                                std::move(offsets_column),
-                               std::move(chars).template as_bytes<std::byte>(),
+                               std::move(chars),
                                column_v.null_count(),
                                cudf::detail::copy_bitmask(column_v, stream_, mr_));
   }

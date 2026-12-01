@@ -33,15 +33,12 @@ TEST_F(FindTest, ContainsLongestRow)
 
   // match at the very end and match 5000 bytes from the end
   for (cudf::size_type suffix : {0, 4997}) {
-    auto chars = cuda::device_buffer<std::byte>(
+    auto chars = cuda::device_buffer<char>(
       stream, cudf::get_current_device_resource_ref(), max_size, cuda::no_init);
     CUDF_CUDA_TRY(cudaMemsetAsync(chars.data(), 'a', max_size, stream.get()));
     auto const pos = max_size - static_cast<cudf::size_type>(target.size()) - suffix;
-    CUDF_CUDA_TRY(cudaMemcpyAsync(reinterpret_cast<char*>(chars.data()) + pos,
-                                  target.data(),
-                                  target.size(),
-                                  cudaMemcpyDefault,
-                                  stream.get()));
+    CUDF_CUDA_TRY(cudaMemcpyAsync(
+      chars.data() + pos, target.data(), target.size(), cudaMemcpyDefault, stream.get()));
     auto offsets = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, max_size}).release();
     auto const input =
       cudf::make_strings_column(1,

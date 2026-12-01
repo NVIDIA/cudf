@@ -157,19 +157,15 @@ std::unique_ptr<column> join_strings(strings_column_view const& input,
     if ((input.size() == input.null_count()) ||
         ((input.chars_size(stream) / (input.size() - input.null_count())) <=
          AVG_CHAR_BYTES_THRESHOLD)) {
-      return std::get<1>(
-               make_strings_children(join_fn{*d_strings, d_separator, d_narep, separator_cutoff},
-                                     input.size(),
-                                     stream,
-                                     mr))
-        .template as_bytes<std::byte>();
+      return std::get<1>(make_strings_children(
+        join_fn{*d_strings, d_separator, d_narep, separator_cutoff}, input.size(), stream, mr));
     }
     // dynamically feeds index pairs to build the output
     auto indices = cudf::detail::make_counting_transform_iterator(
       0, join_gather_fn{*d_strings, d_separator, d_narep, separator_cutoff});
     auto joined_col = make_strings_column(indices, indices + (input.size() * 2), stream, mr);
     auto chars_data = joined_col->release().data;
-    return std::move(*chars_data);
+    return std::move(*chars_data).template as_type<char>();
   }();
 
   auto const chars_size = chars.size();

@@ -397,7 +397,7 @@ TEST_F(OverflowTest, OverflowTest)
       cudf::get_default_stream(), cudf::get_current_device_resource_ref(), size, cuda::no_init);
     auto col = cudf::make_strings_column(1,
                                          offsets.release(),
-                                         std::move(many_chars).template as_bytes<std::byte>(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -417,7 +417,7 @@ TEST_F(OverflowTest, OverflowTest)
       cudf::get_default_stream(), cudf::get_current_device_resource_ref(), 3, cuda::no_init);
     auto col = cudf::make_strings_column(size,
                                          std::move(many_offsets),
-                                         std::move(chars).template as_bytes<std::byte>(),
+                                         std::move(chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -543,7 +543,7 @@ TEST_F(OverflowTest, Presliced)
                                                 cuda::no_init);
     auto col        = cudf::make_strings_column(num_rows,
                                          offsets.release(),
-                                         std::move(many_chars).template as_bytes<std::byte>(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -575,7 +575,7 @@ TEST_F(OverflowTest, Presliced)
                                                 cuda::no_init);
     auto col        = cudf::make_strings_column(num_rows,
                                          std::move(offsets),
-                                         std::move(many_chars).template as_bytes<std::byte>(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
@@ -755,7 +755,7 @@ TEST_F(OverflowTest, BigColumnsSmallSlices)
                                                 cuda::no_init);
     auto col        = cudf::make_strings_column(num_rows,
                                          std::move(offsets),
-                                         std::move(many_chars).template as_bytes<std::byte>(),
+                                         std::move(many_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 

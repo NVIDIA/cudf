@@ -136,7 +136,7 @@ std::unique_ptr<column> from_booleans(column_view const& booleans,
 
   return make_strings_column(strings_count,
                              std::move(offsets),
-                             std::move(chars).template as_bytes<std::byte>(),
+                             std::move(chars),
                              booleans.null_count(),
                              std::move(null_mask));
 }

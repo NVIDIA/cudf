@@ -1171,7 +1171,7 @@ std::unique_ptr<cudf::column> normalize_unicode(cudf::strings_column_view const&
 
   return cudf::make_strings_column(num_rows,
                                    std::move(offsets_column),
-                                   std::move(chars).template as_bytes<std::byte>(),
+                                   std::move(chars),
                                    input.null_count(),
                                    cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

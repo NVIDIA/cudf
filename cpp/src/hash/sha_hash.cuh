@@ -533,7 +533,7 @@ std::unique_ptr<column> sha_hash(table_view const& input,
 
   return make_strings_column(input.num_rows(),
                              std::move(offsets_column),
-                             std::move(chars).template as_bytes<std::byte>(),
+                             std::move(chars),
                              0,
                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

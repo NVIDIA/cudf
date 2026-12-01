@@ -106,7 +106,7 @@ std::unique_ptr<column> translate(
 
   return make_strings_column(strings.size(),
                              std::move(offsets_column),
-                             std::move(chars).template as_bytes<std::byte>(),
+                             std::move(chars),
                              strings.null_count(),
                              cudf::detail::copy_bitmask(strings.parent(), stream, mr));
 }

@@ -198,7 +198,7 @@ std::unique_ptr<column> filter_characters_of_type(strings_column_view const& str
   // return new strings column
   return make_strings_column(strings_count,
                              std::move(offsets_column),
-                             std::move(chars).template as_bytes<std::byte>(),
+                             std::move(chars),
                              strings.null_count(),
                              std::move(null_mask));
 }

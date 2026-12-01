@@ -162,7 +162,7 @@ std::unique_ptr<column> integers_to_ipv4(column_view const& integers,
 
   return make_strings_column(integers.size(),
                              std::move(offsets_column),
-                             std::move(chars).template as_bytes<std::byte>(),
+                             std::move(chars),
                              integers.null_count(),
                              cudf::detail::copy_bitmask(integers, stream, mr));
 }

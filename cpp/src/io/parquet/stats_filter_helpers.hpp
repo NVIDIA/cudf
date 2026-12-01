@@ -420,7 +420,7 @@ class stats_caster_base {
             std::move(d_offsets),
             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
             0),
-          std::move(d_chars).template as_bytes<std::byte>(),
+          std::move(d_chars),
           null_count,
           std::move(null_mask_buffer));
       }

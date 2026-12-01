@@ -306,7 +306,7 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
 
   return make_strings_column(strings_count,
                              std::move(offsets_column),
-                             std::move(output_chars).template as_bytes<std::byte>(),
+                             std::move(output_chars),
                              null_count,
                              std::move(null_mask));
 }

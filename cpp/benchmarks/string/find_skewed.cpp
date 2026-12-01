@@ -191,8 +191,7 @@ skewed_column make_skewed_column(
     static_cast<cudf::size_type>(num_rows),
     make_offsets_column(offsets),
     cuda::device_buffer<char>(
-      stream, cudf::get_current_device_resource_ref(), chars.begin(), chars.end())
-      .as_bytes<std::byte>(),
+      stream, cudf::get_current_device_resource_ref(), chars.begin(), chars.end()),
     null_count,
     std::move(null_mask));
   stream.sync();

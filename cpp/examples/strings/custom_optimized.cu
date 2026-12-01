@@ -17,8 +17,6 @@
 #include <nvtx3/nvToolsExt.h>
 #include <thrust/scan.h>
 
-#include <cstddef>
-
 /**
  * @brief Computes the size of each output row
  *
@@ -160,7 +158,7 @@ std::unique_ptr<cudf::column> redact_strings(cudf::column_view const& names,
   // create column for chars vector (no copy is performed)
   auto result = cudf::make_strings_column(names.size(),
                                           std::move(offsets_column),
-                                          std::move(chars).as_bytes<std::byte>(),
+                                          std::move(chars),
                                           0,
                                           cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 

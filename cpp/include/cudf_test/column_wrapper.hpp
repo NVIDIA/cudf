@@ -858,7 +858,7 @@ class strings_column_wrapper : public detail::column_wrapper {
       0);
     wrapped = cudf::make_strings_column(num_strings,
                                         std::move(d_offsets),
-                                        std::move(d_chars).template as_bytes<std::byte>(),
+                                        std::move(d_chars),
                                         0,
                                         cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   }
@@ -913,11 +913,8 @@ class strings_column_wrapper : public detail::column_wrapper {
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
       0);
     auto [d_bitmask, null_count] = detail::make_null_mask(v, v + num_strings, stream, mr);
-    wrapped                      = cudf::make_strings_column(num_strings,
-                                        std::move(d_offsets),
-                                        std::move(d_chars).template as_bytes<std::byte>(),
-                                        null_count,
-                                        std::move(d_bitmask));
+    wrapped                      = cudf::make_strings_column(
+      num_strings, std::move(d_offsets), std::move(d_chars), null_count, std::move(d_bitmask));
   }
 
   /**

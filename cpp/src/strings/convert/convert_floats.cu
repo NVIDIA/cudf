@@ -400,7 +400,7 @@ struct dispatch_from_floats_fn {
 
     return make_strings_column(strings_count,
                                std::move(offsets),
-                               std::move(chars).template as_bytes<std::byte>(),
+                               std::move(chars),
                                floats.null_count(),
                                std::move(null_mask));
   }

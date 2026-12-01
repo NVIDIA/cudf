@@ -525,11 +525,8 @@ std::unique_ptr<cudf::column> create_random_utf8_string_column(data_profile cons
                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)),
                   0};
 
-  return cudf::make_strings_column(num_rows,
-                                   std::move(offsets),
-                                   std::move(chars).template as_bytes<std::byte>(),
-                                   null_count,
-                                   std::move(*result_bitmask));
+  return cudf::make_strings_column(
+    num_rows, std::move(offsets), std::move(chars), null_count, std::move(*result_bitmask));
 }
 
 // Forward declarations for create_rand_col_fn

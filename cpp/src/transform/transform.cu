@@ -664,11 +664,8 @@ std::unique_ptr<column> make_strings_column(device_span<string_view const> strin
 
   auto chars = make_chars_buffer(offsets->view(), bytes, strings.data(), stencil, size, stream, mr);
 
-  return make_strings_column(size,
-                             std::move(offsets),
-                             std::move(chars).template as_bytes<std::byte>(),
-                             null_count,
-                             std::move(null_mask));
+  return make_strings_column(
+    size, std::move(offsets), std::move(chars), null_count, std::move(null_mask));
 }
 
 auto make_outputs(null_aware is_null_aware,
@@ -701,7 +698,7 @@ auto make_outputs(null_aware is_null_aware,
       } else {
         auto chars_size =
           strings::detail::get_offset_value(string_offsets[i]->view(), row_size, stream);
-        auto chars = cuda::device_buffer<std::byte>{
+        auto chars = cuda::device_buffer<char>{
           stream, mr.get_output_mr(), static_cast<size_t>(chars_size), cuda::no_init};
         auto col = mutable_strings_column::make(
           row_size, std::move(chars), std::move(string_offsets[i]), std::move(null_mask), 0);

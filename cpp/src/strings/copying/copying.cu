@@ -60,11 +60,11 @@ std::unique_ptr<cudf::column> copy_slice(strings_column_view const& input,
   // slice the chars child column
   auto const data_size =
     static_cast<std::size_t>(get_offset_value(offsets_column->view(), strings_count, stream));
-  auto chars_buffer = cuda::device_buffer<std::byte>{
-    stream,
-    mr.get_output_mr(),
-    reinterpret_cast<std::byte const*>(input.chars_begin(stream) + chars_offset),
-    reinterpret_cast<std::byte const*>(input.chars_begin(stream) + chars_offset) + (data_size)};
+  auto chars_buffer =
+    cuda::device_buffer<char>{stream,
+                              mr.get_output_mr(),
+                              input.chars_begin(stream) + chars_offset,
+                              input.chars_begin(stream) + chars_offset + (data_size)};
 
   // slice the null mask
   auto null_mask = cudf::detail::copy_bitmask(

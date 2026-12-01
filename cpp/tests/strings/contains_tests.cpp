@@ -295,7 +295,7 @@ TEST_F(StringsContainsTests, HexTest)
     0);
   auto input = cudf::make_strings_column(count,
                                          std::move(d_offsets),
-                                         std::move(d_chars).template as_bytes<std::byte>(),
+                                         std::move(d_chars),
                                          0,
                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 

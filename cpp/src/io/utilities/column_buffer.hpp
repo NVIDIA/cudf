@@ -259,8 +259,8 @@ class inline_column_buffer : public column_buffer_base<inline_column_buffer> {
   [[nodiscard]] bool is_large_strings_column() const { return _is_large_strings_col; }
 
  private:
-  cuda::device_buffer<std::byte> _string_data{cudf::get_default_stream(),
-                                              cudf::get_current_device_resource_ref()};
+  cuda::device_buffer<char> _string_data{cudf::get_default_stream(),
+                                         cudf::get_current_device_resource_ref()};
   bool _is_large_strings_col{};
   size_t initial_string_offset{0};
 };

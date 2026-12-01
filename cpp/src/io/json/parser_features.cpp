@@ -83,14 +83,12 @@ struct empty_column_functor {
     child_columns.push_back(std::move(child));
     // Do not use `cudf::make_lists_column` since we do not need to call `purge_nonempty_nulls` on
     // the child column as it does not have non-empty nulls. Look issue #17356
-    return std::make_unique<column>(
-      cudf::data_type{type_id::LIST},
-      0,
-      cuda::device_buffer<std::byte>{cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()},
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-      0,
-      std::move(child_columns));
+    return std::make_unique<column>(cudf::data_type{type_id::LIST},
+                                    0,
+                                    cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
+                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                    0,
+                                    std::move(child_columns));
   }
 
   template <cudf::concepts::struct_view T>
@@ -163,13 +161,11 @@ struct allnull_column_functor {
   {
     auto offsets   = make_zeroed_offsets(size);
     auto null_mask = cudf::detail::create_null_mask(size, mask_state::ALL_NULL, stream, mr);
-    return make_strings_column(
-      size,
-      std::move(offsets),
-      cuda::device_buffer<std::byte>{cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()},
-      size,
-      std::move(null_mask));
+    return make_strings_column(size,
+                               std::move(offsets),
+                               cuda::device_buffer<char>{stream, mr.get_output_mr()},
+                               size,
+                               std::move(null_mask));
   }
   template <cudf::concepts::list_view T>
   std::unique_ptr<column> operator()(schema_element const& schema, size_type size) const
@@ -185,14 +181,12 @@ struct allnull_column_functor {
     child_columns.push_back(std::move(child));
     // Do not use `cudf::make_lists_column` since we do not need to call `purge_nonempty_nulls` on
     // the child column as it does not have non-empty nulls. Look issue #17356
-    return std::make_unique<column>(
-      cudf::data_type{type_id::LIST},
-      size,
-      cuda::device_buffer<std::byte>{cudf::get_default_stream(),
-                                     cudf::get_current_device_resource_ref()},
-      std::move(null_mask),
-      size,
-      std::move(child_columns));
+    return std::make_unique<column>(cudf::data_type{type_id::LIST},
+                                    size,
+                                    cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
+                                    std::move(null_mask),
+                                    size,
+                                    std::move(child_columns));
   }
 
   template <cudf::concepts::struct_view T>

@@ -108,7 +108,7 @@ std::unique_ptr<column> copy_range(strings_column_view const& source,
 
   return make_strings_column(target.size(),
                              std::move(offsets_column),
-                             std::move(chars_data).template as_bytes<std::byte>(),
+                             std::move(chars_data),
                              null_count,
                              std::move(null_mask));
 }

@@ -907,7 +907,7 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
 
   return make_strings_column(col_size,
                              std::move(offsets),
-                             std::move(chars).template as_bytes<std::byte>(),
+                             std::move(chars),
                              d_null_count.value(stream),
                              std::move(null_mask));
 }

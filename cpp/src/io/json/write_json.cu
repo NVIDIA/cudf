@@ -168,11 +168,8 @@ struct escape_strings_fn {
     auto [offsets_column, chars] =
       cudf::strings::detail::make_strings_children(*this, size, stream, mr);
 
-    return cudf::make_strings_column(size,
-                                     std::move(offsets_column),
-                                     std::move(chars).template as_bytes<std::byte>(),
-                                     null_count,
-                                     std::move(null_mask));
+    return cudf::make_strings_column(
+      size, std::move(offsets_column), std::move(chars), null_count, std::move(null_mask));
   }
 };
 
@@ -387,7 +384,7 @@ std::unique_ptr<column> struct_to_strings(table_view const& strings_columns,
     num_rows,
     std::make_unique<cudf::column>(
       std::move(row_string_offsets), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0),
-    std::move(*chars_data),
+    std::move(*chars_data).template as_type<char>(),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
@@ -551,7 +548,7 @@ std::unique_ptr<column> join_list_of_strings(lists_column_view const& lists_stri
     num_lists,
     std::make_unique<cudf::column>(
       std::move(row_string_offsets), cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), 0),
-    std::move(*chars_data),
+    std::move(*chars_data).template as_type<char>(),
     lists_strings.null_count(),
     cudf::detail::copy_bitmask(lists_strings.parent(), stream, mr));
 }

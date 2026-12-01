@@ -334,7 +334,7 @@ std::unique_ptr<cudf::column> normalize_spaces(cudf::strings_column_view const& 
 
   return cudf::make_strings_column(input.size(),
                                    std::move(offsets),
-                                   std::move(chars).template as_bytes<std::byte>(),
+                                   std::move(chars),
                                    input.null_count(),
                                    cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

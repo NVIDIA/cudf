@@ -1353,7 +1353,7 @@ TEST_F(OrcChunkedReaderInputLimitTest, MixedColumnsHavingList)
                     iter + num_rows + 1,
                     str_offset_col->mutable_view().begin<int>(),
                     offset_gen{str_size});
-  cuda::device_buffer<std::byte> str_chars(
+  cuda::device_buffer<char> str_chars(
     stream, cudf::get_current_device_resource_ref(), num_chars, cuda::no_init);
   thrust::transform(rmm::exec_policy_nosync(stream),
                     iter,

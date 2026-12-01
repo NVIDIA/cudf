@@ -319,7 +319,7 @@ std::unique_ptr<cudf::column> gather(strings_column_view const& strings,
 
   return make_strings_column(output_count,
                              std::move(out_offsets_column),
-                             std::move(out_chars_data).template as_bytes<std::byte>(),
+                             std::move(out_chars_data),
                              0,  // caller sets these
                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

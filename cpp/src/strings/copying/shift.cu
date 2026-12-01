@@ -118,7 +118,7 @@ std::unique_ptr<column> shift(strings_column_view const& input,
   // caller sets the null-mask
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             std::move(chars).template as_bytes<std::byte>(),
+                             std::move(chars),
                              0,
                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

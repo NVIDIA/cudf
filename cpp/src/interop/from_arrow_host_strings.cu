@@ -51,7 +51,7 @@ std::unique_ptr<column> from_arrow_string(
 {
   auto [offsets_column, offset, char_data_length] = get_offsets_column(schema, input, stream, mr);
 
-  cuda::device_buffer<std::byte> chars(stream, mr.get_output_mr(), char_data_length, cuda::no_init);
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), char_data_length, cuda::no_init);
   auto const* chars_data = static_cast<uint8_t const*>(input->buffers[chars_buffer_idx]) + offset;
   CUDF_CUDA_TRY(cudf::detail::memcpy_async(chars.data(), chars_data, chars.size(), stream));
 

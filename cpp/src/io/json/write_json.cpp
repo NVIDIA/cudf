@@ -64,7 +64,7 @@ std::unique_ptr<column> make_strings_column_from_host(host_span<std::string cons
     0);
   return cudf::make_strings_column(host_strings.size(),
                                    std::move(d_offsets),
-                                   std::move(d_chars).template as_bytes<std::byte>(),
+                                   std::move(d_chars),
                                    0,
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

@@ -195,7 +195,7 @@ struct dispatch_from_durations_fn {
 
     return make_strings_column(strings_count,
                                std::move(offsets_column),
-                               std::move(chars_data).template as_bytes<std::byte>(),
+                               std::move(chars_data),
                                durations.null_count(),
                                std::move(null_mask));
   }

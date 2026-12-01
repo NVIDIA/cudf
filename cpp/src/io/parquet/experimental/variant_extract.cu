@@ -1546,7 +1546,7 @@ struct cast_variant_fn {
       num_rows - cudf::detail::count_set_bits(d_null_mask, 0, num_rows, stream);
     return make_strings_column(num_rows,
                                std::move(offsets_column),
-                               std::move(chars).template as_bytes<std::byte>(),
+                               std::move(chars),
                                null_count,
                                null_count > 0
                                  ? std::move(null_mask)

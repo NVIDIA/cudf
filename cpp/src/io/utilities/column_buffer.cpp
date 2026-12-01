@@ -64,8 +64,7 @@ void cudf::io::detail::inline_column_buffer::create_string_data(size_t num_bytes
                                                                 cuda::stream_ref stream)
 {
   _is_large_strings_col = is_large_strings_col;
-  _string_data =
-    cuda::device_buffer<std::byte>(stream, _mr.get_output_mr(), num_bytes, cuda::no_init);
+  _string_data = cuda::device_buffer<char>(stream, _mr.get_output_mr(), num_bytes, cuda::no_init);
 }
 
 namespace {

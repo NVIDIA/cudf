@@ -990,8 +990,8 @@ std::unique_ptr<cudf::column> get_json_object(cudf::strings_column_view const& c
     return make_strings_column(
       col.size(),
       std::move(offsets),
-      cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},  // empty chars
-      col.size(),                                                  // null_count
+      cuda::device_buffer<char>{stream, mr.get_output_mr()},  // empty chars
+      col.size(),                                             // null_count
       cudf::detail::create_null_mask(col.size(), mask_state::ALL_NULL, stream, mr));
   }
 
@@ -1046,7 +1046,7 @@ std::unique_ptr<cudf::column> get_json_object(cudf::strings_column_view const& c
 
   auto result = make_strings_column(col.size(),
                                     std::move(offsets),
-                                    std::move(chars).template as_bytes<std::byte>(),
+                                    std::move(chars),
                                     col.size() - d_valid_count.value(stream),
                                     std::move(validity));
   // unmatched array query may result in unsanitized '[' value in the result

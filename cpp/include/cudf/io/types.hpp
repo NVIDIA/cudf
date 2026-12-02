@@ -681,8 +681,8 @@ class column_in_metadata {
    *
    * The struct children must be a subset of `uri` (string), `offset` (int64), `size` (int64),
    * `content_type` (string), `checksum` (string) and `inline` (string or list<uint8>), in any
-   * order. All children are written as nullable and `inline` is written as binary. This option is
-   * invalid otherwise
+   * order. All children are written as nullable and `inline` is written as binary. Writing throws
+   * if the column is not a struct or its children do not meet these requirements.
    *
    * @return this for chaining
    */

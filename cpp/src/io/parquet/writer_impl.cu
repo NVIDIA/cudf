@@ -813,7 +813,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
 
           // FILE fields are matched by name and may be any subset in any order. All fields must
           // be OPTIONAL and `inline` must be an unannotated BYTE_ARRAY
-          std::array<bool, file_fields.size()> seen{};
+          std::array<bool, file_fields.size()> is_field_seen{};
           for (size_t i = 0; i < col->children.size(); ++i) {
             auto const& child = col->children[i];
             auto& child_meta  = col_meta.child(i);
@@ -821,7 +821,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
             auto const field =
               std::ranges::find(file_fields, std::string_view{name}, &file_field::name);
             CUDF_EXPECTS(field != file_fields.end(), "Invalid FILE column field: " + name);
-            auto& is_seen = seen[std::ranges::distance(file_fields.begin(), field)];
+            auto& is_seen = is_field_seen[std::ranges::distance(file_fields.begin(), field)];
             CUDF_EXPECTS(not is_seen, "Duplicate FILE column field: " + name);
             is_seen = true;
 

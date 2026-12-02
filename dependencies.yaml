@@ -1227,6 +1227,7 @@ dependencies:
     common:
       - output_types: [conda, requirements, pyproject]
         packages:
+          - duckdb
           - pandas
           # duckdb's ``.pl()`` and ``pandas.read_parquet`` need pyarrow
           - pyarrow>=19.0.0

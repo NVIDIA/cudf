@@ -10,6 +10,8 @@ import pyarrow as pa
 import pytest
 from utils import assert_column_eq
 
+from rmm.pylibrmm.stream import Stream
+
 import pylibcudf as plc
 
 DTYPES = [
@@ -272,6 +274,14 @@ def test_to_pylist(arr):
     got = col.to_pylist()
     expect = arr.to_pylist()
     assert got == expect
+
+
+@pytest.mark.uses_custom_stream
+def test_to_pylist_stream():
+    stream = Stream()
+    arr = pa.array(["a", None, "b"])
+    col = plc.Column.from_arrow(arr, stream=stream)
+    assert col.to_pylist(stream=stream) == arr.to_pylist()
 
 
 def test_to_pylist_unsupported():

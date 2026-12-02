@@ -1281,11 +1281,16 @@ cdef class Column:
 
         return Column.from_array_interface(_ArrayInterfaceWrapper(iface), stream)
 
-    cpdef list to_pylist(self):
+    cpdef list to_pylist(self, object stream: CudaStreamLike | None = None):
         """
         Convert the Column to a Python list.
 
         Only supports fixed-width and string columns.
+
+        Parameters
+        ----------
+        stream : CudaStreamLike | None
+            CUDA stream on which to copy the column to host memory.
 
         Returns
         -------
@@ -1305,7 +1310,7 @@ cdef class Column:
             and self.num_children() > 0
             and self.child(0).type().id() == type_id.INT64
         )
-        cdef Stream _stream = _get_stream(None)
+        cdef Stream _stream = _get_stream(stream)
         cdef cudaStream_t _cs = _stream.view().get()
         cdef ArrowArray* raw_host_array_ptr = NULL
         c_self = self.view()

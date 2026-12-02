@@ -2642,6 +2642,44 @@ TEST_F(ParquetReaderTest, DeltaBinaryListLargeMiniBlockLeafNulls)
   }
 }
 
+TEST_F(ParquetReaderTest, ByteStreamSplitTruncatedPage)
+{
+  // A BYTE_STREAM_SPLIT stream holds `data_len / type_len` values. A page declaring more values
+  // than that must fail rather than read past the end of the stream, while a bounded read that
+  // stays within the stream still succeeds.
+  namespace pq = cudf::io::parquet;
+
+  auto const bss_body = [](std::vector<int32_t> const& values) {
+    std::vector<uint8_t> body(values.size() * sizeof(int32_t));
+    for (size_t i = 0; i < values.size(); ++i) {
+      for (size_t b = 0; b < sizeof(int32_t); ++b) {
+        body[b * values.size() + i] = static_cast<uint8_t>(values[i] >> (8 * b));
+      }
+    }
+    return body;
+  };
+  auto const read = [](std::vector<uint8_t> const& file, std::optional<cudf::size_type> num_rows) {
+    return cudf::io::read_parquet(delta_fixture_reader_options(file, 0, num_rows));
+  };
+  auto const bss_file = [&](std::vector<int32_t> const& values, int rows) {
+    return wrap_single_page_parquet(
+      bss_body(values), rows, pq::Type::INT32, pq::Encoding::BYTE_STREAM_SPLIT, false);
+  };
+
+  // Five rows with a 12-byte body, which holds only three values
+  auto const truncated = bss_file({1, 2, 3}, 5);
+  EXPECT_THROW(read(truncated, std::nullopt), cudf::logic_error);
+  EXPECT_THROW(read(truncated, 4), cudf::logic_error);
+
+  auto const prefix = read(truncated, 3);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(prefix.tbl->view().column(0),
+                                 cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3});
+
+  auto const complete = read(bss_file({1, 2, 3, 4, 5}, 5), std::nullopt);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(complete.tbl->view().column(0),
+                                 cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5});
+}
+
 TEST_F(ParquetReaderTest, EmptyOutput)
 {
   cudf::test::fixed_width_column_wrapper<int> c0;

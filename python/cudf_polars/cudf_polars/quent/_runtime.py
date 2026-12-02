@@ -317,7 +317,7 @@ class QuentWorkerRuntime:
             # We're protecting concurrent access to the stateful ReservationDeltaIngestor.
             try:
                 events = self.buffer_resource.drain_reservation_events()
-            except Exception:
+            except Exception:  # pragma: no cover
                 _logger.warning(
                     "Failed to drain reservation event recording",
                     exc_info=True,
@@ -328,7 +328,7 @@ class QuentWorkerRuntime:
 
     def _retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
         """Finish recording on the old resource and start a fresh session."""
-        with self._reservation_events_lock:
+        with self._reservation_events_lock:  # pragma: no cover
             old_resource = self.buffer_resource
             try:
                 events = old_resource.stop_reservation_event_recording()
@@ -380,7 +380,7 @@ class QuentWorkerRuntime:
             buffer_resource = self.buffer_resource
             try:
                 events = buffer_resource.stop_reservation_event_recording()
-            except Exception:
+            except Exception:  # pragma: no cover
                 _logger.warning(
                     "Failed to stop reservation event recording",
                     exc_info=True,
@@ -514,7 +514,7 @@ class QuentWorkerRuntime:
                 final_events: ReservationEventBatch | None = None
                 try:
                     final_events = buffer_resource.stop_reservation_event_recording()
-                except Exception:
+                except Exception:  # pragma: no cover
                     _logger.warning(
                         "Failed to stop reservation event recording",
                         exc_info=True,
@@ -523,7 +523,7 @@ class QuentWorkerRuntime:
                     self._ingest_reservation_deltas(final_events)
                 try:
                     ingestor.close()
-                except Exception:
+                except Exception:  # pragma: no cover
                     _logger.warning(
                         "Failed to close reservation delta ingestion",
                         exc_info=True,

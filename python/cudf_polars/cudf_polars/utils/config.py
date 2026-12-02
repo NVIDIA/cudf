@@ -758,8 +758,7 @@ class DynamicPlanningOptions:
     at runtime using metadata or sampled chunks.
 
     To tune dynamic planning, pass a ``DynamicPlanningOptions`` instance
-    to ``StreamingExecutor(dynamic_planning=...)``. Dynamic planning cannot
-    be disabled. Explicitly passing ``None`` raises a ValueError.
+    to ``StreamingExecutor(dynamic_planning=...)``.
 
     These options can be configured via environment variables
     with the prefix ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__``.
@@ -1137,8 +1136,8 @@ class StreamingExecutor:
         Enable only when all callbacks are safe to invoke concurrently across
         ranks. Disabled by default.
     dynamic_planning
-        Options controlling mandatory dynamic shuffle planning. ``None`` is invalid. See
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` for more.
+        Runtime planning configuration, as a dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
     join_filter_pushdown
         Options controlling the logical join-domain prefilter rewrite. See
         :class:`~cudf_polars.utils.config.JoinFilterPushdownOptions` for
@@ -1391,22 +1390,16 @@ class StreamingExecutor:
             )
         object.__setattr__(self, "cluster", Cluster(self.cluster))
 
-        # Handle dynamic_planning.
-        if self.dynamic_planning is None:
-            raise ValueError(
-                "dynamic_planning=None is not supported; dynamic planning is required"
-            )
-        if not _bool_converter(
-            os.environ.get("CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", "1")
-        ):
-            raise ValueError(
-                "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING cannot disable required dynamic planning"
-            )
         if isinstance(self.dynamic_planning, dict):
             object.__setattr__(
                 self,
                 "dynamic_planning",
                 DynamicPlanningOptions(**self.dynamic_planning),
+            )
+        elif not isinstance(self.dynamic_planning, DynamicPlanningOptions):
+            raise TypeError(
+                "dynamic_planning must be a DynamicPlanningOptions instance or dict, "
+                f"got {type(self.dynamic_planning).__name__}"
             )
         if (planning := self.dynamic_planning).sample_byte_count == 0 and isinstance(
             self.target_partition_size, int

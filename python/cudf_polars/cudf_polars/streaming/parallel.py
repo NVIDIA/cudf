@@ -45,6 +45,7 @@ from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import _clear_source_info_cache
 from cudf_polars.streaming.plan_metadata import PlanMetadata
 from cudf_polars.streaming.repartition import Repartition
+from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
     _contains_over,
     _lower_ir_fallback,
@@ -74,6 +75,13 @@ def _(
     ir: Cache, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:  # pragma: no cover
     raise AssertionError("Cache nodes should have been removed before lowering")
+
+
+@lower_ir_node.register(Shuffle)
+def _(
+    ir: Shuffle, rec: LowerIRTransformer
+) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    raise AssertionError("Shuffle nodes must not be lowered")
 
 
 @dataclasses.dataclass

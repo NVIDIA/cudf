@@ -58,13 +58,11 @@ Most options have a corresponding environment variable. When an option is not se
 value is read from the environment variable if present; otherwise the underlying library applies
 its built-in default. `raise_on_fail` has no environment variable. The environment variables for
 `join_filter_pushdown` and `quent_context` accept a boolean that enables or disables the feature.
-Dynamic planning is required: explicit `None` in `StreamingExecutor` or `pl.GPUEngine` executor
-options raises an error, as does `CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING=0`.
-Tune planning with the Python `dynamic_planning` field or nested environment variables
+The streaming executor uses metadata and sampled chunks to choose execution algorithms at runtime.
+Tune sampling and scan ordering inference with the `dynamic_planning` field, using a dict or
+{class}`~cudf_polars.utils.config.DynamicPlanningOptions`, or the environment variables
 `CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT` and
-`CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING`. There are no CLI switches to enable
-or disable planning. `StreamingOptions.from_dict` treats `None` as unspecified for every field,
-including `dynamic_planning`.
+`CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING`.
 Boolean environment variables accept `{"1", "true", "yes", "y"}` as true and
 `{"0", "false", "no", "n"}` as false.
 
@@ -120,7 +118,7 @@ Environment variables follow these patterns:
 | `broadcast_limit`        | Maximum number of bytes for broadcast joins.                                                                                                        | auto        |
 | `target_partition_size`  | Target partition size in bytes. Used for IO and dynamic planning. `0` means auto.                                                                   | auto        |
 | `max_concurrent_io_tasks` | Number of concurrent IO producer tasks for each scan node. Tune with an integer or a `{"local": ..., "remote": ...}` dict. | auto        |
-| `dynamic_planning`       | Dynamic planning configuration, dict or {class}`~cudf_polars.utils.config.DynamicPlanningOptions`. Planning is required; use this field to tune it.                                 | enabled     |
+| `dynamic_planning`       | Runtime planning configuration, dict or {class}`~cudf_polars.utils.config.DynamicPlanningOptions`.                                                     | auto        |
 | `join_filter_pushdown`   | Configuration for join filter pushdown plan rewrites, dict or {class}`~cudf_polars.utils.config.JoinFilterPushdownOptions`. `None` disables.        | disabled     |
 | `sink_to_directory`      | Whether `.sink_*()` writes its output as a directory. The `spmd`, `ray`, and `dask` engines always use `True`; passing `False` raises `ValueError`. | `True`      |
 

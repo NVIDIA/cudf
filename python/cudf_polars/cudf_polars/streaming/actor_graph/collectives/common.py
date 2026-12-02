@@ -131,21 +131,21 @@ class ReserveOpIDs:
     def __init__(self, ir: IR):
         # Find all collective IR nodes.
         collective_types = (
-            CallbackSink,
-            Shuffle,
-            Join,
             AsofJoin,
-            HintSorted,
-            Repartition,
-            StreamingScan,
-            Sort,
-            Rolling,
-            FixedSizeRolling,
-            Union,
-            GroupBy,
+            CallbackSink,
             Distinct,
+            FixedSizeRolling,
+            GroupBy,
+            HintSorted,
+            Join,
             Over,
             PushdownFilterHint,
+            Repartition,
+            Rolling,
+            Shuffle,
+            Sort,
+            StreamingScan,
+            Union,
         )
         self.collective_nodes: list[IR] = [
             node for node in traversal([ir]) if isinstance(node, collective_types)

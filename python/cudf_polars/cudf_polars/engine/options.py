@@ -305,12 +305,12 @@ class StreamingOptions:
         Default: auto.
         Category: executor.
     dynamic_planning
-        Dynamic planning config, dict or
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`. Planning is required.
+        Runtime planning config, dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`.
         ``from_dict`` treats ``None`` as unspecified, as for other fields.
         Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT``
         and ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING``.
-        Default: enabled.
+        Default: auto.
         Category: executor.
     join_filter_pushdown
         Config for join filter pushdown optimizations, dict or

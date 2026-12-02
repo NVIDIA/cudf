@@ -21,6 +21,7 @@ from cudf_polars.engine.options import (
 )
 from cudf_polars.utils.config import (
     ConfigOptions,
+    DynamicPlanningOptions,
     MemoryResourceConfig,
     StreamingExecutor,
 )
@@ -553,32 +554,33 @@ def test_rapidsmpf_options_spill_host_limit_cli() -> None:
     assert opts.spill_host_limit == "64GiB"
 
 
-@pytest.mark.parametrize("value", ["0", "false"])
+@pytest.mark.parametrize("value", ["0", "false", "1", "true", "unused"])
 @pytest.mark.parametrize("direct", [False, True])
-def test_dynamic_planning_disabled_from_env(monkeypatch, value, direct) -> None:
+def test_dynamic_planning_env_is_ignored(monkeypatch, value, direct) -> None:
     monkeypatch.setenv("CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", value)
     if direct:
-        with pytest.raises(ValueError, match=r"DYNAMIC_PLANNING.*required"):
-            StreamingExecutor()
+        executor = StreamingExecutor()
     else:
-        with pytest.raises(ValueError, match=r"DYNAMIC_PLANNING.*required"):
-            ConfigOptions.from_polars_engine(
-                pl.GPUEngine(executor_options={"min_device_size": 8_000_000_000})
-            )
+        executor = ConfigOptions.from_polars_engine(
+            pl.GPUEngine(executor_options={"min_device_size": 8_000_000_000})
+        ).executor
+    assert isinstance(executor.dynamic_planning, DynamicPlanningOptions)
 
 
+@pytest.mark.parametrize("value", [None, False, 0, "off", [], object()])
 @pytest.mark.parametrize("direct", [False, True])
-def test_dynamic_planning_none_rejected(direct) -> None:
+def test_dynamic_planning_invalid_type(value, direct) -> None:
+    match = f"dynamic_planning must be .* instance or dict, got {type(value).__name__}"
     if direct:
-        with pytest.raises(ValueError, match=r"dynamic_planning=None.*required"):
-            StreamingExecutor(dynamic_planning=None)  # type: ignore[arg-type]
+        with pytest.raises(TypeError, match=match):
+            StreamingExecutor(dynamic_planning=value)
     else:
-        with pytest.raises(ValueError, match=r"dynamic_planning=None.*required"):
+        with pytest.raises(TypeError, match=match):
             ConfigOptions.from_polars_engine(
                 pl.GPUEngine(
                     executor_options={
                         "min_device_size": 8_000_000_000,
-                        "dynamic_planning": None,
+                        "dynamic_planning": value,
                     }
                 )
             )

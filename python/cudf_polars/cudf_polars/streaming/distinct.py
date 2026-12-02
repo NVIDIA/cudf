@@ -44,14 +44,11 @@ def lower_distinct(
     Note: Edge cases (KEEP_NONE + ordering, complex slice, pre-shuffle)
     must be handled by the caller before calling this function.
     """
-    # Dynamic planning: Reconstruct the Distinct.
-    # The runtime distinct_node will handle strategy selection,
-    # respecting ir.stable, ir.keep, and ir.zlice attributes.
-    dynamic_node = ir.reconstruct([child])
-    partition_info[dynamic_node] = PartitionInfo(
+    new_node = ir.reconstruct([child])
+    partition_info[new_node] = PartitionInfo(
         count=partition_info[child].count,
     )
-    return dynamic_node, partition_info
+    return new_node, partition_info
 
 
 @lower_ir_node.register(Distinct)

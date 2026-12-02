@@ -530,7 +530,9 @@ def _join_keys(
         # coalescing join only has the casts Polars adds to give the keys of
         # the two inputs a common type.
         (child,) = ne.value.children if isinstance(ne.value, expr.Cast) else (None,)
-        if not (isinstance(child, expr.Col) and child.name == ne.name):
+        if not (
+            isinstance(child, expr.Col) and child.name == ne.name
+        ):  # pragma: no cover; polars disables coalescing for expression keys
             raise NotImplementedError("Coalescing join on an expression key")
         columns.append(expr_to_polars(ne.value).alias(ne.name))
     return columns, [_col(ne.name) for ne in keys]

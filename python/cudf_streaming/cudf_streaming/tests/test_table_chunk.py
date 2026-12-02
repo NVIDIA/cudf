@@ -21,11 +21,15 @@ from rapidsmpf.cuda_stream import is_equal_streams
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.content_description import ContentDescription
 from rapidsmpf.memory.packed_data import PackedData
+from rapidsmpf.memory.reservation_events import ReservationContextCreator
 from rapidsmpf.streaming.core.actor import define_actor, run_actor_network
 from rapidsmpf.streaming.core.message import Message
 from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from rapidsmpf.memory.memory_reservation import MemoryReservation
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
 
@@ -349,6 +353,92 @@ def test_make_available_or_wait_from_host(
     assert_eq(expect, result_holder[0].table_view())
 
 
+def _host_chunk(
+    context: Context, stream: Stream
+) -> tuple[plc.Table, TableChunk]:
+    """Return a table and a TableChunk holding a copy of it in host memory."""
+    expect = random_table(1024)
+    device_chunk = TableChunk.from_pylibcudf_table(
+        expect, stream, exclusive_view=True, br=context.br()
+    )
+    res, _ = context.br().reserve(
+        MemoryType.HOST,
+        device_chunk.data_alloc_size(MemoryType.DEVICE),
+        allow_overbooking=True,
+    )
+    return expect, device_chunk.copy(res)
+
+
+@pytest.mark.parametrize("with_context", [True, False])
+def test_make_available_and_spill_reservation_context(
+    context: Context, stream: Stream, *, with_context: bool
+) -> None:
+    """The device reservation carries the given reservation context."""
+    br = context.br()
+    reservation_context = ReservationContextCreator().create()
+    expect, host_chunk = _host_chunk(context, stream)
+
+    br.start_reservation_event_recording()
+    result = host_chunk.make_available_and_spill(
+        br,
+        allow_overbooking=True,
+        reservation_context=reservation_context if with_context else None,
+    )
+    events = br.stop_reservation_event_recording().events
+
+    assert_eq(expect, result.table_view())
+    assert events
+    if with_context:
+        assert any(
+            event.reservation_context == reservation_context
+            and event.memory_type == MemoryType.DEVICE
+            and event.byte_delta > 0
+            for event in events
+        )
+    else:
+        assert not any(
+            event.reservation_context.is_attributed for event in events
+        )
+
+
+@pytest.mark.parametrize("with_context", [True, False])
+def test_make_available_or_wait_reservation_context(
+    context: Context, stream: Stream, *, with_context: bool
+) -> None:
+    """The device reservation carries the given reservation context."""
+    br = context.br()
+    reservation_context = ReservationContextCreator().create()
+    expect, host_chunk = _host_chunk(context, stream)
+    result_holder: list[TableChunk] = []
+
+    @define_actor()
+    async def test_actor(ctx: Context) -> None:
+        result = await host_chunk.make_available_or_wait(
+            ctx,
+            net_memory_delta=0,
+            reservation_context=reservation_context if with_context else None,
+        )
+        result_holder.append(result)
+
+    br.start_reservation_event_recording()
+    run_actor_network(context, actors=[test_actor(context)])
+    events = br.stop_reservation_event_recording().events
+
+    assert_eq(expect, result_holder[0].table_view())
+    assert events
+    if with_context:
+        assert any(
+            event.reservation_context == reservation_context
+            and event.memory_type == MemoryType.DEVICE
+            and event.byte_delta > 0
+            for event in events
+        )
+    else:
+        assert not any(
+            event.reservation_context.is_attributed for event in events
+        )
+
+
 def test_data_alloc_size(context: Context, stream: Stream) -> None:
     # Create a table chunk on device memory.
     expect = random_table(1024)
@@ -481,6 +571,56 @@ def test_into_packed_data(
     result_chunk = TableChunk.from_packed_data(result, br=context.br())
     assert result_chunk.is_available()
     assert_eq(expect, result_chunk.table_view())
+
+
+def test_release_frees_owned_data(context: Context, stream: Stream) -> None:
+    br = context.br()
+    column = plc.Column.from_array(cupy.arange(256, dtype=cupy.int32))
+    table = plc.Table([column.copy(stream=stream, mr=br.device_mr)])
+    del column
+    chunk = TableChunk.from_pylibcudf_table(
+        table, stream, exclusive_view=True, br=br
+    )
+    del table
+    adaptor = br.device_mr_adaptor()
+    assert adaptor.current_allocated == 1024
+    chunk.release()
+    assert adaptor.current_allocated == 0
+
+
+def test_release_keeps_shared_data(context: Context, stream: Stream) -> None:
+    table = random_table(1024)
+    expect = plc.Table([c.copy(stream=stream) for c in table.columns()])
+    chunk = TableChunk.from_pylibcudf_table(
+        table, stream, exclusive_view=True, br=context.br()
+    )
+    chunk.release()
+    # The table is still referenced here, so its data stays alive.
+    assert_eq(expect, table)
+
+
+@pytest.mark.parametrize(
+    "use",
+    [
+        lambda chunk, res: chunk.table_view(),
+        lambda chunk, res: chunk.release(),
+        lambda chunk, res: chunk.shape,
+        lambda chunk, res: chunk.copy(res),
+    ],
+    ids=["table_view", "release", "shape", "copy"],
+)
+def test_use_after_release_raises(
+    context: Context,
+    stream: Stream,
+    use: Callable[[TableChunk, MemoryReservation], object],
+) -> None:
+    chunk = TableChunk.from_pylibcudf_table(
+        random_table(1024), stream, exclusive_view=True, br=context.br()
+    )
+    chunk.release()
+    res, _ = context.br().reserve(MemoryType.DEVICE, 0, allow_overbooking=True)
+    with pytest.raises(ValueError, match="released"):
+        use(chunk, res)
 
 
 @pytest.mark.parametrize("chunk_location", ["device", "host"])

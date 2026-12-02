@@ -28,7 +28,6 @@ cdef extern from "<cudf_streaming/table_chunk.hpp>" nogil:
         size_t into_packed_data_cost() noexcept
         cpp_table_view table_view() except +ex_handler
         bool_t is_spillable() noexcept
-        void* python_table_owner() const
         cpp_TableChunk copy(cpp_MemoryReservation& reservation) except +ex_handler
         pair[size_type, size_type] shape() noexcept
         unique_ptr[cpp_PackedData] into_packed_data(

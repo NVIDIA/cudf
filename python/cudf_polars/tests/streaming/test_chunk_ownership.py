@@ -12,6 +12,7 @@ import pytest
 import polars as pl
 
 import pylibcudf as plc
+from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.core.message import Message
@@ -23,9 +24,15 @@ from cudf_polars.dsl.expressions.base import Col, NamedExpr
 from cudf_polars.dsl.expressions.binaryop import BinOp
 from cudf_polars.dsl.expressions.literal import Literal
 from cudf_polars.dsl.expressions.struct import StructFunction
-from cudf_polars.dsl.ir import DataFrameScan, HStack, IRExecutionContext, Select
+from cudf_polars.dsl.ir import (
+    DataFrameScan,
+    HStack,
+    IRExecutionContext,
+    PythonScan,
+    Select,
+)
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.streaming.actor_graph import utils
+from cudf_polars.streaming.actor_graph import io, utils
 
 
 @pytest.mark.parametrize("alias_kind", ["data", "byte-view", "mask", "nested"])
@@ -179,9 +186,9 @@ def test_evaluated_empty_struct_does_not_retain_input(spmd_engine_factory):
         ("identity-with-columns", True, True),
         ("identity-select", False, False),
         ("stream-change", True, False),
-        ("projection", True, False),
+        ("shared-arrow-projection", True, False),
         ("reorder", True, False),
-        ("append", True, False),
+        ("append-alias", True, False),
     ],
 )
 def test_consume_chunk_forwards_only_unchanged_spillable_input(
@@ -201,7 +208,7 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
 
     dtype = DataType(pl.Int64())
     scan = DataFrameScan({"a": dtype, "b": dtype}, host._df, None)
-    if operation in ("identity-with-columns", "append"):
+    if operation in ("identity-with-columns", "append-alias"):
         name = "a" if operation == "identity-with-columns" else "c"
         ir = HStack(
             {"a": dtype, "b": dtype, name: dtype},
@@ -214,7 +221,7 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
         names = {
             "identity-select": ["a", "b"],
             "stream-change": ["a", "b"],
-            "projection": ["a"],
+            "shared-arrow-projection": ["a"],
             "reorder": ["b", "a"],
         }[operation]
         ir = Select(
@@ -256,15 +263,16 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
 
 
 @pytest.mark.parametrize(
-    "packed_input, rows, reuse",
+    "packed_input, rows, reuse, append_count",
     [
-        pytest.param(False, 4096, True, id="unpacked"),
-        pytest.param(True, 4096, True, id="packed"),
-        pytest.param(False, 4095, False, id="packing-padding"),
+        pytest.param(False, 4096, True, 1, id="unpacked"),
+        pytest.param(True, 4096, True, 1, id="packed"),
+        pytest.param(False, 4095, False, 1, id="packing-padding"),
+        pytest.param(False, 4096, True, 2, id="successive-appends"),
     ],
 )
 def test_consume_chunk_append_reuses_and_spills_backing(
-    spmd_engine_factory, packed_input, rows, reuse
+    spmd_engine_factory, packed_input, rows, reuse, append_count
 ):
     engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
     context = engine.context
@@ -287,53 +295,43 @@ def test_consume_chunk_append_reuses_and_spills_backing(
     input_allocated = mr.current_allocated
 
     dtype = DataType(pl.Int64())
-    scan = DataFrameScan({"a": dtype, "b": dtype}, host._df, None)
     add = BinOp(
         dtype, plc.binaryop.BinaryOperator.ADD, Col(dtype, "a"), Literal(dtype, 1)
     )
-    ir = HStack(
-        {"a": dtype, "b": dtype, "c": dtype},
-        [NamedExpr("c", add)],
-        should_broadcast=True,
-        df=scan,
-    )
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
-    result = asyncio.run(
-        utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
-    )
+    for i in range(append_count):
+        name = f"c{i}"
+        schema = dict.fromkeys(host.columns, dtype)
+        ir = HStack(
+            {**schema, name: dtype},
+            [NamedExpr(name, add)],
+            should_broadcast=True,
+            df=DataFrameScan(schema, host._df, None),
+        )
+        chunk = asyncio.run(
+            utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+        )
+        host = host.with_columns((pl.col("a") + 1).alias(name))
+    result = chunk
     del chunk
     assert result.is_spillable()
     result.stream.synchronize()
     table = result.table_view()
-    a, b, c = table.columns()
+    a, b, *appended = table.columns()
     output_ptrs = [a.data().ptr, b.data().ptr]
     expected_bytes = result.data_alloc_size(MemoryType.DEVICE)
+    appended_bytes = sum(col.data().size for col in appended)
     if reuse:
         assert output_ptrs == ptrs
-        assert expected_bytes == input_bytes + c.data().size
-        assert mr.current_allocated == input_allocated + c.data().size
+        assert expected_bytes == input_bytes + appended_bytes
+        assert mr.current_allocated == input_allocated + appended_bytes
     else:
         assert set(output_ptrs).isdisjoint(ptrs)
-        assert expected_bytes != input_bytes + c.data().size
-    del table, a, b, c
-
-    storage = SpillableMessages(br)
-    mid = storage.insert(Message(0, result))
-    del result
-    assert storage.spill(mid=mid, br=br) == expected_bytes
-    sizes = storage.get_content_descriptions()[mid].content_sizes
-    assert sizes[MemoryType.DEVICE] == 0
-    assert sizes[MemoryType.HOST] == expected_bytes
-    assert mr.current_allocated == initial_allocated
-
-    spilled = TableChunk.from_message(storage.extract(mid=mid), br=br)
-    reservation, _ = br.reserve(
-        MemoryType.DEVICE, spilled.make_available_cost(), allow_overbooking=False
-    )
-    restored = spilled.make_available(reservation)
-    restored.stream.synchronize()
+        assert expected_bytes != input_bytes + appended_bytes
+    del table, a, b, appended
+    restored = _spill_and_restore(result, br, expected_bytes, initial_allocated)
     assert [col.to_pylist() for col in restored.table_view().columns()] == [
-        col.to_list() for col in host.with_columns(c=pl.col("a") + 1)
+        col.to_list() for col in host
     ]
 
 
@@ -394,6 +392,11 @@ def test_consume_projection_reclaims_dropped_allocation(
     assert result.data_alloc_size(MemoryType.DEVICE) == expected
     assert mr.current_allocated - initial == expected
 
+    restored = _spill_and_restore(result, br, expected, initial)
+    assert restored.table_view().columns()[0].to_pylist() == host["b"].to_list()
+
+
+def _spill_and_restore(result, br, expected, remaining_device_bytes):
     storage = SpillableMessages(br)
     mid = storage.insert(Message(0, result))
     del result
@@ -401,10 +404,101 @@ def test_consume_projection_reclaims_dropped_allocation(
     sizes = storage.get_content_descriptions()[mid].content_sizes
     assert sizes[MemoryType.DEVICE] == 0
     assert sizes[MemoryType.HOST] == expected
-    assert mr.current_allocated == initial
+    assert br.device_mr_adaptor().current_allocated == remaining_device_bytes
 
     spilled = TableChunk.from_message(storage.extract(mid=mid), br=br)
     reservation, _ = br.reserve(MemoryType.DEVICE, expected, allow_overbooking=False)
     restored = spilled.make_available(reservation)
     restored.stream.synchronize()
-    assert restored.table_view().columns()[0].to_pylist() == host["b"].to_list()
+    return restored
+
+
+def test_borrowed_gpu_scan_can_spill_after_chunkwise_evaluation(spmd_engine_factory):
+    engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
+    context = engine.context
+    br = context.br()
+    stream = br.stream_pool.get_stream()
+    host = pl.DataFrame({"a": range(4096)})
+    external = DataFrame.from_polars(host, stream)
+    dtype = DataType(pl.Int64())
+    schema = {"a": dtype}
+    scan = SimpleNamespace(
+        schema=schema, predicate=None, process_chunk=PythonScan.process_chunk
+    )
+    ir = Select(
+        schema,
+        [NamedExpr("a", Col(dtype, "a"))],
+        should_broadcast=True,
+        df=DataFrameScan(schema, host._df, None),
+    )
+    ir_context = IRExecutionContext(py_executor=engine.py_executor)
+    borrowed_bytes = br.device_mr_adaptor().current_allocated
+    metadata = ChannelMetadata(local_count=1)
+
+    async def run():
+        ch_in = context.create_channel()
+        ch_out = context.create_channel()
+
+        async def send():
+            await io._process_and_send_chunk(
+                context, ch_in, scan, ir_context, None, external, 0
+            )
+            await ch_in.drain(context)
+
+        async def receive():
+            await utils.recv_metadata(ch_out, context)
+            msg = await ch_out.recv(context)
+            assert msg is not None
+            assert await ch_out.recv(context) is None
+            return TableChunk.from_message(msg, br=br)
+
+        _, _, result = await asyncio.wait_for(
+            utils.gather_in_task_group(
+                send(),
+                utils.chunkwise_evaluate(
+                    context, ir, ir_context, ch_out, ch_in, metadata
+                ),
+                receive(),
+            ),
+            timeout=10,
+        )
+        return result
+
+    result = asyncio.run(run())
+    expected_bytes = result.data_alloc_size(MemoryType.DEVICE)
+    restored = _spill_and_restore(result, br, expected_bytes, borrowed_bytes)
+    assert restored.table_view().columns()[0].to_pylist() == host["a"].to_list()
+    assert external.table.columns()[0].to_pylist() == host["a"].to_list()
+
+
+def test_consume_identity_select_fits_no_copy_memory_budget(spmd_engine_factory):
+    engine = spmd_engine_factory(StreamingOptions(allow_overbooking_by_default=False))
+    context = engine.context
+    br = context.br()
+    stream = br.stream_pool.get_stream()
+    host = pl.DataFrame({"a": range(4096)})
+    table = DataFrame.from_polars(host, stream).table
+    ptr = table.columns()[0].data().ptr
+    chunk = TableChunk.from_pylibcudf_table(table, stream, exclusive_view=True, br=br)
+    del table
+
+    dtype = DataType(pl.Int64())
+    schema = {"a": dtype}
+    ir = Select(
+        schema,
+        [NamedExpr("a", Col(dtype, "a"))],
+        should_broadcast=True,
+        df=DataFrameScan(schema, host._df, None),
+    )
+    ir_context = IRExecutionContext(py_executor=engine.py_executor)
+    previous_limit = br.memory_limit(MemoryType.DEVICE)
+    br.set_memory_limit(MemoryType.DEVICE, br.device_mr_adaptor().current_allocated)
+    try:
+        assert br.memory_available_for_reservation(MemoryType.DEVICE) == 0
+        result = asyncio.run(
+            utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+        )
+        assert result.is_spillable()
+        assert result.table_view().columns()[0].data().ptr == ptr
+    finally:
+        br.set_memory_limit(MemoryType.DEVICE, previous_limit)

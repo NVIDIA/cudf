@@ -38,6 +38,8 @@ from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
+from cudf_polars.dsl.expressions.base import Col
+from cudf_polars.dsl.ir import Select
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.partitioning import NormalizedPartitioning
 from cudf_polars.streaming.actor_graph.tracing import (
@@ -512,34 +514,43 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
         )
 
 
+def _independent_column_buffer(column: plc.Column) -> rmm.DeviceBuffer | None:
+    """Return the owner of a complete, nonempty allocation with no other buffers."""
+    data = column.data()
+    if (
+        column.null_mask() is None
+        and not column.num_children()
+        and not column.offset()
+        and isinstance(data, plc.gpumemoryview)
+        and isinstance(data.obj, rmm.DeviceBuffer)
+        and data.size
+    ):
+        return data.obj
+    return None
+
+
 def _try_append_to_consumed_chunk(
     chunk: TableChunk, result: DataFrame, source: DataFrame, br: BufferResource
 ) -> TableChunk | None:
     """Reuse a surrendered backing allocation when the spill sizes are additive."""
-    input_tokens = {
+    appended_bytes = 0
+    owners: set[int] = set()
+    appended_tokens: set[int] = set()
+    for column in result.columns[source.num_columns :]:
+        allocation = _independent_column_buffer(column.obj)
+        # libcudf pads each packed buffer to 64 bytes. Reject obvious mismatches
+        # before packed sizing can synchronize the stream.
+        if allocation is None or allocation.size % 64 or id(allocation) in owners:
+            return None
+        owners.add(id(allocation))
+        appended_tokens.add(id(column.obj.data()))
+        appended_bytes += allocation.size
+    if not appended_tokens.isdisjoint(
         token
         for column in source.columns
         for token in _column_buffer_tokens(column.obj)
-    }
-    appended_bytes = 0
-    owners = set()
-    for column in result.columns[source.num_columns :]:
-        col = column.obj
-        data = col.data()
-        # Count only fresh, complete allocations with no additional mask or children.
-        if (
-            col.null_mask() is not None
-            or col.num_children()
-            or col.offset()
-            or not isinstance(data, plc.gpumemoryview)
-            or not isinstance(data.obj, rmm.DeviceBuffer)
-            or not data.size
-            or id(data) in input_tokens
-            or id(data.obj) in owners
-        ):
-            return None
-        owners.add(id(data.obj))
-        appended_bytes += data.obj.size
+    ):
+        return None
 
     # The table's unchanged column views own the surrendered chunk. The result
     # now owns that backing storage and the appended allocations as a unit.
@@ -568,20 +579,12 @@ def _try_project_consumed_chunk(
     sizes = []
     owners = set()
     for column in columns:
-        data = column.data()
         # A projection must be able to release each dropped allocation independently.
-        if (
-            column.null_mask() is not None
-            or column.num_children()
-            or column.offset()
-            or not isinstance(data, plc.gpumemoryview)
-            or not isinstance(data.obj, rmm.DeviceBuffer)
-            or not data.size
-            or id(data.obj) in owners
-        ):
+        allocation = _independent_column_buffer(column)
+        if allocation is None or id(allocation) in owners:
             return None
-        owners.add(id(data.obj))
-        sizes.append(data.obj.size)
+        owners.add(id(allocation))
+        sizes.append(allocation.size)
     if sum(sizes) != chunk.data_alloc_size():
         return None
 
@@ -767,8 +770,17 @@ async def evaluate_chunk(
     overbooked = 0
     if already_available and not chunk.is_available():
         raise ValueError("already_available=True requires an available TableChunk")
+    reserve_extra = chunk.data_alloc_size()
+    if (
+        _consume_input
+        and ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.NEVER
+        and chunk.is_spillable()
+        and len(irs) == 1
+        and _is_unchanged_select(irs[0])
+    ):
+        reserve_extra = 0
     if on_oom:
-        size = chunk.data_alloc_size()
+        size = reserve_extra
         if not already_available:
             size += chunk.make_available_cost()
         reservation, overbooked = await context.memory(
@@ -778,13 +790,13 @@ async def evaluate_chunk(
             chunk = chunk.make_available(reservation)
     elif already_available:
         reservation = await reserve_memory(
-            context, size=chunk.data_alloc_size(), net_memory_delta=0
+            context, size=reserve_extra, net_memory_delta=0
         )
     else:
         chunk, reservation = await make_table_chunks_available_or_wait(
             context,
             chunk,
-            reserve_extra=chunk.data_alloc_size(),
+            reserve_extra=reserve_extra,
             net_memory_delta=0,
         )
     if overbooked > 0:
@@ -806,6 +818,23 @@ async def evaluate_chunk(
         )
 
 
+def _is_unchanged_select(ir: IR) -> bool:
+    """Recognize a select that forwards every input column in the same order."""
+    if type(ir) is not Select:
+        return False
+    schema = ir.children[0].schema
+    return (
+        bool(schema)
+        and len(ir.exprs) == len(schema)
+        and all(
+            type(expr.value) is Col
+            and expr.name == name == expr.value.name
+            and expr.value.dtype == dtype
+            for expr, (name, dtype) in zip(ir.exprs, schema.items(), strict=True)
+        )
+    )
+
+
 async def evaluate_and_consume_chunk(
     context: Context,
     chunk: TableChunk,
@@ -816,7 +845,9 @@ async def evaluate_and_consume_chunk(
     """
     Evaluate a surrendered chunk and reuse its backing storage when possible.
 
-    The caller must stop using the input chunk and any views obtained from it.
+    The caller surrenders the input handle and must release all outstanding
+    views. An independent reference to the backing buffers prevents a spill
+    of the result from reclaiming those bytes.
     """
     return await evaluate_chunk(
         context,

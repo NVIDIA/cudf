@@ -83,8 +83,10 @@ class table_chunk {
    * @param exclusive_view Specifies whether this table_chunk has exclusive ownership
    * semantics over the underlying table data:
    *   - When `exclusive_view::YES`, the following guarantees must hold:
-   *       - The @p table_view is the sole representation of the table.
-   *       - The @p owner exclusively owns the table memory.
+   *       - Every backing allocation is owned through @p owner, directly or
+   *         through a chain of surrendered owners.
+   *       - No independent reference can keep the accounted device memory
+   *         alive after @p owner is destroyed.
    *     These guarantees allow the table_chunk to be spillable and ensure that
    *     destroying @p owner will correctly free the associated device memory.
    *   - When `exclusive_view::NO`, the chunk is considered a non-owning view and
@@ -94,24 +96,6 @@ class table_chunk {
               cuda::stream_ref stream,
               rapidsmpf::OwningWrapper&& owner,
               exclusive_view exclusive_view);
-
-  /**
-   * @brief Mark the external owner as a Python pylibcudf table.
-   *
-   * Only the Python binding may call this, immediately after construction
-   * with that table as the owner.
-   */
-  void mark_python_table_owner() noexcept { has_python_table_owner_ = true; }
-
-  /**
-   * @brief Return the original Python table owner, if it can be consumed.
-   *
-   * The returned pointer is borrowed for the lifetime of this chunk.
-   */
-  [[nodiscard]] void* python_table_owner() const noexcept
-  {
-    return has_python_table_owner_ && is_spillable_ ? owner_.get() : nullptr;
-  }
 
   /**
    * @brief Construct a table_chunk from a packed data blob.
@@ -342,6 +326,8 @@ class table_chunk {
   [[nodiscard]] std::pair<cudf::size_type, cudf::size_type> shape() const noexcept;
 
  private:
+  friend struct python_table_chunk_access;
+
   ///< @brief Optional owning object if the table_chunk was constructed from a
   ///< table_view.
   rapidsmpf::OwningWrapper owner_{};

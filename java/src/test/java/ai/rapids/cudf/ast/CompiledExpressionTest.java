@@ -783,6 +783,23 @@ public class CompiledExpressionTest extends CudfTestBase {
   }
 
   @Test
+  void testComputeColumnOnClosedExpression() {
+    CompiledExpression closedExpression = new ColumnReference(0).compile();
+    closedExpression.close();
+    try (Table table = new Table.TestBuilder().column(1, 2, 3).build();
+         ColumnVector column = ColumnVector.fromInts(1, 2, 3)) {
+      Assertions.assertThrows(IllegalStateException.class,
+          () -> closedExpression.computeColumn(table));
+      Assertions.assertThrows(IllegalStateException.class,
+          () -> closedExpression.computeColumn(column));
+      // Columns are validated before the expression.
+      NullPointerException nullColumn = Assertions.assertThrows(NullPointerException.class,
+          () -> closedExpression.computeColumn(column, null));
+      Assertions.assertEquals("column 1 is null", nullColumn.getMessage());
+    }
+  }
+
+  @Test
   void testJitMultipleOutputOverColumnViews() {
     AstExpression sum = new JitOperation(JitOperator.ADD,
         new ColumnReference(0), new ColumnReference(1));
@@ -841,9 +858,25 @@ public class CompiledExpressionTest extends CudfTestBase {
     CompiledExpression closedExpression = expr.compileJit();
     closedExpression.close();
     try (ColumnVector column = ColumnVector.fromInts(1, 2, 3)) {
-      Assertions.assertThrows(IllegalStateException.class,
+      IllegalStateException closedExpressionError = Assertions.assertThrows(
+          IllegalStateException.class,
           () -> CompiledExpression.computeTableJit(new ColumnView[] {column}, closedExpression));
+      Assertions.assertEquals("Expression 0 is closed", closedExpressionError.getMessage());
     }
+
+    // Columns are validated before expressions, as the table is for computeTableJit(Table, ...).
+    ColumnVector closed = ColumnVector.fromInts(1, 2, 3);
+    closed.close();
+    NullPointerException nullColumns = Assertions.assertThrows(NullPointerException.class,
+        () -> CompiledExpression.computeTableJit((ColumnView[]) null, (CompiledExpression[]) null));
+    Assertions.assertEquals("columns", nullColumns.getMessage());
+    IllegalArgumentException noColumns = Assertions.assertThrows(IllegalArgumentException.class,
+        () -> CompiledExpression.computeTableJit(new ColumnView[0]));
+    Assertions.assertEquals("At least one column is required", noColumns.getMessage());
+    IllegalStateException closedColumn = Assertions.assertThrows(IllegalStateException.class,
+        () -> CompiledExpression.computeTableJit(
+            new ColumnView[] {closed}, closedExpression, null));
+    Assertions.assertEquals("Column 0 is closed", closedColumn.getMessage());
   }
 
   @Test

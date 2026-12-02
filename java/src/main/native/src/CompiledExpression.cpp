@@ -552,15 +552,39 @@ std::unique_ptr<cudf::jni::ast::compiled_expr> compile_serialized_ast(
   return jni_expr_ptr;
 }
 
-jlong execute_compiled_expression(jlong j_ast, jlong j_table)
+jlong execute_compiled_expression(jlong j_ast, cudf::table_view const& table)
 {
   auto compiled_expr_ptr = reinterpret_cast<cudf::jni::ast::compiled_expr const*>(j_ast);
-  auto tview_ptr         = reinterpret_cast<cudf::table_view const*>(j_table);
   std::unique_ptr<cudf::column> result =
     compiled_expr_ptr->is_jit()
-      ? cudf::compute_column_jit(*tview_ptr, compiled_expr_ptr->get_jit_top_expression())
-      : cudf::compute_column(*tview_ptr, compiled_expr_ptr->get_top_expression());
+      ? cudf::compute_column_jit(table, compiled_expr_ptr->get_jit_top_expression())
+      : cudf::compute_column(table, compiled_expr_ptr->get_top_expression());
   return reinterpret_cast<jlong>(result.release());
+}
+
+jlongArray execute_jit_expressions(JNIEnv* env, jlongArray j_asts, cudf::table_view const& table)
+{
+  cudf::jni::native_jlongArray ast_handles(env, j_asts);
+  if (ast_handles.size() == 0) { throw std::invalid_argument("At least one AST is required"); }
+
+  std::vector<std::reference_wrapper<cudf::ast::expression const>> expressions;
+  expressions.reserve(ast_handles.size());
+  for (auto const handle : ast_handles) {
+    if (handle == 0) { throw std::invalid_argument("Compiled AST pointer is null"); }
+    auto const* compiled_expr_ptr = reinterpret_cast<cudf::jni::ast::compiled_expr const*>(handle);
+    expressions.emplace_back(compiled_expr_ptr->get_jit_top_expression());
+  }
+  ast_handles.cancel();
+
+  return cudf::jni::convert_table_for_return(env, cudf::compute_table_jit(table, expressions));
+}
+
+cudf::table_view table_view_over(JNIEnv* env, jlongArray j_column_views)
+{
+  cudf::jni::native_jpointerArray<cudf::column_view> column_views(env, j_column_views);
+  auto table = cudf::table_view(column_views.get_dereferenced());
+  column_views.cancel();
+  return table;
 }
 
 jlong compile_serialized_expression(JNIEnv* env,
@@ -608,7 +632,20 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_computeColumn
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    return execute_compiled_expression(j_ast, j_table);
+    return execute_compiled_expression(j_ast, *reinterpret_cast<cudf::table_view const*>(j_table));
+  }
+  JNI_CATCH(env, 0);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_computeColumnOverViews(
+  JNIEnv* env, jclass, jlong j_ast, jlongArray j_column_views)
+{
+  JNI_NULL_CHECK(env, j_ast, "Compiled AST pointer is null", 0);
+  JNI_NULL_CHECK(env, j_column_views, "column views are null", 0);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    return execute_compiled_expression(j_ast, table_view_over(env, j_column_views));
   }
   JNI_CATCH(env, 0);
 }
@@ -621,49 +658,23 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_computeT
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    cudf::jni::native_jlongArray ast_handles(env, j_asts);
-    if (ast_handles.size() == 0) { throw std::invalid_argument("At least one AST is required"); }
-
-    std::vector<std::reference_wrapper<cudf::ast::expression const>> expressions;
-    expressions.reserve(ast_handles.size());
-    for (auto const handle : ast_handles) {
-      if (handle == 0) { throw std::invalid_argument("Compiled AST pointer is null"); }
-      auto const* compiled_expr_ptr =
-        reinterpret_cast<cudf::jni::ast::compiled_expr const*>(handle);
-      expressions.emplace_back(compiled_expr_ptr->get_jit_top_expression());
-    }
-    ast_handles.cancel();
-
     auto const* tview_ptr = reinterpret_cast<cudf::table_view const*>(j_table);
-    return cudf::jni::convert_table_for_return(env,
-                                               cudf::compute_table_jit(*tview_ptr, expressions));
+    return execute_jit_expressions(env, j_asts, *tview_ptr);
   }
   JNI_CATCH(env, nullptr);
 }
 
-JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_createTableView(
-  JNIEnv* env, jclass, jlongArray j_column_views)
+JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_computeTableJitOverViews(
+  JNIEnv* env, jclass, jlongArray j_asts, jlongArray j_column_views)
 {
-  JNI_NULL_CHECK(env, j_column_views, "column views are null", 0);
+  JNI_NULL_CHECK(env, j_asts, "Compiled AST pointer array is null", nullptr);
+  JNI_NULL_CHECK(env, j_column_views, "column views are null", nullptr);
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    cudf::jni::native_jpointerArray<cudf::column_view> column_views(env, j_column_views);
-    return cudf::jni::ptr_as_jlong(new cudf::table_view(column_views.get_dereferenced()));
+    return execute_jit_expressions(env, j_asts, table_view_over(env, j_column_views));
   }
-  JNI_CATCH(env, 0);
-}
-
-JNIEXPORT void JNICALL
-Java_ai_rapids_cudf_ast_CompiledExpression_deleteTableView(JNIEnv* env, jclass, jlong j_table_view)
-{
-  JNI_NULL_CHECK(env, j_table_view, "table view handle is null", );
-  JNI_TRY
-  {
-    cudf::jni::auto_set_device(env);
-    cudf::jni::safe_delete<cudf::table_view>(j_table_view);
-  }
-  JNI_CATCH(env, );
+  JNI_CATCH(env, nullptr);
 }
 
 JNIEXPORT void JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_destroy(JNIEnv* env,

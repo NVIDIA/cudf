@@ -102,12 +102,13 @@ public class CompiledExpression implements AutoCloseable {
    *
    * @param table input table for this expression
    * @return new column computed from this expression applied to the input table
+   * @throws IllegalStateException if this expression is closed
    * @throws ai.rapids.cudf.CudfException if the expression refers to
    *         {@link TableReference#RIGHT}, or if compilation or evaluation fails
    */
   public ColumnVector computeColumn(Table table) {
     try {
-      return new ColumnVector(computeColumn(cleaner.nativeHandle, table.getNativeView()));
+      return new ColumnVector(computeColumn(getOpenNativeHandle(), table.getNativeView()));
     } finally {
       reachabilityFence(this);
       reachabilityFence(table);
@@ -117,20 +118,21 @@ public class CompiledExpression implements AutoCloseable {
   /**
    * Compute a new column by applying this AST expression to the specified columns, without
    * copying them into a {@link Table}. Behaves like {@link #computeColumn(Table)} on a table whose
-   * column {@code i} is {@code columns[i]}. The columns are borrowed, not retained: they must stay
-   * open until this method returns.
+   * column {@code i} is {@code columns[i]}. The columns are borrowed, not retained: they, and the
+   * column vectors backing any derived views, must stay open until this method returns.
    *
    * @param columns non-empty input columns, all with the same row count
    * @return new column computed from this expression applied to the input columns
    * @throws NullPointerException if the column array or a column is null
    * @throws IllegalArgumentException if no columns are provided or their row counts differ
-   * @throws IllegalStateException if a column is closed
+   * @throws IllegalStateException if this expression or a column is closed
    * @throws ai.rapids.cudf.CudfException if the expression refers to
    *         {@link TableReference#RIGHT}, or if compilation or evaluation fails
    */
   public ColumnVector computeColumn(ColumnView... columns) {
-    try (TableView tableView = new TableView(columns)) {
-      return new ColumnVector(computeColumn(cleaner.nativeHandle, tableView.handle));
+    try {
+      long[] columnViewHandles = getColumnViewHandles(columns);
+      return new ColumnVector(computeColumnOverViews(getOpenNativeHandle(), columnViewHandles));
     } finally {
       reachabilityFence(this);
       reachabilityFence(columns);
@@ -141,8 +143,8 @@ public class CompiledExpression implements AutoCloseable {
    * Compute a new table by applying expressions to the specified columns in one multi-output JIT
    * transform, without copying the columns into a {@link Table}. Behaves like
    * {@link #computeTableJit(Table, CompiledExpression...)} on a table whose column {@code i} is
-   * {@code columns[i]}. The columns are borrowed, not retained: they must stay open until this
-   * method returns.
+   * {@code columns[i]}. The columns are borrowed, not retained: they, and the column vectors
+   * backing any derived views, must stay open until this method returns.
    *
    * @param columns non-empty input columns, all with the same row count
    * @param expressions non-empty JIT-compiled expressions to evaluate in output order
@@ -155,9 +157,10 @@ public class CompiledExpression implements AutoCloseable {
    * @throws ai.rapids.cudf.CudfException if JIT compilation or evaluation fails
    */
   public static Table computeTableJit(ColumnView[] columns, CompiledExpression... expressions) {
+    long[] columnViewHandles = getColumnViewHandles(columns);
     JitExpressionArgs expressionArgs = getJitExpressionArgs(expressions);
-    try (TableView tableView = new TableView(columns)) {
-      return new Table(computeTableJitNative(expressionArgs.nativeHandles, tableView.handle));
+    try {
+      return new Table(computeTableJitOverViews(expressionArgs.nativeHandles, columnViewHandles));
     } finally {
       reachabilityFence(columns);
       reachabilityFence(expressionArgs.expressionRefs);
@@ -234,38 +237,33 @@ public class CompiledExpression implements AutoCloseable {
     return expressions;
   }
 
-  /**
-   * A temporary native {@code cudf::table_view} over borrowed columns. It does not own the
-   * columns; closing it frees only the view.
-   */
-  private static final class TableView implements AutoCloseable {
-    final long handle;
-
-    TableView(ColumnView[] columns) {
-      if (Objects.requireNonNull(columns, "columns").length == 0) {
-        throw new IllegalArgumentException("At least one column is required");
-      }
-
-      long rowCount = Objects.requireNonNull(columns[0], "column 0 is null").getRowCount();
-      long[] viewHandles = new long[columns.length];
-      for (int i = 0; i < columns.length; i++) {
-        ColumnView column = Objects.requireNonNull(columns[i], "column " + i + " is null");
-        viewHandles[i] = column.getNativeView();
-        if (viewHandles[i] == 0) {
-          throw new IllegalStateException("Column " + i + " is closed");
-        }
-        if (column.getRowCount() != rowCount) {
-          throw new IllegalArgumentException("Column " + i + " has " + column.getRowCount() +
-              " rows, but column 0 has " + rowCount);
-        }
-      }
-      handle = createTableView(viewHandles);
+  private static long[] getColumnViewHandles(ColumnView[] columns) {
+    if (Objects.requireNonNull(columns, "columns").length == 0) {
+      throw new IllegalArgumentException("At least one column is required");
     }
 
-    @Override
-    public void close() {
-      deleteTableView(handle);
+    long rowCount = Objects.requireNonNull(columns[0], "column 0 is null").getRowCount();
+    long[] viewHandles = new long[columns.length];
+    for (int i = 0; i < columns.length; i++) {
+      ColumnView column = Objects.requireNonNull(columns[i], "column " + i + " is null");
+      viewHandles[i] = column.getNativeView();
+      if (viewHandles[i] == 0) {
+        throw new IllegalStateException("Column " + i + " is closed");
+      }
+      if (column.getRowCount() != rowCount) {
+        throw new IllegalArgumentException("Column " + i + " has " + column.getRowCount() +
+            " rows, but column 0 has " + rowCount);
+      }
     }
+    return viewHandles;
+  }
+
+  private long getOpenNativeHandle() {
+    long handle = cleaner.nativeHandle;
+    if (handle == 0) {
+      throw new IllegalStateException("Expression is closed");
+    }
+    return handle;
   }
 
   static void reachabilityFence(Object object) {
@@ -299,7 +297,8 @@ public class CompiledExpression implements AutoCloseable {
   private static native long compileJit(byte[] serializedExpression);
   private static native long computeColumn(long astHandle, long tableHandle);
   private static native long[] computeTableJitNative(long[] astHandles, long tableHandle);
-  private static native long createTableView(long[] columnViewHandles);
-  private static native void deleteTableView(long tableViewHandle);
+  private static native long computeColumnOverViews(long astHandle, long[] columnViewHandles);
+  private static native long[] computeTableJitOverViews(
+      long[] astHandles, long[] columnViewHandles);
   private static native void destroy(long handle);
 }

@@ -278,7 +278,9 @@ index : bool, default None
     be included as columns in the file output.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
-    Columns are partitioned in the order they are given
+    Columns are partitioned in the order they are given.
+    For remote filesystems, partition files are built in host memory and
+    uploaded concurrently.
 partition_file_name : str, optional, default None
     File name to use for partitioned datasets. Different partitions
     will be written to different directories, but all files will
@@ -1720,6 +1722,25 @@ def _is_local_filesystem(fs):
     return isinstance(fs, LocalFileSystem)
 
 
+def _is_object_store(fs):
+    # Object stores have no real directories, so `mkdirs` is a wasted request
+    protocols = (fs.protocol,) if isinstance(fs.protocol, str) else fs.protocol
+    return not {
+        "s3",
+        "s3a",
+        "gs",
+        "gcs",
+        "abfs",
+        "abfss",
+        "az",
+        "oci",
+        "ocilake",
+        "oss",
+        "tos",
+        "tosfs",
+    }.isdisjoint(protocols)
+
+
 def _validate_filesystem(filesystem, storage_options=None):
     """Validate a user-provided ``filesystem`` object.
 
@@ -2103,8 +2124,10 @@ def _apply_filter_bool_eq(val, col_stats):
 
 
 def _apply_filter_not_eq(val, col_stats):
-    return ("minimum" in col_stats and val < col_stats["minimum"]) or (
-        "maximum" in col_stats and val > col_stats["maximum"]
+    col_min = col_stats.get("minimum")
+    col_max = col_stats.get("maximum")
+    return (col_min is not None and val < col_min) or (
+        col_max is not None and val > col_max
     )
 
 

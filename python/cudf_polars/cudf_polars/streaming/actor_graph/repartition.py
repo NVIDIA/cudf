@@ -28,6 +28,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     empty_table_chunk,
     recv_metadata,
     send_metadata,
+    shutdown_channels_on_error,
 )
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import _concat
@@ -36,6 +37,7 @@ if TYPE_CHECKING:
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
+    from rapidsmpf.streaming.core.message import Message
 
     from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
@@ -139,7 +141,7 @@ async def concatenate_node(
         )
 
         chunks: list[TableChunk]
-        msg: TableChunk | None
+        msg: Message[TableChunk] | None
         if need_global_repartition:
             # Global repartitioning via AllGather to single duplicated chunk.
 
@@ -154,18 +156,21 @@ async def concatenate_node(
 
             stream = ir_context.get_cuda_stream()
             seq_num = 0
-            allgather = AllGatherManager(context, comm, collective_id)
-            with allgather.inserting() as inserter:
-                while (msg := await ch_in.recv(context)) is not None:
-                    await inserter.insert(
-                        seq_num, TableChunk.from_message(msg, br=context.br())
-                    )
-                    seq_num += 1
+            async with (
+                AllGatherManager(context, comm, collective_id) as allgather,
+                shutdown_channels_on_error(context, ch_in, ch_out),
+            ):
+                with allgather.inserting() as inserter:
+                    while (msg := await ch_in.recv(context)) is not None:
+                        await inserter.insert(
+                            seq_num, TableChunk.from_message(msg, br=context.br())
+                        )
+                        seq_num += 1
 
-            # Extract concatenated result
-            result_table = await allgather.extract_concatenated(
-                stream, ir_context=ir_context
-            )
+                # Extract concatenated result
+                result_table = await allgather.extract_concatenated(
+                    stream, ir_context=ir_context
+                )
 
             # If no chunks were gathered, result_table has 0 columns.
             # We need to create an empty table with the correct schema.
@@ -205,11 +210,12 @@ async def concatenate_node(
                     chunks.append(TableChunk.from_message(msg, br=context.br()))
 
                 if chunks:
+                    merged_chunk: TableChunk
                     if len(chunks) == 1:
-                        (output_chunk,) = chunks
+                        (merged_chunk,) = chunks
                         del chunks
                     else:
-                        chunks, extra = await make_table_chunks_available_or_wait(
+                        available, extra = await make_table_chunks_available_or_wait(
                             context,
                             chunks,
                             reserve_extra=sum(
@@ -218,7 +224,8 @@ async def concatenate_node(
                             net_memory_delta=0,
                         )
                         with opaque_memory_usage(extra):
-                            df = _concat(
+                            df = await ir_context.to_thread(
+                                _concat,
                                 *(
                                     DataFrame.from_table(
                                         chunk.table_view(),
@@ -226,19 +233,19 @@ async def concatenate_node(
                                         list(ir.schema.values()),
                                         chunk.stream,
                                     )
-                                    for chunk in chunks
+                                    for chunk in available
                                 ),
                                 context=ir_context,
                             )
-                            output_chunk = TableChunk.from_pylibcudf_table(
+                            merged_chunk = TableChunk.from_pylibcudf_table(
                                 df.table,
                                 df.stream,
                                 exclusive_view=True,
                                 br=context.br(),
                             )
-                            del df, chunks
+                            del df, chunks, available
                     await send_chunk(
-                        context, ch_out, output_chunk, seq_num, tracer=tracer
+                        context, ch_out, merged_chunk, seq_num, tracer=tracer
                     )
                     seq_num += 1
 

@@ -9,9 +9,11 @@ import dataclasses
 import functools
 import io
 import math
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import polars as pl
+from polars.io.plugins import IOSourceScanFunction
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import ChannelMetadata
@@ -366,32 +368,26 @@ def _(
 
 def _find_rank_aware_source(scan_fn: Callable[..., Any]) -> RankAwareSource | None:
     """
-    Return the :class:`RankAwareSource` captured by a registered IO source function.
+    Return the :class:`RankAwareSource` registered by a Polars IO source function.
 
     Parameters
     ----------
     scan_fn
         Python scan function exported by Polars for a ``PythonScan`` node. For
         sources created with :func:`polars.io.plugins.register_io_source`, this
-        is the wrapper function that captures the original user-provided source.
+        satisfies :class:`polars.io.plugins.IOSourceScanFunction` and exposes
+        the user-provided source as ``io_source``.
 
     Returns
     -------
-    The captured `RankAwareSource`, or ``None`` if the IO source function does not
-    capture one directly (a plain or wrapped source, treated as rank-unaware).
-
-    Notes
-    -----
-    This reaches into Polars' ``register_io_source`` closure layout (the captured
-    source object). It is the only available hook today. When Polars exposes a
-    supported way to thread state into a source this should move to it. See
-    https://github.com/NVIDIA/cudf/issues/22917.
+    The registered `RankAwareSource`, or ``None`` if the scan function is not a
+    registered IO source or does not hold one directly (a plain or wrapped
+    source, treated as rank-unaware).
     """
-    for cell in getattr(scan_fn, "__closure__", ()):
-        source = cell.cell_contents
-        if isinstance(source, RankAwareSource):
-            return source
-    return None
+    if not isinstance(scan_fn, IOSourceScanFunction):
+        return None
+    source = scan_fn.io_source
+    return source if isinstance(source, RankAwareSource) else None
 
 
 async def _process_and_send_chunk(
@@ -915,7 +911,7 @@ async def callback_sink_actor(
         )
 
         # Ordered callbacks and the default mode process all chunks on rank 0.
-        exchange = (
+        async with (
             SparseAlltoall(
                 context,
                 comm,
@@ -924,10 +920,8 @@ async def callback_sink_actor(
                 dsts=(0,) if comm.rank != 0 else (),
             )
             if comm.nranks > 1 and not parallel
-            else None
-        )
-
-        try:
+            else nullcontext()
+        ) as exchange:
             while (msg := await ch_in.recv(context)) is not None:
                 if (metadata.duplicated and comm.rank != 0) or (
                     consumer is not None and consumer.stopped
@@ -946,17 +940,19 @@ async def callback_sink_actor(
                     )
                     assert exchange is not None
                     exchange.insert(0, chunk.into_packed_data(extra))
-        finally:
+
             if exchange is not None:
-                await exchange.insert_finished(context)
+                await exchange.insert_finished()
+                if consumer is not None:
+                    for src in range(1, comm.nranks):
+                        for packed in exchange.extract(src):
+                            if not consumer.stopped:
+                                chunk = TableChunk.from_packed_data(
+                                    packed, context.br()
+                                )
+                                await consumer.consume(chunk)
 
         if consumer is not None:
-            if exchange is not None:
-                for src in range(1, comm.nranks):
-                    for packed in exchange.extract(src):
-                        if not consumer.stopped:
-                            chunk = TableChunk.from_packed_data(packed, context.br())
-                            await consumer.consume(chunk)
             await consumer.finish()
 
         empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())

@@ -16,6 +16,7 @@ from rapidsmpf.memory.buffer_resource cimport BufferResource
 from rapidsmpf.memory.memory_reservation cimport (MemoryReservation,
                                                   cpp_MemoryReservation)
 from rapidsmpf.memory.packed_data cimport PackedData
+from rapidsmpf.memory.reservation_events cimport ReservationContext
 # Need the header include for inline C++ code
 from rapidsmpf.owning_wrapper cimport cpp_OwningWrapper  # no-cython-lint
 from rapidsmpf.streaming.chunks.utils cimport py_deleter
@@ -395,7 +396,11 @@ cdef class TableChunk:
         return TableChunk.from_handle(move(ret), self._br)
 
     async def make_available_or_wait(
-        self, Context ctx not None, *, int64_t net_memory_delta
+        self,
+        Context ctx not None,
+        *,
+        int64_t net_memory_delta,
+        ReservationContext reservation_context=None,
     ):
         """
         Move this table chunk into a new one with its data made available.
@@ -412,6 +417,8 @@ cdef class TableChunk:
         net_memory_delta
             Estimated change in memory usage after the reservation is granted and
             all work using the returned table chunk has completed.
+        reservation_context
+            Opaque telemetry context attached to the memory reservation request.
 
         Returns
         -------
@@ -431,12 +438,19 @@ cdef class TableChunk:
         """
         return self.make_available(
             await reserve_memory(
-                ctx, self.make_available_cost(), net_memory_delta=net_memory_delta
+                ctx,
+                self.make_available_cost(),
+                net_memory_delta=net_memory_delta,
+                reservation_context=reservation_context,
             )
         )
 
     def make_available_and_spill(
-        self, BufferResource br not None, *, allow_overbooking
+        self,
+        BufferResource br not None,
+        *,
+        allow_overbooking,
+        ReservationContext reservation_context=None,
     ):
         """
         Make this table chunk available on device, spilling other data if necessary.
@@ -452,6 +466,8 @@ cdef class TableChunk:
         allow_overbooking
             Whether the memory reservation may temporarily exceed the current
             allocation limit.
+        reservation_context
+            Opaque telemetry context attached to the memory reservation request.
 
         Returns
         -------
@@ -475,7 +491,8 @@ cdef class TableChunk:
 
         cdef MemoryReservation res = br.reserve_device_memory_and_spill(
             self.make_available_cost(),
-            allow_overbooking=allow_overbooking
+            allow_overbooking=allow_overbooking,
+            reservation_context=reservation_context,
         )
         return self.make_available(res)
 
@@ -500,6 +517,29 @@ cdef class TableChunk:
         with nogil:
             ret = deref(handle).table_view()
         return Table.from_table_view_of_arbitrary(ret, owner=self, stream=self.stream)
+
+    def release(self):
+        """
+        Release the table chunk and the data it owns.
+
+        Device memory the chunk owns is freed. Data the chunk shares with other
+        owners, such as a pylibcudf Table that is still referenced, stays alive.
+
+        Raises
+        ------
+        ValueError
+            If the table chunk has already been released.
+
+        Warnings
+        --------
+        The table chunk and any table returned by :meth:`table_view` must not be
+        used after this call. Methods of a released table chunk raise
+        ``ValueError``, but a table returned by :meth:`table_view` before the
+        release refers to freed memory.
+        """
+        cdef unique_ptr[cpp_TableChunk] handle = self.release_handle()
+        with nogil:
+            handle.reset()
 
     def is_spillable(self):
         """
@@ -541,6 +581,7 @@ cdef class TableChunk:
         """
         cdef unique_ptr[cpp_TableChunk] ret
         cdef cpp_MemoryReservation* res = reservation._handle.get()
+        self.handle_ptr()  # Raises if the chunk has been released.
         with nogil:
             ret = cpp_table_copy(self._handle, res)
         return TableChunk.from_handle(move(ret), self._br)
@@ -605,7 +646,7 @@ cdef class TableChunk:
         -------
         Tuple of shape ``(num_rows, num_columns)```.
         """
-        return deref(self._handle).shape()
+        return deref(self.handle_ptr()).shape()
 
 
 async def make_table_chunks_available_or_wait(
@@ -615,6 +656,7 @@ async def make_table_chunks_available_or_wait(
     size_t reserve_extra,
     int64_t net_memory_delta,
     allow_overbooking=None,
+    ReservationContext reservation_context=None,
 ):
     """
     Make one or more table chunks available, waiting on a memory reservation if needed.
@@ -649,6 +691,8 @@ async def make_table_chunks_available_or_wait(
             is possible.
           - If ``None``, the behavior is determined by the configuration option
             ``"allow_overbooking_by_default"``, which is read via ``ctx.options()``.
+    reservation_context
+        Opaque telemetry context attached to the memory reservation request.
 
     Returns
     -------
@@ -681,6 +725,7 @@ async def make_table_chunks_available_or_wait(
         net_memory_delta=net_memory_delta,
         mem_type=MemoryType.DEVICE,
         allow_overbooking=allow_overbooking,
+        reservation_context=reservation_context,
     )
     available_chunks = [chunk.make_available(res) for chunk in chunks]
     if isinstance(input_chunks, TableChunk):

@@ -138,9 +138,9 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                       cuda::counting_iterator<size_type>{input.size()},
                       gather_map.begin<size_type>(),
                       cuda::proclaim_return_type<size_type>(
-                        [following, null_index, row_offset] __device__(size_type i) {
+                        [preceding, following, null_index, row_offset] __device__(size_type i) {
                           return rolling::lead_lag_source_index<aggregation::LEAD>(
-                            i, following[i], row_offset, null_index);
+                            i, preceding[i], following[i], row_offset, null_index);
                         }));
   } else {
     thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
@@ -148,9 +148,9 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
                       cuda::counting_iterator<size_type>{input.size()},
                       gather_map.begin<size_type>(),
                       cuda::proclaim_return_type<size_type>(
-                        [preceding, null_index, row_offset] __device__(size_type i) {
+                        [preceding, following, null_index, row_offset] __device__(size_type i) {
                           return rolling::lead_lag_source_index<aggregation::LAG>(
-                            i, preceding[i], row_offset, null_index);
+                            i, preceding[i], following[i], row_offset, null_index);
                         }));
   }
 

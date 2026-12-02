@@ -243,35 +243,44 @@ template <direction Direction, typename Grouping>
 /**
  * @brief Compute the source row for a LEAD/LAG aggregation, given an absolute window.
  *
- * For a half-open window `[start, end)` around `current`, LEAD reads row `current + row_offset`
- * provided it is `< end`, and LAG reads row `current - row_offset` provided it is `>= start`.
- * Otherwise `null_index` is returned. Only the window bound in the direction of travel is needed,
- * so the caller passes `end` for LEAD and `start` for LAG.
+ * LEAD reads row `current + row_offset` and LAG reads row `current - row_offset`, provided that
+ * row lies in the half-open window `[start, end)`. Otherwise `null_index` is returned. The window
+ * need not contain `current` (e.g. fixed windows with negative extents), and may be empty
+ * (`start >= end`, including reversed windows whether or not `end` has been normalized), in which
+ * case `null_index` is always returned.
  *
- * The comparison is deliberately written as `row_offset > end - current - 1` (resp.
- * `row_offset > current - start`) rather than `current + row_offset >= end`: given
- * `0 <= start <= current < end <= INT32_MAX` both sides stay within `size_type` for every
- * `row_offset` in `[0, INT32_MAX]`, and `current + row_offset` is only evaluated once it is known
- * to be less than `end`.
+ * The comparison in the direction of travel is deliberately written as
+ * `row_offset > end - current - 1` (resp. `row_offset > current - start`) rather than
+ * `current + row_offset >= end`: given `0 <= current, start, end <= INT32_MAX` both sides stay
+ * within `size_type` for every `row_offset` in `[0, INT32_MAX]`, and `current + row_offset` is
+ * only evaluated once it is known to be less than `end`.
  *
  * @tparam Kind `aggregation::LEAD` or `aggregation::LAG`.
  * @param current The current row index.
- * @param bound For LEAD, the exclusive end of the window; for LAG, the inclusive start of the
- * window (absolute row indices).
+ * @param start The inclusive start of the window (absolute row index).
+ * @param end The exclusive end of the window (absolute row index).
  * @param row_offset Non-negative LEAD/LAG offset (as normalized by `lead_lag_aggregation`).
  * @param null_index Value to return if the source row lies outside the window.
  * @return The absolute index of the source row, or `null_index`.
  */
 template <aggregation::Kind Kind>
 [[nodiscard]] __device__ constexpr inline size_type lead_lag_source_index(
-  size_type current, size_type bound, size_type row_offset, size_type null_index) noexcept
+  size_type current,
+  size_type start,
+  size_type end,
+  size_type row_offset,
+  size_type null_index) noexcept
 {
   static_assert(Kind == aggregation::LEAD || Kind == aggregation::LAG,
                 "Only valid for LEAD or LAG aggregations");
   if constexpr (Kind == aggregation::LEAD) {
-    return row_offset > bound - current - 1 ? null_index : current + row_offset;
+    if (row_offset > end - current - 1) { return null_index; }
+    auto const source = current + row_offset;
+    return source < start ? null_index : source;
   } else {
-    return row_offset > current - bound ? null_index : current - row_offset;
+    if (row_offset > current - start) { return null_index; }
+    auto const source = current - row_offset;
+    return source >= end ? null_index : source;
   }
 }
 }  // namespace detail::rolling

@@ -1727,4 +1727,76 @@ TEST_F(RollingWindowCountTest, CurrentRowAggregationsRequireOneWindowPerRow)
     cudf::logic_error);
 }
 
+// LEAD/LAG read the source row only if it lies in [start, end), which also need not contain the
+// current row. Empty (including reversed) windows always produce null.
+class RollingCurrentRowWindowBoundsTest : public cudf::test::BaseFixture {};
+
+TEST_F(RollingCurrentRowWindowBoundsTest, ReversedFixedWindows)
+{
+  using cudf::test::iterators::all_nulls;
+  // preceding = following = -1: row i has window [i + 2, i), which is empty.
+  cudf::test::fixed_width_column_wrapper<int32_t> const ints{10, 20, 30};
+  cudf::test::strings_column_wrapper const strings{"a", "b", "c"};
+  auto const lead = cudf::make_lead_aggregation<cudf::rolling_aggregation>(1);
+  auto const lag  = cudf::make_lag_aggregation<cudf::rolling_aggregation>(1);
+
+  for (auto const* agg : {lead.get(), lag.get()}) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      *cudf::rolling_window(ints, -1, -1, 0, *agg),
+      cudf::test::fixed_width_column_wrapper<int32_t>({0, 0, 0}, all_nulls()));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+      *cudf::rolling_window(strings, -1, -1, 0, *agg),
+      cudf::test::strings_column_wrapper({"", "", ""}, all_nulls()));
+  }
+}
+
+TEST_F(RollingCurrentRowWindowBoundsTest, SourceOutsideWindow)
+{
+  using cudf::test::iterators::nulls_at;
+  // Windows: [2, 4), [3, 2), [0, 4), [0, 2)
+  //  LEAD(1) sources: 1 (< start), 2 (empty window), 3, 4 (>= end)
+  //  LAG(1) sources: -1 (< start), 0 (empty window), 1, 2 (>= end)
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{2, 3, 0, 0};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{4, 2, 4, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> const ints{10, 20, 30, 40};
+  cudf::test::strings_column_wrapper const strings{"a", "b", "c", "d"};
+  auto const lead = cudf::make_lead_aggregation<cudf::rolling_aggregation>(1);
+  auto const lag  = cudf::make_lag_aggregation<cudf::rolling_aggregation>(1);
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(ints, preceding, following, 0, *lead),
+    cudf::test::fixed_width_column_wrapper<int32_t>({0, 0, 40, 0}, nulls_at({0, 1, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(ints, preceding, following, 0, *lag),
+    cudf::test::fixed_width_column_wrapper<int32_t>({0, 0, 20, 0}, nulls_at({0, 1, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    *cudf::rolling_window(strings, preceding, following, 0, *lead),
+    cudf::test::strings_column_wrapper({"", "", "d", ""}, nulls_at({0, 1, 3})));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    *cudf::rolling_window(strings, preceding, following, 0, *lag),
+    cudf::test::strings_column_wrapper({"", "", "b", ""}, nulls_at({0, 1, 3})));
+}
+
+// ROW_NUMBER is the position of the current row in its window, and null if the window does not
+// contain the current row.
+TEST_F(RollingCurrentRowWindowBoundsTest, RowNumberRequiresCurrentRowInWindow)
+{
+  using cudf::test::iterators::all_nulls;
+  using cudf::test::iterators::nulls_at;
+  cudf::test::fixed_width_column_wrapper<int32_t> const input{10, 20, 30, 40};
+  auto const row_number = cudf::make_row_number_aggregation<cudf::rolling_aggregation>();
+
+  // Windows: [2, 4) (after current), [3, 2) (reversed), [0, 4), [0, 2) (before current)
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{2, 3, 0, 0};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{4, 2, 4, 2};
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(input, preceding, following, 0, *row_number),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 3, 0}, nulls_at({0, 1, 3})));
+
+  // preceding = following = -1: row i has window [i + 2, i), which is empty.
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::rolling_window(input, -1, -1, 0, *row_number),
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 0, 0, 0}, all_nulls()));
+}
+
 CUDF_TEST_PROGRAM_MAIN()

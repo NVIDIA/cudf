@@ -491,8 +491,13 @@ struct DeviceRollingRowNumber {
                              size_type end_index,
                              size_type current_index)
   {
-    bool output_is_valid                      = end_index - start_index >= min_periods;
-    output.element<OutputType>(current_index) = current_index - start_index + 1;
+    // The row number is the (1-based) position of the current row in its window, so is null if
+    // the window does not contain the current row (including empty windows).
+    bool const output_is_valid = start_index <= current_index && current_index < end_index &&
+                                 end_index - start_index >= min_periods;
+    if (output_is_valid) {
+      output.element<OutputType>(current_index) = current_index - start_index + 1;
+    }
 
     return output_is_valid;
   }
@@ -556,14 +561,14 @@ struct DeviceRollingLead {
                              bool has_nulls,
                              column_device_view const& default_outputs,
                              mutable_column_device_view& output,
-                             size_type,
+                             size_type start_index,
                              size_type end_index,
                              size_type current_index)
   {
     // Sentinel local to this operator (never escapes), any value outside [0, input.size()).
     auto constexpr null_index = size_type{-1};
     auto const index          = rolling::lead_lag_source_index<aggregation::LEAD>(
-      current_index, end_index, row_offset, null_index);
+      current_index, start_index, end_index, row_offset, null_index);
 
     // Source row is outside the window. Use default value, if available.
     if (index == null_index) {
@@ -620,13 +625,13 @@ struct DeviceRollingLag {
                              column_device_view const& default_outputs,
                              mutable_column_device_view& output,
                              size_type start_index,
-                             size_type,
+                             size_type end_index,
                              size_type current_index)
   {
     // Sentinel local to this operator (never escapes), any value outside [0, input.size()).
     auto constexpr null_index = size_type{-1};
     auto const index          = rolling::lead_lag_source_index<aggregation::LAG>(
-      current_index, start_index, row_offset, null_index);
+      current_index, start_index, end_index, row_offset, null_index);
 
     // Source row is outside the window. Use default value, if available.
     if (index == null_index) {

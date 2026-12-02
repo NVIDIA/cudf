@@ -25,7 +25,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     concat_batch,
     empty_table_chunk,
 )
-from cudf_polars.utils.cuda_stream import get_joined_cuda_stream
+from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -517,12 +517,12 @@ async def compute_sort_boundaries(
             exclusive_view=True,
             br=context.br(),
         )
-        allgather = AllGatherManager(context, comm, allgather_id)
-        with allgather.inserting() as inserter:
-            await inserter.insert(comm.rank, chunk)
-        concat_table = await allgather.extract_concatenated(
-            stream, ordered=True, ir_context=ir_context
-        )
+        async with AllGatherManager(context, comm, allgather_id) as allgather:
+            with allgather.inserting() as inserter:
+                await inserter.insert(comm.rank, chunk)
+            concat_table = await allgather.extract_concatenated(
+                stream, ordered=True, ir_context=ir_context
+            )
         return get_final_sort_boundaries(
             DataFrame.from_table(
                 concat_table,
@@ -577,17 +577,19 @@ async def insert_chunk_with_sort_splits(
     )
     tbl = available_chunk.table_view()
     sort_cols_tbl = plc.Table([tbl.columns()[i] for i in by_indices])
-    stream = get_joined_cuda_stream(
+    with stream_ordered_after(
         ir_context.get_cuda_stream,
         upstreams=(available_chunk.stream, sort_boundaries_df.stream),
-    )
-    splits = find_sort_splits(
-        sort_cols_tbl,
-        sort_boundaries_df.table,
-        seq_num,
-        list(ir.order),
-        list(ir.null_order),
-        stream=stream,
-        chunk_relative=True,
-    )
+    ) as stream:
+        splits = await ir_context.to_thread(
+            find_sort_splits,
+            sort_cols_tbl,
+            sort_boundaries_df.table,
+            seq_num,
+            list(ir.order),
+            list(ir.null_order),
+            stream=stream,
+            chunk_relative=True,
+        )
     await inserter.insert_split(available_chunk, splits)
+    del tbl, sort_cols_tbl, available_chunk

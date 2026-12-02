@@ -9,9 +9,11 @@ import dataclasses
 import functools
 import io
 import math
+from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import polars as pl
+from polars.io.plugins import IOSourceScanFunction
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import ChannelMetadata
@@ -366,32 +368,26 @@ def _(
 
 def _find_rank_aware_source(scan_fn: Callable[..., Any]) -> RankAwareSource | None:
     """
-    Return the :class:`RankAwareSource` captured by a registered IO source function.
+    Return the :class:`RankAwareSource` registered by a Polars IO source function.
 
     Parameters
     ----------
     scan_fn
         Python scan function exported by Polars for a ``PythonScan`` node. For
         sources created with :func:`polars.io.plugins.register_io_source`, this
-        is the wrapper function that captures the original user-provided source.
+        satisfies :class:`polars.io.plugins.IOSourceScanFunction` and exposes
+        the user-provided source as ``io_source``.
 
     Returns
     -------
-    The captured `RankAwareSource`, or ``None`` if the IO source function does not
-    capture one directly (a plain or wrapped source, treated as rank-unaware).
-
-    Notes
-    -----
-    This reaches into Polars' ``register_io_source`` closure layout (the captured
-    source object). It is the only available hook today. When Polars exposes a
-    supported way to thread state into a source this should move to it. See
-    https://github.com/NVIDIA/cudf/issues/22917.
+    The registered `RankAwareSource`, or ``None`` if the scan function is not a
+    registered IO source or does not hold one directly (a plain or wrapped
+    source, treated as rank-unaware).
     """
-    for cell in getattr(scan_fn, "__closure__", ()):
-        source = cell.cell_contents
-        if isinstance(source, RankAwareSource):
-            return source
-    return None
+    if not isinstance(scan_fn, IOSourceScanFunction):
+        return None
+    source = scan_fn.io_source
+    return source if isinstance(source, RankAwareSource) else None
 
 
 async def _process_and_send_chunk(
@@ -434,6 +430,7 @@ async def _process_and_send_chunk(
     chunk_out = TableChunk.from_pylibcudf_table(
         df.table, df.stream, exclusive_view=True, br=context.br()
     )
+    del df
     await send_chunk(context, ch_out, chunk_out, seq_num, tracer=tracer)
 
 
@@ -609,12 +606,13 @@ async def read_chunk(
             ),
         )
 
-    reservation = await reserve_memory(
-        context,
-        size=reservation_bytes,
-        net_memory_delta=estimated_chunk_bytes,
-    )
-    with opaque_memory_usage(reservation):
+    with opaque_memory_usage(
+        await reserve_memory(
+            context,
+            size=reservation_bytes,
+            net_memory_delta=estimated_chunk_bytes,
+        )
+    ):
         df = await ir_context.to_thread(
             task.do_evaluate,
             *task._non_child_args,
@@ -626,6 +624,7 @@ async def read_chunk(
             exclusive_view=True,
             br=context.br(),
         )
+        del df
 
     await send_chunk(context, ch_out, chunk, seq_num, tracer=tracer)
 
@@ -912,7 +911,7 @@ async def callback_sink_actor(
         )
 
         # Ordered callbacks and the default mode process all chunks on rank 0.
-        exchange = (
+        async with (
             SparseAlltoall(
                 context,
                 comm,
@@ -921,14 +920,13 @@ async def callback_sink_actor(
                 dsts=(0,) if comm.rank != 0 else (),
             )
             if comm.nranks > 1 and not parallel
-            else None
-        )
-
-        try:
+            else nullcontext()
+        ) as exchange:
             while (msg := await ch_in.recv(context)) is not None:
-                if metadata.duplicated and comm.rank != 0:
-                    continue
-                if consumer is not None and consumer.stopped:
+                if (metadata.duplicated and comm.rank != 0) or (
+                    consumer is not None and consumer.stopped
+                ):
+                    del msg
                     continue
                 chunk = TableChunk.from_message(msg, br=context.br())
                 if consumer is not None:
@@ -942,17 +940,19 @@ async def callback_sink_actor(
                     )
                     assert exchange is not None
                     exchange.insert(0, chunk.into_packed_data(extra))
-        finally:
+
             if exchange is not None:
-                await exchange.insert_finished(context)
+                await exchange.insert_finished()
+                if consumer is not None:
+                    for src in range(1, comm.nranks):
+                        for packed in exchange.extract(src):
+                            if not consumer.stopped:
+                                chunk = TableChunk.from_packed_data(
+                                    packed, context.br()
+                                )
+                                await consumer.consume(chunk)
 
         if consumer is not None:
-            if exchange is not None:
-                for src in range(1, comm.nranks):
-                    for packed in exchange.extract(src):
-                        if not consumer.stopped:
-                            chunk = TableChunk.from_packed_data(packed, context.br())
-                            await consumer.consume(chunk)
             await consumer.finish()
 
         empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
@@ -1085,6 +1085,7 @@ async def sink_node(
                         df,
                         context=ir_context,
                     )
+                    del chunk, df
                     i += 1
             else:
                 # Write chunks to a single file
@@ -1109,6 +1110,7 @@ async def sink_node(
                         writer_state=writer_state,
                         df=df,
                     )
+                    del chunk, df
 
                 # Finalize the writer after all chunks are processed
                 if writer_state and ir.sink.kind == "Parquet":

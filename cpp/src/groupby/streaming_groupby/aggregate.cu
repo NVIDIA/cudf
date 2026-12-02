@@ -75,8 +75,8 @@ void streaming_groupby::impl::do_aggregate(table_view const& data, cuda::stream_
     update_partial_budget(batch_size);
     auto const batch_keys = data.select(_key_indices);
     update_nullable_state(batch_keys);
-    if (!_key_set) { create_key_set(key_set_capacity(batch_size), stream); }
     _insert_done.wait(stream);
+    reserve_key_set(batch_size, stream);
     insertion_started    = true;
     auto const group_ids = probe_and_insert(batch_keys, stream);
     _insert_done.record(stream);

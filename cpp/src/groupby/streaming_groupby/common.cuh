@@ -355,13 +355,21 @@ struct streaming_groupby::impl : aggregate_state {
   void initialize(table_view const& data, cuda::stream_ref stream);
   [[nodiscard]] std::size_t full_key_set_capacity() const;
   [[nodiscard]] std::size_t key_set_capacity(size_type batch_size) const;
+  /// Creates a hash set of `capacity` slots that holds the stored keys.
   void create_key_set(std::size_t capacity, cuda::stream_ref stream);
-  /// Replaces the hash set with one of full capacity that holds the stored keys.
-  void rebuild_key_set(cuda::stream_ref stream);
+  /// Makes the hash set able to take `num_rows` more rows. Earlier insertions must precede
+  /// `stream`. A failure leaves the object usable.
+  void reserve_key_set(size_type num_rows, cuda::stream_ref stream);
   void ensure_aggregate_capacity(size_type required,
                                  cuda::stream_ref stream,
                                  cudf::memory_resources mr);
   void update_nullable_state(table_view const& batch_keys);
+  // Nested hashes include structural validity when null checking is enabled. Keep it enabled
+  // from the first batch so later nulls cannot change the hashes of already stored valid keys.
+  [[nodiscard]] cudf::nullate::DYNAMIC hash_nullate() const
+  {
+    return cudf::nullate::DYNAMIC{_has_nested_keys || _has_nullable_keys};
+  }
 
   /*
    * Inserts the batch keys and returns each row's dense group ID, or the no-slot sentinel for

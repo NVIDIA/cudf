@@ -433,11 +433,10 @@ struct streaming_aggregation_request {
  * combinations across the lifetime of this object. The hash set and companion key-index
  * storage never exceed the capacities determined by this bound: they are sized from the first
  * batch and rebuilt once at those capacities when the stored keys and a later batch no longer
- * fit. Aggregate capacity grows
- * with observed groups and may hold multiple partials per group, with the number of
- * partials bounded based on batch size. Stored distinct keys grow with the number of
- * distinct keys actually seen, so incremental key storage is O(`distinct_keys()` × key_size)
- * and does not scale with cumulative input rows.
+ * fit. Aggregate capacity grows with observed groups and may hold multiple partials per group, with
+ * the number of partials bounded based on batch size. Stored distinct keys grow with the number of
+ * distinct keys actually seen, so incremental key storage is O(`distinct_keys()` × key_size) and
+ * does not scale with cumulative input rows.
  *
  * Cumulative input rows are not bounded — only cumulative distinct keys.  A single
  * batch may also not exceed `max_distinct_keys` rows; this is an implementation

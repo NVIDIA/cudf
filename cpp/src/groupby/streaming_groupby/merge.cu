@@ -68,8 +68,8 @@ void streaming_groupby::impl::do_merge(impl const& other, cuda::stream_ref strea
     auto other_keys           = other.gather_distinct_keys(stream, mr);
     auto const other_key_view = other_keys->view();
     update_nullable_state(other_key_view);
-    if (!_key_set) { create_key_set(key_set_capacity(other_key_view.num_rows()), stream); }
     _insert_done.wait(stream);
+    reserve_key_set(other_key_view.num_rows(), stream);
     insertion_started    = true;
     auto const group_ids = probe_and_insert(other_key_view, stream);
     _insert_done.record(stream);

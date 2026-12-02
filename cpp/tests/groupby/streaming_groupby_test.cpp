@@ -838,14 +838,30 @@ TEST_F(StreamingGroupbyTest, NewKeysInLaterBatches)
   for (auto const& key_column :
        {cudf::column_view{nullable_keys}, cudf::column_view{nested_keys}}) {
     SCOPED_TRACE(key_column.type().id() == cudf::type_id::STRUCT ? "nested keys" : "nullable keys");
-    auto const batches = cudf::split(cudf::table_view{{key_column, values}}, {1'000, 101'000});
-    auto mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+    auto const batches  = cudf::split(cudf::table_view{{key_column, values}}, {1'000, 101'000});
+    auto fail_full_size = false;
+    rmm::mr::cuda_memory_resource upstream;
+    rmm::mr::callback_memory_resource failing_mr{
+      [&](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) -> void* {
+        if (fail_full_size && bytes == static_cast<std::size_t>(full_key_set_bytes)) {
+          fail_full_size = false;
+          throw rmm::bad_alloc{"Injected hash set allocation failure"};
+        }
+        return upstream.allocate(stream, bytes, alignment);
+      },
+      [&](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) {
+        upstream.deallocate(stream, ptr, bytes, alignment);
+      }};
+    auto mr = rmm::mr::statistics_resource_adaptor(rmm::device_async_resource_ref{failing_mr});
     cudf::groupby::streaming_groupby large_bound_agg(
       KEY_COL, reqs, max_distinct_keys, cudf::null_policy::INCLUDE, mr);
     auto const is_full_size = [&] { return mr.get_bytes_counter().value >= full_key_set_bytes; };
     large_bound_agg.aggregate(batches[0]);
     large_bound_agg.aggregate(batches[1]);
     EXPECT_FALSE(is_full_size());
+    // A failed allocation of the full-size set must leave the object able to take the batch again.
+    fail_full_size = true;
+    EXPECT_THROW(large_bound_agg.aggregate(batches[2]), rmm::bad_alloc);
     large_bound_agg.aggregate(batches[2]);
     EXPECT_TRUE(is_full_size());
 

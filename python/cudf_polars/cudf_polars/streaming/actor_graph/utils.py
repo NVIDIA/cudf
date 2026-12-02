@@ -47,6 +47,7 @@ from cudf_polars.streaming.actor_graph.tracing import (
 )
 from cudf_polars.streaming.utils import _concat
 from cudf_polars.utils.config import RankLocalCPUComputeMode
+from cudf_polars.utils.cuda_stream import stream_ordered_after
 from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
@@ -62,6 +63,7 @@ if TYPE_CHECKING:
     import cudf_polars_quent as _quent
 
     from cudf_streaming import CardinalityEstimator
+    from pylibcudf.span import Span
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
@@ -449,6 +451,67 @@ async def run_with_reservation[**P, T](
         return await ir_context.to_thread(func, *args, **kwargs)
 
 
+def _column_buffer_tokens(column: plc.Column) -> Iterator[int]:
+    for buffer in (column.data(), column.null_mask()):
+        # Even a zero-byte span can keep the entire input chunk alive.
+        if buffer is not None:
+            yield _buffer_token(buffer)
+    for child in column.children():
+        yield from _column_buffer_tokens(child)
+
+
+def _buffer_token(buffer: Span) -> int:
+    # Column views and reused masks keep the same span. A byte view retains
+    # its parent span, so follow that link through additional views. The
+    # live columns keep these objects alive throughout the comparison.
+    while isinstance(buffer, plc.gpumemoryview) and isinstance(
+        buffer.obj, plc.gpumemoryview
+    ):
+        buffer = buffer.obj
+    return id(buffer)
+
+
+def _shared_output_columns(df: DataFrame, source: DataFrame) -> list[bool]:
+    input_tokens = {
+        token
+        for column in source.table.columns()
+        for token in _column_buffer_tokens(column)
+    }
+    return [
+        any(token in input_tokens for token in _column_buffer_tokens(column))
+        for column in df.table.columns()
+    ]
+
+
+def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
+    """
+    Copy output columns that share source buffers so the output can spill.
+
+    Source buffers must be valid on ``source.stream``. Copies run on
+    ``df.stream`` and may synchronize it for variable-width columns.
+    """
+    shared = _shared_output_columns(df, source)
+    if not any(shared):
+        return df.table
+
+    # A cross-stream copy must finish before its source can be freed.
+    ordered = (
+        contextlib.nullcontext(df.stream)
+        if df.stream is source.stream
+        else stream_ordered_after(lambda: df.stream, upstreams=(source.stream,))
+    )
+    with ordered as stream:
+        return plc.Table(
+            [
+                column.copy(stream=stream) if aliases_input else column
+                for column, aliases_input in zip(
+                    df.table.columns(), shared, strict=True
+                )
+            ],
+            num_rows=df.num_rows,
+        )
+
+
 def _evaluate_chunk_sync(
     chunk: TableChunk,
     ir: IR,
@@ -481,10 +544,51 @@ def _evaluate_chunk_sync(
     -------
     The resulting table chunk after evaluation.
     """
-    df_in = chunk_to_frame(chunk, ir.children[0], ordering_metadata=ordering_metadata)
-    df = evaluate_ir(ir, df_in, context=ir_context)
+    return _evaluate_chunk_chain_sync(
+        chunk, (ir,), ir_context, br, ordering_metadata=ordering_metadata
+    )
+
+
+def _evaluate_chunk_chain_sync(
+    chunk: TableChunk,
+    irs: tuple[IR, ...],
+    ir_context: IRExecutionContext,
+    br: BufferResource,
+    *,
+    ordering_metadata: OrderingMetadata | None = None,
+) -> TableChunk:
+    """Evaluate a chain of IR nodes and return an independently spillable chunk."""
+    handoff_input = result = chunk_to_frame(
+        chunk, irs[0].children[0], ordering_metadata=ordering_metadata
+    )
+    for i, ir in enumerate(irs):
+        if i:
+            # Preserve the child schema and metadata reset of a chunk handoff.
+            schema = ir.children[0].schema
+            result = DataFrame.from_table(
+                result.table, list(schema), list(schema.values()), result.stream
+            )
+        node_input = result
+        result = evaluate_ir(ir, node_input, context=ir_context)
+        if result.stream == node_input.stream:
+            continue
+        if i == len(irs) - 1:
+            # The final handoff can detach buffers from the old stream directly.
+            handoff_input = node_input
+            continue
+        # Later GPU work on the new stream can outlive this node's input.
+        table = _copy_shared_output_columns(result, node_input)
+        if table is not result.table:
+            result = DataFrame.from_table(
+                table, result.column_names, result.dtypes, result.stream
+            )
+        del table
+
+    # Drop buffers the last node discarded before allocating the output chunk.
+    del node_input
+    output = _copy_shared_output_columns(result, handoff_input)
     return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=br
+        output, result.stream, exclusive_view=True, br=br
     )
 
 
@@ -571,17 +675,14 @@ async def evaluate_chunk(
             ir_context, rank_local_cpu_compute=RankLocalCPUComputeMode.ALWAYS
         )
     with opaque_memory_usage(reservation):
-        for single_ir in irs:
-            chunk = await ir_context.to_thread(
-                _evaluate_chunk_sync,
-                chunk,
-                single_ir,
-                ir_context,
-                context.br(),
-                ordering_metadata=ordering_metadata,
-            )
-            ordering_metadata = None
-        return chunk
+        return await ir_context.to_thread(
+            _evaluate_chunk_chain_sync,
+            chunk,
+            irs,
+            ir_context,
+            context.br(),
+            ordering_metadata=ordering_metadata,
+        )
 
 
 async def allgather_and_reduce(

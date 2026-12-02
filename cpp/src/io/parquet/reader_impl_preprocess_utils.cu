@@ -36,6 +36,7 @@
 #include <bitset>
 #if defined(PREPROCESS_DEBUG)
 #include <iostream>
+#include <limits>
 #endif  // PREPROCESS_DEBUG
 #include <numeric>
 
@@ -366,14 +367,19 @@ namespace {
  */
 page_index_info make_page_index_info(page_info const& source, Type physical_type, size_t start_row)
 {
+  using str_bytes_type = decltype(page_index_info::str_bytes);
+  // Out-of-range sizes are treated as absent so the decode kernels compute and validate them
+  auto const str_bytes_fits = source.var_bytes_size.has_value() and *source.var_bytes_size >= 0 and
+                              *source.var_bytes_size <= std::numeric_limits<str_bytes_type>::max();
+
   page_index_info page{};
   page.num_rows       = source.num_rows;
   page.chunk_row      = start_row;
   page.num_nulls      = source.num_nulls.value_or(0);
   page.num_valids     = source.num_valid.value_or(0);
-  page.str_bytes      = source.var_bytes_size.value_or(0);
+  page.str_bytes      = str_bytes_fits ? static_cast<str_bytes_type>(*source.var_bytes_size) : 0;
   page.has_value_info = source.num_nulls.has_value() and source.num_valid.has_value() and
-                        (physical_type != Type::BYTE_ARRAY or source.var_bytes_size.has_value());
+                        (physical_type != Type::BYTE_ARRAY or str_bytes_fits);
   return page;
 }
 

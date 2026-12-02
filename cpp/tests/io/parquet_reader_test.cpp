@@ -7217,21 +7217,31 @@ TEST_F(ParquetReaderTest, DictionaryPageStringSizeOverflowThrows)
   append_uleb128(data_body, num_rows << 1);
   data_body.push_back(0);
 
-  auto const file = wrap_single_page_parquet(
-    data_body, num_rows, pq::Type::BYTE_ARRAY, pq::Encoding::RLE_DICTIONARY, true, dict_body, 1);
-  auto const read_opts = delta_fixture_reader_options(file, 0, std::nullopt);
-  EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+  // With the size in the offset index, the reader takes it from there instead of computing it
+  auto constexpr total_bytes = int64_t{num_rows} * string_len;
+  for (auto const unencoded_bytes : {std::optional<int64_t>{}, std::optional{total_bytes}}) {
+    auto const file      = wrap_single_page_parquet(data_body,
+                                               num_rows,
+                                               pq::Type::BYTE_ARRAY,
+                                               pq::Encoding::RLE_DICTIONARY,
+                                               true,
+                                               dict_body,
+                                               1,
+                                               unencoded_bytes);
+    auto const read_opts = delta_fixture_reader_options(file, 0, std::nullopt);
+    EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
 
-  // The chunked reader computes string sizes in a separate preprocessing step
-  EXPECT_THROW(
-    {
-      auto reader =
-        cudf::io::chunked_parquet_reader(std::size_t{1} << 30, std::size_t{1} << 30, read_opts);
-      while (reader.has_next()) {
-        std::ignore = reader.read_chunk();
-      }
-    },
-    cudf::logic_error);
+    // The chunked reader computes string sizes in a separate preprocessing step
+    EXPECT_THROW(
+      {
+        auto reader =
+          cudf::io::chunked_parquet_reader(std::size_t{1} << 30, std::size_t{1} << 30, read_opts);
+        while (reader.has_next()) {
+          std::ignore = reader.read_chunk();
+        }
+      },
+      cudf::logic_error);
+  }
 }
 
 template <typename T>
@@ -8612,6 +8622,7 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
   };
 
   EXPECT_EQ(read_type_with_appended_bytes(""), cudf::type_id::DURATION_SECONDS);
-  // The arrow:schema message has no body, so trailing bytes make it invalid and it is ignored
-  EXPECT_NE(read_type_with_appended_bytes(std::string(8, '\0')), cudf::type_id::DURATION_SECONDS);
+  // Arrow Go appends an IPC end-of-stream marker to the serialized schema
+  EXPECT_EQ(read_type_with_appended_bytes(std::string("\xFF\xFF\xFF\xFF\0\0\0\0", 8)),
+            cudf::type_id::DURATION_SECONDS);
 }

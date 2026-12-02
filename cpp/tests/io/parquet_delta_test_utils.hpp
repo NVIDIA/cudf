@@ -210,8 +210,9 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
                                                      cudf::io::parquet::Type physical_type,
                                                      cudf::io::parquet::Encoding encoding,
                                                      bool utf8,
-                                                     std::vector<uint8_t> const& dict_body = {},
-                                                     int dict_num_values                   = 0)
+                                                     std::vector<uint8_t> const& dict_body  = {},
+                                                     int dict_num_values                    = 0,
+                                                     std::optional<int64_t> unencoded_bytes = {})
 {
   namespace pq = cudf::io::parquet;
 
@@ -271,6 +272,20 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
     meta.dictionary_page_offset = chunk_offset;
   }
 
+  // An offset index with `unencoded_byte_array_data_bytes`, placed between the data and footer
+  std::vector<uint8_t> offset_index;
+  if (unencoded_bytes.has_value()) {
+    pq::OffsetIndex oi;
+    auto& loc                          = oi.page_locations.emplace_back();
+    loc.offset                         = data_page_offset;
+    loc.compressed_page_size           = static_cast<int32_t>(page_header.size() + body.size());
+    loc.first_row_index                = 0;
+    oi.unencoded_byte_array_data_bytes = std::vector<int64_t>{*unencoded_bytes};
+    pq::detail::CompactProtocolWriter{&offset_index}.write(oi);
+    chunk.offset_index_offset = chunk_offset + chunk_size;
+    chunk.offset_index_length = static_cast<int32_t>(offset_index.size());
+  }
+
   auto const footer = parquet_delta_test::serialize_footer(file_metadata);
 
   std::vector<uint8_t> out;
@@ -279,6 +294,7 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
   append(dict_page);
   append(page_header);
   append(body);
+  append(offset_index);
   append(footer);
   auto const flen = static_cast<uint32_t>(footer.size());
   for (int i = 0; i < 4; i++) {

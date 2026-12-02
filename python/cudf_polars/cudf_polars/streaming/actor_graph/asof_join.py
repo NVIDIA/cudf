@@ -56,6 +56,7 @@ from cudf_polars.utils.dtypes import make_empty_column
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator, AsyncIterator
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -584,7 +585,7 @@ class _AsofCursor:
         )
 
     async def observe_left(
-        self, left_chunk: TableChunk
+        self, left_chunk: AvailableTableChunk
     ) -> tuple[plc.Table | None, plc.Column | None]:
         """Track non-null left keys for local and rank-boundary checks."""
         if self.mode == "prepared":
@@ -670,7 +671,7 @@ class _AsofCursor:
                 "please sort the 'expr/series/column' first"
             )
 
-    async def probe(self, left_chunk: TableChunk) -> TableChunk:
+    async def probe(self, left_chunk: AvailableTableChunk) -> TableChunk:
         """
         Probe one left chunk, advancing right windows as needed.
 

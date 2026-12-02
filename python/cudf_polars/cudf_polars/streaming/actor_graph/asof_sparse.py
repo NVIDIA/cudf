@@ -31,6 +31,7 @@ from cudf_polars.utils.dtypes import make_empty_column
 if TYPE_CHECKING:
     from collections.abc import AsyncGenerator
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -43,7 +44,7 @@ async def _non_null_right_chunk(
     ir_context: IRExecutionContext,
     chunk: TableChunk,
     time_index: int,
-) -> TableChunk | None:
+) -> AvailableTableChunk | None:
     """Make a right chunk available and discard rows with null as-of keys."""
     chunk, _ = await make_table_chunks_available_or_wait(
         context, chunk, reserve_extra=0, net_memory_delta=0
@@ -115,7 +116,7 @@ class SparseAsofInput:
         self.right_time_index = self.right_indices[-1]
         self.ranks: tuple[int, ...] = ()
         self.sources: tuple[int, ...] = ()
-        self.starts: TableChunk | None = None
+        self.starts: AvailableTableChunk | None = None
         self.exchange: SparseExchange | None = None
 
     async def aclose(self) -> None:
@@ -126,7 +127,7 @@ class SparseAsofInput:
             if self.exchange is not None:
                 await self.exchange.aclose()
 
-    def _first_key(self, chunk: TableChunk) -> plc.Table:
+    def _first_key(self, chunk: AvailableTableChunk) -> plc.Table:
         """Copy the first usable ordering key in a left chunk."""
         table = chunk.table_view()
         keys = plc.Table([table.columns()[index] for index in self.left_indices])
@@ -236,7 +237,7 @@ class SparseAsofInput:
                 TableChunk.from_message(msg, br=self.context.br()),
             )
 
-    def _positions(self, chunk: TableChunk) -> tuple[list[int], list[int]]:
+    def _positions(self, chunk: AvailableTableChunk) -> tuple[list[int], list[int]]:
         """Find the rank boundary positions in a right chunk."""
         assert self.starts is not None
         keys = plc.Table(
@@ -267,7 +268,11 @@ class SparseAsofInput:
         )
 
     def _extend_predecessor(
-        self, previous: DataFrame | None, chunk: TableChunk, start: int, stop: int
+        self,
+        previous: DataFrame | None,
+        chunk: AvailableTableChunk,
+        start: int,
+        stop: int,
     ) -> DataFrame:
         """Retain the right rows needed before the next rank start."""
         piece = plc.copying.slice(
@@ -305,7 +310,9 @@ class SparseAsofInput:
             br=self.context.br(),
         )
 
-    def _copy_slice(self, chunk: TableChunk, start: int, stop: int) -> TableChunk:
+    def _copy_slice(
+        self, chunk: AvailableTableChunk, start: int, stop: int
+    ) -> TableChunk:
         """Copy a right slice that this rank also needs locally."""
         table = plc.copying.slice(
             chunk.table_view(), [start, stop], stream=chunk.stream
@@ -336,7 +343,11 @@ class SparseAsofInput:
                 await exchange.insert_chunk(destination, candidate)
 
     async def _retain_predecessor(
-        self, previous: DataFrame | None, chunk: TableChunk, start: int, stop: int
+        self,
+        previous: DataFrame | None,
+        chunk: AvailableTableChunk,
+        start: int,
+        stop: int,
     ) -> DataFrame | None:
         """Accumulate right rows before the next left-rank start."""
         if start == stop:
@@ -358,7 +369,7 @@ class SparseAsofInput:
 
     async def _route_chunk(
         self,
-        chunk: TableChunk,
+        chunk: AvailableTableChunk,
         predecessor: DataFrame | None,
         sent: set[int],
         local: ChunkStore,

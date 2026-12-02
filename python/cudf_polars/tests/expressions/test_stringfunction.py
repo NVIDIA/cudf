@@ -729,26 +729,30 @@ def test_strptime_leap_second(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
-@pytest.mark.parametrize("time_zone", ["UTC", "Asia/Kathmandu"])
-def test_strptime_time_zone(engine: pl.GPUEngine, time_zone):
+def test_strptime_time_zone_utc(engine: pl.GPUEngine):
     df = pl.LazyFrame({"a": ["2024-01-01 10:30:00", None]})
     q = df.select(
-        pl.col("a").str.to_datetime(
-            "%Y-%m-%d %H:%M:%S", time_zone=time_zone, cache=False
-        )
+        pl.col("a").str.to_datetime("%Y-%m-%d %H:%M:%S", time_zone="UTC", cache=False)
     )
-    if time_zone == "UTC":
-        assert_gpu_result_equal(q, engine=engine)
-    else:
-        assert_ir_translation_raises(q, engine, NotImplementedError)
+    assert_gpu_result_equal(q, engine=engine)
 
 
-def test_strptime_time_zone_infer_format_raises(engine: pl.GPUEngine):
-    # polars can infer formats with a UTC offset, like "+10:00", for a
-    # datetime with a time zone. cudf-polars can't.
-    df = pl.LazyFrame({"a": ["2024-01-01 10:30:00+10:00", None]})
-    q = df.select(pl.col("a").str.to_datetime(time_zone="UTC", cache=False))
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+@pytest.mark.parametrize(
+    "value, format, time_zone",
+    [
+        # polars reads the value as a local time in the time zone.
+        ("2024-01-01 10:30:00", "%Y-%m-%d %H:%M:%S", "Asia/Kathmandu"),
+        # polars can infer formats with a UTC offset, like "+10:00".
+        ("2024-01-01 10:30:00+10:00", None, "UTC"),
+    ],
+    ids=["non_utc_time_zone", "infer_format"],
+)
+def test_strptime_time_zone_raises(
+    in_memory_engine: pl.GPUEngine, value, format, time_zone
+):
+    df = pl.LazyFrame({"a": [value, None]})
+    q = df.select(pl.col("a").str.to_datetime(format, time_zone=time_zone, cache=False))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
 @pytest.mark.parametrize(

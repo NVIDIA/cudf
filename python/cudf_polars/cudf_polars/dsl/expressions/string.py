@@ -1380,7 +1380,10 @@ def _parse_with_format(
     Parse a strings column with a strptime format.
 
     Return a boolean column that is True where the value matches fmt, and
-    the parsed timestamps, which are null where it is not True.
+    the parsed timestamps, which are null where it is not True. column must
+    be valid on stream, and the results are valid on stream. This
+    synchronizes stream with the host, because libcudf copies the regex and
+    the format to the device.
     """
     # is_timestamp ignores any text after the format, so it accepts
     # "2024-01-01junk" for "%Y-%m-%d". With "%9f" it also accepts
@@ -1435,7 +1438,9 @@ def _is_timestamp_in_layout(
 
     layout says which values match the layout of fmt, from _format_regex.
     Only those values are passed to is_timestamp. The others are False, and
-    null values stay null.
+    null values stay null. column and layout must be valid on stream, and the
+    result is valid on stream. This synchronizes stream with the host,
+    because libcudf copies the format to the device.
     """
     # is_timestamp can read past the end of a value that is shorter than
     # fmt. With "%Y-%m-%d %H:%M:%S" on "2024-01-01 ", it reads a byte after
@@ -1459,7 +1464,12 @@ def _is_timestamp_in_layout(
 
 
 def _all_true(column: plc.Column, *, stream: Stream) -> bool:
-    """Return whether every non-null value in a boolean column is True."""
+    """
+    Return whether every non-null value in a boolean column is True.
+
+    column must be valid on stream. This synchronizes stream with the host to
+    read the result.
+    """
     return bool(
         plc.reduce.reduce(
             column, plc.aggregation.all(), plc.DataType(plc.TypeId.BOOL8), stream=stream
@@ -1505,7 +1515,9 @@ def _first_value_inferring_format(
     Return the index of the first value that parses with a format from _INFER_FORMATS.
 
     Only formats with a UTC offset are checked if time_zone is True, and only
-    formats without one otherwise. Return None if no value parses.
+    formats without one otherwise. Return None if no value parses. column
+    must be valid on stream. This synchronizes stream with the host to read
+    the index.
     """
     any_match: plc.Column | None = None
     for formats in _INFER_FORMATS.values():

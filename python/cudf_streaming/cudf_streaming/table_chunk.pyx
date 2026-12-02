@@ -55,7 +55,7 @@ cdef extern from * nogil:
         // Called holding the gil.
         // Decref is done by the deleter.
         Py_XINCREF(owner);
-        return std::make_unique<cudf_streaming::table_chunk>(
+        auto chunk = std::make_unique<cudf_streaming::table_chunk>(
             view,
             stream,
             rapidsmpf::OwningWrapper(owner, py_deleter),
@@ -63,6 +63,8 @@ cdef extern from * nogil:
                 cudf_streaming::table_chunk::exclusive_view::YES
                 : cudf_streaming::table_chunk::exclusive_view::NO
         );
+        chunk->mark_python_table_owner();
+        return chunk;
     }
 
     std::unique_ptr<cudf_streaming::table_chunk> cpp_table_make_available(
@@ -508,6 +510,11 @@ cdef class TableChunk:
         with nogil:
             ret = deref(handle).table_view()
         return Table.from_table_view_of_arbitrary(ret, owner=self, stream=self.stream)
+
+    def _consumable_table(self):
+        """Return the original Python table when the input can be surrendered."""
+        cdef void* owner = self.handle_ptr().python_table_owner()
+        return None if owner == NULL else <object><PyObject*>owner
 
     def release(self):
         """

@@ -335,3 +335,76 @@ def test_consume_chunk_append_reuses_and_spills_backing(
     assert [col.to_pylist() for col in restored.table_view().columns()] == [
         col.to_list() for col in host.with_columns(c=pl.col("a") + 1)
     ]
+
+
+@pytest.mark.parametrize("packed_input", [False, True])
+def test_consume_projection_reclaims_dropped_allocation(
+    spmd_engine_factory, packed_input
+):
+    engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
+    context = engine.context
+    br = context.br()
+    mr = br.device_mr_adaptor()
+    stream = br.stream_pool.get_stream()
+    rows = 4096
+    host = pl.DataFrame({"a": range(rows), "b": range(1, rows + 1)})
+    dtype = DataType(pl.Int64())
+    initial = mr.current_allocated
+    step = plc.Scalar.from_py(1, dtype.plc_type, stream=stream)
+    table = plc.Table(
+        [
+            plc.filling.sequence(
+                rows,
+                plc.Scalar.from_py(i, dtype.plc_type, stream=stream),
+                step,
+                stream=stream,
+            )
+            for i in range(2)
+        ]
+    )
+    del step
+    chunk = TableChunk.from_pylibcudf_table(table, stream, exclusive_view=True, br=br)
+    del table
+    if packed_input:
+        reservation, _ = br.reserve(
+            MemoryType.DEVICE, chunk.into_packed_data_cost(), allow_overbooking=False
+        )
+        chunk = TableChunk.from_packed_data(chunk.into_packed_data(reservation), br)
+        del reservation
+    original_ptr = chunk.table_view().columns()[1].data().ptr
+    input_bytes = chunk.data_alloc_size(MemoryType.DEVICE)
+    assert mr.current_allocated - initial == input_bytes
+    chunk = TableChunk.from_message(Message(0, chunk), br=br)
+
+    ir = Select(
+        {"b": dtype},
+        [NamedExpr("b", Col(dtype, "b"))],
+        should_broadcast=True,
+        df=DataFrameScan({"a": dtype, "b": dtype}, host._df, None),
+    )
+    ir_context = IRExecutionContext(py_executor=engine.py_executor)
+    result = asyncio.run(
+        utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+    )
+    del chunk
+    assert result.is_spillable()
+    result.stream.synchronize()
+    assert (result.table_view().columns()[0].data().ptr != original_ptr) == packed_input
+    expected = input_bytes // 2
+    assert result.data_alloc_size(MemoryType.DEVICE) == expected
+    assert mr.current_allocated - initial == expected
+
+    storage = SpillableMessages(br)
+    mid = storage.insert(Message(0, result))
+    del result
+    assert storage.spill(mid=mid, br=br) == expected
+    sizes = storage.get_content_descriptions()[mid].content_sizes
+    assert sizes[MemoryType.DEVICE] == 0
+    assert sizes[MemoryType.HOST] == expected
+    assert mr.current_allocated == initial
+
+    spilled = TableChunk.from_message(storage.extract(mid=mid), br=br)
+    reservation, _ = br.reserve(MemoryType.DEVICE, expected, allow_overbooking=False)
+    restored = spilled.make_available(reservation)
+    restored.stream.synchronize()
+    assert restored.table_view().columns()[0].to_pylist() == host["b"].to_list()

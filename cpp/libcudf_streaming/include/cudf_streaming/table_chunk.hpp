@@ -96,6 +96,24 @@ class table_chunk {
               exclusive_view exclusive_view);
 
   /**
+   * @brief Mark the external owner as a Python pylibcudf table.
+   *
+   * Only the Python binding may call this, immediately after construction
+   * with that table as the owner.
+   */
+  void mark_python_table_owner() noexcept { has_python_table_owner_ = true; }
+
+  /**
+   * @brief Return the original Python table owner, if it can be consumed.
+   *
+   * The returned pointer is borrowed for the lifetime of this chunk.
+   */
+  [[nodiscard]] void* python_table_owner() const noexcept
+  {
+    return has_python_table_owner_ && is_spillable_ ? owner_.get() : nullptr;
+  }
+
+  /**
    * @brief Construct a table_chunk from a packed data blob.
    *
    * The packed data's CUDA stream will be associated the new table chunk.
@@ -343,6 +361,7 @@ class table_chunk {
 
   cuda::stream_ref stream_{cudaStream_t{cudaStreamDefault}};
   bool is_spillable_;
+  bool has_python_table_owner_ = false;
 };
 
 /**

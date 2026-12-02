@@ -551,6 +551,52 @@ def _try_append_to_consumed_chunk(
     return output
 
 
+def _try_project_consumed_chunk(
+    chunk: TableChunk, result: DataFrame, source: DataFrame, br: BufferResource
+) -> TableChunk | None:
+    """Give a projection its retained allocations without holding the input chunk."""
+    original = chunk._consumable_table()
+    if original is None:
+        return None
+
+    indices = {id(column.obj): i for i, column in enumerate(source.columns)}
+    selected = [indices.get(id(column.obj)) for column in result.columns]
+    if None in selected or len(set(selected)) != len(selected):
+        return None
+
+    columns = original.columns()
+    sizes = []
+    owners = set()
+    for column in columns:
+        data = column.data()
+        # A projection must be able to release each dropped allocation independently.
+        if (
+            column.null_mask() is not None
+            or column.num_children()
+            or column.offset()
+            or not isinstance(data, plc.gpumemoryview)
+            or not isinstance(data.obj, rmm.DeviceBuffer)
+            or not data.size
+            or id(data.obj) in owners
+        ):
+            return None
+        owners.add(id(data.obj))
+        sizes.append(data.obj.size)
+    if sum(sizes) != chunk.data_alloc_size():
+        return None
+
+    retained = [index for index in selected if index is not None]
+    output = TableChunk.from_pylibcudf_table(
+        plc.Table([columns[i] for i in retained], num_rows=result.num_rows),
+        result.stream,
+        exclusive_view=True,
+        br=br,
+    )
+    if output.data_alloc_size() != sum(sizes[i] for i in retained):
+        return None
+    return output
+
+
 def _evaluate_chunk_sync(
     chunk: TableChunk,
     ir: IR,
@@ -627,6 +673,16 @@ def _evaluate_chunk_chain_sync(
 
     # Drop buffers the last node discarded before allocating the output chunk.
     del node_input
+    if (
+        consume_input
+        and chunk.is_spillable()
+        and result.num_rows == handoff_input.num_rows
+        and 0 < result.num_columns < handoff_input.num_columns
+        and (projected := _try_project_consumed_chunk(chunk, result, handoff_input, br))
+        is not None
+    ):
+        return projected
+
     if (
         consume_input
         and chunk.is_spillable()

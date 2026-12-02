@@ -10,15 +10,16 @@
 #include <cudf/copying.hpp>
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/device_scalar.hpp>
-#include <cudf/detail/null_mask.cuh>
+#include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/stream_compaction.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/valid_if.cuh>
 #include <cudf/join/join.hpp>
 #include <cudf/join/sort_merge_join.hpp>
-#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
@@ -51,10 +52,12 @@
 #include <thrust/gather.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
-#include <thrust/unique.h>
 
+#include <algorithm>
+#include <iterator>
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace cudf {
 
@@ -86,23 +89,15 @@ struct index_mapping {
 };
 
 /**
- * @brief Functor to filter and update validity masks for list columns.
+ * @brief Functor to check if a row equals itself.
  *
- * Propagates null information from a reduced validity mask to specific child positions
- * in the output validity mask for nested list columns.
+ * With nulls unequal, this is false for a row with a null at any nesting level.
  */
-struct list_nonnull_filter {
-  bitmask_type* validity_mask;                   ///< Output validity mask to update
-  bitmask_type const* reduced_validity_mask;     ///< Input reduced validity mask
-  device_span<size_type const> child_positions;  ///< Positions in the child column
-  size_type subset_offset;                       ///< Offset into child_positions
+template <typename RowEqual>
+struct is_self_equal {
+  RowEqual _row_equal;  ///< Row equality comparator of the table
 
-  __device__ void operator()(size_type idx) const noexcept
-  {
-    if (!bit_is_set(reduced_validity_mask, idx)) {
-      clear_bit(validity_mask, child_positions[idx + subset_offset]);
-    }
-  };
+  __device__ bool operator()(size_type idx) const noexcept { return _row_equal(idx, idx); }
 };
 
 /**
@@ -775,85 +770,30 @@ void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_r
       cudf::create_null_mask(table.num_rows(), mask_state::ALL_VALID, stream, temp_mr);
 
   // step 2: identify nulls at non-root levels
-  for (size_type col_idx = 0; col_idx < table.num_columns(); col_idx++) {
-    auto col = table.column(col_idx);
-    if (col.type().id() == type_id::LIST) {
-      auto lcv     = lists_column_view(col);
-      auto offsets = lcv.offsets();
-      auto child   = lcv.child();
-
-      cuda::device_buffer<int32_t> offsets_subset(stream, temp_mr, offsets.size(), cuda::no_init);
-      cuda::device_buffer<int32_t> child_positions(stream, temp_mr, offsets.size(), cuda::no_init);
-      auto unique_end = thrust::unique_by_key_copy(
-        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-        cuda::std::reverse_iterator(lcv.offsets_end()),
-        cuda::std::reverse_iterator(lcv.offsets_end()) + offsets.size(),
-        cuda::std::reverse_iterator(cuda::counting_iterator{offsets.size()}),
-        cuda::std::reverse_iterator(offsets_subset.end()),
-        cuda::std::reverse_iterator(child_positions.end()));
-      auto subset_size   = cuda::std::distance(cuda::std::reverse_iterator(offsets_subset.end()),
-                                             cuda::std::get<0>(unique_end));
-      auto subset_offset = offsets.size() - subset_size;
-
-      auto [reduced_validity_mask, num_nulls] =
-        detail::segmented_null_mask_reduction(lcv.child().null_mask(),
-                                              offsets_subset.data() + subset_offset,
-                                              offsets_subset.data() + offsets_subset.size() - 1,
-                                              offsets_subset.data() + subset_offset + 1,
-                                              null_policy::INCLUDE,
-                                              std::nullopt,
-                                              stream,
-                                              temp_mr);
-
-      thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                       cuda::counting_iterator<cudf::size_type>{0},
-                       cuda::counting_iterator<cudf::size_type>{0} + subset_size,
-                       list_nonnull_filter{validity_mask.data(),
-                                           reduced_validity_mask.data(),
-                                           child_positions,
-                                           static_cast<size_type>(subset_offset)});
-    } else if (col.type().id() == type_id::STRUCT) {
-      // Recursive lambda to traverse struct hierarchy and accumulate null information.
-      // This lambda ANDs the column's null mask with the accumulated mask in-place and recursively
-      // processes all child columns to capture nested nulls.
-      auto and_bitmasks = [&](auto&& self, bitmask_type* mask, column_view const& colview) -> void {
-        auto const num_rows = colview.size();
-        if (colview.type().id() == cudf::type_id::EMPTY) { return; }
-
-        if (colview.nullable()) {
-          // AND this column's null mask with the accumulated mask
-          auto colmask = colview.null_mask();
-          std::vector<bitmask_type const*> masks{colmask, mask};
-          std::vector<size_type> begin_bits{0, 0};
-          cudf::detail::inplace_bitmask_and(
-            device_span<bitmask_type>(mask, num_bitmask_words(num_rows)),
-            masks,
-            begin_bits,
-            num_rows,
-            stream);
-        }
-
-        if (colview.type().id() == cudf::type_id::STRUCT ||
-            colview.type().id() == cudf::type_id::LIST) {
-          CUDF_EXPECTS(
-            std::all_of(colview.child_begin(),
-                        colview.child_end(),
-                        [&](auto const& child_col) { return num_rows == child_col.size(); }),
-            "Child columns must have the same number of rows as the Struct column.");
-
-          // Recursively process child columns to capture nulls at deeper nesting levels.
-          for (auto it = colview.child_begin(); it != colview.child_end(); it++) {
-            auto& child = *it;
-            self(self, mask, child);
-          }
-        }
-      };
-      // Process all children of the struct column
-      for (auto it = col.child_begin(); it != col.child_end(); it++) {
-        auto& child = *it;
-        and_bitmasks(and_bitmasks, validity_mask.data(), child);
-      }
-    }
+  std::vector<column_view> nested_columns;
+  std::copy_if(table.begin(), table.end(), std::back_inserter(nested_columns), [](auto const& col) {
+    return cudf::is_nested(col.type());
+  });
+  // The children of a zero-row slice can still have nulls
+  if (!nested_columns.empty() && table.num_rows() > 0) {
+    auto const comparator =
+      detail::row::equality::self_comparator{table_view{nested_columns}, stream, temp_mr};
+    auto const row_equal = comparator.equal_to<true>(nullate::YES{}, null_equality::UNEQUAL);
+    auto const nested_validity =
+      cudf::detail::valid_if(cuda::counting_iterator<size_type>{0},
+                             cuda::counting_iterator<size_type>{table.num_rows()},
+                             is_self_equal{row_equal},
+                             stream,
+                             temp_mr)
+        .first;
+    std::vector<bitmask_type const*> masks{validity_mask.data(), nested_validity.data()};
+    std::vector<size_type> begin_bits{0, 0};
+    cudf::detail::inplace_bitmask_and(
+      device_span<bitmask_type>(validity_mask.data(), num_bitmask_words(table.num_rows())),
+      masks,
+      begin_bits,
+      table.num_rows(),
+      stream);
   }
   this->_num_nulls     = null_count(validity_mask.data(), 0, table.num_rows(), stream);
   this->_validity_mask = std::move(validity_mask);

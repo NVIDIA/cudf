@@ -3986,6 +3986,43 @@ TEST_F(SortMergeJoinKeyShapeTest, SlicedKeys)
   expect_matches_hash_join(cudf::table_view{{sliced_left}}, cudf::table_view{{sliced_right}});
 }
 
+TEST_F(SortMergeJoinKeyShapeTest, SlicedAndNestedKeysNullsUnequal)
+{
+  auto const check = [&](cudf::column_view const& left, cudf::column_view const& right) {
+    expect_matches_hash_join(cudf::table_view{{left}},
+                             cudf::table_view{{right}},
+                             cudf::null_equality::UNEQUAL,
+                             {cudf::sorted::NO});
+  };
+  // Struct field nulls inside and outside the slices
+  {
+    column_wrapper<int32_t> left_field{{0, 1, 2, 3, 4, 5, 6, 7},
+                                       {true, false, true, true, false, true, true, true}};
+    column_wrapper<int32_t> right_field{{2, 3, 4, 5, 6, 7}, {true, true, true, true, false, true}};
+    cudf::test::structs_column_wrapper left{{left_field}};
+    cudf::test::structs_column_wrapper right{{right_field}};
+    check(cudf::slice(left, {2, 6})[0], cudf::slice(right, {0, 4})[0]);
+  }
+  // Null list elements inside and outside the slices
+  {
+    lcw left{{0}, {{1, 0}, null_at(1)}, {2}, {3}, {{4, 0}, null_at(1)}, {5}};
+    lcw right{{{9, 0}, null_at(1)}, {2}, {3}, {5}};
+    check(cudf::slice(left, {2, 6})[0], cudf::slice(right, {1, 4})[0]);
+  }
+  // A null two levels below the key column
+  {
+    lcw keys{{{0}, {1}}, {{{2, 0}, null_at(1)}, {3}}, {{4}, {5}}};
+    check(keys, keys);
+  }
+  // A NaN field is not a null
+  {
+    column_wrapper<double> field{{1.0, std::numeric_limits<double>::quiet_NaN(), 3.0},
+                                 {true, true, false}};
+    cudf::test::structs_column_wrapper keys{{field}};
+    check(keys, keys);
+  }
+}
+
 TEST_F(SortMergeJoinKeyShapeTest, TimestampKeys)
 {
   using T               = cudf::timestamp_s;

@@ -7211,74 +7211,15 @@ TEST_F(ParquetReaderTest, DictionaryPageStringSizeOverflowThrows)
   // PLAIN dictionary page with one entry: [4-byte length][string bytes]
   std::vector<uint8_t> dict_body(sizeof(int32_t) + string_len, 'x');
   std::memcpy(dict_body.data(), &string_len, sizeof(string_len));
-  pq::PageHeader dict_header;
-  dict_header.type                              = pq::PageType::DICTIONARY_PAGE;
-  dict_header.uncompressed_page_size            = static_cast<int32_t>(dict_body.size());
-  dict_header.compressed_page_size              = static_cast<int32_t>(dict_body.size());
-  dict_header.dictionary_page_header.num_values = 1;
-  dict_header.dictionary_page_header.encoding   = pq::Encoding::PLAIN;
-  std::vector<uint8_t> dict_header_bytes;
-  pq::detail::CompactProtocolWriter{&dict_header_bytes}.write(dict_header);
 
   // RLE_DICTIONARY data page: a 1-bit index width, then one RLE run of `num_rows` zero indices
   std::vector<uint8_t> data_body{1};
   append_uleb128(data_body, num_rows << 1);
   data_body.push_back(0);
-  auto const data_header_bytes = parquet_delta_test::serialize_data_page_header(
-    num_rows, pq::Encoding::RLE_DICTIONARY, data_body.size());
 
-  int64_t const dict_page_offset = 4;  // immediately after the leading "PAR1" magic
-  int64_t const data_page_offset = dict_page_offset + dict_header_bytes.size() + dict_body.size();
-  int64_t const chunk_size =
-    data_page_offset - dict_page_offset + data_header_bytes.size() + data_body.size();
-
-  pq::FileMetaData file_metadata;
-  file_metadata.version  = 1;
-  file_metadata.num_rows = num_rows;
-  file_metadata.schema.reserve(2);
-  auto& root           = file_metadata.schema.emplace_back();
-  root.name            = "schema";
-  root.num_children    = 1;
-  root.repetition_type = pq::FieldRepetitionType::UNSPECIFIED;
-  auto& col            = file_metadata.schema.emplace_back();
-  col.type             = pq::Type::BYTE_ARRAY;
-  col.repetition_type  = pq::FieldRepetitionType::REQUIRED;
-  col.name             = "a";
-  col.converted_type   = pq::ConvertedType::UTF8;
-
-  auto& row_group              = file_metadata.row_groups.emplace_back();
-  row_group.total_byte_size    = chunk_size;
-  row_group.num_rows           = num_rows;
-  auto& chunk                  = row_group.columns.emplace_back();
-  chunk.file_offset            = dict_page_offset;
-  auto& meta                   = chunk.meta_data;
-  meta.type                    = pq::Type::BYTE_ARRAY;
-  meta.encodings               = {pq::Encoding::PLAIN, pq::Encoding::RLE_DICTIONARY};
-  meta.path_in_schema          = {"a"};
-  meta.codec                   = pq::Compression::UNCOMPRESSED;
-  meta.num_values              = num_rows;
-  meta.total_uncompressed_size = chunk_size;
-  meta.total_compressed_size   = chunk_size;
-  meta.dictionary_page_offset  = dict_page_offset;
-  meta.data_page_offset        = data_page_offset;
-  auto const footer            = parquet_delta_test::serialize_footer(file_metadata);
-
-  std::vector<uint8_t> file{'P', 'A', 'R', '1'};
-  auto append = [&file](auto const& bytes) { file.insert(file.end(), bytes.begin(), bytes.end()); };
-  append(dict_header_bytes);
-  append(dict_body);
-  append(data_header_bytes);
-  append(data_body);
-  append(footer);
-  auto const footer_len    = static_cast<uint32_t>(footer.size());
-  auto const* footer_len_p = reinterpret_cast<uint8_t const*>(&footer_len);
-  file.insert(file.end(), footer_len_p, footer_len_p + sizeof(footer_len));
-  file.insert(file.end(), {'P', 'A', 'R', '1'});
-
-  auto const read_opts = cudf::io::parquet_reader_options::builder(
-                           cudf::io::source_info{cudf::host_span<std::byte const>{
-                             reinterpret_cast<std::byte const*>(file.data()), file.size()}})
-                           .build();
+  auto const file = wrap_single_page_parquet(
+    data_body, num_rows, pq::Type::BYTE_ARRAY, pq::Encoding::RLE_DICTIONARY, true, dict_body, 1);
+  auto const read_opts = delta_fixture_reader_options(file, 0, std::nullopt);
   EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
 
   // The chunked reader computes string sizes in a separate preprocessing step

@@ -203,20 +203,36 @@ inline std::vector<uint8_t> encode_delta_binary_header(uint64_t block_size,
 
 // single-page file assembly
 
-// V1 data page + footer around `body` for a single REQUIRED flat column "a"
+// V1 data page + footer around `body` for a single REQUIRED flat column "a", optionally preceded
+// by a PLAIN dictionary page holding `dict_num_values` entries in `dict_body`
 inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const& body,
                                                      int num_values,
                                                      cudf::io::parquet::Type physical_type,
                                                      cudf::io::parquet::Encoding encoding,
-                                                     bool utf8)
+                                                     bool utf8,
+                                                     std::vector<uint8_t> const& dict_body = {},
+                                                     int dict_num_values                   = 0)
 {
   namespace pq = cudf::io::parquet;
+
+  std::vector<uint8_t> dict_page;
+  if (dict_num_values > 0) {
+    pq::PageHeader ph;
+    ph.type                              = pq::PageType::DICTIONARY_PAGE;
+    ph.uncompressed_page_size            = static_cast<int32_t>(dict_body.size());
+    ph.compressed_page_size              = static_cast<int32_t>(dict_body.size());
+    ph.dictionary_page_header.num_values = dict_num_values;
+    ph.dictionary_page_header.encoding   = pq::Encoding::PLAIN;
+    pq::detail::CompactProtocolWriter{&dict_page}.write(ph);
+    dict_page.insert(dict_page.end(), dict_body.begin(), dict_body.end());
+  }
 
   auto const page_header =
     parquet_delta_test::serialize_data_page_header(num_values, encoding, body.size());
 
-  int const data_page_offset = 4;  // immediately after the leading "PAR1" magic
-  auto const chunk_size      = static_cast<int64_t>(page_header.size() + body.size());
+  int const chunk_offset         = 4;  // immediately after the leading "PAR1" magic
+  int64_t const data_page_offset = chunk_offset + dict_page.size();
+  auto const chunk_size = static_cast<int64_t>(dict_page.size() + page_header.size() + body.size());
 
   pq::FileMetaData file_metadata;
   file_metadata.version  = 1;
@@ -240,7 +256,7 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
   row_group.total_byte_size    = chunk_size;
   row_group.num_rows           = num_values;
   auto& chunk                  = row_group.columns.emplace_back();
-  chunk.file_offset            = data_page_offset;
+  chunk.file_offset            = chunk_offset;
   auto& meta                   = chunk.meta_data;
   meta.type                    = physical_type;
   meta.encodings               = {pq::Encoding::RLE, encoding};
@@ -250,12 +266,17 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
   meta.total_uncompressed_size = chunk_size;
   meta.total_compressed_size   = chunk_size;
   meta.data_page_offset        = data_page_offset;
+  if (not dict_page.empty()) {
+    meta.encodings.push_back(pq::Encoding::PLAIN);
+    meta.dictionary_page_offset = chunk_offset;
+  }
 
   auto const footer = parquet_delta_test::serialize_footer(file_metadata);
 
   std::vector<uint8_t> out;
   auto append = [&out](auto const& bytes) { out.insert(out.end(), bytes.begin(), bytes.end()); };
   out.insert(out.end(), {'P', 'A', 'R', '1'});
+  append(dict_page);
   append(page_header);
   append(body);
   append(footer);

@@ -23,6 +23,7 @@ from cudf_polars.streaming.actor_graph.utils import ChunkStore
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.context import Context
@@ -95,7 +96,7 @@ class SparseExchange:
 
     async def insert_slices(
         self,
-        chunk: TableChunk,
+        chunk: AvailableTableChunk,
         routes: Sequence[SliceRoute],
     ) -> None:
         """Insert remote row slices without consuming an available chunk."""
@@ -103,7 +104,7 @@ class SparseExchange:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if not routes:
             return
-        if not chunk.is_available():
+        if not TableChunk.is_available(chunk):
             raise ValueError("insert_slices requires an available TableChunk")
 
         nrows = chunk.shape[0]

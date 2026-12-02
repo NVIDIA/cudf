@@ -63,6 +63,19 @@ std::vector<pack_region> uncompressed_regions(std::span<uint8_t const> metadata)
 }
 
 /**
+ * @brief Check that the row and null counts of `col` are consistent.
+ *
+ * @throw cudf::logic_error if a count is negative or the null count exceeds the row count
+ *
+ * @param col Metadata of the column
+ */
+void check_counts(metadata_column const& col)
+{
+  CUDF_EXPECTS(col.num_rows() >= 0 && col.null_count() >= 0 && col.null_count() <= col.num_rows(),
+               "Packed metadata is malformed");
+}
+
+/**
  * @brief The regions of a packed table in host memory, by column path and kind.
  */
 class packed_regions {
@@ -151,8 +164,7 @@ class packed_to_arrow {
                bool empty,
                ArrowArray* out) const
   {
-    CUDF_EXPECTS(col.num_rows() >= 0 && col.null_count() >= 0 && col.null_count() <= col.num_rows(),
-                 "Packed metadata is malformed");
+    check_counts(col);
     auto const rows  = empty ? 0 : col.num_rows();
     auto const nulls = empty ? 0 : col.null_count();
     switch (col.type().id()) {
@@ -220,11 +232,11 @@ class packed_to_arrow {
                 ArrowArray* out) const
   {
     if (nulls == 0) { return; }
-    auto* bitmap = ArrowArrayValidityBitmap(out);
+    auto const bytes = (static_cast<std::size_t>(rows) + 7) / 8;
+    auto const* src  = _regions.buffer(path, pack_region_kind::validity, bytes);
+    auto* bitmap     = ArrowArrayValidityBitmap(out);
     NANOARROW_THROW_NOT_OK(ArrowBitmapResize(bitmap, rows, 0));
-    auto const bytes = static_cast<std::size_t>(bitmap->buffer.size_bytes);
-    std::memcpy(
-      bitmap->buffer.data, _regions.buffer(path, pack_region_kind::validity, bytes), bytes);
+    std::memcpy(bitmap->buffer.data, src, bytes);
   }
 
   /**
@@ -269,11 +281,11 @@ class packed_to_arrow {
     init(out, NANOARROW_TYPE_BOOL, rows, nulls);
     validity(path, rows, nulls, out);
     auto const num_rows = static_cast<std::size_t>(rows);
-    auto* buffer        = ArrowArrayBuffer(out, fixed_width_data_buffer_idx);
-    NANOARROW_THROW_NOT_OK(ArrowBufferResize(buffer, static_cast<int64_t>((num_rows + 7) / 8), 0));
     if (num_rows == 0) { return; }
-    std::memset(buffer->data, 0, static_cast<std::size_t>(buffer->size_bytes));
     auto const* src = _regions.buffer(path, pack_region_kind::data, num_rows);
+    auto* buffer    = ArrowArrayBuffer(out, fixed_width_data_buffer_idx);
+    NANOARROW_THROW_NOT_OK(ArrowBufferResize(buffer, static_cast<int64_t>((num_rows + 7) / 8), 0));
+    std::memset(buffer->data, 0, static_cast<std::size_t>(buffer->size_bytes));
     std::ranges::for_each(std::views::iota(std::size_t{0}, num_rows), [&](std::size_t i) {
       if (src[i] != 0) { ArrowBitSet(buffer->data, static_cast<int64_t>(i)); }
     });
@@ -399,6 +411,7 @@ class packed_to_arrow {
  */
 cudf::detail::arrow_schema_column to_arrow_schema_column(metadata_column const& col)
 {
+  check_counts(col);
   cudf::detail::arrow_schema_column result{
     col.type(),
     cudf::detail::packed_metadata_access::null_mask_offset(col) != -1,

@@ -521,3 +521,24 @@ TEST_F(PackedArrowHostTest, SchemaMetadataErrors)
     std::span<uint8_t const>{packed.metadata.data(), packed.metadata.size() - 1};
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(short_metadata, meta), cudf::logic_error);
 }
+
+TEST_F(PackedArrowHostTest, NullCountExceedsRows)
+{
+  auto const ints  = fwcw<int32_t>({1, 2, 3}, {1, 0, 1});
+  auto const table = cudf::table_view{{ints}};
+  auto packed      = pack_to_host(table);
+  auto const meta  = make_columns_metadata(table);
+
+  // The first column's null count follows the 16 byte table header and the column's type and size
+  constexpr std::size_t null_count_offset = 28;
+  cudf::size_type null_count;
+  std::memcpy(&null_count, packed.metadata.data() + null_count_offset, sizeof(null_count));
+  ASSERT_EQ(null_count, 1);
+  null_count = 4;
+  std::memcpy(packed.metadata.data() + null_count_offset, &null_count, sizeof(null_count));
+
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
+               cudf::logic_error);
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(packed.metadata, meta),
+               cudf::logic_error);
+}

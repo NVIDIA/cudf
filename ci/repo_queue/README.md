@@ -474,14 +474,14 @@ New issue triage still uses its separate issue-open workflow.
    closed native rows if they are no longer useful. Keep managed action cards
    when their delivery and handoff history is still needed.
 4. After inspecting the board, choose `all-open-prs` and `dm` to send the
-   first capped batch to the primary contact's bot DM. The scheduled run
-   continues to use the explicit selection until the repository Actions
-   variable `CUDF_WORK_TRACKING_SCOPE` is set to `all-open-prs`. Remove that
-   variable to return the schedule to the explicit selection. This only
-   changes future collection. Trial-only action cards can remain visible with
-   their last recorded status. Run a final full refresh to reconcile current
-   evidence, then archive any trial-only cards you no longer want in the views
-   once their pending deliveries, if any, are resolved.
+   first capped batch to the primary contact's bot DM when testing resumes.
+   Scheduled runs refresh all open PRs without sending Slack messages.
+   Set the repository Actions variable `CUDF_WORK_TRACKING_SCOPE=explicit`
+   to return the schedule to the explicit selection. This only changes future
+   collection. Trial-only action cards can remain visible with their last
+   recorded status. Run a final full refresh to reconcile current evidence,
+   then archive trial-only cards you no longer want in the views once their
+   pending deliveries, if any, are resolved.
 
 The first full collection and refresh can take several minutes. A large
 inventory import (more than 100 native rows to add or restore) admits at most
@@ -507,26 +507,18 @@ retained, but any reminder for such an episode waits until its review is
 late. Other action clocks keep their own thresholds. Other owners are shown
 as GitHub links in full-trial DMs, with no Slack mapping required.
 
-## Scheduled DM delivery
+## Scheduled board refresh
 
-[scheduled.json](scheduled.json) limits unattended runs to an explicit selection of up to 50
-tracked sources. It is an explicit allowlist, including closed sources so their
-cards can complete. Editing it is the way to expand the selection. No sampling or
-backlog-wide collection happens in the scheduled job.
-
-The current selection spans Python and C++ PRs. Component labels populate the
-board using the ordered `scope.label_components` mapping; Python takes precedence
-for PRs carrying both labels. Both components use `vyasr` for routing and
-escalation, and all Slack messages continue to go only to his bot DM.
-
-The workflow in `.github/workflows/repo-queue.yml` runs daily at 17:17 UTC
-and can be dispatched manually. It only runs in `NVIDIA/cudf` on its default
-branch. GitHub schedules become available once the workflow reaches that
-branch, and scheduled executions can be delayed. See
+The workflow in `.github/workflows/repo-queue.yml` runs every six hours
+(at 05:17, 11:17, 17:17, and 23:17 UTC) on the default branch of
+`NVIDIA/cudf`. It refreshes all open PRs and updates the Project without
+loading a Slack token. GitHub can delay scheduled runs. See
 [GitHub's schedule documentation](https://docs.github.com/en/actions/reference/workflows-and-actions/events-that-trigger-workflows#schedule).
-The schedule refreshes GitHub evidence, synchronizes the board, and sends only
-due notices to the primary contact's bot DM. It does not post to the team
-channel. The existing policy thresholds are unchanged.
+
+For a smaller manual run, choose the explicit scope. The allowlist in
+[scheduled.json](scheduled.json) holds up to 50 sources, including closed
+sources whose action cards still need to complete. A manual `dm` or
+`rehearsal` run requires the Slack bot token.
 
 The same entry point works locally:
 

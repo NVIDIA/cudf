@@ -2,7 +2,7 @@ name: cuDF work tracking
 
 on:
   schedule:
-    - cron: '17 17 * * *'
+    - cron: '17 5,11,17,23 * * *'
   workflow_dispatch:
     inputs:
       mode:
@@ -43,9 +43,9 @@ jobs:
       - name: Refresh work tracking or rehearse DM reminders
         env:
           GH_TOKEN: ${{ secrets.ADD_TO_PROJECT_GITHUB_TOKEN }}
-          SLACK_BOT_TOKEN: ${{ secrets.NV_SLACK_CUDF_WORK_TRACKING_BOT_TOKEN }}
-          TRACKING_MODE: ${{ inputs.mode || 'dm' }}
-          TRACKING_SCOPE: ${{ inputs.scope || vars.CUDF_WORK_TRACKING_SCOPE || 'explicit' }}
+          SLACK_BOT_TOKEN: ${{ (inputs.mode == 'dm' || inputs.mode == 'rehearsal') && secrets.NV_SLACK_CUDF_WORK_TRACKING_BOT_TOKEN || '' }}
+          TRACKING_MODE: ${{ inputs.mode || 'refresh' }}
+          TRACKING_SCOPE: ${{ inputs.scope || vars.CUDF_WORK_TRACKING_SCOPE || 'all-open-prs' }}
         run: >-
           python3 ci/repo_queue/scheduled.py --mode "$TRACKING_MODE" --scope "$TRACKING_SCOPE"
           --output-dir "$RUNNER_TEMP/cudf-work-tracking"

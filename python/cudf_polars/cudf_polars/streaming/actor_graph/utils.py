@@ -453,7 +453,8 @@ async def run_with_reservation[**P, T](
 
 def _column_buffer_tokens(column: plc.Column) -> Iterator[int]:
     for buffer in (column.data(), column.null_mask()):
-        if buffer is not None and buffer.size:
+        # Even a zero-byte span can keep the entire input chunk alive.
+        if buffer is not None:
             yield _buffer_token(buffer)
     for child in column.children():
         yield from _column_buffer_tokens(child)

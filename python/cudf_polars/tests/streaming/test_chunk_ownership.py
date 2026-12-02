@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import asyncio
+import weakref
 from types import SimpleNamespace
 
 import pytest
@@ -15,7 +16,9 @@ from cudf_streaming.table_chunk import TableChunk
 
 from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.containers.column import with_mask_from
-from cudf_polars.dsl.ir import IRExecutionContext
+from cudf_polars.dsl.expressions.base import Col, NamedExpr
+from cudf_polars.dsl.expressions.struct import StructFunction
+from cudf_polars.dsl.ir import DataFrameScan, IRExecutionContext, Select
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph import utils
 
@@ -123,3 +126,42 @@ def test_evaluated_chunk_owns_shared_output_columns(
     else:
         assert copied.to_pylist() == values
     assert fresh.to_pylist() == [4, 5, 6]
+
+
+def test_evaluated_empty_struct_does_not_retain_input(spmd_engine_factory):
+    engine = spmd_engine_factory(StreamingOptions())
+    context = engine.context
+    br = context.br()
+    stream = br.stream_pool.get_stream()
+    host = pl.DataFrame({"s": [{"big": i, "empty": {}} for i in range(3)]})
+    df = DataFrame.from_polars(host, stream)
+    payload = weakref.ref(df.table.columns()[0].child(0).data())
+    chunk = TableChunk.from_pylibcudf_table(
+        df.table, stream, exclusive_view=True, br=br
+    )
+    del df
+
+    dtype = DataType(host.schema["s"])
+    empty_dtype = DataType(pl.Struct({}))
+    field = StructFunction(
+        empty_dtype, StructFunction.Name.FieldByName, ("empty",), Col(dtype, "s")
+    )
+    ir = Select(
+        {"empty": empty_dtype},
+        [NamedExpr("empty", field)],
+        should_broadcast=False,
+        df=DataFrameScan({"s": dtype}, host._df, None),
+    )
+    ir_context = IRExecutionContext(py_executor=engine.py_executor)
+    result = asyncio.run(
+        utils.evaluate_chunk(context, chunk, ir, ir_context=ir_context)
+    )
+    del chunk
+
+    assert payload() is None
+    assert result.is_spillable()
+    (empty,) = result.table_view().columns()
+    assert empty.type().id() == plc.TypeId.STRUCT
+    assert empty.size() == host.height
+    assert empty.num_children() == 0
+    assert empty.null_count() == 0

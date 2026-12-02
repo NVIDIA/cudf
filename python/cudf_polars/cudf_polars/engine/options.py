@@ -239,8 +239,8 @@ class StreamingOptions:
         I/O under both backends, and remote I/O under ``EASY_THREADPOOL``.
         With ``EASY_THREADPOOL`` and local files, consider setting this too:
         the default of 256 is sized for cloud object stores, where each thread
-        waits on one network request, while 16 threads were enough to keep a
-        local NVMe drive busy.
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point.
         Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS``, then ``KVIKIO_NTHREADS``.
         Default: ``16`` for the ``MULTI_POLL`` backend, ``256`` for
         ``EASY_THREADPOOL``.

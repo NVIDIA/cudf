@@ -1167,8 +1167,9 @@ class StreamingExecutor:
         ``MULTI_POLL``, where the pool only serves local file I/O. If you use
         ``EASY_THREADPOOL`` and read local files, consider setting this too:
         the default of 256 is sized for cloud object stores, where each thread
-        waits on one network request, while 16 threads were enough to keep a
-        local NVMe drive busy. This can be set via
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point. This can be
+        set via
 
         - ``executor_options`` passed to ``polars.GPUEngine``
         - the ``CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS`` environment variable

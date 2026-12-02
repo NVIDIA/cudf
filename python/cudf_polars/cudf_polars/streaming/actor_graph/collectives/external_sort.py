@@ -550,7 +550,7 @@ async def sort_partition(
 
 # Number of leading chunks sampled per rank to derive range-partition boundaries
 # when dynamic planning is disabled (with dynamic planning,
-# ``DynamicPlanningOptions.sample_chunk_count`` is used). Boundaries only need to
+# ``DynamicPlanningOptions.sample_byte_count`` is used). Boundaries only need to
 # be *consistent* across ranks for correctness; sample size affects balance.
 _BOUNDARY_SAMPLE_CHUNKS = 8
 
@@ -863,4 +863,4 @@ async def global_sort_external(
         if tracer is not None and any_external:
             tracer.decision = "external_sort"
 
-        await ch_out.drain(context)
+    await ch_out.drain(context)

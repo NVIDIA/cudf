@@ -54,7 +54,30 @@ class ReservationTotal:
 
 
 class ReservationDeltaIngestor:
-    """Maintain checked aggregate balances and emit occupancy transitions."""
+    """
+    Maintain checked aggregate balances and emit occupancy transitions.
+
+    Parameters
+    ----------
+    context : quent_bindings.Context
+        The Quent context, which provides access to the reservation occupancy
+        observer.
+    worker_id : uuid.UUID
+        The worker ID, which is used to identify the worker that is ingesting the
+        reservation deltas.
+    reservable_memory_ids : Mapping[str, uuid.UUID]
+        The mapping of memory type names to memory IDs.
+    registry : ReservationContextRegistry
+        The reservation context registry, which is used to resolve reservation
+        context tokens to attribution.
+
+    Notes
+    -----
+    rapidsmpf records reservation *deltas* (+8, -4, -2, -2, etc.) as
+    reservations are created and, eventually, released. This class
+    aggregates these deltas into totals (grouped by reservation context and memory
+    type) that can be forwarded to Quent for analysis.
+    """
 
     def __init__(
         self,

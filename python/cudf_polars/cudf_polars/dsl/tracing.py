@@ -87,7 +87,7 @@ def log_do_evaluate[IRType: ir.IR, **P](
                     None,
                     error,
                 )
-            except BaseException:
+            except BaseException:  # pragma: no cover
                 _logger.warning(
                     "Quent evaluate failure finalization failed",
                     exc_info=True,
@@ -96,7 +96,7 @@ def log_do_evaluate[IRType: ir.IR, **P](
         else:
             try:
                 runtime.emit_evaluate_end(quent_evaluate_id, result, None)
-            except BaseException:
+            except BaseException:  # pragma: no cover
                 _logger.warning(
                     "Quent evaluate finalization failed",
                     exc_info=True,

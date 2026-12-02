@@ -35,6 +35,7 @@ from __future__ import annotations
 import enum
 import math
 from collections import deque
+from contextlib import AsyncExitStack
 from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
@@ -776,85 +777,90 @@ async def global_sort_external(
     )
 
     preparer = _ChunkPreparer(context, comm, ir, ir_context)
-    prepared_sample: ChunkStore | None = None
-    try:
-        prepared_sample, local_candidates_list = await preparer.prepare_sample(
-            sampled_chunks, by, num_partitions
-        )
+    async with AsyncExitStack() as stack:
+        prepared_sample: ChunkStore | None = None
+        try:
+            prepared_sample, local_candidates_list = await preparer.prepare_sample(
+                sampled_chunks, by, num_partitions
+            )
 
-        need_allgather = comm.nranks > 1 and not metadata_in.duplicated
-        sort_boundaries_df = await compute_sort_boundaries(
-            context,
-            comm,
-            ir_context,
-            local_candidates_list,
-            ir,
-            by,
-            num_partitions,
-            collective_ids.pop() if need_allgather else None,
-        )
+            need_allgather = comm.nranks > 1 and not metadata_in.duplicated
+            sort_boundaries_df = await compute_sort_boundaries(
+                context,
+                comm,
+                ir_context,
+                local_candidates_list,
+                ir,
+                by,
+                num_partitions,
+                collective_ids.pop() if need_allgather else None,
+            )
 
-        await send_metadata(
-            ch_out,
-            context,
-            ChannelMetadata(
-                local_count=max(1, num_partitions // comm.nranks),
-                # Only claim row ordering: the emitted chunks are not guaranteed
-                # to line up with ``sort_boundaries_df``, so no boundaries promise.
-                partitioning=Partitioning(
-                    row_orderings=(
-                        RowOrdering(sort_to_order_keys(ir), RowOrderingScope.GLOBAL),
+            await send_metadata(
+                ch_out,
+                context,
+                ChannelMetadata(
+                    local_count=max(1, num_partitions // comm.nranks),
+                    # Only claim row ordering: the emitted chunks are not guaranteed
+                    # to line up with ``sort_boundaries_df``, so no boundaries promise.
+                    partitioning=Partitioning(
+                        row_orderings=(
+                            RowOrdering(
+                                sort_to_order_keys(ir), RowOrderingScope.GLOBAL
+                            ),
+                        ),
                     ),
                 ),
-            ),
-        )
+            )
 
-        shuffle = ShuffleManager(
-            context,
-            comm,
-            num_partitions,
-            collective_ids.pop(),
-            partition_assignment=PartitionAssignment.CONTIGUOUS,
-        )
+            shuffle = await stack.enter_async_context(
+                ShuffleManager(
+                    context,
+                    comm,
+                    num_partitions,
+                    collective_ids.pop(),
+                    partition_assignment=PartitionAssignment.CONTIGUOUS,
+                )
+            )
 
-        await _stream_chunks_into_shuffle(
-            context,
-            comm,
-            ir,
-            ir_context,
-            shuffle,
-            prepared_sample,
-            preparer,
-            ch_in,
-            metadata_in,
-            sort_boundaries_df,
-            by,
-        )
-    finally:
-        # Release the sample stores if preparation, boundary computation or
-        # the shuffle insertion fails part-way (iteration drains them, so
-        # this is a no-op on success).
-        sampled_chunks.clear()
-        if prepared_sample is not None:
-            prepared_sample.clear()
+            await _stream_chunks_into_shuffle(
+                context,
+                comm,
+                ir,
+                ir_context,
+                shuffle,
+                prepared_sample,
+                preparer,
+                ch_in,
+                metadata_in,
+                sort_boundaries_df,
+                by,
+            )
+        finally:
+            # Release the sample stores if preparation, boundary computation or
+            # the shuffle insertion fails part-way (iteration drains them, so
+            # this is a no-op on success).
+            sampled_chunks.clear()
+            if prepared_sample is not None:
+                prepared_sample.clear()
 
-    order_keys = sort_to_order_keys(build_post_sort_ir(ir))
-    batch_bytes = batch_bytes_for(executor.target_partition_size)
-    any_external = False
-    for partition_id in shuffle.local_partitions():
-        method = await sort_partition(
-            context,
-            ir_context,
-            ch_out,
-            shuffle.extract_pieces(partition_id),
-            order_keys,
-            ir.schema,
-            partition_id,
-            batch_bytes=batch_bytes,
-            tracer=tracer,
-        )
-        any_external |= method is _PartitionSort.EXTERNAL
-    if tracer is not None and any_external:
-        tracer.decision = "external_sort"
+        order_keys = sort_to_order_keys(build_post_sort_ir(ir))
+        batch_bytes = batch_bytes_for(executor.target_partition_size)
+        any_external = False
+        for partition_id in shuffle.local_partitions():
+            method = await sort_partition(
+                context,
+                ir_context,
+                ch_out,
+                shuffle.extract_pieces(partition_id),
+                order_keys,
+                ir.schema,
+                partition_id,
+                batch_bytes=batch_bytes,
+                tracer=tracer,
+            )
+            any_external |= method is _PartitionSort.EXTERNAL
+        if tracer is not None and any_external:
+            tracer.decision = "external_sort"
 
-    await ch_out.drain(context)
+        await ch_out.drain(context)

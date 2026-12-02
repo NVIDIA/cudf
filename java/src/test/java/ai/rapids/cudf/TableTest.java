@@ -14,10 +14,14 @@ import ai.rapids.cudf.HostColumnVector.ListType;
 import ai.rapids.cudf.HostColumnVector.StructData;
 import ai.rapids.cudf.HostColumnVector.StructType;
 
+import ai.rapids.cudf.ast.AstExpression;
 import ai.rapids.cudf.ast.BinaryOperation;
 import ai.rapids.cudf.ast.BinaryOperator;
 import ai.rapids.cudf.ast.ColumnReference;
 import ai.rapids.cudf.ast.CompiledExpression;
+import ai.rapids.cudf.ast.JitErrorPolicy;
+import ai.rapids.cudf.ast.JitOperation;
+import ai.rapids.cudf.ast.JitOperator;
 import ai.rapids.cudf.ast.TableReference;
 import com.google.common.base.Charsets;
 import com.google.common.collect.Lists;
@@ -2785,6 +2789,78 @@ public class TableTest extends CudfTestBase {
   }
 
   @Test
+  void testDirectInnerJoinGatherMaps() {
+    try (ColumnVector leftKeys = ColumnVector.fromUnsignedInts(2, 3, 9, 0, 1, 7, 4, 6, 5, 8, 6);
+         ColumnVector rightKeys = ColumnVector.fromUnsignedInts(6, 5, 9, 8, 10, 32);
+         Table expected = new Table.TestBuilder()
+             .column(2, 7, 8, 9, 10) // left
+             .column(2, 0, 1, 3, 0) // right
+             .build()) {
+      checkInnerDistinctJoinGatherMaps(
+          Table.directInnerJoinGatherMaps(leftKeys, rightKeys, 64), expected);
+    }
+  }
+
+  @Test
+  void testDirectInnerJoinGatherMapsEmpty() {
+    try (ColumnVector leftKeys = ColumnVector.fromUnsignedInts();
+         ColumnVector rightKeys = ColumnVector.fromUnsignedInts(1, 0);
+         Table expected = new Table.TestBuilder()
+             .column(new Integer[0]) // left
+             .column(new Integer[0]) // right
+             .build()) {
+      checkInnerDistinctJoinGatherMaps(
+          Table.directInnerJoinGatherMaps(leftKeys, rightKeys, 2), expected);
+    }
+  }
+
+  @Test
+  void testDirectInnerJoinGatherMapsEmptyRight() {
+    try (ColumnVector leftKeys = ColumnVector.fromUnsignedInts();
+         ColumnVector rightKeys = ColumnVector.fromUnsignedInts();
+         Table expected = new Table.TestBuilder()
+             .column(new Integer[0]) // left
+             .column(new Integer[0]) // right
+             .build()) {
+      checkInnerDistinctJoinGatherMaps(
+          Table.directInnerJoinGatherMaps(leftKeys, rightKeys, 0), expected);
+    }
+  }
+
+  @Test
+  void testDirectInnerJoinGatherMapsNoMatch() {
+    try (ColumnVector leftKeys = ColumnVector.fromUnsignedInts(0, 2, 4, 2);
+         ColumnVector rightKeys = ColumnVector.fromUnsignedInts(5, 1, 3);
+         Table expected = new Table.TestBuilder()
+             .column(new Integer[0]) // left
+             .column(new Integer[0]) // right
+             .build()) {
+      checkInnerDistinctJoinGatherMaps(
+          Table.directInnerJoinGatherMaps(leftKeys, rightKeys, 8), expected);
+    }
+  }
+
+  @Test
+  void testDirectInnerJoinGatherMapsInvalidArguments() {
+    try (ColumnVector uint32Keys = ColumnVector.fromUnsignedInts(0, 1, 2);
+         ColumnVector int32Keys = ColumnVector.fromInts(0, 1, 2);
+         ColumnVector nullableKeys = ColumnVector.fromBoxedUnsignedInts(0, null, 2)) {
+      assertThrows(CudfException.class,
+          () -> Table.directInnerJoinGatherMaps(int32Keys, uint32Keys, 3));
+      assertThrows(CudfException.class,
+          () -> Table.directInnerJoinGatherMaps(uint32Keys, int32Keys, 3));
+      assertThrows(CudfException.class,
+          () -> Table.directInnerJoinGatherMaps(nullableKeys, uint32Keys, 3));
+      assertThrows(CudfException.class,
+          () -> Table.directInnerJoinGatherMaps(uint32Keys, nullableKeys, 3));
+      assertThrows(CudfException.class,
+          () -> Table.directInnerJoinGatherMaps(uint32Keys, uint32Keys, 2));
+      assertThrows(IllegalArgumentException.class,
+          () -> Table.directInnerJoinGatherMaps(uint32Keys, uint32Keys, -1));
+    }
+  }
+
+  @Test
   void testInnerDistinctJoinGatherMapsWithNested() {
     StructType structType = new StructType(false,
         new BasicType(false, DType.STRING),
@@ -3130,6 +3206,116 @@ public class TableTest extends CudfTestBase {
           assertEquals(0, leftFilteredMap.getRowCount());
           assertEquals(0, rightFilteredMap.getRowCount());
         }
+      }
+    }
+  }
+
+  @Test
+  void testFilterJoinGatherMapsJitMatchesAst() {
+    final int inv = Integer.MIN_VALUE;
+    BinaryOperation expression = new BinaryOperation(BinaryOperator.GREATER,
+        new ColumnReference(0, TableReference.LEFT),
+        new ColumnReference(0, TableReference.RIGHT));
+    try (Table leftKeys = new Table.TestBuilder().column(1, 2).build();
+         Table rightKeys = new Table.TestBuilder().column(1, 3).build();
+         Table leftConditional = new Table.TestBuilder().column(10, 20).build();
+         Table rightConditional = new Table.TestBuilder().column(5, 30).build();
+         HashJoin rightHash = new HashJoin(rightKeys, false);
+         CompiledExpression astCondition = expression.compile();
+         CompiledExpression jitCondition = expression.compileJit()) {
+      for (JoinKind kind : JoinKind.values()) {
+        int[] expectedLeft = kind == JoinKind.INNER ? new int[]{0} :
+            kind == JoinKind.LEFT ? new int[]{0, 1} : new int[]{inv, 0, 1};
+        int[] expectedRight = kind == JoinKind.INNER ? new int[]{0} :
+            kind == JoinKind.LEFT ? new int[]{0, inv} : new int[]{1, 0, inv};
+        try (ColumnVector expectedLeftColumn = ColumnVector.fromInts(expectedLeft);
+             ColumnVector expectedRightColumn = ColumnVector.fromInts(expectedRight);
+             Table expected = new Table(expectedLeftColumn, expectedRightColumn)) {
+          GatherMap[] equalityMaps = equalityJoinGatherMaps(leftKeys, rightHash, kind);
+          try (GatherMap leftEqualityMap = equalityMaps[0];
+               GatherMap rightEqualityMap = equalityMaps[1]) {
+            GatherMap[] astMaps = Table.filterJoinGatherMaps(
+                leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+                astCondition, kind);
+            try (GatherMap astLeft = astMaps[0]; GatherMap astRight = astMaps[1]) {
+              assertGatherMapsEqualUnordered(expected, astMaps);
+            }
+            GatherMap[] jitMaps = Table.filterJoinGatherMaps(
+                leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+                jitCondition, kind);
+            try (GatherMap jitLeft = jitMaps[0]; GatherMap jitRight = jitMaps[1]) {
+              assertGatherMapsEqualUnordered(expected, jitMaps);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testFilterJoinGatherMapsJitWithJitOperation() {
+    final int inv = Integer.MIN_VALUE;
+    // left.price * left.qty > right.limit, where an overflowing product never matches.
+    AstExpression expression = new BinaryOperation(BinaryOperator.GREATER,
+        new JitOperation(JitOperator.MUL_OVERFLOW, JitErrorPolicy.NULLIFY,
+            new ColumnReference(0, TableReference.LEFT),
+            new ColumnReference(1, TableReference.LEFT)),
+        new ColumnReference(0, TableReference.RIGHT));
+    try (Table leftKeys = new Table.TestBuilder().column(1, 1, 1, 2).build();
+         Table rightKeys = new Table.TestBuilder().column(1, 2).build();
+         Table leftConditional = new Table.TestBuilder()
+             .column(2, 10, 100000, 3)
+             .column(3, 1, 100000, 5)
+             .build();
+         Table rightConditional = new Table.TestBuilder().column(5, 20).build();
+         HashJoin rightHash = new HashJoin(rightKeys, false);
+         CompiledExpression condition = expression.compileJit()) {
+      for (JoinKind kind : JoinKind.values()) {
+        int[] expectedLeft = kind == JoinKind.INNER ? new int[]{0, 1} :
+            kind == JoinKind.LEFT ? new int[]{0, 1, 2, 3} : new int[]{inv, 0, 1, 2, 3};
+        int[] expectedRight = kind == JoinKind.INNER ? new int[]{0, 0} :
+            kind == JoinKind.LEFT ? new int[]{0, 0, inv, inv} : new int[]{1, 0, 0, inv, inv};
+        try (ColumnVector expectedLeftColumn = ColumnVector.fromInts(expectedLeft);
+             ColumnVector expectedRightColumn = ColumnVector.fromInts(expectedRight);
+             Table expected = new Table(expectedLeftColumn, expectedRightColumn)) {
+          GatherMap[] equalityMaps = equalityJoinGatherMaps(leftKeys, rightHash, kind);
+          try (GatherMap leftEqualityMap = equalityMaps[0];
+               GatherMap rightEqualityMap = equalityMaps[1]) {
+            GatherMap[] filteredMaps = Table.filterJoinGatherMaps(
+                leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+                condition, kind);
+            try (GatherMap leftFilteredMap = filteredMaps[0];
+                 GatherMap rightFilteredMap = filteredMaps[1]) {
+              assertGatherMapsEqualUnordered(expected, filteredMaps);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testFilterJoinGatherMapsJitPropagatesEvaluationError() {
+    AstExpression expression = new BinaryOperation(BinaryOperator.GREATER,
+        new JitOperation(JitOperator.MUL_OVERFLOW,
+            new ColumnReference(0, TableReference.LEFT),
+            new ColumnReference(1, TableReference.LEFT)),
+        new ColumnReference(0, TableReference.RIGHT));
+    try (Table leftKeys = new Table.TestBuilder().column(1, 1).build();
+         Table rightKeys = new Table.TestBuilder().column(1).build();
+         Table leftConditional = new Table.TestBuilder()
+             .column(2, 100000)
+             .column(3, 100000)
+             .build();
+         Table rightConditional = new Table.TestBuilder().column(5).build();
+         HashJoin rightHash = new HashJoin(rightKeys, false);
+         CompiledExpression condition = expression.compileJit()) {
+      GatherMap[] equalityMaps = leftKeys.innerJoinGatherMaps(rightHash);
+      try (GatherMap leftEqualityMap = equalityMaps[0];
+           GatherMap rightEqualityMap = equalityMaps[1]) {
+        assertThrows(CudfException.class, () -> Table.filterJoinGatherMaps(
+            leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+            condition, JoinKind.INNER));
       }
     }
   }

@@ -392,13 +392,13 @@ size_t CompactProtocolWriter::write(PageHeader const& page_hdr)
 
 void CompactProtocolFieldWriter::put_byte(uint8_t v) { writer.m_buf.push_back(v); }
 
-void CompactProtocolFieldWriter::put_byte(uint8_t const* raw, uint32_t len)
+void CompactProtocolFieldWriter::put_bytes(uint8_t const* raw, uint32_t len)
 {
   for (uint32_t i = 0; i < len; i++)
     writer.m_buf.push_back(raw[i]);
 }
 
-void CompactProtocolFieldWriter::put_byte(std::string_view str)
+void CompactProtocolFieldWriter::put_bytes(std::string_view str)
 {
   for (char const c : str)
     writer.m_buf.push_back(static_cast<uint8_t>(c));
@@ -533,7 +533,7 @@ inline void CompactProtocolFieldWriter::field_struct_blob(int field,
                                                           std::vector<uint8_t> const& val)
 {
   put_field_header(field, current_field_value, FieldType::STRUCT);
-  put_byte(val.data(), static_cast<uint32_t>(val.size()));
+  put_bytes(val.data(), static_cast<uint32_t>(val.size()));
   put_byte(0);
   current_field_value = field;
 }
@@ -542,7 +542,7 @@ inline void CompactProtocolFieldWriter::field_binary(int field, std::vector<uint
 {
   put_field_header(field, current_field_value, FieldType::BINARY);
   put_uint(val.size());
-  put_byte(val.data(), static_cast<uint32_t>(val.size()));
+  put_bytes(val.data(), static_cast<uint32_t>(val.size()));
   current_field_value = field;
 }
 
@@ -550,7 +550,7 @@ inline void CompactProtocolFieldWriter::field_string(int field, std::string cons
 {
   put_field_header(field, current_field_value, FieldType::BINARY);
   put_uint(val.size());
-  put_byte(val);
+  put_bytes(val);
   current_field_value = field;
 }
 
@@ -562,7 +562,7 @@ inline void CompactProtocolFieldWriter::field_string_list(int field,
   if (val.size() >= 0xf) put_uint(val.size());
   for (auto& v : val) {
     put_uint(v.size());
-    put_byte(v);
+    put_bytes(v);
   }
   current_field_value = field;
 }

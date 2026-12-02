@@ -507,6 +507,29 @@ retained, but any reminder for such an episode waits until its review is
 late. Other action clocks keep their own thresholds. Other owners are shown
 as GitHub links in full-trial DMs, with no Slack mapping required.
 
+### Incremental board refresh from a persistent host
+
+Reuse the same private output directory across runs:
+
+```sh
+python3 ci/repo_queue/scheduled.py --scope all-open-prs --mode refresh \
+  --reuse-evidence --output-dir /tmp/cudf-queue/incremental
+```
+
+The first run collects all evidence. Later runs always fetch the open PR
+inventory, revisit tracked sources absent from that inventory for closeout,
+and recalculate review age for every PR. Ready PRs with matching inventory and
+recent, complete evidence may skip the detailed API calls. The next run after
+evidence reaches 24 hours fetches it again, so base-branch changes and CI
+updates that do not alter the inventory can take up to 24 hours to appear.
+Known or undetermined merge conflicts are always checked fresh. The private
+checkpoint is replaced only after a successful run.
+
+Use `--mode preview` for read-only runs. Evidence reuse is unavailable in DM
+mode. This is an option for a persistent host; the hosted Actions schedule
+uses a fresh temporary directory and still collects full evidence. Do not
+upload the local checkpoint to a public workflow cache.
+
 ## Scheduled DM delivery
 
 [scheduled.json](scheduled.json) limits unattended runs to an explicit selection of up to 50

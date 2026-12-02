@@ -2580,7 +2580,7 @@ writer::impl::impl(std::vector<std::unique_ptr<data_sink>> sinks,
   init_state();
 }
 
-writer::impl::~impl() { close(); }
+writer::impl::~impl() { write_file_footers(); }
 
 void writer::impl::init_state()
 {
@@ -2793,12 +2793,11 @@ void writer::impl::write_parquet_data_to_sink(
   }
 }
 
-std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
-  std::vector<std::string> const& column_chunks_file_path)
+bool writer::impl::write_file_footers()
 {
-  if (_closed) { return nullptr; }
+  if (_closed) { return false; }
   _closed = true;
-  if (not _last_write_successful) { return nullptr; }
+  if (not _last_write_successful) { return false; }
   for (size_t p = 0; p < _out_sink.size(); p++) {
     std::vector<uint8_t> buffer;
     CompactProtocolWriter cpw(&buffer);
@@ -2857,6 +2856,13 @@ std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
     _out_sink[p]->host_write(&fendr, sizeof(fendr));
     _out_sink[p]->flush();
   }
+  return true;
+}
+
+std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
+  std::vector<std::string> const& column_chunks_file_path)
+{
+  if (not write_file_footers()) { return nullptr; }
 
   // Output raw file metadata
   std::vector<uint8_t> buffer;

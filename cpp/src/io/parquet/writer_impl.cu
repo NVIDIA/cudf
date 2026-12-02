@@ -55,6 +55,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #ifndef CUDF_VERSION
@@ -202,6 +203,20 @@ struct aggregate_writer_metadata {
 };
 
 namespace {
+
+/**
+ * @brief Checks that a serialized footer fits in the 32-bit footer length of the file ender.
+ *
+ * @param footer_size Size of the serialized footer in bytes
+ * @return The footer length to store in the file ender
+ */
+uint32_t checked_footer_len(size_t footer_size)
+{
+  CUDF_EXPECTS(footer_size <= std::numeric_limits<uint32_t>::max(),
+               "Parquet footer exceeds the maximum size of 4 GiB",
+               std::overflow_error);
+  return static_cast<uint32_t>(footer_size);
+}
 
 /**
  * @brief Convert a mask of encodings to a vector.
@@ -2836,7 +2851,7 @@ std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
       });
     }
     buffer.resize(0);
-    file_ender_s fendr{.footer_len = static_cast<uint32_t>(cpw.write(_agg_meta->get_metadata(p))),
+    file_ender_s fendr{.footer_len = checked_footer_len(cpw.write(_agg_meta->get_metadata(p))),
                        .magic      = parquet_magic};
     _out_sink[p]->host_write(buffer.data(), buffer.size());
     _out_sink[p]->host_write(&fendr, sizeof(fendr));
@@ -2858,9 +2873,8 @@ std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
   if (column_chunks_file_path.size() > 0) { _agg_meta->set_file_paths(column_chunks_file_path); }
 
   CompactProtocolWriter cpw(&buffer);
-  file_ender_s fendr{
-    .footer_len = static_cast<uint32_t>(cpw.write(_agg_meta->get_merged_metadata())),
-    .magic      = parquet_magic};
+  file_ender_s fendr{.footer_len = checked_footer_len(cpw.write(_agg_meta->get_merged_metadata())),
+                     .magic      = parquet_magic};
   buffer.insert(buffer.end(),
                 reinterpret_cast<uint8_t const*>(&fendr),
                 reinterpret_cast<uint8_t const*>(&fendr) + sizeof(fendr));
@@ -2944,7 +2958,7 @@ std::unique_ptr<std::vector<uint8_t>> writer::merge_row_group_metadata(
   output.insert(output.end(),
                 reinterpret_cast<uint8_t const*>(&fhdr),
                 reinterpret_cast<uint8_t const*>(&fhdr) + sizeof(fhdr));
-  fendr.footer_len = static_cast<uint32_t>(cpw.write(md));
+  fendr.footer_len = checked_footer_len(cpw.write(md));
   fendr.magic      = parquet_magic;
   output.insert(output.end(),
                 reinterpret_cast<uint8_t const*>(&fendr),

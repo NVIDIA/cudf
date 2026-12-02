@@ -15,6 +15,7 @@
 #include <cuda/stream>
 
 #include <limits>
+#include <stdexcept>
 
 namespace cudf::io::detail {
 constexpr int32_t batch_size    = (1 << 5);
@@ -717,7 +718,8 @@ void gpu_unsnap(device_span<device_span<uint8_t const> const> inputs,
 {
   if (inputs.empty()) { return; }
   CUDF_EXPECTS(inputs.size() <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
-               "Number of Snappy inputs exceeds the maximum grid size");
+               "Number of Snappy inputs exceeds the maximum grid size",
+               std::overflow_error);
 
   dim3 dim_block(128, 1);  // 4 warps per stream, 1 stream per block
   dim3 dim_grid(inputs.size(), 1);

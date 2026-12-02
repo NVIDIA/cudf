@@ -146,6 +146,12 @@ class StringMethods(BaseAccessor):
                 new_col = new_col.astype(
                     np.dtype("float64" if new_col.has_nulls() else "int64")
                 )
+        elif (
+            not len(new_col)
+            and self._column.dtype == np.dtype("object")
+            and _allow_pandas_fallback()
+        ):
+            new_col = new_col.astype(np.dtype("int64"))
         return self._return_or_inplace(new_col)
 
     def _pandas_arrow_strings(self) -> bool:
@@ -722,6 +728,15 @@ class StringMethods(BaseAccessor):
         if group_names:
             pat = self._remove_named_capture_groups(pat)
         data = self._column.extract(pat, flags)
+        if (
+            self._column.dtype == np.dtype("object")
+            and _allow_pandas_fallback()
+            and any(column.has_nulls() for column in data.values())
+        ):
+            # Object output can distinguish missing input from an unmatched group.
+            raise MixedTypeError(
+                "Object string extraction requires pandas for null results"
+            )
         if len(data) == 1 and not expand:
             return self._return_or_inplace(
                 data[0], replace_name=group_names.get(0)
@@ -921,6 +936,16 @@ class StringMethods(BaseAccessor):
         if regex and not case:
             raise NotImplementedError(
                 "`case=False` only supported when `regex=False`"
+            )
+
+        if (
+            na is pd.NA
+            and self._column.dtype == np.dtype("object")
+            and self._column.has_nulls()
+            and _allow_pandas_fallback()
+        ):
+            raise MixedTypeError(
+                "Object string results cannot preserve explicit pd.NA"
             )
 
         if is_scalar(pat):
@@ -1177,9 +1202,9 @@ class StringMethods(BaseAccessor):
         # Pandas forces non-regex replace when pat is a single-character
         if regex is True and len(pat) > 0:
             self._check_pandas_end_anchor(cast("str", pat))
-            if self._pandas_arrow_strings() and re.search(r"\\[0-9]", repl):
+            if _allow_pandas_fallback() and re.search(r"\\[0-9]", repl):
                 raise NotImplementedError(
-                    "Arrow replacement backreferences require pandas"
+                    "Regex replacement backreferences require pandas"
                 )
             result = self._column.replace_re(
                 pat,  # type: ignore[arg-type]
@@ -2981,6 +3006,15 @@ class StringMethods(BaseAccessor):
                     n,
                 )
 
+        if (
+            expand
+            and len(result_table) == 1
+            and isinstance(self._parent, cudf.Index)
+            and _allow_pandas_fallback()
+        ):
+            raise NotImplementedError(
+                "Expanded Index right split may return an Index"
+            )
         return self._return_or_inplace(result_table, expand=expand)
 
     def split_part(

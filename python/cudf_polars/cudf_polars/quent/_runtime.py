@@ -326,7 +326,7 @@ class QuentWorkerRuntime:
             self._ingest_reservation_deltas(events)
             return True
 
-    def retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
+    def _retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
         """Finish recording on the old resource and start a fresh session."""
         with self._reservation_events_lock:
             old_resource = self.buffer_resource
@@ -374,7 +374,7 @@ class QuentWorkerRuntime:
                 configured_limit=configured_limit,
             )
 
-    def detach_buffer_resource(self) -> None:  # TODO: update the name?
+    def _detach_buffer_resource(self) -> None:
         """Finish recording before the owning streaming Context is shut down."""
         with self._reservation_events_lock:
             buffer_resource = self.buffer_resource
@@ -391,7 +391,7 @@ class QuentWorkerRuntime:
     def _ingest_reservation_deltas(self, events: ReservationEventBatch) -> None:
         try:
             self.reservation_ingestor.ingest(events)
-        except Exception:
+        except Exception:  # pragma: no cover
             _logger.warning(
                 "Discarding invalid reservation telemetry batch", exc_info=True
             )

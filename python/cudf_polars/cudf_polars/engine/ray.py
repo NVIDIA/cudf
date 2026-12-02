@@ -455,7 +455,7 @@ class RankActor:
         # Drop persisted partitions before tearing down the Context.
         rank_local_store.close_all()
         if self._quent_worker_runtime is not None:
-            self._quent_worker_runtime.detach_buffer_resource()
+            self._quent_worker_runtime._detach_buffer_resource()
         self._ctx.shutdown()
         self._ctx = None
         self._rapidsmpf_options = Options.deserialize(rapidsmpf_options_as_bytes)
@@ -479,7 +479,7 @@ class RankActor:
         self._mr = self._ctx.br().device_mr_adaptor()
         rmm.mr.set_current_device_resource(self._mr)
         if self._quent_worker_runtime is not None:
-            self._quent_worker_runtime.retarget_buffer_resource(self._ctx.br())
+            self._quent_worker_runtime._retarget_buffer_resource(self._ctx.br())
 
     def shutdown(self) -> None:
         """

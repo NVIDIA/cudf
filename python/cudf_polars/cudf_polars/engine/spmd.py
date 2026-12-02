@@ -1098,7 +1098,7 @@ class SPMDEngine(StreamingEngine):
         # Free persisted partitions before the Context is torn down.
         self._drop_persisted()
         if self._quent_worker_runtime is not None:
-            self._quent_worker_runtime.detach_buffer_resource()
+            self._quent_worker_runtime._detach_buffer_resource()
         # Same-thread shutdown, _reset runs on the thread that built the
         # Context (the test driver's main thread). The per-engine RMM
         # resource is kept alive across resets, see :meth:`_cleanup_ctx`.
@@ -1126,7 +1126,7 @@ class SPMDEngine(StreamingEngine):
             new_quent_context = self._set_quent(new_quent_context)
             executor_options["quent_context"] = new_quent_context
         elif self._quent_worker_runtime is not None:
-            self._quent_worker_runtime.retarget_buffer_resource(self._ctx.br())
+            self._quent_worker_runtime._retarget_buffer_resource(self._ctx.br())
 
         effective_quent_context = executor_options["quent_context"]
         engine_id = (

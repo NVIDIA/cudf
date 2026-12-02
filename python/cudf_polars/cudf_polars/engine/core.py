@@ -311,7 +311,7 @@ class StreamingEngine(pl.GPUEngine):
     singleton, this overrides mutable prior ``kvikio.defaults.set(...)`` calls
     made in the process. The ``MULTI_POLL`` reactor settings are process-lifetime
     values: after the first remote I/O, subsequent engines must use the same
-    values. Engine creation also configures kvikio's thread pool (default 32
+    values. Engine creation also configures kvikio's thread pool (default 16
     threads under ``MULTI_POLL``, where it serves only local file I/O, and 256
     under ``EASY_THREADPOOL``), which blocks any concurrent kvikio IO in the
     process until in-flight IO completes. Use the ``kvikio_nthreads`` executor

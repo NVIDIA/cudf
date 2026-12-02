@@ -30,9 +30,13 @@
 #include <thrust/for_each.h>
 
 #include <algorithm>
+#include <format>
 #include <functional>
 #include <numeric>
+#include <optional>
+#include <stdexcept>
 #include <tuple>
+#include <utility>
 #include <vector>
 
 namespace cudf::io::parquet::detail {
@@ -224,7 +228,12 @@ void remap_dict_indices_by_chunk(cudf::device_span<int32_t> indices,
  */
 class referenced_columns_collector : public ast::detail::expression_transformer {
  public:
-  explicit referenced_columns_collector(size_t num_columns) : _columns(num_columns, false) {}
+  referenced_columns_collector(std::optional<std::reference_wrapper<ast::expression const>> expr,
+                               size_t num_columns)
+    : _columns(num_columns, false)
+  {
+    if (expr.has_value()) { expr.value().get().accept(*this); }
+  }
 
   std::reference_wrapper<ast::expression const> visit(ast::literal const& expr) override
   {
@@ -233,13 +242,15 @@ class referenced_columns_collector : public ast::detail::expression_transformer 
 
   std::reference_wrapper<ast::expression const> visit(ast::column_reference const& expr) override
   {
-    auto const idx = static_cast<size_t>(expr.get_column_index());
-    if (idx < _columns.size()) { _columns[idx] = true; }
+    auto const idx = expr.get_column_index();
+    CUDF_EXPECTS(idx >= 0 and std::cmp_less(idx, _columns.size()),
+                 std::format("Parquet filter references an out of range column index {}", idx),
+                 std::out_of_range);
+    _columns[idx] = true;
     return expr;
   }
 
-  std::reference_wrapper<ast::expression const> visit(
-    [[maybe_unused]] ast::column_name_reference const& expr) override
+  std::reference_wrapper<ast::expression const> visit(ast::column_name_reference const&) override
   {
     CUDF_FAIL("Column name references are resolved before the filter is converted");
   }
@@ -282,13 +293,8 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
   // AST/JIT filters evaluate predicates on materialized STRING columns, so a column the filter
   // references stays off the fast path; `finalize_output` encodes its filtered STRING result to
   // DICTIONARY32 via the post-hoc `dictionary::detail::encode` fallback.
-  auto const filter_columns = [&] {
-    referenced_columns_collector collector{_output_buffers.size()};
-    if (auto const expr = _expr_conv.get_converted_expr(); expr.has_value()) {
-      expr.value().get().accept(collector);
-    }
-    return std::move(collector).columns();
-  }();
+  auto const filter_columns =
+    referenced_columns_collector{_expr_conv.get_converted_expr(), _output_buffers.size()}.columns();
 
   auto const elig = compute_dict_transcode_eligibility(pass, _input_columns, _output_buffers);
   std::transform(elig.begin(),

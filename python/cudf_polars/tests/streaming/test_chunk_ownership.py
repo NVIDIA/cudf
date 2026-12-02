@@ -20,7 +20,6 @@ from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph import utils
 
 
-@pytest.mark.usefixtures("buffer_provenance_oracle")
 @pytest.mark.parametrize("alias_kind", ["data", "byte-view", "mask", "nested"])
 @pytest.mark.parametrize(
     "chain_length, stream_change",

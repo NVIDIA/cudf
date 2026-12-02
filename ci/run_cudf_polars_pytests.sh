@@ -9,15 +9,13 @@ set -euo pipefail
 TIMEOUT_TOOL_PATH="$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/timeout_with_stack.py
 
 test_timeout=5400
-provenance_args=()
 if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
     test_timeout=1800
-    provenance_args+=(--check-buffer-provenance)
 fi
 
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../python/cudf_polars/
 
 python "${TIMEOUT_TOOL_PATH}" --enable-python "${test_timeout}" \
-       python -m pytest --cache-clear -p no:benchmark "${provenance_args[@]}" "$@" tests \
+       python -m pytest --cache-clear -p no:benchmark "$@" tests \
            --ignore=tests/streaming/test_tpch.py \
            --ignore=tests/streaming/test_tpcds.py

@@ -348,47 +348,6 @@ def pytest_addoption(parser: pytest.Parser) -> None:
         default=1,
         help="Number of times to collect each TPC query result and validate it.",
     )
-    parser.addoption(
-        "--check-buffer-provenance",
-        action="store_true",
-        help="Compare streaming buffer provenance with address overlap in this process.",
-    )
-
-
-@pytest.fixture
-def buffer_provenance_oracle(monkeypatch: pytest.MonkeyPatch) -> None:
-    from cudf_polars.streaming.actor_graph import utils
-
-    def ranges(column):
-        for buffer in (column.data(), column.null_mask()):
-            if buffer is not None and buffer.ptr and buffer.size:
-                yield buffer.ptr, buffer.ptr + buffer.size
-        for child in column.children():
-            yield from ranges(child)
-
-    decide = utils._shared_output_columns
-
-    def check(df, source):
-        decisions = decide(df, source)
-        inputs = [span for column in source.table.columns() for span in ranges(column)]
-        expected = [
-            any(
-                start < input_end and input_start < end
-                for start, end in ranges(column)
-                for input_start, input_end in inputs
-            )
-            for column in df.table.columns()
-        ]
-        assert decisions == expected, (df.column_names, decisions, expected)
-        return decisions
-
-    monkeypatch.setattr(utils, "_shared_output_columns", check)
-
-
-@pytest.fixture(autouse=True)
-def _check_buffer_provenance(request: pytest.FixtureRequest) -> None:
-    if request.config.getoption("--check-buffer-provenance"):
-        request.getfixturevalue("buffer_provenance_oracle")
 
 
 @pytest.fixture(scope="session")

@@ -393,10 +393,10 @@ def write_to_dataset(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
-    file_columns: set[Hashable] | None = None,
     store_schema=False,
     page_level_compression: bool = False,
     filesystem=None,
+    file_columns: set[Hashable] | None = None,
 ):
     """Wraps `to_parquet` to write partitioned Parquet datasets.
     For each combination of partition group and value,
@@ -485,9 +485,6 @@ def write_to_dataset(
     output_as_binary : set, optional, default None
         If a column name is present in the set, that column will be output as
         unannotated binary, rather than the default 'UTF-8'.
-    file_columns : set, optional, default None
-        If a struct column name is present in the set, that column will be
-        output with the Parquet ``FILE`` logical type.
     store_schema : bool, default False
         If ``True``, enable computing and writing arrow schema to Parquet
         file footer's key-value metadata section for faithful round-tripping.
@@ -496,6 +493,9 @@ def write_to_dataset(
         allow each page to independently decide whether to compress based on
         compression ratio. Pages that do not benefit from compression will
         be written uncompressed.
+    file_columns : set, optional, default None
+        If a struct column name is present in the set, that column will be
+        output with the Parquet ``FILE`` logical type.
     """
 
     if filesystem is not None:
@@ -1602,11 +1602,11 @@ def to_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
-    file_columns: set[Hashable] | None = None,
     store_schema=False,
     page_level_compression: bool = False,
     *args,
     filesystem=None,
+    file_columns: set[Hashable] | None = None,
     **kwargs,
 ):
     """{docstring}"""

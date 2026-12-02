@@ -7898,9 +7898,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         column_encoding=None,
         column_type_length=None,
         output_as_binary=None,
-        file_columns=None,
         *args,
         filesystem=None,
+        file_columns=None,
         **kwargs,
     ):
         """{docstring}"""

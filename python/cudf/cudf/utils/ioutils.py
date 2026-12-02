@@ -362,15 +362,15 @@ column_type_length : dict, optional, default None
 output_as_binary : set, optional, default None
     If a column name is present in the set, that column will be output as
     unannotated binary, rather than the default 'UTF-8'.
-file_columns : set, optional, default None
-    If a struct column name is present in the set, that column will be
-    output with the Parquet ``FILE`` logical type.
 store_schema : bool, default False
     If ``True``, writes arrow schema to Parquet file footer's key-value
     metadata section to faithfully round-trip ``duration`` types with arrow.
     This cannot be used with ``int96_timestamps`` enabled as int96 timestamps
     are deprecated in arrow. Also, all decimal32 and decimal64 columns will be
     converted to decimal128 as arrow only supports decimal128 and decimal256 types.
+file_columns : set, optional, default None
+    If a struct column name is present in the set, that column will be
+    output with the Parquet ``FILE`` logical type.
 **kwargs
     Additional parameters will be passed to execution engines other
     than ``cudf``.

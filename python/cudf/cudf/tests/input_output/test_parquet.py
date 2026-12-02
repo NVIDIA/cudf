@@ -5731,8 +5731,11 @@ def test_parquet_reader_one_null_row(datadir, filename):
     cudf.read_parquet(datadir / filename)
 
 
+@pytest.mark.parametrize("use_url", [False, True])
 @pytest.mark.parametrize("root_exists", [False, True])
-def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
+def test_parquet_dataset_writer_explicit_filesystem(
+    tmp_path, root_exists, use_url
+):
     """Chunked output must land on the configured filesystem, not local disk."""
     import fsspec
 
@@ -5744,7 +5747,10 @@ def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
     df2 = cudf.DataFrame({"a": [2, 3, 3], "b": [6, 5, 4]})
 
     with ParquetDatasetWriter(
-        root, partition_cols=["a"], index=False, filesystem=fs
+        f"memory://{root}" if use_url else root,
+        partition_cols=["a"],
+        index=False,
+        filesystem=None if use_url else fs,
     ) as cw:
         cw.write_table(df1)
         cw.write_table(df2)

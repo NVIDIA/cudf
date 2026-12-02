@@ -29,6 +29,7 @@ from cudf_streaming.table_chunk import (
     TableChunk,
     make_table_chunks_available_or_wait,
 )
+from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.memory.packed_data import PackedData
 from rapidsmpf.streaming.coll.allgather import AllGather
@@ -45,6 +46,7 @@ from cudf_polars.streaming.actor_graph.tracing import (
     send_chunk,
 )
 from cudf_polars.streaming.utils import _concat
+from cudf_polars.utils.config import RankLocalCPUComputeMode
 from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
@@ -60,6 +62,7 @@ if TYPE_CHECKING:
     import cudf_polars_quent as _quent
 
     from cudf_streaming import CardinalityEstimator
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
@@ -432,14 +435,29 @@ def _make_hash_shuffle_metadata(
     )
 
 
+async def run_with_reservation[**P, T](
+    context: Context,
+    ir_context: IRExecutionContext,
+    size: int,
+    func: Callable[P, T],
+    /,
+    *args: P.args,
+    **kwargs: P.kwargs,
+) -> T:
+    """Run one function in a thread under a device-memory reservation."""
+    reservation = await reserve_memory(context, size=size, net_memory_delta=0)
+    with opaque_memory_usage(reservation):
+        return await ir_context.to_thread(func, *args, **kwargs)
+
+
 def _evaluate_chunk_sync(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     ir: IR,
     ir_context: IRExecutionContext,
     br: BufferResource,
     *,
     ordering_metadata: OrderingMetadata | None = None,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     Apply an IR node's do_evaluate to a table chunk (synchronous).
 
@@ -478,9 +496,25 @@ async def evaluate_chunk(
     ir_context: IRExecutionContext,
     ordering_metadata: OrderingMetadata | None = None,
     already_available: bool = False,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     Make chunk available, reserve memory, and evaluate.
+
+    Where the IR nodes run, by ``ir_context.rank_local_cpu_compute``:
+
+    +--------------+----------------------------+-----------------------+
+    | Mode         | Reservation fits           | Reservation overbooks |
+    +==============+============================+=======================+
+    | ``"never"``  | GPU                        | GPU                   |
+    +--------------+----------------------------+-----------------------+
+    | ``"always"`` | CPU                        | CPU                   |
+    +--------------+----------------------------+-----------------------+
+    | ``"on_oom"`` | GPU, CPU after MemoryError | CPU                   |
+    +--------------+----------------------------+-----------------------+
+
+    CPU applies only to CPU capable IR nodes, the others run on the GPU. With
+    ``"on_oom"``, the reservation overbooks after the timeout even when
+    ``allow_overbooking_by_default`` is off.
 
     Parameters
     ----------
@@ -506,31 +540,52 @@ async def evaluate_chunk(
     The resulting table chunk after evaluation.
     """
     assert len(irs) > 0, "Expected at least one IR node"
+    on_oom = ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.ON_OOM
+    overbooked = 0
+    available: AvailableTableChunk | None = None
     if already_available:
-        if not chunk.is_available():
+        if not TableChunk.is_available(chunk):
             raise ValueError("already_available=True requires an available TableChunk")
+        available = chunk
+    if on_oom:
+        size = chunk.data_alloc_size()
+        if available is None:
+            size += chunk.make_available_cost()
+        reservation, overbooked = await context.memory(
+            MemoryType.DEVICE
+        ).reserve_or_wait_or_overbook(size, net_memory_delta=0)
+        if available is None:
+            available = chunk.make_available(reservation)
+    elif available is not None:
         reservation = await reserve_memory(
-            context, size=chunk.data_alloc_size(), net_memory_delta=0
+            context, size=available.data_alloc_size(), net_memory_delta=0
         )
     else:
-        chunk, reservation = await make_table_chunks_available_or_wait(
+        available, reservation = await make_table_chunks_available_or_wait(
             context,
             chunk,
             reserve_extra=chunk.data_alloc_size(),
             net_memory_delta=0,
         )
+    if overbooked > 0:
+        # Run the IR nodes in `irs` on the CPU, if they are CPU capable. They still
+        # use the reservation, since the CPU path needs the input and the result
+        # on the device.
+        ir_context = replace(
+            ir_context, rank_local_cpu_compute=RankLocalCPUComputeMode.ALWAYS
+        )
     with opaque_memory_usage(reservation):
         for single_ir in irs:
-            chunk = await ir_context.to_thread(
+            available = await ir_context.to_thread(
                 _evaluate_chunk_sync,
-                chunk,
+                available,
                 single_ir,
                 ir_context,
                 context.br(),
                 ordering_metadata=ordering_metadata,
             )
             ordering_metadata = None
-        return chunk
+        return available
 
 
 async def allgather_and_reduce(
@@ -540,7 +595,7 @@ async def allgather_and_reduce(
     local_chunk: TableChunk,
     reduce_ir: IR,
     ir_context: IRExecutionContext,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     AllGather ``local_chunk`` across ranks and apply ``reduce_ir`` to the result.
 
@@ -580,11 +635,11 @@ async def allgather_and_reduce(
 
 
 async def concat_batch(
-    batch: list[TableChunk],
+    batch: Sequence[TableChunk],
     context: Context,
     schema: Schema,
     ir_context: IRExecutionContext,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks.
 
@@ -605,11 +660,11 @@ async def concat_batch(
     """
     if len(batch) == 1:
         (chunk,) = batch
-        chunk, _ = await make_table_chunks_available_or_wait(
+        available, _ = await make_table_chunks_available_or_wait(
             context, chunk, reserve_extra=0, net_memory_delta=0
         )
-        return chunk
-    batch, extra = await make_table_chunks_available_or_wait(
+        return available
+    available_batch, extra = await make_table_chunks_available_or_wait(
         context,
         batch,
         reserve_extra=sum(c.data_alloc_size() for c in batch),
@@ -625,7 +680,7 @@ async def concat_batch(
                     list(schema.values()),
                     c.stream,
                 )
-                for c in batch
+                for c in available_batch
             ],
             context=ir_context,
         )
@@ -635,11 +690,11 @@ async def concat_batch(
 
 
 async def evaluate_batch(
-    batch: list[TableChunk],
+    batch: Sequence[TableChunk],
     context: Context,
     *irs: IR,
     ir_context: IRExecutionContext,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks and evaluate the result.
 
@@ -909,14 +964,14 @@ class ChunkSampler:
 
     async def sample(self) -> TableSizeStats:
         """Sample the configured channel and return extrapolated statistics."""
-        ch_sampled = self.context.create_channel()
-        temporary_channels = [ch_sampled]
+        ch_sampled: Channel[TableChunk] = self.context.create_channel()
+        temporary_channels: list[Channel[Any]] = [ch_sampled]
         tasks: list[Coroutine[Any, Any, Any]]
         if self.cardinality_estimator is None:
             tasks = [self.sample_channel(ch_sampled), self.store_sample(ch_sampled)]
         else:
-            ch_cardinality_input = self.context.create_channel()
-            ch_cardinality = self.context.create_channel()
+            ch_cardinality_input: Channel[TableChunk] = self.context.create_channel()
+            ch_cardinality: Channel[CardinalityEstimate] = self.context.create_channel()
             temporary_channels.extend((ch_cardinality_input, ch_cardinality))
             # The sampled output must be consumed concurrently with estimation:
             # backpressure there can prevent the cardinality result from being
@@ -1069,8 +1124,8 @@ async def replay_buffered_channel(
             trace_ir=trace_ir,
         ):
             await send_metadata(ch_out, context, metadata)
-            for msg in buffered_chunks:
-                await ch_out.send(context, msg)
+            for buffered in buffered_chunks:
+                await ch_out.send(context, buffered)
             while (msg := await ch_in.recv(context)) is not None:
                 await ch_out.send(context, msg)
             await ch_out.drain(context)
@@ -1158,7 +1213,7 @@ def process_children(
     return nodes, channels
 
 
-def empty_table_chunk(ir: IR, context: Context, stream: Stream) -> TableChunk:
+def empty_table_chunk(ir: IR, context: Context, stream: Stream) -> AvailableTableChunk:
     """
     Make an empty table chunk.
 
@@ -1217,7 +1272,7 @@ def _apply_ordering_metadata(
 
 
 def chunk_to_frame(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     ir: IR,
     *,
     ordering_metadata: OrderingMetadata | None = None,

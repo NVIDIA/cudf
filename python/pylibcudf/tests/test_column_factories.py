@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pyarrow as pa
@@ -252,3 +252,34 @@ def test_make_duration_column_negative_size_err(duration_pa_type):
         plc.column_factories.make_duration_column(
             plc_type, -1, plc.types.MaskState.UNALLOCATED
         )
+
+
+@pytest.mark.parametrize(
+    "pa_type, value", [(pa.int64(), 1), (pa.string(), "a")], ids=repr
+)
+def test_make_dictionary_from_scalar(pa_type, value):
+    slr = plc.Scalar.from_arrow(pa.scalar(value, type=pa_type))
+
+    got = plc.column_factories.make_dictionary_from_scalar(slr, EMPTY_COL_SIZE)
+
+    assert got.type().id() == plc.TypeId.DICTIONARY32
+    assert got.size() == EMPTY_COL_SIZE
+    assert got.null_count() == 0
+    indices, keys = got.children()
+    assert indices.size() == EMPTY_COL_SIZE
+    assert keys.size() == 1
+    assert_column_eq(pa.array([value], type=pa_type), keys)
+
+
+@pytest.mark.parametrize("pa_type", [pa.int64(), pa.string()], ids=repr)
+def test_make_dictionary_from_null_scalar(pa_type):
+    slr = plc.Scalar.from_arrow(pa.scalar(None, type=pa_type))
+
+    got = plc.column_factories.make_dictionary_from_scalar(slr, EMPTY_COL_SIZE)
+
+    assert got.type().id() == plc.TypeId.DICTIONARY32
+    assert got.size() == EMPTY_COL_SIZE
+    assert got.null_count() == EMPTY_COL_SIZE
+    indices, keys = got.children()
+    assert indices.size() == EMPTY_COL_SIZE
+    assert_column_eq(pa.array([], type=pa_type), keys)

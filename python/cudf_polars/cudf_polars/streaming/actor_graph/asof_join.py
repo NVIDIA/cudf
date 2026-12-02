@@ -790,7 +790,6 @@ async def asof_join_actor(
         context,
         chs_in=(ch_left, ch_right),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer

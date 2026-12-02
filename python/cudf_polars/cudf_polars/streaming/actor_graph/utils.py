@@ -191,7 +191,6 @@ async def shutdown_on_error(
     chs_in: Sequence[Channel[Any]] = (),
     chs_out: Sequence[Channel[Any]] = (),
     chs_aux: Sequence[Channel[Any]] = (),
-    trace_ir: IR,
     ir_context: IRExecutionContext | None = None,
 ) -> AsyncIterator[ActorScope]:
     """
@@ -213,8 +212,6 @@ async def shutdown_on_error(
     chs_aux
         Auxiliary channels. Shut down on error, but not included in
         byte-volume tracing.
-    trace_ir
-        IR node represented by this streaming actor.
     ir_context
         The IR execution context from cudf-polars.
 
@@ -1094,8 +1091,6 @@ async def replay_buffered_channel(
     ch_in: Channel[TableChunk],
     buffered_chunks: ChunkStore,
     metadata: ChannelMetadata,
-    *,
-    trace_ir: IR,
 ) -> None:
     """
     Replay a buffered input channel into an output channel.
@@ -1113,15 +1108,12 @@ async def replay_buffered_channel(
         coroutine exits, including on cancellation or error.
     metadata
         The metadata to send to the output channel.
-    trace_ir
-        The IR node to trace. Passed through to shutdown_on_error.
     """
     try:
         async with shutdown_on_error(
             context,
             chs_in=(ch_in,),
             chs_out=(ch_out,),
-            trace_ir=trace_ir,
         ):
             await send_metadata(ch_out, context, metadata)
             for buffered in buffered_chunks:

@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+ *  SPDX-FileCopyrightText: Copyright (c) 2023, NVIDIA CORPORATION.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -17,7 +17,7 @@ public enum RegexFlag {
   DEFAULT(0),   // default
   MULTILINE(8), // the '^' and '$' honor new-line characters
   DOTALL(16),   // the '.' matching includes new-line characters
-  ASCII(256),   // use only ASCII for built-in character classes and word boundaries
+  ASCII(256),   // use only ASCII when matching built-in character classes
   /**
    * EXT_NEWLINE(512): Extends line delimiters to include the following Unicode characters
    * - NEXT_LINE ('\u0085')

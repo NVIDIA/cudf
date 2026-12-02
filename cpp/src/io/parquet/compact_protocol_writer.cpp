@@ -394,14 +394,12 @@ void CompactProtocolFieldWriter::put_byte(uint8_t v) { writer.m_buf.push_back(v)
 
 void CompactProtocolFieldWriter::put_bytes(uint8_t const* raw, uint32_t len)
 {
-  for (uint32_t i = 0; i < len; i++)
-    writer.m_buf.push_back(raw[i]);
+  writer.m_buf.insert(writer.m_buf.end(), raw, raw + len);
 }
 
 void CompactProtocolFieldWriter::put_bytes(std::string_view str)
 {
-  for (char const c : str)
-    writer.m_buf.push_back(static_cast<uint8_t>(c));
+  writer.m_buf.insert(writer.m_buf.end(), str.begin(), str.end());
 }
 
 uint32_t CompactProtocolFieldWriter::put_uint(uint64_t v)

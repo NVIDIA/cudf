@@ -13,10 +13,15 @@ import polars as pl
 
 import pylibcudf as plc
 from cudf_streaming.table_chunk import TableChunk
+from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.streaming.core.message import Message
+from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
 
 from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.containers.column import with_mask_from
 from cudf_polars.dsl.expressions.base import Col, NamedExpr
+from cudf_polars.dsl.expressions.binaryop import BinOp
+from cudf_polars.dsl.expressions.literal import Literal
 from cudf_polars.dsl.expressions.struct import StructFunction
 from cudf_polars.dsl.ir import DataFrameScan, HStack, IRExecutionContext, Select
 from cudf_polars.engine.options import StreamingOptions
@@ -247,4 +252,86 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
     result.stream.synchronize()
     assert [col.to_pylist() for col in output.columns()] == [
         col.to_list() for col in expected
+    ]
+
+
+@pytest.mark.parametrize(
+    "packed_input, rows, reuse",
+    [
+        pytest.param(False, 4096, True, id="unpacked"),
+        pytest.param(True, 4096, True, id="packed"),
+        pytest.param(False, 4095, False, id="packing-padding"),
+    ],
+)
+def test_consume_chunk_append_reuses_and_spills_backing(
+    spmd_engine_factory, packed_input, rows, reuse
+):
+    engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
+    context = engine.context
+    br = context.br()
+    mr = br.device_mr_adaptor()
+    stream = br.stream_pool.get_stream()
+    host = pl.DataFrame({"a": range(rows), "b": range(rows)})
+    initial_allocated = mr.current_allocated
+    table = DataFrame.from_polars(host, stream).table
+    chunk = TableChunk.from_pylibcudf_table(table, stream, exclusive_view=True, br=br)
+    del table
+    if packed_input:
+        reservation, _ = br.reserve(
+            MemoryType.DEVICE, chunk.into_packed_data_cost(), allow_overbooking=False
+        )
+        chunk = TableChunk.from_packed_data(chunk.into_packed_data(reservation), br)
+        del reservation
+    ptrs = [col.data().ptr for col in chunk.table_view().columns()]
+    input_bytes = chunk.data_alloc_size(MemoryType.DEVICE)
+    input_allocated = mr.current_allocated
+
+    dtype = DataType(pl.Int64())
+    scan = DataFrameScan({"a": dtype, "b": dtype}, host._df, None)
+    add = BinOp(
+        dtype, plc.binaryop.BinaryOperator.ADD, Col(dtype, "a"), Literal(dtype, 1)
+    )
+    ir = HStack(
+        {"a": dtype, "b": dtype, "c": dtype},
+        [NamedExpr("c", add)],
+        should_broadcast=True,
+        df=scan,
+    )
+    ir_context = IRExecutionContext(py_executor=engine.py_executor)
+    result = asyncio.run(
+        utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+    )
+    del chunk
+    assert result.is_spillable()
+    result.stream.synchronize()
+    table = result.table_view()
+    a, b, c = table.columns()
+    output_ptrs = [a.data().ptr, b.data().ptr]
+    expected_bytes = result.data_alloc_size(MemoryType.DEVICE)
+    if reuse:
+        assert output_ptrs == ptrs
+        assert expected_bytes == input_bytes + c.data().size
+        assert mr.current_allocated == input_allocated + c.data().size
+    else:
+        assert set(output_ptrs).isdisjoint(ptrs)
+        assert expected_bytes != input_bytes + c.data().size
+    del table, a, b, c
+
+    storage = SpillableMessages(br)
+    mid = storage.insert(Message(0, result))
+    del result
+    assert storage.spill(mid=mid, br=br) == expected_bytes
+    sizes = storage.get_content_descriptions()[mid].content_sizes
+    assert sizes[MemoryType.DEVICE] == 0
+    assert sizes[MemoryType.HOST] == expected_bytes
+    assert mr.current_allocated == initial_allocated
+
+    spilled = TableChunk.from_message(storage.extract(mid=mid), br=br)
+    reservation, _ = br.reserve(
+        MemoryType.DEVICE, spilled.make_available_cost(), allow_overbooking=False
+    )
+    restored = spilled.make_available(reservation)
+    restored.stream.synchronize()
+    assert [col.to_pylist() for col in restored.table_view().columns()] == [
+        col.to_list() for col in host.with_columns(c=pl.col("a") + 1)
     ]

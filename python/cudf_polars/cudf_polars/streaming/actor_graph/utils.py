@@ -512,6 +512,45 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
         )
 
 
+def _try_append_to_consumed_chunk(
+    chunk: TableChunk, result: DataFrame, source: DataFrame, br: BufferResource
+) -> TableChunk | None:
+    """Reuse a surrendered backing allocation when the spill sizes are additive."""
+    input_tokens = {
+        token
+        for column in source.columns
+        for token in _column_buffer_tokens(column.obj)
+    }
+    appended_bytes = 0
+    owners = set()
+    for column in result.columns[source.num_columns :]:
+        col = column.obj
+        data = col.data()
+        # Count only fresh, complete allocations with no additional mask or children.
+        if (
+            col.null_mask() is not None
+            or col.num_children()
+            or col.offset()
+            or not isinstance(data, plc.gpumemoryview)
+            or not isinstance(data.obj, rmm.DeviceBuffer)
+            or not data.size
+            or id(data) in input_tokens
+            or id(data.obj) in owners
+        ):
+            return None
+        owners.add(id(data.obj))
+        appended_bytes += data.obj.size
+
+    # The table's unchanged column views own the surrendered chunk. The result
+    # now owns that backing storage and the appended allocations as a unit.
+    output = TableChunk.from_pylibcudf_table(
+        result.table, result.stream, exclusive_view=True, br=br
+    )
+    if output.data_alloc_size() != chunk.data_alloc_size() + appended_bytes:
+        return None
+    return output
+
+
 def _evaluate_chunk_sync(
     chunk: TableChunk,
     ir: IR,
@@ -592,16 +631,23 @@ def _evaluate_chunk_chain_sync(
         consume_input
         and chunk.is_spillable()
         and result.num_rows == handoff_input.num_rows
-        and result.num_columns == handoff_input.num_columns
+        and result.num_columns >= handoff_input.num_columns
         and all(
             output.obj is source.obj
             for output, source in zip(
-                result.columns, handoff_input.columns, strict=True
+                result.columns[: handoff_input.num_columns],
+                handoff_input.columns,
+                strict=True,
             )
         )
     ):
-        # Reuse the whole owner and its spill accounting when only metadata changed.
-        return chunk
+        if result.num_columns == handoff_input.num_columns:
+            # Reuse the whole owner and its spill accounting when only metadata changed.
+            return chunk
+        if (
+            appended := _try_append_to_consumed_chunk(chunk, result, handoff_input, br)
+        ) is not None:
+            return appended
 
     output = _copy_shared_output_columns(result, handoff_input)
     return TableChunk.from_pylibcudf_table(
@@ -712,7 +758,7 @@ async def evaluate_and_consume_chunk(
     ordering_metadata: OrderingMetadata | None = None,
 ) -> TableChunk:
     """
-    Evaluate a surrendered chunk and forward it if evaluation leaves it unchanged.
+    Evaluate a surrendered chunk and reuse its backing storage when possible.
 
     The caller must stop using the input chunk and any views obtained from it.
     """

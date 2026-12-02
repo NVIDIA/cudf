@@ -574,16 +574,15 @@ async def _sample_chunks_for_boundaries(
     """
     target_partition_size = executor.target_partition_size
     if executor.dynamic_planning is not None:
-        sample_chunk_count = executor.dynamic_planning.sample_chunk_count
+        sample_byte_count = executor.dynamic_planning.sample_byte_count
     else:
-        sample_chunk_count = _BOUNDARY_SAMPLE_CHUNKS
+        # Cap the sample at one target partition per sampled chunk.
+        sample_byte_count = _BOUNDARY_SAMPLE_CHUNKS * target_partition_size
 
     sample = await _sample_chunks(
         context,
         ch_in,
-        sample_chunk_count,
-        # Cap the sample at one target partition per sampled chunk.
-        sample_chunk_count * target_partition_size,
+        sample_byte_count,
         metadata_in.local_count,
     )
 

@@ -305,6 +305,10 @@ def resolve_kvikio_nthreads(
         return int(value)
     if remote_io_backend is None:
         remote_io_backend = resolve_kvikio_remote_io_backend(executor_options)
+    # kvikio has one thread pool for local and remote reads. MULTI_POLL does
+    # remote reads on its own threads, so the pool only serves local reads and
+    # 16 keeps a local NVMe drive busy. EASY_THREADPOOL runs remote reads on the
+    # pool too, so local reads share its 256 threads.
     default = 16 if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL else 256
     return int(os.environ.get("KVIKIO_NTHREADS", default))
 

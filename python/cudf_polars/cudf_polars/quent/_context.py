@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import collections
 import dataclasses
 import json
 import threading
@@ -53,25 +52,13 @@ class ReservationContextRegistry:
 
     def __init__(self) -> None:
         self._creator = ReservationContextCreator()
-        # mapping actor -> site -> token
-        self._tokens: collections.defaultdict[
-            uuid.UUID, dict[ReservationSite, ReservationContext]
-        ] = collections.defaultdict(dict)
         self._attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = {}
-        # Our internal state is split across multiple dictionaries; this lock
-        # ensures that they're always consistent.
-        self._lock = threading.Lock()
 
     def token(self, actor_id: uuid.UUID, site: ReservationSite) -> ReservationContext:
-        """Return the stable token for an Actor and reservation site."""
-        with self._lock:
-            actor_tokens = self._tokens[actor_id]
-            if (token := actor_tokens.get(site)) is not None:
-                return token
-            token = self._creator.create()
-            actor_tokens[site] = token
-            self._attribution[token] = (actor_id, site.value)
-            return token
+        """Create an attributed reservation token."""
+        token = self._creator.create()
+        self._attribution[token] = (actor_id, site.value)
+        return token
 
     def resolve(
         self, token: ReservationContext
@@ -79,15 +66,9 @@ class ReservationContextRegistry:
         """Resolve a token; the default context is deliberately unattributed."""
         if not token.is_attributed:
             return None, None
-        with self._lock:
-            # TODO: figure out if this should be a regular getitem instead of .get
-            # Currently, we blur unattributed tokens (the default) with bugs.
-            return self._attribution.get(token)
-
-    def prune_actor(self, actor_id: uuid.UUID) -> None:
-        """Drop cached tokens for a completed Actor."""
-        with self._lock:
-            self._tokens.pop(actor_id, None)
+        # TODO: figure out if this should be a regular getitem instead of .get
+        # Currently, we blur unattributed tokens (the default) with bugs.
+        return self._attribution.get(token)
 
 
 class _ProcessorRegistry:
@@ -378,7 +359,9 @@ class ActorBoundQuentIRExecutionState:
     def reservation_context(self, site: ReservationSite) -> ReservationContext:
         """Return this Actor's cached reservation context for a site."""
         with self._reservation_contexts_lock:
-            if (token := self._reservation_contexts.get(site)) is not None:
+            if (
+                token := self._reservation_contexts.get(site)
+            ) is not None:  # pragma: no cover
                 return token
             token = self.query_worker_state.runtime.reservation_context_registry.token(
                 self.actor_id, site

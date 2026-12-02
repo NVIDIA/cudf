@@ -121,7 +121,6 @@ def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
     ingestor.ingest(_batch((100, token, 8), (101, token, -8)))
 
     handle.released_at.assert_called_once_with(101)
-    registry.prune_actor(actor)
     assert registry.resolve(token) == (actor, "evaluate.main")
 
     second_handle = MagicMock()

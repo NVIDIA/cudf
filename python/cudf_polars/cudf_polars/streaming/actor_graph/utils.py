@@ -374,8 +374,7 @@ async def shutdown_on_error(
                     _logger.warning("Quent operator finalization failed", exc_info=True)
             try:
                 await ir_context.to_thread(
-                    runtime.complete_actor_reservations,
-                    quent_ir_execution_state.actor_id,
+                    runtime.drain_reservation_events,
                 )
             except BaseException:
                 _logger.warning(

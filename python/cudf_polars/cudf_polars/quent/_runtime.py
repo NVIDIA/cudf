@@ -326,11 +326,6 @@ class QuentWorkerRuntime:
             self._ingest_reservation_deltas(events)
             return True
 
-    def complete_actor_reservations(self, actor_id: uuid.UUID) -> None:
-        """Drain reservation events and drop the completed Actor's token cache."""
-        self.drain_reservation_events()
-        self.reservation_context_registry.prune_actor(actor_id)
-
     def retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
         """Finish recording on the old resource and start a fresh session."""
         with self._reservation_events_lock:

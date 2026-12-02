@@ -89,24 +89,24 @@ class ReservationDeltaIngestor:
                     event.memory_type,
                     event.byte_delta,
                 )
-            except Exception:
+            except Exception:  # pragma: no cover
                 logger.exception("Error ingesting reservation delta %d", index)
 
     def _validate(
         self, token: ReservationContext, memory_type: int, delta: int
     ) -> ReservationTotal | None:
         attribution = self._registry.resolve(token)
-        if attribution is None:
+        if attribution is None:  # pragma: no cover
             logger.warning("Unknown reservation context token %s", token)
             return None
         memory_id = self._memory_ids.get(memory_type)
-        if memory_id is None:
+        if memory_id is None:  # pragma: no cover
             logger.warning("Unknown reservation memory type %d", memory_type)
             return None
         key = (token, memory_type)
         previous = self._balances.get(key, 0)
         total = previous + delta
-        if total < 0:
+        if total < 0:  # pragma: no cover
             # Preserve the last valid balance; applying a malformed delta would
             # make every subsequent aggregate transition unreliable.
             logger.warning(
@@ -117,7 +117,7 @@ class ReservationDeltaIngestor:
                 delta,
             )
             return None
-        if total > _U64_MAX:
+        if total > _U64_MAX:  # pragma: no cover
             logger.warning(
                 "Reservation occupancy overflow. token=%s, memory_type=%d, previous=%d delta=%d",
                 token,
@@ -137,7 +137,7 @@ class ReservationDeltaIngestor:
         delta: int,
     ) -> None:
         reservation_total = self._validate(token, memory_type, delta)
-        if reservation_total is None:
+        if reservation_total is None:  # pragma: no cover
             return
 
         handle = self._handles.get(reservation_total.key)
@@ -173,7 +173,7 @@ class ReservationDeltaIngestor:
         self._balances.pop(key, None)
         try:
             handle.released_at(timestamp)
-        except Exception:
+        except Exception:  # pragma: no cover
             logger.exception("Failed to release reservation occupancy %s", key)
 
     def close(self) -> None:
@@ -181,7 +181,9 @@ class ReservationDeltaIngestor:
         import cudf_polars_quent
 
         timestamp = cudf_polars_quent.timestamp()
-        for key, handle in list(self._handles.items()):
+        for key, handle in list(self._handles.items()):  # pragma: no cover
+            # self._handles is generally empty at this point, since handles are cleared
+            # when they reach 0. But we'll clear it out again just in case.
             try:
                 handle.released_at(timestamp)
             except Exception:

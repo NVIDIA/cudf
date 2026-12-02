@@ -771,7 +771,7 @@ def test_send_remote_partition_spilled_single_piece(
                 spmd_engine.comm,
                 Empty(_SCHEMA),
                 ir_context,
-                exchange,  # type: ignore[arg-type]  # test double for SparseAlltoall
+                exchange,
                 2,
                 1,
                 store,

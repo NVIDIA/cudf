@@ -556,6 +556,7 @@ def _evaluate_chunk_chain_sync(
     br: BufferResource,
     *,
     ordering_metadata: OrderingMetadata | None = None,
+    consume_input: bool = False,
 ) -> TableChunk:
     """Evaluate a chain of IR nodes and return an independently spillable chunk."""
     handoff_input = result = chunk_to_frame(
@@ -572,6 +573,7 @@ def _evaluate_chunk_chain_sync(
         result = evaluate_ir(ir, node_input, context=ir_context)
         if result.stream == node_input.stream:
             continue
+        consume_input = False
         if i == len(irs) - 1:
             # The final handoff can detach buffers from the old stream directly.
             handoff_input = node_input
@@ -586,6 +588,21 @@ def _evaluate_chunk_chain_sync(
 
     # Drop buffers the last node discarded before allocating the output chunk.
     del node_input
+    if (
+        consume_input
+        and chunk.is_spillable()
+        and result.num_rows == handoff_input.num_rows
+        and result.num_columns == handoff_input.num_columns
+        and all(
+            output.obj is source.obj
+            for output, source in zip(
+                result.columns, handoff_input.columns, strict=True
+            )
+        )
+    ):
+        # Reuse the whole owner and its spill accounting when only metadata changed.
+        return chunk
+
     output = _copy_shared_output_columns(result, handoff_input)
     return TableChunk.from_pylibcudf_table(
         output, result.stream, exclusive_view=True, br=br
@@ -599,6 +616,7 @@ async def evaluate_chunk(
     ir_context: IRExecutionContext,
     ordering_metadata: OrderingMetadata | None = None,
     already_available: bool = False,
+    _consume_input: bool = False,
 ) -> TableChunk:
     """
     Make chunk available, reserve memory, and evaluate.
@@ -682,7 +700,30 @@ async def evaluate_chunk(
             ir_context,
             context.br(),
             ordering_metadata=ordering_metadata,
+            consume_input=_consume_input,
         )
+
+
+async def evaluate_and_consume_chunk(
+    context: Context,
+    chunk: TableChunk,
+    *irs: IR,
+    ir_context: IRExecutionContext,
+    ordering_metadata: OrderingMetadata | None = None,
+) -> TableChunk:
+    """
+    Evaluate a surrendered chunk and forward it if evaluation leaves it unchanged.
+
+    The caller must stop using the input chunk and any views obtained from it.
+    """
+    return await evaluate_chunk(
+        context,
+        chunk,
+        *irs,
+        ir_context=ir_context,
+        ordering_metadata=ordering_metadata,
+        _consume_input=True,
+    )
 
 
 async def allgather_and_reduce(
@@ -883,7 +924,7 @@ async def chunkwise_evaluate(
                     spillable=cd.spillable,
                 ),
             )
-        result = await evaluate_chunk(
+        result = await evaluate_and_consume_chunk(
             context,
             TableChunk.from_message(msg, br=context.br()),
             ir,

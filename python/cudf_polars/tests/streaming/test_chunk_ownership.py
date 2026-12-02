@@ -18,7 +18,7 @@ from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.containers.column import with_mask_from
 from cudf_polars.dsl.expressions.base import Col, NamedExpr
 from cudf_polars.dsl.expressions.struct import StructFunction
-from cudf_polars.dsl.ir import DataFrameScan, IRExecutionContext, Select
+from cudf_polars.dsl.ir import DataFrameScan, HStack, IRExecutionContext, Select
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph import utils
 
@@ -165,3 +165,86 @@ def test_evaluated_empty_struct_does_not_retain_input(spmd_engine_factory):
     assert empty.size() == host.height
     assert empty.num_children() == 0
     assert empty.null_count() == 0
+
+
+@pytest.mark.parametrize(
+    "operation, spillable, forward",
+    [
+        ("identity-select", True, True),
+        ("identity-with-columns", True, True),
+        ("identity-select", False, False),
+        ("stream-change", True, False),
+        ("projection", True, False),
+        ("reorder", True, False),
+        ("append", True, False),
+    ],
+)
+def test_consume_chunk_forwards_only_unchanged_spillable_input(
+    spmd_engine_factory, monkeypatch, operation, spillable, forward
+):
+    engine = spmd_engine_factory(StreamingOptions())
+    context = engine.context
+    br = context.br()
+    stream = br.stream_pool.get_stream()
+    host = pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
+    table = DataFrame.from_polars(host, stream).table
+    input_ptrs = {column.data().ptr for column in table.columns()}
+    chunk = TableChunk.from_pylibcudf_table(
+        table, stream, exclusive_view=spillable, br=br
+    )
+    del table
+
+    dtype = DataType(pl.Int64())
+    scan = DataFrameScan({"a": dtype, "b": dtype}, host._df, None)
+    if operation in ("identity-with-columns", "append"):
+        name = "a" if operation == "identity-with-columns" else "c"
+        ir = HStack(
+            {"a": dtype, "b": dtype, name: dtype},
+            [NamedExpr(name, Col(dtype, "a"))],
+            should_broadcast=True,
+            df=scan,
+        )
+        expected = host.with_columns(pl.col("a").alias(name))
+    else:
+        names = {
+            "identity-select": ["a", "b"],
+            "stream-change": ["a", "b"],
+            "projection": ["a"],
+            "reorder": ["b", "a"],
+        }[operation]
+        ir = Select(
+            dict.fromkeys(names, dtype),
+            [NamedExpr(name, Col(dtype, name)) for name in names],
+            should_broadcast=True,
+            df=scan,
+        )
+        expected = host.select(names)
+    if operation == "stream-change":
+        consumer = br.stream_pool.get_stream()
+        original_evaluate = utils.evaluate_ir
+
+        def evaluate_on_new_stream(node, source, *, context):
+            evaluated = original_evaluate(node, source, context=context)
+            return DataFrame.from_table(
+                evaluated.table, evaluated.column_names, evaluated.dtypes, consumer
+            )
+
+        monkeypatch.setattr(utils, "evaluate_ir", evaluate_on_new_stream)
+
+    ir_context = IRExecutionContext(py_executor=engine.py_executor)
+    result = asyncio.run(
+        utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+    )
+    assert result.is_spillable()
+    if operation == "stream-change":
+        assert result.stream == consumer
+    output = result.table_view()
+    output_ptrs = {column.data().ptr for column in output.columns()}
+    if forward:
+        assert output_ptrs == input_ptrs
+    else:
+        assert output_ptrs.isdisjoint(input_ptrs)
+    result.stream.synchronize()
+    assert [col.to_pylist() for col in output.columns()] == [
+        col.to_list() for col in expected
+    ]

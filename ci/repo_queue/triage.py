@@ -65,7 +65,15 @@ def classify(issue, component_owners):
         {label["name"] for label in issue["labels"]} & component_owners.keys()
     )
     if existing:
-        return existing, {"existing_labels": existing}
+        components = set(existing)
+        if (
+            len(components) == 2
+            and "Python" in components
+            and components & PYTHON_SPECIALTIES
+        ):
+            # A generic Python label adds no routing choice beside one specialty.
+            components.remove("Python")
+        return sorted(components), {"existing_labels": existing}
 
     # Split headings outside code fences, preserving blocks for fallback evidence.
     body = issue.get("body") or ""

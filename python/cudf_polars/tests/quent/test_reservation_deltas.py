@@ -114,43 +114,28 @@ def test_accumulates_dropped_events_across_batches() -> None:
     assert ingestor.dropped_event_count == 8
 
 
-def test_completed_actor_releases_at_zero_and_prunes_registry() -> None:
+def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
     ingestor, registry, handle, context = _ingestor()
     actor = uuid.uuid4()
     token = registry.token(actor, ReservationSite.EVALUATE_MAIN)
     ingestor.ingest(_batch((100, token, 8), (101, token, -8)))
 
-    ingestor.complete_actor(actor, registry.prune_actor(actor))
+    handle.released_at.assert_called_once_with(101)
+    registry.prune_actor(actor)
+    assert registry.resolve(token) == (actor, "evaluate.main")
 
-    handle.released_at.assert_called_once()
-    assert registry.resolve(token) is None
+    second_handle = MagicMock()
+    initial = context.reservation_occupancy_observer.return_value.handle.return_value
+    initial.into_dynamic.return_value = second_handle
+    ingestor.ingest(_batch((102, token, 4), (103, token, -4)))
 
-    recreated = registry.token(actor, ReservationSite.EVALUATE_MAIN)
-    assert recreated != token
-    ingestor.ingest(_batch((102, recreated, 1)))
+    second_handle.released_at.assert_called_once_with(103)
     identifiers = [
         call.args[0]
         for call in context.reservation_occupancy_observer.return_value.handle.call_args_list
     ]
     assert len(identifiers) == 2
     assert identifiers[0] != identifiers[1]
-
-
-def test_completed_actor_releases_when_delayed_delta_reaches_zero() -> None:
-    ingestor, registry, handle, _ = _ingestor()
-    actor = uuid.uuid4()
-    token = registry.token(actor, ReservationSite.EVALUATE_MAIN)
-    ingestor.ingest(_batch((100, token, 8)))
-
-    ingestor.complete_actor(actor, registry.prune_actor(actor))
-
-    handle.released_at.assert_not_called()
-    assert registry.resolve(token) == (actor, "evaluate.main")
-
-    ingestor.ingest(_batch((101, token, -8)))
-
-    handle.released_at.assert_called_once_with(101)
-    assert registry.resolve(token) is None
 
 
 def test_runtime_recreation_does_not_reuse_occupancy_identifier() -> None:

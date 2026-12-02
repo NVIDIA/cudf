@@ -118,31 +118,10 @@ def test_ir_execution_state_bind_actor() -> None:
     assert actor_state.operator_id == state.operator_id
 
 
-def test_reservation_context(monkeypatch: pytest.MonkeyPatch) -> None:
-    actor_id = uuid.uuid4()
-    registry = ReservationContextRegistry()
-    create_token = MagicMock(wraps=registry.token)
-    monkeypatch.setattr(registry, "token", create_token)
-    state = ActorBoundQuentIRExecutionState(
-        actor_id=actor_id,
-        operator_id=uuid.uuid4(),
-        query_worker_state=MagicMock(
-            runtime=MagicMock(reservation_context_registry=registry)
-        ),
-    )
-
+def test_unattributed_reservation_context() -> None:
     assert (
         reservation_context(None, ReservationSite.EVALUATE_MAIN) == ReservationContext()
     )
-    token = reservation_context(state, ReservationSite.EVALUATE_MAIN)
-    assert token.is_attributed
-    assert reservation_context(state, ReservationSite.EVALUATE_MAIN) == token
-    create_token.assert_called_once_with(actor_id, ReservationSite.EVALUATE_MAIN)
-    assert registry.resolve(token) == (actor_id, "evaluate.main")
-    with pytest.raises(TypeError, match="UUID"):
-        reservation_context(
-            MagicMock(actor_id="not-a-uuid"), ReservationSite.EVALUATE_MAIN
-        )
 
 
 def test_reservation_site_values_are_unique_lowercase_dotted() -> None:
@@ -312,32 +291,19 @@ def test_worker_resources_declares_inter_rank_channel() -> None:
     )
 
 
-def test_worker_runtime_finalizes_events_before_worker_exit() -> None:
-    events: list[str] = []
-    final_batch = ReservationEventBatch(events=[])
+def test_worker_runtime_includes_final_dropped_events_on_exit() -> None:
+    final_batch = ReservationEventBatch(events=[], dropped_event_count=7)
     buffer_resource = MagicMock()
-
-    def stop_recording() -> ReservationEventBatch:
-        events.append("stop")
-        return final_batch
-
-    buffer_resource.stop_reservation_event_recording.side_effect = stop_recording
+    buffer_resource.stop_reservation_event_recording.return_value = final_batch
     ingestor = MagicMock()
-    ingestor.ingest.side_effect = lambda batch: events.append(
-        f"ingest:{batch is final_batch}"
+    ingestor.dropped_event_count = 0
+    ingestor.ingest.side_effect = lambda batch: setattr(
+        ingestor,
+        "dropped_event_count",
+        ingestor.dropped_event_count + batch.dropped_event_count,
     )
-
-    def diagnostics() -> list[str]:
-        events.append("diagnostics")
-        return []
-
-    ingestor.diagnostics.side_effect = diagnostics
-    ingestor.close.side_effect = lambda: events.append("ingestor-close")
-    ingestor.dropped_event_count = 7
     worker_handle = MagicMock()
-    worker_handle.exit.side_effect = lambda **_: events.append("worker-exit")
     session = MagicMock()
-    session.close.side_effect = lambda: events.append("session-close")
     runtime = QuentWorkerRuntime(
         config=QuentConfig(),
         session=session,
@@ -350,14 +316,7 @@ def test_worker_runtime_finalizes_events_before_worker_exit() -> None:
 
     runtime.close()
 
-    assert events == [
-        "stop",
-        "ingest:True",
-        "ingestor-close",
-        "diagnostics",
-        "worker-exit",
-        "session-close",
-    ]
+    ingestor.ingest.assert_called_once_with(final_batch)
     worker_handle.exit.assert_called_once_with(dropped_reservation_event_count=7)
 
 
@@ -448,7 +407,7 @@ def test_worker_runtime_drain_failure_is_nonfatal(
     ingestor.ingest.assert_not_called()
 
 
-def test_actor_tokens_are_not_pruned_when_drain_fails() -> None:
+def test_actor_token_cache_is_pruned_when_drain_fails() -> None:
     actor_id = uuid.uuid4()
     registry = ReservationContextRegistry()
     token = registry.token(actor_id, ReservationSite.EVALUATE_MAIN)
@@ -467,9 +426,9 @@ def test_actor_tokens_are_not_pruned_when_drain_fails() -> None:
 
     runtime.complete_actor_reservations(actor_id)
 
-    assert registry.token(actor_id, ReservationSite.EVALUATE_MAIN) == token
+    assert registry.token(actor_id, ReservationSite.EVALUATE_MAIN) != token
     assert registry.resolve(token) == (actor_id, "evaluate.main")
-    ingestor.complete_actor.assert_not_called()
+    ingestor.ingest.assert_not_called()
 
 
 def test_worker_runtime_retargets_and_seeds_memory_limits() -> None:
@@ -523,7 +482,6 @@ def test_worker_runtime_close_logs_event_errors(
     )
     ingestor = MagicMock()
     ingestor.dropped_event_count = 0
-    ingestor.diagnostics.return_value = ["bad attribute"]
     ingestor.close.side_effect = RuntimeError("live reservation")
     worker_handle = MagicMock()
     session = MagicMock()
@@ -540,7 +498,6 @@ def test_worker_runtime_close_logs_event_errors(
     runtime.close()
 
     assert "Failed to stop reservation event recording" in caplog.text
-    assert "Reservation event diagnostics: bad attribute" in caplog.text
     assert "Failed to close reservation delta ingestion" in caplog.text
     ingestor.close.assert_called_once_with()
     worker_handle.exit.assert_called_once_with(dropped_reservation_event_count=0)

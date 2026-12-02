@@ -63,7 +63,7 @@ class ReservationDeltaIngestor:
         reservable_memory_ids: Mapping[str, uuid.UUID],
         registry: ReservationContextRegistry,
     ) -> None:
-        self._observer = context.reservation_occupancy_observer()
+        self._context = context
         self._worker_id = worker_id
         self._memory_ids = {
             value: reservable_memory_ids[name]
@@ -76,11 +76,6 @@ class ReservationDeltaIngestor:
             tuple[ReservationContext, int],
             quent_bindings.ReservationOccupancyDynamicFsmHandle,
         ] = {}
-
-        # TODO: Work to remove this _completed_tokens state.
-        # It's around in case reservations events for an actor arrive "late", after
-        # the Actor has already completed.
-        self._completed_tokens: set[ReservationContext] = set()
         self._dropped_event_count = 0
 
     def ingest(self, batch: ReservationEventBatch) -> None:
@@ -148,7 +143,11 @@ class ReservationDeltaIngestor:
         handle = self._handles.get(reservation_total.key)
         if handle is None:
             actor, site = reservation_total.attribution
-            handle = self._observer.handle(uuid.uuid4()).into_dynamic()
+            handle = (
+                self._context.reservation_occupancy_observer()
+                .handle(uuid.uuid4())
+                .into_dynamic()
+            )
             handle.created_at(
                 timestamp,
                 worker=self._worker_id,
@@ -161,10 +160,7 @@ class ReservationDeltaIngestor:
             memory=reservation_total.memory_payload,
         )
         self._balances[reservation_total.key] = reservation_total.total
-        if (
-            reservation_total.total == 0
-            and reservation_total.token in self._completed_tokens
-        ):
+        if reservation_total.total == 0:
             self._release(reservation_total.key, timestamp)
 
     @property
@@ -172,40 +168,13 @@ class ReservationDeltaIngestor:
         """Return the cumulative number of dropped reservation events."""
         return self._dropped_event_count
 
-    def complete_actor(
-        self, actor_id: uuid.UUID, tokens: set[ReservationContext]
-    ) -> None:
-        """Release zero-balance occupancy after an Actor has completed."""
-        import cudf_polars_quent
-
-        timestamp = cudf_polars_quent.timestamp()
-        del actor_id  # Tokens are already scoped to the completed Actor.
-        self._completed_tokens.update(tokens)
-        for key in [
-            key
-            for key, balance in self._balances.items()
-            if key[0] in tokens and balance == 0
-        ]:
-            self._release(key, timestamp)
-        for token in tokens:
-            self._forget_if_finished(token)
-
     def _release(self, key: tuple[ReservationContext, int], timestamp: int) -> None:
-        token, _ = key
         handle = self._handles.pop(key)
         self._balances.pop(key, None)
         try:
             handle.released_at(timestamp)
         except Exception:
             logger.exception("Failed to release reservation occupancy %s", key)
-        self._forget_if_finished(token)
-
-    def _forget_if_finished(self, token: ReservationContext) -> None:
-        if token in self._completed_tokens and not any(
-            key_token == token for key_token, _ in self._balances
-        ):
-            self._completed_tokens.remove(token)
-            self._registry.forget(token)
 
     def close(self) -> None:
         """End all aggregate occupancy traces at worker-runtime shutdown."""
@@ -219,9 +188,6 @@ class ReservationDeltaIngestor:
                 logger.exception("failed to release reservation occupancy %s", key)
         self._handles.clear()
         self._balances.clear()
-        for token in self._completed_tokens:
-            self._registry.forget(token)
-        self._completed_tokens.clear()
 
 
 __all__ = ["ReservationDeltaIngestor"]

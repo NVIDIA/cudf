@@ -58,6 +58,8 @@ class ReservationContextRegistry:
             uuid.UUID, dict[ReservationSite, ReservationContext]
         ] = collections.defaultdict(dict)
         self._attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = {}
+        # Our internal state is split across multiple dictionaries; this lock
+        # ensures that they're always consistent.
         self._lock = threading.Lock()
 
     def token(self, actor_id: uuid.UUID, site: ReservationSite) -> ReservationContext:
@@ -82,20 +84,10 @@ class ReservationContextRegistry:
             # Currently, we blur unattributed tokens (the default) with bugs.
             return self._attribution.get(token)
 
-    def prune_actor(self, actor_id: uuid.UUID) -> set[ReservationContext]:
-        """Drop cached tokens for a completed Actor and return those tokens."""
+    def prune_actor(self, actor_id: uuid.UUID) -> None:
+        """Drop cached tokens for a completed Actor."""
         with self._lock:
-            return set(self._tokens.pop(actor_id, {}).values())
-
-    def tokens_for_actor(self, actor_id: uuid.UUID) -> set[ReservationContext]:
-        """Return cached tokens for an Actor without pruning them."""
-        with self._lock:
-            return set(self._tokens[actor_id].values())
-
-    def forget(self, token: ReservationContext) -> None:
-        """Drop attribution after all occupancy for a token has been released."""
-        with self._lock:
-            self._attribution.pop(token, None)
+            self._tokens.pop(actor_id, None)
 
 
 class _ProcessorRegistry:

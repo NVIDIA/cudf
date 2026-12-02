@@ -11,7 +11,6 @@ import logging
 import math
 import operator
 import struct
-import uuid
 from collections import deque
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
@@ -95,9 +94,6 @@ def reservation_context(
     """Return the stable worker-session reservation attribution token."""
     if quent_state is None:
         return ReservationContext()
-    actor_id = quent_state.actor_id
-    if not isinstance(actor_id, uuid.UUID):
-        raise TypeError("Quent reservation actor_id must be a UUID")
     return quent_state.reservation_context(site)
 
 

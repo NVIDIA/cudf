@@ -327,13 +327,9 @@ class QuentWorkerRuntime:
             return True
 
     def complete_actor_reservations(self, actor_id: uuid.UUID) -> None:
-        """Drain and release completed-Actor occupancy with a zero balance."""
-        if not self.drain_reservation_events():
-            return
-        with self._reservation_events_lock:
-            tokens = self.reservation_context_registry.tokens_for_actor(actor_id)
-            self.reservation_ingestor.complete_actor(actor_id, tokens)
-            self.reservation_context_registry.prune_actor(actor_id)
+        """Drain reservation events and drop the completed Actor's token cache."""
+        self.drain_reservation_events()
+        self.reservation_context_registry.prune_actor(actor_id)
 
     def retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
         """Finish recording on the old resource and start a fresh session."""

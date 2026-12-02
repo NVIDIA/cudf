@@ -335,16 +335,25 @@ cdef class TableChunk:
             return sum(self.data_alloc_size(m) for m in py_MemoryType)
         return deref(self.handle_ptr()).data_alloc_size(mem_type)
 
-    def is_available(self):
+    @staticmethod
+    def is_available(TableChunk chunk not None):
         """
-        Indicates whether the underlying table data is fully available in
+        Indicates whether the table data of a chunk is fully available in
         device memory.
+
+        Type checkers narrow ``chunk`` to ``AvailableTableChunk`` when this
+        returns true.
+
+        Parameters
+        ----------
+        chunk
+            The table chunk to check.
 
         Returns
         -------
         True if the table is already available; otherwise, False.
         """
-        return deref(self.handle_ptr()).is_available()
+        return deref(chunk.handle_ptr()).is_available()
 
     def make_available_cost(self):
         """
@@ -501,13 +510,36 @@ cdef class TableChunk:
         Raises
         ------
         ValueError
-            If ``self.is_available() is False``.
+            If ``TableChunk.is_available(self) is False``.
         """
         cdef const cpp_TableChunk* handle = self.handle_ptr()
         cdef cpp_table_view ret
         with nogil:
             ret = deref(handle).table_view()
         return Table.from_table_view_of_arbitrary(ret, owner=self, stream=self.stream)
+
+    def release(self):
+        """
+        Release the table chunk and the data it owns.
+
+        Device memory the chunk owns is freed. Data the chunk shares with other
+        owners, such as a pylibcudf Table that is still referenced, stays alive.
+
+        Raises
+        ------
+        ValueError
+            If the table chunk has already been released.
+
+        Warnings
+        --------
+        The table chunk and any table returned by :meth:`table_view` must not be
+        used after this call. Methods of a released table chunk raise
+        ``ValueError``, but a table returned by :meth:`table_view` before the
+        release refers to freed memory.
+        """
+        cdef unique_ptr[cpp_TableChunk] handle = self.release_handle()
+        with nogil:
+            handle.reset()
 
     def is_spillable(self):
         """
@@ -549,6 +581,7 @@ cdef class TableChunk:
         """
         cdef unique_ptr[cpp_TableChunk] ret
         cdef cpp_MemoryReservation* res = reservation._handle.get()
+        self.handle_ptr()  # Raises if the chunk has been released.
         with nogil:
             ret = cpp_table_copy(self._handle, res)
         return TableChunk.from_handle(move(ret), self._br)
@@ -590,7 +623,7 @@ cdef class TableChunk:
         ------
         ValueError
             If the data is not already packed and the table is not available
-            (i.e., ``is_available() == False``).
+            (i.e., ``TableChunk.is_available(self) == False``).
         ReservationError
             If ``reservation`` is smaller than :meth:`into_packed_data_cost`.
 
@@ -613,7 +646,7 @@ cdef class TableChunk:
         -------
         Tuple of shape ``(num_rows, num_columns)```.
         """
-        return deref(self._handle).shape()
+        return deref(self.handle_ptr()).shape()
 
 
 async def make_table_chunks_available_or_wait(

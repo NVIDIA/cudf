@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "jit/error.hpp"
 #include "join/filter_join_indices/filter_join_indices_jit_kernel.cuh"
 #include "join/filter_join_indices/filter_passing_set.cuh"
 #include "join/join_common_utils.hpp"
@@ -12,6 +13,7 @@
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/join/join.hpp>
@@ -109,7 +111,8 @@ kernel build_join_filter_kernel(std::span<uint8_t const> udf,
   if (auto const* binary_type = std::get_if<lto_binary_type>(&udf_type)) {
     auto const outputs = std::array{transform_output_spec{.type = type_id::BOOL8}};
     auto signature =
-      cudf::jit::reflect_udf_signature(is_null_aware, has_user_data, input_specs, outputs, true);
+      // With user data, the predicate receives the pair's left and right row indices.
+      cudf::jit::reflect_udf_signature(is_null_aware, has_user_data, input_specs, outputs, true, 2);
     auto fragment = cudf::jit::get_udf_kernel_fragment(source_file, kernel_name, signature);
     return cudf::jit::get_lto_udf_kernel(
       source_file, fragment->view(), lto_binary_type::LTO_IR, kernel_name, udf, *binary_type);
@@ -127,6 +130,7 @@ void launch_join_filter_kernel(kernel const& kernel,
                                std::span<transform_input const> inputs,
                                bool* predicate_results,
                                std::optional<void*> user_data,
+                               std::span<error_operator const> error_operator_map,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr)
 {
@@ -146,34 +150,25 @@ void launch_join_filter_kernel(kernel const& kernel,
   auto [handles, device_views] = cudf::jit::column_views_to_device<column_device_view, column_view>(
     column_views, stream, mr.get_temporary_mr());
 
-  // Match the pointer parameters of the JIT kernel entry point.
-  cudf::size_type num_rows                         = left_indices.size();
-  cudf::size_type const* left_indices_ptr          = left_indices.data();
-  cudf::size_type const* right_indices_ptr         = right_indices.data();
-  cudf::column_device_view_core const* columns_ptr = device_views.data();
-  void* user_data_ptr                              = user_data.value_or(nullptr);
+  device_scalar<packed_evaluation_status> d_status(
+    evaluation_status::success, stream, mr.get_temporary_mr());
+  size_type const num_rows = left_indices.size();
+  auto const cfg           = kernel.max_occupancy_config(0, 0);
 
-  cudf::detail::device_scalar<int32_t> d_max_error(
-    static_cast<int32_t>(errc::SUCCESS), stream, mr.get_temporary_mr());
-  auto max_error_ptr = d_max_error.data();
+  kernel.launch_with({cfg.min_grid_size},
+                     {cfg.block_size},
+                     0,
+                     stream,
+                     num_rows,
+                     left_indices.data(),
+                     right_indices.data(),
+                     device_views.data(),
+                     predicate_results,
+                     user_data.value_or(nullptr),
+                     d_status.data());
 
-  void* args[]{&num_rows,
-               &left_indices_ptr,
-               &right_indices_ptr,
-               &columns_ptr,
-               &predicate_results,
-               &user_data_ptr,
-               &max_error_ptr};
-
-  auto cfg = kernel.max_occupancy_config(0, 0);
-
-  kernel.launch({cfg.min_grid_size}, {cfg.block_size}, 0, stream, args);
-
-  auto error = static_cast<errc>(d_max_error.value(stream));
-  if (error != errc::SUCCESS) {
-    throw evaluation_error(
-      error, std::format("Join filter evaluation failed with error `{}`", to_string(error)));
-  }
+  handle_evaluation_status(
+    d_status.value(stream), error_operator_map, "Join filter evaluation", "left row");
 }
 
 std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
@@ -364,14 +359,22 @@ evaluate_join_filter(kernel const& kernel,
                      cudf::device_span<size_type const> right_indices,
                      std::span<transform_input const> inputs,
                      std::optional<void*> user_data,
+                     std::span<error_operator const> error_operator_map,
                      join_kind join_kind,
                      cuda::stream_ref stream,
                      cudf::memory_resources mr)
 {
   auto predicate_results =
     cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), left_indices.size(), cuda::no_init);
-  launch_join_filter_kernel(
-    kernel, left_indices, right_indices, inputs, predicate_results.data(), user_data, stream, mr);
+  launch_join_filter_kernel(kernel,
+                            left_indices,
+                            right_indices,
+                            inputs,
+                            predicate_results.data(),
+                            user_data,
+                            error_operator_map,
+                            stream,
+                            mr);
 
   if (join_kind != join_kind::FULL_JOIN) {
     return apply_join_semantics(
@@ -430,7 +433,7 @@ filter_join_indices_jit(cudf::table_view const& left,
     udf, udf_type, inputs, table_sources, user_data.has_value(), is_null_aware == null_aware::YES);
 
   return evaluate_join_filter(
-    kernel, left, right, left_indices, right_indices, inputs, user_data, join_kind, stream, mr);
+    kernel, left, right, left_indices, right_indices, inputs, user_data, {}, join_kind, stream, mr);
 }
 
 std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
@@ -485,6 +488,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                               right_indices,
                               filter_result.inputs,
                               filter_result.user_data,
+                              filter_result.error_operator_map,
                               join_kind,
                               stream,
                               mr);

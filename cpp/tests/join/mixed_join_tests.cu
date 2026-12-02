@@ -23,6 +23,7 @@
 #include <cudf/udf.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/evaluation_error.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -43,6 +44,7 @@
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -2317,20 +2319,20 @@ struct FilterJoinJitErrorTest : public FilteredFullJoinTest,
 
 TEST_P(FilterJoinJitErrorTest, UdfErrorHandling)
 {
-  // The same fallible predicate reads a per-pair overflow limit from user_data in CUDA and from a
-  // per-pair extra input column in the fragment (join/fragments/join_overflow_filter.cu).
+  // The same fallible predicate reads an overflow limit from user_data at the left row in CUDA and
+  // from a per-pair extra input column in the fragment (join/fragments/join_overflow_filter.cu).
   auto const udf = R"(
-__device__ cudf::errc predicate(void* user_data, int row, bool* output, int a, int b)
+__device__ cudf::errc predicate(
+  void* user_data, cudf::size_type left_row, cudf::size_type right_row, bool* output, int a, int b)
 {
-  if (a < static_cast<int const*>(user_data)[row]) { return cudf::errc::ARITHMETIC_OVERFLOW; }
+  if (a < static_cast<int const*>(user_data)[left_row]) { return cudf::errc::ARITHMETIC_OVERFLOW; }
   if (b == 0) { return cudf::errc::DIVISION_BY_ZERO; }
   *output = a >= b;
   return cudf::errc::SUCCESS;
 }
 )";
 
-  // A FULL join predicate reading the limit at a compacted position would see 3 for pair 3 below.
-  cudf::test::fixed_width_column_wrapper<int> limits{0, 0, 3, 0};
+  cudf::test::fixed_width_column_wrapper<int> limits{0, 0, 0, 3};
   cudf::column_view const limits_view = limits;
   void* const user_data               = const_cast<int*>(limits_view.data<int>());
   std::vector<cudf::transform_input> const extra_inputs{limits_view};
@@ -2343,8 +2345,18 @@ __device__ cudf::errc predicate(void* user_data, int row, bool* output, int a, i
   cudf::column_view const index_view = indices;
   cudf::device_span<cudf::size_type const> const maps{index_view.data<cudf::size_type>(), 4};
 
+  // Pairs (3, 2) and (1, 1) fail first and last; the lowest failing left row is reported.
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> reordered_left_indices{3, 2, 0, 1};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> reordered_right_indices{2, 3, 0, 1};
+  cudf::column_view const reordered_left_view  = reordered_left_indices;
+  cudf::column_view const reordered_right_view = reordered_right_indices;
+  cudf::device_span<cudf::size_type const> const reordered_left_maps{
+    reordered_left_view.data<cudf::size_type>(), 4};
+  cudf::device_span<cudf::size_type const> const reordered_right_maps{
+    reordered_right_view.data<cudf::size_type>(), 4};
+
   // Null inputs and unmatched pairs must not execute the fallible predicate.
-  cudf::test::fixed_width_column_wrapper<int> nullable_left{{1, -1, 3, 2},
+  cudf::test::fixed_width_column_wrapper<int> nullable_left{{1, -1, 3, 4},
                                                             {true, false, true, true}};
   cudf::test::fixed_width_column_wrapper<cudf::size_type> skipped_indices{
     0, 1, cudf::JoinNoMatch, 3};
@@ -2391,12 +2403,15 @@ __device__ cudf::errc predicate(void* user_data, int row, bool* output, int a, i
                                            user_data);
     };
 
-    // Errors from multiple rows must be aggregated using the maximum code.
     try {
-      run(cudf::table_view{{left}}, cudf::table_view{{right}}, maps, maps);
+      run(cudf::table_view{{left}},
+          cudf::table_view{{right}},
+          reordered_left_maps,
+          reordered_right_maps);
       FAIL() << "Expected predicate evaluation to fail";
     } catch (cudf::evaluation_error const& error) {
-      EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
+      EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+      EXPECT_EQ(error.row_index(), 1);
     }
 
     EXPECT_EQ(
@@ -2471,8 +2486,12 @@ __device__ void predicate(cuda::std::optional<bool>* output,
 TEST_P(FilterJoinJitErrorTest, AstErrorHandling)
 {
   cudf::ast::tree tree;
-  auto const& division = cudf::ast::jit::operation(
-    tree, cudf::ast::jit::op::DIV_OVERFLOW, {col_ref_left_0, col_ref_right_0});
+  auto const& division = cudf::ast::jit::operation(tree,
+                                                   cudf::ast::jit::op::DIV_OVERFLOW,
+                                                   {col_ref_left_0, col_ref_right_0},
+                                                   cudf::error_policy::PROPAGATE,
+                                                   std::nullopt,
+                                                   91);
   auto const predicate =
     cudf::ast::operation{cudf::ast::ast_operator::EQUAL, division, col_ref_left_0};
   cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2, 3};
@@ -2491,6 +2510,14 @@ TEST_P(FilterJoinJitErrorTest, AstErrorHandling)
       FAIL() << "Expected predicate evaluation to fail";
     } catch (cudf::evaluation_error const& error) {
       EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
+      EXPECT_EQ(error.row_index(), 2);
+      EXPECT_EQ(error.expression_id(), 91);
+      EXPECT_STREQ(
+        error.what(),
+        "Join filter evaluation failed at left row 2 at operator `"
+        "cudf::ast::jit::op::DIV_OVERFLOW` (expression ID: 91) with error `DIVISION_BY_ZERO` (1)");
+      EXPECT_EQ(error.op_name(), "DIV_OVERFLOW");
+      EXPECT_EQ(error.op(), cudf::ast::jit::op::DIV_OVERFLOW);
     }
     std::vector<index_pair> expected{{0, 0}, {2, 2}, {3, 3}};
     if (!nullable) {

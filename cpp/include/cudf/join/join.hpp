@@ -530,8 +530,9 @@ filter_join_indices_output_size(
  * The CUDA function may return `cudf::errc` instead of `void` to report evaluation errors.
  * PTX modules functions must return `cudf::errc` as a 32-bit integer status.
  * If `user_data` is provided, the function receives it as an additional leading `void*` parameter,
- * followed by the index of the pair in `left_indices`/`right_indices`. If `is_null_aware` is `YES`,
- * the output is a `cuda::std::optional<bool>*` and the inputs are `cuda::std::optional` values.
+ * followed by the pair's `cudf::size_type` left and right row indices. If `is_null_aware` is
+ * `YES`, the output is a `cuda::std::optional<bool>*` and the inputs are `cuda::std::optional`
+ * values. An evaluation error's row index identifies the row in `left`.
  *
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
@@ -621,6 +622,7 @@ filter_join_indices_jit_lto(cudf::table_view const& left,
  * This overload converts an AST expression referencing columns from both left and right
  * tables into JIT-compiled CUDA code and uses it to filter the join index pairs.
  * The input-map contract and join semantics are the same as `filter_join_indices`.
+ * Evaluation errors identify a row in `left`.
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.

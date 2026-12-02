@@ -160,6 +160,8 @@ def _plc_write_parquet(
                 skip_compression = {str(k) for k in skip_compression}
             if output_as_binary is not None:
                 output_as_binary = {str(k) for k in output_as_binary}
+            if file_columns is not None:
+                file_columns = {str(k) for k in file_columns}
             if column_encoding is not None:
                 column_encoding = {
                     str(k): v for k, v in column_encoding.items()

@@ -3243,6 +3243,17 @@ def test_parquet_writer_non_string_label_options():
     assert fmd.schema.column(2).physical_type == "FIXED_LEN_BYTE_ARRAY"
     assert fmd.schema.column(3).converted_type == "NONE"
 
+    # pyarrow cannot open FILE groups, so check that `inline` reads back as
+    # binary, which only happens in a FILE group
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.DataFrame({0: [{"inline": "ab"}]}).to_parquet(
+            buffer, file_columns={0}
+        )
+    assert cudf.read_parquet(buffer)["0"].dtype == cudf.StructDtype(
+        {"inline": cudf.ListDtype("uint8")}
+    )
+
 
 def test_parquet_writer_nulls_pandas_read(tmp_path, pdf):
     pdf = pdf.copy()

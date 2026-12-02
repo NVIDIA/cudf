@@ -205,6 +205,14 @@ struct aggregate_writer_metadata {
 namespace {
 
 /**
+ * @brief Name and cudf type of a field allowed in a Parquet FILE logical type group
+ */
+struct file_field {
+  std::string_view name;
+  type_id type;
+};
+
+/**
  * @brief Convert a mask of encodings to a vector.
  *
  * @param encodings Vector of `Encoding`s to populate
@@ -616,22 +624,6 @@ struct leaf_schema_fn {
 };
 
 /**
- * @brief Name and cudf type of a field allowed in a Parquet FILE logical type group
- */
-struct file_field {
-  std::string_view name;
-  type_id type;
-};
-
-/// Fields allowed in a Parquet FILE logical type group. `inline` may also be a list<uint8>
-constexpr std::array<file_field, 6> file_fields{{{"uri", type_id::STRING},
-                                                 {"offset", type_id::INT64},
-                                                 {"size", type_id::INT64},
-                                                 {"content_type", type_id::STRING},
-                                                 {"checksum", type_id::STRING},
-                                                 {"inline", type_id::STRING}}};
-
-/**
  * @brief Construct schema from input columns and per-column input options
  *
  * Recursively traverses through linked_columns and corresponding metadata to construct schema tree.
@@ -811,6 +803,14 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         CUDF_EXPECTS(col->children.size() == static_cast<size_t>(col_meta.num_children()),
                      "Mismatch in number of child columns between input table and metadata");
         if (col_meta.is_file()) {
+          // Fields allowed in a Parquet FILE logical type group. `inline` may also be a list<uint8>
+          constexpr std::array<file_field, 6> file_fields{{{"uri", type_id::STRING},
+                                                           {"offset", type_id::INT64},
+                                                           {"size", type_id::INT64},
+                                                           {"content_type", type_id::STRING},
+                                                           {"checksum", type_id::STRING},
+                                                           {"inline", type_id::STRING}}};
+
           // FILE fields are matched by name and may be any subset in any order. All fields must
           // be OPTIONAL and `inline` must be an unannotated BYTE_ARRAY
           std::array<bool, file_fields.size()> seen{};

@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import sys
 import warnings
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 import polars as pl
@@ -941,7 +942,11 @@ async def asof_join_actor(
                 if right_store is not None:
                     right_store.clear()
                 if sparse_input is not None:
-                    sparse_input.clear()
+                    if sys.exception() is None:
+                        await sparse_input.aclose()
+                    else:
+                        with suppress(BaseException):
+                            await sparse_input.aclose()
 
 
 @generate_ir_sub_network.register(AsofJoin)

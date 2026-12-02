@@ -114,11 +114,17 @@ class SparseAsofInput:
         self.right_by_indices = names_to_indices(ir.right_by, ir.children[1].schema)
         self.right_time_index = self.right_indices[-1]
         self.ranks: tuple[int, ...] = ()
+        self.sources: tuple[int, ...] = ()
         self.starts: TableChunk | None = None
+        self.exchange: SparseExchange | None = None
 
-    def clear(self) -> None:
-        """Release left chunks not yet consumed by the actor."""
-        self.left_prefix.clear()
+    async def aclose(self) -> None:
+        """Release buffered left chunks and finish the sparse exchange."""
+        try:
+            self.left_prefix.clear()
+        finally:
+            if self.exchange is not None:
+                await self.exchange.aclose()
 
     def _first_key(self, chunk: TableChunk) -> plc.Table:
         """Copy the first usable ordering key in a left chunk."""
@@ -191,6 +197,19 @@ class SparseAsofInput:
         assert len(gathered) == self.comm.nranks
         self.ranks = tuple(
             rank for rank, chunk in enumerate(gathered) if chunk.shape[0]
+        )
+        destinations = tuple(rank for rank in self.ranks if rank != self.comm.rank)
+        self.sources = (
+            tuple(rank for rank in range(self.comm.nranks) if rank != self.comm.rank)
+            if self.comm.rank in self.ranks
+            else ()
+        )
+        self.exchange = SparseExchange(
+            self.context,
+            self.comm,
+            self.collective_id,
+            sources=self.sources,
+            destinations=destinations,
         )
         if self.ranks:
             # Give each key column a distinct name, even if by and on overlap.
@@ -426,27 +445,17 @@ class SparseAsofInput:
 
     async def right_chunks(self) -> AsyncGenerator[TableChunk]:
         """Yield exchanged predecessor and right-row chunks in source-rank order."""
+        exchange = self.exchange
+        assert exchange is not None
         local = ChunkStore(self.context)
-        destinations = tuple(rank for rank in self.ranks if rank != self.comm.rank)
-        sources = (
-            tuple(rank for rank in range(self.comm.nranks) if rank != self.comm.rank)
-            if self.comm.rank in self.ranks
-            else ()
-        )
         try:
-            async with SparseExchange(
-                self.context,
-                self.comm,
-                self.collective_id,
-                sources=sources,
-                destinations=destinations,
-            ) as exchange:
+            async with exchange:
                 await self._insert_right(local, exchange)
                 await exchange.finish()
                 for rank in range(self.comm.nranks):
                     if rank == self.comm.rank:
                         chunks = local
-                    elif rank in sources:
+                    elif rank in self.sources:
                         chunks = exchange.extract(rank)
                     else:
                         continue

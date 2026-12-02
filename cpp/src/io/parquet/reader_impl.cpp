@@ -6,7 +6,7 @@
 #include "reader_impl.hpp"
 
 #include "column_path_helpers.hpp"
-#include "error.hpp"
+#include "io/utilities/kernel_error.hpp"
 #include "runtime/context.hpp"
 #include "synthetic_column_helpers.hpp"
 
@@ -45,46 +45,6 @@
 #include <utility>
 
 namespace cudf::io::parquet::detail {
-
-namespace {
-
-/**
- * @brief Recursively cast decimal columns, including nested ones, to the specified type
- *
- * @param col Column to cast
- * @param decimal_width Target decimal type id
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Memory resources used to allocate temporary and output device memory
- * @return The cast column
- */
-std::unique_ptr<column> cast_decimals_to_width(std::unique_ptr<column>&& col,
-                                               cudf::type_id decimal_width,
-                                               cuda::stream_ref stream,
-                                               cudf::memory_resources mr)
-{
-  auto const col_type = col->type();
-  if (cudf::is_fixed_point(col_type)) {
-    if (col_type.id() == decimal_width) { return col; }
-    return cudf::cast(
-      col->view(), data_type{decimal_width, col_type.scale()}, stream, mr.get_output_mr());
-  }
-  if (col_type.id() != type_id::LIST and col_type.id() != type_id::STRUCT) { return col; }
-
-  auto const size       = col->size();
-  auto const null_count = col->null_count();
-  auto contents         = col->release();
-  for (auto& child : contents.children) {
-    child = cast_decimals_to_width(std::move(child), decimal_width, stream, mr);
-  }
-  return std::make_unique<column>(col_type,
-                                  size,
-                                  std::move(*contents.data),
-                                  std::move(*contents.null_mask),
-                                  null_count,
-                                  std::move(contents.children));
-}
-
-}  // namespace
 
 void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_rows)
 {
@@ -992,12 +952,7 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
 bool reader_impl::is_intermediate_column(cudf::io::detail::inline_column_buffer const& buffer,
                                          std::optional<size_t> top_level_index) const
 {
-  auto const type = buffer.type;
-  // Check if we need to cast decimal columns
-  auto const will_cast_decimals = _options.decimal_width != type_id::EMPTY and
-                                  cudf::is_fixed_point(type) and
-                                  type.id() != _options.decimal_width;
-  auto const is_string = type.id() == type_id::STRING;
+  auto const is_string = buffer.type.id() == type_id::STRING;
   // Check if a top-level STRING buffer is returned as binary (LIST<UINT8>). See
   // output_column_schema
   auto const is_binary = is_string and top_level_index.has_value() and
@@ -1007,7 +962,7 @@ bool reader_impl::is_intermediate_column(cudf::io::detail::inline_column_buffer 
   // Check if we need to encode strings as dictionaries
   auto const will_dict_encode_strings =
     is_string and not is_binary and _options.output_dict_columns and top_level_index.has_value();
-  return will_cast_decimals or will_dict_encode_strings;
+  return will_dict_encode_strings;
 }
 
 std::optional<reader_column_schema> reader_impl::output_column_schema(size_t index) const
@@ -1026,17 +981,6 @@ std::optional<reader_column_schema> reader_impl::output_column_schema(size_t ind
   return _reader_column_schema.has_value()
            ? std::make_optional<reader_column_schema>((*_reader_column_schema)[index])
            : std::nullopt;
-}
-
-void reader_impl::apply_decimal_width_cast(std::vector<std::unique_ptr<column>>& out_columns,
-                                           cudf::memory_resources mr)
-{
-  // TODO: Instead of casting the columns after the read is done, we should
-  // be able to decode data directly into the target decimal type buffer.
-  if (_options.decimal_width == type_id::EMPTY) { return; }
-  for (auto& col : out_columns) {
-    col = cast_decimals_to_width(std::move(col), _options.decimal_width, _stream, mr);
-  }
 }
 
 column_selection_options reader_impl::make_column_selection_options(
@@ -1064,6 +1008,45 @@ column_selection_options reader_impl::make_column_selection_options(
     .case_sensitive_names   = options.is_enabled_case_sensitive_names()};
 }
 
+std::unique_ptr<column> reader_impl::compute_row_filter(table_view input) const
+{
+  auto const& expr = _expr_conv.get_converted_expr();
+  CUDF_EXPECTS(expr.has_value(), "Missing filter expression", std::logic_error);
+
+  auto const num_prepended_cols = static_cast<size_type>(_options.prepend_source_index_column) +
+                                  static_cast<size_type>(_options.prepend_row_index_column);
+
+  auto col_types = std::vector<data_type>{};
+  col_types.reserve(input.num_columns());
+  std::ranges::transform(
+    input, std::back_inserter(col_types), [](auto const& col) { return col.type(); });
+
+  // `tree` owns the nodes of `filter_expr` and must outlive its evaluation
+  [[maybe_unused]] auto const [tree, filter_expr, null_check_col_indices] =
+    row_filter_expression_converter{expr->get(), num_prepended_cols, col_types}
+      .get_converted_expr();
+
+  auto const evaluate = [this](table_view const& filter_input, ast::expression const& filter) {
+    auto const mr      = _mr.get_temporary_mr();
+    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
+    return use_jit ? cudf::compute_column_jit(filter_input, filter, {}, _stream, mr)
+                   : cudf::detail::compute_column(filter_input, filter, _stream, mr);
+  };
+
+  if (null_check_col_indices.empty()) { return evaluate(input, filter_expr.get()); }
+
+  // Append a null check column for each nested column under IS_NULL, in slot order
+  auto null_check_cols = std::vector<std::unique_ptr<column>>{};
+  null_check_cols.reserve(null_check_col_indices.size());
+  auto filter_cols = std::vector<column_view>(input.begin(), input.end());
+  filter_cols.reserve(filter_cols.size() + null_check_col_indices.size());
+  for (auto const col_idx : null_check_col_indices) {
+    null_check_cols.push_back(cudf::is_null(input.column(col_idx), _stream, _mr.as_temporary()));
+    filter_cols.push_back(null_check_cols.back()->view());
+  }
+  return evaluate(table_view{filter_cols}, filter_expr.get());
+}
+
 table_with_metadata reader_impl::finalize_output(read_mode mode,
                                                  table_metadata& out_metadata,
                                                  std::vector<std::unique_ptr<column>>& out_columns,
@@ -1084,8 +1067,6 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
         io::detail::empty_like(_output_buffers[i], nullptr, _stream, buffer_mr));
     }
   }
-
-  apply_decimal_width_cast(out_columns, mr);
 
   // Check if a column is to be dictionary encoded
   auto const is_dict_encoded = [&](column_view const& col) {
@@ -1134,12 +1115,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     }
   }
 
-  // Offset column references in `_expr_conv` by the number of prepended columns
-  auto const final_filter      = compute_offset_filter();
-  auto const final_filter_expr = final_filter.get_converted_expr();
-
-  // check if the output filter AST expression (= _expr_conv.get_converted_expr()) exists
-  if (final_filter_expr.has_value()) {
+  if (_expr_conv.get_converted_expr().has_value()) {
     auto const output_count = out_columns.size() - _num_filter_only_columns;
     auto read_table         = std::make_unique<table>(std::move(out_columns));
     auto counting_it        = cuda::counting_iterator<std::size_t>{0};
@@ -1151,15 +1127,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     // Clear the number of rows per source as it is not valid after filtering
     out_metadata.num_rows_per_source.clear();
 
-    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
-    auto predicate =
-      use_jit ? cudf::compute_column_jit(read_table->view(),
-                                         final_filter_expr.value().get(),
-                                         {},
-                                         _stream,
-                                         _mr.get_temporary_mr())
-              : cudf::detail::compute_column(
-                  *read_table, final_filter_expr.value().get(), _stream, _mr.get_temporary_mr());
+    auto predicate = compute_row_filter(read_table->view());
 
     CUDF_EXPECTS(predicate->view().type().id() == type_id::BOOL8,
                  "Predicate filter should return a boolean");
@@ -1396,7 +1364,7 @@ parquet_column_schema walk_schema(aggregate_reader_metadata const* mt, int idx)
     children.push_back(walk_schema(mt, child_idx));
   }
 
-  auto const type_id   = to_type_id(sch, false, type_id::EMPTY, type_id::EMPTY);
+  auto const type_id = to_type_id(sch, mt->arrow_type(idx), false, type_id::EMPTY, type_id::EMPTY);
   auto const cudf_type = to_data_type(type_id, sch);
 
   return parquet_column_schema{

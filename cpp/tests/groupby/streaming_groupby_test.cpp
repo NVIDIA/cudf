@@ -364,9 +364,11 @@ TEST_F(StreamingGroupbyTest, EmptyResultsPreserveDistinctInputTypes)
   requests.push_back(make_req(1, cudf::make_min_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(2, cudf::make_max_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(2, cudf::make_sum_aggregation<cudf::groupby_aggregation>()));
-  // Two columns of one input type whose counts differ in output type.
+  // Two columns of one input type whose counts differ in output type. VARIANCE comes first for
+  // the second one so that both start with an INT64 state column.
   requests.push_back(make_req(1, cudf::make_count_aggregation<cudf::groupby_aggregation>()));
   requests.back().output_type = cudf::data_type{cudf::type_id::INT64};
+  requests.push_back(make_req(3, cudf::make_variance_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(3, cudf::make_min_aggregation<cudf::groupby_aggregation>()));
   requests.push_back(make_req(3, cudf::make_count_aggregation<cudf::groupby_aggregation>()));
   cudf::groupby::streaming_groupby streaming_agg(KEY_COL, requests, DEFAULT_MAX_DISTINCT_KEYS);
@@ -378,6 +380,7 @@ TEST_F(StreamingGroupbyTest, EmptyResultsPreserveDistinctInputTypes)
                                                   cudf::type_id::INT16,
                                                   cudf::type_id::INT64,
                                                   cudf::type_id::INT64,
+                                                  cudf::type_id::FLOAT64,
                                                   cudf::type_id::INT8,
                                                   cudf::type_id::INT32};
   ASSERT_EQ(results.size(), expected_types.size());

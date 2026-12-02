@@ -32,6 +32,7 @@
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -41,6 +42,25 @@ namespace {
 using cudf::detail::chars_buffer_idx;
 using cudf::detail::fixed_width_data_buffer_idx;
 using metadata_column = packed_metadata_view::column_view;
+
+/**
+ * @brief Return the regions of a packed table, which must all be uncompressed.
+ *
+ * @throw std::invalid_argument if a region is compressed
+ *
+ * @param metadata The packed metadata
+ * @return The regions from `get_packed_region_info`
+ */
+std::vector<pack_region> uncompressed_regions(std::span<uint8_t const> metadata)
+{
+  auto regions = get_packed_region_info(metadata);
+  CUDF_EXPECTS(
+    std::ranges::all_of(regions,
+                        [](auto const& region) { return region.codec == pack_compression::none; }),
+    "Compressed packed data is not supported",
+    std::invalid_argument);
+  return regions;
+}
 
 /**
  * @brief The regions of a packed table in host memory, by column path and kind.
@@ -58,10 +78,7 @@ class packed_regions {
    */
   packed_regions(std::span<uint8_t const> metadata, std::span<uint8_t const> data) : _data{data}
   {
-    for (auto const& region : get_packed_region_info(metadata)) {
-      CUDF_EXPECTS(region.codec == pack_compression::none,
-                   "unpack_to_arrow_host does not support compressed packed data",
-                   std::invalid_argument);
+    for (auto const& region : uncompressed_regions(metadata)) {
       auto const& info         = region.info();
       auto const [_, inserted] = _regions.emplace(std::pair{info.column_path, info.kind}, info);
       CUDF_EXPECTS(inserted, "Packed metadata is malformed");
@@ -434,6 +451,8 @@ unique_schema_t unpack_to_arrow_schema(std::span<uint8_t const> metadata,
                                        std::span<column_metadata const> columns_metadata)
 {
   CUDF_FUNC_RANGE();
+  // Compressed metadata starts with a header that `packed_metadata_view` cannot read
+  std::ignore       = uncompressed_regions(metadata);
   auto const packed = packed_metadata_view{metadata};
   std::vector<cudf::detail::arrow_schema_column> columns;
   columns.reserve(packed.num_columns());

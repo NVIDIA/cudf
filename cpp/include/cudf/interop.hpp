@@ -916,6 +916,7 @@ unique_device_array_t unpack_to_arrow_host(std::span<uint8_t const> metadata,
  *
  * @throws cudf::logic_error if `metadata` does not describe a valid packed table, or if
  * `columns_metadata` does not have one entry per column
+ * @throws std::invalid_argument if the packed table is compressed
  * @throws cudf::data_type_error if a column has a type that cannot be converted to Arrow
  *
  * @param metadata The packed metadata

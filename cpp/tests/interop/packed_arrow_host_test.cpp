@@ -486,6 +486,9 @@ TEST_F(PackedArrowHostTest, UnpackCompressed)
   auto const packed = pack_into_host(table, cudf::experimental::pack_compression::cascaded);
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
                std::invalid_argument);
+  EXPECT_THROW(
+    cudf::experimental::unpack_to_arrow_schema(packed.metadata, make_columns_metadata(table)),
+    std::invalid_argument);
 }
 
 TEST_F(PackedArrowHostTest, UnpackOutOfBounds)

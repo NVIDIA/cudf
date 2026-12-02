@@ -642,11 +642,15 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
       bool const col_nullable = is_output_column_nullable(col, col_meta, write_mode);
 
       auto set_field_id = [](schema_tree_node& s, column_in_metadata const& col_meta) {
-        // LIST element nodes still need their own field ids. Only the synthetic repeated "list"
-        // group should remain without one.
-        if (s.name != "list" and col_meta.is_parquet_field_id_set()) {
-          s.field_id = col_meta.get_parquet_field_id();
-        }
+        if (col_meta.is_parquet_field_id_set()) { s.field_id = col_meta.get_parquet_field_id(); }
+      };
+
+      // Children of the synthetic repeated `list` group are named `element`
+      auto const name_in_parent = [&schema, parent_idx](column_in_metadata const& col_meta) {
+        auto const& parent = schema[parent_idx];
+        return (parent.name == "list" and parent.repetition_type == FieldRepetitionType::REPEATED)
+                 ? std::string{"element"}
+                 : col_meta.get_name();
       };
 
       auto is_last_list_child = [](cudf::detail::LinkedColPtr col) {
@@ -661,7 +665,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
                                                 column_in_metadata const& col_meta) {
         s.requested_encoding = column_encoding::USE_DEFAULT;
 
-        if (s.name != "list" and col_meta.get_encoding() != column_encoding::USE_DEFAULT) {
+        if (col_meta.get_encoding() != column_encoding::USE_DEFAULT) {
           // do some validation
           switch (col_meta.get_encoding()) {
             case column_encoding::DELTA_BINARY_PACKED:
@@ -764,7 +768,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         col_schema.stats_dtype    = statistics_dtype::dtype_byte_array;
         col_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        col_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        col_schema.name        = name_in_parent(col_meta);
         col_schema.parent_idx  = parent_idx;
         col_schema.leaf_column = col;
         set_field_id(col_schema, col_meta);
@@ -778,7 +782,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         struct_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
 
-        struct_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        struct_schema.name         = name_in_parent(col_meta);
         struct_schema.num_children = col->children.size();
         struct_schema.parent_idx   = parent_idx;
         set_field_id(struct_schema, col_meta);
@@ -803,7 +807,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         list_schema_1.converted_type = ConvertedType::LIST;
         list_schema_1.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        list_schema_1.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        list_schema_1.name         = name_in_parent(col_meta);
         list_schema_1.num_children = 1;
         list_schema_1.parent_idx   = parent_idx;
         set_field_id(list_schema_1, col_meta);
@@ -903,7 +907,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
 
         col_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        col_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        col_schema.name        = name_in_parent(col_meta);
         col_schema.parent_idx  = parent_idx;
         col_schema.leaf_column = col;
         set_field_id(col_schema, col_meta);

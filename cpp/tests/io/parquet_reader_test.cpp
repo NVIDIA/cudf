@@ -8584,45 +8584,30 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
     cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, input)
       .write_arrow_schema(true)
       .build());
-  auto const sources = cudf::io::make_datasources(
-    cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}});
-  auto const footers = cudf::io::read_parquet_footers(sources);
-  ASSERT_EQ(footers.size(), 1);
-  auto const& kv_metadata = footers[0].key_value_metadata;
-  auto const kv_idx       = std::distance(
-    kv_metadata.begin(),
-    std::ranges::find(kv_metadata, "ARROW:schema", &cudf::io::parquet::KeyValue::key));
-  ASSERT_LT(kv_idx, std::ssize(kv_metadata));
+  auto footer = cudf::io::read_parquet_footers(cudf::io::make_datasources(
+    cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}}))[0];
+  auto const kv =
+    std::ranges::find(footer.key_value_metadata, "ARROW:schema", &cudf::io::parquet::KeyValue::key);
+  ASSERT_NE(kv, footer.key_value_metadata.end());
+
+  // Arrow Go appends an IPC end-of-stream marker to the serialized schema
+  kv->value = cudf::io::detail::base64_encode(cudf::io::detail::base64_decode(kv->value.value()) +
+                                              std::string("\xFF\xFF\xFF\xFF\0\0\0\0", 8));
+  auto const footer_bytes = cudf::io::parquet::experimental::write_parquet_footer_bytes(footer);
 
   // Parquet files end with the footer, a 4-byte footer length, and the 4-byte "PAR1" magic
   uint32_t footer_len = 0;
   std::memcpy(&footer_len, buffer.data() + buffer.size() - 8, sizeof(footer_len));
-  auto const data_end = buffer.begin() + (buffer.size() - 8 - footer_len);
+  buffer.resize(buffer.size() - 8 - footer_len);
+  buffer.insert(buffer.end(), footer_bytes.begin(), footer_bytes.end());
+  footer_len            = static_cast<uint32_t>(footer_bytes.size());
+  auto const* len_bytes = reinterpret_cast<char const*>(&footer_len);
+  buffer.insert(buffer.end(), len_bytes, len_bytes + sizeof(footer_len));
+  buffer.insert(buffer.end(), {'P', 'A', 'R', '1'});
 
-  // Reads the file back with `append` added to the end of the arrow:schema message
-  auto const read_type_with_appended_bytes = [&](std::string const& append) {
-    auto footer    = footers[0];
-    auto& kv_value = footer.key_value_metadata[kv_idx].value;
-    kv_value =
-      cudf::io::detail::base64_encode(cudf::io::detail::base64_decode(kv_value.value()) + append);
-    auto const footer_bytes = cudf::io::parquet::experimental::write_parquet_footer_bytes(footer);
-
-    std::vector<char> file(buffer.begin(), data_end);
-    file.insert(file.end(), footer_bytes.begin(), footer_bytes.end());
-    auto const new_footer_len = static_cast<uint32_t>(footer_bytes.size());
-    auto const* len_bytes     = reinterpret_cast<char const*>(&new_footer_len);
-    file.insert(file.end(), len_bytes, len_bytes + sizeof(new_footer_len));
-    file.insert(file.end(), {'P', 'A', 'R', '1'});
-
-    auto const result = cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(
-        cudf::io::source_info{cudf::host_span<char const>{file.data(), file.size()}})
-        .build());
-    return result.tbl->get_column(0).type().id();
-  };
-
-  EXPECT_EQ(read_type_with_appended_bytes(""), cudf::type_id::DURATION_SECONDS);
-  // Arrow Go appends an IPC end-of-stream marker to the serialized schema
-  EXPECT_EQ(read_type_with_appended_bytes(std::string("\xFF\xFF\xFF\xFF\0\0\0\0", 8)),
-            cudf::type_id::DURATION_SECONDS);
+  auto const result = cudf::io::read_parquet(
+    cudf::io::parquet_reader_options::builder(
+      cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+      .build());
+  EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::DURATION_SECONDS);
 }

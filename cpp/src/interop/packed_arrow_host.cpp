@@ -31,6 +31,7 @@
 #include <ranges>
 #include <span>
 #include <stdexcept>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -50,6 +51,7 @@ class packed_regions {
    * @brief Read the regions of a packed table from its metadata.
    *
    * @throw std::invalid_argument if a region is compressed
+   * @throw cudf::logic_error if two regions have the same column path and kind
    *
    * @param metadata The packed metadata
    * @param data The packed payload in host memory
@@ -60,8 +62,9 @@ class packed_regions {
       CUDF_EXPECTS(region.codec == pack_compression::none,
                    "unpack_to_arrow_host does not support compressed packed data",
                    std::invalid_argument);
-      auto const& info = region.info();
-      _regions.emplace(std::pair{info.column_path, info.kind}, info);
+      auto const& info         = region.info();
+      auto const [_, inserted] = _regions.emplace(std::pair{info.column_path, info.kind}, info);
+      CUDF_EXPECTS(inserted, "Packed metadata is malformed");
     }
   }
 
@@ -131,6 +134,8 @@ class packed_to_arrow {
                bool empty,
                ArrowArray* out) const
   {
+    CUDF_EXPECTS(col.num_rows() >= 0 && col.null_count() >= 0 && col.null_count() <= col.num_rows(),
+                 "Packed metadata is malformed");
     auto const rows  = empty ? 0 : col.num_rows();
     auto const nulls = empty ? 0 : col.null_count();
     switch (col.type().id()) {

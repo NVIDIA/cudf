@@ -24,7 +24,6 @@
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/algorithm.min.h>
 #include <cuda/std/cstring>
-#include <cuda/std/limits>
 #include <cuda/std/utility>
 #include <cuda/warp>
 #include <thrust/transform_scan.h>
@@ -621,7 +620,7 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
 __device__ void set_page_str_bytes(PageInfo* pp, size_t str_bytes, kernel_error::pointer error_code)
 {
   using str_bytes_type = decltype(pp->str_bytes);
-  if (str_bytes > static_cast<size_t>(cuda::std::numeric_limits<str_bytes_type>::max())) {
+  if (not cuda::std::in_range<str_bytes_type>(str_bytes)) {
     set_error(static_cast<kernel_error::value_type>(decode_error::PAGE_STRING_SIZE_OVERFLOW),
               error_code);
     pp->str_bytes = 0;

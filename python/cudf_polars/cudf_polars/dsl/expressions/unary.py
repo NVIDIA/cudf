@@ -214,28 +214,15 @@ def _extremum_input(column: Column, stream: Stream) -> Column:
     """
     Prepare the input of a libcudf ARGMIN or ARGMAX to select the row Polars selects.
 
-    Polars ignores NaN unless every non-null value is NaN, and treats -0.0 and +0.0 as
-    equal, selecting the first of tied values. libcudf ARGMIN and ARGMAX select the
-    first NaN, and order -0.0 before +0.0. For floating-point input, mask the NaNs out
-    and add +0.0, which turns -0.0 into +0.0 and keeps nulls and row positions. If
-    every non-null value is NaN, return the input as is, so libcudf selects the first
-    NaN.
+    Polars ignores NaN unless every non-null value is NaN, while libcudf ARGMIN and
+    ARGMAX select the first NaN. For floating-point input, mask the NaNs out, which
+    keeps nulls and row positions. If every non-null value is NaN, return the input as
+    is, so libcudf selects the first NaN.
     """
     if not plc.traits.is_floating_point(column.dtype.plc_type):
         return column
     masked = column.mask_nans(stream=stream)
-    if masked.null_count == masked.size:
-        return column
-    return Column(
-        plc.binaryop.binary_operation(
-            masked.obj,
-            plc.Scalar.from_py(0.0, column.dtype.plc_type, stream=stream),
-            plc.binaryop.BinaryOperator.ADD,
-            column.dtype.plc_type,
-            stream=stream,
-        ),
-        dtype=column.dtype,
-    )
+    return column if masked.null_count == masked.size else masked
 
 
 class UnaryFunction(Expr):

@@ -136,7 +136,8 @@ CUDF_HOST_DEVICE inline T ieee_maximum(T lhs, T rhs)
  * NaN is selected before every other value, and the other values are ordered with -0 less than
  * +0. This is a strict weak ordering in which every NaN is equivalent to every other NaN and any
  * other value is equivalent only to itself. ARGMIN/ARGMAX use it to select the row that holds the
- * MIN/MAX result.
+ * MIN/MAX result: `ieee_minimum(lhs, rhs)` returns `rhs` exactly when
+ * `ieee_extremum_precedes<true>(rhs, lhs)`, and likewise for `ieee_maximum`.
  */
 template <bool IsMinimum, typename T>
   requires(cuda::std::is_floating_point_v<T>)

@@ -9,9 +9,10 @@ import unittest
 from contextlib import ExitStack
 from pathlib import Path
 from subprocess import TimeoutExpired
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
-from triage import classify, main
+from triage import classify, dm_payload, main, propose
+from triage_activity import RoutingEvidence
 
 REPOSITORY = "NVIDIA/cudf"
 
@@ -275,3 +276,95 @@ class ComponentEvidenceTests(unittest.TestCase):
         self.assertEqual(classify(issue, owners)[0], [])
         issue["body"] += "\n## Additional context\nai.rapids.cudf"
         self.assertEqual(classify(issue, owners)[0], ["Java"])
+
+
+class RoutingEvidenceTests(unittest.TestCase):
+    def test_recent_expertise_requires_matching_work_before_the_issue(self):
+        g = Mock()
+        g.get.side_effect = [
+            {
+                "items": [
+                    {
+                        "number": 1,
+                        "title": "Fix ColumnView",
+                        "updated_at": "2026-11-10",
+                    },
+                    {
+                        "number": 2,
+                        "title": "Fix ColumnView.getData",
+                        "updated_at": "2026-11-12",
+                    },
+                ]
+            },
+            {"items": []},
+            {"merged_at": "2026-11-12T12:00:00Z"},
+            {
+                "merged_at": "2026-11-10T12:00:00Z",
+                "user": {"login": "outsider"},
+            },
+            [{"filename": "java/src/ColumnView.java"}],
+            [
+                {
+                    "state": "APPROVED",
+                    "user": {"login": "expert"},
+                    "submitted_at": "2026-11-09T12:00:00Z",
+                },
+                {
+                    "state": "COMMENTED",
+                    "user": {"login": "other"},
+                    "submitted_at": "2026-11-09T12:00:00Z",
+                },
+            ],
+        ]
+        match, unavailable = RoutingEvidence(g, REPOSITORY).recent_match(
+            {"created_at": "2026-11-11T12:00:00Z"},
+            ["columnview", "getdata"],
+            {"expert", "other"},
+        )
+        self.assertFalse(unavailable)
+        self.assertEqual(
+            (match["login"], match["number"], match["role"]),
+            ("expert", 1, "reviewed"),
+        )
+
+    def test_cross_component_coordinator_requires_shared_ownership(self):
+        issue = {
+            "number": 42,
+            "state": "open",
+            "labels": [],
+            "title": "[Tracking] Cloud I/O coordination",
+            "body": "## Scope\nChanges in libcudf and pylibcudf. See #10 and #11.",
+            "user": {"login": "reporter"},
+        }
+        config = {
+            "repository": REPOSITORY,
+            "primary_contact": "vyasr",
+            "slack": {"users": {"vyasr": "U01PXPJ5741"}},
+        }
+        for assignees, expected in [
+            (("lead", "lead"), "lead"),
+            (("lead", "other"), None),
+        ]:
+            with self.subTest(assignees=assignees):
+                g = Mock()
+                g.get.side_effect = [
+                    {"assignees": [{"login": login}]} for login in assignees
+                ]
+                proposal = propose(
+                    issue,
+                    {"libcudf": "cpp", "pylibcudf": "python"},
+                    lambda team: [
+                        {"login": login, "type": "User"}
+                        for login in ("lead", "other")
+                    ],
+                    routing_evidence=RoutingEvidence(g, REPOSITORY),
+                )
+                self.assertEqual(proposal["component"], "Cross-component")
+                self.assertIsNone(proposal["suggested_label"])
+                self.assertEqual(proposal["first_contact"], expected)
+                message = dm_payload(config, proposal)
+                self.assertEqual(message["channel"], "U01PXPJ5741")
+                self.assertEqual(
+                    "Routing decision: vyasr" in message["text"],
+                    expected is None,
+                )

@@ -414,20 +414,29 @@ python3 ci/repo_queue/triage.py --numbers 20188 --output /tmp/cudf-queue/issue-t
 ```
 
 Existing component labels take precedence. When the only two component labels
-are `Python` and one Python specialty, the specialty determines routing and
-both labels appear in the preview evidence. Other combinations of multiple
-component labels stay in manual triage. Otherwise the script checks the
-title, the problem or requested behavior, and then supporting details for
-component-specific identifiers. Only the strongest tier with evidence is
-used; conflicting signals within that tier leave the issue for manual triage.
-The output includes the matched signals and their source.
+are `Python` and one Python specialty, the specialty determines routing.
+Otherwise the script checks the title, problem or requested behavior, and
+supporting details in that order. Conflicting inferred signals ordinarily
+stay in manual triage. Multiple existing component labels and explicit
+tracking issues that name multiple components get a cross-component preview.
+For those issues, the script suggests a coordinator only if one eligible
+person owns at least two linked cuDF issues and has more linked assignments
+than any other eligible candidate. Otherwise it asks the primary contact
+to confirm who should coordinate.
 
-For a single known component, the script checks up to three explicitly linked
-cuDF PRs. It prefers the eligible author of a cited inline review comment,
-then a PR author, then a reviewer, then the stable per-issue rotation. All candidates must belong to the component codeowner
-team; the issue author and bots are excluded. Existing assignees suppress a
-contact suggestion. If an issue already has both a component label and an
-assignee, the workflow skips the DM and local output records the skip.
+For a single known component, the script prefers an eligible author of a
+cited inline review comment, followed by linked PR authors and reviewers.
+Without linked evidence it looks for matching API identifiers in recent
+merged PR titles, descriptions, and changed paths. It considers PR authors
+and reviewers who approved or requested changes, with stronger matches in
+titles and paths. The lookup is bounded to two search terms, four PRs, and
+work merged within 180 days before issue creation. The preview cites the
+matching PR and terms. If no strong match is found or the lookup is
+unavailable, the script explains the stable rotation fallback.
+
+All suggested contacts must belong to a relevant codeowner team. The issue
+author and bots are excluded. Existing assignees suppress a contact suggestion.
+An existing component label together with an assignee suppresses the DM.
 
 Local previews use read-only GitHub calls and write the proposal to a private
 JSON file. The separate `issue-triage.yml` workflow reads the

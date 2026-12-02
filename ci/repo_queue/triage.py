@@ -17,6 +17,7 @@ from collect import GitHub
 from selection import validate_numbers
 from slack_dm_test import payload, post, recipient, slack_token
 from storage import save_json
+from triage_activity import RoutingEvidence, topic_terms
 
 ROOT = Path(__file__).parent
 SIGNALS = {
@@ -60,21 +61,7 @@ def match_components(text, component_owners, *, explicit=False):
     return matches
 
 
-def classify(issue, component_owners):
-    existing = sorted(
-        {label["name"] for label in issue["labels"]} & component_owners.keys()
-    )
-    if existing:
-        components = set(existing)
-        if (
-            len(components) == 2
-            and "Python" in components
-            and components & PYTHON_SPECIALTIES
-        ):
-            # A generic Python label adds no routing choice beside one specialty.
-            components.remove("Python")
-        return sorted(components), {"existing_labels": existing}
-
+def issue_sections(issue):
     # Split headings outside code fences, preserving blocks for fallback evidence.
     body = issue.get("body") or ""
     masked = FENCED_BLOCK.sub(
@@ -100,16 +87,45 @@ def classify(issue, component_owners):
         if INTENT.search(name):
             intent.append(section)
 
+    return FENCED_BLOCK.sub("", "\n".join(intent)), "\n".join(supporting)
+
+
+def classify(issue, component_owners):
+    existing = sorted(
+        {label["name"] for label in issue["labels"]} & component_owners.keys()
+    )
+    if existing:
+        components = set(existing)
+        if (
+            len(components) == 2
+            and "Python" in components
+            and components & PYTHON_SPECIALTIES
+        ):
+            # A generic Python label adds no routing choice beside one specialty.
+            components.remove("Python")
+        return sorted(components), {"existing_labels": existing}
+
+    intent, supporting = issue_sections(issue)
+    if re.match(r"^\[(?:tracking|story|epic)\]", issue["title"], re.I):
+        matches = match_components(
+            FENCED_BLOCK.sub("", supporting), component_owners, explicit=True
+        )
+        if len(matches) > 1:
+            return sorted(matches), {
+                "matched_signals": matches,
+                "signal_source": "tracking issue scope",
+            }
+
     # Higher tiers describe what the reporter wants fixed. Examples, logs, and
     # patches can still help when the report itself doesn't name a component.
     tiers = (
         ("title", issue["title"], True),
         (
             "problem or requested behavior",
-            FENCED_BLOCK.sub("", "\n".join(intent)),
+            intent,
             True,
         ),
-        ("supporting details", "\n".join(supporting), False),
+        ("supporting details", supporting, False),
     )
     for source, text, explicit in tiers:
         if matches := match_components(
@@ -138,7 +154,51 @@ def linked_pr_references(issue, repository):
     return references
 
 
-def propose(issue, component_owners, team_members, linked_activity=None):
+def eligible_members(team, team_members, author):
+    return {
+        member["login"].casefold()
+        for member in team_members(team)
+        if member.get("type") == "User"
+        and member["login"].casefold() != author
+    }
+
+
+def cross_component(issue, result, components, owners, team_members, activity):
+    result.update(component="Cross-component", components=components)
+    if issue.get("assignees"):
+        return {**result, "reason": "Issue already has an assignee"}
+    eligible = set()
+    author = issue["user"]["login"].casefold()
+    if activity:
+        try:
+            for team in sorted({owners[c] for c in components}):
+                eligible.update(eligible_members(team, team_members, author))
+        except (RuntimeError, TimeoutExpired):
+            return {
+                **result,
+                "reason": "Cross-component coordinator needs confirmation because a codeowner roster was unavailable",
+            }
+        if coordinator := activity.coordinator(issue, eligible):
+            login, issues = coordinator
+            return {
+                **result,
+                "first_contact": login,
+                "related_issues": issues,
+                "reason": "Suggested coordinator owns multiple linked cuDF issues",
+            }
+    return {
+        **result,
+        "reason": "Cross-component work with no clear coordinator in the linked issues",
+    }
+
+
+def propose(
+    issue,
+    component_owners,
+    team_members,
+    linked_activity=None,
+    routing_evidence=None,
+):
     result = {
         "issue": issue["number"],
         "component": None,
@@ -157,6 +217,18 @@ def propose(issue, component_owners, team_members, linked_activity=None):
             **result,
             "reason": "Issue already has a component label and an assignee",
         }
+    if len(components) > 1 and (
+        "existing_labels" in evidence
+        or evidence.get("signal_source") == "tracking issue scope"
+    ):
+        return cross_component(
+            issue,
+            result,
+            components,
+            component_owners,
+            team_members,
+            routing_evidence,
+        )
     if len(components) != 1:
         reason = (
             "Conflicting component evidence"
@@ -175,18 +247,10 @@ def propose(issue, component_owners, team_members, linked_activity=None):
 
     author = issue["user"]["login"].casefold()
     try:
-        members = team_members(team)
+        eligible = eligible_members(team, team_members, author)
     except (RuntimeError, TimeoutExpired):
         return {**result, "reason": "Unable to read the codeowner team roster"}
 
-    eligible = sorted(
-        {
-            member["login"].casefold()
-            for member in members
-            if member.get("type") == "User"
-            and member["login"].casefold() != author
-        }
-    )
     if not eligible:
         return {**result, "reason": "No eligible team member"}
     activity = list(linked_activity(issue)) if linked_activity else []
@@ -211,6 +275,20 @@ def propose(issue, component_owners, team_members, linked_activity=None):
         else:
             continue
         break
+    unavailable = False
+    if "linked_pr" not in result and routing_evidence:
+        problem, _ = issue_sections(issue)
+        match, unavailable = routing_evidence.recent_match(
+            issue, topic_terms(issue["title"], problem), eligible
+        )
+        if match:
+            terms = ", ".join(match["terms"])
+            return {
+                **result,
+                "first_contact": match["login"],
+                "expertise_pr": match["number"],
+                "reason": f"Eligible {component} codeowner {match['role']} recent PR #{match['number']} matching {terms}",
+            }
     # Spread intake across the team while keeping the same choice on a rerun.
     seed = issue["html_url"].encode()
     result["first_contact"] = max(
@@ -224,7 +302,11 @@ def propose(issue, component_owners, team_members, linked_activity=None):
         "reason": (
             f"Eligible {result['linked_role']} on linked PR #{result['linked_pr']}"
             if "linked_pr" in result
-            else "Stable selection from the component codeowners"
+            else (
+                f"Eligible {component} codeowner selected by rotation; topic lookup was incomplete"
+                if unavailable
+                else f"Eligible {component} codeowner selected by rotation; no topic-specific match found"
+            )
         ),
     }
 
@@ -253,11 +335,29 @@ def dm_payload(config, proposal):
     lines = [
         "Issue triage preview · no action requested",
         url,
+        f"Suggested first contact: {contact}",
+        f"Why: {proposal['reason']}",
         f"Component: {component}",
         f"Proposed label: {label}",
-        f"Suggested first contact: {contact}",
-        proposal["reason"],
     ]
+    if components := proposal.get("components"):
+        lines.append("Components involved: " + ", ".join(components))
+    if (
+        not proposal["first_contact"]
+        and (not proposal["component"] or proposal.get("components"))
+        and "assignee" not in proposal["reason"]
+    ):
+        lines.append(
+            f"Routing decision: {config['primary_contact']} to confirm the first contact"
+        )
+    if number := proposal.get("expertise_pr"):
+        lines.append(
+            f"https://github.com/{config['repository']}/pull/{number}"
+        )
+    for number in proposal.get("related_issues", []):
+        lines.append(
+            f"https://github.com/{config['repository']}/issues/{number}"
+        )
     if labels := proposal.get("existing_labels"):
         lines.append("Existing component labels: " + ", ".join(labels))
     if source := proposal.get("signal_source"):
@@ -370,6 +470,7 @@ def main():
                     participants["reviewer"].add(user["login"].casefold())
             yield number, participants
 
+    routing_evidence = RoutingEvidence(github, repository)
     proposals = []
     for number in numbers:
         issue = github.get(f"repos/{repository}/issues/{number}", timeout=30)
@@ -377,7 +478,11 @@ def main():
             issue["state"] != "open" or "pull_request" in issue
         ):
             return
-        proposals.append(propose(issue, owners, team_members, linked_activity))
+        proposals.append(
+            propose(
+                issue, owners, team_members, linked_activity, routing_evidence
+            )
+        )
     if args.event:
         if not proposals[0].get("suppress_dm"):
             post(

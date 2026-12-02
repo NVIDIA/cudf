@@ -198,6 +198,47 @@ def test_execute_chains_into_another_execute(streaming_engine):
     assert_frame_equal(collected, lf.filter(pl.col("a") > 1).collect())
 
 
+def test_lazyframe_execute_dispatches_to_engine(streaming_engine):
+    """LazyFrame.execute(engine=...) returns the engine's persisted result."""
+    lf = _source_lf()
+    result = lf.execute(engine=streaming_engine)
+    assert isinstance(result, persisted_result.PersistedQueryResult)
+    assert isinstance(result, pl.lazyframe.QueryResult)
+    assert result.head is None
+    assert result.n_rows_total is None
+    collected = result.lazy().collect(engine=streaming_engine)
+    assert_frame_equal(collected, lf.collect())
+
+
+@pytest.mark.parametrize(
+    "optimizations, expected_root",
+    [
+        (None, "HStack"),
+        (pl.QueryOptFlags(), "HStack"),
+        (pl.QueryOptFlags(predicate_pushdown=False), "Filter"),
+    ],
+)
+def test_execute_applies_optimizations(
+    streaming_engine, monkeypatch, optimizations, expected_root
+):
+    """The optimization flags passed to execute() shape the translated plan."""
+    roots = []
+
+    class _RecordingTranslator(Translator):
+        def translate_ir(self, *args, **kwargs):
+            ir = super().translate_ir(*args, **kwargs)
+            roots.append(type(ir).__name__)
+            return ir
+
+    monkeypatch.setattr(persisted_result, "Translator", _RecordingTranslator)
+    lf = _source_lf().with_columns(c=pl.col("a") * 2).filter(pl.col("b") > 4)
+    result = streaming_engine.execute(lf, optimizations=optimizations)
+    # translate_ir recurses into children, so the root is translated last.
+    assert roots[-1] == expected_root
+    collected = result.lazy().collect(engine=streaming_engine)
+    assert_frame_equal(collected, lf.collect())
+
+
 def test_execute_n_partitions(streaming_engine):
     """The result tracks one persisted partition per rank."""
     result = streaming_engine.execute(_source_lf())

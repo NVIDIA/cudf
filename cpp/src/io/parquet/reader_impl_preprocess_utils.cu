@@ -370,7 +370,7 @@ page_index_info make_page_index_info(page_info const& source, Type physical_type
 {
   using str_bytes_type = decltype(page_index_info::str_bytes);
   // Out-of-range sizes are treated as absent so the decode kernels compute and validate them
-  auto const str_bytes_fits = source.var_bytes_size.has_value() and
+  auto const str_bytes_fits = source.var_bytes_size.has_value() and *source.var_bytes_size >= 0 and
                               cuda::std::in_range<str_bytes_type>(*source.var_bytes_size);
 
   page_index_info page{};

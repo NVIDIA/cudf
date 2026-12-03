@@ -166,9 +166,13 @@ def test_persisted_source_output_duplicated_reflects_store(duplicated):
 
 
 def test_execute_lazy_roundtrip(streaming_engine):
-    """execute().lazy() round-trips through the producing engine."""
+    """LazyFrame.execute(engine=...).lazy() round-trips through the producing engine."""
     lf = _source_lf()
-    result = streaming_engine.execute(lf)
+    result = lf.execute(engine=streaming_engine)
+    assert isinstance(result, persisted_result.PersistedQueryResult)
+    assert isinstance(result, pl.lazyframe.QueryResult)
+    assert result.head is None
+    assert result.n_rows_total is None
     collected = result.lazy().collect(engine=streaming_engine)
     assert_frame_equal(collected, lf.collect())
 
@@ -196,18 +200,6 @@ def test_execute_chains_into_another_execute(streaming_engine):
     second = streaming_engine.execute(first.lazy().filter(pl.col("a") > 1))
     collected = second.lazy().collect(engine=streaming_engine)
     assert_frame_equal(collected, lf.filter(pl.col("a") > 1).collect())
-
-
-def test_lazyframe_execute_dispatches_to_engine(streaming_engine):
-    """LazyFrame.execute(engine=...) returns the engine's persisted result."""
-    lf = _source_lf()
-    result = lf.execute(engine=streaming_engine)
-    assert isinstance(result, persisted_result.PersistedQueryResult)
-    assert isinstance(result, pl.lazyframe.QueryResult)
-    assert result.head is None
-    assert result.n_rows_total is None
-    collected = result.lazy().collect(engine=streaming_engine)
-    assert_frame_equal(collected, lf.collect())
 
 
 @pytest.mark.parametrize(

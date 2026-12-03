@@ -79,6 +79,45 @@ struct scan_dispatcher {
   }
 };
 
+/**
+ * @brief Computes an exclusive count scan of the input column
+ *
+ * The output element at `i` is the number of rows (or valid rows if `count_valid` is true)
+ * in the range `[0, i)` of the input. The output type is always `size_type`.
+ *
+ * @param input Input column view
+ * @param count_valid If true, only valid rows are counted; otherwise all rows are counted
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resource used to allocate the returned column's device memory
+ * @return Output column with the count scan results
+ */
+std::unique_ptr<column> count_scan(column_view const& input,
+                                   bool count_valid,
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr)
+{
+  auto output_column = make_numeric_column(
+    data_type{type_to_id<size_type>()}, input.size(), cudf::mask_state::UNALLOCATED, stream, mr);
+  if (input.is_empty()) { return output_column; }
+
+  auto d_input     = column_device_view::create(input, stream);
+  auto const begin = make_counting_transform_iterator(
+    0,
+    cuda::proclaim_return_type<size_type>(
+      [d_input = *d_input, count_valid] __device__(size_type idx) -> size_type {
+        return static_cast<size_type>(!count_valid || d_input.is_valid(idx));
+      }));
+
+  thrust::exclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                         begin,
+                         begin + input.size(),
+                         output_column->mutable_view().data<size_type>(),
+                         size_type{0});
+
+  CUDF_CHECK_CUDA(stream.get());
+  return output_column;
+}
+
 }  // namespace
 
 std::unique_ptr<column> scan_exclusive(column_view const& input,
@@ -96,7 +135,10 @@ std::unique_ptr<column> scan_exclusive(column_view const& input,
     return std::make_pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), size_type{0});
   }();
 
-  auto output = scan_agg_dispatch<scan_dispatcher>(input, agg, mask.data(), stream, mr);
+  // The count aggregations are computed from the input's validity rather than its values
+  auto output = (agg.kind == aggregation::COUNT_ALL || agg.kind == aggregation::COUNT_VALID)
+                  ? count_scan(input, agg.kind == aggregation::COUNT_VALID, stream, mr)
+                  : scan_agg_dispatch<scan_dispatcher>(input, agg, mask.data(), stream, mr);
   output->set_null_mask(std::move(mask), null_count);
 
   return output;

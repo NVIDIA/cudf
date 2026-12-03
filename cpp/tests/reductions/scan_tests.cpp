@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -536,6 +536,101 @@ TEST_F(ScanCountTest, InclusiveWithOffset)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
 }
 
+TEST_F(ScanCountTest, ExclusiveNoNulls)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> col({10, 20, 30, 40, 50});
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({0, 1, 2, 3, 4});
+
+  auto result = cudf::scan(
+    col, *cudf::make_count_aggregation<cudf::scan_aggregation>(), cudf::scan_type::EXCLUSIVE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+
+  result =
+    cudf::scan(col,
+               *cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::INCLUDE),
+               cudf::scan_type::EXCLUSIVE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+
+  cudf::test::fixed_width_column_wrapper<double> dcol({1.5, -2.5, 3.5});
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> dexpected({0, 1, 2});
+  result = cudf::scan(
+    dcol, *cudf::make_count_aggregation<cudf::scan_aggregation>(), cudf::scan_type::EXCLUSIVE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(dexpected, result->view());
+
+  cudf::test::strings_column_wrapper scol({"a", "b", "c"});
+  result = cudf::scan(
+    scol, *cudf::make_count_aggregation<cudf::scan_aggregation>(), cudf::scan_type::EXCLUSIVE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(dexpected, result->view());
+}
+
+TEST_F(ScanCountTest, ExclusiveWithNullsExclude)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> col({5, 4, 6, 0, 1, 6, 5, 3},
+                                                      {1, 1, 1, 0, 1, 1, 0, 1});
+  // COUNT_VALID: number of valid rows before each row
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_valid({0, 1, 2, 3, 3, 4, 5, 5},
+                                                                         {1, 1, 1, 0, 1, 1, 0, 1});
+  auto result = cudf::scan(col,
+                           *cudf::make_count_aggregation<cudf::scan_aggregation>(),
+                           cudf::scan_type::EXCLUSIVE,
+                           cudf::null_policy::EXCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_valid, result->view());
+
+  // COUNT_ALL: number of rows before each row
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_all({0, 1, 2, 3, 4, 5, 6, 7},
+                                                                       {1, 1, 1, 0, 1, 1, 0, 1});
+  result =
+    cudf::scan(col,
+               *cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::INCLUDE),
+               cudf::scan_type::EXCLUSIVE,
+               cudf::null_policy::EXCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_all, result->view());
+}
+
+TEST_F(ScanCountTest, ExclusiveWithNullsInclude)
+{
+  cudf::test::strings_column_wrapper col({"5", "4", "6", "", "1", "6", "5", "3"},
+                                         {1, 1, 1, 0, 1, 1, 1, 1});
+  // the first null at row 3 nulls every output row after it
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({0, 1, 2, 3, 0, 0, 0, 0},
+                                                                   {1, 1, 1, 1, 0, 0, 0, 0});
+  auto result = cudf::scan(col,
+                           *cudf::make_count_aggregation<cudf::scan_aggregation>(),
+                           cudf::scan_type::EXCLUSIVE,
+                           cudf::null_policy::INCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+
+  result =
+    cudf::scan(col,
+               *cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::INCLUDE),
+               cudf::scan_type::EXCLUSIVE,
+               cudf::null_policy::INCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(ScanCountTest, ExclusiveWithOffset)
+{
+  cudf::test::fixed_width_column_wrapper<int64_t> col({5, 4, 6, 0, 1, 6, 5, 3},
+                                                      {0, 1, 1, 0, 1, 1, 1, 1});
+  auto input = cudf::slice(col, {1, 7}).front();
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({0, 1, 2, 2, 3, 4},
+                                                                   {1, 1, 0, 1, 1, 1});
+  auto result = cudf::scan(input,
+                           *cudf::make_count_aggregation<cudf::scan_aggregation>(),
+                           cudf::scan_type::EXCLUSIVE,
+                           cudf::null_policy::EXCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(ScanCountTest, ExclusiveEmpty)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> col{};
+  auto result = cudf::scan(
+    col, *cudf::make_count_aggregation<cudf::scan_aggregation>(), cudf::scan_type::EXCLUSIVE);
+  EXPECT_EQ(result->size(), 0);
+  EXPECT_EQ(result->type().id(), cudf::type_to_id<cudf::size_type>());
+}
+
 struct ScanExclusiveErrorTest : public cudf::test::BaseFixture {};
 
 TEST_F(ScanExclusiveErrorTest, ExclusiveThrows)
@@ -548,10 +643,6 @@ TEST_F(ScanExclusiveErrorTest, ExclusiveThrows)
   EXPECT_THROW(
     cudf::scan(
       col, *cudf::make_max_aggregation<cudf::scan_aggregation>(), cudf::scan_type::EXCLUSIVE),
-    cudf::logic_error);
-  EXPECT_THROW(
-    cudf::scan(
-      col, *cudf::make_count_aggregation<cudf::scan_aggregation>(), cudf::scan_type::EXCLUSIVE),
     cudf::logic_error);
 }
 

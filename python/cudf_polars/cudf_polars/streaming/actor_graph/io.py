@@ -899,7 +899,8 @@ async def callback_sink_actor(
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-    ):
+    ) as actor_scope:
+        ir_context = actor_scope.require_ir_context()
         metadata = await recv_metadata(ch_in, context)
         await send_metadata(
             ch_out, context, ChannelMetadata(local_count=1, duplicated=True)

@@ -306,7 +306,7 @@ async def fanout_node_bounded(
         chs_in=(ch_in,),
         chs_out=chs_out,
         ir_context=ir_context,
-    ):
+    ) as actor_scope:
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -322,7 +322,7 @@ async def fanout_node_bounded(
                 reserve_extra=0,
                 net_memory_delta=0,
                 reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
+                    actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
                     ReservationSite.FANOUT_BOUNDED,
                 ),
             )
@@ -384,7 +384,7 @@ async def fanout_node_unbounded(
         chs_in=(ch_in,),
         chs_out=chs_out,
         ir_context=ir_context,
-    ):
+    ) as actor_scope:
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -396,7 +396,7 @@ async def fanout_node_unbounded(
             SpillableMessages(
                 context.br(),
                 reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
+                    actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
                     ReservationSite.FANOUT_UNBOUNDED_BUFFER,
                 ),
             )
@@ -521,7 +521,7 @@ async def fanout_node_unbounded(
                                     total_copy_cost,
                                     mem_types,
                                     reservation_context=reservation_context(
-                                        ir_context.actor_bound_quent_ir_execution_state,
+                                        actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
                                         ReservationSite.FANOUT_UNBOUNDED_COPY,
                                     ),
                                 )
@@ -532,7 +532,7 @@ async def fanout_node_unbounded(
                                     total_copy_cost,
                                     allow_overbooking=True,
                                     reservation_context=reservation_context(
-                                        ir_context.actor_bound_quent_ir_execution_state,
+                                        actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
                                         ReservationSite.FANOUT_UNBOUNDED_COPY,
                                     ),
                                 )

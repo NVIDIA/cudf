@@ -26,7 +26,7 @@ from cudf.core.accessors.lists import ListMethods
 from cudf.core.column.column import ColumnBase, as_column, column_empty
 from cudf.core.dtypes import ListDtype
 from cudf.errors import MixedTypeError
-from cudf.options import _allow_pandas_fallback
+from cudf.options import _allow_pandas_fallback, _pandas_fallback_method
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     can_convert_to_column,
@@ -176,10 +176,18 @@ class StringMethods(BaseAccessor):
             raise NotImplementedError("Arrow regex end anchors require pandas")
 
     def _check_pandas_list_result(self) -> None:
-        if _allow_pandas_fallback() and isinstance(
-            self._column.dtype, pd.StringDtype
+        dtype = self._column.dtype
+        if (
+            _allow_pandas_fallback()
+            and isinstance(dtype, pd.StringDtype)
+            and (
+                not len(self._column)
+                or self._column.has_nulls()
+                or (dtype.storage == "pyarrow" and dtype.na_value is pd.NA)
+            )
         ):
-            # Keep Python lists and their original missing-value sentinel.
+            # Preserve object dtype and missing-value sentinels that native
+            # conversion cannot represent for these list results.
             raise MixedTypeError(
                 "Pandas string operations return object lists"
             )
@@ -244,6 +252,7 @@ class StringMethods(BaseAccessor):
         else:
             return self.get(key)
 
+    @_pandas_fallback_method
     def len(self) -> Series | Index:
         r"""
         Computes the length of each element in the Series/Index.
@@ -645,6 +654,7 @@ class StringMethods(BaseAccessor):
 
         return self._return_or_inplace(data)
 
+    @_pandas_fallback_method
     def extract(
         self, pat: str, flags: int = 0, expand: bool = True
     ) -> DataFrame | Series | Index:
@@ -791,6 +801,7 @@ class StringMethods(BaseAccessor):
             position += 1
         return "".join(result)
 
+    @_pandas_fallback_method
     def contains(
         self,
         pat: str | Sequence,
@@ -1096,6 +1107,7 @@ class StringMethods(BaseAccessor):
             repeats = as_column(repeats, dtype=np.dtype(np.int64))  # type: ignore[assignment]
         return self._return_or_inplace(self._column.repeat_strings(repeats))  # type: ignore[arg-type]
 
+    @_pandas_fallback_method
     def replace(
         self,
         pat: str | Sequence,
@@ -1721,6 +1733,7 @@ class StringMethods(BaseAccessor):
             )
         )
 
+    @_pandas_fallback_method
     def isdigit(self) -> Series | Index:
         """
         Check whether all characters in each string are digits.
@@ -1783,7 +1796,11 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        if _ARROW_HAS_UNICODE_DIGIT and self._pandas_arrow_strings():
+        if (
+            _ARROW_HAS_UNICODE_DIGIT
+            and self._pandas_arrow_strings()
+            and self._column.contains_re(r"[^\x00-\x7f]", 0).any()
+        ):
             raise NotImplementedError(
                 "Arrow Unicode digit classification requires pandas"
             )
@@ -2528,6 +2545,7 @@ class StringMethods(BaseAccessor):
             start = np.iinfo(np.int32).max
         return self.slice_replace(start, start, repl)
 
+    @_pandas_fallback_method
     def get(self, i: int = 0) -> Series | Index:
         """
         Extract element from each component at specified position.
@@ -2570,7 +2588,16 @@ class StringMethods(BaseAccessor):
         dtype: str
         """
         if isinstance(self._column.dtype, ListDtype):
-            return ListMethods(self._parent).get(i)
+            result = ListMethods(self._parent).get(i)
+            if _allow_pandas_fallback() and isinstance(
+                self._column.dtype.leaf_type, pd.StringDtype
+            ):
+                if result._column.has_nulls():
+                    raise MixedTypeError(
+                        "Pandas list indexing can return strings and NaN"
+                    )
+                return result.astype(object)
+            return result
         str_lens = self.len()
         if i < 0:
             next_index = i - 1
@@ -2647,6 +2674,7 @@ class StringMethods(BaseAccessor):
             )
         )
 
+    @_pandas_fallback_method
     def split(
         self,
         pat: str | None = None,
@@ -2796,7 +2824,11 @@ class StringMethods(BaseAccessor):
 
         result_table: StringColumn | dict[int, StringColumn]
         if expand:
-            if isinstance(self._parent, cudf.Index) and not len(self._column):
+            if (
+                isinstance(self._parent, cudf.Index)
+                and not len(self._column)
+                and _allow_pandas_fallback()
+            ):
                 result_table = {}
             elif self._column.is_all_null:
                 result_table = {0: self._column.copy()}
@@ -2828,6 +2860,7 @@ class StringMethods(BaseAccessor):
 
         return self._return_or_inplace(result_table, expand=expand)
 
+    @_pandas_fallback_method
     def rsplit(
         self,
         pat: str | None = None,
@@ -3761,6 +3794,7 @@ class StringMethods(BaseAccessor):
             )
         return self._return_or_inplace(self._column.wrap(width))
 
+    @_pandas_fallback_method
     def count(self, pat: str, flags: int = 0) -> Series | Index:
         r"""
         Count occurrences of pattern in each string of the Series/Index.
@@ -3857,6 +3891,7 @@ class StringMethods(BaseAccessor):
             self._column.findall(method, pat, flags)
         )
 
+    @_pandas_fallback_method
     def findall(self, pat: str, flags: int = 0) -> Series | Index:
         """
         Find all occurrences of pattern or regular expression in the
@@ -4310,6 +4345,7 @@ class StringMethods(BaseAccessor):
             )
         return self._return_integer(new_col)
 
+    @_pandas_fallback_method
     def find(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4355,6 +4391,7 @@ class StringMethods(BaseAccessor):
         """
         return self._find(plc.strings.find.find, sub, start, end)
 
+    @_pandas_fallback_method
     def rfind(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4404,6 +4441,7 @@ class StringMethods(BaseAccessor):
         """
         return self._find(plc.strings.find.rfind, sub, start, end)
 
+    @_pandas_fallback_method
     def index(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4464,6 +4502,7 @@ class StringMethods(BaseAccessor):
         else:
             return result
 
+    @_pandas_fallback_method
     def rindex(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4524,6 +4563,7 @@ class StringMethods(BaseAccessor):
         else:
             return result
 
+    @_pandas_fallback_method
     def match(
         self,
         pat: str,

@@ -327,7 +327,8 @@ impl CudfPolarsUiAnalyzer {
         let mut engine = view.engine()?.to_ui()?;
         add_dropped_reservation_event_count(
             &mut engine.custom_attributes,
-            view.workers()
+            self.model
+                .workers()
                 .map(|worker| worker.dropped_reservation_event_count()),
         );
         let entities = QueryEntities {

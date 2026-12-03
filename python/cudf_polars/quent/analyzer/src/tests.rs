@@ -93,6 +93,7 @@ fn builds_query_bundle_from_generated_events() {
     let worker_id = Uuid::now_v7();
     let foreign_worker_id = Uuid::now_v7();
     let idle_worker_id = Uuid::now_v7();
+    let unplanned_worker_id = Uuid::now_v7();
     let query_group_id = Uuid::now_v7();
     let query_id = Uuid::now_v7();
     let plan_id = Uuid::now_v7();
@@ -161,6 +162,15 @@ fn builds_query_bundle_from_generated_events() {
             CudfPolarsEvent::Worker(WorkerEvent::Init {
                 seq: 0,
                 instance_name: "rank-1".to_owned(),
+                engine: EntityRef::new(engine_id, ()),
+            }),
+        ),
+        Event::new(
+            unplanned_worker_id,
+            2,
+            CudfPolarsEvent::Worker(WorkerEvent::Init {
+                seq: 0,
+                instance_name: "rank-2".to_owned(),
                 engine: EntityRef::new(engine_id, ()),
             }),
         ),
@@ -516,6 +526,14 @@ fn builds_query_bundle_from_generated_events() {
             }),
         ),
         Event::new(
+            unplanned_worker_id,
+            22,
+            CudfPolarsEvent::Worker(WorkerEvent::Exit {
+                seq: 1,
+                dropped_reservation_event_count: 7,
+            }),
+        ),
+        Event::new(
             engine_id,
             23,
             CudfPolarsEvent::Engine(EngineEvent::Exit { seq: 1 }),
@@ -538,7 +556,7 @@ fn builds_query_bundle_from_generated_events() {
             .iter()
             .any(|attribute| {
                 attribute.key == "dropped_reservation_event_count"
-                    && attribute.value == Some(DynamicValue::U64(8))
+                    && attribute.value == Some(DynamicValue::U64(15))
             })
     );
     assert_eq!(
@@ -558,6 +576,7 @@ fn builds_query_bundle_from_generated_events() {
     );
     assert_eq!(bundle.entities.plans.len(), 2);
     assert!(bundle.entities.workers.contains_key(&idle_worker_id));
+    assert!(!bundle.entities.workers.contains_key(&unplanned_worker_id));
     assert!(!bundle.entities.workers.contains_key(&foreign_worker_id));
     let quent_ui::ResourceTree::ResourceGroup(resource_root) = &bundle.resource_tree else {
         panic!("expected the resource tree root to be the engine")

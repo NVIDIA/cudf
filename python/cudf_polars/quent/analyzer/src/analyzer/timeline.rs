@@ -140,11 +140,13 @@ impl CudfPolarsUiAnalyzer {
             occupancy.actor_id.map_or_else(
                 || requested_operator_ids.is_empty(),
                 |actor_id| {
-                    self.actors.get(&actor_id).is_some_and(|actor| {
-                        query_operator_ids.contains(&actor.operator_id)
-                            && (requested_operator_ids.is_empty()
-                                || requested_operator_ids.contains(&actor.operator_id))
-                    })
+                    self.actor_operator_ids
+                        .get(&actor_id)
+                        .is_some_and(|operator_id| {
+                            query_operator_ids.contains(operator_id)
+                                && (requested_operator_ids.is_empty()
+                                    || requested_operator_ids.contains(operator_id))
+                        })
                 },
             )
         });

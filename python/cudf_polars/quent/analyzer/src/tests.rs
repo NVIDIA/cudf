@@ -101,6 +101,7 @@ fn builds_query_bundle_from_generated_events() {
     let actor_id = Uuid::now_v7();
     let occupancy_id = Uuid::now_v7();
     let unattributed_occupancy_id = Uuid::now_v7();
+    let incomplete_actor_occupancy_id = Uuid::now_v7();
     let reservable_memory_id = Uuid::now_v7();
     let incomplete_actor_id = Uuid::now_v7();
     let thread_pool_id = Uuid::now_v7();
@@ -450,12 +451,38 @@ fn builds_query_bundle_from_generated_events() {
         ),
         Event::new(
             incomplete_actor_id,
-            20,
+            9,
             CudfPolarsEvent::Actor(ActorEvent::Started {
                 seq: 0,
                 operator: EntityRef::new(operator_id, ()),
                 worker: EntityRef::new(worker_id, ()),
             }),
+        ),
+        Event::new(
+            incomplete_actor_occupancy_id,
+            10,
+            CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Created {
+                seq: 0,
+                worker: EntityRef::new(worker_id, ()),
+                actor: Some(EntityRef::new(incomplete_actor_id, ())),
+                site: Some("test.incomplete-actor".to_owned()),
+            }),
+        ),
+        Event::new(
+            incomplete_actor_occupancy_id,
+            12,
+            CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Held {
+                seq: 1,
+                memory: EntityRef::<ReservableMemory, _>::new(
+                    reservable_memory_id,
+                    ReservableMemoryUsage { bytes: 1 },
+                ),
+            }),
+        ),
+        Event::new(
+            incomplete_actor_occupancy_id,
+            14,
+            CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Released { seq: 2 }),
         ),
         Event::new(
             incomplete_evaluate_id,
@@ -597,7 +624,7 @@ fn builds_query_bundle_from_generated_events() {
         .iter()
         .find(|statistic| statistic.value.key == "peak_reserved_but_unconsumed_bytes.device")
         .unwrap();
-    assert_eq!(reservation_peak.value.value, Some(DynamicValue::U64(8)));
+    assert_eq!(reservation_peak.value.value, Some(DynamicValue::U64(9)));
     assert_eq!(reservation_peak.quantity.as_deref(), Some("bytes"));
     let reservation_byte_seconds = statistics
         .custom_statistics
@@ -606,7 +633,7 @@ fn builds_query_bundle_from_generated_events() {
         .unwrap();
     assert_eq!(
         reservation_byte_seconds.value.value,
-        Some(DynamicValue::F64(40.0 / 1_000_000_000.0))
+        Some(DynamicValue::F64(42.0 / 1_000_000_000.0))
     );
     assert_eq!(
         reservation_byte_seconds.quantity.as_deref(),
@@ -721,8 +748,14 @@ fn builds_query_bundle_from_generated_events() {
             .iter()
             .any(|&value| value > 0.0)
     );
-    assert_eq!(timeline.long_fsms.len(), 2);
+    assert_eq!(timeline.long_fsms.len(), 3);
     assert!(timeline.long_fsms.iter().any(|fsm| fsm.id == occupancy_id));
+    assert!(
+        timeline
+            .long_fsms
+            .iter()
+            .any(|fsm| fsm.id == incomplete_actor_occupancy_id)
+    );
     assert!(
         timeline
             .long_fsms
@@ -760,8 +793,14 @@ fn builds_query_bundle_from_generated_events() {
     let UiResourceTimeline::BinnedByState(timeline) = data else {
         panic!("expected a state-keyed occupancy timeline")
     };
-    assert_eq!(timeline.long_fsms.len(), 1);
-    assert_eq!(timeline.long_fsms[0].id, occupancy_id);
+    assert_eq!(timeline.long_fsms.len(), 2);
+    assert!(timeline.long_fsms.iter().any(|fsm| fsm.id == occupancy_id));
+    assert!(
+        timeline
+            .long_fsms
+            .iter()
+            .any(|fsm| fsm.id == incomplete_actor_occupancy_id)
+    );
 
     let entities = analyzer
         .list_entities(entity_list_request(
@@ -787,12 +826,16 @@ fn builds_query_bundle_from_generated_events() {
     );
     occupancy_request.entry.filter.entity_type_name = Some(OCCUPANCY_ENTITY_TYPE.to_owned());
     let occupancies = analyzer.list_entities(occupancy_request).unwrap();
-    assert_eq!(occupancies.total, 2);
+    assert_eq!(occupancies.total, 3);
     assert!(occupancies.items.iter().any(|item| {
         item.entity.fsm.id == occupancy_id && item.entity.operator_id == Some(operator_id)
     }));
     assert!(occupancies.items.iter().any(|item| {
         item.entity.fsm.id == unattributed_occupancy_id && item.entity.operator_id.is_none()
+    }));
+    assert!(occupancies.items.iter().any(|item| {
+        item.entity.fsm.id == incomplete_actor_occupancy_id
+            && item.entity.operator_id == Some(operator_id)
     }));
 
     // "All" (no entity type) must also list occupancies, not just Evaluates.
@@ -806,7 +849,7 @@ fn builds_query_bundle_from_generated_events() {
     );
     all_request.entry.filter.entity_type_name = None;
     let all_on_reservable = analyzer.list_entities(all_request).unwrap();
-    assert_eq!(all_on_reservable.total, 2);
+    assert_eq!(all_on_reservable.total, 3);
 
     let mut all_unscoped_request = entity_list_request(query_id, None, vec![], None);
     all_unscoped_request.entry.filter.entity_type_name = None;
@@ -819,6 +862,7 @@ fn builds_query_bundle_from_generated_events() {
     assert!(all_ids.contains(&evaluate_id));
     assert!(all_ids.contains(&occupancy_id));
     assert!(all_ids.contains(&unattributed_occupancy_id));
+    assert!(all_ids.contains(&incomplete_actor_occupancy_id));
 
     let entities = analyzer
         .list_entities(entity_list_request(

@@ -34,6 +34,7 @@ impl CudfPolarsUiAnalyzer {
         let events = events_for_engine(engine_id, events);
         let mut builder = CudfPolarsModelBuilder::try_new(engine_id)?;
         let mut actor_builders = HashMap::<Uuid, ActorBuilder>::new();
+        let mut actor_operator_ids = HashMap::new();
         let mut evaluate_builders = HashMap::<Uuid, EvaluateBuilder>::new();
         let mut resources = HashMap::new();
         let mut resource_groups = HashMap::new();
@@ -55,6 +56,9 @@ impl CudfPolarsUiAnalyzer {
             };
             match &event.data {
                 CudfPolarsEvent::Actor(actor_event) => {
+                    if let ActorEvent::Started { operator, .. } = actor_event {
+                        actor_operator_ids.insert(event.id, operator.target);
+                    }
                     actor_builders
                         .entry(event.id)
                         .or_default()
@@ -185,6 +189,7 @@ impl CudfPolarsUiAnalyzer {
         Ok(Self {
             model,
             actors,
+            actor_operator_ids,
             evaluates,
             evaluate_indices,
             occupancies,

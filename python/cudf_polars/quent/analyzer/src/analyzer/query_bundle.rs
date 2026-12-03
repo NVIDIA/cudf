@@ -286,7 +286,7 @@ impl CudfPolarsUiAnalyzer {
         let query_operator_ids = view.operators().map(|operator| operator.id()).collect();
         let mut reservation_metrics = aggregate_operator_occupancy(
             &self.occupancies,
-            &self.actors,
+            &self.actor_operator_ids,
             &query_operator_ids,
             &self.resources,
         )

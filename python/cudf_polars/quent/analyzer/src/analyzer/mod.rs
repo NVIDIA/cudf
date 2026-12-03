@@ -50,6 +50,7 @@ fn add_dropped_reservation_event_count(
 pub struct CudfPolarsUiAnalyzer {
     pub(super) model: CudfPolarsModel,
     pub(super) actors: HashMap<Uuid, ActorSpan>,
+    pub(super) actor_operator_ids: HashMap<Uuid, Uuid>,
     pub(super) evaluates: Vec<EvaluateSpan>,
     pub(super) evaluate_indices: HashMap<Uuid, usize>,
     pub(super) occupancies: Vec<crate::reservation::OccupancySpan>,

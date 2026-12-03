@@ -5,7 +5,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 
 use uuid::Uuid;
 
-use crate::{actor::ActorSpan, reservation::OccupancySpan, resource::DeclaredResource};
+use crate::{reservation::OccupancySpan, resource::DeclaredResource};
 
 #[derive(Clone, Copy, Debug, Default, PartialEq)]
 pub(crate) struct OperatorReservationMetrics {
@@ -21,7 +21,7 @@ struct OperatorReservationAccumulator {
 
 pub(crate) fn aggregate_operator_occupancy(
     occupancies: &[OccupancySpan],
-    actors: &HashMap<Uuid, ActorSpan>,
+    actor_operator_ids: &HashMap<Uuid, Uuid>,
     query_operator_ids: &HashSet<Uuid>,
     resources: &HashMap<Uuid, DeclaredResource>,
 ) -> HashMap<(Uuid, String), OperatorReservationMetrics> {
@@ -30,8 +30,8 @@ pub(crate) fn aggregate_operator_occupancy(
     for occupancy in occupancies {
         let Some(operator_id) = occupancy
             .actor_id
-            .and_then(|actor_id| actors.get(&actor_id))
-            .map(|actor| actor.operator_id)
+            .and_then(|actor_id| actor_operator_ids.get(&actor_id))
+            .copied()
             .filter(|operator_id| query_operator_ids.contains(operator_id))
         else {
             continue;
@@ -88,7 +88,6 @@ pub(crate) fn aggregate_operator_occupancy(
 #[cfg(test)]
 mod tests {
     use quent_events::{EntityRef, Event};
-    use quent_time::span::SpanUnixNanoSec;
 
     use super::*;
     use crate::{
@@ -177,23 +176,19 @@ mod tests {
             Some(40),
         ));
         let occupancies = build_occupancies(events, 40).unwrap();
-        let actors = [(
-            actor_id,
-            ActorSpan {
-                id: actor_id,
-                operator_id,
-                span: SpanUnixNanoSec::try_new(0, 100).unwrap(),
-            },
-        )]
-        .into();
+        let actor_operator_ids = [(actor_id, operator_id)].into();
 
         let resources = [
             (Uuid::from_u128(20), memory_resource(20, "device")),
             (Uuid::from_u128(21), memory_resource(21, "host")),
         ]
         .into();
-        let metrics =
-            aggregate_operator_occupancy(&occupancies, &actors, &[operator_id].into(), &resources);
+        let metrics = aggregate_operator_occupancy(
+            &occupancies,
+            &actor_operator_ids,
+            &[operator_id].into(),
+            &resources,
+        );
 
         assert_eq!(
             metrics[&(operator_id, "device".to_owned())],
@@ -226,20 +221,17 @@ mod tests {
             20,
         )
         .unwrap();
-        let actors = [(
-            actor_id,
-            ActorSpan {
-                id: actor_id,
-                operator_id,
-                span: SpanUnixNanoSec::try_new(0, 100).unwrap(),
-            },
-        )]
-        .into();
+        let actor_operator_ids = [(actor_id, operator_id)].into();
 
         let resources = [(Uuid::from_u128(20), memory_resource(20, "device"))].into();
         assert!(
-            aggregate_operator_occupancy(&occupancies, &actors, &HashSet::new(), &resources)
-                .is_empty()
+            aggregate_operator_occupancy(
+                &occupancies,
+                &actor_operator_ids,
+                &HashSet::new(),
+                &resources
+            )
+            .is_empty()
         );
     }
 }

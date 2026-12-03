@@ -180,7 +180,8 @@ std::unique_ptr<column> is_timestamp(
  *
  * Years before 0000 use astronomical year numbering where year 0 is 1 BC, -1 is 2 BC, and so on.
  * For example, the "%Y-%m-%d" format writes "-0044-03-15" for the date March 15, 45 BC.
- * The "%y" specifier writes the last 2 digits of the absolute year value.
+ * The "%y" specifier writes `year` modulo 100 using floor division so negative
+ * years match `strftime`. For example, -1970 writes "30" and -0044 writes "56".
  *
  * Any null input entry will result in a corresponding null entry in the output column.
  *

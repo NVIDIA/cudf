@@ -643,11 +643,11 @@ TEST_F(StringsDatetimeTest, FromTimestampNegativeYear)
 
   auto results = cudf::strings::from_timestamps(input, "%Y-%m-%d %H:%M:%S %y %V %G");
 
-  cudf::test::strings_column_wrapper expected({"-1970-02-01 00:00:00 70 05 -1970",
-                                               "-0001-12-31 23:59:59 01 52 -0001",
-                                               "-0044-03-15 12:30:00 44 11 -0044",
+  cudf::test::strings_column_wrapper expected({"-1970-02-01 00:00:00 30 05 -1970",
+                                               "-0001-12-31 23:59:59 99 52 -0001",
+                                               "-0044-03-15 12:30:00 56 11 -0044",
                                                "0000-01-01 00:00:00 00 52 -0001",
-                                               "-0001-01-01 00:00:00 01 53 -0002",
+                                               "-0001-01-01 00:00:00 99 53 -0002",
                                                "0001-01-01 00:00:00 01 01 0001",
                                                "1969-12-31 23:59:59 69 01 1970",
                                                "2024-06-30 01:02:03 24 26 2024"});
@@ -663,10 +663,10 @@ TEST_F(StringsDatetimeTest, FromTimestampNegativeYear)
 
 TEST_F(StringsDatetimeTest, FromTimestampYearOutOfRange)
 {
-  // years beyond the cuda::std::chrono::year range may wrap to negative values;
+  // years beyond the cuda::std::chrono::year range may wrap to the opposite sign;
   // the output is undefined but must not be larger than the computed size
-  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> input{14000000,
-                                                                                          14000000};
+  cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep> input{
+    14000000, -14000000};
   auto results = cudf::strings::from_timestamps(input, "%Y %G");
   auto const h = cudf::test::to_host<std::string>(*results).first;
   for (auto const& str : h) {

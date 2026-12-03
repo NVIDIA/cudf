@@ -1014,8 +1014,10 @@ struct datetime_formatter_fn {
         }
         case 'y':  // 2-digit year
         {
-          // last 2 digits of the year
-          copy_value = cuda::std::abs(static_cast<int32_t>(ymd.year())) % 100;
+          // last 2 digits of the year using floor-modulo for negative years (-1970 -> 30)
+          // to match strftime and polars
+          auto const year = static_cast<int32_t>(ymd.year());
+          copy_value      = ((year % 100) + 100) % 100;
           break;
         }
         case 'm':  // month

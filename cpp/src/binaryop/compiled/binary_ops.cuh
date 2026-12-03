@@ -148,7 +148,7 @@ struct ops_wrapper {
         }
       }
       auto result = [&]() {
-        if constexpr (ops::is_null_aware_op_v<BinaryOperator>) {
+        if constexpr (ops::null_aware_operator<BinaryOperator>) {
           bool output_valid = false;
           auto result =
             make_binary_operator<BinaryOperator>(semantics)
@@ -199,7 +199,7 @@ struct ops2_wrapper {
       TypeLhs x   = lhs.element<TypeLhs>(is_lhs_scalar ? 0 : i);
       TypeRhs y   = rhs.element<TypeRhs>(is_rhs_scalar ? 0 : i);
       auto result = [&]() {
-        if constexpr (ops::is_null_aware_op_v<BinaryOperator>) {
+        if constexpr (ops::null_aware_operator<BinaryOperator>) {
           bool output_valid = false;
           auto result =
             make_binary_operator<BinaryOperator>(semantics).template operator()<TypeLhs, TypeRhs>(

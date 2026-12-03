@@ -11,6 +11,7 @@
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/std/cmath>
 #include <cuda/std/concepts>
 #include <cuda/std/type_traits>
 
@@ -313,26 +314,13 @@ concept has_floating_point_operand =
   cuda::std::floating_point<TypeLhs> or cuda::std::floating_point<TypeRhs>;
 
 /**
- * @brief Returns true if `value` is a floating-point NaN
- */
-template <typename T>
-__device__ inline bool is_nan_value(T value)
-{
-  if constexpr (cuda::std::floating_point<T>) {
-    return isnan(value);
-  } else {
-    return false;
-  }
-}
-
-/**
  * @brief Returns `x == y` with `nan_semantics::TOTALLY_ORDERED`: NaNs are equal to each other
  */
 template <typename TypeLhs, typename TypeRhs>
 __device__ inline bool totally_ordered_equal(TypeLhs x, TypeRhs y)
 {
-  auto const x_nan = is_nan_value(x);
-  auto const y_nan = is_nan_value(y);
+  auto const x_nan = cuda::std::isnan(x);
+  auto const y_nan = cuda::std::isnan(y);
   return (x_nan or y_nan) ? (x_nan and y_nan) : (x == y);
 }
 
@@ -343,8 +331,8 @@ __device__ inline bool totally_ordered_equal(TypeLhs x, TypeRhs y)
 template <typename TypeLhs, typename TypeRhs>
 __device__ inline bool totally_ordered_less(TypeLhs x, TypeRhs y)
 {
-  auto const x_nan = is_nan_value(x);
-  auto const y_nan = is_nan_value(y);
+  auto const x_nan = cuda::std::isnan(x);
+  auto const y_nan = cuda::std::isnan(y);
   // With a NaN operand, x < y only when y is the NaN and x is not
   return (x_nan or y_nan) ? not x_nan : (x < y);
 }
@@ -549,12 +537,12 @@ struct NullLogicalOr {
  * @brief Operators that take the operands' validity and set the output validity
  */
 template <typename BinaryOperator>
-constexpr bool is_null_aware_op_v =
-  cuda::std::is_same_v<BinaryOperator, NullEquals> or
-  cuda::std::is_same_v<BinaryOperator, NullNotEquals> or
-  cuda::std::is_same_v<BinaryOperator, NullLogicalAnd> or
-  cuda::std::is_same_v<BinaryOperator, NullLogicalOr> or
-  cuda::std::is_same_v<BinaryOperator, NullMax> or cuda::std::is_same_v<BinaryOperator, NullMin>;
+concept null_aware_operator =
+  cuda::std::same_as<BinaryOperator, NullEquals> or
+  cuda::std::same_as<BinaryOperator, NullNotEquals> or
+  cuda::std::same_as<BinaryOperator, NullLogicalAnd> or
+  cuda::std::same_as<BinaryOperator, NullLogicalOr> or
+  cuda::std::same_as<BinaryOperator, NullMax> or cuda::std::same_as<BinaryOperator, NullMin>;
 
 }  // namespace ops
 }  // namespace compiled

@@ -1802,8 +1802,7 @@ std::vector<int> aggregate_reader_metadata::map_schema_index_to_sources(int sche
 
 std::string aggregate_reader_metadata::get_pandas_index() const
 {
-  // Assumes that all input files have the same metadata
-  // TODO: verify this assumption
+  // Only the first file's pandas metadata is used
   auto it = keyval_maps[0].find("pandas");
   if (it != keyval_maps[0].end()) {
     // Captures a list of quoted strings found inside square brackets after `"index_columns":`
@@ -2357,7 +2356,7 @@ aggregate_reader_metadata::select_columns(
           }
           // store the index of this element
           nesting.push_back(static_cast<int>(output_col.children.size()));
-          // TODO: not sure if we should assign a name or leave it blank
+          // One-level lists have no element node in the schema; use the conventional name
           element_col.name = "element";
 
           output_col.children.push_back(std::move(element_col));

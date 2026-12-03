@@ -1866,7 +1866,6 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
     return dtype_len_out;
   }();
 
-  // TODO assert dict_bits >= 0
   auto const dict_bits = (physical_type == Type::BOOLEAN) ? 1
                          : (s->ck.use_dictionary and s->page.page_type != PageType::DICTIONARY_PAGE)
                            ? s->page.dict_rle_bits  // Use `page.dict_rle_bits` for data pages

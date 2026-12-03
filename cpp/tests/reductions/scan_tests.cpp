@@ -13,7 +13,9 @@
 
 #include <thrust/host_vector.h>
 
+#include <algorithm>
 #include <limits>
+#include <numeric>
 #include <vector>
 
 // ============== Scan Min ==============
@@ -634,25 +636,20 @@ TEST_F(ScanCountTest, ExclusiveWithOffsetLarge)
     return !((i >= 30 && i <= 33) || (i >= 63 && i <= 65) || (i % 7 == 0));
   };
   std::vector<int32_t> values(total);
+  std::iota(values.begin(), values.end(), 0);
   std::vector<bool> validity(total);
-  for (cudf::size_type i = 0; i < total; ++i) {
-    values[i]   = i;
-    validity[i] = is_valid(i);
-  }
+  std::transform(values.begin(), values.end(), validity.begin(), is_valid);
   cudf::test::fixed_width_column_wrapper<int32_t> col(
     values.begin(), values.end(), validity.begin());
   auto input = cudf::slice(col, {offset, offset + num_rows}).front();
 
-  std::vector<cudf::size_type> expected_valid(num_rows);
+  auto const expected_mask =
+    std::vector<bool>(validity.begin() + offset, validity.begin() + offset + num_rows);
   std::vector<cudf::size_type> expected_all(num_rows);
-  std::vector<bool> expected_mask(num_rows);
-  cudf::size_type valid_count = 0;
-  for (cudf::size_type i = 0; i < num_rows; ++i) {
-    expected_valid[i] = valid_count;
-    expected_all[i]   = i;
-    expected_mask[i]  = is_valid(i + offset);
-    valid_count += expected_mask[i];
-  }
+  std::iota(expected_all.begin(), expected_all.end(), 0);
+  std::vector<cudf::size_type> expected_valid(num_rows);
+  std::exclusive_scan(
+    expected_mask.begin(), expected_mask.end(), expected_valid.begin(), cudf::size_type{0});
 
   auto result = cudf::scan(input,
                            *cudf::make_count_aggregation<cudf::scan_aggregation>(),

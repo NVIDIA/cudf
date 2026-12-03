@@ -81,26 +81,10 @@ def log_do_evaluate[IRType: ir.IR, **P](
         try:
             result = func(cls, *args, **kwargs)
         except BaseException as error:
-            try:
-                runtime.emit_evaluate_end(
-                    quent_evaluate_id,
-                    None,
-                    error,
-                )
-            except BaseException:  # pragma: no cover
-                _logger.warning(
-                    "Quent evaluate failure finalization failed",
-                    exc_info=True,
-                )
+            runtime.emit_evaluate_end(quent_evaluate_id, None, error)
             raise
         else:
-            try:
-                runtime.emit_evaluate_end(quent_evaluate_id, result, None)
-            except BaseException:  # pragma: no cover
-                _logger.warning(
-                    "Quent evaluate finalization failed",
-                    exc_info=True,
-                )
+            runtime.emit_evaluate_end(quent_evaluate_id, result, None)
             return result
 
     return wrapper

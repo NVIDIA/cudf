@@ -5,7 +5,6 @@
 
 #include "arrow_utilities.hpp"
 
-#include <cudf/column/column_view.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/detail/contiguous_split.hpp>
 #include <cudf/detail/interop.hpp>
@@ -17,21 +16,21 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/cmath>
 #include <cuda/std/concepts>
 
 #include <nanoarrow/nanoarrow.h>
 #include <nanoarrow/nanoarrow.hpp>
-#include <nanoarrow/nanoarrow_device.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <cstring>
+#include <functional>
 #include <iterator>
 #include <map>
 #include <ranges>
 #include <span>
 #include <stdexcept>
-#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -65,14 +64,18 @@ std::vector<pack_region> uncompressed_regions(std::span<uint8_t const> metadata)
 /**
  * @brief Check that the row and null counts of `col` are consistent.
  *
- * @throw cudf::logic_error if a count is negative or the null count exceeds the row count
+ * @throw std::invalid_argument if a count is negative, the null count exceeds the row count, or
+ * the column has nulls but no null mask
  *
  * @param col Metadata of the column
  */
 void check_counts(metadata_column const& col)
 {
-  CUDF_EXPECTS(col.num_rows() >= 0 && col.null_count() >= 0 && col.null_count() <= col.num_rows(),
-               "Packed metadata is malformed");
+  CUDF_EXPECTS(
+    col.num_rows() >= 0 && col.null_count() >= 0 && col.null_count() <= col.num_rows() &&
+      (col.null_count() == 0 || cudf::detail::packed_metadata_access::null_mask_offset(col) != -1),
+    "Packed metadata is malformed",
+    std::invalid_argument);
 }
 
 /**
@@ -84,7 +87,7 @@ class packed_regions {
    * @brief Read the regions of a packed table from its metadata.
    *
    * @throw std::invalid_argument if a region is compressed
-   * @throw cudf::logic_error if two regions have the same column path and kind
+   * @throw std::invalid_argument if two regions have the same column path and kind
    *
    * @param metadata The packed metadata
    * @param data The packed payload in host memory
@@ -92,9 +95,10 @@ class packed_regions {
   packed_regions(std::span<uint8_t const> metadata, std::span<uint8_t const> data) : _data{data}
   {
     for (auto const& region : uncompressed_regions(metadata)) {
-      auto const& info         = region.info();
-      auto const [_, inserted] = _regions.emplace(std::pair{info.column_path, info.kind}, info);
-      CUDF_EXPECTS(inserted, "Packed metadata is malformed");
+      auto const& info = region.info();
+      [[maybe_unused]] auto const [_, inserted] =
+        _regions.emplace(std::tuple{info.column_path, info.kind}, info);
+      CUDF_EXPECTS(inserted, "Packed metadata is malformed", std::invalid_argument);
     }
   }
 
@@ -102,7 +106,7 @@ class packed_regions {
    * @brief Return the first `bytes` bytes of the region of `kind` of the column at `path`.
    *
    * @throw cudf::logic_error if `bytes` is zero, since a buffer without bytes has no region
-   * @throw cudf::logic_error if the metadata has no such region
+   * @throw std::invalid_argument if the metadata has no such region
    * @throw std::out_of_range if the bytes are outside of the region or of the payload
    *
    * @param path Path of the column, as in `pack_region_info::column_path`
@@ -115,8 +119,8 @@ class packed_regions {
                                       std::size_t bytes) const
   {
     CUDF_EXPECTS(bytes > 0, "A buffer without bytes has no region");
-    auto const it = _regions.find(std::pair{path, kind});
-    CUDF_EXPECTS(it != _regions.end(), "Packed metadata is malformed");
+    auto const it = _regions.find(std::tie(path, kind));
+    CUDF_EXPECTS(it != _regions.end(), "Packed metadata is malformed", std::invalid_argument);
     auto const offset = it->second.uncompressed_offset;
     CUDF_EXPECTS(bytes <= it->second.uncompressed_bytes && offset <= _data.size() &&
                    bytes <= _data.size() - offset,
@@ -127,7 +131,9 @@ class packed_regions {
 
  private:
   std::span<uint8_t const> _data;
-  std::map<std::pair<std::vector<size_type>, pack_region_kind>, pack_region_info> _regions;
+  // `std::less<>` looks up a `std::tie` of a path and kind without copying the path
+  std::map<std::tuple<std::vector<size_type>, pack_region_kind>, pack_region_info, std::less<>>
+    _regions;
 };
 
 /**
@@ -195,11 +201,11 @@ class packed_to_arrow {
   }
 
   /**
-   * @brief Copy the first `bytes` bytes of a region into the empty `buffer`.
+   * @brief Append the first `bytes` bytes of a region to `buffer`.
    *
-   * Leaves `buffer` empty if `bytes` is zero.
+   * Appends nothing if `bytes` is zero.
    *
-   * @param buffer The empty buffer to fill
+   * @param buffer The buffer to append to
    * @param path Path of the column
    * @param kind Kind of the region
    * @param bytes The number of bytes
@@ -209,7 +215,6 @@ class packed_to_arrow {
                pack_region_kind kind,
                std::size_t bytes) const
   {
-    CUDF_EXPECTS(buffer->size_bytes == 0, "copy_to requires an empty buffer");
     if (bytes > 0) {
       NANOARROW_THROW_NOT_OK(
         ArrowBufferAppend(buffer, _regions.buffer(path, kind, bytes), static_cast<int64_t>(bytes)));
@@ -232,7 +237,7 @@ class packed_to_arrow {
                 ArrowArray* out) const
   {
     if (nulls == 0) { return; }
-    auto const bytes = (static_cast<std::size_t>(rows) + 7) / 8;
+    auto const bytes = cuda::ceil_div(static_cast<std::size_t>(rows), std::size_t{8});
     auto const* src  = _regions.buffer(path, pack_region_kind::validity, bytes);
     auto* bitmap     = ArrowArrayValidityBitmap(out);
     NANOARROW_THROW_NOT_OK(ArrowBitmapResize(bitmap, rows, 0));
@@ -240,21 +245,30 @@ class packed_to_arrow {
   }
 
   /**
-   * @brief Return the last offset of the column at `path`.
+   * @brief Copy the `rows + 1` offsets of the column at `path` into the offsets buffer of `out`.
+   *
+   * With no rows, writes a single zero offset, as `cudf::to_arrow_host` does.
    *
    * @tparam T The offset type
    * @param path Path of the column
    * @param rows The number of rows
-   * @return The offset at index `rows`
+   * @param out The array to fill
+   * @return The last offset
    */
   template <cuda::std::integral T>
-  [[nodiscard]] T read_last_offset(std::vector<size_type> const& path, size_type rows) const
+  T offsets(std::vector<size_type> const& path, size_type rows, ArrowArray* out) const
   {
-    auto const bytes = (static_cast<std::size_t>(rows) + 1) * sizeof(T);
-    auto const* src  = _regions.buffer(path, pack_region_kind::offsets, bytes);
-    T value;
-    std::memcpy(&value, src + bytes - sizeof(T), sizeof(T));
-    return value;
+    auto* buffer = ArrowArrayBuffer(out, fixed_width_data_buffer_idx);
+    if (rows == 0) {
+      T const zero{0};
+      NANOARROW_THROW_NOT_OK(ArrowBufferAppend(buffer, &zero, sizeof(T)));
+      return zero;
+    }
+    auto const num_offsets = static_cast<std::size_t>(rows) + 1;
+    copy_to(buffer, path, pack_region_kind::offsets, num_offsets * sizeof(T));
+    T last;
+    std::memcpy(&last, buffer->data + (num_offsets - 1) * sizeof(T), sizeof(T));
+    return last;
   }
 
   /// Convert the fixed-width column at `path`.
@@ -264,7 +278,7 @@ class packed_to_arrow {
                    size_type nulls,
                    ArrowArray* out) const
   {
-    CUDF_EXPECTS(is_fixed_width(type), "Packed metadata is malformed");
+    CUDF_EXPECTS(is_fixed_width(type), "Packed metadata is malformed", std::invalid_argument);
     init(out, detail::id_to_arrow_storage_type(type.id()), rows, nulls);
     validity(path, rows, nulls, out);
     auto const bytes = static_cast<std::size_t>(rows) * size_of(type);
@@ -284,7 +298,8 @@ class packed_to_arrow {
     if (num_rows == 0) { return; }
     auto const* src = _regions.buffer(path, pack_region_kind::data, num_rows);
     auto* buffer    = ArrowArrayBuffer(out, fixed_width_data_buffer_idx);
-    NANOARROW_THROW_NOT_OK(ArrowBufferResize(buffer, static_cast<int64_t>((num_rows + 7) / 8), 0));
+    NANOARROW_THROW_NOT_OK(
+      ArrowBufferResize(buffer, static_cast<int64_t>(cuda::ceil_div(num_rows, std::size_t{8})), 0));
     std::memset(buffer->data, 0, static_cast<std::size_t>(buffer->size_bytes));
     std::ranges::for_each(std::views::iota(std::size_t{0}, num_rows), [&](std::size_t i) {
       if (src[i] != 0) { ArrowBitSet(buffer->data, static_cast<int64_t>(i)); }
@@ -302,26 +317,17 @@ class packed_to_arrow {
       col.num_children() > 0 &&
       col.child(strings_column_view::offsets_column_index).type().id() == type_id::INT64;
     init(out, large ? NANOARROW_TYPE_LARGE_STRING : NANOARROW_TYPE_STRING, rows, nulls);
-    auto* offsets_buffer = ArrowArrayBuffer(out, fixed_width_data_buffer_idx);
-    if (rows == 0) {
-      // a single zero offset by convention, as `cudf::to_arrow_host` writes
-      NANOARROW_THROW_NOT_OK(large ? ArrowBufferAppendInt64(offsets_buffer, 0)
-                                   : ArrowBufferAppendInt32(offsets_buffer, 0));
-      return;
-    }
-    CUDF_EXPECTS(col.num_children() == 1, "Packed metadata is malformed");
+    CUDF_EXPECTS(
+      rows == 0 || col.num_children() == 1, "Packed metadata is malformed", std::invalid_argument);
     validity(path, rows, nulls, out);
-    auto const offset_size = large ? sizeof(int64_t) : sizeof(int32_t);
-    auto const num_offsets = static_cast<std::size_t>(rows) + 1;
-    auto const chars_size  = large ? read_last_offset<int64_t>(path, rows)
-                                   : static_cast<int64_t>(read_last_offset<int32_t>(path, rows));
-    CUDF_EXPECTS(chars_size >= 0, "Packed data has a negative string offset");
-    copy_to(offsets_buffer, path, pack_region_kind::offsets, num_offsets * offset_size);
-    auto const chars_bytes = static_cast<std::size_t>(chars_size);
+    auto const chars_size = large ? offsets<int64_t>(path, rows, out)
+                                  : static_cast<int64_t>(offsets<int32_t>(path, rows, out));
+    CUDF_EXPECTS(
+      chars_size >= 0, "Packed data has a negative string offset", std::invalid_argument);
     copy_to(ArrowArrayBuffer(out, chars_buffer_idx),
             path,
             pack_region_kind::string_characters,
-            chars_bytes);
+            static_cast<std::size_t>(chars_size));
   }
 
   /// Convert the lists column at `path` and its child.
@@ -335,13 +341,7 @@ class packed_to_arrow {
     init(out, NANOARROW_TYPE_LIST, rows, nulls);
     NANOARROW_THROW_NOT_OK(ArrowArrayAllocateChildren(out, 1));
     validity(path, rows, nulls, out);
-    auto* offsets_buffer = ArrowArrayBuffer(out, fixed_width_data_buffer_idx);
-    if (rows == 0) {
-      NANOARROW_THROW_NOT_OK(ArrowBufferAppendInt32(offsets_buffer, 0));
-    } else {
-      auto const bytes = (static_cast<std::size_t>(rows) + 1) * sizeof(int32_t);
-      copy_to(offsets_buffer, path, pack_region_kind::offsets, bytes);
-    }
+    std::ignore = offsets<int32_t>(path, rows, out);
     convert_child(col, lists_column_view::child_column_index, path, empty, out->children[0]);
   }
 
@@ -368,6 +368,9 @@ class packed_to_arrow {
                   size_type nulls,
                   ArrowArray* out) const
   {
+    CUDF_EXPECTS(col.num_children() == 0 || col.num_children() == 2,
+                 "Packed metadata is malformed",
+                 std::invalid_argument);
     auto const has_children = col.num_children() == 2;
     auto const indices_type = has_children ? col.child(0).type() : data_type{type_id::INT32};
     init(out, detail::id_to_arrow_type(indices_type.id()), rows, nulls);
@@ -444,20 +447,7 @@ unique_device_array_t unpack_to_arrow_host(std::span<uint8_t const> metadata,
     converter.convert(packed.column(i), {i}, false, tmp->children[i]);
   });
 
-  ArrowError error;
-  if (ArrowArrayFinishBuildingDefault(tmp.get(), &error) != NANOARROW_OK) {
-    CUDF_FAIL(std::string{"Failed to build the Arrow array: "} + error.message);
-  }
-
-  unique_device_array_t result(new ArrowDeviceArray{}, [](ArrowDeviceArray* arr) {
-    if (arr->array.release != nullptr) { ArrowArrayRelease(&arr->array); }
-    delete arr;
-  });
-  result->device_id   = -1;
-  result->device_type = ARROW_DEVICE_CPU;
-  result->sync_event  = nullptr;
-  ArrowArrayMove(tmp.get(), &result->array);
-  return result;
+  return cudf::detail::create_device_array(std::move(tmp));
 }
 
 unique_schema_t unpack_to_arrow_schema(std::span<uint8_t const> metadata,

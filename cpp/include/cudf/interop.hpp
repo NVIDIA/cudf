@@ -892,8 +892,9 @@ namespace experimental {
  *
  * The schema of the result is returned by `unpack_to_arrow_schema`.
  *
- * @throws cudf::logic_error if `metadata` does not describe a valid packed table
- * @throws std::invalid_argument if the packed table is compressed
+ * @throws cudf::logic_error if `metadata` is truncated or cannot be parsed
+ * @throws std::invalid_argument if the packed table is compressed, or if `metadata` or `data`
+ * describe an invalid table
  * @throws std::out_of_range if `metadata` refers to bytes outside of `data`, or to children that
  * a column does not have
  *
@@ -914,9 +915,10 @@ unique_device_array_t unpack_to_arrow_host(std::span<uint8_t const> metadata,
  * `columns_metadata` describes the columns as for `cudf::to_arrow_schema`, with one entry per
  * column.
  *
- * @throws cudf::logic_error if `metadata` does not describe a valid packed table, or if
+ * @throws cudf::logic_error if `metadata` is truncated or cannot be parsed, or if
  * `columns_metadata` does not have one entry per column
- * @throws std::invalid_argument if the packed table is compressed
+ * @throws std::invalid_argument if the packed table is compressed, or if `metadata` describes an
+ * invalid table
  * @throws cudf::data_type_error if a column has a type that cannot be converted to Arrow
  *
  * @param metadata The packed metadata

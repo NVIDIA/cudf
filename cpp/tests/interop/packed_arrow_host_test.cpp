@@ -15,6 +15,7 @@
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
+#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/interop.hpp>
 #include <cudf/lists/lists_column_view.hpp>
@@ -22,10 +23,13 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <rmm/device_buffer.hpp>
 
-#include <cuda_runtime_api.h>
+#include <cuda/buffer>
+#include <cuda/stream>
 
 #include <nanoarrow/nanoarrow.h>
 #include <nanoarrow/nanoarrow.hpp>
@@ -193,22 +197,23 @@ struct host_packed {
   std::vector<uint8_t> data;
 };
 
+/// A function that packs a table and copies the result to host memory.
+using packer = host_packed (*)(cudf::table_view const&);
+
+/// Copy `bytes` bytes of device memory at `ptr` to host memory.
+std::vector<uint8_t> copy_to_host(void const* ptr, std::size_t bytes, cuda::stream_ref stream)
+{
+  return cudf::detail::make_std_vector(
+    cudf::device_span<uint8_t const>{static_cast<uint8_t const*>(ptr), bytes}, stream);
+}
+
 /// Pack `table` with `cudf::pack` and copy the payload to host memory.
 host_packed pack_to_host(cudf::table_view const& table)
 {
   auto const stream = cudf::test::get_default_stream();
   auto packed       = cudf::pack(table, stream);
-  host_packed result{packed.metadata ? *packed.metadata : std::vector<uint8_t>{},
-                     std::vector<uint8_t>(packed.gpu_data->size())};
-  if (!result.data.empty()) {
-    CUDF_CUDA_TRY(cudaMemcpyAsync(result.data.data(),
-                                  packed.gpu_data->data(),
-                                  result.data.size(),
-                                  cudaMemcpyDefault,
-                                  stream.get()));
-  }
-  stream.sync();
-  return result;
+  return {packed.metadata ? *packed.metadata : std::vector<uint8_t>{},
+          copy_to_host(packed.gpu_data->data(), packed.gpu_data->size(), stream)};
 }
 
 /// Pack `table` with `pack_into` and the given codec, and copy the payload to host memory.
@@ -218,58 +223,44 @@ host_packed pack_into_host(cudf::table_view const& table,
   namespace cx      = cudf::experimental;
   auto const stream = cudf::test::get_default_stream();
   auto const plan   = cx::prepare_pack(table, cx::pack_options{compression}, stream);
-  rmm::device_buffer buffer(plan.sizes().payload_bytes, stream);
-  auto result =
-    cx::pack_into(plan, std::span<uint8_t>{static_cast<uint8_t*>(buffer.data()), buffer.size()});
-  host_packed out{std::move(result.metadata), std::vector<uint8_t>(result.payload_bytes)};
-  if (!out.data.empty()) {
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      out.data.data(), buffer.data(), out.data.size(), cudaMemcpyDefault, stream.get()));
-  }
-  stream.sync();
-  return out;
+  auto buffer       = cuda::device_buffer<uint8_t>(
+    stream, cudf::get_current_device_resource_ref(), plan.sizes().payload_bytes, cuda::no_init);
+  auto result = cx::pack_into(plan, std::span<uint8_t>{buffer.data(), buffer.size()});
+  return {std::move(result.metadata), copy_to_host(buffer.data(), result.payload_bytes, stream)};
+}
+
+/// Pack `table` with `pack_into`, uncompressed, and copy the payload to host memory.
+host_packed pack_into_host_uncompressed(cudf::table_view const& table)
+{
+  return pack_into_host(table, cudf::experimental::pack_compression::none);
 }
 
 /// Pack `table` with `chunked_pack` and copy the payload to host memory, chunk by chunk.
 host_packed chunked_pack_to_host(cudf::table_view const& table)
 {
   auto const stream = cudf::test::get_default_stream();
-  rmm::device_buffer bounce(1024 * 1024, stream);
+  auto bounce       = cuda::device_buffer<uint8_t>(
+    stream, cudf::get_current_device_resource_ref(), 1024 * 1024, cuda::no_init);
   auto packer = cudf::chunked_pack::create(table, bounce.size(), stream);
-  host_packed out{*packer->build_metadata(),
-                  std::vector<uint8_t>(packer->get_total_contiguous_size())};
-  std::size_t offset = 0;
+  host_packed out{*packer->build_metadata(), {}};
+  out.data.reserve(packer->get_total_contiguous_size());
   while (packer->has_next()) {
-    auto const bytes =
-      packer->next(cudf::device_span<uint8_t>{static_cast<uint8_t*>(bounce.data()), bounce.size()});
-    CUDF_CUDA_TRY(cudaMemcpyAsync(
-      out.data.data() + offset, bounce.data(), bytes, cudaMemcpyDefault, stream.get()));
-    stream.sync();
-    offset += bytes;
+    auto const bytes = packer->next(cudf::device_span<uint8_t>{bounce.data(), bounce.size()});
+    auto const chunk = copy_to_host(bounce.data(), bytes, stream);
+    out.data.insert(out.data.end(), chunk.begin(), chunk.end());
   }
   return out;
 }
 
-/// The packers whose output `unpack_to_arrow_host` reads.
-enum class packer { pack, pack_into, chunked_pack };
-
 /// Tests of `unpack_to_arrow_host` and `unpack_to_arrow_schema`.
 struct PackedArrowHostTest : public cudf::test::BaseFixture {
-  /// Check that `unpack_to_arrow_host` on the output of `pack_with`, uncompressed, matches
+  /// Check that `unpack_to_arrow_host` on the output of `pack_with` matches
   /// `cudf::to_arrow_host`.
   void expect_unpack_matches_to_arrow_host(cudf::table_view const& table,
-                                           packer pack_with = packer::pack)
+                                           packer pack_with = pack_to_host)
   {
-    auto const packed = [&] {
-      switch (pack_with) {
-        case packer::pack: return pack_to_host(table);
-        case packer::pack_into:
-          return pack_into_host(table, cudf::experimental::pack_compression::none);
-        case packer::chunked_pack: return chunked_pack_to_host(table);
-      }
-      CUDF_FAIL("Unknown packer");
-    }();
-    auto const meta = make_columns_metadata(table);
+    auto const packed = pack_with(table);
+    auto const meta   = make_columns_metadata(table);
 
     auto harness = cudf::test::memory_resource_test_harness{};
     cudf::unique_device_array_t got{nullptr, nullptr};
@@ -283,11 +274,13 @@ struct PackedArrowHostTest : public cudf::test::BaseFixture {
 
     // `unpack_to_arrow_schema` matches `cudf::to_arrow_schema` of the unpacked table.
     // The reference schema comes from the payload unpacked on the device.
-    auto const stream = cudf::test::get_default_stream();
-    auto const d_data = rmm::device_buffer{packed.data.data(), packed.data.size(), stream};
-    auto const unpacked =
-      cudf::unpack(std::span<uint8_t const>{packed.metadata},
-                   packed.data.empty() ? nullptr : static_cast<uint8_t const*>(d_data.data()));
+    auto const stream          = cudf::test::get_default_stream();
+    auto const d_data          = cuda::device_buffer<uint8_t>(stream,
+                                                     cudf::get_current_device_resource_ref(),
+                                                     packed.data.data(),
+                                                     packed.data.data() + packed.data.size());
+    auto const unpacked        = cudf::unpack(std::span<uint8_t const>{packed.metadata},
+                                       packed.data.empty() ? nullptr : d_data.data());
     auto const expected_schema = cudf::to_arrow_schema(unpacked, meta);
     expect_same_schema(expected_schema.get(), got_schema.get());
 
@@ -464,18 +457,19 @@ TEST_F(PackedArrowHostTest, UnpackEmptyDictionary)
 
 TEST_F(PackedArrowHostTest, UnpackPackInto)
 {
-  expect_unpack_matches_to_arrow_host(make_fixed_width_table()->view(), packer::pack_into);
-  expect_unpack_matches_to_arrow_host(make_nested_table()->view(), packer::pack_into);
+  expect_unpack_matches_to_arrow_host(make_fixed_width_table()->view(),
+                                      pack_into_host_uncompressed);
+  expect_unpack_matches_to_arrow_host(make_nested_table()->view(), pack_into_host_uncompressed);
 }
 
 TEST_F(PackedArrowHostTest, UnpackChunkedPack)
 {
-  expect_unpack_matches_to_arrow_host(make_fixed_width_table()->view(), packer::chunked_pack);
-  expect_unpack_matches_to_arrow_host(make_nested_table()->view(), packer::chunked_pack);
+  expect_unpack_matches_to_arrow_host(make_fixed_width_table()->view(), chunked_pack_to_host);
+  expect_unpack_matches_to_arrow_host(make_nested_table()->view(), chunked_pack_to_host);
   // Larger than the 1 MB bounce buffer, so the payload is copied in several chunks
   auto const seq  = cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i; });
   auto const ints = fwcw<int32_t>(seq, seq + 300'000);
-  expect_unpack_matches_to_arrow_host(cudf::table_view{{ints}}, packer::chunked_pack);
+  expect_unpack_matches_to_arrow_host(cudf::table_view{{ints}}, chunked_pack_to_host);
 }
 
 TEST_F(PackedArrowHostTest, UnpackCompressed)
@@ -522,23 +516,48 @@ TEST_F(PackedArrowHostTest, SchemaMetadataErrors)
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(short_metadata, meta), cudf::logic_error);
 }
 
+/// Pack the metadata of the views made by `make_views` from the unpacked columns of `table`.
+template <typename MakeViews>
+host_packed repack_metadata(cudf::table_view const& table, MakeViews make_views)
+{
+  auto const stream   = cudf::test::get_default_stream();
+  auto packed         = cudf::pack(table, stream);
+  auto const unpacked = cudf::unpack(packed);
+  auto const views    = make_views(unpacked);
+  return {cudf::pack_metadata(cudf::table_view{views},
+                              static_cast<uint8_t const*>(packed.gpu_data->data()),
+                              packed.gpu_data->size()),
+          copy_to_host(packed.gpu_data->data(), packed.gpu_data->size(), stream)};
+}
+
 TEST_F(PackedArrowHostTest, NullCountExceedsRows)
 {
-  auto const ints  = fwcw<int32_t>({1, 2, 3}, {1, 0, 1});
-  auto const table = cudf::table_view{{ints}};
-  auto packed      = pack_to_host(table);
-  auto const meta  = make_columns_metadata(table);
-
-  // The first column's null count follows the 16 byte table header and the column's type and size
-  constexpr std::size_t null_count_offset = 28;
-  cudf::size_type null_count;
-  std::memcpy(&null_count, packed.metadata.data() + null_count_offset, sizeof(null_count));
-  ASSERT_EQ(null_count, 1);
-  null_count = 4;
-  std::memcpy(packed.metadata.data() + null_count_offset, &null_count, sizeof(null_count));
-
+  auto const ints   = fwcw<int32_t>({1, 2, 3}, {1, 0, 1});
+  auto const packed = repack_metadata(cudf::table_view{{ints}}, [](cudf::table_view const& t) {
+    auto const col = t.column(0);
+    return std::vector<cudf::column_view>{
+      cudf::column_view{col.type(), col.size(), col.head(), col.null_mask(), 4}};
+  });
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
-               cudf::logic_error);
-  EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(packed.metadata, meta),
-               cudf::logic_error);
+               std::invalid_argument);
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(
+                 packed.metadata, std::vector<cudf::column_metadata>{cudf::column_metadata{"a"}}),
+               std::invalid_argument);
+}
+
+TEST_F(PackedArrowHostTest, DictionaryWithOneChild)
+{
+  auto const ints   = fwcw<int32_t>({0, 1, 0});
+  auto const packed = repack_metadata(cudf::table_view{{ints}}, [](cudf::table_view const& t) {
+    return std::vector<cudf::column_view>{
+      cudf::column_view{cudf::data_type{cudf::type_id::DICTIONARY32},
+                        t.num_rows(),
+                        nullptr,
+                        nullptr,
+                        0,
+                        0,
+                        {t.column(0)}}};
+  });
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
+               std::invalid_argument);
 }

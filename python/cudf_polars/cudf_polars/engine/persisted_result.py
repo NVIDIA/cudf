@@ -442,9 +442,8 @@ class PersistedQueryResult:
     also be released explicitly via :meth:`release` or the context-manager
     protocol.
 
-    Implements the Polars :class:`~polars.lazyframe.QueryResult` protocol. Its
-    :attr:`head` and :attr:`n_rows_total` are not supported yet and are
-    ``None`` for now.
+    Implements the Polars ``QueryResult`` protocol. Its :attr:`head` and
+    :attr:`n_rows_total` are not supported yet and are ``None`` for now.
 
     Parameters
     ----------

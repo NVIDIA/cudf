@@ -174,9 +174,7 @@ void fixed_point_binary_operation_validation(binary_operator op,
 
 /**
  * @copydoc cudf::binary_operation(column_view const&, column_view const&,
- * binary_operator, data_type, cuda::stream_ref, cudf::memory_resources)
- *
- * @param stream CUDA stream used for device memory operations and kernel launches.
+ * binary_operator, data_type, nan_semantics, cuda::stream_ref, cudf::memory_resources)
  */
 template <typename LhsType, typename RhsType>
 std::unique_ptr<column> binary_operation(LhsType const& lhs,
@@ -221,9 +219,6 @@ std::unique_ptr<column> binary_operation(LhsType const& lhs,
     if (lhs.is_empty()) return out;
   if constexpr (std::is_same_v<RhsType, column_view>)
     if (rhs.is_empty()) return out;
-
-  // The libcudf default is currently UNORDERED
-  if (semantics == nan_semantics::DEFAULT) { semantics = nan_semantics::UNORDERED; }
 
   auto out_view = out->mutable_view();
   cudf::binops::compiled::binary_operation(

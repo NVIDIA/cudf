@@ -253,8 +253,8 @@ __device__ size_t decode_strings(auto* s,
         size_t input_thread_string_offset;
         int string_length;
         if (s->setup.col.physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
-          if (s->output_cvt.dtype_len_in <= 0) { return string_index_pair{nullptr, 0}; }
-          if (s->stream.dict_size < 0) {
+          if (s->output_cvt.dtype_len_in == 0) { return string_index_pair{nullptr, 0}; }
+          if (s->stream.dict_size < 0 or s->output_cvt.dtype_len_in < 0) {
             s->set_error_code(decode_error::STRING_DATA_OVERRUN);
             return string_index_pair{nullptr, 0};
           }

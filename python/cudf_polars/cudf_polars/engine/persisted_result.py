@@ -442,6 +442,9 @@ class PersistedQueryResult:
     also be released explicitly via :meth:`release` or the context-manager
     protocol.
 
+    Implements the Polars ``QueryResult`` protocol. Its :attr:`head` and
+    :attr:`n_rows_total` are not supported yet and are ``None`` for now.
+
     Parameters
     ----------
     backend
@@ -485,6 +488,25 @@ class PersistedQueryResult:
     def __exit__(self, *exc: object) -> None:
         """Release the persisted partitions on scope exit."""
         self.release()
+
+    @property
+    def head(self) -> pl.DataFrame | None:
+        """
+        The first rows of the result.
+
+        Not supported yet, so this is ``None`` for now. Use :meth:`lazy` to
+        read the result.
+        """
+        return None
+
+    @property
+    def n_rows_total(self) -> int | None:
+        """
+        The total number of rows in the result.
+
+        Not supported yet, so this is ``None`` for now.
+        """
+        return None
 
     def take_local(self, rank: int) -> DataFrame:
         """
@@ -568,6 +590,7 @@ def execute_persisted_query(
     lf: pl.LazyFrame,
     backend: PersistedBackend,
     uid: str,
+    optimizations: pl.QueryOptFlags | None = None,
 ) -> PersistedQueryResult:
     """
     Translate ``lf``, evaluate it via ``backend``, and return a persisted result.
@@ -582,12 +605,18 @@ def execute_persisted_query(
         Engine hook that evaluates and stores each rank's partition.
     uid
         The producing engine's store identifier.
+    optimizations
+        Optimization passes to apply to ``lf`` before translation. If ``None``,
+        the optimizations already set on ``lf`` apply.
 
     Returns
     -------
     A persisted query result referencing the producing ranks.
     """
-    translator = Translator(lf._ldf.visit(), engine)
+    ldf = lf._ldf
+    if optimizations is not None:
+        ldf = ldf.with_optimizations(optimizations._pyoptflags)
+    translator = Translator(ldf.visit(), engine)
     ir = translator.translate_ir()
     raise_for_translation_errors(translator)
     if any(

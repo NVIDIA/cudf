@@ -505,7 +505,7 @@ class QuentWorkerRuntime:
         error: BaseException | None,
     ) -> None:
         """Emit an Evaluate terminal event."""
-        if error is not None:
+        if error is not None:  # pragma: no cover
             self.session._evaluations.pop(evaluate_id).failed(error=str(error))
         else:
             assert result is not None

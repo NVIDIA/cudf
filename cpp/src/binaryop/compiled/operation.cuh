@@ -516,12 +516,12 @@ struct NullLogicalOr {
  * @brief Operators that take the operands' validity and set the output validity
  */
 template <typename BinaryOperator>
-constexpr bool is_null_aware_op_v =
-  cuda::std::is_same_v<BinaryOperator, NullEquals> or
-  cuda::std::is_same_v<BinaryOperator, NullNotEquals> or
-  cuda::std::is_same_v<BinaryOperator, NullLogicalAnd> or
-  cuda::std::is_same_v<BinaryOperator, NullLogicalOr> or
-  cuda::std::is_same_v<BinaryOperator, NullMax> or cuda::std::is_same_v<BinaryOperator, NullMin>;
+concept null_aware_operator =
+  cuda::std::same_as<BinaryOperator, NullEquals> or
+  cuda::std::same_as<BinaryOperator, NullNotEquals> or
+  cuda::std::same_as<BinaryOperator, NullLogicalAnd> or
+  cuda::std::same_as<BinaryOperator, NullLogicalOr> or
+  cuda::std::same_as<BinaryOperator, NullMax> or cuda::std::same_as<BinaryOperator, NullMin>;
 
 }  // namespace ops
 }  // namespace compiled

@@ -46,6 +46,8 @@ __device__ numeric::decimal<R> abs(numeric::decimal<R> a)
 /**
  * @brief Computes sum of two values.
  *
+ * Floating-point results use round-to-nearest-even without multiply-add contraction.
+ *
  * @tparam A Left operand type.
  * @tparam B Right operand type.
  * @param a Left operand.
@@ -54,6 +56,14 @@ __device__ numeric::decimal<R> abs(numeric::decimal<R> a)
 template <typename A, typename B>
 __device__ auto add(A a, B b) -> decltype(a + b)
 {
+#if defined(__CUDA_ARCH__)
+  using result_type = decltype(a + b);
+  if constexpr (cuda::std::is_same_v<result_type, float>) {
+    return __fadd_rn(a, b);
+  } else if constexpr (cuda::std::is_same_v<result_type, double>) {
+    return __dadd_rn(a, b);
+  }
+#endif
   return a + b;
 }
 
@@ -126,13 +136,24 @@ __device__ auto pymod(A a, B b) -> decltype((a % b + b) % b)
 }
 
 template <cuda::std::floating_point A, cuda::std::floating_point B>
-__device__ auto pymod(A a, B b) -> decltype(cuda::std::fmod(cuda::std::fmod(a, b) + b, b))
+__device__ auto pymod(A a, B b) -> cuda::std::common_type_t<A, B>
 {
-  return cuda::std::fmod(cuda::std::fmod(a, b) + b, b);
+  using common_t = cuda::std::common_type_t<A, B>;
+  auto const x   = static_cast<common_t>(a);
+  auto const y   = static_cast<common_t>(b);
+  auto mod       = cuda::std::fmod(x, y);
+  if (mod != common_t{0.0}) {
+    if ((y < common_t{0.0}) != (mod < common_t{0.0})) { mod += y; }
+  } else {
+    mod = cuda::std::copysign(common_t{0.0}, y);
+  }
+  return mod;
 }
 
 /**
  * @brief Computes product of two values.
+ *
+ * Floating-point results use round-to-nearest-even without multiply-add contraction.
  *
  * @tparam A Left operand type.
  * @tparam B Right operand type.
@@ -142,6 +163,14 @@ __device__ auto pymod(A a, B b) -> decltype(cuda::std::fmod(cuda::std::fmod(a, b
 template <typename A, typename B>
 __device__ auto mul(A a, B b) -> decltype(a * b)
 {
+#if defined(__CUDA_ARCH__)
+  using result_type = decltype(a * b);
+  if constexpr (cuda::std::is_same_v<result_type, float>) {
+    return __fmul_rn(a, b);
+  } else if constexpr (cuda::std::is_same_v<result_type, double>) {
+    return __dmul_rn(a, b);
+  }
+#endif
   return a * b;
 }
 
@@ -167,6 +196,8 @@ __device__ numeric::decimal<R> neg(numeric::decimal<R> a)
 /**
  * @brief Computes subtraction of two values.
  *
+ * Floating-point results use round-to-nearest-even without multiply-add contraction.
+ *
  * @tparam A Minuend type.
  * @tparam B Subtrahend type.
  * @param a Minuend.
@@ -175,6 +206,14 @@ __device__ numeric::decimal<R> neg(numeric::decimal<R> a)
 template <typename A, typename B>
 __device__ auto sub(A a, B b) -> decltype(a - b)
 {
+#if defined(__CUDA_ARCH__)
+  using result_type = decltype(a - b);
+  if constexpr (cuda::std::is_same_v<result_type, float>) {
+    return __fsub_rn(a, b);
+  } else if constexpr (cuda::std::is_same_v<result_type, double>) {
+    return __dsub_rn(a, b);
+  }
+#endif
   return a - b;
 }
 

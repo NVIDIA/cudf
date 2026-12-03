@@ -6,13 +6,12 @@
 #pragma once
 
 #include <cudf/binaryop.hpp>
+#include <cudf/detail/binaryop.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/stream>
-
-#include <optional>
 
 namespace cudf {
 // Forward declarations
@@ -141,15 +140,6 @@ void binary_operation(mutable_column_view& out,
 
 // Defined in util.cpp
 /**
- * @brief Get the common type among all input types.
- *
- * @param out type 1
- * @param lhs type 2
- * @param rhs type 3
- * @return common type among @p out, @p lhs, @p rhs.
- */
-std::optional<data_type> get_common_type(data_type out, data_type lhs, data_type rhs);
-/**
  * @brief Check if input binary operation is supported for the given input and output types.
  *
  * @param out output type of the binary operation
@@ -159,6 +149,21 @@ std::optional<data_type> get_common_type(data_type out, data_type lhs, data_type
  * @return true if given binary operator supports given input and output types.
  */
 bool is_supported_operation(data_type out, data_type lhs, data_type rhs, binary_operator op);
+
+/**
+ * @brief Check if the operation is a STRING NULL_MIN or NULL_MAX.
+ *
+ * These operations are not handled by the type-dispatched implementation and are instead
+ * computed by `string_null_min_max`. This is the single source of truth shared by
+ * `binary_operation` and the public `cudf::binops::is_supported_operation`.
+ *
+ * @param out output type of the binary operation
+ * @param lhs first operand type of the binary operation
+ * @param rhs second operand type of the binary operation
+ * @param op binary operator enum.
+ * @return true if all types are STRING and @p op is NULL_MIN or NULL_MAX
+ */
+bool is_string_null_min_max(data_type out, data_type lhs, data_type rhs, binary_operator op);
 
 // Defined in individual .cu files.
 /**

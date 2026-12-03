@@ -172,9 +172,9 @@ struct transform_program {
    */
   transform_program(table_view const& table,
                     std::span<std::reference_wrapper<ast::expression const> const> expressions,
-                    cudf::lto_fragments fragments     = {},
-                    cuda::stream_ref stream           = cudf::get_default_stream(),
-                    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+                    cudf::lto_fragments fragments = {},
+                    cuda::stream_ref stream       = cudf::get_default_stream(),
+                    cudf::memory_resources mr     = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Move constructor for transform_program
@@ -210,13 +210,12 @@ struct transform_program {
    * @return A table containing the columns resulting from applying the transform function to every
    * element of the input according to the output specifications
    */
-  std::unique_ptr<table> run(
-    std::span<transform_input const> inputs,
-    std::span<transform_output const> outputs,
-    std::vector<std::unique_ptr<column>>&& string_offsets,
-    std::optional<size_type> row_size,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  std::unique_ptr<table> run(std::span<transform_input const> inputs,
+                             std::span<transform_output const> outputs,
+                             std::vector<std::unique_ptr<column>>&& string_offsets,
+                             std::optional<size_type> row_size,
+                             cuda::stream_ref stream   = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Evaluates the AST expressions used to construct this program on a table.
@@ -229,10 +228,9 @@ struct transform_program {
    * @param mr Device memory resource used to allocate the returned column device memory
    * @return The table resulting from evaluating the expression
    */
-  std::unique_ptr<table> run(
-    table_view const& table,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  std::unique_ptr<table> run(table_view const& table,
+                             cuda::stream_ref stream   = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 };
 
 /**
@@ -246,8 +244,8 @@ struct transform_program {
  *
  * For both null-aware and non-null-aware UDFs, output values have the following initialization:
  * - Fixed-width outputs have uninitialized values.
- * - Mutable string outputs (`cuda::std::span<char>`, used with preallocated string offsets) contain
- *   a valid data pointer and size, but the character data is uninitialized.
+ * - Mutable string outputs (`cudf::mutable_string_view`, used with preallocated string offsets)
+ *   contain a valid data pointer and byte count, but the character data is uninitialized.
  * - String-view outputs (`cudf::string_view`) have uninitialized values.
  *
  * @throws std::invalid_argument if any of the input columns have different sizes (except scalars)
@@ -257,10 +255,9 @@ struct transform_program {
  * `row_size` is not provided. This is because the row size cannot be inferred from the inputs in
  * this case.
  * @throws std::invalid_argument if any of the output or input types are not supported.
- * CUDA-supported input types are fixed-width, string, and their dictionary types. PTX-supported
- * input types are integrals, floats, and their dictionary types. CUDA-supported output types are
- * fixed-width, string, and their dictionary types. PTX-supported output types are integrals,
- * floats, and their dictionary types.
+ * Supported input types are fixed-width, string, and their dictionary types. Supported output
+ * types are fixed-width and string. String outputs are `cudf::string_view`, or
+ * `cudf::mutable_string_view` when that output's `string_offsets` entry is non-null.
  * @throws std::invalid_argument if string offsets are provided for non-string output columns, or
  * if the number of string offsets does not match the number of output columns.
  * @throws cudf::evaluation_error if the UDF produces an error during execution.
@@ -293,8 +290,8 @@ std::unique_ptr<table> transform(
   std::span<transform_output const> outputs,
   std::vector<std::unique_ptr<column>>&& string_offsets,
   std::optional<size_type> row_size,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Creates a new table by applying a transform function against every
@@ -344,8 +341,8 @@ std::unique_ptr<table> transform_lto(
   std::span<transform_output const> outputs,
   std::vector<std::unique_ptr<column>>&& string_offsets,
   std::optional<size_type> row_size,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Creates a null_mask from `input` by converting `NaN` elements to null rows
@@ -360,8 +357,8 @@ std::unique_ptr<table> transform_lto(
  */
 std::unique_ptr<column> column_nans_to_nulls(
   column_view const& input,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Compute a new column by evaluating an expression tree on a table.
@@ -384,8 +381,8 @@ std::unique_ptr<column> column_nans_to_nulls(
 std::unique_ptr<column> compute_column(
   table_view const& table,
   ast::expression const& expr,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Compute a new column by evaluating an expression tree on a table using a JIT-compiled
@@ -408,9 +405,9 @@ std::unique_ptr<column> compute_column(
 std::unique_ptr<column> compute_column_jit(
   table_view const& table,
   ast::expression const& expr,
-  cudf::lto_fragments fragments     = {},
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cudf::lto_fragments fragments = {},
+  cuda::stream_ref stream       = cudf::get_default_stream(),
+  cudf::memory_resources mr     = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Compute a new table by evaluating expression trees on a table using a JIT-compiled
@@ -438,9 +435,9 @@ std::unique_ptr<column> compute_column_jit(
 std::unique_ptr<table> compute_table_jit(
   table_view const& table,
   std::span<std::reference_wrapper<ast::expression const> const> expressions,
-  cudf::lto_fragments fragments     = {},
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cudf::lto_fragments fragments = {},
+  cuda::stream_ref stream       = cudf::get_default_stream(),
+  cudf::memory_resources mr     = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Creates a bitmask from a column of boolean elements.
@@ -460,8 +457,8 @@ std::unique_ptr<table> compute_table_jit(
  */
 std::pair<std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>, cudf::size_type> bools_to_mask(
   column_view const& input,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Encode the rows of the given table as integers
@@ -490,8 +487,8 @@ std::pair<std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>, cudf::size_t
  */
 std::pair<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::column>> encode(
   cudf::table_view const& input,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Encodes `input` by generating a new column for each value in `categories` indicating the
@@ -524,8 +521,8 @@ std::pair<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::column>> encode(
 std::pair<std::unique_ptr<column>, table_view> one_hot_encode(
   column_view const& input,
   column_view const& categories,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Creates a boolean column from given bitmask.
@@ -553,8 +550,8 @@ std::unique_ptr<column> mask_to_bools(
   bitmask_type const* bitmask,
   size_type begin_bit,
   size_type end_bit,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns an approximate cumulative size in bits of all columns in the `table_view` for
@@ -584,8 +581,8 @@ std::unique_ptr<column> mask_to_bools(
  */
 std::unique_ptr<column> row_bit_count(
   table_view const& t,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns an approximate cumulative size in bits of all columns in the `table_view` for
@@ -609,8 +606,8 @@ std::unique_ptr<column> row_bit_count(
 std::unique_ptr<column> segmented_row_bit_count(
   table_view const& t,
   size_type segment_length,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of group
 }  // namespace CUDF_EXPORT cudf

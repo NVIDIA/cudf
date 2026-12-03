@@ -952,7 +952,7 @@ void load_nvcomp_library()
 
 namespace {
 
-nvcompCascadedCommonOpts_t cascaded_common_options(cascaded_format format)
+[[nodiscard]] nvcompCascadedCommonOpts_t cascaded_common_options(cascaded_format format)
 {
   auto options    = nvcompBatchedCascadedCompressDefaultOpts.common_opts;
   auto& data_type = options.data_type;
@@ -977,14 +977,15 @@ nvcompCascadedCommonOpts_t cascaded_common_options(cascaded_format format)
   return options;
 }
 
-nvcompBatchedCascadedCompressOpts_t cascaded_compress_options(cascaded_format format)
+[[nodiscard]] nvcompBatchedCascadedCompressOpts_t cascaded_compress_options(cascaded_format format)
 {
   auto options        = nvcompBatchedCascadedCompressDefaultOpts;
   options.common_opts = cascaded_common_options(format);
   return options;
 }
 
-nvcompBatchedCascadedDecompressOpts_t cascaded_decompress_options(cascaded_format format)
+[[nodiscard]] nvcompBatchedCascadedDecompressOpts_t cascaded_decompress_options(
+  cascaded_format format)
 {
   auto options        = nvcompBatchedCascadedDecompressDefaultOpts;
   options.common_opts = cascaded_common_options(format);

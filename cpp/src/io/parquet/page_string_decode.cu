@@ -376,7 +376,8 @@ __device__ size_t totalDictEntriesSize(uint8_t const* data,
         uint32_t const dict_pos = (dict_bits > 0) ? dict_val * sizeof(string_index_pair) : 0;
         if (pos + batch_len > start_value && dict_pos < (uint32_t)dict_size) {
           auto const* src = reinterpret_cast<string_index_pair const*>(dict_base + dict_pos);
-          l_str_len += static_cast<size_t>(batch_len - start_off) * src->second;
+          l_str_len +=
+            static_cast<size_t>(batch_len - start_off) * static_cast<size_t>(src->second);
         }
       }
 

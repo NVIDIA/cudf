@@ -20,14 +20,27 @@ from rmm import RMMError
 
 import cudf
 
-from ..options import _IN_ACCELERATED_CALL, _env_get_bool
+from ..options import _PANDAS_FALLBACK_STATE, _env_get_bool
 from ..testing import assert_eq
 from .annotation import nvtx
 from .proxy_base import ProxyNDarrayBase
 
 
 def call_operator(fn, args, kwargs):
-    return fn(*args, **kwargs)
+    enabled = getattr(_PANDAS_FALLBACK_STATE, "enabled", False)
+    fallback_method = isinstance(
+        fn, (types.FunctionType, types.MethodType)
+    ) and getattr(fn, "_cudf_pandas_fallback", False)
+    if not (enabled or fallback_method):
+        return fn(*args, **kwargs)
+
+    # Permission belongs to this synchronous method, not to other proxy calls
+    # or to tasks created while it runs.
+    _PANDAS_FALLBACK_STATE.enabled = fallback_method
+    try:
+        return fn(*args, **kwargs)
+    finally:
+        _PANDAS_FALLBACK_STATE.enabled = enabled
 
 
 _CUDF_PANDAS_NVTX_COLORS = {
@@ -1506,11 +1519,7 @@ def _fast_slow_function_call(
             domain="cudf_pandas",
         ):
             fast_args, fast_kwargs = _fast_arg(args), _fast_arg(kwargs)
-            token = _IN_ACCELERATED_CALL.set(True)
-            try:
-                result = func(*fast_args, **fast_kwargs)
-            finally:
-                _IN_ACCELERATED_CALL.reset(token)
+            result = func(*fast_args, **fast_kwargs)
             if result is NotImplemented:
                 # try slow path
                 raise Exception()

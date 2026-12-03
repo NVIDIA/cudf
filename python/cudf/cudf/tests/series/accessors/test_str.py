@@ -77,6 +77,13 @@ def test_standalone_string_operations_in_pandas_compatible_mode():
         assert arrow.str.split().to_arrow().to_pylist() == [["1"]]
 
 
+def test_standalone_empty_index_split_expand():
+    result = cudf.Index([], dtype="str").str.split("_", expand=True)
+    assert isinstance(result, cudf.MultiIndex)
+    assert len(result) == 0
+    assert result.nlevels == 1
+
+
 @pytest.mark.parametrize(
     "dtype",
     [

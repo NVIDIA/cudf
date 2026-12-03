@@ -338,7 +338,8 @@ std::unique_ptr<Base> make_quantile_aggregation(std::vector<double> const& quant
 /**
  * @brief Factory to create an ARGMAX aggregation
  *
- * ARGMAX returns the index of the maximum element. Equal elements select the smallest index. For
+ * ARGMAX returns the index of the maximum element. For reductions and groupby, equal elements
+ * select the smallest index; a rolling window may select any of the equal elements. For
  * floating-point values, ARGMAX selects the row holding the MAX result: the first NaN if any value
  * is NaN, and a +0.0 rather than a -0.0.
  *
@@ -350,9 +351,10 @@ std::unique_ptr<Base> make_argmax_aggregation();
 /**
  * @brief Factory to create an ARGMIN aggregation
  *
- * `argmin` returns the index of the minimum element. Equal elements select the smallest index.
- * For floating-point values, ARGMIN selects the row holding the MIN result: the first NaN if any
- * value is NaN, and a -0.0 rather than a +0.0.
+ * `argmin` returns the index of the minimum element. For reductions and groupby, equal elements
+ * select the smallest index; a rolling window may select any of the equal elements. For
+ * floating-point values, ARGMIN selects the row holding the MIN result: the first NaN if any value
+ * is NaN, and a -0.0 rather than a +0.0.
  *
  * @return A ARGMIN aggregation object
  */

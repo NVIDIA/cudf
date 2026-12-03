@@ -8,18 +8,26 @@ from __future__ import annotations
 import contextlib
 import dataclasses
 import ipaddress
+import logging
 import socket
 import threading
 from typing import TYPE_CHECKING
 
+from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.utils.cleanup import run_cleanup_steps
 
 if TYPE_CHECKING:
     import uuid
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from os import PathLike
 
     import cudf_polars_quent as quent_bindings
+
+    from rapidsmpf.memory.buffer_resource import (
+        BufferResource,
+        ReservationEventBatch,
+    )
+    from rapidsmpf.memory.reservation_events import ReservationContext
 
     from cudf_polars.containers import DataFrame
     from cudf_polars.dsl.ir import IR
@@ -35,6 +43,8 @@ try:
     import cudf_polars_quent as _quent
 except ImportError:  # pragma: no cover - depends on optional extension
     _quent = None  # type: ignore[assignment]
+
+_logger = logging.getLogger(__name__)
 
 
 def _dataframe_statistics(frame: DataFrame) -> quent_bindings.DataFrameStatisticsDict:
@@ -225,7 +235,12 @@ class QuentWorkerRuntime:
     config: QuentConfig
     session: QuentSession
     worker_resources: WorkerResources
-    _worker_handle: quent_bindings.WorkerInitHandle | None
+    worker_handle: quent_bindings.WorkerInitHandle | None
+    buffer_resource: BufferResource
+    reservation_ingestor: ReservationDeltaIngestor
+    _reservation_events_lock: threading.Lock = dataclasses.field(
+        default_factory=threading.Lock, init=False
+    )
 
     @classmethod
     def create(
@@ -237,12 +252,15 @@ class QuentWorkerRuntime:
         rank: int,
         nranks: int,
         instance_name: str,
+        buffer_resource: BufferResource,
     ) -> QuentWorkerRuntime:
         """Create a worker runtime and declare its resources."""
         from cudf_polars.quent._context import WorkerResources
 
         session = QuentSession(collector_address)
         worker_handle: quent_bindings.WorkerInitHandle | None = None
+        ingestor: ReservationDeltaIngestor | None = None
+        recording_started = False
         try:
             worker_handle = (
                 session.binding_context.worker_observer()
@@ -255,12 +273,26 @@ class QuentWorkerRuntime:
                 worker_id=worker_id,
                 rank=rank,
                 nranks=nranks,
+                buffer_resource=buffer_resource,
             )
             resources.declare(session)
+            ingestor = ReservationDeltaIngestor(
+                session.binding_context,
+                worker_id,
+                resources.reservable_memory_ids,
+            )
+            buffer_resource.start_reservation_event_recording()
+            recording_started = True
         except BaseException:  # pragma: no cover
+            if recording_started:
+                with contextlib.suppress(Exception):
+                    buffer_resource.stop_reservation_event_recording()
+            if ingestor is not None:
+                with contextlib.suppress(Exception):
+                    ingestor.close()
             if worker_handle is not None:
                 with contextlib.suppress(Exception):
-                    worker_handle.exit()
+                    worker_handle.exit(dropped_reservation_event_count=0)
             with contextlib.suppress(Exception):
                 session.close()
             raise
@@ -268,8 +300,112 @@ class QuentWorkerRuntime:
             config=config,
             session=session,
             worker_resources=resources,
-            _worker_handle=worker_handle,
+            worker_handle=worker_handle,
+            buffer_resource=buffer_resource,
+            reservation_ingestor=ingestor,
         )
+
+    def drain_and_retire_reservation_contexts(
+        self, tokens: Iterable[ReservationContext]
+    ) -> None:
+        """
+        Best-effort attempt to drain and ingest reservation events.
+
+        This is generally called at Actor shutdown with the ReservationContext
+        tokens that were created by that actor.
+
+        It's best-effort in the sense that some memory reservations *can* outlive
+        the actor itself. Generally, we'll be done with a memory reservation by
+        the time an actor is shut down. But some exceptional circumstances like
+        an exception handling or cancellation might cause releases to occur
+        after the actor is shut down.
+        """
+        import cudf_polars_quent
+
+        with self._reservation_events_lock:
+            # The lock is unfortunately necessary for this block, despite
+            # drain_reservation_events() being thread-safe.
+            # We're protecting concurrent access to the stateful ReservationDeltaIngestor.
+            try:
+                events = self.buffer_resource.drain_reservation_events()
+            except Exception:  # pragma: no cover
+                _logger.warning(
+                    "Failed to drain reservation event recording",
+                    exc_info=True,
+                )
+            else:
+                self._ingest_reservation_deltas(events)
+            self.reservation_ingestor.retire(tokens, cudf_polars_quent.timestamp())
+
+    def _retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
+        """Finish recording on the old resource and start a fresh session."""
+        with self._reservation_events_lock:  # pragma: no cover
+            old_resource = self.buffer_resource
+            try:
+                events = old_resource.stop_reservation_event_recording()
+            except Exception:
+                _logger.warning(
+                    "Failed to stop reservation event recording",
+                    exc_info=True,
+                )
+            else:
+                self._ingest_reservation_deltas(events)
+            self.buffer_resource = buffer_resource
+            try:
+                buffer_resource.start_reservation_event_recording()
+            except Exception:
+                _logger.warning(
+                    "Failed to start reservation event recording",
+                    exc_info=True,
+                )
+            else:
+                try:
+                    self._record_current_memory_limits(buffer_resource)
+                except Exception:
+                    _logger.warning(
+                        "Failed to record current memory limits",
+                        exc_info=True,
+                    )
+
+    def _record_current_memory_limits(self, buffer_resource: BufferResource) -> None:
+        """Seed a new recording session with the resource's current limits."""
+        from rapidsmpf.memory.buffer import MemoryType
+
+        observer = self.session.binding_context.reservable_memory_observer()
+        memory_types = {
+            "device": MemoryType.DEVICE,
+            "host": MemoryType.HOST,
+            "pinned_host": MemoryType.PINNED_HOST,
+            "disk": MemoryType.DISK,
+        }
+        for name, memory_id in self.worker_resources.reservable_memory_ids.items():
+            configured_limit = buffer_resource.memory_limit(memory_types[name])
+            observer.handle(memory_id).resized(
+                limits={"bytes": max(configured_limit, 0)},
+                configured_limit=configured_limit,
+            )
+
+    def _detach_buffer_resource(self) -> None:
+        """Finish recording before the owning streaming Context is shut down."""
+        with self._reservation_events_lock:
+            buffer_resource = self.buffer_resource
+            try:
+                events = buffer_resource.stop_reservation_event_recording()
+            except Exception:  # pragma: no cover
+                _logger.warning(
+                    "Failed to stop reservation event recording",
+                    exc_info=True,
+                )
+            else:
+                self._ingest_reservation_deltas(events)
+
+    def _ingest_reservation_deltas(self, events: ReservationEventBatch) -> None:
+        try:
+            self.reservation_ingestor.ingest(events)
+        except Exception:  # pragma: no cover
+            _logger.warning(
+                "Discarding invalid reservation telemetry batch", exc_info=True
+            )
 
     def query_worker_state(self, query_id: uuid.UUID) -> QuentQueryWorkerState:
         """Build state for one query executing on this worker."""
@@ -369,7 +505,7 @@ class QuentWorkerRuntime:
         error: BaseException | None,
     ) -> None:
         """Emit an Evaluate terminal event."""
-        if error is not None:
+        if error is not None:  # pragma: no cover
             self.session._evaluations.pop(evaluate_id).failed(error=str(error))
         else:
             assert result is not None
@@ -379,12 +515,41 @@ class QuentWorkerRuntime:
             )
 
     def close(self) -> None:
-        """Close the Worker and its process-local Collector client."""
-        worker_handle = self._worker_handle
-        self._worker_handle = None
+        """Drain reservation telemetry, then close Worker and session."""
+        with self._reservation_events_lock:
+            worker_handle = self.worker_handle
+            buffer_resource = self.buffer_resource
+            ingestor = self.reservation_ingestor
+
+            def finalize_reservation_events() -> None:
+                final_events: ReservationEventBatch | None = None
+                try:
+                    final_events = buffer_resource.stop_reservation_event_recording()
+                except Exception:  # pragma: no cover
+                    _logger.warning(
+                        "Failed to stop reservation event recording",
+                        exc_info=True,
+                    )
+                if final_events is not None:
+                    self._ingest_reservation_deltas(final_events)
+                try:
+                    ingestor.close()
+                except Exception:  # pragma: no cover
+                    _logger.warning(
+                        "Failed to close reservation delta ingestion",
+                        exc_info=True,
+                    )
+
+            finalize_reservation_events()
+            self.worker_handle = None
+
         steps: list[Callable[[], object]] = []
         if worker_handle is not None:
-            steps.append(worker_handle.exit)
+            steps.append(
+                lambda: worker_handle.exit(
+                    dropped_reservation_event_count=ingestor.dropped_event_count
+                )
+            )
         steps.append(self.session.close)
         run_cleanup_steps("Quent worker shutdown failed", *steps)
 

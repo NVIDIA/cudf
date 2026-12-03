@@ -37,6 +37,7 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.expr import Col
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -46,6 +47,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     _is_already_partitioned,
     recv_metadata,
+    reservation_context,
     send_metadata,
 )
 from cudf_polars.streaming.shuffle import Shuffle
@@ -58,6 +60,7 @@ if TYPE_CHECKING:
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.packed_data import PackedData
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rmm.pylibrmm.stream import Stream
 
@@ -142,6 +145,7 @@ class ShuffleManager:
                 # The chunk's data moves into the reordered table,
                 # so nothing lasting is added.
                 net_memory_delta=0,
+                reservation_context=self._manager.reservation_context,
             )
             with opaque_memory_usage(reservation):
                 partitioned_table, offsets = plc.partitioning.hash_partition(
@@ -198,6 +202,7 @@ class ShuffleManager:
                 # The chunk's data moves into the reordered table and the key
                 # table is freed.
                 net_memory_delta=0,
+                reservation_context=self._manager.reservation_context,
             )
             with opaque_memory_usage(reservation.split(chunk_nbytes)):
                 key_table = _evaluate_key_table(chunk, keys, schema)
@@ -260,6 +265,7 @@ class ShuffleManager:
                 # The chunk's data moves into shuffler-owned packed buffers,
                 # nothing lasting is added.
                 net_memory_delta=0,
+                reservation_context=self._manager.reservation_context,
             )
             self._manager.shuffler.insert(
                 py_split_and_pack(
@@ -301,6 +307,7 @@ class ShuffleManager:
                 # The chunk's data moves into shuffler-owned packed buffers,
                 # nothing lasting is added.
                 net_memory_delta=0,
+                reservation_context=self._manager.reservation_context,
             )
             reorder_nbytes = py_split_and_pack_cost(
                 chunk.table_view(), chunk.stream, br
@@ -344,17 +351,20 @@ class ShuffleManager:
         collective_id: int,
         *,
         partition_assignment: PartitionAssignment = PartitionAssignment.ROUND_ROBIN,
+        reservation_context: ReservationContext | None = None,
     ):
         self.context = context
         self.comm = comm
         self.num_partitions = num_partitions
         self.collective_id = collective_id
+        self.reservation_context = reservation_context
         self.shuffler = ShufflerAsync(
             context,
             comm,
             collective_id,
             num_partitions,
             partition_assignment=partition_assignment,
+            reservation_context=self.reservation_context,
         )
 
     async def __aenter__(self) -> ShuffleManager:
@@ -401,6 +411,7 @@ class ShuffleManager:
             # Representation change: the packed input is consumed as the
             # unpacked table is produced, at roughly the same size.
             net_memory_delta=0,
+            reservation_context=self.reservation_context,
         )
         return py_unpack_and_concat(
             partitions=partitions,
@@ -453,6 +464,7 @@ class LocalRepartitioner:
             local_comm,
             local_count,
             shuffle.collective_id,
+            reservation_context=shuffle.reservation_context,
         )
 
     async def __aenter__(self) -> LocalRepartitioner:
@@ -482,9 +494,13 @@ class LocalRepartitioner:
             # Representation change: the packed input is consumed as the
             # unpacked table is produced, at roughly the same size.
             net_memory_delta=0,
+            reservation_context=self._global_shuffle.reservation_context,
         )
         table = py_unpack_and_concat(
-            pieces, stream=stream, br=self._br, reservation=reservation
+            pieces,
+            stream=stream,
+            br=self._br,
+            reservation=reservation,
         )
         return None if table.num_rows() == 0 else table
 
@@ -682,7 +698,16 @@ async def _global_shuffle(
     # Other ranks still participate in the shuffle protocol.
     skip_insert = metadata_in.duplicated and comm.rank != 0
 
-    async with ShuffleManager(context, comm, num_partitions, collective_id) as shuffle:
+    async with ShuffleManager(
+        context,
+        comm,
+        num_partitions,
+        collective_id,
+        reservation_context=reservation_context(
+            ir_context.actor_bound_quent_ir_execution_state,
+            ReservationSite.GLOBAL_SHUFFLE,
+        ),
+    ) as shuffle:
         async with shuffle.inserting() as inserter:
             while (msg := await ch_in.recv(context)) is not None:
                 if not skip_insert:
@@ -691,6 +716,10 @@ async def _global_shuffle(
                         TableChunk.from_message(msg, br=context.br()),
                         reserve_extra=0,
                         net_memory_delta=0,
+                        reservation_context=reservation_context(
+                            ir_context.actor_bound_quent_ir_execution_state,
+                            ReservationSite.GLOBAL_SHUFFLE_INPUT,
+                        ),
                     )
                     if columns_to_hash is None:
                         await inserter.insert_hash_keys(

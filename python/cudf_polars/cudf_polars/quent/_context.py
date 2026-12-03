@@ -12,6 +12,8 @@ import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from rapidsmpf.memory.buffer import MemoryType
+
 from cudf_polars import __version__
 from cudf_polars.utils.config import (
     get_total_device_memory,
@@ -21,6 +23,10 @@ from cudf_polars.utils.config import (
 if TYPE_CHECKING:
     from typing import Self
 
+    from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.reservation_events import ReservationContext
+
+    from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.quent._runtime import QuentSession, QuentWorkerRuntime
 
 __all__ = [
@@ -127,6 +133,8 @@ class WorkerResources:
     processor_registry: _ProcessorRegistry
     device_memory_id: uuid.UUID
     device_memory_bytes: int
+    reservable_memory_ids: dict[str, uuid.UUID]
+    reservable_memory_limits: dict[str, int]
     filesystem_id: uuid.UUID
     disk_to_device_channel_id: uuid.UUID
     link_channel_ids: dict[int, uuid.UUID]
@@ -139,8 +147,15 @@ class WorkerResources:
         worker_id: uuid.UUID,
         rank: int,
         nranks: int,
+        buffer_resource: BufferResource,
     ) -> Self:
         namespace = uuid.uuid5(engine_id, f"worker:{rank}")
+        memory_types = {member.name.lower(): member for member in MemoryType}
+        available_memory_types = {
+            name: memory_type
+            for name, memory_type in memory_types.items()
+            if buffer_resource.is_reservable(memory_type)
+        }
 
         return cls(
             engine_id=engine_id,
@@ -151,6 +166,14 @@ class WorkerResources:
             processor_registry=_ProcessorRegistry(),
             device_memory_id=uuid.uuid5(namespace, "device-memory"),
             device_memory_bytes=get_total_device_memory() or 0,
+            reservable_memory_ids={
+                name: uuid.uuid5(namespace, f"reservable-memory:{name}")
+                for name in available_memory_types
+            },
+            reservable_memory_limits={
+                name: buffer_resource.memory_limit(memory_type)
+                for name, memory_type in available_memory_types.items()
+            },
             filesystem_id=uuid.uuid5(namespace, "filesystem"),
             disk_to_device_channel_id=uuid.uuid5(namespace, "disk-to-device"),
             link_channel_ids={
@@ -167,6 +190,15 @@ class WorkerResources:
             worker=self.worker_id,
             limits={"bytes": self.device_memory_bytes},
         )
+        for memory_type, memory_id in self.reservable_memory_ids.items():
+            configured_limit = self.reservable_memory_limits[memory_type]
+            context.reservable_memory_observer().handle(memory_id).declared(
+                instance_name=f"{self.instance_suffix} {memory_type} reservable memory",
+                worker=self.worker_id,
+                memory_type=memory_type,
+                limits={"bytes": max(configured_limit, 0)},
+                configured_limit=configured_limit,
+            )
         context.storage_observer().handle(self.filesystem_id).declared(
             instance_name=f"{self.instance_suffix} filesystem",
             worker=self.worker_id,
@@ -283,3 +315,23 @@ class ActorBoundQuentIRExecutionState:
     scan_task_node_id: str | None = None
     scan_task_node_type: str | None = None
     io_bytes: int | None = None
+    _reservation_contexts: dict[ReservationSite, ReservationContext] = (
+        dataclasses.field(default_factory=dict, compare=False, repr=False)
+    )
+
+    def reservation_context(self, site: ReservationSite) -> ReservationContext:
+        """Return this Actor's cached reservation context for a site."""
+        if (
+            token := self._reservation_contexts.get(site)
+        ) is not None:  # pragma: no cover
+            return token
+        token = self.query_worker_state.runtime.reservation_ingestor.token(
+            self.actor_id, site
+        )
+        self._reservation_contexts[site] = token
+        return token
+
+    @property
+    def reservation_context_tokens(self) -> tuple[ReservationContext, ...]:
+        """Return the reservation contexts owned by this Actor."""
+        return tuple(self._reservation_contexts.values())

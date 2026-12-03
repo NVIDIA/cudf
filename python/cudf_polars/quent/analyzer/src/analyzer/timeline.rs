@@ -22,9 +22,10 @@ use uuid::Uuid;
 use super::CudfPolarsUiAnalyzer;
 use crate::{
     evaluate::EvaluateUsage,
+    reservation::OCCUPANCY_ENTITY_TYPE,
     resource::{
         DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, EVALUATE_ENTITY_TYPE,
-        PROCESSOR_RESOURCE_TYPE, resource_type,
+        PROCESSOR_RESOURCE_TYPE, is_reservable_memory_resource_type, resource_type,
     },
 };
 
@@ -37,7 +38,9 @@ impl CudfPolarsUiAnalyzer {
         let epoch = self.model.query_epoch(query_id)?;
         let config = request.config().try_into_binned_span(epoch)?;
         let query_operator_ids = self.query_operator_ids(query_id)?;
-        let engine_id = self.model.query_view(query_id)?.engine()?.id();
+        let query_view = self.model.query_view(query_id)?;
+        let engine_id = query_view.engine()?.id();
+        let query_worker_ids: HashSet<_> = query_view.workers().map(|worker| worker.id()).collect();
 
         let (
             selected_resource_ids,
@@ -105,17 +108,23 @@ impl CudfPolarsUiAnalyzer {
         if !matches!(
             resource_type_name.as_str(),
             PROCESSOR_RESOURCE_TYPE | DEVICE_MEMORY_RESOURCE_TYPE | DATA_CHANNEL_RESOURCE_TYPE
-        ) {
+        ) && !is_reservable_memory_resource_type(&resource_type_name)
+        {
             return Err(AnalyzerError::InvalidArgument(format!(
                 "unknown resource type {resource_type_name:?}"
             )));
         }
+        let expected_entity_type = if is_reservable_memory_resource_type(&resource_type_name) {
+            OCCUPANCY_ENTITY_TYPE
+        } else {
+            EVALUATE_ENTITY_TYPE
+        };
         if entity_type_name
             .as_deref()
-            .is_some_and(|name| name != EVALUATE_ENTITY_TYPE)
+            .is_some_and(|name| name != expected_entity_type)
         {
             return Err(AnalyzerError::InvalidArgument(format!(
-                "unknown timeline entity type {:?}; expected {EVALUATE_ENTITY_TYPE:?}",
+                "unknown timeline entity type {:?}; expected {expected_entity_type:?}",
                 entity_type_name.unwrap()
             )));
         }
@@ -129,6 +138,31 @@ impl CudfPolarsUiAnalyzer {
                 })
         });
         let resource_type = resource_type(&resource_type_name);
+        let occupancies = self.occupancies.iter().filter(|occupancy| {
+            occupancy.actor_id.map_or_else(
+                || {
+                    requested_operator_ids.is_empty()
+                        && occupancy.segments.iter().any(|segment| {
+                            self.resources
+                                .get(&segment.resource_id)
+                                .is_some_and(|resource| {
+                                    query_worker_ids.iter().any(|&worker_id| {
+                                        self.resource_in_group(resource, worker_id, engine_id)
+                                    })
+                                })
+                        })
+                },
+                |actor_id| {
+                    self.actor_operator_ids
+                        .get(&actor_id)
+                        .is_some_and(|operator_id| {
+                            query_operator_ids.contains(operator_id)
+                                && (requested_operator_ids.is_empty()
+                                    || requested_operator_ids.contains(operator_id))
+                        })
+                },
+            )
+        });
         let data = if entity_type_name.is_some() {
             let mut builder = ResourceTimelineByKeyBuilder::try_new(
                 &resource_type,
@@ -163,12 +197,28 @@ impl CudfPolarsUiAnalyzer {
                     )?;
                 }
             }
+            if is_reservable_memory_resource_type(&resource_type_name) {
+                for occupancy in occupancies {
+                    for segment in &occupancy.segments {
+                        if selected_resource_ids.contains(&segment.resource_id) {
+                            builder.try_push("held", &segment)?;
+                        }
+                    }
+                }
+            }
             let result = builder.build();
             let long_fsms = result
                 .long_entities
                 .iter()
                 .filter_map(|id| self.evaluate(*id))
                 .map(|evaluate| evaluate.to_ui_fsm(epoch))
+                .chain(
+                    result
+                        .long_entities
+                        .iter()
+                        .filter_map(|id| self.occupancy(*id))
+                        .map(|occupancy| occupancy.to_ui_fsm(epoch)),
+                )
                 .collect();
             let mut capacities_states_values = HashMap::new();
             for ((state_name, capacity_name), values) in result.data {
@@ -207,12 +257,28 @@ impl CudfPolarsUiAnalyzer {
                     })?;
                 }
             }
+            if is_reservable_memory_resource_type(&resource_type_name) {
+                for occupancy in occupancies {
+                    for segment in &occupancy.segments {
+                        if selected_resource_ids.contains(&segment.resource_id) {
+                            builder.try_push(&segment)?;
+                        }
+                    }
+                }
+            }
             let result = builder.build();
             let long_fsms = result
                 .long_entities
                 .iter()
                 .filter_map(|id| self.evaluate(*id))
                 .map(|evaluate| evaluate.to_ui_fsm(epoch))
+                .chain(
+                    result
+                        .long_entities
+                        .iter()
+                        .filter_map(|id| self.occupancy(*id))
+                        .map(|occupancy| occupancy.to_ui_fsm(epoch)),
+                )
                 .collect();
             UiResourceTimeline::Binned(ResourceTimelineBinned {
                 config: result.config.try_to_secs_relative(epoch)?,

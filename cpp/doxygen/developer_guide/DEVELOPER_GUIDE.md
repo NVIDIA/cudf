@@ -495,7 +495,7 @@ examples.
 
 This policy describes libcudf's default behavior. Some APIs offer opt-in overflow-aware variants for
 callers that need strict semantics, such as the `SUM_OVERFLOW` aggregation, which reports
-overflow through an output flag, and the overflow-checking AST arithmetic operators
+overflow through an output wrap count, and the overflow-checking AST arithmetic operators
 (`ADD_OVERFLOW`, `SUB_OVERFLOW`, and similar) that raise on overflow.
 These are explicit, caller-selected behaviors rather than validation performed on every API.
 

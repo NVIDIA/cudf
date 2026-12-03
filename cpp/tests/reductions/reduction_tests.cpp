@@ -3887,6 +3887,17 @@ struct sum_overflow_rep<T, true> {
 template <typename T>
 using sum_overflow_rep_t = typename sum_overflow_rep<T>::type;
 
+namespace {
+
+int64_t overflow_count(std::unique_ptr<cudf::scalar> const& overflow)
+{
+  EXPECT_EQ(overflow->type().id(), cudf::type_id::INT64);
+  EXPECT_TRUE(overflow->is_valid());
+  return static_cast<cudf::numeric_scalar<int64_t> const*>(overflow.get())->value();
+}
+
+}  // namespace
+
 // Test for SUM_OVERFLOW aggregation using regular reduce() function.
 // Parametrized on signed integer types AND decimal types.
 template <typename T>
@@ -3982,12 +3993,12 @@ TYPED_TEST(ReduceOverflowTest, SumWithoutOverflow)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
 
   EXPECT_TRUE(sum_result->is_valid());
   EXPECT_EQ(sum_result->type().id(), cudf::type_to_id<TypeParam>());
   EXPECT_EQ(this->get_sum_value(sum_result), Rep{15});
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 TYPED_TEST(ReduceOverflowTest, PositiveOverflow)
@@ -3999,8 +4010,9 @@ TYPED_TEST(ReduceOverflowTest, PositiveOverflow)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
-  EXPECT_TRUE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
+  EXPECT_EQ(this->get_sum_value(sum_result), std::numeric_limits<Rep>::min());
+  EXPECT_EQ(overflow_count(overflow), 1);
 }
 
 TYPED_TEST(ReduceOverflowTest, NegativeOverflow)
@@ -4012,22 +4024,23 @@ TYPED_TEST(ReduceOverflowTest, NegativeOverflow)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
-  EXPECT_TRUE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
+  EXPECT_EQ(this->get_sum_value(sum_result), std::numeric_limits<Rep>::max());
+  EXPECT_EQ(overflow_count(overflow), -1);
 }
 
 TYPED_TEST(ReduceOverflowTest, AccumulatingOverflow)
 {
   using Rep      = typename TestFixture::Rep;
   auto const big = static_cast<Rep>(std::numeric_limits<Rep>::max() / Rep{3});
-  auto col       = this->make_col({big, big, big, big});  // 4 * (max/3) > max
+  auto col       = this->make_col({big, big, big, big});  // max < 4 * (max/3) < 2^W
 
   auto result = cudf::reduce(col,
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
-  EXPECT_TRUE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
+  EXPECT_EQ(overflow_count(overflow), 1);
 }
 
 TYPED_TEST(ReduceOverflowTest, EmptyColumn)
@@ -4038,10 +4051,10 @@ TYPED_TEST(ReduceOverflowTest, EmptyColumn)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_FALSE(sum_result->is_valid());
   EXPECT_EQ(sum_result->type().id(), cudf::type_to_id<TypeParam>());
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 TYPED_TEST(ReduceOverflowTest, AllNullColumn)
@@ -4053,9 +4066,9 @@ TYPED_TEST(ReduceOverflowTest, AllNullColumn)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_FALSE(sum_result->is_valid());
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 TYPED_TEST(ReduceOverflowTest, WithInitialValue)
@@ -4069,10 +4082,10 @@ TYPED_TEST(ReduceOverflowTest, WithInitialValue)
                              cudf::data_type{cudf::type_id::STRUCT},
                              *init_scalar);
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_TRUE(sum_result->is_valid());
   EXPECT_EQ(this->get_sum_value(sum_result), Rep{16});  // 10 + 1 + 2 + 3
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 TYPED_TEST(ReduceOverflowTest, InitialValuePositiveOverflow)
@@ -4088,8 +4101,8 @@ TYPED_TEST(ReduceOverflowTest, InitialValuePositiveOverflow)
                              cudf::data_type{cudf::type_id::STRUCT},
                              *init_scalar);
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
-  EXPECT_TRUE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
+  EXPECT_EQ(overflow_count(overflow), 1);
 }
 
 TYPED_TEST(ReduceOverflowTest, InitialValueNegativeOverflow)
@@ -4105,8 +4118,8 @@ TYPED_TEST(ReduceOverflowTest, InitialValueNegativeOverflow)
                              cudf::data_type{cudf::type_id::STRUCT},
                              *init_scalar);
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
-  EXPECT_TRUE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
+  EXPECT_EQ(overflow_count(overflow), -1);
 }
 
 TYPED_TEST(ReduceOverflowTest, SlicedColumn)
@@ -4121,10 +4134,10 @@ TYPED_TEST(ReduceOverflowTest, SlicedColumn)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_TRUE(sum_result->is_valid());
   EXPECT_EQ(this->get_sum_value(sum_result), Rep{15});
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 TYPED_TEST(ReduceOverflowTest, SlicedColumnWithNulls)
@@ -4140,10 +4153,10 @@ TYPED_TEST(ReduceOverflowTest, SlicedColumnWithNulls)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_TRUE(sum_result->is_valid());
   EXPECT_EQ(this->get_sum_value(sum_result), Rep{9});  // 1 + 3 + 5
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 TYPED_TEST(ReduceOverflowTest, MultiBlockInputNoOverflow)
@@ -4163,10 +4176,10 @@ TYPED_TEST(ReduceOverflowTest, MultiBlockInputNoOverflow)
                              *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                              cudf::data_type{cudf::type_id::STRUCT});
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_TRUE(sum_result->is_valid());
   EXPECT_EQ(this->get_sum_value(sum_result), Rep{1});
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 TYPED_TEST(ReduceOverflowTest, InvalidInit)
@@ -4182,23 +4195,16 @@ TYPED_TEST(ReduceOverflowTest, InvalidInit)
                              cudf::data_type{cudf::type_id::STRUCT},
                              *init_scalar);
 
-  auto [sum_result, overflow_flag] = this->extract_sum_overflow(result);
+  auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_FALSE(sum_result->is_valid());
-  EXPECT_FALSE(static_cast<cudf::numeric_scalar<bool> const*>(overflow_flag.get())->value());
+  EXPECT_EQ(overflow_count(overflow), 0);
 }
 
 namespace {
 
-std::unique_ptr<reduce_aggregation> make_sum_overflow_count_aggregation()
+std::unique_ptr<reduce_aggregation> sum_overflow_agg()
 {
-  return cudf::make_sum_overflow_aggregation<reduce_aggregation>(cudf::sum_overflow_output::COUNT);
-}
-
-int64_t overflow_count(std::unique_ptr<cudf::scalar> const& overflow)
-{
-  EXPECT_EQ(overflow->type().id(), cudf::type_id::INT64);
-  EXPECT_TRUE(overflow->is_valid());
-  return static_cast<cudf::numeric_scalar<int64_t> const*>(overflow.get())->value();
+  return cudf::make_sum_overflow_aggregation<reduce_aggregation>();
 }
 
 __int128_t to_int128(std::string_view digits)
@@ -4224,7 +4230,7 @@ std::vector<std::vector<Rep>> all_orders(std::vector<Rep> values)
   return orders;
 }
 
-/// Reduces `values` with SUM_OVERFLOW(COUNT) and checks the sum and the wrap count.
+/// Reduces `values` with SUM_OVERFLOW and checks the sum and the wrap count.
 template <typename V>
 void expect_sum_overflow_count(std::vector<cudf::device_storage_type_t<V>> const& values,
                                cudf::device_storage_type_t<V> expect_sum,
@@ -4239,8 +4245,8 @@ void expect_sum_overflow_count(std::vector<cudf::device_storage_type_t<V>> const
       return cudf::test::fixed_width_column_wrapper<V>(values.begin(), values.end()).release();
     }
   }();
-  auto const result = cudf::reduce(
-    *col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT});
+  auto const result =
+    cudf::reduce(*col, *sum_overflow_agg(), cudf::data_type{cudf::type_id::STRUCT});
   ASSERT_TRUE(result->is_valid());
   auto const children = static_cast<cudf::struct_scalar const*>(result.get())->view();
   auto const sum      = cudf::get_element(children.column(0), 0);
@@ -4255,21 +4261,6 @@ void expect_sum_overflow_count(std::vector<cudf::device_storage_type_t<V>> const
 
 }  // namespace
 
-TYPED_TEST(ReduceOverflowTest, CountWithoutOverflow)
-{
-  using Rep = typename TestFixture::Rep;
-  auto col  = this->make_col({Rep{1}, Rep{2}, Rep{3}, Rep{4}, Rep{5}});
-
-  auto result = cudf::reduce(
-    col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT});
-
-  auto [sum_result, overflow] = this->extract_sum_overflow(result);
-  EXPECT_TRUE(sum_result->is_valid());
-  EXPECT_EQ(sum_result->type().id(), cudf::type_to_id<TypeParam>());
-  EXPECT_EQ(this->get_sum_value(sum_result), Rep{15});
-  EXPECT_EQ(overflow_count(overflow), 0);
-}
-
 TYPED_TEST(ReduceOverflowTest, CountOverflows)
 {
   using Rep         = typename TestFixture::Rep;
@@ -4277,8 +4268,7 @@ TYPED_TEST(ReduceOverflowTest, CountOverflows)
   auto constexpr lo = std::numeric_limits<Rep>::min();
 
   auto const check = [&](cudf::column_view const& col, Rep expect_sum, int64_t expect_count) {
-    auto result = cudf::reduce(
-      col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT});
+    auto result = cudf::reduce(col, *sum_overflow_agg(), cudf::data_type{cudf::type_id::STRUCT});
     auto [sum_result, overflow] = this->extract_sum_overflow(result);
     EXPECT_TRUE(sum_result->is_valid());
     EXPECT_EQ(this->get_sum_value(sum_result), expect_sum);
@@ -4295,65 +4285,6 @@ TYPED_TEST(ReduceOverflowTest, CountOverflows)
   check(this->make_null_col({hi, Rep{7}, Rep{1}}, {true, false, true}), lo, 1);
 }
 
-TYPED_TEST(ReduceOverflowTest, CountEmptyAndAllNull)
-{
-  using Rep = typename TestFixture::Rep;
-
-  auto const check = [&](cudf::column_view const& col) {
-    auto result = cudf::reduce(
-      col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT});
-    auto [sum_result, overflow] = this->extract_sum_overflow(result);
-    EXPECT_FALSE(sum_result->is_valid());
-    EXPECT_EQ(overflow_count(overflow), 0);
-  };
-
-  check(this->make_col({}));
-  check(this->make_null_col({Rep{1}, Rep{2}, Rep{3}}, {false, false, false}));
-}
-
-TYPED_TEST(ReduceOverflowTest, CountWithInitialValue)
-{
-  using Rep         = typename TestFixture::Rep;
-  auto constexpr hi = std::numeric_limits<Rep>::max();
-  auto constexpr lo = std::numeric_limits<Rep>::min();
-
-  auto const check = [&](cudf::column_view const& col, Rep init, Rep expect_sum, int64_t count) {
-    auto init_scalar            = this->make_init_scalar(init);
-    auto result                 = cudf::reduce(col,
-                               *make_sum_overflow_count_aggregation(),
-                               cudf::data_type{cudf::type_id::STRUCT},
-                               *init_scalar);
-    auto [sum_result, overflow] = this->extract_sum_overflow(result);
-    EXPECT_TRUE(sum_result->is_valid());
-    EXPECT_EQ(this->get_sum_value(sum_result), expect_sum);
-    EXPECT_EQ(overflow_count(overflow), count);
-  };
-
-  check(this->make_col({Rep{1}, Rep{2}, Rep{3}}), Rep{10}, Rep{16}, 0);
-  // max + 1 = 2^(W-1)
-  check(this->make_col({Rep{1}}), hi, lo, 1);
-  // min + (-1) = -2^(W-1) - 1
-  check(this->make_col({Rep{-1}}), lo, hi, -1);
-}
-
-TYPED_TEST(ReduceOverflowTest, CountInvalidInit)
-{
-  using Rep = typename TestFixture::Rep;
-  auto col  = this->make_col({Rep{1}, Rep{2}, Rep{3}});
-
-  auto init_scalar = this->make_init_scalar(Rep{0});
-  init_scalar->set_valid_async(false, cudf::get_default_stream());
-
-  auto result = cudf::reduce(col,
-                             *make_sum_overflow_count_aggregation(),
-                             cudf::data_type{cudf::type_id::STRUCT},
-                             *init_scalar);
-
-  auto [sum_result, overflow] = this->extract_sum_overflow(result);
-  EXPECT_FALSE(sum_result->is_valid());
-  EXPECT_EQ(overflow_count(overflow), 0);
-}
-
 TYPED_TEST(ReduceOverflowTest, CountSlicedColumnWithNulls)
 {
   using Rep         = typename TestFixture::Rep;
@@ -4364,8 +4295,7 @@ TYPED_TEST(ReduceOverflowTest, CountSlicedColumnWithNulls)
     this->make_null_col({hi, Rep{1}, Rep{2}, Rep{3}, hi}, {true, true, false, true, true});
 
   auto const check = [&](cudf::column_view const& col, Rep expect_sum, int64_t expect_count) {
-    auto result = cudf::reduce(
-      col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT});
+    auto result = cudf::reduce(col, *sum_overflow_agg(), cudf::data_type{cudf::type_id::STRUCT});
     auto [sum_result, overflow] = this->extract_sum_overflow(result);
     EXPECT_TRUE(sum_result->is_valid());
     EXPECT_EQ(this->get_sum_value(sum_result), expect_sum);
@@ -4391,34 +4321,12 @@ TYPED_TEST(ReduceOverflowTest, CountMultiBlockInput)
   }
   auto col = this->make_col_from_vec(data);
 
-  auto result = cudf::reduce(
-    col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT});
+  auto result = cudf::reduce(col, *sum_overflow_agg(), cudf::data_type{cudf::type_id::STRUCT});
 
   auto [sum_result, overflow] = this->extract_sum_overflow(result);
   EXPECT_TRUE(sum_result->is_valid());
   EXPECT_EQ(this->get_sum_value(sum_result), Rep{0});
   EXPECT_EQ(overflow_count(overflow), num_pairs / 2);
-}
-
-TYPED_TEST(ReduceOverflowTest, FlagMatchesCount)
-{
-  using Rep         = typename TestFixture::Rep;
-  auto constexpr hi = std::numeric_limits<Rep>::max();
-  auto constexpr lo = std::numeric_limits<Rep>::min();
-
-  for (auto const& values : std::vector<std::vector<Rep>>{
-         {Rep{1}, Rep{2}}, {hi, Rep{1}}, {lo, Rep{-1}}, {hi, hi, lo, lo}, {hi, hi, hi, hi}}) {
-    auto col          = this->make_col_from_vec(values);
-    auto flag_result  = cudf::reduce(col,
-                                    *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
-                                    cudf::data_type{cudf::type_id::STRUCT});
-    auto count_result = cudf::reduce(
-      col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT});
-    auto [flag_sum, flag]   = this->extract_sum_overflow(flag_result);
-    auto [count_sum, count] = this->extract_sum_overflow(count_result);
-    EXPECT_EQ(static_cast<cudf::numeric_scalar<bool> const*>(flag.get())->value(),
-              overflow_count(count) != 0);
-  }
 }
 
 // Worked examples from the SUM_OVERFLOW count proposal, at the DECIMAL(38) and DECIMAL(18) bounds.
@@ -4510,24 +4418,13 @@ TEST_F(ReduceOverflowErrorTest, UnsupportedTypes)
                             *cudf::make_sum_overflow_aggregation<reduce_aggregation>(),
                             cudf::data_type{cudf::type_id::STRUCT}),
                std::invalid_argument);
-
-  EXPECT_THROW(
-    cudf::reduce(
-      uint_col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT}),
-    std::invalid_argument);
-  EXPECT_THROW(
-    cudf::reduce(
-      float_col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::STRUCT}),
-    std::invalid_argument);
 }
 
-TEST_F(ReduceOverflowErrorTest, CountRejectsNonStructOutput)
+TEST_F(ReduceOverflowErrorTest, RejectsNonStructOutput)
 {
   cudf::test::fixed_width_column_wrapper<int64_t> col{1, 2, 3};
-  EXPECT_THROW(
-    cudf::reduce(
-      col, *make_sum_overflow_count_aggregation(), cudf::data_type{cudf::type_id::INT64}),
-    std::invalid_argument);
+  EXPECT_THROW(cudf::reduce(col, *sum_overflow_agg(), cudf::data_type{cudf::type_id::INT64}),
+               std::invalid_argument);
 }
 
 TEST_F(ReduceOverflowErrorTest, NotSupportedBySegmentedReduce)
@@ -4536,20 +4433,18 @@ TEST_F(ReduceOverflowErrorTest, NotSupportedBySegmentedReduce)
   cudf::test::fixed_width_column_wrapper<cudf::size_type> offsets{0, 2, 3};
   auto const d_offsets =
     cudf::device_span<cudf::size_type const>{cudf::column_view{offsets}.data<cudf::size_type>(), 3};
-  for (auto const output : {cudf::sum_overflow_output::FLAG, cudf::sum_overflow_output::COUNT}) {
-    try {
-      cudf::segmented_reduce(
-        col,
-        d_offsets,
-        *cudf::make_sum_overflow_aggregation<cudf::segmented_reduce_aggregation>(output),
-        cudf::data_type{cudf::type_id::STRUCT},
-        cudf::null_policy::EXCLUDE);
-      ADD_FAILURE() << "segmented_reduce accepted SUM_OVERFLOW";
-    } catch (cudf::logic_error const& e) {
-      EXPECT_NE(std::string{e.what()}.find("SUM_OVERFLOW is not supported by segmented reductions"),
-                std::string::npos)
-        << e.what();
-    }
+  try {
+    cudf::segmented_reduce(
+      col,
+      d_offsets,
+      *cudf::make_sum_overflow_aggregation<cudf::segmented_reduce_aggregation>(),
+      cudf::data_type{cudf::type_id::STRUCT},
+      cudf::null_policy::EXCLUDE);
+    ADD_FAILURE() << "segmented_reduce accepted SUM_OVERFLOW";
+  } catch (cudf::logic_error const& e) {
+    EXPECT_NE(std::string{e.what()}.find("SUM_OVERFLOW is not supported by segmented reductions"),
+              std::string::npos)
+      << e.what();
   }
 }
 

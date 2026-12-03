@@ -739,24 +739,29 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
   using cudf::io::parquet::experimental::hybrid_scan_multifile;
   using cudf::io::parquet::experimental::hybrid_scan_multifile_metadata;
 
-  auto constexpr num_sources          = std::size_t{2};
-  auto const& [table, parquet_buffer] = create_parquet_with_stats<uint32_t, 1>();
-  auto const parquet_buffers          = std::vector<std::vector<char>>(num_sources, parquet_buffer);
-  auto const source_info              = build_source_info(parquet_buffers);
-  auto inputs                         = multifile_inputs(source_info);
-  auto const options                  = cudf::io::parquet_reader_options::builder().build();
-  auto const metadata                 = make_multifile_metadata(inputs);
-  auto const stream                   = cudf::get_default_stream();
-  auto const mr                       = cudf::get_current_device_resource_ref();
+  // Distinct sources so that reordered reads are distinguishable
+  auto constexpr num_sources      = std::size_t{2};
+  auto const& [table_a, buffer_a] = create_parquet_with_stats<uint32_t, 1>(100);  // col2 == "0100"
+  auto const& [table_b, buffer_b] = create_parquet_with_stats<uint32_t, 1>(200);  // col2 == "0200"
+  auto const parquet_buffers      = std::vector<std::vector<char>>{buffer_a, buffer_b};
+  auto const source_info          = build_source_info(parquet_buffers);
+  auto inputs                     = multifile_inputs(source_info);
+  auto const options              = cudf::io::parquet_reader_options::builder().build();
+  auto const metadata             = make_multifile_metadata(inputs);
+  auto const stream               = cudf::get_default_stream();
+  auto const mr                   = cudf::get_current_device_resource_ref();
 
-  auto const read_all = [&](hybrid_scan_multifile& reader) {
+  // Fetches column data from `source_inputs`, which must be in the reader's source order
+  auto const read_all = [&](hybrid_scan_multifile& reader, multifile_inputs const& source_inputs) {
     auto const row_groups = reader.all_row_groups(options);
     auto column_data      = fetch_multisource_device_data(
-      inputs, reader.all_column_chunks_byte_ranges(row_groups, options), stream, mr);
+      source_inputs, reader.all_column_chunks_byte_ranges(row_groups, options), stream, mr);
     return reader.materialize_all_columns(row_groups, column_data.flat_spans, options, stream, mr);
   };
   auto const expected =
-    cudf::concatenate(std::vector<cudf::table_view>(num_sources, table->view()), stream, mr);
+    cudf::concatenate(std::vector<cudf::table_view>{table_a->view(), table_b->view()}, stream, mr);
+  auto const expected_reversed =
+    cudf::concatenate(std::vector<cudf::table_view>{table_b->view(), table_a->view()}, stream, mr);
   auto const shares_source = [&](auto const& other, std::size_t other_idx, std::size_t idx) {
     return other.parquet_metadata(other_idx).get() == metadata.parquet_metadata(idx).get();
   };
@@ -770,7 +775,7 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
   EXPECT_TRUE(std::ranges::all_of(metadata.parquet_metadatas(), [](auto const& file_metadata) {
     return file_metadata->row_groups.front().columns.front().offset_index.has_value();
   }));
-  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->view(), read_all(reader_b).tbl->view());
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->view(), read_all(reader_b, inputs).tbl->view());
 
   // Getters, slices, selections and combinations share the per-file metadata, never copy it
   EXPECT_EQ(metadata.num_sources(), num_sources);
@@ -783,8 +788,11 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
   auto const combined =
     hybrid_scan_multifile_metadata{std::vector{metadata.slice(0, 1), metadata.slice(1, 2)}};
   EXPECT_TRUE(shares_source(combined, 0, 0) and shares_source(combined, 1, 1));
-  auto reader_c = hybrid_scan_multifile{reversed, options};
-  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->view(), read_all(reader_c).tbl->view());
+  auto reader_c               = hybrid_scan_multifile{reversed, options};
+  auto const reversed_buffers = std::vector<std::vector<char>>{buffer_b, buffer_a};
+  auto const reversed_inputs  = multifile_inputs(build_source_info(reversed_buffers));
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_reversed->view(),
+                                     read_all(reader_c, reversed_inputs).tbl->view());
 
   // Readers with different options share the same metadata
   EXPECT_NO_THROW(

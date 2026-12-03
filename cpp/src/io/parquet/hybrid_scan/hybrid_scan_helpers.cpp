@@ -200,7 +200,8 @@ void setup_page_indexes(std::span<std::shared_ptr<metadata_base> const> per_file
                         std::span<std::span<uint8_t const> const> page_index_bytes)
 {
   CUDF_EXPECTS(page_index_bytes.size() == per_file_metadata.size(),
-               "Page index byte span count must equal the number of sources");
+               "Page index byte span count must equal the number of sources",
+               std::invalid_argument);
 
   auto iter = cuda::zip_iterator(page_index_bytes.begin(), per_file_metadata.begin());
   std::for_each(iter, iter + page_index_bytes.size(), [&](auto const& pair) {

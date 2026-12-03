@@ -265,7 +265,8 @@ class hybrid_scan_multifile {
   /**
    * @brief Setup the per-source page index within each Parquet file metadata
    *
-   * @throws std::invalid_argument if any page index buffer or byte range in the metadata is invalid
+   * @throws std::invalid_argument if the number of byte spans differs from the number of sources or
+   * any page index buffer or byte range in the metadata is invalid
    *
    * @param page_index_bytes Host span of Parquet page index buffer bytes, one per source
    */

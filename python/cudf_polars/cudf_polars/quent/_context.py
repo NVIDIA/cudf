@@ -316,7 +316,7 @@ class ActorBoundQuentIRExecutionState:
     scan_task_node_type: str | None = None
     io_bytes: int | None = None
     _reservation_contexts: dict[ReservationSite, ReservationContext] = (
-        dataclasses.field(default_factory=dict, compare=False, repr=False, init=False)
+        dataclasses.field(default_factory=dict, compare=False, repr=False)
     )
 
     def reservation_context(self, site: ReservationSite) -> ReservationContext:

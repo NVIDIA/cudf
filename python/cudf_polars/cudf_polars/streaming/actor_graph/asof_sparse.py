@@ -154,12 +154,8 @@ class SparseAsofInput:
             table, stream, exclusive_view=True, br=self.context.br()
         )
 
-    async def prepare(self) -> None:
-        """
-        Collect rank starts through each rank's first usable key.
-
-        All ranks must call this method.
-        """
+    async def _read_prefix(self) -> TableChunk | None:
+        """Buffer left chunks through the first usable ordering key."""
         first: TableChunk | None = None
         while (msg := await self.ch_left.recv(self.context)) is not None:
             sequence_number = msg.sequence_number
@@ -185,17 +181,27 @@ class SparseAsofInput:
             self.left_prefix.insert(Message(sequence_number, chunk))
             if first is not None:
                 break
+        return first
+
+    async def prepare(self) -> None:
+        """
+        Collect rank starts through each rank's first usable key.
+
+        All ranks must call this method.
+        """
         async with AllGatherManager(
             self.context, self.comm, self.collective_id
         ) as gather:
             with gather.inserting() as inserter:
+                first = await self._read_prefix()
                 if first is None:
                     first = await run_with_reservation(
                         self.context, self.ir_context, 1, self._empty_start
                     )
                 await inserter.insert(0, first)
             gathered = await gather.extract_chunks(ordered=True)
-        assert len(gathered) == self.comm.nranks
+        if len(gathered) != self.comm.nranks:
+            raise RuntimeError("A rank did not provide an as-of join start key")
         self.ranks = tuple(
             rank for rank, chunk in enumerate(gathered) if chunk.shape[0]
         )
@@ -238,7 +244,13 @@ class SparseAsofInput:
             )
 
     def _positions(self, chunk: AvailableTableChunk) -> tuple[list[int], list[int]]:
-        """Find the rank boundary positions in a right chunk."""
+        """
+        Find rank bounds in a right chunk as host positions.
+
+        The chunk and rank starts must be valid on their recorded CUDA streams.
+        This method joins those streams and synchronizes before returning.
+        Call it from a worker thread.
+        """
         assert self.starts is not None
         keys = plc.Table(
             [chunk.table_view().columns()[index] for index in self.right_indices]
@@ -352,14 +364,22 @@ class SparseAsofInput:
         """Accumulate right rows before the next left-rank start."""
         if start == stop:
             return previous
+        # Estimate the selected slice before it is materialized.
+        row_size = max(
+            1, (chunk.data_alloc_size() + chunk.shape[0] - 1) // chunk.shape[0]
+        )
+        if self.mode == "time" and self.ir.right_by:
+            # The concatenation and distinct output can coexist with input state.
+            size = 2 * (
+                row_size * (stop - start)
+                + (previous._size_bytes if previous is not None else 0)
+            )
+        else:
+            size = row_size
         return await run_with_reservation(
             self.context,
             self.ir_context,
-            2
-            * (
-                chunk.data_alloc_size()
-                + (previous._size_bytes if previous is not None else 0)
-            ),
+            size,
             self._extend_predecessor,
             previous,
             chunk,

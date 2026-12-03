@@ -83,7 +83,8 @@ void check_counts(metadata_column const& col)
  *
  * A strings column has no children or an INT32 or INT64 offsets child. A dictionary column has
  * no children, or an indices child of an index type with as many rows as `col`, and a keys child.
- * The children of a structs column have as many rows as `col`.
+ * A lists column has no children or an INT32 offsets child. The children of a structs column have
+ * as many rows as `col`.
  *
  * @throw std::invalid_argument if the children of `col` do not match its type
  *
@@ -110,6 +111,13 @@ void check_children(metadata_column const& col)
                      "Packed metadata is malformed",
                      std::invalid_argument);
       }
+      break;
+    case type_id::LIST:
+      CUDF_EXPECTS(
+        col.num_children() == 0 ||
+          col.child(lists_column_view::offsets_column_index).type().id() == type_id::INT32,
+        "Packed metadata is malformed",
+        std::invalid_argument);
       break;
     case type_id::STRUCT:
       std::ranges::for_each(std::views::iota(0, col.num_children()), [&](size_type i) {

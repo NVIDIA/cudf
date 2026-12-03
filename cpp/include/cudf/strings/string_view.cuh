@@ -312,46 +312,44 @@ __device__ inline int string_view::compare(char const* data, size_type bytes) co
   if ((ptr1 == ptr2) && (bytes == len1)) return 0;
   size_type idx = 0;
 #if defined(__CUDACC__)
-  // Compare 4 bytes per step. Strings in a column are rarely 4-byte aligned, so each string is
-  // read with aligned 32-bit loads and its bytes are realigned with a funnel shift. The first
-  // word of a misaligned string begins before the string but within the same aligned word, so it
-  // stays inside the (at least 4-byte aligned) allocation. A misaligned string also needs the
-  // next word at each step, so the loop stops before any load would extend past the last byte of
-  // either string. The remaining bytes of the common length are then compared at once.
+  // Compare 4 bytes at a time using aligned word loads, realigning misaligned strings with a
+  // funnel shift. Loads never extend past the last byte of either string.
+  constexpr size_type word_size      = sizeof(uint32_t);
+  constexpr uintptr_t align_mask     = word_size - 1;
+  constexpr size_type min_word_bytes = 2 * word_size;      // shorter strings use the byte loop
+  constexpr size_type tail_bytes     = 2 * word_size - 2;  // most bytes left after the word loop
+  constexpr uint32_t byte_reverse    = 0x0123;             // __byte_perm selector
+
   auto const n = len1 < bytes ? len1 : bytes;
-  if (n >= 8) {
+  if (n >= min_word_bytes) {
     auto const a1  = reinterpret_cast<uintptr_t>(ptr1);
     auto const a2  = reinterpret_cast<uintptr_t>(ptr2);
-    auto const sh1 = static_cast<uint32_t>(a1 & 3u) * 8u;
-    auto const sh2 = static_cast<uint32_t>(a2 & 3u) * 8u;
-    auto const* w1 = reinterpret_cast<uint32_t const*>(a1 & ~uintptr_t{3});
-    auto const* w2 = reinterpret_cast<uint32_t const*>(a2 & ~uintptr_t{3});
-    // A misaligned string's loads at idx reach byte idx + 7 - (shift / 8) of the string, so the
-    // loop may continue only while that is within the string. The limits are at most len1 and
-    // bytes, so the smaller one also bounds the loop by n.
+    auto const sh1 = static_cast<uint32_t>(a1 & align_mask) * 8u;
+    auto const sh2 = static_cast<uint32_t>(a2 & align_mask) * 8u;
+    auto const* w1 = reinterpret_cast<uint32_t const*>(a1 & ~align_mask);
+    auto const* w2 = reinterpret_cast<uint32_t const*>(a2 & ~align_mask);
+    // a misaligned string also reads the next word, so it must stop one word earlier
     auto const load_limit = [](size_type size, uint32_t shift) {
-      return shift ? size - 4 + static_cast<size_type>(shift / 8u) : size;
+      return shift ? size - word_size + static_cast<size_type>(shift / 8u) : size;
     };
     auto const limit1 = load_limit(len1, sh1);
     auto const limit2 = load_limit(bytes, sh2);
     auto const limit  = limit1 < limit2 ? limit1 : limit2;
-    for (; idx + 4 <= limit; idx += 4, ++w1, ++w2) {
+    for (; idx + word_size <= limit; idx += word_size, ++w1, ++w2) {
       uint32_t const v1 = sh1 ? __funnelshift_r(w1[0], w1[1], sh1) : w1[0];
       uint32_t const v2 = sh2 ? __funnelshift_r(w2[0], w2[1], sh2) : w2[0];
       if (v1 != v2) {
-        // little-endian load: byte-swap so the unsigned compare is lexicographic by byte
-        return __byte_perm(v1, 0, 0x0123) < __byte_perm(v2, 0, 0x0123) ? -1 : 1;
+        // byte-swap the little-endian words so the unsigned compare is lexicographic
+        return __byte_perm(v1, 0, byte_reverse) < __byte_perm(v2, 0, byte_reverse) ? -1 : 1;
       }
     }
-    // The loop stops at most 6 bytes before n and the bytes before idx are equal, so comparing
-    // the last 6 bytes before n of both strings orders the remaining bytes. They are read with
-    // byte loads at fixed offsets rather than a byte loop, since the threads of a warp leave the
-    // loop above at different iterations and run this part with only a few threads active.
+    // Compare the last tail_bytes before n with fixed-offset loads instead of a divergent loop.
+    // Any bytes overlapping the word loop are already known to be equal.
     auto const tail = [n](unsigned char const* p) {
-      p += n - 6;
+      p += n - tail_bytes;
       uint64_t v = 0;
 #pragma unroll
-      for (int i = 0; i < 6; ++i) {
+      for (int i = 0; i < tail_bytes; ++i) {
         v = (v << 8) | p[i];
       }
       return v;

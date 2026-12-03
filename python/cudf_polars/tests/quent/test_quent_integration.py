@@ -314,20 +314,33 @@ def test_quent_lifecycle(
     occupancy_events = _of_type(events, "ReservationOccupancy")
     assert occupancy_events
     occupancy_states: dict[str, list[str]] = {}
-    attributed_bytes = 0
+    attributed_occupancy_ids: set[str] = set()
+    held_bytes_by_occupancy: dict[str, int] = {}
     for event in occupancy_events:
         state, values = next(iter(event["data"]["ReservationOccupancy"].items()))
         occupancy_states.setdefault(event["id"], []).append(state)
-        if state == "Created":
-            assert values["actor"] is None or values["site"] is not None
+        if state == "Created" and values["actor"] is not None:
+            assert values["actor"]["target"] in actor_states
+            assert values["site"] is not None
+            attributed_occupancy_ids.add(event["id"])
         if state == "Held":
-            assert values["memory"]["data"]["bytes"] >= 0
-            attributed_bytes += values["memory"]["data"]["bytes"]
+            held_bytes = values["memory"]["data"]["bytes"]
+            assert held_bytes >= 0
+            held_bytes_by_occupancy[event["id"]] = (
+                held_bytes_by_occupancy.get(event["id"], 0) + held_bytes
+            )
     assert all(
         states[0] == "Created" and states[1] == "Held" and states[-1] == "Released"
         for states in occupancy_states.values()
     )
-    assert attributed_bytes > 0
+    assert (
+        sum(
+            held_bytes
+            for occupancy_id, held_bytes in held_bytes_by_occupancy.items()
+            if occupancy_id in attributed_occupancy_ids
+        )
+        > 0
+    )
     evaluate_events = _of_type(events, "Evaluate")
     assert evaluate_events
     evaluate_states: dict[str, list[str]] = {}

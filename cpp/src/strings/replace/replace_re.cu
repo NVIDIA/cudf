@@ -19,6 +19,8 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/std/algorithm>
+#include <cuda/std/limits>
 #include <cuda/stream>
 
 namespace cudf {
@@ -45,13 +47,16 @@ struct replace_regex_fn {
       return;
     }
 
+    auto out_ptr = d_chars ? d_chars + d_offsets[idx]  // output pointer (o)
+                           : nullptr;
+    // nothing to write for an empty output row (which includes an oversized row)
+    if (out_ptr && d_offsets[idx + 1] == d_offsets[idx]) { return; }
+
     auto const d_str  = d_strings.element<string_view>(idx);
     auto const nchars = d_str.length();
     auto nbytes       = d_str.size_bytes();              // number of bytes in input string
     auto mxn      = maxrepl < 0 ? nchars + 1 : maxrepl;  // max possible replaces for this string
     auto in_ptr   = d_str.data();                        // input pointer (i)
-    auto out_ptr  = d_chars ? d_chars + d_offsets[idx]   // output pointer (o)
-                            : nullptr;
     auto itr      = d_str.begin();
     auto last_pos = itr;
 
@@ -61,7 +66,12 @@ struct replace_regex_fn {
       if (!match) { break; }  // no more matches
 
       auto const [start_pos, end_pos] = match_positions_to_bytes(*match, d_str, last_pos);
-      nbytes += d_repl.size_bytes() - (end_pos - start_pos);  // add new size
+      auto const delta                = d_repl.size_bytes() - (end_pos - start_pos);
+      if (delta > cuda::std::numeric_limits<size_type>::max() - nbytes) {
+        nbytes = -1;  // the output row is too large
+        break;
+      }
+      nbytes += delta;  // add new size
 
       if (out_ptr) {                                                       // replace:
                                                                            // i:bbbbsssseeee
@@ -82,7 +92,7 @@ struct replace_regex_fn {
                      d_str.size_bytes() - last_pos.byte_offset(),  //             ^   ^
                      out_ptr);
     } else {
-      d_sizes[idx] = nbytes;
+      d_sizes[idx] = cuda::std::max(nbytes, 0);  // an oversized output row is empty
     }
   }
 };

@@ -1281,7 +1281,11 @@ cdef class Column:
 
         return Column.from_array_interface(_ArrayInterfaceWrapper(iface), stream)
 
-    cpdef list to_pylist(self, object stream: CudaStreamLike | None = None):
+    cpdef list to_pylist(
+        self,
+        object stream: CudaStreamLike | None = None,
+        DeviceMemoryResource mr=None,
+    ):
         """
         Convert the Column to a Python list.
 
@@ -1291,6 +1295,8 @@ cdef class Column:
         ----------
         stream : CudaStreamLike | None
             CUDA stream on which to copy the column to host memory.
+        mr : DeviceMemoryResource | None
+            Device memory resource used for the conversion.
 
         Returns
         -------
@@ -1314,8 +1320,9 @@ cdef class Column:
         cdef cudaStream_t _cs = _stream.view().get()
         cdef ArrowArray* raw_host_array_ptr = NULL
         c_self = self.view()
+        mr = _get_memory_resource(mr)
         with nogil:
-            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs)
+            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs, mr.get_mr())
         try:
             return _arrow_to_pylist_impl(dtype, raw_host_array_ptr, large_offsets)
         finally:

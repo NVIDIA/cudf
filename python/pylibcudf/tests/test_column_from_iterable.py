@@ -10,6 +10,7 @@ import pyarrow as pa
 import pytest
 from utils import assert_column_eq
 
+import rmm
 from rmm.pylibrmm.stream import Stream
 
 import pylibcudf as plc
@@ -282,6 +283,10 @@ def test_to_pylist_stream():
     arr = pa.array(["a", None, "b"])
     col = plc.Column.from_arrow(arr, stream=stream)
     assert col.to_pylist(stream=stream) == arr.to_pylist()
+    assert (
+        col.to_pylist(stream=stream, mr=rmm.mr.CudaMemoryResource())
+        == arr.to_pylist()
+    )
 
 
 def test_to_pylist_unsupported():

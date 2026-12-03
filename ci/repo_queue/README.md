@@ -641,3 +641,29 @@ Use `--mode preview` for read-only runs. Evidence reuse is unavailable in DM
 mode. This is an option for a persistent host; the hosted Actions schedule
 uses a fresh temporary directory and still collects full evidence. Do not
 upload the local checkpoint to a public workflow cache.
+
+### Schedule on a persistent host
+
+Once the board backlog is caught up, run the incremental entry point on a
+host with an authenticated GitHub CLI and Project write access. Use an
+absolute path to a dedicated checkout of merged `main` and a persistent,
+owner-only state directory. The legacy Actions schedule sends DMs and should
+remain disabled while this board-only schedule is in use.
+
+Test the exact command once in the intended scheduler environment, then
+install it in the owner's crontab. For example, with the paths replaced:
+
+```cron
+PATH=/path/to/gh/bin:/usr/bin:/bin
+GH_CONFIG_DIR=/path/to/authorized/gh/config
+17 */6 * * * /bin/bash /path/to/cudf/ci/repo_queue/refresh_board.sh /path/to/private/state
+```
+
+The entry point skips an overlapping run using the same state directory,
+disables interactive GitHub prompts, and removes the Slack bot token from
+the environment. It always runs in board-only mode. Check `progress.json`,
+`result.json`, and `diagnostics.log` in the private directory when
+troubleshooting. The checkpoint survives a restart on the same host.
+Remove the cron entry to pause, or update the dedicated checkout to install
+a newer merged revision. Avoid running a second scheduler against the same
+Project from a different host or directory.

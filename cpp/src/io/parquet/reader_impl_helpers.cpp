@@ -1294,8 +1294,8 @@ arrow_schema_data_types decode_arrow_schema(std::string_view serialized_schema)
   // Check the key_value metadata for arrow schema, decode and walk it
   // Function to convert from flatbuf::duration type to cudf::type_id
   auto const duration_from_flatbuffer = [](flatbuf::Duration const* duration) {
-    // TODO: we only need this for arrow::DurationType for now. Else, we can take in a
-    // void ptr and typecast it to the corresponding type based on the type_id.
+    // Durations are the only type read from the arrow schema, so only `flatbuf::Duration` is
+    // handled
     auto fb_unit = duration->unit();
     switch (fb_unit) {
       case flatbuf::TimeUnit::TimeUnit_SECOND:

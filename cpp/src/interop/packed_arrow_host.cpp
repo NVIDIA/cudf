@@ -294,6 +294,8 @@ class packed_to_arrow {
    *
    * With no rows, writes a single zero offset, as `cudf::to_arrow_host` does.
    *
+   * @throw std::invalid_argument if the first offset is negative or the offsets decrease
+   *
    * @tparam T The offset type
    * @param path Path of the column
    * @param rows The number of rows
@@ -311,9 +313,11 @@ class packed_to_arrow {
     }
     auto const num_offsets = static_cast<std::size_t>(rows) + 1;
     copy_to(buffer, path, pack_region_kind::offsets, num_offsets * sizeof(T));
-    T last;
-    std::memcpy(&last, buffer->data + (num_offsets - 1) * sizeof(T), sizeof(T));
-    return last;
+    auto const values = std::span<T const>{reinterpret_cast<T const*>(buffer->data), num_offsets};
+    CUDF_EXPECTS(values.front() >= 0 && std::ranges::is_sorted(values),
+                 "Packed data has negative or decreasing offsets",
+                 std::invalid_argument);
+    return values.back();
   }
 
   /// Convert the fixed-width column at `path`.
@@ -367,8 +371,6 @@ class packed_to_arrow {
     validity(path, rows, nulls, out);
     auto const chars_size = large ? offsets<int64_t>(path, rows, out)
                                   : static_cast<int64_t>(offsets<int32_t>(path, rows, out));
-    CUDF_EXPECTS(
-      chars_size >= 0, "Packed data has a negative string offset", std::invalid_argument);
     copy_to(ArrowArrayBuffer(out, chars_buffer_idx),
             path,
             pack_region_kind::string_characters,
@@ -387,8 +389,7 @@ class packed_to_arrow {
     NANOARROW_THROW_NOT_OK(ArrowArrayAllocateChildren(out, 1));
     validity(path, rows, nulls, out);
     auto const last_offset = offsets<int32_t>(path, rows, out);
-    CUDF_EXPECTS(last_offset >= 0 &&
-                   last_offset <= col.child(lists_column_view::child_column_index).num_rows(),
+    CUDF_EXPECTS(last_offset <= col.child(lists_column_view::child_column_index).num_rows(),
                  "Packed data has a list offset outside of the child",
                  std::invalid_argument);
     convert_child(col, lists_column_view::child_column_index, path, empty, out->children[0]);

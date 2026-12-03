@@ -196,6 +196,28 @@ class IssueEventTests(unittest.TestCase):
 
 
 class ComponentEvidenceTests(unittest.TestCase):
+    def test_generic_python_label_does_not_compete_with_one_specialty(self):
+        for specialty in ("cudf.pandas", "cudf-polars", "pylibcudf"):
+            with self.subTest(specialty=specialty):
+                labels = sorted(["Python", specialty])
+                components, evidence = classify(
+                    {"labels": [{"name": label} for label in labels]},
+                    {"Python": "python", specialty: "specialty"},
+                )
+                self.assertEqual(components, [specialty])
+                self.assertEqual(evidence["existing_labels"], labels)
+
+    def test_cross_component_labels_remain_ambiguous(self):
+        for other in ("cudf-polars", "libcudf"):
+            with self.subTest(other=other):
+                labels = sorted(["Python", "cudf.pandas", other])
+                components, evidence = classify(
+                    {"labels": [{"name": label} for label in labels]},
+                    {label: "team" for label in labels},
+                )
+                self.assertEqual(components, labels)
+                self.assertEqual(evidence["existing_labels"], labels)
+
     def test_java_api_title_beats_native_implementation_reference(self):
         components, evidence = classify(
             {

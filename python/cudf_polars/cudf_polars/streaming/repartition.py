@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Repartitioning Logic."""
 
@@ -14,16 +14,11 @@ if TYPE_CHECKING:
 
 class Repartition(IR):
     """
-    Repartition a DataFrame.
+    Gather a DataFrame into a single chunk on every rank.
 
-    Notes
-    -----
-    Repartitioning means that we are not modifying any
-    data, nor are we reordering or shuffling rows. We
-    are only changing the overall partition count. For
-    now, we only support an N -> [1...N] repartitioning
-    (inclusive). The output partition count is tracked
-    separately using PartitionInfo.
+    Input row order is preserved. Non-duplicated input is allgathered;
+    duplicated input is concatenated locally. Lowering records an output
+    count of one in PartitionInfo.
     """
 
     __slots__ = ()

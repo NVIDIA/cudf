@@ -13,10 +13,20 @@ fetch_status=0
 if [[ "${1:-}" == "--audit" || "${1:-}" == "--publish-audit" ]]; then
     [[ "$1" == "--publish-audit" ]] && publish_audit=true
     shift
+    # Reruns copy successful jobs with new IDs, but keep their execution times.
+    # Recover the original ID of each latest execution so its report still matches.
     # Smaller pages avoid intermittent server errors on runs with many jobs.
     if ! rapids-retry --quiet gh api --paginate --slurp \
-        "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=latest&per_page=50" \
-        | jq '[.[].jobs[] | select(.name | startswith("cudf-polars-polars-tests"))]' \
+        "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=50" \
+        | jq '[.[].jobs[] | select(.name | startswith("cudf-polars-polars-tests"))]
+            | group_by(.name) | map(
+                max_by(.id) as $latest
+                | if $latest.started_at == null then $latest
+                  else map(select(.started_at == $latest.started_at
+                                  and .completed_at == $latest.completed_at))
+                       | min_by(.id)
+                  end
+              )' \
         > "${report_dir}/expected-jobs"; then
         fetch_status=1
     fi

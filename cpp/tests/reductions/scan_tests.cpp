@@ -622,6 +622,56 @@ TEST_F(ScanCountTest, ExclusiveWithOffset)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
 }
 
+TEST_F(ScanCountTest, ExclusiveWithOffsetLarge)
+{
+  // slice starts mid-mask-word and spans many mask words and scan tiles
+  constexpr cudf::size_type offset   = 31;
+  constexpr cudf::size_type num_rows = 4097;
+  constexpr cudf::size_type total    = offset + num_rows + 64;
+
+  auto const is_valid = [](cudf::size_type i) {
+    // nulls straddling the mask-word boundaries at 32 and 64, plus a regular pattern
+    return !((i >= 30 && i <= 33) || (i >= 63 && i <= 65) || (i % 7 == 0));
+  };
+  std::vector<int32_t> values(total);
+  std::vector<bool> validity(total);
+  for (cudf::size_type i = 0; i < total; ++i) {
+    values[i]   = i;
+    validity[i] = is_valid(i);
+  }
+  cudf::test::fixed_width_column_wrapper<int32_t> col(
+    values.begin(), values.end(), validity.begin());
+  auto input = cudf::slice(col, {offset, offset + num_rows}).front();
+
+  std::vector<cudf::size_type> expected_valid(num_rows);
+  std::vector<cudf::size_type> expected_all(num_rows);
+  std::vector<bool> expected_mask(num_rows);
+  cudf::size_type valid_count = 0;
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    expected_valid[i] = valid_count;
+    expected_all[i]   = i;
+    expected_mask[i]  = is_valid(i + offset);
+    valid_count += expected_mask[i];
+  }
+
+  auto result = cudf::scan(input,
+                           *cudf::make_count_aggregation<cudf::scan_aggregation>(),
+                           cudf::scan_type::EXCLUSIVE,
+                           cudf::null_policy::EXCLUDE);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_v(
+    expected_valid.begin(), expected_valid.end(), expected_mask.begin());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_v, result->view());
+
+  result =
+    cudf::scan(input,
+               *cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::INCLUDE),
+               cudf::scan_type::EXCLUSIVE,
+               cudf::null_policy::EXCLUDE);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_a(
+    expected_all.begin(), expected_all.end(), expected_mask.begin());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_a, result->view());
+}
+
 TEST_F(ScanCountTest, ExclusiveEmpty)
 {
   cudf::test::fixed_width_column_wrapper<int32_t> col{};

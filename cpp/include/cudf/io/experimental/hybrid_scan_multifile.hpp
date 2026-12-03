@@ -169,18 +169,21 @@ class hybrid_scan_multifile {
    * @param row_group_indices Span of vectors of input row group indices, one per source
    * @param options Parquet reader options
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Vector of vectors of filtered row group indices, one per source
    */
   [[nodiscard]] std::vector<std::vector<size_type>> filter_row_groups_with_stats(
     cudf::host_span<std::vector<size_type> const> row_group_indices,
     parquet_reader_options const& options,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Get byte ranges of bloom filters for row group pruning
    *
-   * @note Device buffers for bloom filter byte ranges must be allocated using a 32 byte
-   *       aligned memory resource
+   * @note Each byte range spans a complete bloom filter, including its header. Use
+   *       `cudf::io::parquet::fetch_bloom_filters_to_device` to fetch the header-stripped, 32-byte
+   *       aligned bitsets that `filter_row_groups_with_bloom_filters` expects
    *
    * @param row_group_indices Span of vectors of input row group indices, one per source
    * @param options Parquet reader options
@@ -193,19 +196,24 @@ class hybrid_scan_multifile {
   /**
    * @brief Filter the row groups using column chunk bloom filters
    *
+   * @throws std::invalid_argument if a non-empty bitset is not 32-byte aligned or its size is not
+   *         a multiple of 32 bytes
+   *
    * @param bloom_filter_data Device spans of header-stripped bloom filter bitsets of column
    *                           chunks with an equality predicate, ordered to match the bloom filter
    *                           byte ranges returned by `bloom_filters_byte_ranges`
    * @param row_group_indices Input row group indices
    * @param options Parquet reader options
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Vectors of filtered per-source row group indices, one per source
    */
   [[nodiscard]] std::vector<std::vector<size_type>> filter_row_groups_with_bloom_filters(
     std::span<cudf::device_span<uint8_t const> const> bloom_filter_data,
     std::span<std::vector<size_type> const> row_group_indices,
     parquet_reader_options const& options,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Get byte ranges of column chunk dictionary pages for row group pruning
@@ -228,13 +236,15 @@ class hybrid_scan_multifile {
    * @param row_group_indices Span of vectors of input row group indices, one per source
    * @param options Parquet reader options
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Vector of vectors of filtered row group indices, one per source
    */
   [[nodiscard]] std::vector<std::vector<size_type>> filter_row_groups_with_dictionary_pages(
     cudf::host_span<cudf::device_span<uint8_t const> const> dictionary_page_data,
     cudf::host_span<std::vector<size_type> const> row_group_indices,
     parquet_reader_options const& options,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Builds a boolean survival column of size equal to the total number of rows in the row
@@ -338,13 +348,15 @@ class hybrid_scan_multifile {
    * @param row_mask Boolean mask spanning the selected row groups
    * @param options Parquet reader options
    * @param stream CUDA stream used to compute the page mask
+   * @param mr Memory resources used for temporary allocations
    * @return Pair of flattened payload page byte ranges and their corresponding source indices
    */
   [[nodiscard]] std::pair<std::vector<byte_range_info>, std::vector<size_type>>
   payload_pages_byte_ranges(cudf::host_span<std::vector<size_type> const> row_group_indices,
                             cudf::column_view const& row_mask,
                             parquet_reader_options const& options,
-                            cuda::stream_ref stream);
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Materialize payload columns and applies the row mask to the output table

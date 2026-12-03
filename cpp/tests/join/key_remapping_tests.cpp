@@ -414,18 +414,21 @@ TEST_F(KeyRemappingTest, AllUnique)
   column_wrapper<int32_t> right_col(data.begin(), data.end());
   auto right_table = cudf::table_view{{cudf::slice(right_col, {100, 10000})[0]}};
 
-  cudf::key_remapping remap{right_table};
-
-  EXPECT_EQ(remap.get_distinct_count(), 9900);
-  EXPECT_EQ(remap.get_max_duplicate_count(), 1);
-
-  auto right_result = remap.remap_right_keys();
-  auto host_ids     = to_host<int32_t>(*right_result);
-
-  // No duplicate keys: the ID of each key is its row index
+  // No duplicate keys: the ID of each key is its row index, with or without metrics
   std::vector<int32_t> expected(right_table.num_rows());
   std::iota(expected.begin(), expected.end(), 0);
-  EXPECT_EQ(host_ids, expected);
+
+  for (auto const metrics : {cudf::compute_metrics::YES, cudf::compute_metrics::NO}) {
+    cudf::key_remapping remap{right_table, cudf::null_equality::EQUAL, metrics};
+
+    if (metrics == cudf::compute_metrics::YES) {
+      EXPECT_EQ(remap.get_distinct_count(), 9900);
+      EXPECT_EQ(remap.get_max_duplicate_count(), 1);
+    }
+
+    auto right_result = remap.remap_right_keys();
+    EXPECT_EQ(to_host<int32_t>(*right_result), expected);
+  }
 }
 
 TEST_F(KeyRemappingTest, LargeTable)

@@ -85,10 +85,10 @@ impl CudfPolarsUiAnalyzer {
                 self.occupancies
                     .iter()
                     .filter_map(|occupancy| {
-                        let operator_id = occupancy
-                            .actor_id
-                            .and_then(|actor_id| self.actors.get(&actor_id))
-                            .map(|actor| actor.operator_id);
+                        let operator_id = match occupancy.actor_id {
+                            Some(actor_id) => Some(self.actors.get(&actor_id)?.operator_id),
+                            None => None,
+                        };
                         if operator_id.is_some_and(|operator_id| {
                             !query_operator_ids.contains(&operator_id)
                                 || (!requested_operator_ids.is_empty()

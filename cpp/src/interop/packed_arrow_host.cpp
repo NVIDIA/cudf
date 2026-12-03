@@ -79,6 +79,50 @@ void check_counts(metadata_column const& col)
 }
 
 /**
+ * @brief Check that the children of `col` match its type.
+ *
+ * A strings column has no children or an INT32 or INT64 offsets child. A dictionary column has
+ * no children, or an indices child of an index type with as many rows as `col`, and a keys child.
+ * The children of a structs column have as many rows as `col`.
+ *
+ * @throw std::invalid_argument if the children of `col` do not match its type
+ *
+ * @param col Metadata of the column
+ */
+void check_children(metadata_column const& col)
+{
+  switch (col.type().id()) {
+    case type_id::STRING:
+      if (col.num_children() > 0) {
+        auto const offsets_type = col.child(strings_column_view::offsets_column_index).type().id();
+        CUDF_EXPECTS(offsets_type == type_id::INT32 || offsets_type == type_id::INT64,
+                     "Packed metadata is malformed",
+                     std::invalid_argument);
+      }
+      break;
+    case type_id::DICTIONARY32:
+      CUDF_EXPECTS(col.num_children() == 0 || col.num_children() == 2,
+                   "Packed metadata is malformed",
+                   std::invalid_argument);
+      if (col.num_children() == 2) {
+        auto const indices = col.child(0);
+        CUDF_EXPECTS(is_index_type(indices.type()) && indices.num_rows() == col.num_rows(),
+                     "Packed metadata is malformed",
+                     std::invalid_argument);
+      }
+      break;
+    case type_id::STRUCT:
+      std::ranges::for_each(std::views::iota(0, col.num_children()), [&](size_type i) {
+        CUDF_EXPECTS(col.child(i).num_rows() == col.num_rows(),
+                     "Packed metadata is malformed",
+                     std::invalid_argument);
+      });
+      break;
+    default: break;
+  }
+}
+
+/**
  * @brief The regions of a packed table in host memory, by column path and kind.
  */
 class packed_regions {
@@ -171,6 +215,7 @@ class packed_to_arrow {
                ArrowArray* out) const
   {
     check_counts(col);
+    check_children(col);
     auto const rows  = empty ? 0 : col.num_rows();
     auto const nulls = empty ? 0 : col.null_count();
     switch (col.type().id()) {
@@ -341,7 +386,11 @@ class packed_to_arrow {
     init(out, NANOARROW_TYPE_LIST, rows, nulls);
     NANOARROW_THROW_NOT_OK(ArrowArrayAllocateChildren(out, 1));
     validity(path, rows, nulls, out);
-    std::ignore = offsets<int32_t>(path, rows, out);
+    auto const last_offset = offsets<int32_t>(path, rows, out);
+    CUDF_EXPECTS(last_offset >= 0 &&
+                   last_offset <= col.child(lists_column_view::child_column_index).num_rows(),
+                 "Packed data has a list offset outside of the child",
+                 std::invalid_argument);
     convert_child(col, lists_column_view::child_column_index, path, empty, out->children[0]);
   }
 
@@ -368,9 +417,6 @@ class packed_to_arrow {
                   size_type nulls,
                   ArrowArray* out) const
   {
-    CUDF_EXPECTS(col.num_children() == 0 || col.num_children() == 2,
-                 "Packed metadata is malformed",
-                 std::invalid_argument);
     auto const has_children = col.num_children() == 2;
     auto const indices_type = has_children ? col.child(0).type() : data_type{type_id::INT32};
     init(out, detail::id_to_arrow_type(indices_type.id()), rows, nulls);
@@ -415,6 +461,7 @@ class packed_to_arrow {
 cudf::detail::arrow_schema_column to_arrow_schema_column(metadata_column const& col)
 {
   check_counts(col);
+  check_children(col);
   cudf::detail::arrow_schema_column result{
     col.type(),
     cudf::detail::packed_metadata_access::null_mask_offset(col) != -1,
@@ -433,6 +480,8 @@ unique_device_array_t unpack_to_arrow_host(std::span<uint8_t const> metadata,
                                            std::span<uint8_t const> data)
 {
   CUDF_FUNC_RANGE();
+  // Compressed metadata starts with a header that `packed_metadata_view` cannot read, so the
+  // regions, which reject compressed data, come first
   auto const regions = packed_regions{metadata, data};
   auto const packed  = packed_metadata_view{metadata};
 

@@ -561,3 +561,80 @@ TEST_F(PackedArrowHostTest, DictionaryWithOneChild)
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
                std::invalid_argument);
 }
+
+/// Expect both `unpack_to_arrow_host` and `unpack_to_arrow_schema` to reject `packed`.
+void expect_malformed(host_packed const& packed)
+{
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
+               std::invalid_argument);
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(
+                 packed.metadata, std::vector<cudf::column_metadata>{cudf::column_metadata{"a"}}),
+               std::invalid_argument);
+}
+
+/// A dictionary column of `num_rows` rows with the given children.
+cudf::column_view make_dictionary(cudf::size_type num_rows,
+                                  std::vector<cudf::column_view> const& children)
+{
+  return cudf::column_view{
+    cudf::data_type{cudf::type_id::DICTIONARY32}, num_rows, nullptr, nullptr, 0, 0, children};
+}
+
+TEST_F(PackedArrowHostTest, DictionaryWithNonIndexIndices)
+{
+  auto const indices = fwcw<float>({0, 1, 0});
+  auto const keys    = strcw({"a", "b"});
+  expect_malformed(
+    repack_metadata(cudf::table_view{{indices, keys}}, [](cudf::table_view const& t) {
+      return std::vector<cudf::column_view>{make_dictionary(3, {t.column(0), t.column(1)})};
+    }));
+}
+
+TEST_F(PackedArrowHostTest, DictionaryWithTooFewIndices)
+{
+  auto const indices = fwcw<int32_t>({0, 1});
+  auto const keys    = strcw({"a", "b"});
+  expect_malformed(
+    repack_metadata(cudf::table_view{{indices, keys}}, [](cudf::table_view const& t) {
+      return std::vector<cudf::column_view>{make_dictionary(3, {t.column(0), t.column(1)})};
+    }));
+}
+
+TEST_F(PackedArrowHostTest, StringsWithInt16Offsets)
+{
+  auto const strings = strcw({"ab", "c"});
+  auto const offsets = fwcw<int16_t>({0, 2, 3});
+  expect_malformed(
+    repack_metadata(cudf::table_view{{strings, offsets}}, [](cudf::table_view const& t) {
+      auto const s = t.column(0);
+      return std::vector<cudf::column_view>{
+        cudf::column_view{s.type(), s.size(), s.head(), nullptr, 0, 0, {t.column(1)}}};
+    }));
+}
+
+TEST_F(PackedArrowHostTest, ListOffsetPastChild)
+{
+  auto const offsets = fwcw<int32_t>({0, 2, 5});
+  auto const child   = fwcw<int32_t>({1, 2, 3});
+  auto const packed =
+    repack_metadata(cudf::table_view{{offsets, child}}, [](cudf::table_view const& t) {
+      return std::vector<cudf::column_view>{cudf::column_view{cudf::data_type{cudf::type_id::LIST},
+                                                              2,
+                                                              nullptr,
+                                                              nullptr,
+                                                              0,
+                                                              0,
+                                                              {t.column(0), t.column(1)}}};
+    });
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
+               std::invalid_argument);
+}
+
+TEST_F(PackedArrowHostTest, StructChildRowsDiffer)
+{
+  auto const child = fwcw<int32_t>({1, 2, 3});
+  expect_malformed(repack_metadata(cudf::table_view{{child}}, [](cudf::table_view const& t) {
+    return std::vector<cudf::column_view>{cudf::column_view{
+      cudf::data_type{cudf::type_id::STRUCT}, 2, nullptr, nullptr, 0, 0, {t.column(0)}}};
+  }));
+}

@@ -121,8 +121,8 @@ kernel get_lto_udf_kernel(std::string const& source_file,
     }};
 
   for (auto const& fragment : link_fragments) {
-    memory_fragments.push_back(
-      {.data = fragment.data, .type = as_rtcx_binary_type(fragment.type), .name = nullptr});
+    memory_fragments.emplace_back(rtcx::memory_fragment{
+      .data = fragment.data, .type = as_rtcx_binary_type(fragment.type), .name = nullptr});
   }
 
   return get_lto_linked_kernel(source_file, {}, memory_fragments);

@@ -309,15 +309,13 @@ apply_join_semantics(cudf::table_view const& left,
   }
 }
 
-void validate_column_types(cudf::table_view const& table, char const* side)
+void validate_column_type(column_view const& col, char const* source)
 {
-  for (auto const& col : table) {
-    CUDF_EXPECTS(
-      cudf::is_fixed_width(col.type()) || col.type().id() == type_id::STRING,
-      "filter_join_indices_jit does not support nested or dictionary column types in the " +
-        std::string(side) + " table.",
-      std::invalid_argument);
-  }
+  CUDF_EXPECTS(
+    cudf::is_fixed_width(col.type()) || col.type().id() == type_id::STRING,
+    "filter_join_indices_jit does not support nested or dictionary column types in the " +
+      std::string(source) + ".",
+    std::invalid_argument);
 }
 
 void validate_filter_inputs(cudf::table_view const& left,
@@ -336,10 +334,16 @@ void validate_filter_inputs(cudf::table_view const& left,
                "filter_join_indices_jit only supports INNER_JOIN, LEFT_JOIN, and FULL_JOIN.",
                std::invalid_argument);
 
-  validate_column_types(left, "left");
-  validate_column_types(right, "right");
+  for (auto const& col : left) {
+    validate_column_type(col, "left table");
+  }
+  for (auto const& col : right) {
+    validate_column_type(col, "right table");
+  }
 
   for (auto const& input : extra_inputs) {
+    validate_column_type(std::visit([](auto const& in) { return jit::as_column_view(in); }, input),
+                         "extra inputs");
     auto const* col = std::get_if<column_view>(&input);
     CUDF_EXPECTS(col == nullptr || std::cmp_equal(col->size(), left_indices.size()),
                  "Extra input columns must have one row per index pair",

@@ -538,6 +538,7 @@ filter_join_indices_output_size(
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw std::invalid_argument if left_indices and right_indices have different sizes.
  * @throw std::invalid_argument if an extra input column's size differs from left_indices'.
+ * @throw std::invalid_argument if an extra input is not a fixed-width or string type.
  * @throw cudf::jit_compilation_error if predicate_code fails to compile.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.
  *
@@ -584,6 +585,7 @@ filter_join_indices_jit(cudf::table_view const& left,
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw std::invalid_argument if left_indices and right_indices have different sizes.
  * @throw std::invalid_argument if an extra input column's size differs from left_indices'.
+ * @throw std::invalid_argument if an extra input is not a fixed-width or string type.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.
  *
  * @param left The left table for predicate evaluation (conditional columns only).

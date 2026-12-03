@@ -994,6 +994,20 @@ TEST_F(MixedInnerJoinTest2, UnsupportedColumnType)
   EXPECT_THROW(cudf::filter_join_indices_jit(
                  valid_table, struct_table, span, span, pred, cudf::join_kind::INNER_JOIN),
                std::invalid_argument);
+
+  // JIT filter (string predicate) — struct extra input
+  auto const extra_inputs = std::vector<cudf::transform_input>{cudf::column_view{struct_col}};
+  EXPECT_THROW(cudf::filter_join_indices_jit(valid_table,
+                                             valid_table,
+                                             span,
+                                             span,
+                                             jit_pred,
+                                             cudf::join_kind::INNER_JOIN,
+                                             cudf::udf_source_type::CUDA,
+                                             cudf::null_aware::NO,
+                                             std::nullopt,
+                                             extra_inputs),
+               std::invalid_argument);
 }
 
 TEST_F(MixedInnerJoinTest2, JitOnlyPredicate)

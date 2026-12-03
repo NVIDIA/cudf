@@ -20,7 +20,11 @@
 #include <cudf/join/sort_merge_join.hpp>
 #include <cudf/join/streaming_hash_join.hpp>
 #include <cudf/table/table.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/udf.hpp>
+
+#include <cudf_test_fragments.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -261,6 +265,31 @@ TEST_F(JoinTest, FullJoinWithPostFilter)
   EXPECT_EQ(size, table0.num_rows() + table1.num_rows());
   EXPECT_EQ(result.first->size(), table0.num_rows() + table1.num_rows());
   EXPECT_EQ(jit_result.first->size(), result.first->size());
+}
+
+TEST_F(JoinTest, FilterJoinIndicesJitLto)
+{
+  auto const stream = cudf::test::get_default_stream();
+  cudf::test::fixed_width_column_wrapper<int32_t> left{3, 1, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> right{1, 2, 3};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> limit{0};
+  std::vector<cudf::transform_input> const extra_inputs{cudf::scalar_column_view{limit}};
+  auto const map =
+    cudf::device_span<cudf::size_type const>(cudf::column_view{indices}.data<cudf::size_type>(), 3);
+
+  cudf::filter_join_indices_jit_lto(
+    cudf::table_view{{left}},
+    cudf::table_view{{right}},
+    map,
+    map,
+    cudf_test_fragments::get(cudf_test_fragments::join_overflow_filter),
+    cudf::join_kind::LEFT_JOIN,
+    cudf::lto_binary_type::FATBIN,
+    cudf::null_aware::NO,
+    std::nullopt,
+    extra_inputs,
+    stream);
 }
 
 TEST_F(JoinTest, MixedFullJoin)

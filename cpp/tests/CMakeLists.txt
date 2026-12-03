@@ -835,6 +835,9 @@ ConfigureTest(
   STREAM_IO_HYBRID_SCAN_TEST streams/io/experimental/hybrid_scan_test.cpp STREAM_MODE testing
 )
 ConfigureTest(STREAM_JOIN_TEST streams/join_test.cpp STREAM_MODE testing)
+target_sources(STREAM_JOIN_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s)
+add_dependencies(STREAM_JOIN_TEST cudf_test_fragments)
+target_include_directories(STREAM_JOIN_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
 ConfigureTest(STREAM_LABELING_BINS_TEST streams/labeling_bins_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_LISTS_TEST streams/lists_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_MERGE_TEST streams/merge_test.cpp STREAM_MODE testing)

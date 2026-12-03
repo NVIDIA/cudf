@@ -57,9 +57,12 @@ the plain `pl.GPUEngine`. Most users will not need to touch these directly. See 
 Most options have a corresponding environment variable. When an option is not set explicitly, its
 value is read from the environment variable if present; otherwise the underlying library applies
 its built-in default. `raise_on_fail` has no environment variable. The environment variables for
-`dynamic_planning`, `join_filter_pushdown`, and `quent_context` accept a boolean that enables or
-disables the feature; the nested fields of `dynamic_planning` and `join_filter_pushdown` have their
-own environment variables (e.g. `CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_CHUNK_COUNT`).
+`join_filter_pushdown` and `quent_context` accept a boolean that enables or disables the feature.
+The streaming executor uses metadata and sampled chunks to choose execution algorithms at runtime.
+Tune sampling and scan ordering inference with the `dynamic_planning` field, using a dict or
+{class}`~cudf_polars.utils.config.DynamicPlanningOptions`, or the environment variables
+`CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT` and
+`CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING`.
 Boolean environment variables accept `{"1", "true", "yes", "y"}` as true and
 `{"0", "false", "no", "n"}` as false.
 
@@ -110,11 +113,12 @@ Environment variables follow these patterns:
 |--------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `num_py_executors`       | Workers for the internal Python `ThreadPoolExecutor`.                                                                                               | `8`         |
 | `fallback_mode`          | When an unsupported operation forces a fallback to CPU execution: `"warn"`, `"raise"`, `"silent"`.                                                  | `"warn"`    |
+| `rank_local_cpu_compute` | When to evaluate operations on the CPU with Polars: `"never"`, `"on_oom"` to run an operation on the CPU when it runs out of device memory or its memory reservation overbooks (even with `allow_overbooking_by_default` off), or `"always"`. Unsupported operations always run on the GPU. | `"never"`   |
 | `max_rows_per_partition` | Maximum number of rows per partition. Only used for in-memory `DataFrame` sources, never for disk IO or dynamic planning.                           | `1_000_000` |
 | `broadcast_limit`        | Maximum number of bytes for broadcast joins.                                                                                                        | auto        |
 | `target_partition_size`  | Target partition size in bytes. Used for IO and dynamic planning. `0` means auto.                                                                   | auto        |
 | `max_concurrent_io_tasks` | Number of concurrent IO producer tasks for each scan node. Tune with an integer or a `{"local": ..., "remote": ...}` dict. | auto        |
-| `dynamic_planning`       | Dynamic planning configuration, dict or {class}`~cudf_polars.utils.config.DynamicPlanningOptions`. `None` disables.                                 | enabled     |
+| `dynamic_planning`       | Runtime planning configuration, dict or {class}`~cudf_polars.utils.config.DynamicPlanningOptions`.                                                     | auto        |
 | `join_filter_pushdown`   | Configuration for join filter pushdown plan rewrites, dict or {class}`~cudf_polars.utils.config.JoinFilterPushdownOptions`. `None` disables.        | disabled     |
 | `sink_to_directory`      | Whether `.sink_*()` writes its output as a directory. The `spmd`, `ray`, and `dask` engines always use `True`; passing `False` raises `ValueError`. | `True`      |
 

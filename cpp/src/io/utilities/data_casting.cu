@@ -28,6 +28,7 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/functional>
 #include <cuda/std/iterator>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -606,7 +607,7 @@ CUDF_KERNEL void parse_fn_string_parallel(str_tuple_it str_tuples,
         using ErrorReduce = cub::BlockReduce<bool, BLOCK_SIZE>;
         __shared__ typename ErrorReduce::TempStorage temp_storage_error;
         __shared__ bool error_reduced;
-        auto berr = ErrorReduce(temp_storage_error).Sum(error);  // TODO use cub::LogicalOR.
+        auto berr = ErrorReduce(temp_storage_error).Reduce(error, cuda::std::logical_or<>{});
         // only valid in thread0, so shared memory is used for broadcast.
         if (lane == 0) error_reduced = berr;
         __syncthreads();

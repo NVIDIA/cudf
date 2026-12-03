@@ -13,13 +13,12 @@ import socket
 import threading
 from typing import TYPE_CHECKING
 
-from cudf_polars.quent._context import ReservationContextRegistry
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.utils.cleanup import run_cleanup_steps
 
 if TYPE_CHECKING:
     import uuid
-    from collections.abc import Callable, Iterator, Sequence
+    from collections.abc import Callable, Iterable, Iterator, Sequence
     from os import PathLike
 
     import cudf_polars_quent as quent_bindings
@@ -28,6 +27,7 @@ if TYPE_CHECKING:
         BufferResource,
         ReservationEventBatch,
     )
+    from rapidsmpf.memory.reservation_events import ReservationContext
 
     from cudf_polars.containers import DataFrame
     from cudf_polars.dsl.ir import IR
@@ -238,7 +238,6 @@ class QuentWorkerRuntime:
     worker_handle: quent_bindings.WorkerInitHandle | None
     buffer_resource: BufferResource
     reservation_ingestor: ReservationDeltaIngestor
-    reservation_context_registry: ReservationContextRegistry
     _reservation_events_lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, init=False
     )
@@ -277,12 +276,10 @@ class QuentWorkerRuntime:
                 buffer_resource=buffer_resource,
             )
             resources.declare(session)
-            registry = ReservationContextRegistry()
             ingestor = ReservationDeltaIngestor(
                 session.binding_context,
                 worker_id,
                 resources.reservable_memory_ids,
-                registry,
             )
             buffer_resource.start_reservation_event_recording()
             recording_started = True
@@ -306,11 +303,25 @@ class QuentWorkerRuntime:
             worker_handle=worker_handle,
             buffer_resource=buffer_resource,
             reservation_ingestor=ingestor,
-            reservation_context_registry=registry,
         )
 
-    def drain_reservation_events(self) -> bool:
-        """Drain and ingest reservation events without overlapping another drain."""
+    def drain_and_retire_reservation_contexts(
+        self, tokens: Iterable[ReservationContext]
+    ) -> None:
+        """
+        Best-effort attempt to drain and ingest reservation events.
+
+        This is generally called at Actor shutdown with the ReservationContext
+        tokens that were created by that actor.
+
+        It's best-effort in the sense that some memory reservations *can* outlive
+        the actor itself. Generally, we'll be done with a memory reservation by
+        the time an actor is shut down. But some exceptional circumstances like
+        an exception handling or cancellation might cause releases to occur
+        after the actor is shut down.
+        """
+        import cudf_polars_quent
+
         with self._reservation_events_lock:
             # The lock is unfortunately necessary for this block, despite
             # drain_reservation_events() being thread-safe.
@@ -322,9 +333,9 @@ class QuentWorkerRuntime:
                     "Failed to drain reservation event recording",
                     exc_info=True,
                 )
-                return False
-            self._ingest_reservation_deltas(events)
-            return True
+            else:
+                self._ingest_reservation_deltas(events)
+            self.reservation_ingestor.retire(tokens, cudf_polars_quent.timestamp())
 
     def _retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
         """Finish recording on the old resource and start a fresh session."""

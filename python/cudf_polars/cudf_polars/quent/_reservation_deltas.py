@@ -7,20 +7,22 @@ from __future__ import annotations
 
 import dataclasses
 import logging
+import threading
 import uuid
 from typing import TYPE_CHECKING
 
 from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 if TYPE_CHECKING:
-    from collections.abc import Mapping
+    from collections.abc import Iterable, Mapping
 
     import cudf_polars_quent as quent_bindings
 
     from rapidsmpf.memory.buffer_resource import ReservationEventBatch
     from rapidsmpf.memory.reservation_events import ReservationContext
 
-    from cudf_polars.quent._context import ReservationContextRegistry
+    from cudf_polars.quent._reservation_sites import ReservationSite
 
 _MEMORY_TYPES = {int(member): member.name.lower() for member in MemoryType}
 _U64_MAX = 2**64 - 1
@@ -67,9 +69,6 @@ class ReservationDeltaIngestor:
         reservation deltas.
     reservable_memory_ids : Mapping[str, uuid.UUID]
         The mapping of memory type names to memory IDs.
-    registry : ReservationContextRegistry
-        The reservation context registry, which is used to resolve reservation
-        context tokens to attribution.
 
     Notes
     -----
@@ -84,22 +83,43 @@ class ReservationDeltaIngestor:
         context: quent_bindings.Context,
         worker_id: uuid.UUID,
         reservable_memory_ids: Mapping[str, uuid.UUID],
-        registry: ReservationContextRegistry,
     ) -> None:
-        self._context = context
-        self._worker_id = worker_id
+        self.context = context
+        self.worker_id = worker_id
         self._memory_ids = {
             value: reservable_memory_ids[name]
             for value, name in _MEMORY_TYPES.items()
             if name in reservable_memory_ids
         }
-        self._registry = registry
+        self._creator = ReservationContextCreator()
+        self._attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = {}
+        # Thread safety: this ReservationDeltaIngestor is shared by all
+        # actors on this worker. Because actors run concurrently, and because
+        # the events buffered in rapidsmpf are Context-global, we need to
+        # lock operations around the attribution dictionary.
+        self._attribution_lock = threading.Lock()
         self._balances: dict[tuple[ReservationContext, int], int] = {}
         self._handles: dict[
             tuple[ReservationContext, int],
             quent_bindings.ReservationOccupancyDynamicFsmHandle,
         ] = {}
         self._dropped_event_count = 0
+
+    def token(self, actor_id: uuid.UUID, site: ReservationSite) -> ReservationContext:
+        """Create an attributed reservation token."""
+        token = self._creator.create()
+        with self._attribution_lock:
+            self._attribution[token] = (actor_id, site.value)
+        return token
+
+    def resolve(
+        self, token: ReservationContext
+    ) -> tuple[uuid.UUID | None, str | None] | None:
+        """Resolve a token; the default context is deliberately unattributed."""
+        if not token.is_attributed:
+            return None, None
+        with self._attribution_lock:
+            return self._attribution.get(token)
 
     def ingest(self, batch: ReservationEventBatch) -> None:
         """Ingest a batch; malformed telemetry remains non-fatal."""
@@ -118,7 +138,7 @@ class ReservationDeltaIngestor:
     def _validate(
         self, token: ReservationContext, memory_type: int, delta: int
     ) -> ReservationTotal | None:
-        attribution = self._registry.resolve(token)
+        attribution = self.resolve(token)
         if attribution is None:  # pragma: no cover
             logger.warning("Unknown reservation context token %s", token)
             return None
@@ -167,13 +187,13 @@ class ReservationDeltaIngestor:
         if handle is None:
             actor, site = reservation_total.attribution
             handle = (
-                self._context.reservation_occupancy_observer()
+                self.context.reservation_occupancy_observer()
                 .handle(uuid.uuid4())
                 .into_dynamic()
             )
             handle.created_at(
                 timestamp,
-                worker=self._worker_id,
+                worker=self.worker_id,
                 actor=actor,
                 site=site,
             )
@@ -199,19 +219,25 @@ class ReservationDeltaIngestor:
         except Exception:  # pragma: no cover
             logger.exception("Failed to release reservation occupancy %s", key)
 
+    def retire(self, tokens: Iterable[ReservationContext], timestamp: int) -> None:
+        """End occupancies and discard all attribution for Actor-owned tokens."""
+        tokens = frozenset(tokens)
+        keys = [key for key in self._handles if key[0] in tokens]
+        for key in keys:
+            self._release(key, timestamp)
+        with self._attribution_lock:
+            for token in tokens:
+                self._attribution.pop(token, None)
+
     def close(self) -> None:
         """End all aggregate occupancy traces at worker-runtime shutdown."""
         import cudf_polars_quent
 
         timestamp = cudf_polars_quent.timestamp()
-        for key, handle in list(self._handles.items()):  # pragma: no cover
+        for key in list(self._handles):  # pragma: no cover
             # self._handles is generally empty at this point, since handles are cleared
             # when they reach 0. But we'll clear it out again just in case.
-            try:
-                handle.released_at(timestamp)
-            except Exception:
-                logger.exception("failed to release reservation occupancy %s", key)
-        self._handles.clear()
+            self._release(key, timestamp)
         self._balances.clear()
 
 

@@ -38,7 +38,9 @@ impl CudfPolarsUiAnalyzer {
         let epoch = self.model.query_epoch(query_id)?;
         let config = request.config().try_into_binned_span(epoch)?;
         let query_operator_ids = self.query_operator_ids(query_id)?;
-        let engine_id = self.model.query_view(query_id)?.engine()?.id();
+        let query_view = self.model.query_view(query_id)?;
+        let engine_id = query_view.engine()?.id();
+        let query_worker_ids: HashSet<_> = query_view.workers().map(|worker| worker.id()).collect();
 
         let (
             selected_resource_ids,
@@ -138,7 +140,18 @@ impl CudfPolarsUiAnalyzer {
         let resource_type = resource_type(&resource_type_name);
         let occupancies = self.occupancies.iter().filter(|occupancy| {
             occupancy.actor_id.map_or_else(
-                || requested_operator_ids.is_empty(),
+                || {
+                    requested_operator_ids.is_empty()
+                        && occupancy.segments.iter().any(|segment| {
+                            self.resources
+                                .get(&segment.resource_id)
+                                .is_some_and(|resource| {
+                                    query_worker_ids.iter().any(|&worker_id| {
+                                        self.resource_in_group(resource, worker_id, engine_id)
+                                    })
+                                })
+                        })
+                },
                 |actor_id| {
                     self.actor_operator_ids
                         .get(&actor_id)

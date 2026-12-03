@@ -13,7 +13,6 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 from cudf_polars import __version__
 from cudf_polars.utils.config import (
@@ -35,40 +34,9 @@ __all__ = [
     "QuentConfig",
     "QuentQueryConfig",
     "QuentQueryWorkerState",
-    "ReservationContextRegistry",
     "UnboundQuentIRExecutionState",
     "WorkerResources",
 ]
-
-
-class ReservationContextRegistry:
-    """
-    Registry of memory reservation tokens.
-
-    This is used to associate memory reservation events (often occurring
-    in rapidsmpf) with the Actor that was originally responsible for the
-    memory reservation.
-    """
-
-    def __init__(self) -> None:
-        self._creator = ReservationContextCreator()
-        self._attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = {}
-
-    def token(self, actor_id: uuid.UUID, site: ReservationSite) -> ReservationContext:
-        """Create an attributed reservation token."""
-        token = self._creator.create()
-        self._attribution[token] = (actor_id, site.value)
-        return token
-
-    def resolve(
-        self, token: ReservationContext
-    ) -> tuple[uuid.UUID | None, str | None] | None:
-        """Resolve a token; the default context is deliberately unattributed."""
-        if not token.is_attributed:
-            return None, None
-        # TODO: figure out if this should be a regular getitem instead of .get
-        # Currently, we blur unattributed tokens (the default) with bugs.
-        return self._attribution.get(token)
 
 
 class _ProcessorRegistry:
@@ -348,23 +316,22 @@ class ActorBoundQuentIRExecutionState:
     scan_task_node_type: str | None = None
     io_bytes: int | None = None
     _reservation_contexts: dict[ReservationSite, ReservationContext] = (
-        dataclasses.field(default_factory=dict, compare=False, repr=False)
-    )
-    _reservation_contexts_lock: threading.Lock = dataclasses.field(
-        default_factory=threading.Lock,
-        compare=False,
-        repr=False,
+        dataclasses.field(default_factory=dict, compare=False, repr=False, init=False)
     )
 
     def reservation_context(self, site: ReservationSite) -> ReservationContext:
         """Return this Actor's cached reservation context for a site."""
-        with self._reservation_contexts_lock:
-            if (
-                token := self._reservation_contexts.get(site)
-            ) is not None:  # pragma: no cover
-                return token
-            token = self.query_worker_state.runtime.reservation_context_registry.token(
-                self.actor_id, site
-            )
-            self._reservation_contexts[site] = token
+        if (
+            token := self._reservation_contexts.get(site)
+        ) is not None:  # pragma: no cover
             return token
+        token = self.query_worker_state.runtime.reservation_ingestor.token(
+            self.actor_id, site
+        )
+        self._reservation_contexts[site] = token
+        return token
+
+    @property
+    def reservation_context_tokens(self) -> tuple[ReservationContext, ...]:
+        """Return the reservation contexts owned by this Actor."""
+        return tuple(self._reservation_contexts.values())

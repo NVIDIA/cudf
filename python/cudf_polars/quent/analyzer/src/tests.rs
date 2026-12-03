@@ -102,8 +102,10 @@ fn builds_query_bundle_from_generated_events() {
     let actor_id = Uuid::now_v7();
     let occupancy_id = Uuid::now_v7();
     let unattributed_occupancy_id = Uuid::now_v7();
+    let out_of_query_occupancy_id = Uuid::now_v7();
     let incomplete_actor_occupancy_id = Uuid::now_v7();
     let reservable_memory_id = Uuid::now_v7();
+    let out_of_query_reservable_memory_id = Uuid::now_v7();
     let incomplete_actor_id = Uuid::now_v7();
     let thread_pool_id = Uuid::now_v7();
     let processor_id = Uuid::now_v7();
@@ -294,6 +296,17 @@ fn builds_query_bundle_from_generated_events() {
             }),
         ),
         Event::new(
+            out_of_query_reservable_memory_id,
+            8,
+            CudfPolarsEvent::ReservableMemory(ReservableMemoryEvent::Declared {
+                instance_name: "out-of-query device reserved-but-unconsumed bytes".to_owned(),
+                worker: EntityRef::new(unplanned_worker_id, ()),
+                memory_type: "device".to_owned(),
+                limits: ReservableMemoryBounds { bytes: 1_024 },
+                configured_limit: 1_024,
+            }),
+        ),
+        Event::new(
             actor_id,
             9,
             CudfPolarsEvent::Actor(ActorEvent::Started {
@@ -367,6 +380,32 @@ fn builds_query_bundle_from_generated_events() {
         ),
         Event::new(
             unattributed_occupancy_id,
+            14,
+            CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Released { seq: 2 }),
+        ),
+        Event::new(
+            out_of_query_occupancy_id,
+            11,
+            CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Created {
+                seq: 0,
+                worker: EntityRef::new(unplanned_worker_id, ()),
+                actor: None,
+                site: None,
+            }),
+        ),
+        Event::new(
+            out_of_query_occupancy_id,
+            12,
+            CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Held {
+                seq: 1,
+                memory: EntityRef::<ReservableMemory, _>::new(
+                    out_of_query_reservable_memory_id,
+                    ReservableMemoryUsage { bytes: 2 },
+                ),
+            }),
+        ),
+        Event::new(
+            out_of_query_occupancy_id,
             14,
             CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Released { seq: 2 }),
         ),
@@ -729,6 +768,26 @@ fn builds_query_bundle_from_generated_events() {
                         },
                     ),
                 ),
+                (
+                    "out-of-query-reservable-memory:occupancy".to_owned(),
+                    TimelineRequest::Resource(
+                        quent_ui::timeline::request::ResourceTimelineRequest {
+                            resource_id: out_of_query_reservable_memory_id,
+                            long_entities_threshold_s: Some(1e-9),
+                            entity_filter: quent_ui::timeline::request::EntityFilter {
+                                entity_type_name: Some(OCCUPANCY_ENTITY_TYPE.to_owned()),
+                            },
+                            application: OperatorFilter {
+                                operator_ids: vec![],
+                            },
+                            config: quent_ui::timeline::request::TimelineConfig {
+                                num_bins: 4,
+                                start: 0.0,
+                                end: 20e-9,
+                            },
+                        },
+                    ),
+                ),
             ]
             .into_iter()
             .collect(),
@@ -781,6 +840,16 @@ fn builds_query_bundle_from_generated_events() {
             .iter()
             .any(|fsm| fsm.id == unattributed_occupancy_id)
     );
+    let BulkTimelinesResponseEntry::Ok { data, .. } =
+        &response.entries["out-of-query-reservable-memory:occupancy"]
+    else {
+        panic!("out-of-query occupancy timeline entry failed")
+    };
+    let UiResourceTimeline::BinnedByState(timeline) = data else {
+        panic!("expected a state-keyed occupancy timeline")
+    };
+    assert!(timeline.long_fsms.is_empty());
+    assert!(timeline.capacities_states_values.is_empty());
     let filtered_timeline = analyzer
         .bulk_resource_timeline(BulkTimelineRequest {
             entries: [(

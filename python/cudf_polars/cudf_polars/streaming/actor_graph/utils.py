@@ -330,6 +330,16 @@ async def shutdown_on_error(
                     actor=quent_ir_execution_state.actor_id,
                     values=prefilter,
                 )
+            try:
+                await ir_context.to_thread(
+                    runtime.drain_and_retire_reservation_contexts,
+                    quent_ir_execution_state.reservation_context_tokens,
+                )
+            except Exception:  # pragma: no cover
+                _logger.warning(
+                    "Quent actor reservation finalization failed",
+                    exc_info=True,
+                )
             if actor_error is None:
                 runtime.session._actors.pop(
                     quent_ir_execution_state.actor_id
@@ -342,15 +352,6 @@ async def shutdown_on_error(
                     values=values,
                 )
             operator.statistics(values=values)
-            try:
-                await ir_context.to_thread(
-                    runtime.drain_reservation_events,
-                )
-            except Exception:  # pragma: no cover
-                _logger.warning(
-                    "Quent actor reservation finalization failed",
-                    exc_info=True,
-                )
 
 
 async def send_metadata(

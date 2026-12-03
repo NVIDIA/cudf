@@ -3,6 +3,7 @@
 
 from __future__ import annotations
 
+import logging
 import uuid
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
@@ -10,11 +11,12 @@ from unittest.mock import MagicMock
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import ReservationEvent, ReservationEventBatch
 
-from cudf_polars.quent._context import ReservationContextRegistry
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.quent._reservation_sites import ReservationSite
 
 if TYPE_CHECKING:
+    import pytest
+
     from rapidsmpf.memory.reservation_events import ReservationContext
 
 
@@ -35,26 +37,22 @@ def _batch(
     )
 
 
-def _ingestor() -> tuple[
-    ReservationDeltaIngestor, ReservationContextRegistry, MagicMock, MagicMock
-]:
+def _ingestor() -> tuple[ReservationDeltaIngestor, MagicMock, MagicMock]:
     context = MagicMock()
     initial = context.reservation_occupancy_observer.return_value.handle.return_value
     initial.into_dynamic.return_value = MagicMock()
-    registry = ReservationContextRegistry()
     ingestor = ReservationDeltaIngestor(
         context,
         uuid.UUID(int=1),
         {"device": uuid.UUID(int=2)},
-        registry,
     )
-    return ingestor, registry, initial.into_dynamic.return_value, context
+    return ingestor, initial.into_dynamic.return_value, context
 
 
 def test_ingests_checked_aggregate_balances_including_zero() -> None:
-    ingestor, registry, handle, _ = _ingestor()
+    ingestor, handle, _ = _ingestor()
     actor = uuid.uuid4()
-    token = registry.token(actor, ReservationSite.EVALUATE_MAIN)
+    token = ingestor.token(actor, ReservationSite.EVALUATE_MAIN)
 
     ingestor.ingest(_batch((100, token, 64), (101, token, -16), (102, token, -48)))
 
@@ -69,13 +67,13 @@ def test_ingests_checked_aggregate_balances_including_zero() -> None:
 
 
 def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
-    ingestor, registry, handle, context = _ingestor()
+    ingestor, handle, context = _ingestor()
     actor = uuid.uuid4()
-    token = registry.token(actor, ReservationSite.EVALUATE_MAIN)
+    token = ingestor.token(actor, ReservationSite.EVALUATE_MAIN)
     ingestor.ingest(_batch((100, token, 8), (101, token, -8)))
 
     handle.released_at.assert_called_once_with(101)
-    assert registry.resolve(token) == (actor, "evaluate.main")
+    assert ingestor.resolve(token) == (actor, "evaluate.main")
 
     second_handle = MagicMock()
     initial = context.reservation_occupancy_observer.return_value.handle.return_value
@@ -89,3 +87,23 @@ def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
     ]
     assert len(identifiers) == 2
     assert identifiers[0] != identifiers[1]
+
+
+def test_retire_force_releases_and_ignores_late_release(
+    caplog: pytest.LogCaptureFixture,
+) -> None:
+    ingestor, handle, context = _ingestor()
+    actor = uuid.uuid4()
+    token = ingestor.token(actor, ReservationSite.EVALUATE_MAIN)
+    ingestor.ingest(_batch((100, token, 8)))
+
+    ingestor.retire((token,), 101)
+
+    handle.released_at.assert_called_once_with(101)
+    assert ingestor.resolve(token) is None
+
+    with caplog.at_level(logging.WARNING):
+        ingestor.ingest(_batch((102, token, -8)))
+
+    assert "Unknown reservation context token" in caplog.text
+    context.reservation_occupancy_observer.return_value.handle.assert_called_once()

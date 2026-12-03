@@ -28,6 +28,7 @@ from cudf_polars.quent._context import (
     QuentQueryConfig,
     UnboundQuentIRExecutionState,
 )
+from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.utils import (
     reservation_context,
@@ -92,8 +93,12 @@ def test_synchronize_quent_reset_contexts(
 
 def test_ir_execution_state_bind_actor() -> None:
     actor_id = uuid.uuid4()
+    ingestor = ReservationDeltaIngestor(
+        MagicMock(), uuid.UUID(int=1), {"device": uuid.UUID(int=2)}
+    )
+    runtime = MagicMock(reservation_ingestor=ingestor)
     state = UnboundQuentIRExecutionState(
-        query_worker_state=MagicMock(),
+        query_worker_state=MagicMock(runtime=runtime),
         operator_id=uuid.uuid4(),
     )
 
@@ -103,6 +108,14 @@ def test_ir_execution_state_bind_actor() -> None:
     assert actor_state.actor_id == actor_id
     assert actor_state.query_worker_state is state.query_worker_state
     assert actor_state.operator_id == state.operator_id
+
+    token = actor_state.reservation_context(ReservationSite.EVALUATE_MAIN)
+    assert actor_state.reservation_context(ReservationSite.EVALUATE_MAIN) == token
+    other_token = actor_state.reservation_context(ReservationSite.DATA_FORWARD)
+
+    assert other_token != token
+    assert ingestor.resolve(token) == (actor_id, "evaluate.main")
+    assert actor_state.reservation_context_tokens == (token, other_token)
 
 
 def test_unattributed_reservation_context() -> None:

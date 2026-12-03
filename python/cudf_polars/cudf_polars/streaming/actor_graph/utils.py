@@ -346,7 +346,7 @@ async def shutdown_on_error(
                 await ir_context.to_thread(
                     runtime.drain_reservation_events,
                 )
-            except BaseException:  # pragma: no cover
+            except Exception:  # pragma: no cover
                 _logger.warning(
                     "Quent actor reservation finalization failed",
                     exc_info=True,

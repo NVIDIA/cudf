@@ -1562,12 +1562,22 @@ if(CUDF_BUILD_TESTUTIL)
   # Share a single framework runtime between a shared helper and its executables.
   function(cudf_link_test_frameworks target build_shared)
     if(build_shared)
+      foreach(framework IN LISTS ARGN)
+        get_target_property(framework_type ${framework} TYPE)
+        if(NOT framework_type STREQUAL "STATIC_LIBRARY")
+          message(
+            FATAL_ERROR
+              "${target} requires ${framework} to be a static library (got ${framework_type})"
+          )
+        endif()
+      endforeach()
       string(JOIN "," framework_archives ${ARGN})
       target_link_libraries(
         ${target}
         PUBLIC "$<COMPILE_ONLY:${ARGN}>"
         PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${framework_archives}>"
       )
+      # Catch missing framework symbols when linking the helper, before running its executables.
       target_link_options(${target} PRIVATE "LINKER:-z,defs")
     else()
       target_link_libraries(${target} PUBLIC ${ARGN})

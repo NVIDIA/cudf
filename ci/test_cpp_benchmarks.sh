@@ -5,7 +5,7 @@
 set -euo pipefail
 
 if [[ ${RAPIDS_BUILD_TYPE:-} == pull-request ]]; then
-  echo "Skipping benchmark smoke tests because PR artifacts omit libcudf-benchmarks."
+  echo "Skipping benchmark smoke tests to keep PR CI short. Benchmarks can be tested from the Conda build artifacts."
   exit 0
 fi
 

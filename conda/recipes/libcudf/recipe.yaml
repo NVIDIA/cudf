@@ -10,7 +10,6 @@ context:
   datetime_string: ${{ env.get("RAPIDS_DATETIME_STRING") }}
   head_rev: ${{ git.head_rev(".")[:8] }}
   build_cpp_tests: ${{ env.get("BUILD_CPP_TESTS", default="true") == "true" }}
-  package_cpp_benchmarks: ${{ build_cpp_tests and env.get("RAPIDS_BUILD_TYPE", default="branch") != "pull-request" }}
 
 recipe:
   name: libcudf-split
@@ -400,7 +399,7 @@ outputs:
       from: libcudf-build
       run_exports: false
     build:
-      skip: not package_cpp_benchmarks
+      skip: not build_cpp_tests
       script: cmake --install cpp/build --component benchmarking
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:

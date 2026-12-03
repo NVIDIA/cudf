@@ -346,7 +346,8 @@ std::unique_ptr<Base> make_quantile_aggregation(std::vector<double> const& quant
 /**
  * @brief Factory to create an ARGMAX aggregation
  *
- * ARGMAX returns the index of the maximum element. Equal elements select the smallest index. For
+ * ARGMAX returns the index of the maximum element. For reductions and groupby, equal elements
+ * select the smallest index; a rolling window may select any of the equal elements. For
  * floating-point values, ARGMAX selects the row holding the MAX result: the first NaN if any value
  * is NaN, with both `nan_semantics::UNORDERED` (the default) and `nan_semantics::TOTALLY_ORDERED`,
  * and a +0.0 rather than a -0.0.
@@ -361,11 +362,12 @@ std::unique_ptr<Base> make_argmax_aggregation(nan_semantics semantics = nan_sema
 /**
  * @brief Factory to create an ARGMIN aggregation
  *
- * `argmin` returns the index of the minimum element. Equal elements select the smallest index.
- * For floating-point values, ARGMIN selects the row holding the MIN result, and a -0.0 rather than
- * a +0.0. With `nan_semantics::UNORDERED` (the default), that is the first NaN if any value is
- * NaN. With `nan_semantics::TOTALLY_ORDERED`, NaN is greater than every other value, so a NaN row
- * is selected only when every value is NaN.
+ * `argmin` returns the index of the minimum element. For reductions and groupby, equal elements
+ * select the smallest index; a rolling window may select any of the equal elements. For
+ * floating-point values, ARGMIN selects the row holding the MIN result, and a -0.0 rather than a
+ * +0.0. With `nan_semantics::UNORDERED` (the default), that is the first NaN if any value is NaN.
+ * With `nan_semantics::TOTALLY_ORDERED`, NaN is greater than every other value, so a NaN row is
+ * selected only when every value is NaN.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
  *        inputs.

@@ -18,6 +18,7 @@ from pylibcudf.libcudf.unary import \
 from .column cimport Column
 from .types cimport DataType
 from .utils cimport _get_stream, _get_memory_resource
+import warnings
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
@@ -190,15 +191,33 @@ cpdef Column bit_cast(
     data_type : DataType
         The data type to bit-cast to.
     stream : Stream | None
-        Ignored. This cast does not launch device work.
+        Unused. This cast does not launch device work.
+
+        .. deprecated:: 27.02
+            ``stream`` is unused and deprecated and will be removed in a
+            future version of cudf.
+
     mr : DeviceMemoryResource | None
-        Ignored. The result shares ``input``'s device memory.
+        Unused. The result shares ``input``'s device memory.
+
+        .. deprecated:: 27.02
+            ``mr`` is unused and deprecated and will be removed in a future
+            version of cudf.
 
     Returns
     -------
     pylibcudf.Column
         A view of ``input``'s device memory reinterpreted as ``data_type``.
     """
+    for name, value in (("stream", stream), ("mr", mr)):
+        if value is not None:
+            warnings.warn(
+                f"The {name} parameter of bit_cast is unused and deprecated "
+                "and will be removed in a future version of cudf.",
+                FutureWarning,
+                stacklevel=2,
+            )
+
     cdef column_view c_input = input.view()
     cdef column_view c_result
     with nogil:

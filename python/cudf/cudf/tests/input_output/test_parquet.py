@@ -3200,6 +3200,32 @@ def test_parquet_writer_column_validation():
             df.to_parquet(cudf_parquet)
 
 
+def test_parquet_writer_non_string_label_options():
+    df = cudf.DataFrame(
+        {
+            0: [1, 2],
+            1: ["ab", "cd"],
+            2: cudf.Series([[1, 2], [3, 4]], dtype=cudf.ListDtype("uint8")),
+            3: ["ab", "cd"],
+        }
+    )
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        df.to_parquet(
+            buffer,
+            skip_compression={0},
+            column_encoding={1: "DELTA_LENGTH_BYTE_ARRAY"},
+            column_type_length={2: 2},
+            output_as_binary={3},
+        )
+
+    fmd = pq.ParquetFile(buffer).metadata
+    assert fmd.row_group(0).column(0).compression == "UNCOMPRESSED"
+    assert "DELTA_LENGTH_BYTE_ARRAY" in fmd.row_group(0).column(1).encodings
+    assert fmd.schema.column(2).physical_type == "FIXED_LEN_BYTE_ARRAY"
+    assert fmd.schema.column(3).converted_type == "NONE"
+
+
 def test_parquet_writer_nulls_pandas_read(tmp_path, pdf):
     pdf = pdf.copy()
     if "col_bool" in pdf.columns:

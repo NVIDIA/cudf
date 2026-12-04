@@ -769,10 +769,73 @@ def test_fill_over(
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_fill_null_with_mean_over_unsupported(
-    in_memory_engine, df: pl.LazyFrame
+@pytest.mark.parametrize("dtype", [pl.Int64(), pl.Decimal(12, 2), pl.Float64()])
+@pytest.mark.parametrize("order_by", [None, "t"])
+@pytest.mark.parametrize(
+    "strategy,limit", [("forward", None), ("backward", None), ("forward", 0)]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fill_cum_max_over(
+    engine: pl.GPUEngine,
+    dtype: pl.DataType,
+    order_by: str | None,
+    strategy: Literal["forward", "backward"],
+    limit: int | None,
+    *,
+    reverse: bool,
 ) -> None:
-    q = df.select(pl.col("x").fill_null(strategy="mean").over("g"))
+    values: list[int | float | None] = [
+        1,
+        None,
+        None,
+        3,
+        5,
+        None,
+        2,
+        None,
+        2,
+        None,
+        None,
+    ]
+    if dtype == pl.Float64:
+        values[2] = values[8] = float("nan")
+    df = pl.LazyFrame(
+        {
+            "g": [2, 1, 1, 2, 1, 2, 1, None, 2, 1, None],
+            "t": [3, 3, 0, 0, 1, 1, 5, 0, 2, 4, 1],
+            "x": pl.Series(values, dtype=dtype),
+        }
+    )
+    q = df.select(
+        pl.col("x")
+        .cum_max(reverse=reverse)
+        .fill_null(strategy=strategy, limit=limit)
+        .over("g", order_by=order_by),
+        pl.lit(5)
+        .cum_max(reverse=reverse)
+        .fill_null(strategy=strategy, limit=limit)
+        .over("g", order_by=order_by),
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(pl.col("x").fill_null(strategy="mean"), id="mean"),
+        pytest.param(pl.col("x").cum_max().abs().forward_fill(), id="nested-cum-max"),
+        pytest.param(
+            pl.col("x").sort().cum_max().forward_fill(), id="non-pointwise-input"
+        ),
+        pytest.param(
+            pl.lit(pl.Series([1, None])).cum_max().forward_fill(), id="series-input"
+        ),
+    ],
+)
+def test_fill_over_unsupported(
+    in_memory_engine: pl.GPUEngine, df: pl.LazyFrame, value: pl.Expr
+) -> None:
+    q = df.head(4).select(value.over("g"))
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 

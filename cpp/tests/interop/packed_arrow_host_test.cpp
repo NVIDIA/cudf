@@ -35,12 +35,14 @@
 #include <nanoarrow/nanoarrow.hpp>
 #include <nanoarrow/nanoarrow_device.h>
 
+#include <algorithm>
 #include <cstdint>
 #include <cstring>
 #include <memory>
 #include <span>
 #include <stdexcept>
 #include <string>
+#include <tuple>
 #include <vector>
 
 namespace {
@@ -564,6 +566,19 @@ TEST_F(PackedArrowHostTest, SchemaMetadataErrors)
   auto const short_metadata =
     std::span<uint8_t const>{packed.metadata.data(), packed.metadata.size() - 1};
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(short_metadata, meta), cudf::logic_error);
+
+  // The metadata of the list column names only its offsets
+  auto one_child        = meta;
+  auto const list_index = std::ranges::find_if(meta,
+                                               [](auto const& m) {
+                                                 return m.children_meta.size() == 2 &&
+                                                        m.children_meta[0].name == "offsets";
+                                               }) -
+                          meta.begin();
+  ASSERT_LT(list_index, static_cast<std::ptrdiff_t>(meta.size()));
+  one_child[list_index].children_meta.pop_back();
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(packed.metadata, one_child),
+               cudf::logic_error);
 }
 
 /**

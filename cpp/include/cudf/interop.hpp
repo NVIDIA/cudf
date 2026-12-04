@@ -463,6 +463,9 @@ class arrow_table {
  * with the precision of 9 which is the maximum precision for 32-bit types. Similarly,
  * `numeric::decimal128` will be converted to Arrow decimal128 with the precision of 38.
  *
+ * @throws cudf::logic_error if the metadata of a struct column, or of a list column that has
+ * child metadata, does not have one entry per child
+ *
  * @param input Table to create a schema from
  * @param metadata Contains the hierarchy of names of columns and children
  * @return ArrowSchema generated from `input`

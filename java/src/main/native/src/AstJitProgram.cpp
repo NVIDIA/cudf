@@ -67,9 +67,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ast_AstJitProgram_createOverViews(
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    cudf::jni::native_jpointerArray<cudf::column_view> column_views(env, j_column_views);
-    auto const table = cudf::table_view(column_views.get_dereferenced());
-    column_views.cancel();
+    auto const table = cudf::jni::table_view_over(env, j_column_views);
     return create_program(env, j_asts, table);
   }
   JNI_CATCH(env, 0);
@@ -98,10 +96,8 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_ast_AstJitProgram_computeTableO
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    auto* program = reinterpret_cast<cudf::transform_program*>(j_program);
-    cudf::jni::native_jpointerArray<cudf::column_view> column_views(env, j_column_views);
-    auto const table = cudf::table_view(column_views.get_dereferenced());
-    column_views.cancel();
+    auto* program    = reinterpret_cast<cudf::transform_program*>(j_program);
+    auto const table = cudf::jni::table_view_over(env, j_column_views);
     return cudf::jni::convert_table_for_return(env, program->run(table));
   }
   JNI_CATCH(env, nullptr);

@@ -138,9 +138,9 @@ def test_partition_and_pack_unpack_reservation_context(
     )
 
     actor4, output = pull_from_channel(context, ch_in=ch3)
-    context.br().start_reservation_event_recording()
+    context.br().start_memory_event_recording()
     run_actor_network(context, actors=(actor1, actor2, actor3, actor4))
-    events = context.br().stop_reservation_event_recording().events
+    events = context.br().stop_memory_event_recording().reservation_events
 
     (result,) = output.release()
     tbl = TableChunk.from_message(result, br=context.br())

@@ -1044,11 +1044,12 @@ public class JCudfSerialization {
 
   /**
    * Calculate the new header for a concatenated set of columns.
+   * Visible for testing
    * @param tableHeaders the headers of the tables being concatenated.
    * @param providersPerColumn first index is the column, second index is the table.
    * @return the new header.
    */
-  private static SerializedTableHeader calcConcatHeader(SerializedTableHeader[] tableHeaders,
+  static SerializedTableHeader calcConcatHeader(SerializedTableHeader[] tableHeaders,
                                                         ColumnBufferProvider[][] providersPerColumn) {
     int numColumns = providersPerColumn.length;
     // Take the row count from the tables, so that tables with no columns keep it
@@ -1067,6 +1068,28 @@ public class JCudfSerialization {
     }
     SerializedColumnHeader[] columnHeaders = headers.toArray(new SerializedColumnHeader[0]);
     return new SerializedTableHeader(columnHeaders, (int)rowCount, totalDataSize);
+  }
+
+  /**
+   * Throws when the summed string character-data bytes or LIST child row
+   * count of one concatenated column exceeds what 32-bit offsets can
+   * represent. Runs before any offset adjustment or output buffer is
+   * written, so an oversized concatenation fails without writing or
+   * allocating anything.
+   *
+   * @param dtype the column's data type, named in the error message
+   * @param size the summed quantity across all providers of the column
+   * @param units describes what {@code size} counts, for the error message
+   * @throws IllegalArgumentException if {@code size} does not fit in 32-bit offsets
+   */
+  private static void checkConcatOffsetsFit(DType dtype, long size, String units) {
+    // Serialized offsets are 32-bit, so the summed quantity must stay within int range
+    final long maxConcatOffsets = Integer.MAX_VALUE;
+    if (size > maxConcatOffsets) {
+      throw new IllegalArgumentException("Concatenated " + dtype
+          + " column offsets are too large to serialize: " + size + units
+          + ", maximum supported is " + maxConcatOffsets);
+    }
   }
 
   /**
@@ -1111,7 +1134,17 @@ public class JCudfSerialization {
           for (ColumnBufferProvider provider : providers) {
             stringDataLen += getRawStringDataLength(provider, 0, provider.getRowCount());
           }
+          checkConcatOffsetsFit(dtype, stringDataLen, " bytes");
           totalSize += padFor64byteAlignment(stringDataLen);
+        } else if (dtype.equals(DType.LIST)) {
+          // A LIST provider's end offset is the child row count its offsets
+          // refer to; the child columns' own sizes are added separately by
+          // the recursion below, so only that row count needs this check.
+          long childRowCount = 0;
+          for (ColumnBufferProvider provider : providers) {
+            childRowCount += provider.getOffset(provider.getRowCount());
+          }
+          checkConcatOffsetsFit(dtype, childRowCount, " child rows");
         }
       }
     } else if (dtype.getSizeInBytes() > 0) {

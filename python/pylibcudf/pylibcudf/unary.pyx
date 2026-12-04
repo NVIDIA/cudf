@@ -195,14 +195,14 @@ cpdef Column bit_cast(
 
         .. deprecated:: 27.02
             ``stream`` is unused and deprecated and will be removed in a
-            future version of cudf.
+            future version of pylibcudf.
 
     mr : DeviceMemoryResource | None
         Unused. The result shares ``input``'s device memory.
 
         .. deprecated:: 27.02
             ``mr`` is unused and deprecated and will be removed in a future
-            version of cudf.
+            version of pylibcudf.
 
     Returns
     -------
@@ -213,7 +213,7 @@ cpdef Column bit_cast(
         if value is not None:
             warnings.warn(
                 f"The {name} parameter of bit_cast is unused and deprecated "
-                "and will be removed in a future version of cudf.",
+                "and will be removed in a future version of pylibcudf.",
                 FutureWarning,
                 stacklevel=2,
             )

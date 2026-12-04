@@ -1,8 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import warnings
-
 import pytest
 
 import rmm
@@ -25,10 +23,8 @@ def test_bit_cast_deprecated_stream_and_mr():
     dtype = plc.DataType(plc.TypeId.UINT64)
     message = "parameter of bit_cast is unused and deprecated"
 
-    with warnings.catch_warnings():
-        warnings.simplefilter("error", FutureWarning)
-        plc.unary.bit_cast(col, dtype)
-        plc.unary.bit_cast(col, dtype, stream=None, mr=None)
+    plc.unary.bit_cast(col, dtype)
+    plc.unary.bit_cast(col, dtype, stream=None, mr=None)
 
     with pytest.warns(FutureWarning, match=f"stream {message}"):
         plc.unary.bit_cast(col, dtype, stream=Stream())

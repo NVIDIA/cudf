@@ -478,8 +478,7 @@ class SparseAsofInput:
         """Yield exchanged predecessor and right-row chunks in source-rank order."""
         exchange = self.exchange
         assert exchange is not None
-        local = ChunkStore(self.context)
-        try:
+        with ChunkStore(self.context) as local:
             async with exchange:
                 await self._insert_right(local, exchange)
                 await exchange.finish()
@@ -490,10 +489,6 @@ class SparseAsofInput:
                         chunks = exchange.extract(rank)
                     else:
                         continue
-                    try:
+                    with chunks:
                         for item in chunks:
                             yield TableChunk.from_message(item, br=self.context.br())
-                    finally:
-                        chunks.clear()
-        finally:
-            local.clear()

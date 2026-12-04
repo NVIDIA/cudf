@@ -32,6 +32,7 @@ if TYPE_CHECKING:
     from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
     from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.quent._runtime import QuentSession, QuentWorkerRuntime
+    from cudf_polars.quent._spill_events import SpillEventIngestor
 
 type KnownReservationAttribution = tuple[uuid.UUID, ReservationSite]
 type ReservationContextResolver = Callable[
@@ -149,6 +150,7 @@ class WorkerResources:
     filesystem_id: uuid.UUID
     disk_to_device_channel_id: uuid.UUID
     link_channel_ids: dict[int, uuid.UUID]
+    spill_channel_ids: dict[tuple[str, str], uuid.UUID]
 
     @classmethod
     def build(
@@ -167,6 +169,9 @@ class WorkerResources:
             for name, memory_type in memory_types.items()
             if buffer_resource.is_reservable(memory_type)
         }
+        # MemoryType is defined in decreasing order of preference, which is the
+        # order spills move data in.
+        spill_tiers = list(available_memory_types)
 
         return cls(
             engine_id=engine_id,
@@ -191,6 +196,11 @@ class WorkerResources:
                 target_rank: uuid.uuid5(namespace, f"channel:{target_rank}")
                 for target_rank in range(nranks)
                 if target_rank != rank
+            },
+            spill_channel_ids={
+                (source, target): uuid.uuid5(namespace, f"spill:{source}->{target}")
+                for i, source in enumerate(spill_tiers)
+                for target in spill_tiers[i + 1 :]
             },
         )
 
@@ -225,6 +235,14 @@ class WorkerResources:
             source=self.filesystem_id,
             target=self.device_memory_id,
         )
+        for (source, target), channel_id in self.spill_channel_ids.items():
+            context.data_channel_observer().handle(channel_id).declared(
+                instance_name=f"{self.instance_suffix} {source} -> {target} spill",
+                channel_type="spill",
+                worker=self.worker_id,
+                source=self.reservable_memory_ids[source],
+                target=self.reservable_memory_ids[target],
+            )
         for target_rank, channel_id in self.link_channel_ids.items():
             context.data_channel_observer().handle(
                 channel_id
@@ -253,8 +271,11 @@ class QuentQueryWorkerState:
     reservation_ingestor: ReservationDeltaIngestor | None = dataclasses.field(
         default=None, compare=False, repr=False
     )
+    spill_ingestor: SpillEventIngestor | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
     # Multiple actors can drain the same query's recorder concurrently.
-    _reservation_events_lock: threading.Lock = dataclasses.field(
+    _memory_events_lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, init=False, compare=False, repr=False
     )
     reservation_context_creator: ReservationContextCreator = dataclasses.field(
@@ -292,14 +313,20 @@ class QuentQueryWorkerState:
 
     def ingest_memory_events(self, read_events: Callable[[], MemoryEventBatch]) -> None:
         """Collect and ingest one batch with the query's attribution."""
-        if self.reservation_ingestor is not None:
-            with self._reservation_events_lock:
-                try:
-                    self.reservation_ingestor.ingest(
-                        read_events(), self.resolve_reservation_context
-                    )
-                except Exception:  # pragma: no cover
-                    _logger.warning("Failed to collect memory events", exc_info=True)
+        if self.reservation_ingestor is None and self.spill_ingestor is None:
+            return
+        with self._memory_events_lock:
+            try:
+                batch = read_events()
+            except Exception:  # pragma: no cover
+                _logger.warning("Failed to collect memory events", exc_info=True)
+                return
+            for ingestor in (self.reservation_ingestor, self.spill_ingestor):
+                if ingestor is not None:
+                    try:
+                        ingestor.ingest(batch, self.resolve_reservation_context)
+                    except Exception:  # pragma: no cover
+                        _logger.warning("Failed to ingest memory events", exc_info=True)
 
     def get_or_declare_processor(self, thread_ident: int) -> uuid.UUID:
         resources = self.runtime.worker_resources

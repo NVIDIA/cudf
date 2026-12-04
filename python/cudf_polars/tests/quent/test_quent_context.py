@@ -18,6 +18,14 @@ from unittest.mock import MagicMock
 
 import pytest
 
+from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.buffer_resource import (
+    MemoryEventBatch,
+    SpillEvent,
+    SpillReason,
+)
+from rapidsmpf.memory.reservation_events import ReservationContext
+
 import cudf_polars.quent._runtime as quent_runtime
 from cudf_polars.dsl.ir import IRExecutionContext
 from cudf_polars.engine.spmd import synchronize_quent_reset_contexts
@@ -119,6 +127,68 @@ def test_ir_execution_state_bind_actor() -> None:
         assert attribution is not None
         assert attribution[0] == actor_id
         assert attribution[1] is site
+
+
+def test_actor_exit_drains_spills_but_preserves_attribution_until_query_exit() -> None:
+    pytest.importorskip("cudf_polars_quent")
+    context = MagicMock()
+    worker_id = uuid.uuid4()
+    buffer_resource = MagicMock()
+    worker_handle = MagicMock()
+    runtime = quent_runtime.QuentWorkerRuntime(
+        config=MagicMock(),
+        session=MagicMock(binding_context=context),
+        worker_resources=MagicMock(
+            worker_id=worker_id,
+            reservable_memory_ids={},
+            spill_channel_ids={("device", "host"): uuid.uuid4()},
+        ),
+        worker_handle=worker_handle,
+    )
+    spill = context.spill_observer.return_value.handle.return_value
+
+    def batch(token: ReservationContext, timestamp: int) -> MemoryEventBatch:
+        return MemoryEventBatch(
+            reservation_events=[],
+            dropped_spill_event_count=1,
+            spill_events=[
+                SpillEvent(
+                    start_ns=timestamp,
+                    end_ns=timestamp + 1,
+                    reason=SpillReason.PERIODIC,
+                    trigger=ReservationContext(),
+                    owner=token,
+                    source_type=MemoryType.DEVICE,
+                    destination_type=MemoryType.HOST,
+                    bytes=8,
+                )
+            ],
+        )
+
+    with runtime.query(uuid.uuid4(), buffer_resource) as state:
+        with runtime.root_actor(state, uuid.uuid4(), buffer_resource) as actor:
+            token = state.create_reservation_context(
+                actor.actor_id, ReservationSite.CHANNEL_BUFFER
+            )
+            buffer_resource.drain_memory_events.return_value = batch(token, 100)
+
+        assert spill.transferring_at.call_count == 1
+        assert spill.transferring_at.call_args.kwargs["owner"] == actor.actor_id
+        assert spill.transferring_at.call_args.kwargs["owner_site"] == "channel.buffer"
+        buffer_resource.stop_memory_event_recording.return_value = batch(token, 110)
+
+    assert spill.transferring_at.call_count == 2
+    assert spill.transferring_at.call_args.kwargs["owner"] == actor.actor_id
+
+    with runtime.query(uuid.uuid4(), buffer_resource) as next_state:
+        assert next_state.resolve_reservation_context(token) is None
+        buffer_resource.stop_memory_event_recording.return_value = MemoryEventBatch(
+            reservation_events=[]
+        )
+    runtime.close()
+    worker_handle.exit.assert_called_once_with(
+        dropped_reservation_event_count=0, dropped_spill_event_count=2
+    )
 
 
 def test_unattributed_reservation_context() -> None:

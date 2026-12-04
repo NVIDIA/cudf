@@ -20,13 +20,14 @@ use quent_ui::{
 };
 use uuid::Uuid;
 
-use super::{CudfPolarsUiAnalyzer, add_dropped_reservation_event_count};
+use super::{CudfPolarsUiAnalyzer, DroppedEventCounts, add_dropped_event_counts};
 use crate::reservation::OCCUPANCY_ENTITY_TYPE;
 use crate::reservation_metrics::aggregate_operator_occupancy;
 use crate::resource::{
     DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, EVALUATE_ENTITY_TYPE,
     PROCESSOR_RESOURCE_TYPE,
 };
+use crate::spill::{SPILL_ENTITY_TYPE, aggregate_operator_spills};
 
 impl CudfPolarsUiAnalyzer {
     pub(super) fn build_query_bundle(&self, query_id: Uuid) -> AnalyzerResult<QueryBundle> {
@@ -100,6 +101,7 @@ impl CudfPolarsUiAnalyzer {
                     display_order: vec![
                         FsmTypeSelection::All,
                         FsmTypeSelection::Type(EVALUATE_ENTITY_TYPE.to_owned()),
+                        FsmTypeSelection::Type(SPILL_ENTITY_TYPE.to_owned()),
                     ],
                 },
             ),
@@ -279,6 +281,30 @@ impl CudfPolarsUiAnalyzer {
                     ],
                 },
             ),
+            (
+                SPILL_ENTITY_TYPE.to_owned(),
+                FsmTypeDecl {
+                    name: SPILL_ENTITY_TYPE.to_owned(),
+                    states: vec![
+                        FsmStateTypeDecl {
+                            name: "transferring".to_owned(),
+                            usages: vec!["channel".to_owned()],
+                        },
+                        FsmStateTypeDecl {
+                            name: "completed".to_owned(),
+                            usages: vec![],
+                        },
+                    ],
+                    transitions: vec![
+                        FsmTransitionDecl::Entry("transferring".to_owned()),
+                        FsmTransitionDecl::Transition(
+                            "transferring".to_owned(),
+                            "completed".to_owned(),
+                        ),
+                        FsmTransitionDecl::Exit("completed".to_owned()),
+                    ],
+                },
+            ),
         ]
         .into_iter()
         .collect();
@@ -323,13 +349,39 @@ impl CudfPolarsUiAnalyzer {
                 },
             ]);
         }
+        let mut spill_metrics =
+            aggregate_operator_spills(&self.spills, &self.actor_operator_ids, &query_operator_ids)
+                .into_iter()
+                .collect::<Vec<_>>();
+        spill_metrics.sort_by_key(|(operator_id, _)| *operator_id);
+        for (operator_id, bytes) in spill_metrics {
+            let operator = operators
+                .get_mut(&operator_id)
+                .expect("spill metric operator came from this query");
+            let statistics = operator
+                .statistics
+                .get_or_insert_with(|| OperatorStatistics {
+                    custom_statistics: vec![],
+                });
+            statistics.custom_statistics.extend([
+                OperatorStatistic {
+                    value: DynamicAttribute::u64("spill_triggered_bytes", bytes.triggered),
+                    quantity: Some("bytes".to_owned()),
+                },
+                OperatorStatistic {
+                    value: DynamicAttribute::u64("spill_owned_bytes", bytes.owned),
+                    quantity: Some("bytes".to_owned()),
+                },
+            ]);
+        }
 
         let mut engine = view.engine()?.to_ui()?;
-        add_dropped_reservation_event_count(
+        add_dropped_event_counts(
             &mut engine.custom_attributes,
-            self.model
-                .workers()
-                .map(|worker| worker.dropped_reservation_event_count()),
+            self.model.workers().map(|worker| DroppedEventCounts {
+                reservation: worker.dropped_reservation_event_count(),
+                spill: worker.dropped_spill_event_count(),
+            }),
         );
         let entities = QueryEntities {
             engine,

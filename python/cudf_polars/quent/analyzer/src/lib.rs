@@ -8,6 +8,7 @@ mod model;
 mod reservation;
 mod reservation_metrics;
 mod resource;
+mod spill;
 #[cfg(feature = "filesystem")]
 mod viewer;
 

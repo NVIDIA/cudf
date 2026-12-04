@@ -12,7 +12,9 @@ use quent_time::{span::SpanUnixNanoSec, to_nanosecs};
 use quent_ui::entities::request::{EntityListRequest, EntityScope, SortDir};
 
 use super::CudfPolarsUiAnalyzer;
-use crate::{reservation::OCCUPANCY_ENTITY_TYPE, resource::EVALUATE_ENTITY_TYPE};
+use crate::{
+    reservation::OCCUPANCY_ENTITY_TYPE, resource::EVALUATE_ENTITY_TYPE, spill::SPILL_ENTITY_TYPE,
+};
 
 impl CudfPolarsUiAnalyzer {
     pub(super) fn build_entity_list(
@@ -30,7 +32,12 @@ impl CudfPolarsUiAnalyzer {
             .filter
             .entity_type_name
             .as_deref()
-            .is_some_and(|name| !matches!(name, EVALUATE_ENTITY_TYPE | OCCUPANCY_ENTITY_TYPE))
+            .is_some_and(|name| {
+                !matches!(
+                    name,
+                    EVALUATE_ENTITY_TYPE | OCCUPANCY_ENTITY_TYPE | SPILL_ENTITY_TYPE
+                )
+            })
         {
             return Ok(EntityListResponse {
                 items: vec![],
@@ -79,6 +86,7 @@ impl CudfPolarsUiAnalyzer {
         let requested_type = entry.filter.entity_type_name.as_deref();
         let include_occupancies = matches!(requested_type, None | Some(OCCUPANCY_ENTITY_TYPE));
         let include_evaluates = matches!(requested_type, None | Some(EVALUATE_ENTITY_TYPE));
+        let include_spills = matches!(requested_type, None | Some(SPILL_ENTITY_TYPE));
         let mut ranked: Vec<_> = Vec::new();
         if include_occupancies {
             ranked.extend(
@@ -179,6 +187,25 @@ impl CudfPolarsUiAnalyzer {
                     })
                     .collect::<Vec<_>>(),
             );
+        }
+        if include_spills {
+            ranked.extend(self.spills.iter().filter_map(|spill| {
+                let operators = spill.operator_ids(&self.actor_operator_ids);
+                if !operators.selected(&query_operator_ids, &requested_operator_ids)
+                    || !uses_scope(spill.channel_id)
+                {
+                    return None;
+                }
+                let metric = spill.span.intersection(&window)?.duration();
+                if min_usage.is_some_and(|minimum| metric < minimum) {
+                    return None;
+                }
+                let operator_id = [operators.trigger, operators.owner]
+                    .into_iter()
+                    .flatten()
+                    .find(|operator_id| query_operator_ids.contains(operator_id));
+                Some((spill.to_ui_fsm(epoch), operator_id, metric, spill.id))
+            }));
         }
         ranked.sort_by(
             |(_, _, left_metric, left_id), (_, _, right_metric, right_id)| {

@@ -548,15 +548,19 @@ async def fanout_node_unbounded(
                             # Copy message for each output buffer
                             # Copies are spillable and allow downstream consumers
                             # to control device memory allocation
+                            buffer_context = ir_context.maybe_reservation_context(
+                                ReservationSite.FANOUT_UNBOUNDED_BUFFER
+                            )
                             for idx, sm in enumerate(output_buffers):
-                                if idx < num_outputs - 1:
-                                    # Copy to target memory and insert into spillable buffer
-                                    mid = sm.insert(msg.copy(memory_reservation))
-                                else:
-                                    # Optimization: reuse the original message for last output
-                                    # (no copy needed)
-                                    mid = sm.insert(msg)
-                                buffer_ids[idx].append(mid)
+                                # Reuse the original message for the last output.
+                                buffer_ids[idx].append(
+                                    sm.insert(
+                                        msg.copy(memory_reservation)
+                                        if idx < num_outputs - 1
+                                        else msg,
+                                        reservation_context=buffer_context,
+                                    )
+                                )
 
                             # Don't receive next chunk until at least one send completes
                             can_receive = False

@@ -37,6 +37,7 @@ from cudf_polars.dsl.utils.io import (
     prefetch_parquet_file_metadata_for_ir,
 )
 from cudf_polars.quent._plan import build_quent_operator_map, emit_plan
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives import (
     ReserveOpIDs,
     collective_id_scope,
@@ -64,7 +65,11 @@ if TYPE_CHECKING:
     import cudf_polars.quent._runtime
     from cudf_polars.dsl.ir import IR
     from cudf_polars.dsl.translate import Translator
-    from cudf_polars.quent._context import QuentConfig, QuentQueryWorkerState
+    from cudf_polars.quent._context import (
+        ActorBoundQuentIRExecutionState,
+        QuentConfig,
+        QuentQueryWorkerState,
+    )
     from cudf_polars.streaming.base import PartitionInfo
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
@@ -726,12 +731,40 @@ def execute_ir_on_rank(
             raise
 
     messages = output.release()
-    chunks = [
-        TableChunk.from_message(msg, br=ctx.br()).make_available_and_spill(
-            ctx.br(), allow_overbooking=True
+    root_operator_id = (
+        quent_operator_map.get(ir) if quent_operator_map is not None else None
+    )
+
+    state_ctx: contextlib.AbstractContextManager[ActorBoundQuentIRExecutionState | None]
+    if (
+        messages
+        and quent_query_worker_state is not None
+        and root_operator_id is not None
+    ):
+        state_ctx = quent_query_worker_state.runtime.root_actor(
+            quent_query_worker_state, root_operator_id, ctx.br()
         )
-        for msg in messages
-    ]
+    else:
+        state_ctx = contextlib.nullcontext()
+
+    with state_ctx as root_actor_state:
+        if root_actor_state is not None:
+            root_ir_context = dataclasses.replace(
+                ir_context, actor_bound_quent_ir_execution_state=root_actor_state
+            )
+            materialize_context = root_ir_context.maybe_reservation_context(
+                ReservationSite.RESULT_MATERIALIZE
+            )
+        else:
+            materialize_context = None
+        chunks = [
+            TableChunk.from_message(msg, br=ctx.br()).make_available_and_spill(
+                ctx.br(),
+                allow_overbooking=True,
+                reservation_context=materialize_context,
+            )
+            for msg in messages
+        ]
     if chunks:
         dfs = [chunk_to_frame(chunk, ir) for chunk in chunks]
         df = _concat(*dfs, context=ir_context)

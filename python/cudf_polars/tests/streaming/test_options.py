@@ -183,6 +183,7 @@ def test_rapidsmpf_options_serialized() -> None:
         pinned_max_pool_size="4GiB",
         experimental_unbounded_file_read_cache="host",
         max_reservation_events=123,
+        max_spill_events=321,
     )
     strings = opts.to_rapidsmpf_options().get_strings()
     assert strings["statistics"] == "True"
@@ -193,6 +194,7 @@ def test_rapidsmpf_options_serialized() -> None:
     assert strings["pinned_max_pool_size"] == "4GiB"
     assert strings["experimental_unbounded_file_read_cache"] == "host"
     assert strings["max_reservation_events"] == "123"
+    assert strings["max_spill_events"] == "321"
 
 
 def test_rapidsmpf_options_unspecified_fields_absent() -> None:
@@ -223,25 +225,25 @@ def test_rapidsmpf_options_env_var_absent(monkeypatch: pytest.MonkeyPatch) -> No
     assert "log" not in StreamingOptions().to_rapidsmpf_options().get_strings()
 
 
-def test_max_reservation_events_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "456")
+@pytest.mark.parametrize("option", ["max_reservation_events", "max_spill_events"])
+def test_max_events_env_var(monkeypatch: pytest.MonkeyPatch, option: str) -> None:
+    monkeypatch.setenv(f"RAPIDSMPF_{option.upper()}", "456")
     options = StreamingOptions()
 
-    assert options.max_reservation_events == 456
-    assert (
-        options.to_rapidsmpf_options().get_strings()["max_reservation_events"] == "456"
-    )
+    assert getattr(options, option) == 456
+    assert options.to_rapidsmpf_options().get_strings()[option] == "456"
 
 
-def test_max_reservation_events_cli() -> None:
+@pytest.mark.parametrize("option", ["max_reservation_events", "max_spill_events"])
+def test_max_events_cli(option: str) -> None:
     parser = argparse.ArgumentParser()
     StreamingOptions._add_cli_args(parser)
 
     options = StreamingOptions._from_argparse(
-        parser.parse_args(["--max-reservation-events", "789"])
+        parser.parse_args([f"--{option.replace('_', '-')}", "789"])
     )
 
-    assert options.max_reservation_events == 789
+    assert getattr(options, option) == 789
 
 
 def test_ucxx_progress_mode_picks_up_env_var(

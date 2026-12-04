@@ -219,6 +219,79 @@ def test_reservation_recording_and_balances_are_query_scoped(
     assert exit_event["dropped_reservation_event_count"] == 2
 
 
+def test_quent_records_spills(
+    engine_with_quent_context: tuple[StreamingEngine, StreamingOptions],
+) -> None:
+    engine, base_options = engine_with_quent_context
+    spill_options = dataclasses.replace(
+        base_options,
+        spill_device_limit="1",
+        periodic_spill_check="1ms",
+        max_rows_per_partition=2_000,
+    )
+    engine._reset(
+        rapidsmpf_options=spill_options.to_rapidsmpf_options(),
+        executor_options={
+            **spill_options.to_executor_options(),
+            "quent_context": engine.config["executor_options"]["quent_context"],
+            "fallback_mode": "silent",
+        },
+        engine_options=spill_options.to_engine_options(),
+    )
+    n = 20_000
+    query = (
+        pl.LazyFrame({"key": [i % 97 for i in range(n)], "value": range(n)})
+        .group_by("key")
+        .agg(pl.col("value").sum())
+        .sort("key")
+    )
+    result = query.collect(engine=engine)
+    assert result.height == 97
+
+    quent_output_root = engine._quent_output_root
+    assert quent_output_root is not None
+    engine._reset(
+        rapidsmpf_options=base_options.to_rapidsmpf_options(),
+        executor_options={
+            **base_options.to_executor_options(),
+            "quent_context": None,
+            "fallback_mode": "silent",
+        },
+        engine_options=base_options.to_engine_options(),
+    )
+
+    events = _stored_events(quent_output_root)
+    spill_channel_ids = {
+        event["id"]
+        for event in _of_type(events, "DataChannel")
+        if event["data"]["DataChannel"]["Declared"]["channel_type"] == "spill"
+    }
+    assert spill_channel_ids
+    actor_ids = {event["id"] for event in _of_type(events, "Actor")}
+    spill_states: dict[str, list[str]] = {}
+    transfers = []
+    for event in _of_type(events, "Spill"):
+        state, values = next(iter(event["data"]["Spill"].items()))
+        spill_states.setdefault(event["id"], []).append(state)
+        if state == "Transferring":
+            transfers.append(values)
+    assert transfers
+    assert all(
+        states == ["Transferring", "Completed"] for states in spill_states.values()
+    )
+    assert all(
+        transfer["channel"]["target"] in spill_channel_ids
+        and transfer["channel"]["data"]["bytes"] > 0
+        for transfer in transfers
+    )
+    assert all(
+        transfer[role] is None or transfer[role]["target"] in actor_ids
+        for transfer in transfers
+        for role in ("trigger", "owner")
+    )
+    assert any(transfer["owner"] is not None for transfer in transfers)
+
+
 def test_quent_lifecycle(
     engine_with_quent_context: tuple[StreamingEngine, StreamingOptions],
     quent_context: QuentConfig,
@@ -300,6 +373,7 @@ def test_quent_lifecycle(
     assert {event["id"] for event in initialized} == {event["id"] for event in exited}
     assert all(
         event["data"]["Worker"]["Exit"]["dropped_reservation_event_count"] == 0
+        and event["data"]["Worker"]["Exit"]["dropped_spill_event_count"] == 0
         for event in exited
     )
 

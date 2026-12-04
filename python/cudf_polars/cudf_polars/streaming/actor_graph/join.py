@@ -1723,13 +1723,16 @@ async def choose_strategy(
         right_ordering.keys,
         scope=RowOrderingScope.RANK_LOCAL,
     )
+    sample_store_context = ir_context.maybe_reservation_context(
+        ReservationSite.CHUNK_STORE_INSERT
+    )
     if chunkwise:
         join_state.left.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=left_metadata.local_count,
         )
         join_state.right.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=right_metadata.local_count,
         )
     elif (
@@ -1749,11 +1752,11 @@ async def choose_strategy(
         if tracer is not None:
             tracer.decision = "ordered"
         join_state.left.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=left_metadata.local_count,
         )
         join_state.right.sample = TableSizeStats(
-            local_sample=TableSample(ChunkStore(context)),
+            local_sample=TableSample(ChunkStore(context, sample_store_context)),
             total_chunks=right_metadata.local_count,
         )
         await resolve_prefilters(

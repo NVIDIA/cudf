@@ -387,7 +387,10 @@ async def _ordered_union(
 
     async def read_and_exchange() -> None:
         for child, (ch_in, meta) in enumerate(zip(chs_in, metadata, strict=True)):
-            owned = [ChunkStore(context) for _ in range(comm.nranks)]
+            store_context = ir_context.maybe_reservation_context(
+                ReservationSite.CHUNK_STORE_INSERT
+            )
+            owned = [ChunkStore(context, store_context) for _ in range(comm.nranks)]
             buffers.extend(owned)
             await _exchange_child(
                 context,

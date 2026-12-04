@@ -27,6 +27,7 @@ use crate::{
         DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, EVALUATE_ENTITY_TYPE,
         PROCESSOR_RESOURCE_TYPE, is_reservable_memory_resource_type, resource_type,
     },
+    spill::SPILL_ENTITY_TYPE,
 };
 
 impl CudfPolarsUiAnalyzer {
@@ -114,28 +115,47 @@ impl CudfPolarsUiAnalyzer {
                 "unknown resource type {resource_type_name:?}"
             )));
         }
-        let expected_entity_type = if is_reservable_memory_resource_type(&resource_type_name) {
-            OCCUPANCY_ENTITY_TYPE
-        } else {
-            EVALUATE_ENTITY_TYPE
-        };
-        if entity_type_name
+        let expected_entity_types: &[&str] =
+            if is_reservable_memory_resource_type(&resource_type_name) {
+                &[OCCUPANCY_ENTITY_TYPE]
+            } else if resource_type_name == DATA_CHANNEL_RESOURCE_TYPE {
+                &[EVALUATE_ENTITY_TYPE, SPILL_ENTITY_TYPE]
+            } else {
+                &[EVALUATE_ENTITY_TYPE]
+            };
+        if let Some(name) = entity_type_name
             .as_deref()
-            .is_some_and(|name| name != expected_entity_type)
+            .filter(|name| !expected_entity_types.contains(name))
         {
             return Err(AnalyzerError::InvalidArgument(format!(
-                "unknown timeline entity type {:?}; expected {expected_entity_type:?}",
-                entity_type_name.unwrap()
+                "unknown timeline entity type {name:?}; expected one of {expected_entity_types:?}"
             )));
         }
+        let includes = |entity_type| {
+            entity_type_name
+                .as_deref()
+                .is_none_or(|name| name == entity_type)
+        };
+        let include_evaluates = includes(EVALUATE_ENTITY_TYPE);
+        let include_spills =
+            resource_type_name == DATA_CHANNEL_RESOURCE_TYPE && includes(SPILL_ENTITY_TYPE);
 
         let evaluates = self.evaluates.iter().filter(|evaluate| {
-            self.evaluate_operator_id(evaluate)
-                .is_some_and(|operator_id| {
-                    query_operator_ids.contains(&operator_id)
-                        && (requested_operator_ids.is_empty()
-                            || requested_operator_ids.contains(&operator_id))
-                })
+            include_evaluates
+                && self
+                    .evaluate_operator_id(evaluate)
+                    .is_some_and(|operator_id| {
+                        query_operator_ids.contains(&operator_id)
+                            && (requested_operator_ids.is_empty()
+                                || requested_operator_ids.contains(&operator_id))
+                    })
+        });
+        let spills = self.spills.iter().filter(|spill| {
+            include_spills
+                && selected_resource_ids.contains(&spill.channel_id)
+                && spill
+                    .operator_ids(&self.actor_operator_ids)
+                    .selected(&query_operator_ids, &requested_operator_ids)
         });
         let resource_type = resource_type(&resource_type_name);
         let occupancies = self.occupancies.iter().filter(|occupancy| {
@@ -197,6 +217,9 @@ impl CudfPolarsUiAnalyzer {
                     )?;
                 }
             }
+            for spill in spills {
+                builder.try_push("transferring", &spill)?;
+            }
             if is_reservable_memory_resource_type(&resource_type_name) {
                 for occupancy in occupancies {
                     for segment in &occupancy.segments {
@@ -218,6 +241,13 @@ impl CudfPolarsUiAnalyzer {
                         .iter()
                         .filter_map(|id| self.occupancy(*id))
                         .map(|occupancy| occupancy.to_ui_fsm(epoch)),
+                )
+                .chain(
+                    result
+                        .long_entities
+                        .iter()
+                        .filter_map(|id| self.spill(*id))
+                        .map(|spill| spill.to_ui_fsm(epoch)),
                 )
                 .collect();
             let mut capacities_states_values = HashMap::new();
@@ -257,6 +287,9 @@ impl CudfPolarsUiAnalyzer {
                     })?;
                 }
             }
+            for spill in spills {
+                builder.try_push(&spill)?;
+            }
             if is_reservable_memory_resource_type(&resource_type_name) {
                 for occupancy in occupancies {
                     for segment in &occupancy.segments {
@@ -278,6 +311,13 @@ impl CudfPolarsUiAnalyzer {
                         .iter()
                         .filter_map(|id| self.occupancy(*id))
                         .map(|occupancy| occupancy.to_ui_fsm(epoch)),
+                )
+                .chain(
+                    result
+                        .long_entities
+                        .iter()
+                        .filter_map(|id| self.spill(*id))
+                        .map(|spill| spill.to_ui_fsm(epoch)),
                 )
                 .collect();
             UiResourceTimeline::Binned(ResourceTimelineBinned {

@@ -71,6 +71,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     allgather_reduce,
     chunk_to_frame,
     empty_table_chunk,
+    forward_channel_with_metadata,
     gather_in_task_group,
     process_children,
     recv_metadata,
@@ -1010,13 +1011,7 @@ async def _adjust_ordered_join_side(
         duplicated=False,
     )
     if already_aligned:
-        await replay_buffered_channel(
-            context,
-            ch_out,
-            ch_in,
-            ChunkStore(context),
-            output_metadata,
-        )
+        await forward_channel_with_metadata(context, ch_out, ch_in, output_metadata)
         return
 
     await send_metadata(ch_out, context, output_metadata)

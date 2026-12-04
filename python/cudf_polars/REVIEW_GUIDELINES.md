@@ -122,10 +122,11 @@ result = await ir_context.to_thread(ir.do_evaluate, *args, context=ir_context)
 
 ### Keep message sequence numbers
 
-Actors that buffer or replay messages must keep the input
-`sequence_number`; use `replay_buffered_channel`. Two-input chunkwise
-actors must assert that both channels end together and that paired
-sequence numbers match. More than one producer into a channel needs a
+Actors that forward or replay messages must keep the input
+`sequence_number`. Use `forward_channel_with_metadata` to attach metadata
+without buffering, and `replay_buffered_channel` when replaying buffered messages.
+Two-input chunkwise actors must assert that both channels end together and
+that paired sequence numbers match. More than one producer into a channel needs a
 `Lineariser`.
 
 ```python
@@ -139,9 +140,9 @@ assert left.sequence_number == right.sequence_number
 
 ### Reuse shared streaming helpers
 
-Use `replay_buffered_channel`, `ChunkStore`, `names_to_indices`,
-`empty_table_chunk`, and `make_empty_column` instead of hand-written
-copies. Do not special-case `nranks == 1`: actors and collectives must be
+Use `forward_channel_with_metadata`, `replay_buffered_channel`, `ChunkStore`,
+`names_to_indices`, `empty_table_chunk`, and `make_empty_column` instead of
+hand-written copies. Do not special-case `nranks == 1`: actors and collectives must be
 correct for one rank without a separate branch.
 
 ## Device Memory and Spilling
@@ -460,7 +461,9 @@ _pointwise_fns = frozenset({"abs", "round", "unique"})
 - Passes that replace nodes after lowering must rebuild `partition_info`
   for the new nodes and their ancestors.
 - IR nodes and cross-rank payloads must be picklable and deterministic.
-- Call `_lower_ir_fallback` with `msg=`, so the fallback warning is emitted.
+- Call `_lower_ir_fallback` with `msg=` to apply the configured fallback policy.
+  `Fallback` marks missing streaming support. Keep `Repartition` for gathers
+  required by supported algorithms, such as reductions.
 
 ```python
 # Bad: new field affects equality but not the hash
@@ -720,6 +723,11 @@ assert got["a"].flags["SORTED_ASC"]
   cheap to create, unlike `RayEngine` and `DaskEngine`, which start worker
   processes.
 - Use `warns_on_spmd` instead of `pytest.warns` for fallback warnings.
+  `warn` and `raise` conservatively report missing streaming support during
+  lowering, regardless of how much data reaches the operation. Use `warn-lazy`
+  to check whether missing streaming support affects execution for the data.
+  Expect lazy warnings only on rank 0, and no warning for a single input chunk
+  on one rank.
 - Use `timeout_seconds` instead of hard-coded timeouts.
 - Do not `pytest.skip` on setup errors; use `pytest.importorskip` for
   optional packages.

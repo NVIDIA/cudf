@@ -304,7 +304,7 @@ def test_validate_fallback_mode() -> None:
         )
     )
     assert config.executor.name == "streaming"
-    assert config.executor.fallback_mode == "warn"
+    assert config.executor.fallback_mode == "warn-lazy"
 
     with pytest.raises(ValueError, match="'foo' is not a valid StreamingFallbackMode"):
         ConfigOptions.from_polars_engine(
@@ -717,13 +717,14 @@ def test_target_partition_defaults_to_device_memory(
         assert config.executor.target_partition_size == int((32 << 30) * 0.025)
 
 
-def test_fallback_mode_default(monkeypatch: pytest.MonkeyPatch) -> None:
+@pytest.mark.parametrize("mode", ["silent", "warn-lazy", "warn", "raise"])
+def test_fallback_mode_default(monkeypatch: pytest.MonkeyPatch, mode) -> None:
     with monkeypatch.context() as m:
-        m.setenv("CUDF_POLARS__EXECUTOR__FALLBACK_MODE", "silent")
+        m.setenv("CUDF_POLARS__EXECUTOR__FALLBACK_MODE", mode)
         engine = pl.GPUEngine(executor="streaming")
         config = ConfigOptions.from_polars_engine(engine)
         assert config.executor.name == "streaming"
-        assert config.executor.fallback_mode == "silent"
+        assert config.executor.fallback_mode == mode
 
     with monkeypatch.context() as m:
         m.setenv("CUDF_POLARS__EXECUTOR__FALLBACK_MODE", "foo")

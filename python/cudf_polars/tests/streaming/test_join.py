@@ -417,11 +417,13 @@ def test_ordered_join_strategy_rejects_ambiguous_output_key_metadata(spmd_engine
     assert _make_ordered_strategy(join_ir, partitioning, partitioning) is None
 
 
-def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory):
+def assert_conditional_join(
+    reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode="warn"
+):
     streaming_engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=max_rows_per_partition,
-            fallback_mode="warn",
+            fallback_mode=fallback_mode,
         ),
     )
     left = pl.LazyFrame({"x": range(15), "y": [1, 2, 3] * 5})
@@ -433,6 +435,9 @@ def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_fa
         streaming_engine,
         UserWarning,
         match="ConditionalJoin not supported for multiple partitions.",
+        when=fallback_mode == "warn"
+        or max_rows_per_partition < 9
+        or streaming_engine.nranks > 1,
     ):
         assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
@@ -440,8 +445,13 @@ def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_fa
 @pytest.mark.engine_params(["spmd", "spmd-small"])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("max_rows_per_partition", [3, 9])
-def test_join_conditional(reverse, max_rows_per_partition, streaming_engine_factory):
-    assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory)
+@pytest.mark.parametrize("fallback_mode", ["warn", "warn-lazy"])
+def test_join_conditional(
+    reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode
+):
+    assert_conditional_join(
+        reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode
+    )
 
 
 @pytest.mark.engine_params(["dask", "ray"])

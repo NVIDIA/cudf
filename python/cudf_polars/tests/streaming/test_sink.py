@@ -15,6 +15,7 @@ import polars as pl
 from cudf_polars.dsl.ir import CallbackSink
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import assert_sink_result_equal
+from cudf_polars.testing.engine_utils import warns_on_spmd
 
 
 @pytest.fixture(scope="module")
@@ -239,7 +240,13 @@ def test_callback_sink_multiple_ranks(
 
     df = pl.LazyFrame({"x": range(rank * 5, rank * 5 + 5)})
     sink = df.sink_batches(write_batch, chunk_size=chunk_size, lazy=True)
-    assert sink.collect(engine=engine).shape == (0, 0)
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="sink_batches callbacks",
+        when=rank == 0 and engine.comm.nranks > 1,
+    ):
+        assert sink.collect(engine=engine).shape == (0, 0)
     if rank == 0:
         batches = [json.loads(line) for line in output.read_text().splitlines()]
         expected = list(range(engine.comm.nranks * 5))
@@ -272,12 +279,18 @@ def test_callback_sink_parallel_option(spmd_engine_factory, tmp_path, maintain_o
             file.write(json.dumps(batch.to_dict(as_series=False)) + "\n")
 
     df = pl.LazyFrame({"x": range(rank * 5, rank * 5 + 5)})
-    df.sink_batches(
-        write_batch,
-        chunk_size=3,
-        maintain_order=maintain_order,
-        engine=engine,
-    )
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="sink_batches callbacks",
+        when=maintain_order and rank == 0 and engine.comm.nranks > 1,
+    ):
+        df.sink_batches(
+            write_batch,
+            chunk_size=3,
+            maintain_order=maintain_order,
+            engine=engine,
+        )
 
     if maintain_order and rank != 0:
         assert not output.exists()
@@ -303,7 +316,13 @@ def test_callback_sink_empty_rank_zero(spmd_engine_factory, tmp_path):
 
     values = [] if engine.comm.rank == 0 else [engine.comm.rank]
     df = pl.LazyFrame({"x": pl.Series(values, dtype=pl.Int64)})
-    df.sink_batches(write_batch, engine=engine)
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="sink_batches callbacks",
+        when=engine.comm.rank == 0 and engine.comm.nranks > 1,
+    ):
+        df.sink_batches(write_batch, engine=engine)
     if engine.comm.rank == 0 and engine.comm.nranks > 1:
         batches = [json.loads(line) for line in output.read_text().splitlines()]
         assert [x for batch in batches for x in batch["x"]] == list(

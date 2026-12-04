@@ -387,6 +387,8 @@ def test_add_cli_args_then_from_argparse_roundtrip() -> None:
     StreamingOptions._add_cli_args(parser)
     args = parser.parse_args(
         [
+            "--fallback-mode",
+            "warn-lazy",
             "--num-streaming-threads",
             "8",
             "--rapidsmpf-log",
@@ -408,7 +410,7 @@ def test_add_cli_args_then_from_argparse_roundtrip() -> None:
     assert opts.experimental_unbounded_file_read_cache == "host"
     assert opts.max_concurrent_io_tasks == 6
     # Unprovided args default to None → UNSPECIFIED
-    assert isinstance(opts.fallback_mode, Unspecified)
+    assert opts.fallback_mode == "warn-lazy"
 
 
 def test_from_argparse_omitted_flag_still_picks_up_env_var(

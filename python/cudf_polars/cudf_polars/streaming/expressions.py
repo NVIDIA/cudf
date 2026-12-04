@@ -55,6 +55,7 @@ from cudf_polars.dsl.traversal import (
 )
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.distinct import lower_distinct
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.over import _decompose_grouped_window_node
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.rolling import FixedSizeRolling
@@ -126,11 +127,11 @@ def align_hconcat_inputs(
     if streaming_safe:
         return list(inputs)
 
-    if any(partition_info[ir].count > 1 for ir in inputs):
-        _fallback_inform(
-            "HConcat is not supported for multiple partitions.", config_options
-        )
-    result: list[IR] = [Repartition(ir.schema, ir) for ir in inputs]
+    warning_message = _fallback_inform(
+        "HConcat is not supported for multiple partitions.",
+        config_options,
+    )
+    result: list[IR] = [Fallback(ir.schema, None, warning_message, ir) for ir in inputs]
     partition_info.update((ir, PartitionInfo(count=1)) for ir in result)
     return result
 

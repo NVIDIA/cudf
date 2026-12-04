@@ -621,7 +621,9 @@ def test_groupby_std_var_ddof(df, engine, agg, ddof):
     )
 
 
-@pytest.mark.parametrize("fallback_mode", ["silent", "raise", "warn", "foo"])
+@pytest.mark.parametrize(
+    "fallback_mode", ["silent", "raise", "warn", "warn-lazy", "foo"]
+)
 def test_groupby_fallback(df, fallback_mode, spmd_engine_factory):
     streaming_engine = spmd_engine_factory(
         StreamingOptions(fallback_mode=fallback_mode),

@@ -64,10 +64,12 @@ public class JCudfSerializationConcatTest extends CudfTestBase {
       this.endOffset = endOffset;
       // A nested provider must expose a real child for the children
       // traversal in the size calculation, which the accept-path tests
-      // reach; the reject path throws before that traversal.
+      // reach; the reject path throws before that traversal. The child
+      // mirrors the parent's row count: a zero-row LIST has a zero-row
+      // child, matching the real layout.
       this.children = dtype.isNestedType()
           ? new JCudfSerialization.ColumnBufferProvider[]{
-              new FakeOffsetsProvider(DType.STRING, 1, 0)}
+              new FakeOffsetsProvider(DType.STRING, rowCount, 0)}
           : null;
     }
 
@@ -120,13 +122,23 @@ public class JCudfSerializationConcatTest extends CudfTestBase {
         new JCudfSerialization.SerializedColumnHeader[]{column}, 1, 0);
   }
 
-  private static JCudfSerialization.SerializedTableHeader singleListColumnHeader() {
+  /**
+   * A single-column LIST table header whose declared row count must match the
+   * provider row counts the test pairs with it: calcConcatHeader asserts
+   * rowCount == headers.get(columnIdx).getRowCount() (sum of table-header
+   * rows vs sum of provider rows).
+   */
+  private static JCudfSerialization.SerializedTableHeader singleListColumnHeader(long numRows) {
     JCudfSerialization.SerializedColumnHeader column =
-        new JCudfSerialization.SerializedColumnHeader(DType.LIST, 1, 0,
+        new JCudfSerialization.SerializedColumnHeader(DType.LIST, numRows, 0,
             new JCudfSerialization.SerializedColumnHeader[]{
-                new JCudfSerialization.SerializedColumnHeader(DType.STRING, 1, 0, null)});
+                new JCudfSerialization.SerializedColumnHeader(DType.STRING, numRows, 0, null)});
     return new JCudfSerialization.SerializedTableHeader(
-        new JCudfSerialization.SerializedColumnHeader[]{column}, 1, 0);
+        new JCudfSerialization.SerializedColumnHeader[]{column}, (int) numRows, 0);
+  }
+
+  private static JCudfSerialization.SerializedTableHeader singleListColumnHeader() {
+    return singleListColumnHeader(1);
   }
 
   /** Two STRING tables whose combined character-data bytes exceed the offset limit are rejected. */
@@ -140,7 +152,7 @@ public class JCudfSerializationConcatTest extends CudfTestBase {
       JCudfSerialization.ColumnBufferProvider[][] providersPerColumn = {{first, second}};
       assertTrue(2 * PER_TABLE_LENGTH > MAX_CONCAT_OFFSETS);
       assertThrowsWithMessageMatching(IllegalArgumentException.class,
-          "Concatenated STRING column offsets are too large to serialize: 2147483648 bytes, "
+          "Concatenated STRING column 0 offsets are too large to serialize: 2147483648 bytes, "
               + "maximum supported is " + MAX_CONCAT_OFFSETS,
           () -> JCudfSerialization.calcConcatHeader(headers, providersPerColumn));
     }
@@ -157,7 +169,7 @@ public class JCudfSerializationConcatTest extends CudfTestBase {
       JCudfSerialization.ColumnBufferProvider[][] providersPerColumn = {{first, second}};
       assertTrue(2 * PER_TABLE_LENGTH > MAX_CONCAT_OFFSETS);
       assertThrowsWithMessageMatching(IllegalArgumentException.class,
-          "Concatenated LIST column offsets are too large to serialize: 2147483648 child rows, "
+          "Concatenated LIST column 0 offsets are too large to serialize: 2147483648 child rows, "
               + "maximum supported is " + MAX_CONCAT_OFFSETS,
           () -> JCudfSerialization.calcConcatHeader(headers, providersPerColumn));
     }
@@ -277,6 +289,28 @@ public class JCudfSerializationConcatTest extends CudfTestBase {
           JCudfSerialization.calcConcatHeader(headers, providersPerColumn);
       assertEquals(1, result.getNumColumns());
       assertEquals(2, result.getNumRows());
+    }
+  }
+
+  /** A zero-row LIST provider contributes nothing to the child row count and must not reject. */
+  @Test
+  public void testConcatZeroRowCountListProviderDoesNotOverflow() {
+    // A zero-row provider has no serialized offsets buffer, so its end offset
+    // would be read from unrelated buffer bytes; the sum must ignore it and
+    // stay under the limit, mirroring copyConcatOffsets skipping zero-row
+    // providers.
+    long bigLen = MAX_CONCAT_OFFSETS - 1;
+    JCudfSerialization.SerializedTableHeader[] headers = {
+        singleListColumnHeader(0), singleListColumnHeader(1)};
+    try (
+         FakeOffsetsProvider zeroRow = new FakeOffsetsProvider(DType.LIST, 0, 0);
+         FakeOffsetsProvider nearLimit = new FakeOffsetsProvider(DType.LIST, 1, bigLen)) {
+      JCudfSerialization.ColumnBufferProvider[][] providersPerColumn = {{zeroRow, nearLimit}};
+      assertTrue(bigLen < MAX_CONCAT_OFFSETS);
+      JCudfSerialization.SerializedTableHeader result =
+          JCudfSerialization.calcConcatHeader(headers, providersPerColumn);
+      assertEquals(1, result.getNumColumns());
+      assertEquals(1, result.getNumRows());
     }
   }
 

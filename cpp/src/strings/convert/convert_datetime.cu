@@ -876,7 +876,7 @@ struct datetime_formatter_fn {
         case 'Y':    // year
         case 'G': {  // ISO year
           bytes += item.length;
-          // skip computing the year when the timestamp is not before the epoch
+          // only compute the year when the timestamp is before the epoch
           if (tstamp.time_since_epoch().count() < 0) {
             if (!days.has_value()) { days = days_from_timestamp(); }
             auto const ymd = cuda::std::chrono::year_month_day(days.value());
@@ -964,9 +964,10 @@ struct datetime_formatter_fn {
   /**
    * @brief Returns true if a '-' sign should be written for the given year.
    *
-   * Only timestamps before the epoch can have a negative year.
-   * Checking the timestamp also keeps the output size consistent for years
-   * outside the range of `cuda::std::chrono::year` which may wrap to a negative value.
+   * A year within the range of `cuda::std::chrono::year` is negative only for timestamps
+   * before the epoch. Years beyond that range (about ±32767) wrap to the opposite sign:
+   * a large positive timestamp can produce a negative year and a large negative timestamp
+   * a positive one. Checking the timestamp keeps the output size consistent in those cases.
    * The same check must be used by both the size computation and the writer.
    */
   __device__ bool is_negative_year(T const tstamp, int32_t const year) const

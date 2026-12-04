@@ -90,6 +90,14 @@ class ChunkStore:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
 
+    def __enter__(self) -> ChunkStore:
+        """Return this store for scoped use."""
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        """Discard messages that were not consumed."""
+        self.clear()
+
     def __len__(self) -> int:
         """Return the number of messages in the store."""
         return len(self._mids)
@@ -1109,7 +1117,7 @@ async def replay_buffered_channel(
     metadata
         The metadata to send to the output channel.
     """
-    try:
+    with buffered_chunks:
         async with shutdown_on_error(
             context,
             chs_in=(ch_in,),
@@ -1121,8 +1129,6 @@ async def replay_buffered_channel(
             while (msg := await ch_in.recv(context)) is not None:
                 await ch_out.send(context, msg)
             await ch_out.drain(context)
-    finally:
-        buffered_chunks.clear()
 
 
 class ChannelManager:

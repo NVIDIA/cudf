@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Query 16."""
@@ -42,7 +42,7 @@ def duckdb_impl(run_config: RunConfig) -> str:
              date_dim ,
              customer_address ,
              call_center
-    WHERE    d_date BETWEEN '{start_date}' AND      (
+    WHERE    d_date BETWEEN Cast('{start_date}' AS DATE) AND      (
                       Cast('{start_date}' AS DATE) + INTERVAL '60' day)
     AND      cs1.cs_ship_date_sk = d_date_sk
     AND      cs1.cs_ship_addr_sk = ca_address_sk

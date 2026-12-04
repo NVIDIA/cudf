@@ -60,9 +60,6 @@ DECIMAL_DIVISOR = "`decimal_div` with an integer divisor, #25396"
 DECIMAL_SCALE = (
     "Comparing Decimals whose common scale does not fit in 38 digits, #25395"
 )
-DATE_STRING_COMPARISON = (
-    "Polars SQL cannot compare a Date to a string, so the CPU fails too"
-)
 INT_RANGE = "RangeFunction.IntRange is not supported, #25397"
 GROUPED_WINDOW = (
     "GroupedWindow with non-Col partition-by keys is not supported for "
@@ -73,11 +70,10 @@ GROUPED_WINDOW = (
 # tests are strict: fixing one fails its test until the entry is removed.
 EXPECTED_SQL_FAILURES: dict[int, str] = {
     4: DECIMAL_DIVISOR,
-    16: DATE_STRING_COMPARISON,
     23: f"{DECIMAL_SCALE}; broadcasting aggregated expressions in groupby, #20565",
     34: (
         "The ORDER BY mixes ASC (NULLS LAST) and DESC (NULLS FIRST), and the "
-        "sortedness check takes one NULL placement for all columns"
+        "sortedness check takes one NULL placement for all columns, #25706"
     ),
     36: GROUPED_WINDOW,
     45: "ListFunction.Contains and ListFunction.Length are not supported, #25398",
@@ -91,8 +87,6 @@ EXPECTED_SQL_FAILURES: dict[int, str] = {
     72: "Adding an integer number of days to a Date is not supported, #25400",
     78: DECIMAL_DIVISOR,
     86: GROUPED_WINDOW,
-    94: DATE_STRING_COMPARISON,
-    95: DATE_STRING_COMPARISON,
 }
 
 

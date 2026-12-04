@@ -125,3 +125,17 @@ def test_compute_column_nan_semantics(op, unordered, totally_ordered):
     expr.nan_semantics = plc.types.NanSemantics.TOTALLY_ORDERED
     got = plc.transform.compute_column(table, expr)
     assert_column_eq(pa.array(totally_ordered), got)
+
+
+def test_operation_nan_semantics_argument():
+    nan = float("nan")
+    table = plc.Table.from_arrow(pa.table({"a": [nan, 1.0], "b": [nan, nan]}))
+    expr = plc.expressions.Operation(
+        plc.expressions.ASTOperator.EQUAL,
+        plc.expressions.ColumnReference(0),
+        plc.expressions.ColumnReference(1),
+        semantics=plc.types.NanSemantics.TOTALLY_ORDERED,
+    )
+    assert expr.nan_semantics == plc.types.NanSemantics.TOTALLY_ORDERED
+    got = plc.transform.compute_column(table, expr)
+    assert_column_eq(pa.array([True, False]), got)

@@ -429,18 +429,19 @@ std::reference_wrapper<ast::expression const> row_filter_expression_converter::v
 
   auto const new_operands = visit_operands(expr.get_operands());
   auto const arity        = cudf::ast::detail::ast_operator_arity(expr.get_operator());
-  auto op = [&] {
-    if (arity == 1) {
-      return expr.get_target_scale().has_value()
-               ? ast::operation{expr.get_operator(),
-                                new_operands.front(),
-                                expr.get_target_scale().value()}
-               : ast::operation{expr.get_operator(), new_operands.front()};
-    }
-    return ast::operation{expr.get_operator(), new_operands.front(), new_operands.back()};
-  }();
-  op.set_nan_semantics(expr.get_nan_semantics());
-  return _tree.push(std::move(op));
+  auto const semantics    = expr.get_nan_semantics();
+  if (arity == 1) {
+    return expr.get_target_scale().has_value()
+             ? _tree.push(ast::operation{expr.get_operator(),
+                                         new_operands.front(),
+                                         expr.get_target_scale().value(),
+                                         std::nullopt,
+                                         semantics})
+             : _tree.push(ast::operation{
+                 expr.get_operator(), new_operands.front(), std::nullopt, semantics});
+  }
+  return _tree.push(ast::operation{
+    expr.get_operator(), new_operands.front(), new_operands.back(), std::nullopt, semantics});
 }
 
 std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(

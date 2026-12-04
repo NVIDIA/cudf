@@ -82,6 +82,8 @@ class Operation(Expression):
         op: ASTOperator,
         left: Expression,
         right: Expression | None = None,
+        *,
+        semantics: NanSemantics = NanSemantics.DEFAULT,
     ): ...
 
 def to_expression(expr: str, column_names: tuple[str, ...]) -> Expression: ...

@@ -2192,4 +2192,58 @@ TYPED_TEST(TransformTest, NanSemanticsFromRootExpression)
     bools{1, 0, 1}, Executor::compute_column(table, root)->view(), verbosity);
 }
 
+TYPED_TEST(TransformTest, NanSemanticsConstructor)
+{
+  using Executor     = TypeParam;
+  auto constexpr NaN = std::numeric_limits<double>::quiet_NaN();
+  using bools        = column_wrapper<bool>;
+
+  auto c_0   = column_wrapper<double>{NaN, 1.0, NaN};
+  auto c_1   = column_wrapper<double>{NaN, 2.0, 0.0};
+  auto table = cudf::table_view{{c_0, c_1}};
+
+  // An operation pushed to a tree can only be referenced as const, so the setting is passed to the
+  // constructor
+  auto tree                 = cudf::ast::tree{};
+  auto const& c0            = tree.push(cudf::ast::column_reference(0));
+  auto const& c1            = tree.push(cudf::ast::column_reference(1));
+  auto const& ordered_equal = tree.push(cudf::ast::operation(
+    cudf::ast::ast_operator::EQUAL, c0, c1, std::nullopt, cudf::nan_semantics::TOTALLY_ORDERED));
+  auto const& ordered_not_equal =
+    tree.push(cudf::ast::operation(cudf::ast::ast_operator::NOT,
+                                   ordered_equal,
+                                   std::nullopt,
+                                   cudf::nan_semantics::TOTALLY_ORDERED));
+  EXPECT_EQ(ordered_equal.get_nan_semantics(), cudf::nan_semantics::TOTALLY_ORDERED);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    bools{1, 0, 0}, Executor::compute_column(table, ordered_equal)->view(), verbosity);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    bools{0, 1, 1}, Executor::compute_column(table, ordered_not_equal)->view(), verbosity);
+
+  auto const& unordered_equal =
+    tree.push(cudf::ast::operation(cudf::ast::ast_operator::EQUAL, c0, c1));
+  EXPECT_EQ(unordered_equal.get_nan_semantics(), cudf::nan_semantics::DEFAULT);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    bools{0, 0, 0}, Executor::compute_column(table, unordered_equal)->view(), verbosity);
+}
+
+struct TransformNanSemanticsTest : public cudf::test::BaseFixture {};
+
+TEST_F(TransformNanSemanticsTest, PredicateForwardsToSource)
+{
+  auto col_ref_0 = cudf::ast::column_reference(0);
+  auto col_ref_1 = cudf::ast::column_reference(1);
+  auto equal     = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref_0, col_ref_1);
+  auto predicate = cudf::ast::detail::predicate(equal);
+  EXPECT_EQ(predicate.get_nan_semantics(), cudf::nan_semantics::DEFAULT);
+
+  // A setting made on the source after the predicate is constructed is reported
+  equal.set_nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED);
+  EXPECT_EQ(predicate.get_nan_semantics(), cudf::nan_semantics::TOTALLY_ORDERED);
+
+  // A setting made on the predicate itself is ignored
+  predicate.set_nan_semantics(cudf::nan_semantics::UNORDERED);
+  EXPECT_EQ(predicate.get_nan_semantics(), cudf::nan_semantics::TOTALLY_ORDERED);
+}
+
 CUDF_TEST_PROGRAM_MAIN()

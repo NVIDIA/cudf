@@ -282,8 +282,17 @@ cdef class Operation(Expression):
     right: Expression, default None
         Right input expression (right operand).
         You should only pass this if the input expression is a binary operation.
+    semantics : NanSemantics, default NanSemantics.DEFAULT
+        How NaN values compare. See :py:attr:`Expression.nan_semantics`.
     """
-    def __cinit__(self, ast_operator op, Expression left, Expression right=None):
+    def __cinit__(
+        self,
+        ast_operator op,
+        Expression left,
+        Expression right=None,
+        *,
+        nan_semantics semantics=nan_semantics.DEFAULT,
+    ):
         self.left = left
         self.right = right
         if right is None:
@@ -294,6 +303,7 @@ cdef class Operation(Expression):
             self.c_obj = <_expression_ptr> move(make_unique[libcudf_exp.operation](
                 op, dereference(left.c_obj), dereference(right.c_obj)
             ))
+        self.c_obj.get().set_nan_semantics(semantics)
 
 cdef class ColumnNameReference(Expression):
     """

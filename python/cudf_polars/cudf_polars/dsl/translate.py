@@ -2296,7 +2296,7 @@ def _(
             ),
         )
 
-    return expr.BinOp(
+    return expr.BinOp.from_polars(
         dtype,
         expr.BinOp._MAPPING[node.op],
         left,

@@ -190,6 +190,74 @@ public class AstJitProgramTest extends CudfTestBase {
   }
 
   @Test
+  void testCompileOverColumnViews() {
+    AstExpression sum = new JitOperation(JitOperator.ADD,
+        new ColumnReference(0), new ColumnReference(1));
+    AstExpression isNull = new UnaryOperation(UnaryOperator.IS_NULL, new ColumnReference(1));
+    try (ColumnVector first = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector second = ColumnVector.fromBoxedInts(10, null, 30);
+         Table table = new Table(first, second);
+         ColumnView firstView = first.bitCastTo(DType.INT32);
+         ColumnView secondView = second.bitCastTo(DType.INT32);
+         CompiledExpression sumCompiled = sum.compileJit();
+         CompiledExpression isNullCompiled = isNull.compileJit();
+         AstJitProgram tableProgram = AstJitProgram.compile(table, sumCompiled, isNullCompiled);
+         AstJitProgram viewProgram = AstJitProgram.compile(
+             new ColumnView[] {firstView, secondView}, sumCompiled, isNullCompiled);
+         Table expected = tableProgram.computeTable(table);
+         Table actual = viewProgram.computeTable(table)) {
+      assertTablesAreEqual(expected, actual);
+    }
+  }
+
+  @Test
+  void testCompileOverColumnViewsValidation() {
+    AstExpression expression = new JitOperation(JitOperator.ADD,
+        new ColumnReference(0), Literal.ofInt(1));
+    AstExpression defaultExpression = new BinaryOperation(BinaryOperator.ADD,
+        new ColumnReference(0), Literal.ofInt(1));
+    try (CompiledExpression compiled = expression.compileJit();
+         CompiledExpression nonJitExpression = defaultExpression.compile();
+         ColumnVector column = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector shorter = ColumnVector.fromInts(1, 2)) {
+      ColumnView[] columns = {column};
+      Assertions.assertThrows(NullPointerException.class,
+          () -> AstJitProgram.compile((ColumnView[]) null, compiled));
+      Assertions.assertThrows(IllegalArgumentException.class,
+          () -> AstJitProgram.compile(new ColumnView[0], compiled));
+      Assertions.assertThrows(NullPointerException.class,
+          () -> AstJitProgram.compile(new ColumnView[] {column, null}, compiled));
+      Assertions.assertThrows(IllegalArgumentException.class,
+          () -> AstJitProgram.compile(new ColumnView[] {column, shorter}, compiled));
+      Assertions.assertThrows(NullPointerException.class,
+          () -> AstJitProgram.compile(columns, (CompiledExpression[]) null));
+      Assertions.assertThrows(IllegalArgumentException.class,
+          () -> AstJitProgram.compile(columns));
+      Assertions.assertThrows(NullPointerException.class,
+          () -> AstJitProgram.compile(columns, compiled, null));
+      Assertions.assertThrows(IllegalArgumentException.class,
+          () -> AstJitProgram.compile(columns, nonJitExpression));
+
+      ColumnVector closed = ColumnVector.fromInts(1, 2, 3);
+      closed.close();
+      IllegalStateException closedColumn = Assertions.assertThrows(IllegalStateException.class,
+          () -> AstJitProgram.compile(new ColumnView[] {closed}, compiled));
+      Assertions.assertEquals("Column 0 is closed", closedColumn.getMessage());
+
+      CompiledExpression closedExpression = expression.compileJit();
+      closedExpression.close();
+      IllegalStateException closedExpressionError = Assertions.assertThrows(
+          IllegalStateException.class, () -> AstJitProgram.compile(columns, closedExpression));
+      Assertions.assertEquals("Expression 0 is closed", closedExpressionError.getMessage());
+
+      // Columns are validated before expressions.
+      IllegalStateException closedBoth = Assertions.assertThrows(IllegalStateException.class,
+          () -> AstJitProgram.compile(new ColumnView[] {closed}, closedExpression, null));
+      Assertions.assertEquals("Column 0 is closed", closedBoth.getMessage());
+    }
+  }
+
+  @Test
   void testRejectsIncompatibleReferencedColumnSchema() {
     AstExpression expression = new JitOperation(JitOperator.ADD,
         new ColumnReference(0), Literal.ofInt(1));
@@ -210,7 +278,7 @@ public class AstJitProgramTest extends CudfTestBase {
     try (Table schemaTable = new Table.TestBuilder().column(1, 2, 3).build();
          CompiledExpression compiled = expression.compileJit()) {
       Assertions.assertThrows(NullPointerException.class,
-          () -> AstJitProgram.compile(null, compiled));
+          () -> AstJitProgram.compile((Table) null, compiled));
       Assertions.assertThrows(NullPointerException.class,
           () -> AstJitProgram.compile(schemaTable, (CompiledExpression[]) null));
       Assertions.assertThrows(IllegalArgumentException.class,

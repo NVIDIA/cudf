@@ -212,7 +212,7 @@ public class CompiledExpression implements AutoCloseable {
     return getJitExpressionArgs(expressions);
   }
 
-  private static JitExpressionArgs getJitExpressionArgs(CompiledExpression[] expressions) {
+  static JitExpressionArgs getJitExpressionArgs(CompiledExpression[] expressions) {
     CompiledExpression[] expressionRefs = requireExpressions(expressions).clone();
 
     long[] nativeHandles = new long[expressionRefs.length];

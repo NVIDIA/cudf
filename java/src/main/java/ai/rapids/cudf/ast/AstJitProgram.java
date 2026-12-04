@@ -112,6 +112,38 @@ public final class AstJitProgram implements AutoCloseable {
   }
 
   /**
+   * Compile a reusable program from one or more JIT-compiled expressions, using the specified
+   * columns as the schema, without copying them into a {@link Table}. Behaves like
+   * {@link #compile(Table, CompiledExpression...)} on a table whose column {@code i} is
+   * {@code schemaColumns[i]}. The columns are borrowed, not retained: they, and the column vectors
+   * backing any derived views, must stay open until this method returns.
+   *
+   * @param schemaColumns non-empty columns whose referenced schema is used to compile the program,
+   *        all with the same row count
+   * @param expressions non-empty JIT-compiled expressions in output order
+   * @return a reusable AST JIT program
+   * @throws NullPointerException if the column array, a column, the expression array, or an
+   *         expression is null
+   * @throws IllegalArgumentException if no columns or no expressions are provided, the column row
+   *         counts differ, or an expression was not produced by {@link AstExpression#compileJit()}
+   * @throws IllegalStateException if a column or an expression is closed
+   * @throws ai.rapids.cudf.CudfException if JIT compilation fails
+   */
+  public static AstJitProgram compile(ColumnView[] schemaColumns,
+      CompiledExpression... expressions) {
+    long[] columnViewHandles = CompiledExpression.getColumnViewHandles(schemaColumns);
+    CompiledExpression.JitExpressionArgs expressionArgs =
+        CompiledExpression.getJitExpressionArgs(expressions);
+
+    try {
+      return new AstJitProgram(createOverViews(expressionArgs.nativeHandles, columnViewHandles));
+    } finally {
+      CompiledExpression.reachabilityFence(schemaColumns);
+      CompiledExpression.reachabilityFence(expressionArgs.expressionRefs);
+    }
+  }
+
+  /**
    * Evaluate this program on a table with a compatible referenced-column schema.
    * The row count and unreferenced columns may differ from the schema table used at compilation.
    * Calling {@link #close()} while an evaluation is in progress is unsupported.
@@ -181,6 +213,7 @@ public final class AstJitProgram implements AutoCloseable {
   }
 
   private static native long create(long[] astHandles, long tableHandle);
+  private static native long createOverViews(long[] astHandles, long[] columnViewHandles);
   private static native long[] computeTableNative(long programHandle, long tableHandle);
   private static native long[] computeTableOverViews(long programHandle,
       long[] columnViewHandles);

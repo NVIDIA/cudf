@@ -5,305 +5,47 @@
 
 #pragma once
 
-#include <cudf/detail/integral_math.cuh>
 #include <cudf/detail/operators/arithmetic.cuh>
+#include <cudf/detail/operators/bitwise.cuh>
+#include <cudf/detail/operators/comparison.cuh>
+#include <cudf/detail/operators/logic.cuh>
+#include <cudf/detail/operators/math.cuh>
+#include <cudf/detail/operators/trigonometric.cuh>
 #include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <cuda/std/cmath>
 #include <cuda/std/concepts>
+#include <cuda/std/optional>
 #include <cuda/std/type_traits>
 
-#include <cmath>
+namespace cudf::binops::compiled {
 
-namespace cudf {
-namespace binops {
-namespace compiled {
-
-// All binary operations
+// Callable adapters preserve binary-op result types and its validity-flag interface.
 namespace ops {
 
-struct Add {
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> decltype(lhs + rhs)
-  {
-    return lhs + rhs;
-  }
-};
+#define CUDF_BINARY_OPERATOR(Name, Function)                                                  \
+  struct Name {                                                                               \
+    template <typename A, typename B>                                                         \
+    __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::Function(a, b)) \
+    {                                                                                         \
+      return cudf::detail::ops::Function(a, b);                                               \
+    }                                                                                         \
+  };
 
-struct Sub {
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> decltype(lhs - rhs)
-  {
-    return lhs - rhs;
-  }
-};
+CUDF_BINARY_OPERATOR(Add, add)
+CUDF_BINARY_OPERATOR(Sub, sub)
+CUDF_BINARY_OPERATOR(TrueDiv, true_div)
+CUDF_BINARY_OPERATOR(PMod, pmod)
+CUDF_BINARY_OPERATOR(IntPow, int_pow)
+CUDF_BINARY_OPERATOR(LogBase, log_base)
+CUDF_BINARY_OPERATOR(ATan2, arctan2)
+CUDF_BINARY_OPERATOR(ShiftRightUnsigned, bitwise_shift_right_unsigned)
+CUDF_BINARY_OPERATOR(LogicalAnd, logical_and)
+CUDF_BINARY_OPERATOR(LogicalOr, logical_or)
 
-struct Mul {
-  template <typename TypeLhs, typename TypeRhs>
-  static constexpr inline bool is_supported()
-  {
-    return has_common_type_v<TypeLhs, TypeRhs> or
-           // FIXME: without the following line, compilation error
-           // _deps/libcudacxx-src/include/cuda/std/detail/libcxx/include/chrono(917): error:
-           // identifier "cuda::std::__3::ratio<(long)86400000000l, (long)1l> ::num" is undefined in
-           // device code
-           (is_duration<TypeLhs>() and cuda::std::is_integral<TypeRhs>()) or
-           (cuda::std::is_integral<TypeLhs>() and is_duration<TypeRhs>()) or
-           (is_fixed_point<TypeLhs>() and is_numeric<TypeRhs>()) or
-           (is_numeric<TypeLhs>() and is_fixed_point<TypeRhs>());
-  }
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> decltype(lhs * rhs)
-    requires(is_supported<T1, T2>())
-  {
-    return lhs * rhs;
-  }
-};
-
-struct Div {
-  template <typename TypeLhs, typename TypeRhs>
-  static constexpr inline bool is_supported()
-  {
-    return has_common_type_v<TypeLhs, TypeRhs> or
-           // FIXME: without this, compilation error on chrono:917
-           (is_duration<TypeLhs>() and
-            (cuda::std::is_integral<TypeRhs>() or is_duration<TypeRhs>())) or
-           (is_fixed_point<TypeLhs>() and is_numeric<TypeRhs>()) or
-           (is_numeric<TypeLhs>() and is_fixed_point<TypeRhs>());
-  }
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> decltype(lhs / rhs)
-    requires(is_supported<T1, T2>())
-  {
-    return lhs / rhs;
-  }
-};
-
-struct TrueDiv {
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs)
-    -> decltype((static_cast<double>(lhs) / static_cast<double>(rhs)))
-  {
-    return (static_cast<double>(lhs) / static_cast<double>(rhs));
-  }
-};
-
-struct FloorDiv {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x / y)
-    requires(cuda::std::integral<cuda::std::common_type_t<TypeLhs, TypeRhs>>)
-  {
-    return cudf::detail::integral_floor_div(x, y);
-  }
-
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> float
-    requires(cuda::std::same_as<cuda::std::common_type_t<TypeLhs, TypeRhs>, float>)
-  {
-    return floorf(x / y);
-  }
-
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> double
-    requires(cuda::std::same_as<cuda::std::common_type_t<TypeLhs, TypeRhs>, double>)
-  {
-    return floor(x / y);
-  }
-};
-
-struct Mod {
-  template <typename TypeLhs, typename TypeRhs>
-  static constexpr inline bool is_supported()
-  {
-    return has_common_type_v<TypeLhs, TypeRhs> or
-           // FIXME: without this, compilation error
-           //_deps/libcudacxx-src/include/cuda/std/detail/libcxx/include/chrono(1337):
-           // error : expression must have integral or unscoped enum type
-           (is_duration<TypeLhs>() and
-            (cuda::std::is_integral<TypeRhs>() or is_duration<TypeRhs>()));
-  }
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> decltype(lhs % rhs)
-    requires(is_supported<T1, T2>())
-  {
-    return lhs % rhs;
-  }
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> float
-    requires(cuda::std::same_as<float, std::common_type_t<T1, T2>>)
-  {
-    return fmodf(static_cast<float>(lhs), static_cast<float>(rhs));
-  }
-  template <typename T1, typename T2>
-  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> double
-    requires(cuda::std::same_as<double, std::common_type_t<T1, T2>>)
-  {
-    return fmod(static_cast<double>(lhs), static_cast<double>(rhs));
-  }
-};
-
-struct PMod {
-  // Ideally, these two specializations - one for integral types and one for non integral
-  // types shouldn't be required, as std::fmod should promote integral types automatically
-  // to double and call the std::fmod overload for doubles. Sadly, doing this in jitified
-  // code does not work - it is having trouble deciding between float/double overloads
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y)
-    requires(cuda::std::integral<std::common_type_t<TypeLhs, TypeRhs>>)
-  {
-    using common_t = std::common_type_t<TypeLhs, TypeRhs>;
-    auto xconv     = static_cast<common_t>(x);
-    auto yconv     = static_cast<common_t>(y);
-    auto rem       = xconv % yconv;
-    if constexpr (cuda::std::is_signed_v<decltype(rem)>)
-      if (rem < 0) rem = (rem + yconv) % yconv;
-    return rem;
-  }
-
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y)
-    requires(cuda::std::floating_point<std::common_type_t<TypeLhs, TypeRhs>>)
-  {
-    using common_t = std::common_type_t<TypeLhs, TypeRhs>;
-    auto xconv     = static_cast<common_t>(x);
-    auto yconv     = static_cast<common_t>(y);
-    auto rem       = std::fmod(xconv, yconv);
-    if (rem < 0) rem = std::fmod(rem + yconv, yconv);
-    return rem;
-  }
-
-  template <cudf::concepts::fixed_point TypeLhs, cuda::std::same_as<TypeLhs> TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y)
-  {
-    auto const remainder = x % y;
-    return remainder.value() < 0 ? (remainder + y) % y : remainder;
-  }
-};
-
-struct PyMod {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(((x % y) + y) % y)
-    requires(cuda::std::integral<std::common_type_t<TypeLhs, TypeRhs>> or
-             (cudf::concepts::fixed_point<TypeLhs> and cuda::std::same_as<TypeLhs, TypeRhs>))
-  {
-    return ((x % y) + y) % y;
-  }
-
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> double
-    requires(cuda::std::floating_point<std::common_type_t<TypeLhs, TypeRhs>>)
-  {
-    return cudf::detail::ops::pymod(static_cast<double>(x), static_cast<double>(y));
-  }
-
-  template <cudf::concepts::duration TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(((x % y) + y) % y)
-  {
-    return ((x % y) + y) % y;
-  }
-};
-
-struct Pow {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> double
-    requires(std::is_convertible_v<TypeLhs, double> and std::is_convertible_v<TypeRhs, double>)
-  {
-    return pow(static_cast<double>(x), static_cast<double>(y));
-  }
-};
-
-struct IntPow {
-  template <cuda::std::integral TypeLhs, cuda::std::integral TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> TypeLhs
-  {
-    return cudf::detail::integral_pow(x, y);
-  }
-};
-
-struct LogBase {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> double
-    requires(std::is_convertible_v<TypeLhs, double> and std::is_convertible_v<TypeRhs, double>)
-  {
-    return (std::log(static_cast<double>(x)) / std::log(static_cast<double>(y)));
-  }
-};
-
-struct ATan2 {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> double
-    requires(std::is_convertible_v<TypeLhs, double> and std::is_convertible_v<TypeRhs, double>)
-  {
-    return std::atan2(static_cast<double>(x), static_cast<double>(y));
-  }
-};
-
-struct ShiftLeft {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x << y)
-  {
-    return (x << y);
-  }
-};
-
-struct ShiftRight {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x >> y)
-  {
-    return (x >> y);
-  }
-};
-
-struct ShiftRightUnsigned {
-  template <cudf::concepts::integral_not_bool TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y)
-    -> decltype(static_cast<cuda::std::make_unsigned_t<TypeLhs>>(x) >> y)
-  {
-    return (static_cast<cuda::std::make_unsigned_t<TypeLhs>>(x) >> y);
-  }
-};
-
-struct BitwiseAnd {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x & y)
-  {
-    return (x & y);
-  }
-};
-
-struct BitwiseOr {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x | y)
-  {
-    return (x | y);
-  }
-};
-
-struct BitwiseXor {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x ^ y)
-  {
-    return (x ^ y);
-  }
-};
-
-struct LogicalAnd {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x && y)
-  {
-    return (x && y);
-  }
-};
-
-struct LogicalOr {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x || y)
-  {
-    return (x || y);
-  }
-};
+#undef CUDF_BINARY_OPERATOR
 
 /**
  * @brief Operand types whose comparison depends on `nan_semantics`: at least one of them is
@@ -341,197 +83,236 @@ __device__ inline bool totally_ordered_less(TypeLhs x, TypeRhs y)
 // `nan_semantics::UNORDERED`; the `nan_semantics::TOTALLY_ORDERED` branch only exists for
 // floating-point operands and is selected at runtime.
 
-struct Equal {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
+#define CUDF_NAN_AWARE_COMPARISON_OPERATOR(Name, Function, TotallyOrdered)                    \
+  struct Name {                                                                               \
+    nan_semantics semantics{nan_semantics::UNORDERED}; /* How NaN values compare */           \
+    template <typename A, typename B>                                                         \
+    __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::Function(a, b)) \
+    {                                                                                         \
+      if constexpr (has_floating_point_operand<A, B>) {                                       \
+        if (semantics == nan_semantics::TOTALLY_ORDERED) { return TotallyOrdered; }           \
+      }                                                                                       \
+      return cudf::detail::ops::Function(a, b);                                               \
+    }                                                                                         \
+  };
+
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(Equal, equal, totally_ordered_equal(a, b))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(NotEqual, not_equal, not totally_ordered_equal(a, b))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(Less, less, totally_ordered_less(a, b))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(Greater, greater, totally_ordered_less(b, a))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(LessEqual, less_equal, not totally_ordered_less(b, a))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(GreaterEqual, greater_equal, not totally_ordered_less(a, b))
+
+#undef CUDF_NAN_AWARE_COMPARISON_OPERATOR
+
+struct Mul {
   template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x == y)
+  static constexpr inline bool is_supported()
   {
-    if constexpr (has_floating_point_operand<TypeLhs, TypeRhs>) {
-      if (semantics == nan_semantics::TOTALLY_ORDERED) { return totally_ordered_equal(x, y); }
-    }
-    return (x == y);
+    return has_common_type_v<TypeLhs, TypeRhs> or
+           // FIXME: without the following line, compilation error
+           // _deps/libcudacxx-src/include/cuda/std/detail/libcxx/include/chrono(917): error:
+           // identifier "cuda::std::__3::ratio<(long)86400000000l, (long)1l> ::num" is undefined in
+           // device code
+           (is_duration<TypeLhs>() and cuda::std::is_integral<TypeRhs>()) or
+           (cuda::std::is_integral<TypeLhs>() and is_duration<TypeRhs>()) or
+           (is_fixed_point<TypeLhs>() and is_numeric<TypeRhs>()) or
+           (is_numeric<TypeLhs>() and is_fixed_point<TypeRhs>());
+  }
+  template <typename T1, typename T2>
+  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> decltype(lhs * rhs)
+    requires(is_supported<T1, T2>())
+  {
+    return cudf::detail::ops::mul(lhs, rhs);
   }
 };
 
-struct NotEqual {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
+struct Div {
   template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x != y)
+  static constexpr inline bool is_supported()
   {
-    if constexpr (has_floating_point_operand<TypeLhs, TypeRhs>) {
-      if (semantics == nan_semantics::TOTALLY_ORDERED) { return not totally_ordered_equal(x, y); }
-    }
-    return (x != y);
+    return has_common_type_v<TypeLhs, TypeRhs> or
+           // FIXME: without this, compilation error on chrono:917
+           (is_duration<TypeLhs>() and
+            (cuda::std::is_integral<TypeRhs>() or is_duration<TypeRhs>())) or
+           (is_fixed_point<TypeLhs>() and is_numeric<TypeRhs>()) or
+           (is_numeric<TypeLhs>() and is_fixed_point<TypeRhs>());
+  }
+  template <typename T1, typename T2>
+  __device__ inline auto operator()(T1 const& lhs, T2 const& rhs) -> decltype(lhs / rhs)
+    requires(is_supported<T1, T2>())
+  {
+    return cudf::detail::ops::div(lhs, rhs);
   }
 };
 
-struct Less {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
+struct Mod {
   template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x < y)
+  static constexpr inline bool is_supported()
   {
-    if constexpr (has_floating_point_operand<TypeLhs, TypeRhs>) {
-      if (semantics == nan_semantics::TOTALLY_ORDERED) { return totally_ordered_less(x, y); }
-    }
-    return (x < y);
+    return has_common_type_v<TypeLhs, TypeRhs> or
+           // FIXME: without this, compilation error
+           //_deps/libcudacxx-src/include/cuda/std/detail/libcxx/include/chrono(1337):
+           // error : expression must have integral or unscoped enum type
+           (is_duration<TypeLhs>() and
+            (cuda::std::is_integral<TypeRhs>() or is_duration<TypeRhs>()));
+  }
+  template <typename A, typename B>
+  __device__ auto operator()(A const& lhs, B const& rhs) const
+    -> decltype(cudf::detail::ops::mod(lhs, rhs))
+    requires(is_supported<A, B>())
+  {
+    return cudf::detail::ops::mod(lhs, rhs);
   }
 };
 
-struct Greater {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x > y)
+// The shared AST bitwise operators exclude bool; binary operations also accept bool operands.
+template <typename T>
+__device__ auto promote_bool(T value)
+  -> cuda::std::conditional_t<cuda::std::is_same_v<T, bool>, int, T>
+{
+  if constexpr (cuda::std::is_same_v<T, bool>) {
+    return static_cast<int>(value);
+  } else {
+    return value;
+  }
+}
+
+#define CUDF_INTEGRAL_BINARY_OPERATOR(Name, Function)                            \
+  struct Name {                                                                  \
+    template <typename A, typename B>                                            \
+    __device__ auto operator()(A a, B b) const                                   \
+      -> decltype(cudf::detail::ops::Function(promote_bool(a), promote_bool(b))) \
+    {                                                                            \
+      return cudf::detail::ops::Function(promote_bool(a), promote_bool(b));      \
+    }                                                                            \
+  };
+
+CUDF_INTEGRAL_BINARY_OPERATOR(BitwiseAnd, bitwise_and)
+CUDF_INTEGRAL_BINARY_OPERATOR(BitwiseOr, bitwise_or)
+CUDF_INTEGRAL_BINARY_OPERATOR(BitwiseXor, bitwise_xor)
+CUDF_INTEGRAL_BINARY_OPERATOR(ShiftLeft, bitwise_shift_left)
+CUDF_INTEGRAL_BINARY_OPERATOR(ShiftRight, bitwise_shift_right)
+
+#undef CUDF_INTEGRAL_BINARY_OPERATOR
+
+struct FloorDiv {
+  template <typename A, typename B>
+  __device__ auto operator()(A a, B b) const -> decltype(a / b)
+    requires requires { cudf::detail::ops::floor_div(promote_bool(a), promote_bool(b)); }
   {
-    if constexpr (has_floating_point_operand<TypeLhs, TypeRhs>) {
-      if (semantics == nan_semantics::TOTALLY_ORDERED) { return totally_ordered_less(y, x); }
-    }
-    return (x > y);
+    return cudf::detail::ops::floor_div(promote_bool(a), promote_bool(b));
   }
 };
 
-struct LessEqual {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x <= y)
+struct PyMod {
+  template <typename A, typename B>
+  __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::pymod(a, b))
+    requires(cuda::std::integral<cuda::std::common_type_t<A, B>> ||
+             (cudf::concepts::fixed_point<A> && cuda::std::same_as<A, B>) ||
+             cudf::concepts::duration<A>)
   {
-    if constexpr (has_floating_point_operand<TypeLhs, TypeRhs>) {
-      if (semantics == nan_semantics::TOTALLY_ORDERED) { return not totally_ordered_less(y, x); }
-    }
-    return (x <= y);
+    return cudf::detail::ops::pymod(a, b);
+  }
+
+  template <typename A, typename B>
+  __device__ double operator()(A a, B b) const
+    requires(cuda::std::floating_point<cuda::std::common_type_t<A, B>>)
+  {
+    return cudf::detail::ops::pymod(static_cast<double>(a), static_cast<double>(b));
   }
 };
 
-struct GreaterEqual {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x >= y)
+struct Pow {
+  template <typename A, typename B>
+  __device__ double operator()(A a, B b) const
+    requires(cuda::std::is_convertible_v<A, double> && cuda::std::is_convertible_v<B, double>)
   {
-    if constexpr (has_floating_point_operand<TypeLhs, TypeRhs>) {
-      if (semantics == nan_semantics::TOTALLY_ORDERED) { return not totally_ordered_less(x, y); }
-    }
-    return (x >= y);
+    return cudf::detail::ops::pow(static_cast<double>(a), static_cast<double>(b));
   }
 };
 
-struct NullEquals {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(
-    TypeLhs x, TypeRhs y, bool lhs_valid, bool rhs_valid, bool& output_valid) -> decltype(x == y)
-  {
-    output_valid = true;
-    if (lhs_valid && rhs_valid) return Equal{semantics}(x, y);
-    return !lhs_valid && !rhs_valid;
-  }
-  // To allow std::is_invocable_v = true
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x == y);
-};
+template <typename T>
+__device__ auto optional_value(T value, bool valid)
+{
+  return valid ? cuda::std::optional<T>{value} : cuda::std::nullopt;
+}
 
-struct NullNotEquals {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(
-    TypeLhs x, TypeRhs y, bool lhs_valid, bool rhs_valid, bool& output_valid) -> decltype(x != y)
-  {
-    return !NullEquals{semantics}(x, y, lhs_valid, rhs_valid, output_valid);
+template <typename T>
+__device__ auto validity_result(T result, bool& valid)
+{
+  if constexpr (cudf::detail::ops::nullable<T>) {
+    valid = result.has_value();
+    return result.value_or(typename T::value_type{});
+  } else {
+    valid = true;
+    return result;
   }
-  // To allow std::is_invocable_v = true
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x != y);
-};
+}
 
-struct NullMax {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
-  template <typename TypeLhs,
-            typename TypeRhs,
-            typename common_t = std::common_type_t<TypeLhs, TypeRhs>>
-  __device__ inline auto operator()(
-    TypeLhs x, TypeRhs y, bool lhs_valid, bool rhs_valid, bool& output_valid)
-    -> decltype(static_cast<common_t>(static_cast<common_t>(x) > static_cast<common_t>(y) ? x : y))
-  {
-    output_valid      = true;
-    auto const x_conv = static_cast<common_t>(x);
-    auto const y_conv = static_cast<common_t>(y);
-    if (!lhs_valid && !rhs_valid) {
-      output_valid = false;
-      return common_t{};
-    } else if (lhs_valid && rhs_valid) {
-      return Greater{semantics}(x_conv, y_conv) ? x_conv : y_conv;
-    } else if (lhs_valid)
-      return x_conv;
-    else
-      return y_conv;
-  }
-  // To allow std::is_invocable_v = true
-  template <typename TypeLhs,
-            typename TypeRhs,
-            typename common_t = std::common_type_t<TypeLhs, TypeRhs>>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y)
-    -> decltype(static_cast<common_t>(static_cast<common_t>(x) > static_cast<common_t>(y) ? x : y));
-};
+#define CUDF_NULL_BINARY_OPERATOR(Name, Function)                                              \
+  struct Name {                                                                                \
+    template <typename A, typename B>                                                          \
+    __device__ auto operator()(A a, B b, bool a_valid, bool b_valid, bool& output_valid) const \
+      -> decltype(cudf::detail::ops::Function(a, b))                                           \
+    {                                                                                          \
+      return validity_result(                                                                  \
+        cudf::detail::ops::Function(optional_value(a, a_valid), optional_value(b, b_valid)),   \
+        output_valid);                                                                         \
+    }                                                                                          \
+    template <typename A, typename B>                                                          \
+    __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::Function(a, b)); \
+  };
 
-struct NullMin {
-  nan_semantics semantics{nan_semantics::UNORDERED};  ///< How NaN values compare
-  template <typename TypeLhs,
-            typename TypeRhs,
-            typename common_t = std::common_type_t<TypeLhs, TypeRhs>>
-  __device__ inline auto operator()(
-    TypeLhs x, TypeRhs y, bool lhs_valid, bool rhs_valid, bool& output_valid)
-    -> decltype(static_cast<common_t>(static_cast<common_t>(x) < static_cast<common_t>(y) ? x : y))
-  {
-    output_valid      = true;
-    auto const x_conv = static_cast<common_t>(x);
-    auto const y_conv = static_cast<common_t>(y);
-    if (!lhs_valid && !rhs_valid) {
-      output_valid = false;
-      return common_t{};
-    } else if (lhs_valid && rhs_valid) {
-      return Less{semantics}(x_conv, y_conv) ? x_conv : y_conv;
-    } else if (lhs_valid)
-      return x_conv;
-    else
-      return y_conv;
-  }
-  // To allow std::is_invocable_v = true
-  template <typename TypeLhs,
-            typename TypeRhs,
-            typename common_t = std::common_type_t<TypeLhs, TypeRhs>>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y)
-    -> decltype(static_cast<common_t>(static_cast<common_t>(x) < static_cast<common_t>(y) ? x : y));
-};
+CUDF_NULL_BINARY_OPERATOR(NullLogicalAnd, null_logical_and)
+CUDF_NULL_BINARY_OPERATOR(NullLogicalOr, null_logical_or)
 
-struct NullLogicalAnd {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(
-    TypeLhs x, TypeRhs y, bool lhs_valid, bool rhs_valid, bool& output_valid) -> decltype(x && y)
-  {
-    bool lhs_false  = lhs_valid && !x;
-    bool rhs_false  = rhs_valid && !y;
-    bool both_valid = lhs_valid && rhs_valid;
-    output_valid    = lhs_false || rhs_false || both_valid;
-    return both_valid && !lhs_false && !rhs_false;
-  }
-  // To allow std::is_invocable_v = true
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x && y);
-};
+#undef CUDF_NULL_BINARY_OPERATOR
 
-struct NullLogicalOr {
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(
-    TypeLhs x, TypeRhs y, bool lhs_valid, bool rhs_valid, bool& output_valid) -> decltype(x || y)
-  {
-    bool lhs_true   = lhs_valid && x;
-    bool rhs_true   = rhs_valid && y;
-    bool both_valid = lhs_valid && rhs_valid;
-    output_valid    = lhs_true || rhs_true || both_valid;
-    return lhs_true || rhs_true;
-  }
-  // To allow std::is_invocable_v = true
-  template <typename TypeLhs, typename TypeRhs>
-  __device__ inline auto operator()(TypeLhs x, TypeRhs y) -> decltype(x || y);
-};
+/**
+ * @brief Null-aware operators whose result depends on how NaN values compare
+ *
+ * With `nan_semantics::TOTALLY_ORDERED` and two valid floating-point operands, `TotallyOrdered`
+ * computes the result, where `C` is the result type. Otherwise the result is the same as with
+ * `nan_semantics::UNORDERED`.
+ */
+#define CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(Name, Function, TotallyOrdered)                    \
+  struct Name {                                                                                \
+    nan_semantics semantics{nan_semantics::UNORDERED}; /* How NaN values compare */            \
+    template <typename A, typename B>                                                          \
+    __device__ auto operator()(A a, B b, bool a_valid, bool b_valid, bool& output_valid) const \
+      -> decltype(cudf::detail::ops::Function(a, b))                                           \
+    {                                                                                          \
+      if constexpr (has_floating_point_operand<A, B>) {                                        \
+        if (semantics == nan_semantics::TOTALLY_ORDERED and a_valid and b_valid) {             \
+          using C      = decltype(cudf::detail::ops::Function(a, b));                          \
+          output_valid = true;                                                                 \
+          return static_cast<C>(TotallyOrdered);                                               \
+        }                                                                                      \
+      }                                                                                        \
+      return validity_result(                                                                  \
+        cudf::detail::ops::Function(optional_value(a, a_valid), optional_value(b, b_valid)),   \
+        output_valid);                                                                         \
+    }                                                                                          \
+    template <typename A, typename B>                                                          \
+    __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::Function(a, b)); \
+  };
+
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullEquals, null_equal, totally_ordered_equal(a, b))
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullNotEquals, null_not_equal, not totally_ordered_equal(a, b))
+// Equal operands select the right operand, as with `nan_semantics::UNORDERED`
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullMax,
+                                    null_max,
+                                    totally_ordered_less(static_cast<C>(b), static_cast<C>(a))
+                                      ? static_cast<C>(a)
+                                      : static_cast<C>(b))
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullMin,
+                                    null_min,
+                                    totally_ordered_less(static_cast<C>(a), static_cast<C>(b))
+                                      ? static_cast<C>(a)
+                                      : static_cast<C>(b))
+
+#undef CUDF_NAN_AWARE_NULL_BINARY_OPERATOR
 
 /**
  * @brief Operators that take the operands' validity and set the output validity
@@ -545,6 +326,4 @@ concept null_aware_operator =
   cuda::std::same_as<BinaryOperator, NullMax> or cuda::std::same_as<BinaryOperator, NullMin>;
 
 }  // namespace ops
-}  // namespace compiled
-}  // namespace binops
-}  // namespace cudf
+}  // namespace cudf::binops::compiled

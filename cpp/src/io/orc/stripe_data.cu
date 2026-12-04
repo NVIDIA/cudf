@@ -12,6 +12,7 @@
 #include <cudf/io/orc_types.hpp>
 
 #include <cub/block/block_reduce.cuh>
+#include <cub/block/block_scan.cuh>
 #include <cub/warp/warp_reduce.cuh>
 #include <cuda/functional>
 #include <cuda/std/algorithm.min.h>
@@ -32,7 +33,6 @@ constexpr int bytestream_buffer_mask = (bytestream_buffer_size - 1) >> 2;
 // TODO: Should be more efficient with 512 threads per block and circular queue for values
 constexpr int num_warps  = 32;
 constexpr int block_size = 32 * num_warps;
-using block_scan         = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
 // Add some margin to look ahead to future rows in case there are many zeroes
 constexpr int row_decoder_buffer_size = block_size + 128;
 // A byte RLE repeated run encodes its length as a header byte in [0, 0x7f] plus three, so it covers
@@ -1274,6 +1274,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
   __shared__ __align__(16) orcdec_state_s state_g;
   using warp_reduce  = cub::WarpReduce<uint32_t>;
   using block_reduce = cub::BlockReduce<uint32_t, block_size>;
+  using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
   __shared__ union {
     typename warp_reduce::TempStorage wr_storage[block_size / 32];
     typename block_reduce::TempStorage bk_storage;
@@ -1513,13 +1514,14 @@ CUDF_KERNEL void __launch_bounds__(block_size)
  * @param[in] t thread id
  * @param[in] temp_storage shared memory storage to perform block reduce and scan
  */
-template <typename Storage>
+template <int block_size, typename Storage>
 static __device__ void DecodeRowPositions(orcdec_state_s* s,
                                           size_t first_row,
                                           int t,
                                           Storage& temp_storage)
 {
   using block_reduce = cub::BlockReduce<uint32_t, block_size>;
+  using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
 
   if (t == 0) {
     if (s->chunk.skip_count != 0) {
@@ -1544,11 +1546,11 @@ static __device__ void DecodeRowPositions(orcdec_state_s* s,
       min(remaining_rows, min((row_decoder_buffer_size - s->u.rowdec.nz_count) * 2, blockDim.x));
     if (s->chunk.valid_map_base != nullptr) {
       // We have a present stream
-      uint32_t rmax       = s->top.data.end_row - min(first_row, s->top.data.end_row);
-      auto r              = (uint32_t)(s->top.data.cur_row + s->top.data.nrows + t - first_row);
-      uint32_t valid      = (t < nrows && r < rmax)
-                              ? (((uint8_t const*)s->chunk.valid_map_base)[r >> 3] >> (r & 7)) & 1
-                              : 0;
+      uint32_t rmax  = s->top.data.end_row - min(first_row, s->top.data.end_row);
+      auto r         = (uint32_t)(s->top.data.cur_row + s->top.data.nrows + t - first_row);
+      uint32_t valid = (t < nrows && r < rmax)
+                         ? (((uint8_t const*)s->chunk.valid_map_base)[r >> 3] >> (r & 7)) & 1
+                         : 0;
       uint32_t nz_pos, row_plus1, nz_count = s->u.rowdec.nz_count, last_row;
       uint32_t valid_pos;
       block_scan(temp_storage.scan_u32).InclusiveSum(valid, valid_pos);
@@ -1616,6 +1618,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
 {
   __shared__ __align__(16) orcdec_state_s state_g;
   using block_reduce = cub::BlockReduce<uint64_t, block_size>;
+  using block_scan   = cub::BlockScan<uint32_t, block_size, cub::BLOCK_SCAN_WARP_SCANS>;
   __shared__ union {
     typename cub::BlockReduce<uint32_t, block_size>::TempStorage blk_uint32;
     typename cub::BlockReduce<uint64_t, block_size>::TempStorage blk_uint64;
@@ -1778,8 +1781,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
             secondary_val = (s->chunk.type_kind == TIMESTAMP) ? s->vals.u64[t] : s->vals.u32[t];
           if (s->chunk.type_kind != TIMESTAMP) {
             uint32_t end_pos;
-            block_scan(temp_storage.scan_u32).InclusiveSum(t < numvals ? s->vals.u32[t] : 0u,
-                                                           end_pos);
+            block_scan(temp_storage.scan_u32)
+              .InclusiveSum(t < numvals ? s->vals.u32[t] : 0u, end_pos);
             if (t < numvals) { s->vals.u32[t] = end_pos; }
             __syncthreads();
           }
@@ -1941,7 +1944,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       __syncthreads();
       // Use the valid bits to compute non-null row positions until we get a full batch of values to
       // decode
-      DecodeRowPositions(s, first_row, t, temp_storage);
+      DecodeRowPositions<block_size>(s, first_row, t, temp_storage);
       if (!s->top.data.nrows && !s->u.rowdec.nz_count && !vals_skipped) {
         // This is a bug (could happen with bitstream errors with a bad run that would produce more
         // values than the number of remaining rows)

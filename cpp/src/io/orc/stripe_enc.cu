@@ -840,12 +840,12 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         uint32_t nz     = num_valid;
         uint32_t nz_idx = (s->nnz + t) & 0x3ff;
         uint32_t len    = (t < nz && s->u.strenc.str_data[t]) ? s->lengths.u32[nz_idx] : 0;
-        auto const char_count = store_string_data<block_size>(s->stream.data_ptrs[CI_DATA] +
-                                                                s->strm_pos[CI_DATA],
-                                                              &s->u.strenc,
-                                                              len,
-                                                              t,
-                                                              temp_storage.scan_u32);
+        auto const char_count =
+          store_string_data<block_size>(s->stream.data_ptrs[CI_DATA] + s->strm_pos[CI_DATA],
+                                        &s->u.strenc,
+                                        len,
+                                        t,
+                                        temp_storage.scan_u32);
         if (!t) { s->strm_pos[CI_DATA] += char_count; }
         __syncthreads();
       } else if (s->chunk.type_kind == BOOLEAN) {
@@ -1036,7 +1036,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         count           = string_val.size_bytes();
       }
       s->u.strenc.str_data[t] = ptr;
-      auto const char_count = store_string_data<block_size>(
+      auto const char_count   = store_string_data<block_size>(
         s->stream.data_ptrs[CI_DICTIONARY] + s->strm_pos[CI_DICTIONARY],
         &s->u.strenc,
         (ptr) ? count : 0,

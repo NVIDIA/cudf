@@ -1050,8 +1050,7 @@ class _OrderedGroupBy:
                 exchange.start_finish()
             await exchange.finish()
             for source in sources:
-                remote = exchange.extract(source)
-                try:
+                with exchange.extract(source) as remote:
                     for message in remote:
                         piece = TableChunk.from_message(message, br=self.context.br())
                         cursor.carry = (
@@ -1064,8 +1063,6 @@ class _OrderedGroupBy:
                             if cursor.carry is not None
                             else piece
                         )
-                finally:
-                    remote.clear()
             if cursor.carry is not None and sources:
                 cursor.carry = await self._sort(cursor.carry, sort_ir)
             await cursor.emit(self, cursor.carry)

@@ -11,12 +11,11 @@
 #include "parquet_gpu.hpp"
 
 #include <cudf/detail/utilities/cuda.cuh>
-#include <cudf/detail/utilities/integer_utils.hpp>
 
-#include <cuda/atomic>
+#include <cuda/cmath>
 #include <cuda/std/algorithm.lower_bound.h>
 #include <cuda/std/bit>
-#include <cuda/std/limits>
+#include <cuda/std/utility>
 
 namespace cudf::io::parquet::detail {
 
@@ -37,11 +36,13 @@ constexpr int delta_nz_buf_size = 4 * delta_max_batch_size;
 constexpr int decode_delta_binary_with_nz_map_block_size = 64;
 // Two warps decode the prefix and suffix lengths and six build strings. More string-building warps
 // gain little because each batch's strings are built only after the previous batch's.
-constexpr int decode_delta_byte_array_with_nz_map_block_size = 256;
-// Blocks of the DELTA_BYTE_ARRAY consumer per SM, the most that fit in the 1024 threads of an
-// sm_75 SM. Uncapped, the kernel's registers leave room for only two, which made large reads with
-// few nulls about 20% slower than the level-decoding kernel.
-constexpr int decode_delta_byte_array_with_nz_map_min_blocks = 4;
+constexpr int decode_delta_byte_array_with_nz_map_block_size = 8 * cudf::detail::warp_size;
+// Blocks of the DELTA_BYTE_ARRAY consumer to keep resident per SM, which caps its registers.
+// Uncapped, its registers allowed only two blocks, which was slower on H100. 1024 threads is the
+// most `__launch_bounds__` accepts for sm_75. Shared memory allows four blocks on sm_80, sm_90
+// and sm_100; on GPUs with less shared memory per SM it limits residency before registers do.
+constexpr int decode_delta_byte_array_with_nz_map_min_blocks =
+  1024 / decode_delta_byte_array_with_nz_map_block_size;
 
 // DELTA_BYTE_ARRAY encoding (incremental encoding or front compression), is used for BYTE_ARRAY
 // columns. For each element in a sequence of strings, a prefix length from the preceding string
@@ -76,6 +77,21 @@ struct delta_byte_array_decoder {
     prefix_seed = temp;
     temp_buf    = temp + temp_size / (delta_max_batch_size + 1);
     start_val   = start_idx;
+  }
+
+  // Returns the decode error for the prefix and suffix headers read by `init`, or 0: a malformed
+  // header in either, or headers whose block geometry or value counts disagree.
+  [[nodiscard]] __device__ kernel_error::value_type header_error() const
+  {
+    if (prefixes.error or suffixes.error) {
+      return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+    }
+    if (prefixes.values_per_mb != suffixes.values_per_mb or
+        prefixes.block_size != suffixes.block_size or
+        prefixes.value_count != suffixes.value_count) {
+      return static_cast<kernel_error::value_type>(decode_error::DELTA_PARAM_MISMATCH);
+    }
+    return 0;
   }
 
   // kind of like an inclusive scan for strings. takes prefix_len bytes from preceding
@@ -832,21 +848,9 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   }
   block.sync();
 
-  // Propagate malformed-header errors from either underlying DELTA_BINARY_PACKED decoder.
-  if (prefix_db->error or suffix_db->error) {
-    if (block.thread_rank() == 0) {
-      set_error(static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED),
-                error_code);
-    }
-    return;
-  }
-
-  // assert that prefix and suffix have same mini-block size
-  if (prefix_db->values_per_mb != suffix_db->values_per_mb or
-      prefix_db->block_size != suffix_db->block_size or
-      prefix_db->value_count != suffix_db->value_count) {
-    set_error(static_cast<kernel_error::value_type>(decode_error::DELTA_PARAM_MISMATCH),
-              error_code);
+  // Reject malformed or mismatched prefix and suffix headers.
+  if (auto const error = dba->header_error(); error != 0) {
+    cg::invoke_one(block, [&] { set_error(error, error_code); });
     return;
   }
 
@@ -973,21 +977,24 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   if (block.thread_rank() == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
 }
 
-// Decodes flat DELTA_BYTE_ARRAY pages like `decode_delta_byte_array_kernel`, but places values
-// using the nz map instead of decoding definition levels. Warps 0 and 1 decode the prefix and
-// suffix lengths of batch b + 1 into one half of a double buffer while the other six warps build
-// the strings of batch b from the other half.
-//
-// This kernel also avoids some of the decoder's functionality like `calculate_string_values`,
-// `string_scan` or `skip` that implicitly encode a dependency between groups of strings that leads
-// to unnecessary serialization. With the nz map the stalls from the warps impacted by that
-// serialization are a bigger limiting factor, so this kernel takes a different approach. Byte j of
-// string i's prefix is byte j of string i - 1. Following that back, it is byte `j - p_k` of the
-// suffix of the latest string k <= i with prefix length `p_k <= j`, or byte j of the last string of
-// the previous batch if no string in the batch qualifies. With this approach each string can be
-// built from the suffix data alone, independently of the other strings in its batch. With this
-// change, within a batch no string waits for another, and only the previous batch's last string is
-// carried over. A skipped batch builds only that string, not all of its strings as `skip` does.
+/**
+ * @brief Decodes flat DELTA_BYTE_ARRAY pages using the nz map instead of definition levels
+ *
+ * Warps 0 and 1 decode the prefix and suffix lengths of batch b + 1 while the other six warps
+ * build the strings of batch b. Byte j of string i is byte `j - p_k` of the suffix of the latest
+ * string k <= i with prefix length `p_k <= j`, or byte j of the previous batch's last string, so
+ * a batch's strings are built in parallel from the suffix data. The decoder's
+ * `calculate_string_values`, `string_scan` and `skip` are not used because they build each string
+ * from the one before it.
+ *
+ * @param pages All pages to be decoded
+ * @param chunks All chunks to be decoded
+ * @param min_row Row index to start reading at
+ * @param num_rows Maximum number of rows to read
+ * @param page_mask Boolean vector indicating which pages need to be decoded
+ * @param initial_str_offsets Vector to store the initial offsets for large string columns
+ * @param error_code Error code to set if an error is encountered
+ */
 CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_size,
                                    decode_delta_byte_array_with_nz_map_min_blocks)
   decode_delta_byte_array_kernel_with_nz_map(PageInfo* pages,
@@ -1010,10 +1017,6 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   // Rounds of pointer jumping per batch: enough for pointers that double every round to cross the
   // batch. `build` follows whatever pointers remain.
   constexpr int max_jump_rounds = cuda::std::bit_width(static_cast<unsigned>(batch_size)) + 1;
-  // Bits of `batch_flags`. They share one `int` rather than being separate `bool`s so that one warp
-  // reduction and one `fetch_or` per warp combine both.
-  constexpr int needs_jump   = 1;
-  constexpr int is_malformed = 2;
 
   __shared__ __align__(16) delta_byte_array_decoder db_state;
   __shared__ __align__(16) full_page_decode_state state_g;
@@ -1024,16 +1027,17 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   __shared__ int shorter_prefix_idx[2][batch_size];  // see the pointer jumping below
   __shared__ int64_t warp_string_bytes[num_builder_warps];
   __shared__ int64_t warp_suffix_bytes[num_builder_warps];
-  // Relaxed is enough for `batch_flags`: the builder barriers order its accesses.
-  __shared__ cuda::atomic<int, cuda::thread_scope_block> batch_flags;
-  // Set with `atomicOr` rather than being a `cuda::atomic<int, cuda::thread_scope_block>`. libcu++
-  // implements `fetch_or` as inline PTX on a generic address, which compiles to the generic `ATOM`
-  // instead of the shared memory `ATOMS` (an `__isShared` assume does not change that).
-  // `batch_flags` pays that once per warp per batch, which measured neutral; these flags pay it
-  // once per warp per pointer-jumping round, which measured 0.2-0.5% slower (H100, CTK 12.9).
-  // TODO: Make these a `cuda::atomic` too once builds use CTK 13.5 or newer, where CCCL's
-  // `__nv_atomic` backend (NVIDIA/cccl#11075) should compile `fetch_or` to `ATOMS`.
-  __shared__ int jump_changed[3];
+  // Flags the builder warps set, only ever to 1; the builder barriers order them with their reads.
+  // Accessed as `volatile`, which on sm_70+ is a relaxed atomic access and compiles to shared
+  // memory loads and stores.
+  // TODO: Use a relaxed `cuda::atomic_ref` once builds use CTK 13.5 or newer. Before that, libcu++
+  // accesses it through a generic address, which added spills here; CCCL's `__nv_atomic` backend
+  // (NVIDIA/cccl#11075) should fix that.
+  __shared__ int has_jump;         // a string in the batch needs pointer jumping
+  __shared__ int has_overrun;      // a string in the batch reads or writes out of bounds
+  __shared__ int jump_changed[3];  // a pointer changed in a jumping round
+  auto const set_flag = [](int& flag, int value) { *static_cast<int volatile*>(&flag) = value; };
+  auto const get_flag = [](int& flag) { return *static_cast<int volatile*>(&flag) != 0; };
   // State the builders carry from one batch to the next, and the page's rank map. They live in
   // shared memory and are read where they are used, as are the page constants in `state_g`:
   // holding them all in registers made the kernel spill under its register cap.
@@ -1071,17 +1075,17 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   if (s->setup.col.logical_type.has_value() &&
       s->setup.col.logical_type->type == LogicalType::DECIMAL) {
     // we cannot read decimal encoded with DELTA_BYTE_ARRAY yet
-    if (block.thread_rank() == 0) {
+    cg::invoke_one(block, [&] {
       set_error(static_cast<kernel_error::value_type>(decode_error::INVALID_DATA_TYPE), error_code);
-    }
+    });
     return;
   }
 
   bool const process_nulls = should_process_nulls(s);
 
   // Capture initial valid_map_offset before any processing that might modify it
-  int const init_valid_map_offset =
-    s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1].valid_map_offset;
+  auto& ni                        = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
+  int const init_valid_map_offset = ni.valid_map_offset;
 
   // choose a character parallel string copy when the average string is longer than a warp
   auto const use_char_ll = s->setup.page.num_valids > 0 &&
@@ -1091,7 +1095,6 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   PageInfo* pp             = &pages[page_idx];
   auto const* const nz_idx = pp->nz_map->nz_idx;
   int const nz_count_in    = pp->nz_map->nz_count;
-  auto& ni                 = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
 
   if (block.thread_rank() == 0) {
     // initialize the prefixes and suffixes blocks
@@ -1110,56 +1113,35 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   }
   block.sync();
 
-  // Propagate malformed-header errors from either underlying DELTA_BINARY_PACKED decoder.
-  if (prefix_db->error or suffix_db->error) {
-    if (block.thread_rank() == 0) {
-      set_error(static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED),
-                error_code);
-    }
-    return;
-  }
-
-  // assert that prefix and suffix have same mini-block size
-  if (prefix_db->values_per_mb != suffix_db->values_per_mb or
-      prefix_db->block_size != suffix_db->block_size or
-      prefix_db->value_count != suffix_db->value_count) {
-    if (block.thread_rank() == 0) {
-      set_error(static_cast<kernel_error::value_type>(decode_error::DELTA_PARAM_MISMATCH),
-                error_code);
-    }
+  // Reject malformed or mismatched prefix and suffix headers.
+  if (auto const error = dba->header_error(); error != 0) {
+    cg::invoke_one(block, [&] { set_error(error, error_code); });
     return;
   }
 
   // Reject the page if it needs more values than the streams declare. `nz_count` counts from the
   // start of the page, so it is the number of values the read needs.
   if (static_cast<uleb128_t>(nz_count_in) > prefix_db->value_count) {
-    if (block.thread_rank() == 0) {
+    cg::invoke_one(block, [&] {
       set_error(static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN),
                 error_code);
-    }
+    });
     return;
   }
 
-  // Writes strings [start_val, end_val) to the output. Earlier strings are only copied from, so
-  // they are not written, except the last string of a batch that ends before `start_val` when a
-  // later batch has output strings. It goes to the page's `temp_string_buf`, which a page with
-  // `start_val > 0` has, alternating between two slots so that building batch b's last string never
-  // overwrites batch b - 1's while it is being read. Each slot fits any string but the page's
-  // first, which is never stored: a batch ending with it is the page's only batch.
+  // Writes strings [start_val, end_val) to the output. The last string of a batch entirely before
+  // `start_val` goes to one of two alternating `temp_string_buf` slots instead, so building batch
+  // b's last string never overwrites batch b - 1's while it is read.
   int const lane        = warp.thread_rank();
   int const wid         = warp.meta_group_rank();
-  int const num_batches = cudf::detail::div_rounding_up_safe(nz_count_in, batch_size);
+  int const num_batches = cuda::ceil_div(nz_count_in, batch_size);
 
-  // Synchronizes the string-building warps only, on barrier 1 (`__syncthreads` uses 0), so the
-  // length-decoding warps never wait on it. Do not replace it with a `cuda::barrier`, which made
-  // reads of long strings about 1.3% slower on H100: it compiles to a shared memory arrive by every
-  // thread and a polling wait (`SYNCS.ARRIVE`, then a `SYNCS.PHASECHK` loop), where this is a
-  // single `BAR.SYNC` per warp.
-  // TODO: Use CCCL's `interwarp_synchronizer`, which wraps `__barrier_sync_count`, once it moves
-  // from cudax into libcu++ (NVIDIA/cccl#11211).
+  // Syncs only the builder warps on named barrier 1 so the length warps never wait on it. A
+  // `cuda::barrier` was slower.
+  // TODO: Use CCCL's `interwarp_synchronizer` once it moves to libcu++ (NVIDIA/cccl#11211).
   auto const builder_sync = [] { __barrier_sync_count(1, num_builders); };
 
-  enum class length_status { ok, stream_ended, malformed };
+  enum class length_status : uint8_t { ok, stream_ended, malformed };
   // Copies lengths [first, last) of `db` into `dst`, decoding passes as needed. Called by one warp.
   // A length is malformed if it is negative or does not fit in an `int`. It is called below once
   // per decoder rather than inlined with `db` chosen by warp: with a fixed decoder each call
@@ -1176,16 +1158,16 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
       // position stays a `uint32_t` until it is clamped to `last`, since it can round up past
       // INT32_MAX at the end of a stream. Indices are relative to `first` so none can overflow.
       auto const avail =
-        max(db.next_pass_start_idx(), db.value_count > 0 ? uint32_t{1} : uint32_t{0});
-      int const upto = static_cast<int>(min(avail, static_cast<uint32_t>(last)));
+        cuda::std::max(db.next_pass_start_idx(), db.value_count > 0 ? uint32_t{1} : uint32_t{0});
+      int const upto = static_cast<int>(cuda::std::min(avail, static_cast<uint32_t>(last)));
       bool bad       = false;
       for (int i = copied - first + lane; i < upto - first; i += warp_size) {
         auto const v = db.value_at(first + i);
-        bad          = bad or v < 0 or v > cuda::std::numeric_limits<int>::max();
+        bad          = bad or not cuda::std::in_range<int>(v);
         dst[i]       = static_cast<int>(v);
       }
       if (warp.any(bad)) { return length_status::malformed; }
-      copied = max(copied, upto);
+      copied = cuda::std::max(copied, upto);
       if (copied >= last) { return length_status::ok; }
       warp.sync();
       db.decode_next_pass(warp);
@@ -1199,7 +1181,8 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   // more iteration than batches.
   for (int it = 0; it <= num_batches; ++it) {
     bool stream_ended = false;  // this thread's length decode ran out of values
-    bool malformed    = false;  // this thread found a malformed length or string
+    bool malformed    = false;  // this thread found a malformed length
+    bool overrun      = false;  // a string in the batch reads or writes out of bounds
     if (wid < num_length_warps) {
       if (it < num_batches) {
         int const first = it * batch_size;
@@ -1222,9 +1205,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
       // Computes each string's output offset and suffix data offset within the batch. Each builder
       // owns `strings_per_builder` consecutive strings, whose sums are scanned within the warp and
       // then across the builder warps. Only strings in [start_val, end_val) take output space. The
-      // sums are 64-bit because one batch can decode to more than 2 GiB even from a small page: a
-      // string that repeats the previous one is stored as a prefix length with no new bytes, so a
-      // string of a few MB followed by a batch of copies of it decodes to over 2 GiB.
+      // sums are 64-bit because front coding lets one batch decode to more than 2 GiB.
       int64_t string_bytes[strings_per_builder];
       int64_t suffix_bytes[strings_per_builder];
       int64_t thread_string_bytes = 0;
@@ -1247,7 +1228,10 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
         warp_string_bytes[builder_warp] = string_off + thread_string_bytes;
         warp_suffix_bytes[builder_warp] = suffix_off + thread_suffix_bytes;
       }
-      if (builder_rank == 0) { batch_flags.store(0, cuda::std::memory_order_relaxed); }
+      if (builder_rank == 0) {
+        set_flag(has_jump, 0);
+        set_flag(has_overrun, 0);
+      }
       builder_sync();
       for (int w = 0; w < builder_warp; ++w) {
         string_off += warp_string_bytes[w];
@@ -1255,37 +1239,37 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
       }
 
       // Checks every string before any is built, since building a string reads the strings its
-      // prefix comes from. A prefix longer than the string before it, or a suffix past the end of
-      // the page, is malformed.
+      // prefix comes from. A prefix longer than the string before it, a suffix past the end of the
+      // page, or output past the page's string bytes is an overrun.
       auto const suffix_bytes_left = static_cast<int64_t>(s->stream.data_end - bs.suffix_data);
-      int flags                    = 0;
+      auto const out_bytes_left =
+        static_cast<int64_t>(s->setup.page.str_bytes) - (bs.string_out - ni.string_out);
+      bool string_overrun = false;
+      bool jump           = false;
       for (int i = 0; i < strings_per_builder; ++i) {
         int const idx = builder_rank * strings_per_builder + i;
         if (idx < n) {
           string_offsets[idx]  = string_off;
           suffix_offsets[idx]  = static_cast<int>(suffix_off);
           auto const prev_size = idx > 0 ? int64_t{p[idx - 1]} + l[idx - 1] : int64_t{bs.prev_len};
-          if (p[idx] > prev_size or suffix_off + l[idx] > suffix_bytes_left) {
-            flags |= is_malformed;
-          }
-          if (idx > 0 and p[idx] > 0 and p[idx - 1] >= p[idx]) { flags |= needs_jump; }
+          string_overrun       = string_overrun or p[idx] > prev_size or
+                           suffix_off + l[idx] > suffix_bytes_left or
+                           string_off + string_bytes[i] > out_bytes_left;
+          jump = jump or (idx > 0 and p[idx] > 0 and p[idx - 1] >= p[idx]);
         }
         string_off += string_bytes[i];
         suffix_off += suffix_bytes[i];
       }
-      flags = cg::reduce(warp, flags, cg::bit_or<int>{});
-      if (lane == 0 and flags != 0) {
-        batch_flags.fetch_or(flags, cuda::std::memory_order_relaxed);
-      }
+      if (warp.any(string_overrun) and lane == 0) { set_flag(has_overrun, 1); }
+      if (warp.any(jump) and lane == 0) { set_flag(has_jump, 1); }
       for (int idx = builder_rank; idx < n; idx += num_builders) {
         shorter_prefix_idx[0][idx] = idx - 1;
       }
-      if (builder_rank < 3) { jump_changed[builder_rank] = 0; }
+      if (builder_rank < 3) { set_flag(jump_changed[builder_rank], 0); }
       builder_sync();
-      int const all_flags = batch_flags.load(cuda::std::memory_order_relaxed);
 
-      if (all_flags & is_malformed) {
-        malformed = true;
+      if (get_flag(has_overrun)) {
+        overrun = true;
       } else {
         // Finds, for each string, the latest earlier string in the batch with a shorter prefix.
         // Each round, a string whose target's prefix is at least as long as its own takes the
@@ -1300,7 +1284,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
         // is the common case for random strings, where the rounds have a small cost, but runs of
         // repeated strings need them to avoid a ~2x slowdown.
         int cur = 0;
-        if (all_flags & needs_jump) {
+        if (get_flag(has_jump)) {
           for (int round = 0; round < max_jump_rounds; ++round) {
             bool changed = false;
             for (int idx = builder_rank; idx < n; idx += num_builders) {
@@ -1312,11 +1296,11 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
               }
               shorter_prefix_idx[cur ^ 1][idx] = nq;
             }
-            if (warp.any(changed) and lane == 0) { atomicOr(&jump_changed[round % 3], 1); }
+            if (warp.any(changed) and lane == 0) { set_flag(jump_changed[round % 3], 1); }
             cur ^= 1;
             builder_sync();
-            int const any_changed = jump_changed[round % 3];
-            if (builder_rank == 0) { jump_changed[(round + 2) % 3] = 0; }
+            bool const any_changed = get_flag(jump_changed[round % 3]);
+            if (builder_rank == 0) { set_flag(jump_changed[(round + 2) % 3], 0); }
             if (not any_changed) { break; }
           }
         }
@@ -1392,8 +1376,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
 
         // Keep the batch's last string for the next batch to copy from. A batch entirely before
         // `start_val` writes nothing to the output, so its last string is built here into a slot
-        // of `temp_string_buf`. Building it inside the loops above instead, by choosing each
-        // string's destination there, was measured about 1.7% slower on long strings (H100).
+        // of `temp_string_buf`; building it in the loops above was slower.
         uint8_t const* next_prev_str = bs.prev_str;
         int const last               = n - 1;
         int const batch_end          = batch_start + n;
@@ -1427,15 +1410,23 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
       }
     }
     // Also the barrier that hands this iteration's lengths to the next iteration's builders.
-    bool const any_stream_ended = __syncthreads_or(stream_ended);
-    bool const any_malformed    = __syncthreads_or(malformed);
-    if (any_stream_ended or any_malformed) {
-      if (block.thread_rank() == 0) {
-        set_error(static_cast<kernel_error::value_type>(any_malformed
-                                                          ? decode_error::DELTA_PARAMS_UNSUPPORTED
-                                                          : decode_error::DATA_STREAM_OVERRUN),
-                  error_code);
-      }
+    if (__syncthreads_or(stream_ended or malformed or overrun)) {
+      bool const any_malformed = __syncthreads_or(malformed);
+      bool const any_overrun   = __syncthreads_or(overrun);
+      bool const any_ended     = __syncthreads_or(stream_ended);
+      cg::invoke_one(block, [&] {
+        kernel_error::value_type error = 0;
+        if (any_malformed) {
+          error |= static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+        }
+        if (any_overrun) {
+          error |= static_cast<kernel_error::value_type>(decode_error::STRING_DATA_OVERRUN);
+        }
+        if (any_ended) {
+          error |= static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
+        }
+        set_error(error, error_code);
+      });
       return;
     }
   }

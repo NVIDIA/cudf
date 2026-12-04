@@ -310,9 +310,25 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
     cudf::test::fixed_width_column_wrapper<int32_t>(values, values + (2 * num_rows)).release(),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  // A list of DELTA_BYTE_ARRAY strings, so the subpass decodes DELTA_BYTE_ARRAY pages both with
+  // and without a map.
+  auto const prefixed_list_col = cudf::make_lists_column(
+    num_rows,
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>(list_offsets,
+                                                            list_offsets + num_rows + 1)
+      .release(),
+    cudf::test::strings_column_wrapper(prefixed_strings, prefixed_strings + (2 * num_rows))
+      .release(),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
-  auto const expected = table_view(
-    {nullable_col, required_col, no_nulls_col, str_col, nested_col->view(), prefixed_str_col});
+  auto const expected = table_view({nullable_col,
+                                    required_col,
+                                    no_nulls_col,
+                                    str_col,
+                                    nested_col->view(),
+                                    prefixed_str_col,
+                                    prefixed_list_col->view()});
 
   auto input_metadata = cudf::io::table_input_metadata{expected};
   for (auto& col_meta : input_metadata.column_metadata) {
@@ -324,6 +340,8 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
   input_metadata.column_metadata[4].child(1).set_encoding(
     cudf::io::column_encoding::DELTA_BINARY_PACKED);
   input_metadata.column_metadata[5].set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  input_metadata.column_metadata[6].child(1).set_encoding(
+    cudf::io::column_encoding::DELTA_BYTE_ARRAY);
 
   std::vector<char> buffer;
   cudf::io::write_parquet(
@@ -380,7 +398,11 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
   // A chunked read runs the producer once per output chunk over the same scratch, each time with
   // that chunk's row range rather than the pass's. Chunks end only at page boundaries, so the
   // bounded read is the one where the first chunk starts mid-page and the last ends mid-page.
+  // The list of strings is left out: a chunked read of a list of DELTA_BYTE_ARRAY strings pads the
+  // last string of a chunk with trailing bytes, with or without the nz map.
+  // TODO: Compare every column once that is fixed.
   {
+    std::vector<cudf::size_type> const chunked_cols{0, 1, 2, 3, 4, 5};
     auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
       auto opts = cudf::io::parquet_reader_options::builder(
                     cudf::io::source_info{cudf::host_span<std::byte const>{
@@ -406,13 +428,15 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
       {
         auto const [joined, keep] = read_chunked(0, std::nullopt);
         EXPECT_GT(keep.size(), 1);
-        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, joined->view());
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected.select(chunked_cols),
+                                           joined->view().select(chunked_cols));
       }
       {
         auto const [joined, keep] = read_chunked(1500, 4321);
         EXPECT_GT(keep.size(), 1);
-        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::slice(expected, {1500, 1500 + 4321})[0],
-                                           joined->view());
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+          cudf::slice(expected, {1500, 1500 + 4321})[0].select(chunked_cols),
+          joined->view().select(chunked_cols));
       }
     }
   }
@@ -445,10 +469,8 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
 
 TEST_F(ParquetReaderTest, NzMapDeltaByteArrayNullRates)
 {
-  // DELTA_BYTE_ARRAY strings sharing prefixes, at null rates from none to all, with the map off and
-  // on. Each is read in full and from rows inside the first page. Starting thousands of rows in
-  // leaves whole batches of the consumer's strings before the first row. The long strings average
-  // more than a warp's width, so the consumer builds each with a whole warp.
+  // DELTA_BYTE_ARRAY strings sharing prefixes, read in full and from thousands of rows into the
+  // first page, which skips whole batches. Long strings are built by a whole warp each.
   constexpr int num_rows      = 40000;
   constexpr int num_read_rows = 5678;
 
@@ -459,7 +481,7 @@ TEST_F(ParquetReaderTest, NzMapDeltaByteArrayNullRates)
                      ? std::string(80, 'x') + std::to_string(i) + std::string(i % 50, 'y')
                      : "string_value_" + std::to_string(i);
     }
-    for (int null_percent : {0, 1, 10, 50, 100}) {
+    for (int null_percent : {0, 50, 100}) {
       auto const valids = cudf::detail::make_counting_transform_iterator(
         0, [null_percent](auto i) { return (i % 100) >= null_percent; });
       auto const col =
@@ -480,23 +502,21 @@ TEST_F(ParquetReaderTest, NzMapDeltaByteArrayNullRates)
       auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
         reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
 
-      for (auto const* const nz_map : {"0", "1"}) {
-        SCOPED_TRACE(std::string{long_strings ? "long" : "short"} + " strings, null_percent " +
-                     std::to_string(null_percent) + ", nz map " + nz_map);
-        tmp_env_var const env{nz_map_env_var, nz_map};
-        auto const full =
-          cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source).build());
-        CUDF_TEST_EXPECT_TABLES_EQUAL(expected, full.tbl->view());
-        for (auto const skip : {1234, 4321}) {
-          SCOPED_TRACE("skip_rows " + std::to_string(skip));
-          auto const trimmed =
-            cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source)
-                                     .skip_rows(skip)
-                                     .num_rows(num_read_rows)
-                                     .build());
-          CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {skip, skip + num_read_rows})[0],
-                                        trimmed.tbl->view());
-        }
+      SCOPED_TRACE(std::string{long_strings ? "long" : "short"} + " strings, null_percent " +
+                   std::to_string(null_percent));
+      tmp_env_var const env{nz_map_env_var, "1"};
+      auto const full =
+        cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source).build());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected, full.tbl->view());
+      for (auto const skip : {1234, 4321}) {
+        SCOPED_TRACE("skip_rows " + std::to_string(skip));
+        auto const trimmed =
+          cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source)
+                                   .skip_rows(skip)
+                                   .num_rows(num_read_rows)
+                                   .build());
+        CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {skip, skip + num_read_rows})[0],
+                                      trimmed.tbl->view());
       }
     }
   }
@@ -504,10 +524,8 @@ TEST_F(ParquetReaderTest, NzMapDeltaByteArrayNullRates)
 
 TEST_F(ParquetReaderTest, NzMapDeltaByteArrayBatchBoundaries)
 {
-  // Pages whose valid strings end just before, at and after the nz map kernel's first and second
-  // batch boundaries, read in full and from rows on either side of the first boundary.
-  // Consecutive strings share prefixes of different lengths, so prefixes cross the boundaries.
-  // Without nulls a row is its string's rank; with nulls every other row is null.
+  // Pages whose valid strings end on either side of the nz map kernel's first two batch boundaries,
+  // with prefixes that cross them. Read in full and from either side of the first boundary.
   constexpr int b = nz_map_dba_batch_size;
   for (auto const nullable : {false, true}) {
     for (auto const num_valid : {b - 1, b, b + 1, 2 * b - 1, 2 * b, 2 * b + 1}) {

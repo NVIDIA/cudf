@@ -600,22 +600,6 @@ static __device__ void store_string_data(uint8_t* dst,
   if (len > 0) { memcpy(dst + strenc->lengths_red[t >> 5], strenc->str_data[t], len); }
 }
 
-/**
- * @brief In-place conversion from lengths to positions
- *
- * @param[in] vals input values
- * @param[in] numvals number of values
- * @param[in] t thread id
- */
-template <class T>
-inline __device__ void lengths_to_positions(T* vals, uint32_t numvals, unsigned int t)
-{
-  for (uint32_t n = 1; n < numvals; n <<= 1) {
-    __syncthreads();
-    if ((t & n) && (t < numvals)) vals[t] += vals[(t & ~n) | (n - 1)];
-  }
-}
-
 template <int block_size, typename Storage>
 static __device__ void encode_null_mask(orcenc_state_s* s,
                                         bitmask_type const* pushdown_mask,
@@ -786,13 +770,13 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         return bit_value_or(pushdown_mask, column.offset() + row, true) and
                bit_value_or(column.null_mask(), column.offset() + row, true);
       }();
-      s->buf.u32[t] = is_value_valid ? 1u : 0u;
-
-      // TODO: Could use a faster reduction relying on _popc() for the initial phase
-      lengths_to_positions(s->buf.u32, encode_block_size, t);
-      __syncthreads();
+      // `valid_pos` is the 1-based position of this thread's value among the valid values
+      uint32_t valid_pos;
+      uint32_t num_valid;
+      cub::BlockScan<uint32_t, block_size>(temp_storage.scan_u32)
+        .InclusiveSum(is_value_valid ? 1u : 0u, valid_pos, num_valid);
       if (is_value_valid) {
-        int nz_idx = (s->nnz + s->buf.u32[t] - 1) & (maxnumvals - 1);
+        int nz_idx = (s->nnz + valid_pos - 1) & (maxnumvals - 1);
         switch (s->chunk.type_kind) {
           case INT:
           case DATE:
@@ -851,9 +835,9 @@ CUDF_KERNEL void __launch_bounds__(block_size)
               }
               s->vals.u32[nz_idx] = dict_idx;
             } else {
-              string_view value                       = column.element<string_view>(row);
-              s->u.strenc.str_data[s->buf.u32[t] - 1] = value.data();
-              s->lengths.u32[nz_idx]                  = value.size_bytes();
+              string_view value                   = column.element<string_view>(row);
+              s->u.strenc.str_data[valid_pos - 1] = value.data();
+              s->lengths.u32[nz_idx]              = value.size_bytes();
             }
             break;
             // Reusing the lengths array for the scale stream
@@ -872,7 +856,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       __syncthreads();
       if (s->chunk.type_kind == STRING && s->chunk.encoding_kind != DICTIONARY_V2) {
         // Store string data
-        uint32_t nz     = s->buf.u32[511];
+        uint32_t nz     = num_valid;
         uint32_t nz_idx = (s->nnz + t) & 0x3ff;
         uint32_t len    = (t < nz && s->u.strenc.str_data[t]) ? s->lengths.u32[nz_idx] : 0;
         store_string_data(
@@ -881,7 +865,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         __syncthreads();
       } else if (s->chunk.type_kind == BOOLEAN) {
         // bool8 -> 8x bool1
-        uint32_t nz = s->buf.u32[511];
+        uint32_t nz = num_valid;
         uint8_t n   = ((s->nnz + nz) - (s->nnz & ~7) + 7) >> 3;
         if (t < n) {
           uint32_t idx8                              = (s->nnz & ~7) + (t << 3);
@@ -897,7 +881,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         __syncthreads();
       }
       if (!t) {
-        uint32_t nz = s->buf.u32[511];
+        uint32_t nz = num_valid;
         s->nnz += nz;
         s->numvals += nz;
         s->numlengths += (s->chunk.type_kind == TIMESTAMP || s->chunk.type_kind == DECIMAL ||

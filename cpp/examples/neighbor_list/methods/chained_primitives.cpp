@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "methods.hpp"
+#include "common_utils.hpp"
 
 #include <cudf/binaryop.hpp>
 #include <cudf/copying.hpp>
@@ -11,7 +11,6 @@
 
 /**
  * @file chained_primitives.cpp
- * @brief Method A: chained libcudf primitives, one kernel per arithmetic step
  */
 
 namespace {
@@ -117,11 +116,16 @@ result chained_primitives(particle_system const& system,
 
 }  // namespace
 
-result run_chained_primitives(particle_system const& system,
-                              box_params const& params,
-                              shell shell_kind,
-                              cuda::stream_ref stream,
-                              cudf::memory_resources mr)
+/**
+ * @brief Method A: chained libcudf primitives (gather, binary/unary ops, apply_retention_mask,
+ * reduce)
+ */
+template <>
+result run_neighbor_list<method::chained_primitives>(particle_system const& system,
+                                                     box_params const& params,
+                                                     shell shell_kind,
+                                                     cuda::stream_ref stream,
+                                                     cudf::memory_resources mr)
 {
   return dispatch_real(system.particles->get_column(0).type(), [&]<typename T>() {
     return chained_primitives<T>(system, params, shell_kind, stream, mr);

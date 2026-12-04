@@ -4,7 +4,6 @@
  */
 #include "benchmark.hpp"
 #include "common_utils.hpp"
-#include "methods/methods.hpp"
 
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -46,6 +45,17 @@
  */
 
 namespace {
+
+/// Bytes per MiB, for reporting sizes
+constexpr double bytes_per_mib = 1 << 20;
+
+/**
+ * @brief Tolerance on r^2 and energies for the position precision
+ *
+ * @param real Position type, FLOAT32 or FLOAT64
+ * @return Relative tolerance
+ */
+double tolerance(cudf::data_type real) { return real.id() == cudf::type_id::FLOAT32 ? 1e-4 : 1e-9; }
 
 /**
  * @brief Splits a comma-separated list of parquet file paths
@@ -227,10 +237,10 @@ int main(int argc, char const** argv)
       num_candidates * bytes_per_pair / bytes_per_mib);
 
     std::array<std::pair<std::string_view, method_fn>, 4> const methods{{
-      {"A chained primitives", run_chained_primitives},
-      {"B jit ast", run_jit_ast},
-      {"C fused jit", run_fused_jit},
-      {"D handwritten kernel", run_handwritten_kernel},
+      {"A chained primitives", run_neighbor_list<method::chained_primitives>},
+      {"B jit ast", run_neighbor_list<method::jit_ast>},
+      {"C fused jit", run_neighbor_list<method::fused_jit>},
+      {"D handwritten kernel", run_neighbor_list<method::handwritten_kernel>},
     }};
 
     // Run only the selected methods

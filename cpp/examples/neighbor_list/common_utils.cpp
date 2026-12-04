@@ -88,7 +88,18 @@ std::string real_symbol(std::string_view name, cudf::data_type type)
   return std::format("{}_{}", name, type.id() == cudf::type_id::FLOAT32 ? "f32" : "f64");
 }
 
-cudf::transform_udf aot_udf(std::string_view symbol, bool indexed)
+namespace {
+
+/**
+ * @brief Returns a UDF from the ahead-of-time fragments embedded in the executable
+ *
+ * Both fragments are always linked: the UDFs in `udfs` call the helpers in `geometry`.
+ *
+ * @param symbol Name of the UDF
+ * @param indexed Whether the UDF takes the row index as its first argument
+ * @return UDF linked from the `geometry` and `udfs` fragments
+ */
+cudf::transform_udf aot_udf(std::string_view symbol, bool indexed = false)
 {
   static std::array<cudf::lto_fragment, 2> const fragments{
     cudf::lto_fragment{cudf::lto_binary_type::FATBIN,
@@ -98,11 +109,7 @@ cudf::transform_udf aot_udf(std::string_view symbol, bool indexed)
   return {symbol, fragments, cudf::null_aware::NO, indexed};
 }
 
-cudf::lto_fragment geometry_fragment()
-{
-  return {cudf::lto_binary_type::FATBIN,
-          neighbor_list_fragments::get(neighbor_list_fragments::geometry)};
-}
+}  // namespace
 
 std::unique_ptr<cudf::table> load_particles(std::string const& input,
                                             cuda::stream_ref stream,
@@ -387,5 +394,3 @@ void check_results_equal(std::string_view name,
                                        expected_pairs.num_rows()));
   }
 }
-
-double tolerance(cudf::data_type real) { return real.id() == cudf::type_id::FLOAT32 ? 1e-4 : 1e-9; }

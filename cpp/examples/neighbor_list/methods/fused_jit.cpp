@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "methods.hpp"
+#include "common_utils.hpp"
 
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/join/join.hpp>
@@ -10,6 +10,8 @@
 #include <cudf/utilities/span.hpp>
 
 #include <cuda/buffer>
+
+#include <neighbor_list_fragments.hpp>
 
 #include <array>
 #include <format>
@@ -22,6 +24,17 @@
  */
 
 namespace {
+
+/**
+ * @brief Returns the `geometry` fragment alone, for the runtime-compiled UDF that calls its helpers
+ *
+ * @return The `geometry` fragment
+ */
+cudf::lto_fragment geometry_fragment()
+{
+  return {cudf::lto_binary_type::FATBIN,
+          neighbor_list_fragments::get(neighbor_list_fragments::geometry)};
+}
 
 /// Energy partial sums the predicate adds into, picked by pair, so that concurrent atomic adds
 /// rarely hit the same address. One shared total is several times slower.
@@ -94,11 +107,16 @@ extern "C" __device__ cudf::errc nl_lj_within_cutoff_{1}(cudf::size_type home,
 
 }  // namespace
 
-result run_fused_jit(particle_system const& system,
-                     box_params const& params,
-                     shell shell_kind,
-                     cuda::stream_ref stream,
-                     cudf::memory_resources mr)
+/**
+ * @brief Method C: one fused JIT join predicate UDF (`filter_join_indices_jit`) that also sums the
+ * energy
+ */
+template <>
+result run_neighbor_list<method::fused_jit>(particle_system const& system,
+                                            box_params const& params,
+                                            shell shell_kind,
+                                            cuda::stream_ref stream,
+                                            cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   auto const temp_mr    = mr.as_temporary();

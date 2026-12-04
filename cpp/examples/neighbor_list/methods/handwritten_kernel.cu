@@ -2,7 +2,7 @@
  * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
-#include "methods.hpp"
+#include "common_utils.hpp"
 
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
@@ -297,11 +297,15 @@ result handwritten_kernel(particle_system const& system,
 
 }  // namespace
 
-result run_handwritten_kernel(particle_system const& system,
-                              box_params const& params,
-                              shell shell_kind,
-                              cuda::stream_ref stream,
-                              cudf::memory_resources mr)
+/**
+ * @brief Method D: one handwritten CUDA kernel
+ */
+template <>
+result run_neighbor_list<method::handwritten_kernel>(particle_system const& system,
+                                                     box_params const& params,
+                                                     shell shell_kind,
+                                                     cuda::stream_ref stream,
+                                                     cudf::memory_resources mr)
 {
   return dispatch_real(system.particles->get_column(0).type(), [&]<typename T>() {
     return handwritten_kernel<T>(system, params, shell_kind, stream, mr);

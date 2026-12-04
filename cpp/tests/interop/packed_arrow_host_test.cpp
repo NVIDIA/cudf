@@ -55,7 +55,29 @@ template <typename T>
 using lcw     = cudf::test::lists_column_wrapper<T>;
 using structs = cudf::test::structs_column_wrapper;
 
-/// Column names for `cudf::to_arrow_schema`, matching the nesting of `col`.
+/**
+ * @brief A dictionary column of `num_rows` rows with the given children.
+ */
+cudf::column_view make_dictionary(cudf::size_type num_rows,
+                                  std::vector<cudf::column_view> const& children)
+{
+  return cudf::column_view{
+    cudf::data_type{cudf::type_id::DICTIONARY32}, num_rows, nullptr, nullptr, 0, 0, children};
+}
+
+/**
+ * @brief A lists column of `num_rows` rows with the given offsets and child.
+ */
+cudf::column_view make_list(cudf::size_type num_rows,
+                            std::vector<cudf::column_view> const& children)
+{
+  return cudf::column_view{
+    cudf::data_type{cudf::type_id::LIST}, num_rows, nullptr, nullptr, 0, 0, children};
+}
+
+/**
+ * @brief Column names for `cudf::to_arrow_schema`, matching the nesting of `col`.
+ */
 cudf::column_metadata make_metadata(cudf::column_view const& col, std::string name)
 {
   auto meta = cudf::column_metadata{std::move(name)};
@@ -80,7 +102,9 @@ cudf::column_metadata make_metadata(cudf::column_view const& col, std::string na
   return meta;
 }
 
-/// Column names for `cudf::to_arrow_schema` of `table`.
+/**
+ * @brief Column names for `cudf::to_arrow_schema` of `table`.
+ */
 std::vector<cudf::column_metadata> make_columns_metadata(cudf::table_view const& table)
 {
   std::vector<cudf::column_metadata> meta;
@@ -90,7 +114,9 @@ std::vector<cudf::column_metadata> make_columns_metadata(cudf::table_view const&
   return meta;
 }
 
-/// A view of `array` interpreted with `schema`, released on destruction.
+/**
+ * @brief A view of `array` interpreted with `schema`, released on destruction.
+ */
 struct array_view {
   ArrowArrayView view{};
   array_view(ArrowSchema const* schema, ArrowArray const* array)
@@ -174,7 +200,9 @@ void compare_rows(
   }
 }
 
-/// Recursively compare the formats, names and flags of two schemas.
+/**
+ * @brief Recursively compare the formats, names and flags of two schemas.
+ */
 void expect_same_schema(ArrowSchema const* expected, ArrowSchema const* actual)
 {
   ASSERT_EQ(std::string(expected->format), std::string(actual->format));
@@ -191,23 +219,31 @@ void expect_same_schema(ArrowSchema const* expected, ArrowSchema const* actual)
   }
 }
 
-/// The metadata and payload of a packed table, with the payload copied to host memory.
+/**
+ * @brief The metadata and payload of a packed table, with the payload copied to host memory.
+ */
 struct host_packed {
   std::vector<uint8_t> metadata;
   std::vector<uint8_t> data;
 };
 
-/// A function that packs a table and copies the result to host memory.
+/**
+ * @brief A function that packs a table and copies the result to host memory.
+ */
 using packer = host_packed (*)(cudf::table_view const&);
 
-/// Copy `bytes` bytes of device memory at `ptr` to host memory.
+/**
+ * @brief Copy `bytes` bytes of device memory at `ptr` to host memory.
+ */
 std::vector<uint8_t> copy_to_host(void const* ptr, std::size_t bytes, cuda::stream_ref stream)
 {
   return cudf::detail::make_std_vector(
     cudf::device_span<uint8_t const>{static_cast<uint8_t const*>(ptr), bytes}, stream);
 }
 
-/// Pack `table` with `cudf::pack` and copy the payload to host memory.
+/**
+ * @brief Pack `table` with `cudf::pack` and copy the payload to host memory.
+ */
 host_packed pack_to_host(cudf::table_view const& table)
 {
   auto const stream = cudf::test::get_default_stream();
@@ -216,7 +252,9 @@ host_packed pack_to_host(cudf::table_view const& table)
           copy_to_host(packed.gpu_data->data(), packed.gpu_data->size(), stream)};
 }
 
-/// Pack `table` with `pack_into` and the given codec, and copy the payload to host memory.
+/**
+ * @brief Pack `table` with `pack_into` and the given codec, and copy the payload to host memory.
+ */
 host_packed pack_into_host(cudf::table_view const& table,
                            cudf::experimental::pack_compression compression)
 {
@@ -229,13 +267,17 @@ host_packed pack_into_host(cudf::table_view const& table,
   return {std::move(result.metadata), copy_to_host(buffer.data(), result.payload_bytes, stream)};
 }
 
-/// Pack `table` with `pack_into`, uncompressed, and copy the payload to host memory.
+/**
+ * @brief Pack `table` with `pack_into`, uncompressed, and copy the payload to host memory.
+ */
 host_packed pack_into_host_uncompressed(cudf::table_view const& table)
 {
   return pack_into_host(table, cudf::experimental::pack_compression::none);
 }
 
-/// Pack `table` with `chunked_pack` and copy the payload to host memory, chunk by chunk.
+/**
+ * @brief Pack `table` with `chunked_pack` and copy the payload to host memory, chunk by chunk.
+ */
 host_packed chunked_pack_to_host(cudf::table_view const& table)
 {
   auto const stream = cudf::test::get_default_stream();
@@ -252,10 +294,14 @@ host_packed chunked_pack_to_host(cudf::table_view const& table)
   return out;
 }
 
-/// Tests of `unpack_to_arrow_host` and `unpack_to_arrow_schema`.
+/**
+ * @brief Tests of `unpack_to_arrow_host` and `unpack_to_arrow_schema`.
+ */
 struct PackedArrowHostTest : public cudf::test::BaseFixture {
-  /// Check that `unpack_to_arrow_host` on the output of `pack_with` matches
-  /// `cudf::to_arrow_host`.
+  /**
+   * @brief Check that `unpack_to_arrow_host` on the output of `pack_with` matches
+   * `cudf::to_arrow_host`.
+   */
   void expect_unpack_matches_to_arrow_host(cudf::table_view const& table,
                                            packer pack_with = pack_to_host)
   {
@@ -298,7 +344,9 @@ struct PackedArrowHostTest : public cudf::test::BaseFixture {
   }
 };
 
-/// A table with a column of every fixed-width type, some with nulls.
+/**
+ * @brief A table with a column of every fixed-width type, some with nulls.
+ */
 std::unique_ptr<cudf::table> make_fixed_width_table()
 {
   std::vector<std::unique_ptr<cudf::column>> cols;
@@ -356,7 +404,9 @@ std::unique_ptr<cudf::table> make_fixed_width_table()
   return std::make_unique<cudf::table>(std::move(cols));
 }
 
-/// A table of strings, lists, a struct and dictionaries, some with nulls.
+/**
+ * @brief A table of strings, lists, a struct and dictionaries, some with nulls.
+ */
 std::unique_ptr<cudf::table> make_nested_table()
 {
   std::vector<std::unique_ptr<cudf::column>> cols;
@@ -516,7 +566,9 @@ TEST_F(PackedArrowHostTest, SchemaMetadataErrors)
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_schema(short_metadata, meta), cudf::logic_error);
 }
 
-/// Pack the metadata of the views made by `make_views` from the unpacked columns of `table`.
+/**
+ * @brief Pack the metadata of the views made by `make_views` from the unpacked columns of `table`.
+ */
 template <typename MakeViews>
 host_packed repack_metadata(cudf::table_view const& table, MakeViews make_views)
 {
@@ -530,7 +582,9 @@ host_packed repack_metadata(cudf::table_view const& table, MakeViews make_views)
           copy_to_host(packed.gpu_data->data(), packed.gpu_data->size(), stream)};
 }
 
-/// Expect both `unpack_to_arrow_host` and `unpack_to_arrow_schema` to reject `packed`.
+/**
+ * @brief Expect both `unpack_to_arrow_host` and `unpack_to_arrow_schema` to reject `packed`.
+ */
 void expect_malformed(host_packed const& packed)
 {
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
@@ -555,24 +609,9 @@ TEST_F(PackedArrowHostTest, DictionaryWithOneChild)
 {
   auto const ints   = fwcw<int32_t>({0, 1, 0});
   auto const packed = repack_metadata(cudf::table_view{{ints}}, [](cudf::table_view const& t) {
-    return std::vector<cudf::column_view>{
-      cudf::column_view{cudf::data_type{cudf::type_id::DICTIONARY32},
-                        t.num_rows(),
-                        nullptr,
-                        nullptr,
-                        0,
-                        0,
-                        {t.column(0)}}};
+    return std::vector<cudf::column_view>{make_dictionary(t.num_rows(), {t.column(0)})};
   });
   expect_malformed(packed);
-}
-
-/// A dictionary column of `num_rows` rows with the given children.
-cudf::column_view make_dictionary(cudf::size_type num_rows,
-                                  std::vector<cudf::column_view> const& children)
-{
-  return cudf::column_view{
-    cudf::data_type{cudf::type_id::DICTIONARY32}, num_rows, nullptr, nullptr, 0, 0, children};
 }
 
 TEST_F(PackedArrowHostTest, DictionaryWithNonIndexIndices)
@@ -595,6 +634,40 @@ TEST_F(PackedArrowHostTest, DictionaryWithTooFewIndices)
     }));
 }
 
+TEST_F(PackedArrowHostTest, DictionaryIndexOutsideKeys)
+{
+  auto const indices = fwcw<int32_t>({0, 3, 1});
+  auto const keys    = strcw({"a", "b", "c"});
+  auto const packed =
+    repack_metadata(cudf::table_view{{indices, keys}}, [](cudf::table_view const& t) {
+      return std::vector<cudf::column_view>{make_dictionary(3, {t.column(0), t.column(1)})};
+    });
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
+               std::invalid_argument);
+}
+
+TEST_F(PackedArrowHostTest, DictionaryNullIndexOutsideKeys)
+{
+  // The index of a null row is not checked. As in a cudf dictionary, the null mask belongs to the
+  // dictionary and the indices have none.
+  auto const indices = fwcw<int32_t>({0, 3, 1}, {1, 0, 1});
+  auto const keys    = strcw({"a", "b", "c"});
+  auto const packed =
+    repack_metadata(cudf::table_view{{indices, keys}}, [](cudf::table_view const& t) {
+      auto const idx = t.column(0);
+      return std::vector<cudf::column_view>{cudf::column_view{
+        cudf::data_type{cudf::type_id::DICTIONARY32},
+        3,
+        nullptr,
+        idx.null_mask(),
+        1,
+        0,
+        {cudf::column_view{idx.type(), idx.size(), idx.head(), nullptr, 0}, t.column(1)}}};
+    });
+  EXPECT_NO_THROW(std::ignore =
+                    cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data));
+}
+
 TEST_F(PackedArrowHostTest, StringsWithInt16Offsets)
 {
   // Both columns of the packed table have three rows
@@ -614,13 +687,7 @@ TEST_F(PackedArrowHostTest, ListWithInt64Offsets)
   auto const child   = fwcw<int32_t>({10, 20, 30});
   expect_malformed(
     repack_metadata(cudf::table_view{{offsets, child}}, [](cudf::table_view const& t) {
-      return std::vector<cudf::column_view>{cudf::column_view{cudf::data_type{cudf::type_id::LIST},
-                                                              2,
-                                                              nullptr,
-                                                              nullptr,
-                                                              0,
-                                                              0,
-                                                              {t.column(0), t.column(1)}}};
+      return std::vector<cudf::column_view>{make_list(2, {t.column(0), t.column(1)})};
     }));
 }
 
@@ -630,13 +697,7 @@ TEST_F(PackedArrowHostTest, ListOffsetPastChild)
   auto const child   = fwcw<int32_t>({1, 2, 3});
   auto const packed =
     repack_metadata(cudf::table_view{{offsets, child}}, [](cudf::table_view const& t) {
-      return std::vector<cudf::column_view>{cudf::column_view{cudf::data_type{cudf::type_id::LIST},
-                                                              2,
-                                                              nullptr,
-                                                              nullptr,
-                                                              0,
-                                                              0,
-                                                              {t.column(0), t.column(1)}}};
+      return std::vector<cudf::column_view>{make_list(2, {t.column(0), t.column(1)})};
     });
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
                std::invalid_argument);
@@ -668,13 +729,7 @@ TEST_F(PackedArrowHostTest, ListWithDecreasingOffsets)
   auto const child   = fwcw<int32_t>({1, 2, 3});
   auto const packed =
     repack_metadata(cudf::table_view{{offsets, child}}, [](cudf::table_view const& t) {
-      return std::vector<cudf::column_view>{cudf::column_view{cudf::data_type{cudf::type_id::LIST},
-                                                              2,
-                                                              nullptr,
-                                                              nullptr,
-                                                              0,
-                                                              0,
-                                                              {t.column(0), t.column(1)}}};
+      return std::vector<cudf::column_view>{make_list(2, {t.column(0), t.column(1)})};
     });
   EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
                std::invalid_argument);

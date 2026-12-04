@@ -13,8 +13,10 @@
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/cmath>
 #include <cuda/std/concepts>
@@ -81,10 +83,10 @@ void check_counts(metadata_column const& col)
 /**
  * @brief Check that the children of `col` match its type.
  *
- * A strings column has no children or an INT32 or INT64 offsets child. A dictionary column has
- * no children, or an indices child of an index type with as many rows as `col`, and a keys child.
- * A lists column has no children or an INT32 offsets child. The children of a structs column have
- * as many rows as `col`.
+ * A strings column with rows has one child, and its offsets child, if any, is INT32 or INT64.
+ * A dictionary column has no children, or an indices child of an index type with as many rows as
+ * `col`, and a keys child. A lists column has no children or an INT32 offsets child. The children
+ * of a structs column have as many rows as `col`.
  *
  * @throw std::invalid_argument if the children of `col` do not match its type
  *
@@ -94,6 +96,9 @@ void check_children(metadata_column const& col)
 {
   switch (col.type().id()) {
     case type_id::STRING:
+      CUDF_EXPECTS(col.num_rows() == 0 || col.num_children() == 1,
+                   "Packed metadata is malformed",
+                   std::invalid_argument);
       if (col.num_children() > 0) {
         auto const offsets_type = col.child(strings_column_view::offsets_column_index).type().id();
         CUDF_EXPECTS(offsets_type == type_id::INT32 || offsets_type == type_id::INT64,
@@ -129,6 +134,47 @@ void check_children(metadata_column const& col)
     default: break;
   }
 }
+
+/**
+ * @brief Check that the non-null dictionary indices of an Arrow array are in `[0, num_keys)`.
+ */
+struct check_dictionary_indices_fn {
+  /**
+   * @brief Check the indices of `out`, of type `T`.
+   *
+   * @throw std::invalid_argument if a non-null index is outside of the keys
+   *
+   * @param out The dictionary array, with its indices and validity
+   * @param nulls The number of nulls of `out`
+   * @param num_keys The number of keys
+   */
+  template <cudf::concepts::index_type T>
+  void operator()(ArrowArray* out, size_type nulls, size_type num_keys) const
+  {
+    if (out->length == 0) { return; }
+    auto const* indices =
+      reinterpret_cast<T const*>(ArrowArrayBuffer(out, fixed_width_data_buffer_idx)->data);
+    auto const* valid = nulls > 0 ? ArrowArrayValidityBitmap(out)->buffer.data : nullptr;
+    CUDF_EXPECTS(std::ranges::all_of(std::views::iota(int64_t{0}, out->length),
+                                     [&](int64_t i) {
+                                       return (valid != nullptr && !ArrowBitGet(valid, i)) ||
+                                              (std::cmp_greater_equal(indices[i], 0) &&
+                                               std::cmp_less(indices[i], num_keys));
+                                     }),
+                 "Packed data has a dictionary index outside of the keys",
+                 std::invalid_argument);
+  }
+
+  /**
+   * @brief Reject indices of a type that is not an index type, which `check_children` prevents.
+   */
+  template <typename T>
+  void operator()(ArrowArray*, size_type, size_type) const
+    requires(!cudf::concepts::index_type<T>)
+  {
+    CUDF_FAIL("Dictionary indices must have an index type");
+  }
+};
 
 /**
  * @brief The regions of a packed table in host memory, by column path and kind.
@@ -328,7 +374,9 @@ class packed_to_arrow {
     return values.back();
   }
 
-  /// Convert the fixed-width column at `path`.
+  /**
+   * @brief Convert the fixed-width column at `path`.
+   */
   void fixed_width(data_type type,
                    std::vector<size_type> const& path,
                    size_type rows,
@@ -343,7 +391,9 @@ class packed_to_arrow {
       ArrowArrayBuffer(out, fixed_width_data_buffer_idx), path, pack_region_kind::data, bytes);
   }
 
-  /// Convert the boolean column at `path`, one bit per value.
+  /**
+   * @brief Convert the boolean column at `path`, one bit per value.
+   */
   void bools(std::vector<size_type> const& path,
              size_type rows,
              size_type nulls,
@@ -363,7 +413,9 @@ class packed_to_arrow {
     });
   }
 
-  /// Convert the strings column at `path` to a string or large string array.
+  /**
+   * @brief Convert the strings column at `path` to a string or large string array.
+   */
   void strings(metadata_column const& col,
                std::vector<size_type> const& path,
                size_type rows,
@@ -374,8 +426,6 @@ class packed_to_arrow {
       col.num_children() > 0 &&
       col.child(strings_column_view::offsets_column_index).type().id() == type_id::INT64;
     init(out, large ? NANOARROW_TYPE_LARGE_STRING : NANOARROW_TYPE_STRING, rows, nulls);
-    CUDF_EXPECTS(
-      rows == 0 || col.num_children() == 1, "Packed metadata is malformed", std::invalid_argument);
     validity(path, rows, nulls, out);
     auto const chars_size = large ? offsets<int64_t>(path, rows, out)
                                   : static_cast<int64_t>(offsets<int32_t>(path, rows, out));
@@ -385,7 +435,9 @@ class packed_to_arrow {
             static_cast<std::size_t>(chars_size));
   }
 
-  /// Convert the lists column at `path` and its child.
+  /**
+   * @brief Convert the lists column at `path` and its child.
+   */
   void lists(metadata_column const& col,
              std::vector<size_type> const& path,
              size_type rows,
@@ -403,7 +455,9 @@ class packed_to_arrow {
     convert_child(col, lists_column_view::child_column_index, path, empty, out->children[0]);
   }
 
-  /// Convert the structs column at `path` and its children.
+  /**
+   * @brief Convert the structs column at `path` and its children.
+   */
   void structs(metadata_column const& col,
                std::vector<size_type> const& path,
                size_type rows,
@@ -419,7 +473,9 @@ class packed_to_arrow {
     });
   }
 
-  /// Convert the dictionary column at `path`, with the keys as its dictionary.
+  /**
+   * @brief Convert the dictionary column at `path`, with the keys as its dictionary.
+   */
   void dictionary(metadata_column const& col,
                   std::vector<size_type> const& path,
                   size_type rows,
@@ -442,11 +498,15 @@ class packed_to_arrow {
       init(out->dictionary, NANOARROW_TYPE_INT64, 0, 0);
       return;
     }
+    type_dispatcher(
+      indices_type, check_dictionary_indices_fn{}, out, nulls, col.child(1).num_rows());
     // Like `cudf::to_arrow_host`, an empty column has no keys
     convert_child(col, 1, path, rows == 0, out->dictionary);
   }
 
-  /// Convert child `i` of the column `col` at `path`.
+  /**
+   * @brief Convert child `i` of the column `col` at `path`.
+   */
   void convert_child(metadata_column const& col,
                      size_type i,
                      std::vector<size_type> const& path,

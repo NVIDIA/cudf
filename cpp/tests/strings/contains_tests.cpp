@@ -366,6 +366,11 @@ TEST_F(StringsContainsTests, Errors)
 {
   EXPECT_THROW(cudf::strings::regex_program::create("(3?)+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?:3?)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(3|)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:|3)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(^a?)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:\\ba?)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(a|$)*"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("3?+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("{3}a"), cudf::logic_error);
 
@@ -1385,12 +1390,12 @@ TEST_F(StringsContainsTests, AlternationNullableBranch)
   auto prog = cudf::strings::regex_program::create("a(bc|de|fg|)h");
   {
     auto results = cudf::strings::contains_re(sv, *prog);
-    cudf::test::fixed_width_column_wrapper<bool> expected({1, 1, 1, 1, 0, 0, 0, 0, 1, 1});
+    cudf::test::fixed_width_column_wrapper<bool> expected({1, 1, 1, 1, 0, 0, 0, 0, 0, 1});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
   {
     auto results = cudf::strings::count_re(sv, *prog);
-    cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 0, 0, 0, 0, 1, 1});
+    cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 0, 0, 0, 0, 0, 1});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
 }

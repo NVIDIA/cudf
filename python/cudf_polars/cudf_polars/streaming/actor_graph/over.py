@@ -385,77 +385,79 @@ async def _allgather_and_broadcast(
     reduction_ir = plan.reduction_ir
     agg_select_ir = plan.agg_select_ir
 
-    buffer = ChunkStore(context)
-    partial_aggs: list[TableChunk] = []
+    with ChunkStore(context) as buffer:
+        partial_aggs: list[TableChunk] = []
 
-    while (msg := await ch_in.recv(context)) is not None:
-        chunk = TableChunk.from_message(msg, br=context.br())
-        chunk, extra = await make_table_chunks_available_or_wait(
-            context,
-            chunk,
-            reserve_extra=chunk.data_alloc_size(),
-            net_memory_delta=0,
-        )
-        with opaque_memory_usage(extra):
-            partial = await ir_context.to_thread(
-                _evaluate_chunk_sync,
+        while (msg := await ch_in.recv(context)) is not None:
+            chunk = TableChunk.from_message(msg, br=context.br())
+            chunk, extra = await make_table_chunks_available_or_wait(
+                context,
                 chunk,
-                piecewise_ir,
-                ir_context,
-                context.br(),
+                reserve_extra=chunk.data_alloc_size(),
+                net_memory_delta=0,
             )
-        partial_aggs.append(partial)
-        buffer.insert(Message(msg.sequence_number, chunk))
+            with opaque_memory_usage(extra):
+                partial = await ir_context.to_thread(
+                    _evaluate_chunk_sync,
+                    chunk,
+                    piecewise_ir,
+                    ir_context,
+                    context.br(),
+                )
+            partial_aggs.append(partial)
+            buffer.insert(Message(msg.sequence_number, chunk))
 
-    if partial_aggs:
-        local_agg = await evaluate_batch(
-            partial_aggs, context, reduction_ir, ir_context=ir_context
+        if partial_aggs:
+            local_agg = await evaluate_batch(
+                partial_aggs, context, reduction_ir, ir_context=ir_context
+            )
+        else:
+            local_agg = empty_table_chunk(
+                reduction_ir, context, ir_context.get_cuda_stream()
+            )
+
+        # AllGather the locally-reduced partials (pre post-aggregation) so a
+        # single global reduction combines them; the post-aggregation step
+        # runs once after.
+        if comm.nranks > 1 and not metadata_in.duplicated:
+            global_agg = await allgather_and_reduce(
+                context, comm, collective_id, local_agg, reduction_ir, ir_context
+            )
+        else:
+            global_agg = local_agg
+
+        global_agg = await evaluate_chunk(
+            context, global_agg, agg_select_ir, ir_context=ir_context
         )
-    else:
-        local_agg = empty_table_chunk(
-            reduction_ir, context, ir_context.get_cuda_stream()
+        global_agg_df = chunk_to_frame(global_agg, agg_select_ir)
+        global_agg_per_row_size = global_agg.data_alloc_size() // max(
+            1, global_agg_df.num_rows
         )
 
-    # AllGather the locally-reduced partials (pre post-aggregation) so a
-    # single global reduction combines them; the post-aggregation step
-    # runs once after.
-    if comm.nranks > 1 and not metadata_in.duplicated:
-        global_agg = await allgather_and_reduce(
-            context, comm, collective_id, local_agg, reduction_ir, ir_context
+        metadata_out = ChannelMetadata(
+            local_count=metadata_in.local_count,
+            partitioning=maybe_remap_partitioning(
+                ir, metadata_in.partitioning, context=context
+            ),
+            duplicated=metadata_in.duplicated,
         )
-    else:
-        global_agg = local_agg
+        await send_metadata(ch_out, context, metadata_out)
 
-    global_agg = await evaluate_chunk(
-        context, global_agg, agg_select_ir, ir_context=ir_context
-    )
-    global_agg_df = chunk_to_frame(global_agg, agg_select_ir)
-    global_agg_per_row_size = global_agg.data_alloc_size() // max(
-        1, global_agg_df.num_rows
-    )
+        for msg in buffer:
+            result = await _evaluate_broadcast_chunk(
+                context,
+                TableChunk.from_message(msg, br=context.br()),
+                ir,
+                global_agg_df,
+                plan.key_names,
+                ir_context,
+                global_agg_per_row_size,
+            )
+            await send_chunk(
+                context, ch_out, result, msg.sequence_number, tracer=tracer
+            )
 
-    metadata_out = ChannelMetadata(
-        local_count=metadata_in.local_count,
-        partitioning=maybe_remap_partitioning(
-            ir, metadata_in.partitioning, context=context
-        ),
-        duplicated=metadata_in.duplicated,
-    )
-    await send_metadata(ch_out, context, metadata_out)
-
-    for msg in buffer:
-        result = await _evaluate_broadcast_chunk(
-            context,
-            TableChunk.from_message(msg, br=context.br()),
-            ir,
-            global_agg_df,
-            plan.key_names,
-            ir_context,
-            global_agg_per_row_size,
-        )
-        await send_chunk(context, ch_out, result, msg.sequence_number, tracer=tracer)
-
-    await ch_out.drain(context)
+        await ch_out.drain(context)
 
 
 async def _choose_modulus(

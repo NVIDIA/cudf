@@ -570,56 +570,56 @@ async def sort_actor(
             context, comm, ch_in, metadata_in, executor, collective_ids
         )
 
-        chunk_store = ChunkStore(context)
-        _, local_candidates_list = await gather_in_task_group(
-            replay_buffered_channel(
+        with ChunkStore(context) as chunk_store:
+            _, local_candidates_list = await gather_in_task_group(
+                replay_buffered_channel(
+                    context,
+                    ch_sample_replay,
+                    ch_in,
+                    sampled_chunks,
+                    metadata_in,
+                ),
+                _receive_and_buffer_chunks(
+                    context,
+                    ch_sample_replay,
+                    chunk_store,
+                    ir,
+                    by,
+                    num_partitions,
+                    comm,
+                    ir_context,
+                ),
+            )
+
+            need_allgather = comm.nranks > 1 and not metadata_in.duplicated
+            sort_boundaries_df = await compute_sort_boundaries(
                 context,
-                ch_sample_replay,
-                ch_in,
-                sampled_chunks,
-                metadata_in,
-            ),
-            _receive_and_buffer_chunks(
-                context,
-                ch_sample_replay,
-                chunk_store,
+                comm,
+                ir_context,
+                local_candidates_list,
                 ir,
                 by,
                 num_partitions,
-                comm,
-                ir_context,
-            ),
-        )
+                collective_ids.pop() if need_allgather else None,
+            )
 
-        need_allgather = comm.nranks > 1 and not metadata_in.duplicated
-        sort_boundaries_df = await compute_sort_boundaries(
-            context,
-            comm,
-            ir_context,
-            local_candidates_list,
-            ir,
-            by,
-            num_partitions,
-            collective_ids.pop() if need_allgather else None,
-        )
-
-        await gather_in_task_group(
-            _forward_from_chunk_store(context, ch_chunk_store, chunk_store),
-            _global_sort(
-                context,
-                comm,
-                ir,
-                ir_context,
-                ch_out,
-                ch_chunk_store,
-                metadata_in,
-                by,
-                num_partitions,
-                sort_boundaries_df,
-                collective_ids,
-                tracer=tracer,
-            ),
-        )
+            await gather_in_task_group(
+                _forward_from_chunk_store(context, ch_chunk_store, chunk_store),
+                _global_sort(
+                    context,
+                    comm,
+                    ir,
+                    ir_context,
+                    ch_out,
+                    ch_chunk_store,
+                    metadata_in,
+                    by,
+                    num_partitions,
+                    sort_boundaries_df,
+                    collective_ids,
+                    tracer=tracer,
+                ),
+            )
 
 
 @generate_ir_sub_network.register(Sort)

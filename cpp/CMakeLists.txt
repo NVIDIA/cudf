@@ -1570,13 +1570,9 @@ if(CUDF_BUILD_TESTUTIL)
               "${target} requires ${framework} to be a static library (got ${framework_type})"
           )
         endif()
+        target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${framework}>")
       endforeach()
-      string(JOIN "," framework_archives ${ARGN})
-      target_link_libraries(
-        ${target}
-        PUBLIC "$<COMPILE_ONLY:${ARGN}>"
-        PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${framework_archives}>"
-      )
+      target_link_libraries(${target} PUBLIC "$<COMPILE_ONLY:${ARGN}>")
       # Catch missing framework symbols when linking the helper, before running its executables.
       target_link_options(${target} PRIVATE "LINKER:-z,defs")
     else()

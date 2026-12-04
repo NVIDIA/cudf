@@ -1819,7 +1819,7 @@ TYPED_TEST(MixedLeftSemiJoinTest, MixedLeftSemiJoinGatherMapLarge)
   for (auto [data, valids] : rights) {
     right_wrappers.emplace_back(
       cudf::test::fixed_width_column_wrapper<T1>(data.begin(), data.end(), valids.begin()));
-    right_columns.emplace_back(left_wrappers.back());
+    right_columns.emplace_back(right_wrappers.back());
   };
 
   // Left and right table views.

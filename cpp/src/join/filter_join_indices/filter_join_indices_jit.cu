@@ -391,7 +391,6 @@ evaluate_join_filter(kernel const& kernel,
       left, left_indices, right_indices, predicate_results, join_kind::LEFT_JOIN, stream, mr),
     left.num_rows(),
     right.num_rows(),
-    std::nullopt,
     stream,
     mr.get_temporary_mr());
 }

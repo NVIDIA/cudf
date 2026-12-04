@@ -710,6 +710,8 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_ro
 {
   std::vector<bitmask_type const*> masks;
   std::vector<size_type> begin_bits;
+  masks.reserve(input.num_columns());
+  begin_bits.reserve(input.num_columns());
   // The unsliced fields of a struct can have nulls even when the table has no rows
   if (input.num_rows() > 0) {
     for (auto const& col : input) {

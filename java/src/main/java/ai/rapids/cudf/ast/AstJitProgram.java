@@ -18,7 +18,8 @@ import java.util.Objects;
  * A reusable AST JIT program specialized to an input schema.
  * Construction lowers the expressions and retrieves their JIT kernel. Subsequent calls reuse that
  * kernel with tables whose referenced columns have compatible types and nullability.
- * Callers must ensure that {@link #close()} does not overlap with {@link #computeTable(Table)}.
+ * Callers must ensure that {@link #close()} does not overlap with {@link #computeTable(Table)}
+ * or {@link #computeTable(ColumnView[])}.
  */
 public final class AstJitProgram implements AutoCloseable {
   static {

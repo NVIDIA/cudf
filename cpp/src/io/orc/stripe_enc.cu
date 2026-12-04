@@ -60,8 +60,6 @@ struct intrle_enc_state_s {
 };
 
 struct strdata_enc_state_s {
-  uint32_t char_count;
-  uint32_t lengths_red[(512 / 32)];
   char const* str_data[512];
 };
 
@@ -566,38 +564,21 @@ static __device__ uint32_t IntegerRLE(
  * @param[in] strenc string encoder state
  * @param[in] len(t) string length (per thread)
  * @param[in] t thread id
+ * @param[in] scan_storage shared memory storage to perform block scan
+ *
+ * @return total number of bytes stored by the block
  */
-static __device__ void store_string_data(uint8_t* dst,
-                                         strdata_enc_state_s* strenc,
-                                         uint32_t len,
-                                         int t)
+template <int block_size, typename Storage>
+static __device__ uint32_t store_string_data(
+  uint8_t* dst, strdata_enc_state_s* strenc, uint32_t len, int t, Storage& scan_storage)
 {
-  // Start with summing up all the lengths
-  uint32_t pos = len;
-  uint32_t wt  = t & 0x1f;
-  for (uint32_t n = 1; n < 32; n <<= 1) {
-    uint32_t tmp = shuffle(pos, (wt & ~n) | (n - 1));
-    pos += (wt & n) ? tmp : 0;
-  }
-  if (wt == 0x1f) { strenc->lengths_red[t >> 5] = pos; }
-  dst += pos - len;
-  __syncthreads();
-  if (t < 32) {
-    uint32_t wlen = (wt < 16) ? strenc->lengths_red[wt] : 0;
-    uint32_t wpos = wlen;
-    for (uint32_t n = 1; n < 16; n <<= 1) {
-      uint32_t tmp = shuffle(wpos, (wt & ~n) | (n - 1));
-      wpos += (wt & n) ? tmp : 0;
-    }
-    if (wt < 16) { strenc->lengths_red[wt] = wpos - wlen; }
-    if (wt == 0xf) {
-      strenc->char_count = wpos;  // Update stream position
-    }
-  }
-  __syncthreads();
+  uint32_t pos;
+  uint32_t char_count;
+  cub::BlockScan<uint32_t, block_size>(scan_storage).ExclusiveSum(len, pos, char_count);
   // TBD: Might be more efficient to loop over 4 strings and copy 8 consecutive character at a time
   // rather than have each thread to a memcpy
-  if (len > 0) { memcpy(dst + strenc->lengths_red[t >> 5], strenc->str_data[t], len); }
+  if (len > 0) { memcpy(dst + pos, strenc->str_data[t], len); }
+  return char_count;
 }
 
 template <int block_size, typename Storage>
@@ -859,9 +840,13 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         uint32_t nz     = num_valid;
         uint32_t nz_idx = (s->nnz + t) & 0x3ff;
         uint32_t len    = (t < nz && s->u.strenc.str_data[t]) ? s->lengths.u32[nz_idx] : 0;
-        store_string_data(
-          s->stream.data_ptrs[CI_DATA] + s->strm_pos[CI_DATA], &s->u.strenc, len, t);
-        if (!t) { s->strm_pos[CI_DATA] += s->u.strenc.char_count; }
+        auto const char_count = store_string_data<block_size>(s->stream.data_ptrs[CI_DATA] +
+                                                                s->strm_pos[CI_DATA],
+                                                              &s->u.strenc,
+                                                              len,
+                                                              t,
+                                                              temp_storage.scan_u32);
+        if (!t) { s->strm_pos[CI_DATA] += char_count; }
         __syncthreads();
       } else if (s->chunk.type_kind == BOOLEAN) {
         // bool8 -> 8x bool1
@@ -1009,7 +994,10 @@ CUDF_KERNEL void __launch_bounds__(block_size)
                                     device_2dspan<encoder_chunk_streams> streams)
 {
   __shared__ __align__(16) orcenc_state_s state_g;
-  __shared__ typename cub::BlockReduce<uint32_t, block_size>::TempStorage temp_storage;
+  __shared__ union {
+    typename cub::BlockReduce<uint32_t, block_size>::TempStorage reduce;
+    typename cub::BlockScan<uint32_t, block_size>::TempStorage scan;
+  } temp_storage;
 
   orcenc_state_s* const s = &state_g;
   uint32_t stripe_id      = blockIdx.x;
@@ -1048,11 +1036,13 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         count           = string_val.size_bytes();
       }
       s->u.strenc.str_data[t] = ptr;
-      store_string_data(s->stream.data_ptrs[CI_DICTIONARY] + s->strm_pos[CI_DICTIONARY],
-                        &s->u.strenc,
-                        (ptr) ? count : 0,
-                        t);
-      if (!t) { s->strm_pos[CI_DICTIONARY] += s->u.strenc.char_count; }
+      auto const char_count = store_string_data<block_size>(
+        s->stream.data_ptrs[CI_DICTIONARY] + s->strm_pos[CI_DICTIONARY],
+        &s->u.strenc,
+        (ptr) ? count : 0,
+        t,
+        temp_storage.scan);
+      if (!t) { s->strm_pos[CI_DICTIONARY] += char_count; }
     } else {
       // Encoding string lengths
       uint32_t count =
@@ -1064,7 +1054,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       __syncthreads();
       if (s->numlengths + numvals > 0) {
         uint32_t n = IntegerRLE<CI_DATA2, uint32_t, false, 0x3ff, block_size>(
-          s, s->lengths.u32, s->cur_row, s->numlengths + numvals, t, temp_storage);
+          s, s->lengths.u32, s->cur_row, s->numlengths + numvals, t, temp_storage.reduce);
         __syncthreads();
         if (!t) {
           s->numlengths += numvals;

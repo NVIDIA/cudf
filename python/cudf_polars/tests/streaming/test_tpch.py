@@ -39,7 +39,7 @@ EXPECTED_WARNINGS: dict[int, str] = {
 # The DuckDB-dialect SQL queries, run with Polars SQL, that do not yet run on the GPU, with the reason. The
 # tests are strict: fixing one fails its test until the entry is removed.
 EXPECTED_SQL_FAILURES: dict[int, str] = {
-    11: "Comparing Decimals whose common scale does not fit in 38 digits, #25395",
+    11: "Comparing Decimals whose common scale does not fit in 38 digits, #25709",
     20: "Comparing Decimals whose common scale does not fit in 38 digits, #25395",
 }
 

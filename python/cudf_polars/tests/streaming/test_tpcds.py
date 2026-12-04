@@ -58,7 +58,7 @@ OPTIONAL_WARNINGS: dict[int, str] = {
 
 DECIMAL_DIVISOR = "`decimal_div` with an integer divisor, #25396"
 DECIMAL_SCALE = (
-    "Comparing Decimals whose common scale does not fit in 38 digits, #25395"
+    "Comparing Decimals whose common scale does not fit in 38 digits, #25709"
 )
 INT_RANGE = "RangeFunction.IntRange is not supported, #25397"
 GROUPED_WINDOW = (
@@ -78,13 +78,13 @@ EXPECTED_SQL_FAILURES: dict[int, str] = {
     36: GROUPED_WINDOW,
     45: "ListFunction.Contains and ListFunction.Length are not supported, #25398",
     47: INT_RANGE,
-    51: "fill_null over(...) of a non-pointwise expression other than cum_sum, #23606",
+    51: "fill_null over(...) of a non-pointwise expression other than cum_sum, #25711",
     54: DECIMAL_DIVISOR,
     57: INT_RANGE,
     58: f"{DECIMAL_DIVISOR}; {DECIMAL_SCALE}",
     66: DECIMAL_DIVISOR,
     70: GROUPED_WINDOW,
-    72: "Adding an integer number of days to a Date is not supported, #25400",
+    72: "dt.offset_by on a Date in a join predicate (SQL `d + INTERVAL`), #25710",
     78: DECIMAL_DIVISOR,
     86: GROUPED_WINDOW,
 }

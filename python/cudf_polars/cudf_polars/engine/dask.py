@@ -1414,10 +1414,13 @@ class DaskEngine(StreamingEngine):
         )
         return dict(sorted(results.values(), key=lambda pair: pair[0]))
 
-    # TODO: adopt polars' Engine.execute(lf, *, optimizations) contract so we can
-    # return our own result type from LazyFrame.execute(engine=...) too (See https://github.com/NVIDIA/cudf/issues/22917).
     @unstable()
-    def execute(self, lf: pl.LazyFrame) -> PersistedQueryResult:  # type: ignore[override]
+    def execute(
+        self,
+        lf: pl.LazyFrame,
+        *,
+        optimizations: pl.QueryOptFlags | None = None,
+    ) -> PersistedQueryResult:
         """
         Execute a :class:`~polars.LazyFrame` and return a distributed result.
 
@@ -1429,6 +1432,9 @@ class DaskEngine(StreamingEngine):
         ----------
         lf
             The lazy query to execute.
+        optimizations
+            Optimization passes to apply before execution. If ``None``, the
+            default optimizations apply.
 
         Returns
         -------
@@ -1442,4 +1448,6 @@ class DaskEngine(StreamingEngine):
         ...     df = result.lazy().filter(pl.col("x") > 0).collect(engine=engine)
         """
         backend = DaskPersistedBackend(self._dask_ctx)
-        return execute_persisted_query(self, lf, backend, self._dask_ctx.rapidsmpf_id)
+        return execute_persisted_query(
+            self, lf, backend, self._dask_ctx.rapidsmpf_id, optimizations
+        )

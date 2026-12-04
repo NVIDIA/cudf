@@ -366,6 +366,11 @@ TEST_F(StringsContainsTests, Errors)
 {
   EXPECT_THROW(cudf::strings::regex_program::create("(3?)+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?:3?)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(3|)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:|3)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(^a?)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:\\ba?)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(a|$)*"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("3?+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("{3}a"), cudf::logic_error);
 
@@ -988,6 +993,41 @@ TEST_F(StringsContainsTests, IgnoreCase)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
+TEST_F(StringsContainsTests, IgnoreCaseClass)
+{
+  // U+03A2 is an unassigned code point between the upper case Greek letters
+  auto input = cudf::test::strings_column_wrapper(
+    {"k", "K", "à", "À", "ÿ", "Ÿ", "Ā", "÷", "σ", "Σ", "x", "\u03a2"});
+  auto view = cudf::strings_column_view(input);
+
+  // single character in a class
+  auto prog    = cudf::strings::regex_program::create("(?i)[k]");
+  auto results = cudf::strings::contains_re(view, *prog);
+  auto expected =
+    cudf::test::fixed_width_column_wrapper<bool>({1, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog    = cudf::strings::regex_program::create("[k]", cudf::strings::regex_flags::IGNORECASE);
+  results = cudf::strings::contains_re(view, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?i)[^k]");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // each character in a range is case-swapped individually:
+  // the opposite case of [à-ÿ] includes Ÿ (U+0178) but not the characters between À and Ÿ
+  prog     = cudf::strings::regex_program::create("(?i)[à-ÿ]");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1, 1, 1, 1, 0, 1, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?i)[α-ω]");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 0, 1, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+}
+
 TEST_F(StringsContainsTests, InlineFlags)
 {
   auto input = cudf::test::strings_column_wrapper(
@@ -1400,12 +1440,12 @@ TEST_F(StringsContainsTests, AlternationNullableBranch)
   auto prog = cudf::strings::regex_program::create("a(bc|de|fg|)h");
   {
     auto results = cudf::strings::contains_re(sv, *prog);
-    cudf::test::fixed_width_column_wrapper<bool> expected({1, 1, 1, 1, 0, 0, 0, 0, 1, 1});
+    cudf::test::fixed_width_column_wrapper<bool> expected({1, 1, 1, 1, 0, 0, 0, 0, 0, 1});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
   {
     auto results = cudf::strings::count_re(sv, *prog);
-    cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 0, 0, 0, 0, 1, 1});
+    cudf::test::fixed_width_column_wrapper<int32_t> expected({1, 1, 1, 1, 0, 0, 0, 0, 0, 1});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
   }
 }

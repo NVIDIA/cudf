@@ -117,7 +117,7 @@ cdef Column _column_from_device_uvector(
         DeviceBuffer.c_from_unique_ptr(
             make_unique[device_buffer](data.get().release()), _stream, mr
         ),
-        DataType(type_id.INT32),
+        DataType(pylibcudf.types.SIZE_TYPE_ID),
         size,
         [],
     )

@@ -32,7 +32,7 @@ With `EXT_NEWLINE`, a carriage-return/line-feed pair (`\r\n`) is treated as a si
 - Empty groups, classes, or quantifiers. That is, `()` and `[]` without an enclosing expression and `{}` without a valid integer.
 - Unqualified quantifiers. That is, a quantifier with no preceding item to match like `*a`, `a⎮?`, `(+)`, `{2}a`, etc.
 
-Repeating a group that can match an empty string, such as `(a⎮)+` or `(a*)*`, is not supported and throws an exception when the regex program is created.
+Repeating a group that can match an empty string with an unbounded quantifier (`*`, `+`, or `{n,}`), such as `(a⎮)+` or `(a*)*`, is not supported and throws an exception when the regex program is created. Bounded repeats such as `(a⎮){2}` or `(a*)?` are supported.
 
 ## Features Supported
 

@@ -6,6 +6,7 @@
 #include <tests/groupby/groupby_test_util.hpp>
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
@@ -21,8 +22,10 @@
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/iterator>
+#include <cuda/std/limits>
 
 #include <algorithm>
+#include <string>
 #include <vector>
 
 using namespace cudf::test::iterators;
@@ -55,7 +58,7 @@ TYPED_TEST(groupby_sum_overflow_test, Basic)
 
     // Create expected struct column with sum and overflow children
     auto sum_col      = cudf::test::fixed_point_column_wrapper<RepType>{{9, 19, 17}, scale};
-    auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>{false, false, false};
+    auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>{0, 0, 0};
     std::vector<std::unique_ptr<cudf::column>> children;
     children.push_back(sum_col.release());
     children.push_back(overflow_col.release());
@@ -71,7 +74,7 @@ TYPED_TEST(groupby_sum_overflow_test, Basic)
     // Create expected struct column with sum and overflow children
     // Sum column type matches input type V
     auto sum_col      = cudf::test::fixed_width_column_wrapper<V>{9, 19, 17};
-    auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>{false, false, false};
+    auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>{0, 0, 0};
     std::vector<std::unique_ptr<cudf::column>> children;
     children.push_back(sum_col.release());
     children.push_back(overflow_col.release());
@@ -120,7 +123,7 @@ TYPED_TEST(groupby_sum_overflow_test, SortPathWithTdigest)
     auto vals =
       cudf::test::fixed_point_column_wrapper<RepType>{{0, 1, 2, 3, 4, 5, 6, 7, 8, 9}, scale};
     auto sum_col      = cudf::test::fixed_point_column_wrapper<RepType>{{9, 19, 17}, scale};
-    auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>{false, false, false};
+    auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>{0, 0, 0};
     std::vector<std::unique_ptr<cudf::column>> children;
     children.push_back(sum_col.release());
     children.push_back(overflow_col.release());
@@ -130,7 +133,7 @@ TYPED_TEST(groupby_sum_overflow_test, SortPathWithTdigest)
   } else {
     cudf::test::fixed_width_column_wrapper<V> vals{0, 1, 2, 3, 4, 5, 6, 7, 8, 9};
     auto sum_col      = cudf::test::fixed_width_column_wrapper<V>{9, 19, 17};
-    auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>{false, false, false};
+    auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>{0, 0, 0};
     std::vector<std::unique_ptr<cudf::column>> children;
     children.push_back(sum_col.release());
     children.push_back(overflow_col.release());
@@ -153,7 +156,7 @@ TYPED_TEST(groupby_sum_overflow_test, EmptyCols)
 
   // Create expected empty struct column with sum and overflow children
   auto sum_col      = cudf::test::fixed_width_column_wrapper<V>{};
-  auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>{};
+  auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>{};
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(sum_col.release());
   children.push_back(overflow_col.release());
@@ -177,7 +180,7 @@ TYPED_TEST(groupby_sum_overflow_test, ZeroValidKeys)
 
   // Create expected empty struct column with sum and overflow children
   auto sum_col      = cudf::test::fixed_width_column_wrapper<V>{};
-  auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>{};
+  auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>{};
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(sum_col.release());
   children.push_back(overflow_col.release());
@@ -201,7 +204,7 @@ TYPED_TEST(groupby_sum_overflow_test, ZeroValidValues)
   // Create expected struct column with sum and overflow children (null result)
   // Child columns have no null masks, only struct-level null mask matters
   auto sum_col      = cudf::test::fixed_width_column_wrapper<V>({0});
-  auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>({false});
+  auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>({0});
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(sum_col.release());
   children.push_back(overflow_col.release());
@@ -234,7 +237,7 @@ TYPED_TEST(groupby_sum_overflow_test, NullKeysAndValues)
   //  { 3, 6,     1, 4, 9,   2, 8,    -}
   // Child columns have no null masks, only struct-level null mask matters
   auto sum_col      = cudf::test::fixed_width_column_wrapper<V>({9, 14, 10, 0});
-  auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>({false, false, false, false});
+  auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>({0, 0, 0, 0});
   std::vector<std::unique_ptr<cudf::column>> children;
   children.push_back(sum_col.release());
   children.push_back(overflow_col.release());
@@ -253,10 +256,10 @@ TYPED_TEST(groupby_sum_overflow_test, OverflowDetection)
   using K = int32_t;
   using V = TypeParam;
 
-  auto check_overflow_flags = [](cudf::column_view const& keys,
-                                 cudf::column_view const& vals,
-                                 cudf::column_view const& expect_keys,
-                                 cudf::column_view const& expect_overflow) {
+  auto check_overflow_counts = [](cudf::column_view const& keys,
+                                  cudf::column_view const& vals,
+                                  cudf::column_view const& expect_keys,
+                                  cudf::column_view const& expect_overflow) {
     std::vector<cudf::groupby::aggregation_request> requests;
     requests.emplace_back();
     requests[0].values = vals;
@@ -274,10 +277,10 @@ TYPED_TEST(groupby_sum_overflow_test, OverflowDetection)
   };
 
   // Same check with a co-requested TDIGEST.
-  auto check_overflow_flags_sort = [](cudf::column_view const& keys,
-                                      cudf::column_view const& vals,
-                                      cudf::column_view const& expect_keys,
-                                      cudf::column_view const& expect_overflow) {
+  auto check_overflow_counts_sort = [](cudf::column_view const& keys,
+                                       cudf::column_view const& vals,
+                                       cudf::column_view const& expect_keys,
+                                       cudf::column_view const& expect_overflow) {
     std::vector<cudf::groupby::aggregation_request> requests;
     requests.emplace_back();
     requests[0].values = vals;
@@ -298,7 +301,9 @@ TYPED_TEST(groupby_sum_overflow_test, OverflowDetection)
 
   cudf::test::fixed_width_column_wrapper<K> keys{1, 2, 3, 4, 1, 2, 2, 1, 3, 3, 2, 4, 4};
   cudf::test::fixed_width_column_wrapper<K> expect_keys{1, 2, 3, 4};
-  cudf::test::fixed_width_column_wrapper<bool> expect_overflow{true, false, true, true};
+  // group 1: 2 * max = 2^W - 2 wraps up once; group 2: 100 fits; group 3: max + 16 wraps up once;
+  // group 4: 2 * min = -2^W wraps down once.
+  cudf::test::fixed_width_column_wrapper<int64_t> expect_overflow{1, 0, 1, -1};
 
   if constexpr (cudf::is_fixed_point<V>()) {
     using RepType        = cudf::device_storage_type_t<V>;
@@ -331,10 +336,10 @@ TYPED_TEST(groupby_sum_overflow_test, OverflowDetection)
        large_negative},  // Group 4
       scale};
 
-    check_overflow_flags(keys, vals, expect_keys, expect_overflow);
+    check_overflow_counts(keys, vals, expect_keys, expect_overflow);
 
-    // Adding TDIGEST materializes grouped values; the overflow flags must match direct reductions.
-    check_overflow_flags_sort(keys, vals, expect_keys, expect_overflow);
+    // Adding TDIGEST materializes grouped values; the overflow counts must match direct reductions.
+    check_overflow_counts_sort(keys, vals, expect_keys, expect_overflow);
   } else {
     using DeviceType = cudf::device_storage_type_t<V>;
 
@@ -363,8 +368,8 @@ TYPED_TEST(groupby_sum_overflow_test, OverflowDetection)
                                                    static_cast<V>(small_decrement),
                                                    static_cast<V>(large_negative)};
 
-    check_overflow_flags(keys, vals, expect_keys, expect_overflow);
-    check_overflow_flags_sort(keys, vals, expect_keys, expect_overflow);
+    check_overflow_counts(keys, vals, expect_keys, expect_overflow);
+    check_overflow_counts_sort(keys, vals, expect_keys, expect_overflow);
   }
 }
 
@@ -378,7 +383,7 @@ TYPED_TEST(groupby_sum_overflow_test, SlicedInput)
   cudf::test::fixed_width_column_wrapper<K> keys_full{0, 1, 2, 3, 1, 2, 2, 1, 3, 3, 2};
   cudf::test::fixed_width_column_wrapper<K> expect_keys{1, 2, 3};
 
-  auto overflow_col = cudf::test::fixed_width_column_wrapper<bool>{false, false, false};
+  auto overflow_col = cudf::test::fixed_width_column_wrapper<int64_t>{0, 0, 0};
 
   if constexpr (cudf::is_fixed_point<V>()) {
     using RepType    = cudf::device_storage_type_t<V>;
@@ -436,9 +441,9 @@ TYPED_TEST(groupby_sum_overflow_test, MultiBlock)
   auto const expect_key_it = cuda::counting_iterator<K>{0};
   cudf::test::fixed_width_column_wrapper<K> expect_keys(expect_key_it, expect_key_it + num_groups);
 
-  auto const overflow_it = cuda::make_constant_iterator(false);
+  auto const overflow_it = cuda::make_constant_iterator(int64_t{0});
   auto overflow_col =
-    cudf::test::fixed_width_column_wrapper<bool>(overflow_it, overflow_it + num_groups);
+    cudf::test::fixed_width_column_wrapper<int64_t>(overflow_it, overflow_it + num_groups);
 
   std::vector<std::unique_ptr<cudf::column>> children;
   if constexpr (cudf::is_fixed_point<V>()) {
@@ -540,5 +545,113 @@ TEST(groupby_sum_overflow_error_test, UnsignedTypesNotSupported)
 
     // This should throw an exception since unsigned types are not supported
     EXPECT_THROW(gb_obj.aggregate(requests), cudf::logic_error);
+  }
+}
+
+// The overflow child is the INT64 net wrap count, so the exact total is overflow * 2^W + sum
+namespace {
+
+template <typename V>
+using rep_t = cudf::device_storage_type_t<V>;
+
+auto constexpr decimal_scale = scale_type{-2};
+
+template <typename V>
+std::unique_ptr<cudf::column> make_values(std::vector<rep_t<V>> const& values,
+                                          std::vector<bool> const& validity = {})
+{
+  if constexpr (cudf::is_fixed_point<V>()) {
+    using wrapper = cudf::test::fixed_point_column_wrapper<rep_t<V>>;
+    return validity.empty()
+             ? wrapper(values.begin(), values.end(), decimal_scale).release()
+             : wrapper(values.begin(), values.end(), validity.begin(), decimal_scale).release();
+  } else {
+    using wrapper = cudf::test::fixed_width_column_wrapper<V, rep_t<V>>;
+    return validity.empty() ? wrapper(values.begin(), values.end()).release()
+                            : wrapper(values.begin(), values.end(), validity.begin()).release();
+  }
+}
+
+template <typename V>
+std::unique_ptr<cudf::column> make_expected(std::vector<rep_t<V>> const& sums,
+                                            std::vector<int64_t> const& overflows,
+                                            std::vector<bool> const& validity = {})
+{
+  std::vector<std::unique_ptr<cudf::column>> children;
+  children.push_back(make_values<V>(sums));
+  children.push_back(
+    cudf::test::fixed_width_column_wrapper<int64_t>(overflows.begin(), overflows.end()).release());
+  auto const num_rows = static_cast<cudf::size_type>(sums.size());
+  if (validity.empty()) {
+    return cudf::create_structs_hierarchy(
+      num_rows, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }
+  auto [null_mask, null_count] =
+    cudf::test::detail::make_null_mask(validity.begin(), validity.end());
+  return cudf::create_structs_hierarchy(
+    num_rows, std::move(children), null_count, std::move(null_mask));
+}
+
+}  // namespace
+
+template <typename V>
+struct groupby_sum_overflow_count_test : public cudf::test::BaseFixture {};
+
+TYPED_TEST_SUITE(groupby_sum_overflow_count_test, sum_overflow_supported_types);
+
+TYPED_TEST(groupby_sum_overflow_count_test, OverflowCounts)
+{
+  using K   = int32_t;
+  using V   = TypeParam;
+  using Rep = rep_t<V>;
+
+  auto constexpr hi = cuda::std::numeric_limits<Rep>::max();
+  auto constexpr lo = cuda::std::numeric_limits<Rep>::min();
+
+  // Row i belongs to group i % 4 + 1, so each group's rows are interleaved with the others.
+  //   group 1: 4 * max         = 2 * 2^W - 4  -> {sum: -4,  overflow:  2}
+  //   group 2: 4 * min         = -2 * 2^W     -> {sum:  0,  overflow: -2}
+  //   group 3: max, max, min, min = -2        -> {sum: -2,  overflow:  0}, wraps up then down
+  //   group 4: max + <NA> + 1  = 2^(W-1)      -> {sum: min, overflow:  1}
+  cudf::test::fixed_width_column_wrapper<K> keys{1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3, 4, 1, 2, 3};
+  auto const values = make_values<V>({hi, lo, hi, hi, hi, lo, hi, 0, hi, lo, lo, 1, hi, lo, lo},
+                                     {1, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1, 1, 1, 1, 1});
+
+  cudf::test::fixed_width_column_wrapper<K> expect_keys{1, 2, 3, 4};
+  auto const expect = make_expected<V>({-4, 0, -2, lo}, {2, -2, 0, 1});
+
+  test_single_agg(keys,
+                  *values,
+                  expect_keys,
+                  *expect,
+                  cudf::make_sum_overflow_aggregation<cudf::groupby_aggregation>());
+}
+
+TEST(groupby_sum_overflow_count_error_test, StreamingAndScanNotSupported)
+{
+  cudf::test::fixed_width_column_wrapper<int32_t> keys{1, 1, 2};
+  cudf::test::fixed_width_column_wrapper<int64_t> values{1, 2, 3};
+
+  auto const run_streaming = [&] {
+    std::vector<cudf::size_type> const key_indices{0};
+    std::vector<cudf::groupby::streaming_aggregation_request> requests(1);
+    requests[0].column_index = 1;
+    requests[0].aggregation  = cudf::make_sum_overflow_aggregation<cudf::groupby_aggregation>();
+    cudf::groupby::streaming_groupby sgb(key_indices, requests, 64);
+    sgb.aggregate(cudf::table_view{{keys, values}});
+  };
+  EXPECT_ANY_THROW(run_streaming());
+
+  std::vector<cudf::groupby::scan_request> scan_requests(1);
+  scan_requests[0].values = values;
+  scan_requests[0].aggregations.push_back(
+    cudf::make_sum_overflow_aggregation<cudf::groupby_scan_aggregation>());
+  try {
+    cudf::groupby::groupby(cudf::table_view({keys})).scan(scan_requests);
+    ADD_FAILURE() << "groupby scan accepted SUM_OVERFLOW";
+  } catch (cudf::logic_error const& e) {
+    EXPECT_NE(std::string{e.what()}.find("SUM_OVERFLOW is not supported by groupby scan"),
+              std::string::npos)
+      << e.what();
   }
 }

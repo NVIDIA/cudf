@@ -935,8 +935,8 @@ template <typename Source>
 concept sum_overflow_supported =
   cuda::std::signed_integral<Source> or cudf::concepts::fixed_point<Source>;
 
-// SUM_OVERFLOW outputs a struct {sum: Source, overflow: bool} where the sum matches the input
-// type
+// SUM_OVERFLOW outputs a struct {sum: Source, overflow: int64_t} where the sum matches the input
+// type and the overflow child is the net wrap count
 template <sum_overflow_supported Source>
 struct target_type_impl<Source, aggregation::SUM_OVERFLOW> {
   using type = struct_view;  // SUM_OVERFLOW outputs a struct with sum and overflow fields

@@ -38,6 +38,14 @@ def test_scan_cache_numa_node(make_config, numa_node):
     )
 
 
+@pytest.mark.parametrize("immutable_objects", [None, False, True])
+def test_scan_cache_immutable_objects(make_config, immutable_objects):
+    config = make_config(
+        immutable_objects=immutable_objects, footer_cache_bytes=1 << 20
+    )
+    assert ScanCache(config).summary().startswith("fs_cache:")
+
+
 def test_scan_cache_requires_config():
     with pytest.raises(TypeError):
         ScanCache(None)

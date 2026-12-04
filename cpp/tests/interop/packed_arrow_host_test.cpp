@@ -703,6 +703,37 @@ TEST_F(PackedArrowHostTest, ListOffsetPastChild)
                std::invalid_argument);
 }
 
+TEST_F(PackedArrowHostTest, StringsOffsetsWithNulls)
+{
+  // Both columns of the packed table have three rows
+  auto const strings = strcw({"a", "b", "c"});
+  auto const offsets = fwcw<int32_t>({0, 1, 2}, {1, 0, 1});
+  expect_malformed(
+    repack_metadata(cudf::table_view{{strings, offsets}}, [](cudf::table_view const& t) {
+      return std::vector<cudf::column_view>{
+        cudf::column_view{cudf::data_type{cudf::type_id::STRING},
+                          2,
+                          t.column(0).head(),
+                          nullptr,
+                          0,
+                          0,
+                          {t.column(1)}}};
+    }));
+}
+
+TEST_F(PackedArrowHostTest, NullCountDisagreesWithMask)
+{
+  // The null mask has one null, the metadata records two
+  auto const ints   = fwcw<int32_t>({1, 2, 3}, {1, 0, 1});
+  auto const packed = repack_metadata(cudf::table_view{{ints}}, [](cudf::table_view const& t) {
+    auto const col = t.column(0);
+    return std::vector<cudf::column_view>{
+      cudf::column_view{col.type(), col.size(), col.head(), col.null_mask(), 2}};
+  });
+  EXPECT_THROW(cudf::experimental::unpack_to_arrow_host(packed.metadata, packed.data),
+               std::invalid_argument);
+}
+
 TEST_F(PackedArrowHostTest, StringsWithDecreasingOffsets)
 {
   // Both columns of the packed table have three rows

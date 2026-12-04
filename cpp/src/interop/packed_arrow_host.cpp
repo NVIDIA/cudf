@@ -85,8 +85,8 @@ void check_counts(metadata_column const& col)
  *
  * A strings column with rows has one child, and its offsets child, if any, is INT32 or INT64.
  * A dictionary column has no children, or an indices child of an index type with as many rows as
- * `col`, and a keys child. A lists column has no children or an INT32 offsets child. The children
- * of a structs column have as many rows as `col`.
+ * `col`, and a keys child. A lists column has no children or an INT32 offsets child. Offsets and
+ * dictionary indices have no nulls. The children of a structs column have as many rows as `col`.
  *
  * @throw std::invalid_argument if the children of `col` do not match its type
  *
@@ -100,8 +100,10 @@ void check_children(metadata_column const& col)
                    "Packed metadata is malformed",
                    std::invalid_argument);
       if (col.num_children() > 0) {
-        auto const offsets_type = col.child(strings_column_view::offsets_column_index).type().id();
-        CUDF_EXPECTS(offsets_type == type_id::INT32 || offsets_type == type_id::INT64,
+        auto const offsets      = col.child(strings_column_view::offsets_column_index);
+        auto const offsets_type = offsets.type().id();
+        CUDF_EXPECTS((offsets_type == type_id::INT32 || offsets_type == type_id::INT64) &&
+                       offsets.null_count() == 0,
                      "Packed metadata is malformed",
                      std::invalid_argument);
       }
@@ -112,17 +114,19 @@ void check_children(metadata_column const& col)
                    std::invalid_argument);
       if (col.num_children() == 2) {
         auto const indices = col.child(0);
-        CUDF_EXPECTS(is_index_type(indices.type()) && indices.num_rows() == col.num_rows(),
+        CUDF_EXPECTS(is_index_type(indices.type()) && indices.num_rows() == col.num_rows() &&
+                       indices.null_count() == 0,
                      "Packed metadata is malformed",
                      std::invalid_argument);
       }
       break;
     case type_id::LIST:
-      CUDF_EXPECTS(
-        col.num_children() == 0 ||
-          col.child(lists_column_view::offsets_column_index).type().id() == type_id::INT32,
-        "Packed metadata is malformed",
-        std::invalid_argument);
+      if (col.num_children() > 0) {
+        auto const offsets = col.child(lists_column_view::offsets_column_index);
+        CUDF_EXPECTS(offsets.type().id() == type_id::INT32 && offsets.null_count() == 0,
+                     "Packed metadata is malformed",
+                     std::invalid_argument);
+      }
       break;
     case type_id::STRUCT:
       std::ranges::for_each(std::views::iota(0, col.num_children()), [&](size_type i) {
@@ -325,6 +329,8 @@ class packed_to_arrow {
    *
    * Does nothing if the column has no nulls.
    *
+   * @throw std::invalid_argument if the null mask does not have `nulls` nulls
+   *
    * @param path Path of the column
    * @param rows The number of rows
    * @param nulls The number of nulls
@@ -341,6 +347,9 @@ class packed_to_arrow {
     auto* bitmap     = ArrowArrayValidityBitmap(out);
     NANOARROW_THROW_NOT_OK(ArrowBitmapResize(bitmap, rows, 0));
     std::memcpy(bitmap->buffer.data, src, bytes);
+    CUDF_EXPECTS(rows - ArrowBitCountSet(bitmap->buffer.data, 0, rows) == nulls,
+                 "Packed data has a null mask that does not match its null count",
+                 std::invalid_argument);
   }
 
   /**

@@ -421,8 +421,11 @@ stay in manual triage. Multiple existing component labels and explicit
 tracking issues that name multiple components get a cross-component preview.
 For those issues, the script suggests a coordinator only if one eligible
 person owns at least two linked cuDF issues and has more linked assignments
-than any other eligible candidate. Otherwise it asks the primary contact
-to confirm who should coordinate.
+than any other eligible candidate. Otherwise triage duty owns the routing
+decision. An explicit same-repo parent can supply a clear component and a
+single eligible parent assignee. For an unclassified issue, at least two
+matching recent PRs with complete changed-path evidence must agree on the
+component before the script infers it.
 
 For a single known component, the script prefers an eligible author of a
 cited inline review comment, followed by linked PR authors and reviewers.
@@ -434,12 +437,19 @@ work merged within 180 days before issue creation. The preview cites the
 matching PR and terms. If no strong match is found or the lookup is
 unavailable, the script explains the stable rotation fallback.
 
-All suggested contacts must belong to a relevant codeowner team. The issue
-author and bots are excluded. Existing assignees suppress a contact suggestion.
+Expert suggestions must belong to a relevant codeowner team. Configure
+volunteers under `triage_duty` in [policy.json](policy.json) as component-to-login
+lists (for example `{"Java": ["maintainer"], "repository": ["triager"]}`).
+The issue author is excluded. Without a configured roster the DM pilot keeps
+the codeowner rotation where available and uses the primary contact as the
+temporary fallback for unresolved cases. Existing assignees suppress a contact suggestion.
 An existing component label together with an assignee suppresses the DM.
 
 Local previews use read-only GitHub calls and write the proposal to a private
-JSON file. The separate `issue-triage.yml` workflow reads the
+JSON file. Add `--review-report /tmp/cudf-queue/triage-review.md` to the
+local command above for a private Markdown table with one row per issue and a
+column for your verdict and alternate contact. This is a replay using current
+GitHub data, including decisions that would be skipped in Slack. The separate `issue-triage.yml` workflow reads the
 `issues.opened` event, fetches the current issue, and sends one preview to the
 configured primary contact's bot DM. Suggested contacts appear as plain text.
 The workflow does not label or assign the issue. A manual rerun can send
@@ -447,8 +457,7 @@ another preview.
 
 The workflow reuses the tracking bot token and the Project GitHub token.
 The latter needs to be able to read the component codeowner rosters. If a
-roster lookup fails, the DM still shows the component and explains why there
-is no suggested contact.
+roster lookup fails, the DM explains the lookup failure and uses triage duty.
 
 ## Repository-wide PR trial
 

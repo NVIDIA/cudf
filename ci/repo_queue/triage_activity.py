@@ -11,7 +11,7 @@ from urllib.parse import urlencode
 from report import parse_time
 
 IDENTIFIER = re.compile(
-    r"\b(?:[A-Z][a-z]+[A-Z]\w*|[a-z]+[A-Z]\w*|[a-z][a-z0-9]*(?:_[a-z0-9]+)+)\b"
+    r"\b(?:[A-Z][a-z]+[A-Z]\w*|[a-z]+[A-Z]\w*|[A-Za-z][A-Za-z0-9]*(?:_[A-Za-z0-9]+)+)\b"
 )
 # Package names and ubiquitous container types identify the component, not expertise.
 GENERIC = {
@@ -41,6 +41,20 @@ def topic_terms(title, problem):
     )[:8]
 
 
+def component_for_path(path):
+    for prefix, component in (
+        ("python/cudf/cudf/pandas/", "cudf.pandas"),
+        ("python/cudf_polars/", "cudf-polars"),
+        ("python/pylibcudf/", "pylibcudf"),
+        ("python/cudf/", "Python"),
+        ("java/", "Java"),
+        ("cpp/", "libcudf"),
+    ):
+        if path.startswith(prefix):
+            return component
+    return None
+
+
 class RoutingEvidence:
     def __init__(self, github, repository):
         self.github = github
@@ -56,9 +70,9 @@ class RoutingEvidence:
                 self.cache[endpoint] = None
         return self.cache[endpoint]
 
-    def recent_match(self, issue, terms, eligible):
+    def recent_work(self, issue, terms):
         if not terms:
-            return None, False
+            return [], False
         opened = parse_time(issue["created_at"])
         since = opened - timedelta(days=180)
         found = {}
@@ -95,7 +109,7 @@ class RoutingEvidence:
             ),
             reverse=True,
         )
-        best = None
+        work = []
         for pr, title, body in candidates[:4]:
             endpoint = f"{self.root}/pulls/{pr['number']}"
             details = self.get(endpoint)
@@ -109,13 +123,61 @@ class RoutingEvidence:
             if not since <= merged <= opened:
                 continue
             paths = self.get(f"{endpoint}/files?per_page=30")
-            reviews = self.get(f"{endpoint}/reviews?per_page=100")
-            unavailable |= paths is None or reviews is None
+            unavailable |= paths is None
             path = matches(" ".join(file["filename"] for file in paths or []))
             terms_matched = title | body | path
             # A single body-only mention is weak evidence, especially in copied logs.
             if not (title or path or len(terms_matched) >= 2):
                 continue
+            work.append(
+                (
+                    pr["number"],
+                    details,
+                    merged,
+                    paths or [],
+                    terms_matched,
+                    len(title) * 3 + len(path) * 2 + len(body),
+                )
+            )
+        return work, unavailable
+
+    def infer_component(self, issue, terms, supported):
+        work, unavailable = self.recent_work(issue, terms)
+        evidence = {}
+        for number, details, _, files, matched, score in work:
+            if score < 3 or details.get("changed_files") != len(files):
+                continue
+            components = {
+                component_for_path(row["filename"]) for row in files
+            } - {None}
+            if len(components) == 1:
+                component = components.pop()
+                if component in supported:
+                    evidence.setdefault(component, []).append(
+                        (number, matched)
+                    )
+        if unavailable or len(evidence) != 1:
+            return None
+        component, support = next(iter(evidence.items()))
+        if len(support) < 2:
+            return None
+        return (
+            component,
+            [number for number, _ in support],
+            sorted(set().union(*(terms for _, terms in support))),
+        )
+
+    def recent_match(self, issue, terms, eligible):
+        work, unavailable = self.recent_work(issue, terms)
+        if not work:
+            return None, unavailable
+        opened = parse_time(issue["created_at"])
+        best = None
+        for number, details, merged, _, terms_matched, strength in work:
+            reviews = self.get(
+                f"{self.root}/pulls/{number}/reviews?per_page=100"
+            )
+            unavailable |= reviews is None
             author = (details.get("user") or {}).get("login", "").casefold()
             reviewers = {
                 (review.get("user") or {}).get("login", "").casefold()
@@ -127,7 +189,7 @@ class RoutingEvidence:
             for login in sorted(eligible & (reviewers | {author})):
                 role = "authored" if login == author else "reviewed"
                 score = (
-                    len(title) * 3 + len(path) * 2 + len(body),
+                    strength,
                     role == "authored",
                     merged,
                 )
@@ -136,12 +198,24 @@ class RoutingEvidence:
                         score,
                         {
                             "login": login,
-                            "number": pr["number"],
+                            "number": number,
                             "role": role,
                             "terms": sorted(terms_matched),
                         },
                     )
         return (best[1] if best else None), unavailable
+
+    def parent(self, issue):
+        text = issue.get("body") or ""
+        pattern = rf"(?im)^\s*(?:part of|sub[- ]?issue of|parent:?)\s+(?:https://github\.com/{re.escape(self.repository)}/issues/|#)([1-9][0-9]*)\b"
+        numbers = set(re.findall(pattern, text))
+        if len(numbers) != 1:
+            return None
+        number = int(numbers.pop())
+        if number == issue["number"]:
+            return None
+        related = self.get(f"{self.root}/issues/{number}")
+        return related if related and "pull_request" not in related else None
 
     def coordinator(self, issue, eligible):
         # Only explicit cuDF references count; external work cannot establish a cuDF owner.

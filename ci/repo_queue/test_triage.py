@@ -11,7 +11,14 @@ from pathlib import Path
 from subprocess import TimeoutExpired
 from unittest.mock import Mock, call, patch
 
-from triage import classify, dm_payload, main, propose
+from triage import (
+    apply_triage_duty,
+    classify,
+    dm_payload,
+    main,
+    propose,
+    review_report,
+)
 from triage_activity import RoutingEvidence
 
 REPOSITORY = "NVIDIA/cudf"
@@ -111,7 +118,7 @@ class IssueEventTests(unittest.TestCase):
         _, message = post.call_args.args
         self.assertEqual(message["channel"], "U01PXPJ5741")
         self.assertIn("Proposed label: Python", message["text"])
-        self.assertIn("Suggested first contact: None", message["text"])
+        self.assertIn("Suggested first contact: vyasr", message["text"])
         self.assertIn(
             "Unable to read the codeowner team roster", message["text"]
         )
@@ -368,3 +375,80 @@ class RoutingEvidenceTests(unittest.TestCase):
                     "Routing decision: vyasr" in message["text"],
                     expected is None,
                 )
+
+    def test_unknown_component_requires_agreement_across_matching_prs(self):
+        cpp = [{"filename": "cpp/src/reductions/reduce.cu"}]
+        java = [{"filename": "java/src/ColumnView.java"}]
+        evidence = RoutingEvidence(Mock(), REPOSITORY)
+        work = [
+            (10, {"changed_files": 1}, None, cpp, {"count_all"}, 3),
+            (11, {"changed_files": 1}, None, cpp, {"count_all"}, 3),
+        ]
+        with patch.object(evidence, "recent_work", return_value=(work, False)):
+            self.assertEqual(
+                evidence.infer_component({}, ["count_all"], {"libcudf"}),
+                ("libcudf", [10, 11], ["count_all"]),
+            )
+        work[1] = (11, {"changed_files": 1}, None, java, {"count_all"}, 3)
+        with patch.object(evidence, "recent_work", return_value=(work, False)):
+            self.assertIsNone(
+                evidence.infer_component(
+                    {}, ["count_all"], {"libcudf", "Java"}
+                )
+            )
+
+    def test_explicit_parent_supplies_component_and_eligible_owner(self):
+        github = Mock()
+        github.get.return_value = {
+            "number": 10,
+            "labels": [{"name": "Java"}],
+            "assignees": [{"login": "coordinator"}],
+        }
+        issue = {
+            "number": 42,
+            "state": "open",
+            "title": "Feature",
+            "body": "Part of #10.",
+            "labels": [],
+            "user": {"login": "reporter"},
+        }
+        p = propose(
+            issue,
+            {"Java": "org/java"},
+            lambda team: [{"login": "coordinator", "type": "User"}],
+            routing_evidence=RoutingEvidence(github, REPOSITORY),
+        )
+        self.assertEqual(
+            (p["component"], p["first_contact"], p["parent_issue"]),
+            ("Java", "coordinator", 10),
+        )
+
+    def test_duty_fallback_and_review_report_preserve_existing_assignments(
+        self,
+    ):
+        issue = {"number": 42, "state": "open", "user": {"login": "reporter"}}
+        proposal = {
+            "issue": 42,
+            "title": "A | B",
+            "first_contact": None,
+            "component": None,
+            "reason": "No strong component evidence",
+        }
+        config = {"primary_contact": "vyasr"}
+        duty = {"repository": ["reporter", "backup"]}
+        p = apply_triage_duty(issue, proposal, config, duty)
+        self.assertEqual(p["first_contact"], "backup")
+        self.assertIn("Repository triage duty", p["reason"])
+        assigned = apply_triage_duty(
+            {**issue, "assignees": [{"login": "current"}]},
+            {**proposal, "suppress_dm": True},
+            config,
+            duty,
+        )
+        self.assertIsNone(assigned["first_contact"])
+        report = review_report(REPOSITORY, [p, assigned])
+        self.assertIn(
+            "[#42](https://github.com/NVIDIA/cudf/issues/42)", report
+        )
+        self.assertIn("current", report)
+        self.assertIn("DM skipped", report)

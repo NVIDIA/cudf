@@ -13,10 +13,11 @@ import re
 from pathlib import Path
 from subprocess import TimeoutExpired
 
-from collect import GitHub
+from collect import GitHub, timestamp
+from report import escape
 from selection import validate_numbers
 from slack_dm_test import payload, post, recipient, slack_token
-from storage import save_json
+from storage import save_json, write_private
 from triage_activity import RoutingEvidence, topic_terms
 
 ROOT = Path(__file__).parent
@@ -217,6 +218,30 @@ def propose(
             **result,
             "reason": "Issue already has a component label and an assignee",
         }
+    parent = routing_evidence.parent(issue) if routing_evidence else None
+    parent_components = classify(parent, component_owners)[0] if parent else []
+    if len(parent_components) == 1 and (
+        not components or parent_components == components
+    ):
+        result["parent_issue"] = parent["number"]
+        if not components:
+            components = parent_components
+            result["signal_source"] = "explicit parent issue"
+
+    problem, _ = issue_sections(issue)
+    terms = topic_terms(issue["title"], problem)
+    if not components and routing_evidence:
+        if inferred := routing_evidence.infer_component(
+            issue, terms, component_owners
+        ):
+            component, prs, matched = inferred
+            components = [component]
+            result.update(
+                component_prs=prs,
+                matched_signals={component: ", ".join(matched)},
+                signal_source="matching work in one component",
+            )
+
     if len(components) > 1 and (
         "existing_labels" in evidence
         or evidence.get("signal_source") == "tracking issue scope"
@@ -275,11 +300,20 @@ def propose(
         else:
             continue
         break
+    if parent and "parent_issue" in result and "linked_pr" not in result:
+        parent_owners = {
+            u["login"].casefold() for u in parent.get("assignees", [])
+        } & eligible
+        if len(parent_owners) == 1:
+            return {
+                **result,
+                "first_contact": parent_owners.pop(),
+                "reason": f"Eligible {component} codeowner assigned to parent issue #{parent['number']}",
+            }
     unavailable = False
     if "linked_pr" not in result and routing_evidence:
-        problem, _ = issue_sections(issue)
         match, unavailable = routing_evidence.recent_match(
-            issue, topic_terms(issue["title"], problem), eligible
+            issue, terms, eligible
         )
         if match:
             terms = ", ".join(match["terms"])
@@ -290,7 +324,11 @@ def propose(
                 "reason": f"Eligible {component} codeowner {match['role']} recent PR #{match['number']} matching {terms}",
             }
     # Spread intake across the team while keeping the same choice on a rerun.
-    seed = issue["html_url"].encode()
+    seed = (
+        f"parent:{result['parent_issue']}"
+        if "parent_issue" in result
+        else issue["html_url"]
+    ).encode()
     result["first_contact"] = max(
         eligible,
         key=lambda login: hashlib.sha256(
@@ -299,6 +337,7 @@ def propose(
     )
     return {
         **result,
+        "routing_basis": "linked PR" if "linked_pr" in result else "rotation",
         "reason": (
             f"Eligible {result['linked_role']} on linked PR #{result['linked_pr']}"
             if "linked_pr" in result
@@ -309,6 +348,119 @@ def propose(
             )
         ),
     }
+
+
+def apply_triage_duty(issue, proposal, config, roster):
+    if issue.get("assignees"):
+        return {
+            **proposal,
+            "existing_assignees": [u["login"] for u in issue["assignees"]],
+        }
+    if issue["state"] != "open" or "pull_request" in issue:
+        return proposal
+    if (
+        proposal["first_contact"]
+        and proposal.get("routing_basis") != "rotation"
+    ):
+        return proposal
+
+    author = issue["user"]["login"].casefold()
+    component = proposal.get("component")
+    component_duty = roster.get(component, [])
+    repo_duty = roster.get("repository", [])
+    if proposal["first_contact"] and not (component_duty or repo_duty):
+        return proposal
+    for kind, contacts in (
+        ("Component triage duty", component_duty),
+        ("Repository triage duty", repo_duty),
+        ("Current DM pilot fallback", [config["primary_contact"]]),
+    ):
+        eligible = sorted(
+            {login for login in contacts if login.casefold() != author}
+        )
+        if eligible:
+            # Related issues should share a fallback when they explicitly cite a parent.
+            seed = proposal.get("parent_issue", issue["number"])
+            index = int(hashlib.sha256(str(seed).encode()).hexdigest(), 16)
+            return {
+                **proposal,
+                "first_contact": eligible[index % len(eligible)],
+                "routing_basis": "triage duty",
+                "reason": f"{kind}; {fallback_reason(proposal)}",
+            }
+    return {
+        **proposal,
+        "first_contact": None,
+        "reason": f"No alternate triage contact configured; {fallback_reason(proposal)}",
+    }
+
+
+def fallback_reason(proposal):
+    reason = proposal["reason"]
+    if "selected by rotation; " in reason:
+        return reason.split("; ", 1)[1]
+    return reason
+
+
+def evidence_urls(repository, proposal):
+    urls = []
+    base = f"https://github.com/{repository}"
+    if number := proposal.get("linked_pr"):
+        url = f"{base}/pull/{number}"
+        if comment := proposal.get("linked_comment"):
+            url += f"#discussion_r{comment}"
+        urls.append(url)
+    for number in [
+        proposal.get("expertise_pr"),
+        *proposal.get("component_prs", []),
+    ]:
+        if number:
+            urls.append(f"{base}/pull/{number}")
+    for number in [
+        proposal.get("parent_issue"),
+        *proposal.get("related_issues", []),
+    ]:
+        if number:
+            urls.append(f"{base}/issues/{number}")
+    return list(dict.fromkeys(urls))
+
+
+def review_report(repository, proposals):
+    lines = [
+        "# Issue routing review",
+        "",
+        f"{len(proposals)} issues replayed at {timestamp()}. Existing assignments are retained.",
+        "Record **Agree**, **Reasonable**, **Wrong route**, or **Needs triage** and an alternate contact if needed.",
+        "",
+        "| Issue | Component | Contact | Why | Evidence | Your verdict / alternate |",
+        "| --- | --- | --- | --- | --- | --- |",
+    ]
+    for row in proposals:
+        number = row["issue"]
+        component = (
+            ", ".join(row.get("components", []))
+            or row["component"]
+            or "Unclassified"
+        )
+        contact = (
+            row["first_contact"]
+            or ", ".join(row.get("existing_assignees", []))
+            or "—"
+        )
+        evidence = ", ".join(
+            f"[{url.split('/', 4)[4]}]({url})"
+            for url in evidence_urls(repository, row)
+        )
+        issue = f"[#{number}](https://github.com/{repository}/issues/{number}) {escape(row['title'])}"
+        reason = row["reason"]
+        if source := row.get("signal_source"):
+            evidence = ", ".join(filter(None, [evidence, escape(source)]))
+        if row.get("suppress_dm"):
+            reason += " (DM skipped)"
+        lines.append(
+            f"| {issue} | {escape(component)} | {escape(contact)} | {escape(reason)} | {evidence} | |"
+        )
+    return "\n".join(lines) + "\n"
 
 
 def opened_issue_number(event, repository):
@@ -350,23 +502,11 @@ def dm_payload(config, proposal):
         lines.append(
             f"Routing decision: {config['primary_contact']} to confirm the first contact"
         )
-    if number := proposal.get("expertise_pr"):
-        lines.append(
-            f"https://github.com/{config['repository']}/pull/{number}"
-        )
-    for number in proposal.get("related_issues", []):
-        lines.append(
-            f"https://github.com/{config['repository']}/issues/{number}"
-        )
+    lines.extend(evidence_urls(config["repository"], proposal))
     if labels := proposal.get("existing_labels"):
         lines.append("Existing component labels: " + ", ".join(labels))
     if source := proposal.get("signal_source"):
         lines.append(f"Evidence source: {source}")
-    if number := proposal.get("linked_pr"):
-        link = f"https://github.com/{config['repository']}/pull/{number}"
-        if comment := proposal.get("linked_comment"):
-            link += f"#discussion_r{comment}"
-        lines.append(link)
     for name, signal in proposal.get("matched_signals", {}).items():
         lines.append(f"Evidence for {name}: {' '.join(signal.split())}")
     # Issue text and contact names must never turn into Slack mentions.
@@ -387,6 +527,11 @@ def main():
         help="Send a DM preview for an issues.opened event",
     )
     parser.add_argument("--output", type=Path)
+    parser.add_argument(
+        "--review-report",
+        type=Path,
+        help="Write a Markdown decision review table",
+    )
     args = parser.parse_args()
     config = json.loads((ROOT / "config.json").read_text())
     repository = config["repository"]
@@ -396,8 +541,8 @@ def main():
             numbers = [opened_issue_number(event, repository)]
         except ValueError as error:
             parser.error(str(error))
-        if args.output:
-            parser.error("--output is for local previews")
+        if args.output or args.review_report:
+            parser.error("--output and --review-report are for local previews")
     else:
         if not args.output:
             parser.error("--numbers requires --output")
@@ -407,7 +552,8 @@ def main():
         except ValueError as error:
             parser.error(str(error))
 
-    owners = json.loads((ROOT / "policy.json").read_text())["component_owners"]
+    policy = json.loads((ROOT / "policy.json").read_text())
+    owners = policy["component_owners"]
     github = GitHub()
     rosters = {}
 
@@ -478,11 +624,13 @@ def main():
             issue["state"] != "open" or "pull_request" in issue
         ):
             return
-        proposals.append(
-            propose(
-                issue, owners, team_members, linked_activity, routing_evidence
-            )
+        proposal = propose(
+            issue, owners, team_members, linked_activity, routing_evidence
         )
+        proposal = apply_triage_duty(
+            issue, proposal, config, policy.get("triage_duty", {})
+        )
+        proposals.append({**proposal, "title": issue.get("title", "")})
     if args.event:
         if not proposals[0].get("suppress_dm"):
             post(
@@ -491,6 +639,10 @@ def main():
             )
     else:
         save_json(args.output, proposals)
+        if args.review_report:
+            write_private(
+                args.review_report, review_report(repository, proposals)
+            )
 
 
 if __name__ == "__main__":

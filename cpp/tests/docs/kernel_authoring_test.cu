@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-// Keep the example in sync with kernel_authoring.rst.
+// kernel_authoring.rst includes the example functions directly from this file.
 
 #include "jit/helpers.hpp"
 #include "jit/reflect.hpp"

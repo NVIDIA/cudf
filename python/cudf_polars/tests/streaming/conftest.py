@@ -216,7 +216,13 @@ def run_tpc_sql_query(
     numeric_type: str,
     date_type: str,
 ) -> None:
-    """Run a SQL query on the GPU and check it against the CPU result."""
+    """
+    Run a SQL query on the GPU and check it against the CPU result.
+
+    The SQL tests do not carry ``pytest.mark.spmd``, like the other TPC tests, so
+    they are skipped under multi-rank ``rrun`` and the multi-rank gather below has
+    not been exercised.
+    """
 
     def gather(df: pl.DataFrame) -> pl.DataFrame:
         # Each rank holds only its slice of the result: gather it before comparing

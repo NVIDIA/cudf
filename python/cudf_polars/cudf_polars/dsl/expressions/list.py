@@ -149,7 +149,7 @@ class ListFunction(Expr):
                         stream=df.stream,
                     )
                     result = plc.copying.copy_if_else(
-                        is_null_list_rows, result, null_result, stream=df.stream
+                        null_result, result, is_null_list_rows, stream=df.stream
                     )
                 return Column(result, dtype=self.dtype)
             (lists, key) = broadcast(lists, key, stream=df.stream)

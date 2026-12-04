@@ -154,6 +154,17 @@ def test_list_contains_struct_column(engine: pl.GPUEngine) -> None:
     )
 
 
+@pytest.mark.parametrize("nulls_equal", [False, True])
+def test_list_contains_null_scalar_list(
+    engine: pl.GPUEngine, *, nulls_equal: bool
+) -> None:
+    lf = pl.LazyFrame({"key": [1, 2, None]})
+    expr = pl.lit(None, dtype=pl.List(pl.Int64)).list.contains(
+        pl.col("key"), nulls_equal=nulls_equal
+    )
+    assert_gpu_result_equal(lf.select(expr), engine=engine)
+
+
 @pytest.mark.parametrize("how", ["slice", "tail"])
 def test_list_contains_sliced(engine: pl.GPUEngine, how: str) -> None:
     lf = pl.LazyFrame({"k": range(9), "a": [[i, i + 1] for i in range(9)]})

@@ -90,6 +90,14 @@ class ChunkStore:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
 
+    def __enter__(self) -> ChunkStore:
+        """Return this store for scoped use."""
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        """Discard messages that were not consumed."""
+        self.clear()
+
     def __len__(self) -> int:
         """Return the number of messages in the store."""
         return len(self._mids)
@@ -191,7 +199,6 @@ async def shutdown_on_error(
     chs_in: Sequence[Channel[Any]] = (),
     chs_out: Sequence[Channel[Any]] = (),
     chs_aux: Sequence[Channel[Any]] = (),
-    trace_ir: IR,
     ir_context: IRExecutionContext | None = None,
 ) -> AsyncIterator[ActorScope]:
     """
@@ -213,8 +220,6 @@ async def shutdown_on_error(
     chs_aux
         Auxiliary channels. Shut down on error, but not included in
         byte-volume tracing.
-    trace_ir
-        IR node represented by this streaming actor.
     ir_context
         The IR execution context from cudf-polars.
 
@@ -1094,8 +1099,6 @@ async def replay_buffered_channel(
     ch_in: Channel[TableChunk],
     buffered_chunks: ChunkStore,
     metadata: ChannelMetadata,
-    *,
-    trace_ir: IR,
 ) -> None:
     """
     Replay a buffered input channel into an output channel.
@@ -1113,15 +1116,12 @@ async def replay_buffered_channel(
         coroutine exits, including on cancellation or error.
     metadata
         The metadata to send to the output channel.
-    trace_ir
-        The IR node to trace. Passed through to shutdown_on_error.
     """
-    try:
+    with buffered_chunks:
         async with shutdown_on_error(
             context,
             chs_in=(ch_in,),
             chs_out=(ch_out,),
-            trace_ir=trace_ir,
         ):
             await send_metadata(ch_out, context, metadata)
             for buffered in buffered_chunks:
@@ -1129,8 +1129,6 @@ async def replay_buffered_channel(
             while (msg := await ch_in.recv(context)) is not None:
                 await ch_out.send(context, msg)
             await ch_out.drain(context)
-    finally:
-        buffered_chunks.clear()
 
 
 class ChannelManager:

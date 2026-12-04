@@ -27,7 +27,7 @@ from rapidsmpf.streaming.core.context import Context
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expr import Col, NamedExpr
-from cudf_polars.dsl.ir import IR, Distinct, GroupBy, Select, Sort
+from cudf_polars.dsl.ir import Distinct, GroupBy, Select, Sort
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.collectives.ordering import adjust_ordering
@@ -78,7 +78,7 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.channel import Channel
     from rmm.pylibrmm.stream import Stream
 
-    from cudf_polars.dsl.ir import IRExecutionContext
+    from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.partitioning import PartitioningLevel
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
@@ -1055,8 +1055,7 @@ class _OrderedGroupBy:
                 exchange.start_finish()
             await exchange.finish()
             for source in sources:
-                remote = exchange.extract(source)
-                try:
+                with exchange.extract(source) as remote:
                     for message in remote:
                         piece = TableChunk.from_message(message, br=self.context.br())
                         cursor.carry = (
@@ -1069,8 +1068,6 @@ class _OrderedGroupBy:
                             if cursor.carry is not None
                             else piece
                         )
-                finally:
-                    remote.clear()
             if cursor.carry is not None and sources:
                 cursor.carry = await self._sort(cursor.carry, sort_ir)
             await cursor.emit(self, cursor.carry)
@@ -1296,7 +1293,6 @@ async def groupby_actor(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -1499,10 +1495,6 @@ def _(
     """Generate sub-network for GroupBy or Distinct operation."""
     config_options = rec.state["config_options"]
     assert config_options.executor.name == "streaming"
-
-    if config_options.executor.dynamic_planning is None:
-        # Fall back to the default IR handler (bypass GroupBy/Distinct dispatch)
-        return generate_ir_sub_network.dispatch(IR)(ir, rec)
 
     actors, channels = process_children(ir, rec)
     channels[ir] = ChannelManager(rec.state["context"])

@@ -4428,6 +4428,20 @@ def test_parquet_writer_roundtrip_with_arrow_schema(index):
     assert_eq(expected, got3)
 
 
+def test_parquet_writer_binary_with_arrow_schema():
+    df = cudf.DataFrame(
+        {
+            "s": cudf.Series([1, 2], dtype="timedelta64[s]"),
+            "b": cudf.Series([[97], [98]], dtype=cudf.ListDtype("uint8")),
+        }
+    )
+    buffer = BytesIO()
+    df.to_parquet(buffer, store_schema=True, output_as_binary={"b"})
+
+    assert cudf.read_parquet(buffer)["s"].dtype == df["s"].dtype
+    assert pq.read_schema(buffer).field("b").type == pa.binary()
+
+
 def test_parquet_writer_int96_timestamps_and_arrow_schema():
     df = cudf.DataFrame(
         {

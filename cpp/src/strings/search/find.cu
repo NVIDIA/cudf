@@ -174,8 +174,9 @@ CUDF_KERNEL void finder_warp_parallel_fn(column_device_view const d_strings,
       if (stop <= start) { return cuda::std::tuple{begin, begin, left_over > 0}; }
       // we count from `begin` instead of recounting from the beginning of the string
       auto const end =
-        begin + cuda::std::get<0>(bytes_to_character_position(
-                  string_view(d_str.data() + begin, d_str.size_bytes() - begin), stop - start));
+        begin + bytes_to_character_position(
+                  string_view(d_str.data() + begin, d_str.size_bytes() - begin), stop - start)
+                  .byte_offset;
       return cuda::std::tuple{begin, end, left_over > 0};
     }
   }();

@@ -46,6 +46,7 @@
 #include <array>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <locale>
@@ -2975,8 +2976,9 @@ TEST_F(ParquetReaderTest, FileLogicalType)
   auto const input = table_view{{file_col}};
   cudf::io::table_input_metadata input_metadata(input);
   auto& file_metadata = input_metadata.column_metadata[0].set_name("file");
-  file_metadata.child(0).set_name("offset").set_nullability(true);
-  file_metadata.child(1).set_name("inline").set_nullability(true).set_output_as_binary(true);
+  file_metadata.set_struct_column_as_file();
+  file_metadata.child(0).set_name("offset");
+  file_metadata.child(1).set_name("inline");
 
   std::vector<char> file_group;
   cudf::io::write_parquet(
@@ -2984,10 +2986,8 @@ TEST_F(ParquetReaderTest, FileLogicalType)
       .metadata(std::move(input_metadata))
       .build());
   edit_footer(file_group, [](cudf::io::parquet::FileMetaData& fmd) {
-    EXPECT_EQ(fmd.schema[1].name, "file");
     EXPECT_EQ(fmd.schema[2].name, "offset");
     EXPECT_EQ(fmd.schema[3].name, "inline");
-    fmd.schema[1].logical_type = LogicalType{LogicalType::FILE};
     // A signed 64-bit INTEGER annotation on `offset` is allowed and keeps the group FILE
     fmd.schema[2].logical_type = LogicalType{cudf::io::parquet::IntType{64, true}};
   });
@@ -3010,6 +3010,55 @@ TEST_F(ParquetReaderTest, FileLogicalType)
   auto const metadata = read_metadata(std::array{file_group});
   EXPECT_EQ(metadata.schema_info[0].is_file, true);
   EXPECT_EQ(metadata.schema_info[0].children[1].is_binary, true);
+
+  // The read metadata writes the group back as FILE
+  std::vector<char> rewritten;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&rewritten}, input)
+      .metadata(cudf::io::table_input_metadata{metadata})
+      .build());
+  EXPECT_EQ(read_metadata(std::array{rewritten}).schema_info[0].is_file, true);
+
+  auto const write_as_file = [](table_view const& table,
+                                std::vector<std::string> const& names,
+                                bool nullable                                           = true,
+                                std::function<void(cudf::io::column_in_metadata&)> edit = {}) {
+    cudf::io::table_input_metadata metadata(table);
+    auto& file = metadata.column_metadata[0].set_name("file").set_struct_column_as_file();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      file.child(i).set_name(names[i]).set_nullability(nullable);
+    }
+    if (edit) { edit(file); }
+    std::vector<char> out;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&out}, table)
+        .metadata(std::move(metadata))
+        .build());
+    return out;
+  };
+
+  // A list<uint8> `inline` is written as binary
+  cudf::test::lists_column_wrapper<uint8_t> inline_bytes{{'a'}};
+  auto const list_file_col = cudf::test::structs_column_wrapper{{offset_col, inline_bytes}};
+  auto const list_inline =
+    read_metadata(std::array{write_as_file(table_view{{list_file_col}}, {"offset", "inline"})});
+  EXPECT_EQ(list_inline.schema_info[0].is_file, true);
+  EXPECT_EQ(list_inline.schema_info[0].children[1].is_binary, true);
+
+  // Writing a struct that breaks the FILE spec, or a non-struct, as FILE throws
+  EXPECT_THROW(write_as_file(input, {"offset", "url"}), cudf::logic_error);
+  EXPECT_THROW(write_as_file(input, {"offset", "offset"}), cudf::logic_error);
+  EXPECT_THROW(write_as_file(input, {"uri", "inline"}), cudf::logic_error);
+  EXPECT_THROW(write_as_file(input, {"offset", "inline"}, false), cudf::logic_error);
+  EXPECT_THROW(write_as_file(table_view{{offset_col}}, {}), cudf::logic_error);
+  EXPECT_THROW(
+    write_as_file(
+      input, {"offset", "inline"}, true, [](auto& file) { file.child(1).set_type_length(1); }),
+    cudf::logic_error);
+  EXPECT_THROW(
+    write_as_file(
+      input, {"offset", "uri"}, true, [](auto& file) { file.child(1).set_output_as_binary(true); }),
+    cudf::logic_error);
 
   // A FILE group and a plain struct across sources throw, with or without mismatched schemas
   auto plain_struct = file_group;

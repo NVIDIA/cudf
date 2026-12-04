@@ -2453,6 +2453,9 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   nested_list.list.element              -> id=4
   //   nested_list.list.element.list         -> synthetic repeated group, no id
   //   nested_list.list.element.list.element -> id=5
+  //
+  //   list                                  -> user struct named `list`, id=6
+  //   list.list                             -> user leaf named `list`, id=7
   auto simple_values  = cudf::test::fixed_width_column_wrapper<int64_t>{1, 2, 3};
   auto simple_offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 3};
   auto simple_list =
@@ -2478,7 +2481,10 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
                             0,
                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
-  auto const expected = cudf::table_view{{*simple_list, *nested_list}};
+  auto list_leaf   = cudf::test::fixed_width_column_wrapper<int64_t>{7, 8};
+  auto list_struct = cudf::test::structs_column_wrapper{{list_leaf}};
+
+  auto const expected = cudf::table_view{{*simple_list, *nested_list, list_struct}};
 
   cudf::io::table_input_metadata expected_metadata(expected);
   expected_metadata.column_metadata[0].set_name("simple_list").set_parquet_field_id(1);
@@ -2487,6 +2493,12 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   expected_metadata.column_metadata[1].child(1).set_name("element").set_parquet_field_id(4);
   expected_metadata.column_metadata[1].child(1).child(1).set_name("element").set_parquet_field_id(
     5);
+  expected_metadata.column_metadata[2].set_name("list").set_parquet_field_id(6);
+  expected_metadata.column_metadata[2]
+    .child(0)
+    .set_name("list")
+    .set_parquet_field_id(7)
+    .set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
 
   auto const filepath = temp_env->get_temp_filepath("ListElementFieldIds.parquet");
   cudf::io::parquet_writer_options out_opts =
@@ -2502,7 +2514,8 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   [1] simple_list(id=1), [2] list(no id), [3] element(id=2)
   //   [4] nested_list(id=3), [5] list(no id), [6] element(id=4),
   //   [7] list(no id), [8] element(id=5)
-  ASSERT_GE(fmd.schema.size(), 9);
+  //   [9] list(id=6), [10] list(id=7)
+  ASSERT_GE(fmd.schema.size(), 11);
 
   ASSERT_TRUE(fmd.schema[1].field_id.has_value());
   EXPECT_EQ(fmd.schema[1].name, "simple_list");
@@ -2532,6 +2545,18 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   ASSERT_TRUE(fmd.schema[8].field_id.has_value());
   EXPECT_EQ(fmd.schema[8].name, "element");
   EXPECT_EQ(fmd.schema[8].field_id.value(), 5);
+
+  // User columns named `list` keep their names, field ids and encodings
+  ASSERT_TRUE(fmd.schema[9].field_id.has_value());
+  EXPECT_EQ(fmd.schema[9].name, "list");
+  EXPECT_EQ(fmd.schema[9].field_id.value(), 6);
+
+  ASSERT_TRUE(fmd.schema[10].field_id.has_value());
+  EXPECT_EQ(fmd.schema[10].name, "list");
+  EXPECT_EQ(fmd.schema[10].field_id.value(), 7);
+  auto const& encodings = fmd.row_groups[0].columns[2].meta_data.encodings;
+  EXPECT_NE(std::ranges::find(encodings, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
+            encodings.end());
 }
 
 TEST_F(ParquetWriterTest, Decimal128DeltaByteArray)

@@ -631,7 +631,7 @@ def test_parquet_reader_spark_decimals(datadir):
     assert_eq(expect, got)
 
 
-def test_parquet_reader_file_logical_type(datadir):
+def test_parquet_file_logical_type(datadir):
     # Written with arrow-rs (parquet 60.1.0), one column per way a FILE value
     # can appear: inline_only {inline, content_type}, external_whole {uri,
     # content_type, checksum}, external_prefix {uri, size}, external_range
@@ -772,6 +772,24 @@ def test_parquet_reader_file_logical_type(datadir):
     )
 
     assert_eq(cudf.DataFrame.from_arrow(expect), got)
+
+    # `inline` reads back as binary only if every group is written as FILE
+    buffer = BytesIO()
+    got.to_parquet(
+        buffer,
+        file_columns={
+            "inline_only",
+            "external_whole",
+            "external_prefix",
+            "external_range",
+            "inline_and_locator",
+            "repeated_file.list.element",
+            "file_list.list.element",
+            "nested.file",
+            "required_file",
+        },
+    )
+    assert_eq(cudf.read_parquet(buffer), got)
 
 
 @pytest.mark.parametrize(
@@ -3225,6 +3243,17 @@ def test_parquet_writer_non_string_label_options():
     assert fmd.schema.column(2).physical_type == "FIXED_LEN_BYTE_ARRAY"
     assert fmd.schema.column(3).converted_type == "NONE"
 
+    # pyarrow cannot open FILE groups, so check that `inline` reads back as
+    # binary, which only happens in a FILE group
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.DataFrame({0: [{"inline": "ab"}]}).to_parquet(
+            buffer, file_columns={0}
+        )
+    assert cudf.read_parquet(buffer)["0"].dtype == cudf.StructDtype(
+        {"inline": cudf.ListDtype("uint8")}
+    )
+
 
 def test_parquet_writer_nulls_pandas_read(tmp_path, pdf):
     pdf = pdf.copy()
@@ -4397,6 +4426,20 @@ def test_parquet_writer_roundtrip_with_arrow_schema(index):
     assert_eq(expected, got)
     assert_eq(expected, got2)
     assert_eq(expected, got3)
+
+
+def test_parquet_writer_binary_with_arrow_schema():
+    df = cudf.DataFrame(
+        {
+            "s": cudf.Series([1, 2], dtype="timedelta64[s]"),
+            "b": cudf.Series([[97], [98]], dtype=cudf.ListDtype("uint8")),
+        }
+    )
+    buffer = BytesIO()
+    df.to_parquet(buffer, store_schema=True, output_as_binary={"b"})
+
+    assert cudf.read_parquet(buffer)["s"].dtype == df["s"].dtype
+    assert pq.read_schema(buffer).field("b").type == pa.binary()
 
 
 def test_parquet_writer_int96_timestamps_and_arrow_schema():

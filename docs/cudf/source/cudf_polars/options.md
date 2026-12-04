@@ -112,7 +112,7 @@ Environment variables follow these patterns:
 | Field                    | Description                                                                                                                                         | Default     |
 |--------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `num_py_executors`       | Workers for the internal Python `ThreadPoolExecutor`.                                                                                               | `8`         |
-| `fallback_mode`          | Single-partition GPU fallback: `"warn-lazy"` warns after runtime consolidation, `"warn"` or `"raise"` report conservatively during lowering, and `"silent"` suppresses diagnostics. | `"warn-lazy"` |
+| `fallback_mode`          | Single-partition GPU fallback diagnostics. See below. | `"warn-lazy"` |
 | `rank_local_cpu_compute` | When to evaluate operations on the CPU with Polars: `"never"`, `"on_oom"` to run an operation on the CPU when it runs out of device memory or its memory reservation overbooks (even with `allow_overbooking_by_default` off), or `"always"`. Unsupported operations always run on the GPU. | `"never"`   |
 | `max_rows_per_partition` | Maximum number of rows per partition. Only used for in-memory `DataFrame` sources, never for disk IO or dynamic planning.                           | `1_000_000` |
 | `broadcast_limit`        | Maximum number of bytes for broadcast joins.                                                                                                        | auto        |
@@ -122,25 +122,17 @@ Environment variables follow these patterns:
 | `join_filter_pushdown`   | Configuration for join filter pushdown plan rewrites, dict or {class}`~cudf_polars.utils.config.JoinFilterPushdownOptions`. `None` disables.        | disabled     |
 | `sink_to_directory`      | Whether `.sink_*()` writes its output as a directory. The `spmd`, `ray`, and `dask` engines always use `True`; passing `False` raises `ValueError`. | `True`      |
 
-`warn` and `raise` are conservative checks performed while lowering the query
-plan, before execution. If the plan contains an operation without streaming
-support, they warn or raise regardless of how much data reaches that operation.
-This includes operations whose inputs already fit in a single partition, such
-as after a reduction.
+`warn` and `raise` conservatively report missing streaming support during
+lowering, regardless of how much data reaches each operation.
 
-To find out whether missing streaming support affects execution for your data,
-use `warn-lazy` (the default). It checks actual input chunks during execution and
-warns on rank 0 after an operation combined input chunks into a single partition.
-For multiple ranks, gathering nonduplicated inputs is conservatively treated as
-fallback, even if each rank has at most one chunk. Already duplicated inputs
-warn only when a local input contains more than one chunk. Serial multi-rank
-callback sinks use the same input check.
+Use `warn-lazy` (the default) to see whether missing streaming support affects
+execution for your data. It warns on rank 0 after an operation combines input
+chunks into a single partition. Gathering nonduplicated inputs across ranks counts
+conservatively as fallback, even with at most one chunk per rank.
 
-`silent` suppresses these diagnostics. These modes govern single-partition GPU
-execution and are independent of `rank_local_cpu_compute`.
-
-Runtime warnings originate on workers with Ray and Dask and may appear in worker
-logs rather than as catchable warnings in the client process.
+`silent` suppresses these diagnostics. These settings govern single-partition
+GPU execution independently of `rank_local_cpu_compute`. With Ray and Dask,
+runtime warnings may appear in worker logs instead of the client process.
 
 ### Category: `engine`
 

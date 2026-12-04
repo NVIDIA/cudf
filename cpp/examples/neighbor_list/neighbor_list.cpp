@@ -74,21 +74,21 @@ std::vector<std::string> parse_inputs(std::string const& arg)
 }
 
 /**
- * @brief Get the letters of the methods to run from the keyword
+ * @brief Get the letters of the implementations to run from the keyword
  *
  * @param input keyword: one or more of A, B, C, D (e.g. BCD), or all (case insensitive)
- * @return Method letters
+ * @return Implementation letters
  */
-std::string get_methods(std::string input)
+std::string get_impls(std::string input)
 {
-  constexpr std::string_view all_methods = "ABCD";
+  constexpr std::string_view all_impls = "ABCD";
   std::ranges::transform(input, input.begin(), ::toupper);
-  if (input == "ALL") { return std::string{all_methods}; }
+  if (input == "ALL") { return std::string{all_impls}; }
   CUDF_EXPECTS(
     not input.empty() and
       std::ranges::all_of(
-        input, [&](char letter) { return all_methods.find(letter) != std::string_view::npos; }),
-    "Method must be one or more of A, B, C, D, or all",
+        input, [&](char letter) { return all_impls.find(letter) != std::string_view::npos; }),
+    "Implementation must be one or more of A, B, C, D, or all",
     std::invalid_argument);
   return input;
 }
@@ -99,13 +99,13 @@ std::string get_methods(std::string input)
 void inline print_usage()
 {
   std::cout << std::format(
-    "\nUsage: neighbor_list [--input <input>] [--iterations <N>] [--method <methods>]\n"
+    "\nUsage: neighbor_list [--input <input>] [--iterations <N>] [--impl <impls>]\n"
     "                     [--full-shell <Y/N>] [--check-error <Y/N>]\n\n"
     "Input: comma-separated parquet files with FP32 or FP64 columns x, y, z\n"
     "       (default: particles.parquet)\n"
-    "Methods: one or more of A (chained primitives), B (jit ast), C (fused jit),\n"
+    "Implementations: one or more of A (chained primitives), B (jit ast), C (fused jit),\n"
     "         D (handwritten kernel), e.g. BCD, or all (default)\n\n"
-    "Example usage: neighbor_list --input particles.parquet --iterations 5 --method BCD\n\n");
+    "Example usage: neighbor_list --input particles.parquet --iterations 5 --impl BCD\n\n");
 }
 
 /**
@@ -120,7 +120,7 @@ std::unordered_map<std::string, std::string> parse_args(int argc, char const** a
   // Keyword arguments and their defaults
   auto args = std::unordered_map<std::string, std::string>{{"--input", "particles.parquet"},
                                                            {"--iterations", "5"},
-                                                           {"--method", "all"},
+                                                           {"--impl", "all"},
                                                            {"--full-shell", "N"},
                                                            {"--check-error", "N"}};
   for (int i = 1; i < argc; i += 2) {
@@ -167,14 +167,14 @@ particle_system make_particle_system(cudf::table_view xyz,
  *
  * Command line parameters, all optional:
  * --input: comma-separated parquet file names/paths (default: "particles.parquet")
- * --iterations: hot iterations per method (default: 5)
- * --method: one or more of A, B, C, D (e.g. BCD), or all (default: all)
+ * --iterations: hot iterations per implementation (default: 5)
+ * --impl: one or more of A, B, C, D (e.g. BCD), or all (default: all)
  * --full-shell: search all 27 neighbor cells instead of 14 (default: N)
  * --check-error: move a particle outside the box and expect the binning UDF to report
- *   `out_of_box_error` instead of running the methods (default: N)
+ *   `out_of_box_error` instead of running the implementations (default: N)
  *
  * Example invocation from directory `cudf/cpp/examples/neighbor_list`:
- * ./build/neighbor_list --input particles.parquet --iterations 5 --method all
+ * ./build/neighbor_list --input particles.parquet --iterations 5 --impl all
  */
 int main(int argc, char const** argv)
 {
@@ -182,11 +182,11 @@ int main(int argc, char const** argv)
 
   auto const input       = args["--input"];
   auto const reps        = std::stoi(args["--iterations"]);
-  auto const methods_run = get_methods(args["--method"]);
+  auto const impls_run   = get_impls(args["--impl"]);
   auto const shell_kind  = get_boolean(args["--full-shell"]) ? shell::full : shell::half;
   auto const check_error = get_boolean(args["--check-error"]);
 
-  // Wrap the memory resource to record the peak memory of each method.
+  // Wrap the memory resource to record the peak memory of each implementation.
   auto constexpr is_pool_used = false;
   auto stats_mr = rmm::mr::statistics_resource_adaptor{create_memory_resource(is_pool_used)};
   cudf::set_current_device_resource(stats_mr);
@@ -206,7 +206,7 @@ int main(int argc, char const** argv)
   // Bytes of one (home, neighbor) row pair
   constexpr double bytes_per_pair = 2 * sizeof(cudf::size_type);
 
-  using method_fn = result (*)(
+  using impl_fn = result (*)(
     particle_system const&, box_params const&, shell, cuda::stream_ref, cudf::memory_resources);
 
   // Iterate over the input sources
@@ -220,7 +220,7 @@ int main(int argc, char const** argv)
     auto const real          = xyz->get_column(0).type();
     auto const rel_tolerance = tolerance(real);
 
-    // Generate the candidate pairs, shared by all methods and not timed
+    // Generate the candidate pairs, shared by all implementations and not timed
     auto const system         = make_particle_system(xyz->view(), params, shell_kind, stream, mr);
     auto const num_candidates = system.candidates.home->size();
 
@@ -236,30 +236,30 @@ int main(int argc, char const** argv)
       num_candidates,
       num_candidates * bytes_per_pair / bytes_per_mib);
 
-    std::array<std::pair<std::string_view, method_fn>, 4> const methods{{
-      {"A chained primitives", run_neighbor_list<method::chained_primitives>},
-      {"B jit ast", run_neighbor_list<method::jit_ast>},
-      {"C fused jit", run_neighbor_list<method::fused_jit>},
-      {"D handwritten kernel", run_neighbor_list<method::handwritten_kernel>},
+    std::array<std::pair<std::string_view, impl_fn>, 4> const implementations{{
+      {"A chained primitives", run_neighbor_list<impl::chained_primitives>},
+      {"B jit ast", run_neighbor_list<impl::jit_ast>},
+      {"C fused jit", run_neighbor_list<impl::fused_jit>},
+      {"D handwritten kernel", run_neighbor_list<impl::handwritten_kernel>},
     }};
 
-    // Run only the selected methods
+    // Run only the selected implementations
     auto const selected = [&](std::string_view name) {
-      return methods_run.find(name.front()) != std::string::npos;
+      return impls_run.find(name.front()) != std::string::npos;
     };
 
     std::cout << std::format("{:<22}{:>11}{:>11}{:>10}{:>11}{:>11}\n",
-                             "method",
+                             "implementation",
                              "pairs",
                              "cold ms",
                              "hot ms",
                              "peak MB",
                              "Gcand/s");
 
-    // The first method that runs is the reference the others are checked against
+    // The first implementation that runs is the reference the others are checked against
     std::unique_ptr<cudf::table> expected_pairs;
     double expected_energy = 0;
-    for (auto const& [name, fn] : methods) {
+    for (auto const& [name, fn] : implementations) {
       if (not selected(name)) { continue; }
       cudf::scoped_range range{std::string{name}};
       std::optional<result> out;
@@ -306,6 +306,6 @@ int main(int argc, char const** argv)
     }
   }
 
-  std::cout << "All methods agree\n";
+  std::cout << "All implementations agree\n";
   return 0;
 }

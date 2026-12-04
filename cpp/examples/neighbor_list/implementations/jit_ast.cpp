@@ -158,15 +158,15 @@ result jit_ast(particle_system const& system,
 }  // namespace
 
 /**
- * @brief Method B: a JIT-compiled AST join predicate (`filter_join_indices_jit`) and AST energy
- * expression (`compute_column_jit`)
+ * @brief Implementation B: a JIT-compiled AST join predicate (`filter_join_indices_jit`) and AST
+ * energy expression (`compute_column_jit`)
  */
 template <>
-result run_neighbor_list<method::jit_ast>(particle_system const& system,
-                                          box_params const& params,
-                                          shell shell_kind,
-                                          cuda::stream_ref stream,
-                                          cudf::memory_resources mr)
+result run_neighbor_list<impl::jit_ast>(particle_system const& system,
+                                        box_params const& params,
+                                        shell shell_kind,
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   return dispatch_real(system.particles->get_column(0).type(), [&]<typename T>() {
     return jit_ast<T>(system, params, shell_kind, stream, mr);

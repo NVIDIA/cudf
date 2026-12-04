@@ -108,15 +108,15 @@ extern "C" __device__ cudf::errc nl_lj_within_cutoff_{1}(cudf::size_type home,
 }  // namespace
 
 /**
- * @brief Method C: one fused JIT join predicate UDF (`filter_join_indices_jit`) that also sums the
- * energy
+ * @brief Implementation C: one fused JIT join predicate UDF (`filter_join_indices_jit`) that also
+ * sums the energy
  */
 template <>
-result run_neighbor_list<method::fused_jit>(particle_system const& system,
-                                            box_params const& params,
-                                            shell shell_kind,
-                                            cuda::stream_ref stream,
-                                            cudf::memory_resources mr)
+result run_neighbor_list<impl::fused_jit>(particle_system const& system,
+                                          box_params const& params,
+                                          shell shell_kind,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   auto const temp_mr    = mr.as_temporary();

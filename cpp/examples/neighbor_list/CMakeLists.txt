@@ -111,7 +111,7 @@ rtcx_embed(
   neighbor_list_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
 )
 
-# Host utilities and the embedded UDF fragments, shared by the methods and the driver.
+# Host utilities and the embedded UDF fragments, shared by the implementations and the driver.
 add_library(
   neighbor_list_utils STATIC common_utils.cpp
                              ${neighbor_list_fragments_SOURCE_DIR}/neighbor_list_fragments.s
@@ -127,23 +127,24 @@ target_link_libraries(
 )
 add_dependencies(neighbor_list_utils neighbor_list_fragments)
 
-# Methods library
+# Implementations library
 add_library(
-  neighbor_list_methods STATIC methods/chained_primitives.cpp methods/jit_ast.cpp
-                               methods/fused_jit.cpp methods/handwritten_kernel.cu
+  neighbor_list_implementations STATIC
+  implementations/chained_primitives.cpp implementations/jit_ast.cpp implementations/fused_jit.cpp
+  implementations/handwritten_kernel.cu
 )
 target_compile_options(
-  neighbor_list_methods PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDF_CUDA_FLAGS}>"
+  neighbor_list_implementations PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDF_CUDA_FLAGS}>"
 )
 target_link_libraries(
-  neighbor_list_methods
+  neighbor_list_implementations
   PUBLIC neighbor_list_utils
   PRIVATE $<BUILD_LOCAL_INTERFACE:nvtx3::nvtx3-cpp>
 )
 
 add_executable(neighbor_list neighbor_list.cpp)
 target_link_libraries(
-  neighbor_list PRIVATE neighbor_list_methods $<BUILD_LOCAL_INTERFACE:nvtx3::nvtx3-cpp>
+  neighbor_list PRIVATE neighbor_list_implementations $<BUILD_LOCAL_INTERFACE:nvtx3::nvtx3-cpp>
 )
 install(TARGETS neighbor_list DESTINATION bin/examples/libcudf/neighbor_list)
 

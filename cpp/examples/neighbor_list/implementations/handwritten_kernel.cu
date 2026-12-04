@@ -298,14 +298,14 @@ result handwritten_kernel(particle_system const& system,
 }  // namespace
 
 /**
- * @brief Method D: one handwritten CUDA kernel
+ * @brief Implementation D: one handwritten CUDA kernel
  */
 template <>
-result run_neighbor_list<method::handwritten_kernel>(particle_system const& system,
-                                                     box_params const& params,
-                                                     shell shell_kind,
-                                                     cuda::stream_ref stream,
-                                                     cudf::memory_resources mr)
+result run_neighbor_list<impl::handwritten_kernel>(particle_system const& system,
+                                                   box_params const& params,
+                                                   shell shell_kind,
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr)
 {
   return dispatch_real(system.particles->get_column(0).type(), [&]<typename T>() {
     return handwritten_kernel<T>(system, params, shell_kind, stream, mr);

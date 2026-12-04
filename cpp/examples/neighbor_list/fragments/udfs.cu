@@ -128,8 +128,9 @@ __device__ cudf::errc bin_particle(int32_t* cell, T x, T y, T z, T box, int32_t 
 /**
  * @brief Checks whether the pair (home, neighbor) lies within rounding distance of the cutoff
  *
- * Methods round the squared distance differently, so a pair at the cutoff may be kept by one method
- * and dropped by another. Such pairs are the only allowed differences between methods.
+ * Implementations round the squared distance differently, so a pair at the cutoff may be kept by
+ * one implementation and dropped by another. Such pairs are the only allowed differences between
+ * implementations.
  *
  * @tparam T Position type, `float` or `double`
  * @param[out] out Whether |r^2 - rc^2| <= `rel_tolerance` * rc^2

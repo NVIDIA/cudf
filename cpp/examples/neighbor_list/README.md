@@ -33,20 +33,22 @@ The example uses reduced LJ units ($\varepsilon = \sigma = 1$), a density of 0.8
 
 ## Implementations
 
-Steps 1 and 2 run once and are shared by all methods: a transform UDF computes the cell of each
-particle, an indexed transform UDF lists the cells of each particle's half shell, and an inner join
-on the cell pairs each particle with the particles of those cells. Step 3 is implemented in the four
-following ways:
+Steps 1 and 2 are the same for all implementations and run only once. Step 1 computes the cell of
+each particle with a transform UDF, then sorts the particles by cell. Step 2 lists the cells of each
+particle's half shell with an indexed transform UDF, then pairs each particle with the particles of
+those cells with an inner join on the cell.
 
-| Method | Details | Kernels per call |
+Step 3 is implemented in four ways:
+
+| Implementation | Details | Kernels per call |
 |---|---|---:|
-| Chained primitives | libcudf APIs, one kernel per arithmetic step | 96 |
-| JIT AST | AST join predicate (`filter_join_indices_jit`) that keeps each pair, then `gather` and an AST energy expression (`compute_column_jit`), followed by `reduce` | 19 |
-| Fused JIT | Single join predicate UDF (`filter_join_indices_jit`), compiled at runtime, that keeps each pair and adds its energy to partial sums | 7 |
-| Handwritten kernel | Single handwritten CUDA kernel, the performance ceiling | 1 |
+| Chained primitives | `gather`, `binary_operation`, `unary_operation`, `apply_retention_mask` and `reduce`, one kernel per arithmetic step | 96 |
+| JIT AST | `filter_join_indices_jit` with an AST join predicate that keeps each pair, then `gather`, `compute_column_jit` with an AST energy expression and `reduce` | 19 |
+| Fused JIT | `filter_join_indices_jit` with a single join predicate UDF, compiled at runtime, that keeps each pair and adds its energy to partial sums | 7 |
+| Handwritten kernel | A single handwritten CUDA kernel, the performance ceiling | 1 |
 
-Kernel counts leave out the one-element copies of scalar operands. The results from each method
-are checked against each other on the device.
+Kernel counts leave out the one-element copies of scalar operands. The results of all
+implementations are checked against each other on the device.
 
 ## Compile and execute
 
@@ -55,13 +57,13 @@ are checked against each other on the device.
 cmake -S . -B build/
 # Build
 cmake --build build/ --parallel $PARALLEL_LEVEL
-# Usage: neighbor_list [--input <input>] [--iterations <N>] [--method <ABCD|all>]
+# Usage: neighbor_list [--input <input>] [--iterations <N>] [--impl <ABCD|all>]
 #                      [--full-shell <Y/N>] [--check-error <Y/N>]
-# Execute all methods on the sample
+# Execute all implementations on the sample
 build/neighbor_list --input particles.parquet --iterations 5
-# Generate a larger input and run only the fused JIT method
+# Generate a larger input and run only the fused JIT implementation
 build/particles_generator 1048576 particles_1m.parquet
-build/neighbor_list --input particles_1m.parquet --method C
+build/neighbor_list --input particles_1m.parquet --impl C
 ```
 
 If your machine does not come with a pre-built libcudf binary, expect the

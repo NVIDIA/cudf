@@ -378,7 +378,7 @@ void check_results_equal(std::string_view name,
   // Check if the pairs are equal
   if (cudf::tables_equal(expected_pairs, pairs, cudf::null_equality::EQUAL, stream)) { return; }
 
-  // Pairs kept by only one of the two methods must lie at the cutoff
+  // Pairs kept by only one of the two implementations must lie at the cutoff
   auto const temp_mr = mr.as_temporary();
   auto const missing = set_difference(expected_pairs, pairs, stream, temp_mr);
   auto const extra   = set_difference(pairs, expected_pairs, stream, temp_mr);

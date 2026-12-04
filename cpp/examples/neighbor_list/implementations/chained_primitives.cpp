@@ -117,15 +117,15 @@ result chained_primitives(particle_system const& system,
 }  // namespace
 
 /**
- * @brief Method A: chained libcudf primitives (gather, binary/unary ops, apply_retention_mask,
- * reduce)
+ * @brief Implementation A: chained libcudf primitives (gather, binary/unary ops,
+ * apply_retention_mask, reduce)
  */
 template <>
-result run_neighbor_list<method::chained_primitives>(particle_system const& system,
-                                                     box_params const& params,
-                                                     shell shell_kind,
-                                                     cuda::stream_ref stream,
-                                                     cudf::memory_resources mr)
+result run_neighbor_list<impl::chained_primitives>(particle_system const& system,
+                                                   box_params const& params,
+                                                   shell shell_kind,
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr)
 {
   return dispatch_real(system.particles->get_column(0).type(), [&]<typename T>() {
     return chained_primitives<T>(system, params, shell_kind, stream, mr);

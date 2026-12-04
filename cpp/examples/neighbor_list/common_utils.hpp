@@ -287,7 +287,7 @@ candidate_pairs join_cells(cudf::column_view cell,
 
 /**
  * @brief Returns the pairs as sorted rows (min(home, neighbor), max(home, neighbor)), independent
- * of the output order and direction of a method
+ * of the output order and direction of an implementation
  *
  * @param home Home particle rows
  * @param neighbor Neighbor particle rows
@@ -301,19 +301,19 @@ std::unique_ptr<cudf::table> canonical_pairs(cudf::column_view home,
                                              cudf::memory_resources mr);
 
 /**
- * @brief Checks a method's pairs and energy against the expected ones, on the device
+ * @brief Checks an implementation's pairs and energy against the expected ones, on the device
  *
- * The pair sets may differ only by pairs within rounding distance of the cutoff, which methods
- * round differently.
+ * The pair sets may differ only by pairs within rounding distance of the cutoff, which
+ * implementations round differently.
  *
  * @throws std::logic_error if any other pair differs or the energies differ by more than
  * `rel_tolerance`
  *
- * @param name Method name, for the error message
+ * @param name Implementation name, for the error message
  * @param expected_pairs Expected canonical pairs
- * @param pairs Canonical pairs of the method
+ * @param pairs Canonical pairs of the implementation
  * @param expected_energy Expected energy
- * @param energy Energy of the method
+ * @param energy Energy of the implementation
  * @param particles Particles x, y, z, cell the pair rows refer to
  * @param params Box parameters
  * @param rel_tolerance Relative tolerance on r^2 and on the energy
@@ -332,7 +332,7 @@ void check_results_equal(std::string_view name,
                          cudf::memory_resources mr);
 
 /**
- * @brief Particles (x, y, z, cell) and their candidate pairs, shared by all methods
+ * @brief Particles (x, y, z, cell) and their candidate pairs, shared by all implementations
  */
 struct particle_system {
   std::unique_ptr<cudf::table> particles;  ///< Particles x, y, z, cell
@@ -340,7 +340,7 @@ struct particle_system {
 };
 
 /**
- * @brief Output of one method: the kept pairs and their total energy
+ * @brief Output of one implementation: the kept pairs and their total energy
  */
 struct result {
   std::unique_ptr<cudf::column> home;      ///< Home particle rows of the kept pairs
@@ -351,7 +351,7 @@ struct result {
 /**
  * @brief Ways to keep the candidate pairs within the cutoff and sum their Lennard-Jones energy
  */
-enum class method : int8_t {
+enum class impl : int8_t {
   chained_primitives,  ///< A: chained libcudf primitives
   jit_ast,             ///< B: JIT-compiled AST expressions
   fused_jit,           ///< C: one fused JIT join predicate UDF
@@ -361,9 +361,9 @@ enum class method : int8_t {
 /**
  * @brief Keeps the candidate pairs within the cutoff and sums their Lennard-Jones energy
  *
- * Each method's source file under `methods/` defines its specialization.
+ * Each implementation's source file under `implementations/` defines its specialization.
  *
- * @tparam M Method to run
+ * @tparam M Implementation to run
  * @param system Particles and their candidate pairs
  * @param params Box parameters
  * @param shell_kind Neighbor cell shell
@@ -371,7 +371,7 @@ enum class method : int8_t {
  * @param mr Device memory resources used to allocate the returned pairs
  * @return Kept pairs and their total energy
  */
-template <method M>
+template <impl M>
 result run_neighbor_list(particle_system const& system,
                          box_params const& params,
                          shell shell_kind,
@@ -379,29 +379,29 @@ result run_neighbor_list(particle_system const& system,
                          cudf::memory_resources mr);
 
 template <>
-result run_neighbor_list<method::chained_primitives>(particle_system const& system,
-                                                     box_params const& params,
-                                                     shell shell_kind,
-                                                     cuda::stream_ref stream,
-                                                     cudf::memory_resources mr);
+result run_neighbor_list<impl::chained_primitives>(particle_system const& system,
+                                                   box_params const& params,
+                                                   shell shell_kind,
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr);
 
 template <>
-result run_neighbor_list<method::jit_ast>(particle_system const& system,
+result run_neighbor_list<impl::jit_ast>(particle_system const& system,
+                                        box_params const& params,
+                                        shell shell_kind,
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr);
+
+template <>
+result run_neighbor_list<impl::fused_jit>(particle_system const& system,
                                           box_params const& params,
                                           shell shell_kind,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr);
 
 template <>
-result run_neighbor_list<method::fused_jit>(particle_system const& system,
-                                            box_params const& params,
-                                            shell shell_kind,
-                                            cuda::stream_ref stream,
-                                            cudf::memory_resources mr);
-
-template <>
-result run_neighbor_list<method::handwritten_kernel>(particle_system const& system,
-                                                     box_params const& params,
-                                                     shell shell_kind,
-                                                     cuda::stream_ref stream,
-                                                     cudf::memory_resources mr);
+result run_neighbor_list<impl::handwritten_kernel>(particle_system const& system,
+                                                   box_params const& params,
+                                                   shell shell_kind,
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr);

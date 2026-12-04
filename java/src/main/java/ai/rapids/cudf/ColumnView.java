@@ -5338,7 +5338,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long getNativeOffsetsAddress(long viewHandle) throws CudfException;
   private static native long getNativeOffsetsLength(long viewHandle) throws CudfException;
 
-  private static native long getNativeValidityAddress(long viewHandle) throws CudfException;
+  static native long getNativeValidityAddress(long viewHandle) throws CudfException;
   private static native long getNativeValidityLength(long viewHandle) throws CudfException;
 
   static native long makeCudfColumnView(int type, int scale, long data, long dataSize, long offsets,

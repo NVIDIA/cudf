@@ -874,6 +874,7 @@ nitpick_ignore = [
     ("py:class", "pl.Expr"),
     ("py:class", "pl.GPUEngine"),
     ("py:class", "pl.LazyFrame"),
+    ("py:class", "pl.QueryOptFlags"),
     ("py:class", "polars.LazyFrame"),
     ("py:class", "polars.DataFrame"),
     ("py:class", "polars.dataframe.frame.DataFrame"),

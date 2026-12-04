@@ -1285,18 +1285,17 @@ std::optional<std::string_view> decode_ipc_message(std::string_view const serial
     return std::nullopt;
   }
 
-  // Check if the remaining message size is smaller than the expected metadata length
-  // TODO: Since the arrow:schema message doesn't have a body,
-  // the following check may be made tighter from < to ==
+  // The message has no body, but trailing bytes are allowed: Arrow Go appends an end-of-stream
+  // marker after the schema
   if (message_size < metadata_len) {
     CUDF_LOG_WARN("Parquet reader encountered unexpected arrow:schema message length.",
                   "arrow:schema not processed.");
     return std::nullopt;
   }
 
-  // All good, return the current message_buf as string_view
+  // All good, return the metadata (without any trailing bytes) as string_view
   return std::string_view{message_buf,
-                          static_cast<std::basic_string_view<char>::size_type>(message_size)};
+                          static_cast<std::basic_string_view<char>::size_type>(metadata_len)};
 }
 
 /**

@@ -197,16 +197,11 @@ class compressed_host_buffer_source final : public datasource {
   std::vector<std::uint8_t> _decompressed_buffer;
 };
 
-// Return total size of sources enclosing the passed range
-std::size_t sources_size(host_span<std::unique_ptr<datasource>> const sources,
-                         std::size_t range_offset,
-                         std::size_t range_size)
+// Return total size of all sources
+std::size_t sources_size(host_span<std::unique_ptr<datasource>> const sources)
 {
-  return std::accumulate(sources.begin(), sources.end(), 0ul, [=](std::size_t sum, auto& source) {
-    auto const size = source->size();
-    // TODO take care of 0, 0, or *, 0 case.
-    return sum +
-           (range_size == 0 or range_offset + range_size > size ? size - range_offset : range_size);
+  return std::accumulate(sources.begin(), sources.end(), 0ul, [](std::size_t sum, auto& source) {
+    return sum + source->size();
   });
 }
 
@@ -301,7 +296,7 @@ get_record_range_raw_input(host_span<std::unique_ptr<datasource>> sources,
 {
   CUDF_FUNC_RANGE();
 
-  std::size_t const total_source_size = sources_size(sources, 0, 0);
+  std::size_t const total_source_size = sources_size(sources);
   auto constexpr num_delimiter_chars  = 1;
   auto const delimiter                = reader_opts.get_delimiter();
   auto const num_extra_delimiters     = num_delimiter_chars * sources.size();
@@ -556,7 +551,7 @@ table_with_metadata read_json_impl(host_span<std::unique_ptr<datasource>> source
                                    cudf::memory_resources mr,
                                    read_json_diagnostics* diagnostics_out = nullptr)
 {
-  std::size_t const total_source_size = sources_size(sources, 0, 0);
+  std::size_t const total_source_size = sources_size(sources);
 
   // Batching is enabled only for JSONL inputs, not regular JSON files
   CUDF_EXPECTS(

@@ -152,6 +152,22 @@ def _plc_write_parquet(
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
             num_index_cols_meta = 0
 
+        if get_option("mode.pandas_compatible"):
+            # Non-string column labels are written as `str(label)`, so match
+            # the column selectors against the same names
+            if skip_compression is not None:
+                skip_compression = {str(k) for k in skip_compression}
+            if output_as_binary is not None:
+                output_as_binary = {str(k) for k in output_as_binary}
+            if column_encoding is not None:
+                column_encoding = {
+                    str(k): v for k, v in column_encoding.items()
+                }
+            if column_type_length is not None:
+                column_type_length = {
+                    str(k): v for k, v in column_type_length.items()
+                }
+
         for i, name in enumerate(table._column_names, num_index_cols_meta):
             if not isinstance(name, str):
                 if get_option("mode.pandas_compatible"):

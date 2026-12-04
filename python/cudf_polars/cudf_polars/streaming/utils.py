@@ -68,11 +68,6 @@ def _fallback_inform(
             )
 
 
-def _dynamic_planning_on(config_options: ConfigOptions[StreamingExecutor]) -> bool:
-    """Check if dynamic planning is enabled."""
-    return config_options.executor.dynamic_planning is not None
-
-
 def _lower_ir_fallback(
     ir: IR,
     rec: LowerIRTransformer,

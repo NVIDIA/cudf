@@ -58,6 +58,10 @@ pushd parquet_inspect || exit
 run_example ./parquet_inspect example.parquet
 popd || exit
 
+pushd smith_waterman || exit
+run_example ./smith_waterman --reads reads.parquet --reference reference.parquet --iterations 1
+popd || exit
+
 pushd strings || exit
 run_example ./custom_optimized names.csv
 run_example ./custom_prealloc names.csv

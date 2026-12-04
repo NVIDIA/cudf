@@ -898,6 +898,24 @@ def test_groupby_unique_unsupported_raises(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+def test_groupby_unique_of_aggregation_nested_falls_back(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    # The mean of an all-null group is null, and ``is_null`` must see that value
+    # and not the singleton list that holds it.
+    q = (
+        pl.LazyFrame(
+            {"g": [1, 1, 2, 2], "x": [None, None, 1.0, 3.0]},
+            schema={"g": pl.Int64, "x": pl.Float64},
+        )
+        .group_by("g")
+        .agg(pl.col("x").mean().unique().is_null().unique().alias("out"))
+        .sort("g")
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+    assert_frame_equal(q.collect(engine=pl.GPUEngine(raise_on_fail=False)), q.collect())
+
+
 @pytest.mark.filterwarnings(
     "ignore:`is_in` with a collection of the same datatype:DeprecationWarning"
 )

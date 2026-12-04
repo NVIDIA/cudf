@@ -370,6 +370,12 @@ def decompose_single_agg(
                 "Grouped unique mixing row-aligned values with a literal column"
             )
 
+        if not is_top:
+            # A parent that is not handled below would apply its operation to the
+            # list instead of to its elements.
+            raise NotImplementedError(
+                "Grouped unique requires a list-aware parent expression"
+            )
         child_aggs, child_post = decompose_single_agg(
             expr.NamedExpr(next(name_generator), child),
             name_generator,
@@ -379,10 +385,6 @@ def decompose_single_agg(
         if not child_aggs or any(has_agg for _, has_agg in child_aggs):
             return child_aggs, named_expr.reconstruct(
                 ListSingleton(dtype, child_post.value)
-            )
-        if not is_top:
-            raise NotImplementedError(
-                "Grouped unique requires a list-aware parent expression"
             )
         request = expr.Agg(
             dtype,

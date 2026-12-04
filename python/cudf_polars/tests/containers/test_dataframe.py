@@ -260,7 +260,6 @@ def test_to_polars_time():
     time_column = plc.unary.bit_cast(
         plc.Column.from_arrow(values, stream=stream),
         plc.DataType(plc.TypeId.TIMESTAMP_NANOSECONDS),
-        stream=stream,
     )
     other = pl.Series("a", [4, 3, 2, 1], dtype=pl.Int64)
     df = DataFrame(

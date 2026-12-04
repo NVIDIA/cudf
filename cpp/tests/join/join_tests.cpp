@@ -4014,6 +4014,12 @@ TEST_F(SortMergeJoinKeyShapeTest, SlicedAndNestedKeysNullsUnequal)
     lcw keys{{{0}, {1}}, {{{2, 0}, null_at(1)}, {3}}, {{4}, {5}}};
     check(keys, keys);
   }
+  // A list field of a struct key
+  {
+    lcw field{{1}, {}, {{2, 0}, null_at(1)}};
+    cudf::test::structs_column_wrapper keys{{field}};
+    check(keys, keys);
+  }
   // A NaN field is not a null
   {
     column_wrapper<double> field{{1.0, std::numeric_limits<double>::quiet_NaN(), 3.0},

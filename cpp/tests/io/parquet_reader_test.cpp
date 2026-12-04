@@ -7271,6 +7271,58 @@ TEST_F(ParquetReaderTest, InvalidFooterMagic)
   EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
 }
 
+TEST_F(ParquetReaderTest, TruncatedFixedLenByteArrayThrows)
+{
+  using cudf::io::column_encoding;
+  using cudf::io::parquet::Encoding;
+  auto const col = cudf::test::lists_column_wrapper<uint8_t>{
+    {'a', 'b', 'c', 'd'}, {'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}, {'m', 'n', 'o', 'p'}};
+  auto const expected = table_view{{col}};
+
+  for (auto const& [encoding, parquet_encoding] :
+       {std::pair{column_encoding::PLAIN, Encoding::PLAIN},
+        std::pair{column_encoding::BYTE_STREAM_SPLIT, Encoding::BYTE_STREAM_SPLIT}}) {
+    SCOPED_TRACE(std::format("encoding {}", static_cast<int>(encoding)));
+    cudf::io::table_input_metadata metadata(expected);
+    metadata.column_metadata[0].set_type_length(4).set_output_as_binary(true).set_encoding(
+      encoding);
+
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+        .metadata(metadata)
+        .compression(cudf::io::compression_type::NONE)
+        .dictionary_policy(cudf::io::dictionary_policy::NEVER));
+
+    auto const footer =
+      cudf::io::read_parquet_footers(cudf::io::make_datasources(cudf::io::source_info{
+                                       cudf::host_span<char const>{buffer.data(), buffer.size()}}))
+        .front();
+    auto const& encodings = footer.row_groups[0].columns[0].meta_data.encodings;
+    ASSERT_NE(std::ranges::find(encodings, parquet_encoding), encodings.end());
+
+    // Clipped reads have str_bytes < dict_size; stream stride must still use the full page
+    auto const clipped = cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(
+        cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+        .skip_rows(2)
+        .build());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {2, 4}).front(), clipped.tbl->view());
+
+    // Widen the declared width: 5 leaves a partial last value, 8 leaves whole values missing
+    for (int const width : {5, 8}) {
+      SCOPED_TRACE(std::format("type_length {}", width));
+      auto malformed = buffer;
+      edit_footer(malformed, [width](auto& fmd) { fmd.schema[1].type_length = width; });
+      auto const read_opts =
+        cudf::io::parquet_reader_options::builder(
+          cudf::io::source_info{cudf::host_span<char const>{malformed.data(), malformed.size()}})
+          .build();
+      EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+    }
+  }
+}
+
 TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
 {
   // Cover a partial window, the sequential scan (>64-byte average), and a full-window refill.

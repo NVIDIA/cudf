@@ -289,6 +289,8 @@ dependencies:
         packages:
           - numpy
           - pytorch>=2.4.0
+          # Ensure we get a CUDA build.
+          - libtorch=*=cuda*
     specific:
       - output_types: conda
         matrices:
@@ -337,6 +339,8 @@ dependencies:
           - scipy
           - scikit-learn
           - xgboost>=2.0.1
+          # Ensure we get a CUDA build.
+          - libxgboost=*=cuda*
   test_catboost:
     common:
       - output_types: conda

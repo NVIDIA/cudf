@@ -80,37 +80,40 @@ struct scan_dispatcher {
 };
 
 /**
- * @brief Computes an exclusive count scan of the input column
+ * @brief Computes an exclusive count scan
  *
- * The output element at `i` is the number of rows (or valid rows if `count_valid` is true)
- * in the range `[0, i)` of the input. The output type is always `size_type`.
+ * The output element at `i` is the number of rows in the range `[0, i)` whose bit is set
+ * in `mask`, or simply `i` if `mask` is null. The output type is always `size_type`.
  *
- * @param input Input column view
- * @param count_valid If true, only valid rows are counted; otherwise all rows are counted
+ * The output null mask of the scan is passed here so a `column_device_view` of the input
+ * is not needed. For compound inputs (e.g. dictionary or strings) creating one would
+ * synchronize the stream. This gives the same results as counting the input's valid rows:
+ * with `null_policy::EXCLUDE` the output mask is a copy of the input's null mask, and with
+ * `null_policy::INCLUDE` every row in `[0, i)` of a valid output row `i` is valid in the input.
+ *
+ * @param size Number of rows in the input
+ * @param mask Output null mask with no offset, or nullptr to count all rows
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return Output column with the count scan results
  */
-std::unique_ptr<column> count_scan(column_view const& input,
-                                   bool count_valid,
+std::unique_ptr<column> count_scan(size_type size,
+                                   bitmask_type const* mask,
                                    cuda::stream_ref stream,
                                    cudf::memory_resources mr)
 {
   auto output_column = make_numeric_column(
-    data_type{type_to_id<size_type>()}, input.size(), cudf::mask_state::UNALLOCATED, stream, mr);
-  if (input.is_empty()) { return output_column; }
+    data_type{type_to_id<size_type>()}, size, cudf::mask_state::UNALLOCATED, stream, mr);
+  if (size == 0) { return output_column; }
 
-  auto d_input     = column_device_view::create(input, stream);
   auto const begin = make_counting_transform_iterator(
-    0,
-    cuda::proclaim_return_type<size_type>(
-      [d_input = *d_input, count_valid] __device__(size_type idx) -> size_type {
-        return static_cast<size_type>(!count_valid || d_input.is_valid(idx));
-      }));
+    0, cuda::proclaim_return_type<size_type>([mask] __device__(size_type idx) -> size_type {
+      return static_cast<size_type>(mask == nullptr || bit_is_set(mask, idx));
+    }));
 
   thrust::exclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                          begin,
-                         begin + input.size(),
+                         begin + size,
                          output_column->mutable_view().data<size_type>(),
                          size_type{0});
 
@@ -135,9 +138,10 @@ std::unique_ptr<column> scan_exclusive(column_view const& input,
     return std::make_pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED), size_type{0});
   }();
 
-  // The count aggregations are computed from the input's validity rather than its values
-  auto output = (agg.kind == aggregation::COUNT_ALL || agg.kind == aggregation::COUNT_VALID)
-                  ? count_scan(input, agg.kind == aggregation::COUNT_VALID, stream, mr)
+  // The count aggregations are computed from the validity rather than the input values
+  auto output = agg.kind == aggregation::COUNT_ALL ? count_scan(input.size(), nullptr, stream, mr)
+                : agg.kind == aggregation::COUNT_VALID
+                  ? count_scan(input.size(), mask.data(), stream, mr)
                   : scan_agg_dispatch<scan_dispatcher>(input, agg, mask.data(), stream, mr);
   output->set_null_mask(std::move(mask), null_count);
 

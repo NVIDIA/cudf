@@ -669,6 +669,53 @@ TEST_F(ScanCountTest, ExclusiveWithOffsetLarge)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_a, result->view());
 }
 
+TEST_F(ScanCountTest, DictionaryWithOffset)
+{
+  cudf::test::dictionary_column_wrapper<int32_t> col({5, 4, 6, 0, 1, 6, 5, 3},
+                                                     {1, 1, 1, 0, 1, 1, 0, 1});
+  auto input = cudf::slice(col, {1, 7}).front();  // validity: 1, 1, 0, 1, 1, 0
+
+  auto const count_valid = cudf::make_count_aggregation<cudf::scan_aggregation>();
+  auto const count_all =
+    cudf::make_count_aggregation<cudf::scan_aggregation>(cudf::null_policy::INCLUDE);
+
+  {
+    cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({1, 2, 2, 3, 4, 4},
+                                                                     {1, 1, 0, 1, 1, 0});
+    auto result =
+      cudf::scan(input, *count_valid, cudf::scan_type::INCLUSIVE, cudf::null_policy::EXCLUDE);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+  }
+  {
+    cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({1, 2, 0, 0, 0, 0},
+                                                                     {1, 1, 0, 0, 0, 0});
+    auto result =
+      cudf::scan(input, *count_valid, cudf::scan_type::INCLUSIVE, cudf::null_policy::INCLUDE);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+  }
+  {
+    cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({0, 1, 2, 2, 3, 4},
+                                                                     {1, 1, 0, 1, 1, 0});
+    auto result =
+      cudf::scan(input, *count_valid, cudf::scan_type::EXCLUSIVE, cudf::null_policy::EXCLUDE);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+  }
+  {
+    cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({0, 1, 2, 0, 0, 0},
+                                                                     {1, 1, 1, 0, 0, 0});
+    auto result =
+      cudf::scan(input, *count_valid, cudf::scan_type::EXCLUSIVE, cudf::null_policy::INCLUDE);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+  }
+  {
+    cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({0, 1, 2, 3, 4, 5},
+                                                                     {1, 1, 0, 1, 1, 0});
+    auto result =
+      cudf::scan(input, *count_all, cudf::scan_type::EXCLUSIVE, cudf::null_policy::EXCLUDE);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+  }
+}
+
 TEST_F(ScanCountTest, ExclusiveEmpty)
 {
   cudf::test::fixed_width_column_wrapper<int32_t> col{};

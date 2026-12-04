@@ -731,6 +731,7 @@ void reader_impl::preprocess_chunk_strings(read_mode mode, row_range const& read
 
   if (need_string_size_recompute) {
     constexpr bool compute_all_string_sizes = false;
+    kernel_error error_code(_stream, _mr.as_temporary());
     compute_page_string_sizes_pass1(subpass.pages,
                                     pass.chunks,
                                     subpass_page_mask_span(),
@@ -740,7 +741,12 @@ void reader_impl::preprocess_chunk_strings(read_mode mode, row_range const& read
                                     subpass.kernel_mask,
                                     compute_all_string_sizes,
                                     _pass_itm_data->level_type_size,
+                                    error_code.data(),
                                     _stream);
+    if (auto const error = error_code.value_sync(_stream); error != 0) {
+      CUDF_FAIL("Parquet string size computation failed with code(s) " +
+                kernel_error::to_string(error));
+    }
   }
   compute_page_string_sizes_pass2(subpass.pages, pass.chunks, subpass.delta_temp_buf, _stream);
 }

@@ -11,9 +11,12 @@
 #include <cudf/detail/operators/logic.cuh>
 #include <cudf/detail/operators/math.cuh>
 #include <cudf/detail/operators/trigonometric.cuh>
+#include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/std/cmath>
+#include <cuda/std/concepts>
 #include <cuda/std/optional>
 #include <cuda/std/type_traits>
 
@@ -41,14 +44,66 @@ CUDF_BINARY_OPERATOR(ATan2, arctan2)
 CUDF_BINARY_OPERATOR(ShiftRightUnsigned, bitwise_shift_right_unsigned)
 CUDF_BINARY_OPERATOR(LogicalAnd, logical_and)
 CUDF_BINARY_OPERATOR(LogicalOr, logical_or)
-CUDF_BINARY_OPERATOR(Equal, equal)
-CUDF_BINARY_OPERATOR(NotEqual, not_equal)
-CUDF_BINARY_OPERATOR(Less, less)
-CUDF_BINARY_OPERATOR(Greater, greater)
-CUDF_BINARY_OPERATOR(LessEqual, less_equal)
-CUDF_BINARY_OPERATOR(GreaterEqual, greater_equal)
 
 #undef CUDF_BINARY_OPERATOR
+
+/**
+ * @brief Operand types whose comparison depends on `nan_semantics`: at least one of them is
+ * floating-point
+ */
+template <typename TypeLhs, typename TypeRhs>
+concept has_floating_point_operand =
+  cuda::std::floating_point<TypeLhs> or cuda::std::floating_point<TypeRhs>;
+
+/**
+ * @brief Returns `x == y` with `nan_semantics::TOTALLY_ORDERED`: NaNs are equal to each other
+ */
+template <typename TypeLhs, typename TypeRhs>
+__device__ inline bool totally_ordered_equal(TypeLhs x, TypeRhs y)
+{
+  auto const x_nan = cuda::std::isnan(x);
+  auto const y_nan = cuda::std::isnan(y);
+  return (x_nan or y_nan) ? (x_nan and y_nan) : (x == y);
+}
+
+/**
+ * @brief Returns `x < y` with `nan_semantics::TOTALLY_ORDERED`: NaN is greater than every other
+ * value
+ */
+template <typename TypeLhs, typename TypeRhs>
+__device__ inline bool totally_ordered_less(TypeLhs x, TypeRhs y)
+{
+  auto const x_nan = cuda::std::isnan(x);
+  auto const y_nan = cuda::std::isnan(y);
+  // With a NaN operand, x < y only when y is the NaN and x is not
+  return (x_nan or y_nan) ? not x_nan : (x < y);
+}
+
+// The comparison operators below hold how NaN values compare. Default construction selects
+// `nan_semantics::UNORDERED`; the `nan_semantics::TOTALLY_ORDERED` branch only exists for
+// floating-point operands and is selected at runtime.
+
+#define CUDF_NAN_AWARE_COMPARISON_OPERATOR(Name, Function, TotallyOrdered)                    \
+  struct Name {                                                                               \
+    nan_semantics semantics{nan_semantics::UNORDERED}; /* How NaN values compare */           \
+    template <typename A, typename B>                                                         \
+    __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::Function(a, b)) \
+    {                                                                                         \
+      if constexpr (has_floating_point_operand<A, B>) {                                       \
+        if (semantics == nan_semantics::TOTALLY_ORDERED) { return TotallyOrdered; }           \
+      }                                                                                       \
+      return cudf::detail::ops::Function(a, b);                                               \
+    }                                                                                         \
+  };
+
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(Equal, equal, totally_ordered_equal(a, b))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(NotEqual, not_equal, not totally_ordered_equal(a, b))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(Less, less, totally_ordered_less(a, b))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(Greater, greater, totally_ordered_less(b, a))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(LessEqual, less_equal, not totally_ordered_less(b, a))
+CUDF_NAN_AWARE_COMPARISON_OPERATOR(GreaterEqual, greater_equal, not totally_ordered_less(a, b))
+
+#undef CUDF_NAN_AWARE_COMPARISON_OPERATOR
 
 struct Mul {
   template <typename TypeLhs, typename TypeRhs>
@@ -209,14 +264,66 @@ __device__ auto validity_result(T result, bool& valid)
     __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::Function(a, b)); \
   };
 
-CUDF_NULL_BINARY_OPERATOR(NullEquals, null_equal)
-CUDF_NULL_BINARY_OPERATOR(NullNotEquals, null_not_equal)
-CUDF_NULL_BINARY_OPERATOR(NullMax, null_max)
-CUDF_NULL_BINARY_OPERATOR(NullMin, null_min)
 CUDF_NULL_BINARY_OPERATOR(NullLogicalAnd, null_logical_and)
 CUDF_NULL_BINARY_OPERATOR(NullLogicalOr, null_logical_or)
 
 #undef CUDF_NULL_BINARY_OPERATOR
+
+/**
+ * @brief Null-aware operators whose result depends on how NaN values compare
+ *
+ * With `nan_semantics::TOTALLY_ORDERED` and two valid floating-point operands, `TotallyOrdered`
+ * computes the result, where `C` is the result type. Otherwise the result is the same as with
+ * `nan_semantics::UNORDERED`.
+ */
+#define CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(Name, Function, TotallyOrdered)                    \
+  struct Name {                                                                                \
+    nan_semantics semantics{nan_semantics::UNORDERED}; /* How NaN values compare */            \
+    template <typename A, typename B>                                                          \
+    __device__ auto operator()(A a, B b, bool a_valid, bool b_valid, bool& output_valid) const \
+      -> decltype(cudf::detail::ops::Function(a, b))                                           \
+    {                                                                                          \
+      if constexpr (has_floating_point_operand<A, B>) {                                        \
+        if (semantics == nan_semantics::TOTALLY_ORDERED and a_valid and b_valid) {             \
+          using C      = decltype(cudf::detail::ops::Function(a, b));                          \
+          output_valid = true;                                                                 \
+          return static_cast<C>(TotallyOrdered);                                               \
+        }                                                                                      \
+      }                                                                                        \
+      return validity_result(                                                                  \
+        cudf::detail::ops::Function(optional_value(a, a_valid), optional_value(b, b_valid)),   \
+        output_valid);                                                                         \
+    }                                                                                          \
+    template <typename A, typename B>                                                          \
+    __device__ auto operator()(A a, B b) const -> decltype(cudf::detail::ops::Function(a, b)); \
+  };
+
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullEquals, null_equal, totally_ordered_equal(a, b))
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullNotEquals, null_not_equal, not totally_ordered_equal(a, b))
+// Equal operands select the right operand, as with `nan_semantics::UNORDERED`
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullMax,
+                                    null_max,
+                                    totally_ordered_less(static_cast<C>(b), static_cast<C>(a))
+                                      ? static_cast<C>(a)
+                                      : static_cast<C>(b))
+CUDF_NAN_AWARE_NULL_BINARY_OPERATOR(NullMin,
+                                    null_min,
+                                    totally_ordered_less(static_cast<C>(a), static_cast<C>(b))
+                                      ? static_cast<C>(a)
+                                      : static_cast<C>(b))
+
+#undef CUDF_NAN_AWARE_NULL_BINARY_OPERATOR
+
+/**
+ * @brief Operators that take the operands' validity and set the output validity
+ */
+template <typename BinaryOperator>
+concept null_aware_operator =
+  cuda::std::same_as<BinaryOperator, NullEquals> or
+  cuda::std::same_as<BinaryOperator, NullNotEquals> or
+  cuda::std::same_as<BinaryOperator, NullLogicalAnd> or
+  cuda::std::same_as<BinaryOperator, NullLogicalOr> or
+  cuda::std::same_as<BinaryOperator, NullMax> or cuda::std::same_as<BinaryOperator, NullMin>;
 
 }  // namespace ops
 }  // namespace cudf::binops::compiled

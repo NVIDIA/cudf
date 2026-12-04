@@ -80,7 +80,7 @@ jobs:
       contents: read
       packages: read
       pull-requests: read
-    uses: rapidsai/shared-workflows/.github/workflows/changed-files.yaml@main
+    uses: rapidsai/shared-workflows/.github/workflows/changed-files.yaml@changed-files-modified
     with:
       files_yaml: |
         build_docs:
@@ -839,7 +839,13 @@ jobs:
       matrix_name: docs-build
       matrix_type: pull-request
   docs-build:
-    needs: [docs-build-matrix, conda-python-build, conda-python-build-noarch, changed-files]
+    needs:
+      [
+        docs-build-matrix,
+        conda-python-build,
+        conda-python-build-noarch,
+        changed-files,
+      ]
     permissions:
       actions: read
       contents: read
@@ -1186,7 +1192,13 @@ jobs:
           } >> "$GITHUB_OUTPUT"
   pandas-tests:
     # run the Pandas unit tests using PR branch, sharded across runners.
-    needs: [wheel-build, wheel-python-build-noarch, changed-files, pandas-tests-shards]
+    needs:
+      [
+        wheel-build,
+        wheel-python-build-noarch,
+        changed-files,
+        pandas-tests-shards,
+      ]
     strategy:
       fail-fast: false
       matrix:

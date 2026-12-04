@@ -370,12 +370,8 @@ filter_join_indices_jit(cudf::table_view const& left,
                                             is_ptx,
                                             stream,
                                             mr);
-    return finalize_full_join(std::move(filtered_left),
-                              left.num_rows(),
-                              right.num_rows(),
-                              std::nullopt,
-                              stream,
-                              mr.get_temporary_mr());
+    return finalize_full_join(
+      std::move(filtered_left), left.num_rows(), right.num_rows(), stream, mr.get_temporary_mr());
   }
 
   // Compile JIT kernel
@@ -462,12 +458,8 @@ filter_join_indices_jit(cudf::table_view const& left,
                                             join_kind::LEFT_JOIN,
                                             stream,
                                             mr);
-    return finalize_full_join(std::move(filtered_left),
-                              left.num_rows(),
-                              right.num_rows(),
-                              std::nullopt,
-                              stream,
-                              mr.get_temporary_mr());
+    return finalize_full_join(
+      std::move(filtered_left), left.num_rows(), right.num_rows(), stream, mr.get_temporary_mr());
   }
 
   // Convert AST predicate to JIT code

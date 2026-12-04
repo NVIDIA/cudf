@@ -167,6 +167,7 @@ ConfigureTest(
   groupby/merge_lists_tests.cpp
   groupby/merge_sets_tests.cpp
   groupby/min_scan_tests.cpp
+  groupby/minmax_nan_tests.cpp
   groupby/nth_element_tests.cpp
   groupby/nunique_tests.cpp
   groupby/product_scan_tests.cpp
@@ -257,6 +258,7 @@ ConfigureTest(
   reductions/ewm_tests.cpp
   reductions/host_udf_example_tests.cu
   reductions/list_rank_test.cpp
+  reductions/minmax_nan_tests.cpp
   reductions/rank_tests.cpp
   reductions/reduction_tests.cpp
   reductions/scan_tests.cpp
@@ -725,6 +727,13 @@ ConfigureTest(
 # -------------------------------------------------------------------------------------
 rtcx_add_embed(cudf_test_fragments)
 
+if(BUILD_DOCS_TESTS)
+  add_fragment(
+    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
+    docs/fragments/asymmetric_squared_loss_udf.cu
+  )
+endif()
+
 add_fragment(
   cudf_test_fragments FRAGMENT bankers_rounding SOURCE transform/fragments/bankers_rounding.cu
 )
@@ -764,6 +773,17 @@ foreach(test AST_TEST JOIN_TEST MIXED_JOIN_TEST)
   add_dependencies(${test} cudf_test_fragments)
   target_include_directories(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
 endforeach()
+
+# ##################################################################################################
+# * documentation tests ---------------------------------------------------------------------------
+if(BUILD_DOCS_TESTS)
+  ConfigureTest(
+    DOCS_TEST docs/kernel_authoring_test.cu ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
+    EXTRA_LIBS rtcx::rtcx
+  )
+  add_dependencies(DOCS_TEST cudf_test_fragments)
+  target_include_directories(DOCS_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+endif()
 
 # ##################################################################################################
 # * lists tests ----------------------------------------------------------------------------------

@@ -766,12 +766,11 @@ class DynamicPlanningOptions:
     """
     Configuration for runtime planning decisions.
 
-    When enabled, the streaming executor may make selected planning decisions
+    The streaming executor makes selected planning decisions
     at runtime using metadata or sampled chunks.
 
-    To enable dynamic planning, pass a ``DynamicPlanningOptions`` instance
-    to ``StreamingExecutor(dynamic_planning=...)``. To disable it, pass
-    ``None`` (the default).
+    To tune dynamic planning, pass a ``DynamicPlanningOptions`` instance
+    to ``StreamingExecutor(dynamic_planning=...)``.
 
     These options can be configured via environment variables
     with the prefix ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__``.
@@ -1149,8 +1148,8 @@ class StreamingExecutor:
         Enable only when all callbacks are safe to invoke concurrently across
         ranks. Disabled by default.
     dynamic_planning
-        Options controlling dynamic shuffle planning. See
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` for more.
+        Runtime planning configuration, as a dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
     join_filter_pushdown
         Options controlling the logical join-domain prefilter rewrite. See
         :class:`~cudf_polars.utils.config.JoinFilterPushdownOptions` for
@@ -1316,7 +1315,7 @@ class StreamingExecutor:
             f"{_env_prefix}__PARALLEL_SINK_BATCHES", _bool_converter, default=False
         )
     )
-    dynamic_planning: DynamicPlanningOptions | None = dataclasses.field(
+    dynamic_planning: DynamicPlanningOptions = dataclasses.field(
         default_factory=DynamicPlanningOptions
     )
     join_filter_pushdown: JoinFilterPushdownOptions | None = dataclasses.field(
@@ -1404,18 +1403,19 @@ class StreamingExecutor:
             )
         object.__setattr__(self, "cluster", Cluster(self.cluster))
 
-        # Handle dynamic_planning.
-        # Can be None, dict, or DynamicPlanningOptions
         if isinstance(self.dynamic_planning, dict):
             object.__setattr__(
                 self,
                 "dynamic_planning",
                 DynamicPlanningOptions(**self.dynamic_planning),
             )
-        if (
-            (planning := self.dynamic_planning) is not None
-            and planning.sample_byte_count == 0
-            and isinstance(self.target_partition_size, int)
+        elif not isinstance(self.dynamic_planning, DynamicPlanningOptions):
+            raise TypeError(
+                "dynamic_planning must be a DynamicPlanningOptions instance or dict, "
+                f"got {type(self.dynamic_planning).__name__}"
+            )
+        if (planning := self.dynamic_planning).sample_byte_count == 0 and isinstance(
+            self.target_partition_size, int
         ):
             object.__setattr__(
                 self,
@@ -1708,17 +1708,6 @@ class ConfigOptions[ExecutorType: (StreamingExecutor, InMemoryExecutor)]:
                             user_executor_options["max_concurrent_io_tasks"]
                         )
                     )
-
-                # Handle dynamic_planning: check user config, then env var
-                user_dynamic_planning = user_executor_options.get(
-                    "dynamic_planning", None
-                )
-                if user_dynamic_planning is None:
-                    env_dynamic_planning = os.environ.get(
-                        "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", "1"
-                    )
-                    if not _bool_converter(env_dynamic_planning):
-                        user_executor_options["dynamic_planning"] = None
 
                 # Handle join_filter_pushdown: check user config, then env var
                 if "join_filter_pushdown" not in user_executor_options:

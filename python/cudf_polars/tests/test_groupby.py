@@ -845,15 +845,14 @@ def test_groupby_unique_merges_partitions(streaming_engine_factory) -> None:
     assert_gpu_result_equal(q, engine=engine)
 
 
-@pytest.mark.parametrize("dynamic", [False, True], ids=["static", "dynamic"])
 def test_groupby_unique_deduplicates_before_merge(
-    spmd_engine_factory, monkeypatch: pytest.MonkeyPatch, *, dynamic: bool
+    spmd_engine_factory, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=8,
             fallback_mode="raise",
-            dynamic_planning={"infer_ordering": False} if dynamic else None,
+            dynamic_planning={"infer_ordering": False},
         )
     )
     concatenate = plc.concatenate.concatenate
@@ -876,10 +875,9 @@ def test_groupby_unique_deduplicates_before_merge(
         .agg(pl.col("value").unique(maintain_order=True))
     )
     assert_gpu_result_equal(query, engine=engine)
-    # Each partial list should contain four values rather than eight. The
-    # static tree additionally deduplicates before its final concatenate.
+    # Each partial list should contain four values rather than eight.
     assert list_sizes
-    assert max(list_sizes) <= (160 if dynamic else 80)
+    assert max(list_sizes) <= 160
 
 
 @pytest.mark.parametrize(

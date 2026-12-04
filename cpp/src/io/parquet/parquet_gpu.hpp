@@ -141,6 +141,7 @@ enum class decode_error : kernel_error::value_type {
   INVALID_PAGE_HEADER            = 0x400,
   INVALID_BYTE_STREAM_SPLIT_SIZE = 0x800,
   STRING_DATA_OVERRUN            = 0x1000,
+  PAGE_STRING_SIZE_OVERFLOW      = 0x2000,
 };
 
 /**
@@ -988,6 +989,8 @@ void compute_page_sizes(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] kernel_mask Mask of kernels to run
  * @param[in] all_rows If true, all rows will be read, regardless of `min_row` and `num_rows`
  * @param[in] level_type_size Size in bytes of the type for level decoding
+ * @param[out] error_code Error code set to `PAGE_STRING_SIZE_OVERFLOW` if a page's string data
+ * size does not fit in `PageInfo::str_bytes`
  * @param[in] stream CUDA stream to use
  */
 void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pages,
@@ -999,6 +1002,7 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
                                      uint32_t kernel_mask,
                                      bool all_rows,
                                      int level_type_size,
+                                     kernel_error::pointer error_code,
                                      cuda::stream_ref stream);
 
 /**

@@ -11,7 +11,40 @@
 #include <cudf/strings/contains.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 
+#include <string>
+
 struct StringsLikeTests : public cudf::test::BaseFixture {};
+
+TEST_F(StringsLikeTests, TrailingNullCharacter)
+{
+  // Exercise both sides of the 72-byte row/warp dispatch boundary.
+  for (auto const length : {8, 71, 72, 96}) {
+    SCOPED_TRACE(length);
+    auto const prefix = std::string(length, 'a');
+    auto const nul    = std::string(1, '\0');
+    auto const input  = cudf::test::strings_column_wrapper(
+      {prefix, prefix + nul, prefix + nul + nul, prefix + "é", prefix + "é" + nul});
+    auto const sv = cudf::strings_column_view(input);
+
+    auto const expected =
+      cudf::test::fixed_width_column_wrapper<bool>({false, true, false, false, false});
+    auto results = cudf::strings::like(sv, std::string_view(prefix + nul), "\\");
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+    auto const patterns = cudf::test::strings_column_wrapper(
+      {prefix + nul, prefix + nul, prefix + nul + nul, prefix + "é" + nul, prefix + "é" + nul});
+    auto const expected_patterns =
+      cudf::test::fixed_width_column_wrapper<bool>({false, true, true, false, true});
+    results =
+      cudf::strings::like(sv, cudf::strings_column_view(patterns), cudf::string_scalar("\\"));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_patterns);
+
+    auto const expected_mid =
+      cudf::test::fixed_width_column_wrapper<bool>({false, true, true, false, false});
+    results = cudf::strings::like(sv, std::string_view("%a" + nul + "%"), "\\");
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_mid);
+  }
+}
 
 TEST_F(StringsLikeTests, Basic)
 {

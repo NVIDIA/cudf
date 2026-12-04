@@ -77,8 +77,8 @@ class QuentConfig:
     Parameters
     ----------
     device_memory_poll_interval_s
-        Seconds between samples of the memory resource's allocated bytes while
-        a query executes. ``None`` disables polling.
+        Seconds, as a float, between samples of the memory resource's
+        allocated bytes while a query executes. ``None`` disables polling.
     """
 
     engine_id: uuid.UUID = dataclasses.field(default_factory=uuid.uuid4)

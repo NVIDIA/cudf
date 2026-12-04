@@ -5,13 +5,14 @@
 
 from __future__ import annotations
 
-import contextlib
 import threading
+from contextlib import AbstractContextManager
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     import uuid
-    from collections.abc import Callable, Iterator, Mapping
+    from collections.abc import Callable, Mapping
+    from types import TracebackType
 
     import cudf_polars_quent as quent_bindings
 
@@ -20,14 +21,7 @@ if TYPE_CHECKING:
 __all__ = ["memory_resource_sampler"]
 
 
-@contextlib.contextmanager
-def memory_resource_sampler(
-    resources: Mapping[uuid.UUID, Callable[[], int]],
-    *,
-    interval_s: float,
-    quent_session: QuentSession,
-    query_id: uuid.UUID,
-) -> Iterator[None]:
+class memory_resource_sampler(AbstractContextManager[None]):
     """
     Sample memory-resource occupancy on one background thread.
 
@@ -46,88 +40,103 @@ def memory_resource_sampler(
 
     Notes
     -----
-    This function handles the declaration, sampling, and finalization of the
-    metric stream.
-
-    - The declaration happens on the main thread upon entry.
-    - The sampling happens on a background thread.
-    - The finalization happens on the main thread upon exit.
-
-    Raises
-    ------
-    ValueError
-        If ``interval_s`` is not positive.
-    Exception
-        If the background thread raises an exception.
+    This context manager is single-use. It starts each metric stream and
+    records its initial sample at construction. Periodic sampling starts
+    on a background thread upon entry. On exit, the sampler joins the
+    thread, finalizes the metric streams, and propagates any sampling errors.
     """
-    stop_event = threading.Event()
-    metrics: dict[uuid.UUID, quent_bindings.MemoryResourceOccupancyHandle] = {}
-    errors: list[BaseException] = []
-    thread: threading.Thread | None = None
-    thread_started = False
 
-    def run() -> None:
+    def __init__(
+        self,
+        resources: Mapping[uuid.UUID, Callable[[], int]],
+        *,
+        interval_s: float,
+        quent_session: QuentSession,
+        query_id: uuid.UUID,
+    ) -> None:
+        self._resources = resources
+        self._interval_s = interval_s
+        self._stop_event = threading.Event()
+        self._metrics: dict[
+            uuid.UUID, quent_bindings.MemoryResourceOccupancyHandle
+        ] = {}
+        self._errors: list[BaseException] = []
+        self._entered = False
+
         try:
-            while not stop_event.wait(interval_s):
-                for resource_id, read_allocated in resources.items():
-                    metrics[resource_id].sampled(value=read_allocated())
-        except BaseException as error:
-            errors.append(error)
-            stop_event.set()
+            # Record each started stream before sampling it or opening the next.
+            for resource_id, read_allocated in resources.items():
+                allocated = read_allocated()
+                metric = quent_session.binding_context.memory_resource_occupancy_observer().handle()
+                metric.started(
+                    query=query_id,
+                    memory=resource_id,
+                )
+                self._metrics[resource_id] = metric
+                metric.sampled(value=allocated)
 
-    def stop() -> None:
-        stop_event.set()
-        if thread_started:
+            self._thread = threading.Thread(
+                target=self._run, name="cudf-polars-memory-sampler", daemon=True
+            )
+        except BaseException as startup_error:
+            self._abort_startup(startup_error)
+            raise
+
+    def __enter__(self) -> None:
+        """Start the background sampling thread."""
+        if self._entered:
+            raise RuntimeError("memory resource sampler can only be entered once")
+        self._entered = True
+        try:
+            self._thread.start()
+        except BaseException as startup_error:
+            self._abort_startup(startup_error)
+            raise
+
+    def __exit__(
+        self,
+        _exc_type: type[BaseException] | None,
+        query_error: BaseException | None,
+        _traceback: TracebackType | None,
+        /,
+    ) -> None:
+        """Stop sampling and propagate errors from the sampler."""
+        self._stop(join_thread=True)
+        if not self._errors:
+            return
+        if query_error is not None:
+            raise BaseExceptionGroup(
+                "query and memory resource sampler failed", [query_error, *self._errors]
+            ) from None
+        if len(self._errors) == 1:
+            raise self._errors[0]
+        raise BaseExceptionGroup("memory resource sampler failed", self._errors)
+
+    def _run(self) -> None:
+        try:
+            while not self._stop_event.wait(self._interval_s):
+                for resource_id, read_allocated in self._resources.items():
+                    self._metrics[resource_id].sampled(value=read_allocated())
+        except BaseException as error:
+            self._errors.append(error)
+            self._stop_event.set()
+
+    def _stop(self, *, join_thread: bool) -> None:
+        self._stop_event.set()
+        if join_thread:
             try:
-                assert thread is not None
-                thread.join()
+                self._thread.join()
             except BaseException as error:
-                errors.append(error)
-        for metric in metrics.values():
+                self._errors.append(error)
+        for metric in self._metrics.values():
             try:
                 metric.stopped()
             except BaseException as error:
-                errors.append(error)
+                self._errors.append(error)
 
-    try:
-        # Declare one metric stream per resource on the main thread, recording
-        # each one before starting the next. A single background thread
-        # samples all of them.
-        for resource_id, read_allocated in resources.items():
-            allocated = read_allocated()
-            metric = quent_session.binding_context.memory_resource_occupancy_observer().handle()
-            metric.started(
-                query=query_id,
-                memory=resource_id,
-            )
-            metrics[resource_id] = metric
-            metric.sampled(value=allocated)
-
-        thread = threading.Thread(
-            target=run, name="cudf-polars-memory-sampler", daemon=True
-        )
-        thread.start()
-        thread_started = True
-    except BaseException as startup_error:
-        stop()
-        if errors:
+    def _abort_startup(self, startup_error: BaseException) -> None:
+        self._stop(join_thread=False)
+        if self._errors:
             raise BaseExceptionGroup(
-                "memory resource sampler startup failed", [startup_error, *errors]
+                "memory resource sampler startup failed", [startup_error, *self._errors]
             ) from None
-        raise
-
-    try:
-        yield
-    except BaseException as query_error:
-        stop()
-        if errors:
-            raise BaseExceptionGroup(
-                "query and memory resource sampler failed", [query_error, *errors]
-            ) from None
-        raise
-    else:
-        stop()
-        if len(errors) == 1:
-            raise errors[0]
-        if errors:
-            raise BaseExceptionGroup("memory resource sampler failed", errors)

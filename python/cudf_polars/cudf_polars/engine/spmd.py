@@ -1426,20 +1426,36 @@ class SpmdPersistedBackend(PersistedBackend):
                 controller_query_scope = contextlib.nullcontext()
         else:
             controller_query_scope = contextlib.nullcontext()
-        with controller_query_scope, query_scope as quent_query_worker_state:
-            rank = persisted_result.evaluate_and_persist(
-                self._uid,
-                self._ctx,
-                self._comm,
-                self._py_executor,
-                ir,
-                config_options,
-                query_id,
-                # SPMD collects rank-locally: each rank reads its own partition, so a
-                # duplicated output must stay whole on every rank (not deduplicated).
-                deduplicate_replicated=False,
-                quent_query_worker_state=quent_query_worker_state,
-            )
+
+        with controller_query_scope:
+            worker_stack = contextlib.ExitStack()
+            try:
+                quent_query_worker_state = worker_stack.enter_context(query_scope)
+            except Exception:
+                from cudf_polars.quent._context import QuentQueryWorkerState
+
+                assert self._quent_worker_runtime is not None
+                quent_query_worker_state = QuentQueryWorkerState(
+                    runtime=self._quent_worker_runtime, query_id=query_id
+                )
+            try:
+                rank = persisted_result.evaluate_and_persist(
+                    self._uid,
+                    self._ctx,
+                    self._comm,
+                    self._py_executor,
+                    ir,
+                    config_options,
+                    query_id,
+                    # SPMD collects rank-locally, so each rank keeps the full
+                    # partition when the output is replicated.
+                    deduplicate_replicated=False,
+                    quent_query_worker_state=quent_query_worker_state,
+                )
+            finally:
+                # A stored partition must still reach its cleanup owner if sampling fails.
+                with contextlib.suppress(Exception):
+                    worker_stack.close()
         return [rank]
 
     def drop_persisted(self, query_id: uuid.UUID) -> None:

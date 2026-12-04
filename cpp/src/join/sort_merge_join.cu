@@ -772,7 +772,7 @@ void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_r
   // step 2: identify nulls at non-root levels
   std::vector<column_view> nested_columns;
   std::copy_if(table.begin(), table.end(), std::back_inserter(nested_columns), [](auto const& col) {
-    return cudf::is_nested(col.type());
+    return cudf::is_nested(col.type()) and cudf::has_nested_nulls(table_view{{col}});
   });
   // The children of a zero-row slice can still have nulls
   if (!nested_columns.empty() && table.num_rows() > 0) {

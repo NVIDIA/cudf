@@ -237,7 +237,7 @@ public class CompiledExpression implements AutoCloseable {
     return expressions;
   }
 
-  private static long[] getColumnViewHandles(ColumnView[] columns) {
+  static long[] getColumnViewHandles(ColumnView[] columns) {
     if (Objects.requireNonNull(columns, "columns").length == 0) {
       throw new IllegalArgumentException("At least one column is required");
     }

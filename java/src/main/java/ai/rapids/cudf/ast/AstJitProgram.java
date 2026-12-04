@@ -5,6 +5,7 @@
 
 package ai.rapids.cudf.ast;
 
+import ai.rapids.cudf.ColumnView;
 import ai.rapids.cudf.MemoryCleaner;
 import ai.rapids.cudf.NativeDepsLoader;
 import ai.rapids.cudf.Table;
@@ -139,6 +140,34 @@ public final class AstJitProgram implements AutoCloseable {
     }
   }
 
+  /**
+   * Evaluate this program on the specified columns, without copying them into a {@link Table}.
+   * Behaves like {@link #computeTable(Table)} on a table whose column {@code i} is
+   * {@code columns[i]}. The columns are borrowed, not retained: they, and the column vectors
+   * backing any derived views, must stay open until this method returns.
+   *
+   * @param columns non-empty input columns, all with the same row count
+   * @return table containing the program outputs in expression order
+   * @throws NullPointerException if the column array or a column is null
+   * @throws IllegalArgumentException if no columns are provided or their row counts differ
+   * @throws IllegalStateException if the program or a column is closed
+   * @throws ai.rapids.cudf.CudfException if the referenced-column schema is incompatible or
+   *         evaluation fails
+   */
+  public Table computeTable(ColumnView... columns) {
+    try {
+      long[] columnViewHandles = CompiledExpression.getColumnViewHandles(columns);
+      long programHandle = cleaner.nativeHandle;
+      if (programHandle == 0) {
+        throw new IllegalStateException("AST JIT program is closed");
+      }
+      return new Table(computeTableOverViews(programHandle, columnViewHandles));
+    } finally {
+      CompiledExpression.reachabilityFence(this);
+      CompiledExpression.reachabilityFence(columns);
+    }
+  }
+
   @Override
   public synchronized void close() {
     cleaner.delRef();
@@ -152,5 +181,7 @@ public final class AstJitProgram implements AutoCloseable {
 
   private static native long create(long[] astHandles, long tableHandle);
   private static native long[] computeTableNative(long programHandle, long tableHandle);
+  private static native long[] computeTableOverViews(long programHandle,
+      long[] columnViewHandles);
   private static native void destroy(long handle);
 }

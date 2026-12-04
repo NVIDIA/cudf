@@ -131,13 +131,22 @@ aggregate_reader_metadata::aggregate_reader_metadata(std::vector<FileMetaData>&&
 {
 }
 
+aggregate_reader_metadata::aggregate_reader_metadata(
+  std::vector<std::shared_ptr<metadata_base>>&& parquet_metadatas,
+  bool use_arrow_schema,
+  bool has_cols_from_mismatched_srcs)
+  : aggregate_reader_metadata_base(
+      std::move(parquet_metadatas), use_arrow_schema, has_cols_from_mismatched_srcs)
+{
+}
+
 std::vector<text::byte_range_info> aggregate_reader_metadata::page_index_byte_ranges() const
 {
   std::vector<text::byte_range_info> page_index_byte_ranges;
   std::ranges::transform(per_file_metadata,
                          std::back_inserter(page_index_byte_ranges),
                          [](auto const& file_metadata) -> text::byte_range_info {
-                           return file_metadata.page_index_byte_range();
+                           return file_metadata->page_index_byte_range();
                          });
 
   return page_index_byte_ranges;
@@ -153,7 +162,7 @@ std::pair<bool, bool> aggregate_reader_metadata::page_index_presence(
   auto has_offset = true;
 
   for (size_type src_idx = 0; std::cmp_less(src_idx, row_group_indices.size()); ++src_idx) {
-    auto const& file_metadata = per_file_metadata[src_idx];
+    auto const& file_metadata = *per_file_metadata[src_idx];
     for (auto const schema_idx : schema_indices) {
       auto const mapped_schema_idx = map_schema_index(schema_idx, src_idx);
       std::optional<size_type> colchunk_offset;
@@ -181,31 +190,27 @@ std::pair<bool, bool> aggregate_reader_metadata::page_index_presence(
   return {has_column, has_offset};
 }
 
-std::vector<FileMetaData> aggregate_reader_metadata::parquet_metadatas() const
-{
-  return {per_file_metadata.begin(), per_file_metadata.end()};
-}
-
 FileMetaData const& aggregate_reader_metadata::parquet_metadata(std::size_t source_index) const
 {
   CUDF_EXPECTS(source_index < per_file_metadata.size(), "Invalid source index", std::out_of_range);
-  return per_file_metadata[source_index];
+  return *per_file_metadata[source_index];
 }
 
-void aggregate_reader_metadata::setup_page_indexes(
-  std::span<std::span<uint8_t const> const> page_index_bytes)
+void setup_page_indexes(std::span<std::shared_ptr<metadata_base> const> per_file_metadata,
+                        std::span<std::span<uint8_t const> const> page_index_bytes)
 {
   CUDF_EXPECTS(page_index_bytes.size() == per_file_metadata.size(),
-               "Page index byte span count must equal the number of sources");
+               "Page index byte span count must equal the number of sources",
+               std::invalid_argument);
 
   auto iter = cuda::zip_iterator(page_index_bytes.begin(), per_file_metadata.begin());
   std::for_each(iter, iter + page_index_bytes.size(), [&](auto const& pair) {
     // Get the page index bytes and file metadata
     auto const& [pgidx_bytes, file_metadata] = pair;
-    auto const& row_groups                   = file_metadata.row_groups;
+    auto const& row_groups                   = file_metadata->row_groups;
 
-    // Return early if empty page index buffer span
-    if (pgidx_bytes.empty()) { return; }
+    // Return early if empty page index buffer span or if the page index is already set up
+    if (pgidx_bytes.empty() or file_metadata->is_page_index_setup()) { return; }
 
     // Check for empty parquet file
     CUDF_EXPECTS(not row_groups.empty() and not row_groups.front().columns.empty(),
@@ -214,7 +219,7 @@ void aggregate_reader_metadata::setup_page_indexes(
     // Treat an exception as an invalid byte range
     auto const expected_byte_range = [&]() -> text::byte_range_info {
       try {
-        return file_metadata.page_index_byte_range();
+        return file_metadata->page_index_byte_range();
       } catch (std::overflow_error const&) {
         return {};
       }
@@ -225,8 +230,14 @@ void aggregate_reader_metadata::setup_page_indexes(
                  "Encountered an invalid page index buffer",
                  std::invalid_argument);
 
-    file_metadata.setup_page_index(pgidx_bytes, expected_byte_range.offset());
+    file_metadata->setup_page_index(pgidx_bytes, expected_byte_range.offset());
   });
+}
+
+void aggregate_reader_metadata::setup_page_indexes(
+  std::span<std::span<uint8_t const> const> page_index_bytes)
+{
+  hybrid_scan::detail::setup_page_indexes(per_file_metadata, page_index_bytes);
 }
 
 std::vector<std::vector<size_type>> aggregate_reader_metadata::all_row_groups(
@@ -239,7 +250,7 @@ std::vector<std::vector<size_type>> aggregate_reader_metadata::all_row_groups(
     auto iter = cuda::zip_iterator(opts_row_groups.begin(), per_file_metadata.begin());
     std::for_each(iter, iter + opts_row_groups.size(), [&](auto const& pair) {
       auto const& [file_row_groups, file_metadata] = pair;
-      auto const& row_groups                       = file_metadata.row_groups;
+      auto const& row_groups                       = file_metadata->row_groups;
       for (auto const rg_idx : file_row_groups) {
         CUDF_EXPECTS(rg_idx >= 0 and std::cmp_less(rg_idx, row_groups.size()),
                      "Encountered out-of-bounds row group index for data source",
@@ -252,7 +263,7 @@ std::vector<std::vector<size_type>> aggregate_reader_metadata::all_row_groups(
   std::vector<std::vector<size_type>> row_groups;
   row_groups.reserve(per_file_metadata.size());
   std::ranges::transform(per_file_metadata, std::back_inserter(row_groups), [](auto const& pfm) {
-    std::vector<size_type> indices(pfm.row_groups.size());
+    std::vector<size_type> indices(pfm->row_groups.size());
     std::iota(indices.begin(), indices.end(), size_type{0});
     return indices;
   });
@@ -271,7 +282,7 @@ std::size_t aggregate_reader_metadata::total_rows_in_row_groups(
     cuda::counting_iterator{row_group_indices.size()},
     std::size_t{0},
     [&](auto sum, auto const src_idx) {
-      auto const& file_metadata = per_file_metadata[src_idx];
+      auto const& file_metadata = *per_file_metadata[src_idx];
       return std::accumulate(
         row_group_indices[src_idx].begin(),
         row_group_indices[src_idx].end(),
@@ -381,14 +392,15 @@ std::vector<std::vector<cudf::size_type>> aggregate_reader_metadata::filter_row_
   std::span<data_type const> output_dtypes,
   std::span<cudf::size_type const> output_column_schemas,
   std::reference_wrapper<ast::expression const> filter,
-  cuda::stream_ref stream) const
+  cuda::stream_ref stream,
+  cudf::memory_resources mr) const
 {
   // Compute total number of input row groups
   auto const total_row_groups = compute_total_row_groups(row_group_indices);
 
   // Filter stats table with StatsAST expression and collect filtered row group indices
   auto const stats_filtered_row_group_indices = apply_stats_filters(
-    row_group_indices, total_row_groups, output_dtypes, output_column_schemas, filter, stream);
+    row_group_indices, total_row_groups, output_dtypes, output_column_schemas, filter, stream, mr);
 
   return stats_filtered_row_group_indices.value_or(all_row_group_indices(row_group_indices));
 }
@@ -400,15 +412,15 @@ aggregate_reader_metadata::bloom_filters_byte_ranges(
   std::span<cudf::size_type const> output_column_schemas,
   std::reference_wrapper<ast::expression const> filter)
 {
-  // Timestamp columns stored with another precision in any source cannot use bloom filters
-  auto const ts_precision_mismatches =
-    calc_mismatched_timestamp_mask(output_dtypes, output_column_schemas);
+  // Mismatched timestamp and narrowed decimal columns cannot use bloom filters
+  auto const bloom_hash_mismatch_mask =
+    calc_bloom_hash_mismatch_mask(output_dtypes, output_column_schemas);
 
   // Collect equality literals for each input table column
   auto literals_collector = equality_literals_collector{
     filter.get(),
     output_dtypes,
-    std::span{ts_precision_mismatches.data(), ts_precision_mismatches.size()}};
+    std::span{bloom_hash_mismatch_mask.data(), bloom_hash_mismatch_mask.size()}};
 
   // Return early if bloom filters cannot prune any row groups with this filter
   if (not literals_collector.can_filter()) { return {}; }
@@ -526,7 +538,7 @@ aggregate_reader_metadata::dictionary_pages_byte_ranges(
       auto const& rg_indices = row_group_indices[src_index];
       // For all row groups
       std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto const rg_index) {
-        auto const& row_group = per_file_metadata[src_index].row_groups[rg_index];
+        auto const& row_group = per_file_metadata[src_index]->row_groups[rg_index];
         // For all dictionary column chunks
         std::for_each(
           cuda::counting_iterator<std::size_t>{0},
@@ -604,7 +616,8 @@ aggregate_reader_metadata::filter_row_groups_with_dictionary_pages(
   std::span<data_type const> output_dtypes,
   std::span<cudf::size_type const> dictionary_col_schemas,
   std::reference_wrapper<ast::expression const> filter,
-  cuda::stream_ref stream) const
+  cuda::stream_ref stream,
+  cudf::memory_resources mr) const
 {
   // Compute total number of input row groups
   auto const total_row_groups =
@@ -620,7 +633,8 @@ aggregate_reader_metadata::filter_row_groups_with_dictionary_pages(
                                                                       output_dtypes,
                                                                       dictionary_col_schemas,
                                                                       filter,
-                                                                      stream);
+                                                                      stream,
+                                                                      mr);
 
   return dictionary_filtered_row_groups.value_or(all_row_group_indices(row_group_indices));
 }
@@ -632,17 +646,18 @@ aggregate_reader_metadata::filter_row_groups_with_bloom_filters(
   std::span<data_type const> output_dtypes,
   std::span<cudf::size_type const> output_column_schemas,
   std::reference_wrapper<ast::expression const> filter,
-  cuda::stream_ref stream) const
+  cuda::stream_ref stream,
+  cudf::memory_resources mr) const
 {
-  // Timestamp columns stored with another precision in any source cannot use bloom filters
-  auto const ts_precision_mismatches =
-    calc_mismatched_timestamp_mask(output_dtypes, output_column_schemas);
+  // Mismatched timestamp and narrowed decimal columns cannot use bloom filters
+  auto const bloom_hash_mismatch_mask =
+    calc_bloom_hash_mismatch_mask(output_dtypes, output_column_schemas);
 
   // Collect equality literals for each input table column
   auto literals_collector = equality_literals_collector{
     filter.get(),
     output_dtypes,
-    std::span{ts_precision_mismatches.data(), ts_precision_mismatches.size()}};
+    std::span{bloom_hash_mismatch_mask.data(), bloom_hash_mismatch_mask.size()}};
 
   // Return early if bloom filters cannot prune any row groups with this filter
   if (not literals_collector.can_filter()) { return all_row_group_indices(row_group_indices); }
@@ -668,6 +683,20 @@ aggregate_reader_metadata::filter_row_groups_with_bloom_filters(
                "columns with bloom filters and an equality predicate",
                std::invalid_argument);
 
+  // Bitsets must be header-stripped and 32-byte aligned (see `fetch_bloom_filters_to_device`)
+  using parquet::detail::bloom_filter_block_bytes;
+  CUDF_EXPECTS(
+    std::ranges::all_of(
+      bloom_filter_data,
+      [](auto const& data) {
+        return data.empty() or
+               (reinterpret_cast<std::uintptr_t>(data.data()) % bloom_filter_block_bytes == 0 and
+                data.size() % bloom_filter_block_bytes == 0);
+      }),
+    "Bloom filter data must be header-stripped bitsets that are 32-byte aligned and a "
+    "multiple of 32 bytes long, as returned by `fetch_bloom_filters_to_device`",
+    std::invalid_argument);
+
   // Transform bloom filter data to cuda::std::byte type for apply_bloom_filters
   std::vector<cudf::device_span<cuda::std::byte const>> transformed_bloom_filter_data;
   transformed_bloom_filter_data.reserve(bloom_filter_data.size());
@@ -685,7 +714,8 @@ aggregate_reader_metadata::filter_row_groups_with_bloom_filters(
                                                              output_dtypes,
                                                              bloom_filter_col_schemas,
                                                              filter,
-                                                             stream);
+                                                             stream,
+                                                             mr);
 
   return bloom_filtered_row_groups.value_or(all_row_group_indices(row_group_indices));
 }

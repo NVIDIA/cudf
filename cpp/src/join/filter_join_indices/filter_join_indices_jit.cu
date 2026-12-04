@@ -3,7 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "jit/error.hpp"
 #include "join/filter_join_indices/filter_join_indices_jit_kernel.cuh"
+#include "join/filter_join_indices/filter_passing_set.cuh"
 #include "join/filter_join_indices/full_join.hpp"
 
 #include <cudf/column/column_device_view.cuh>
@@ -11,6 +13,7 @@
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/join/join.hpp>
@@ -26,8 +29,8 @@
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cub/device/device_transform.cuh>
-#include <cuco/static_set.cuh>
 #include <cuda/buffer>
+#include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/functional>
 #include <cuda/std/tuple>
@@ -129,6 +132,7 @@ void launch_join_filter_kernel(kernel const& kernel,
                                std::span<transform_input const> inputs,
                                bool* predicate_results,
                                std::optional<void*> user_data,
+                               std::span<error_operator const> error_operator_map,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr)
 {
@@ -148,34 +152,25 @@ void launch_join_filter_kernel(kernel const& kernel,
   auto [handles, device_views] = cudf::jit::column_views_to_device<column_device_view, column_view>(
     column_views, stream, mr.get_temporary_mr());
 
-  // Match the pointer parameters of the JIT kernel entry point.
-  cudf::size_type num_rows                         = left_indices.size();
-  cudf::size_type const* left_indices_ptr          = left_indices.data();
-  cudf::size_type const* right_indices_ptr         = right_indices.data();
-  cudf::column_device_view_core const* columns_ptr = device_views.data();
-  void* user_data_ptr                              = user_data.value_or(nullptr);
+  device_scalar<packed_evaluation_status> d_status(
+    evaluation_status::success, stream, mr.get_temporary_mr());
+  size_type const num_rows = left_indices.size();
+  auto const cfg           = kernel.max_occupancy_config(0, 0);
 
-  cudf::detail::device_scalar<int32_t> d_max_error(
-    static_cast<int32_t>(errc::SUCCESS), stream, mr.get_temporary_mr());
-  auto max_error_ptr = d_max_error.data();
+  kernel.launch_with({cfg.min_grid_size},
+                     {cfg.block_size},
+                     0,
+                     stream,
+                     num_rows,
+                     left_indices.data(),
+                     right_indices.data(),
+                     device_views.data(),
+                     predicate_results,
+                     user_data.value_or(nullptr),
+                     d_status.data());
 
-  void* args[]{&num_rows,
-               &left_indices_ptr,
-               &right_indices_ptr,
-               &columns_ptr,
-               &predicate_results,
-               &user_data_ptr,
-               &max_error_ptr};
-
-  auto cfg = kernel.max_occupancy_config(0, 0);
-
-  kernel.launch({cfg.min_grid_size}, {cfg.block_size}, 0, stream, args);
-
-  auto error = static_cast<errc>(d_max_error.value(stream));
-  if (error != errc::SUCCESS) {
-    throw evaluation_error(
-      error, std::format("Join filter evaluation failed with error `{}`", to_string(error)));
-  }
+  handle_evaluation_status(
+    d_status.value(stream), error_operator_map, "Join filter evaluation", "left row");
 }
 
 // Same join semantics handling as the AST version
@@ -240,22 +235,16 @@ apply_join_semantics(cudf::table_view const& left,
   } else if (join_kind == join_kind::LEFT_JOIN) {
     // LEFT_JOIN: Keep all left rows, nullify right indices for failed predicates
     // Using same complex logic as AST version with hash set for unmatched left rows
-    using SetType =
-      cuco::static_set<size_type,
-                       cuco::extent<std::size_t>,
-                       cuda::thread_scope_device,
-                       cuda::std::equal_to<size_type>,
-                       cuco::double_hashing<1, cuco::default_hash_function<size_type>>,
-                       rmm::mr::polymorphic_allocator<char>>;
-    SetType filter_passing_indices{cuco::extent{static_cast<std::size_t>(left.num_rows())},
-                                   cudf::detail::CUCO_DESIRED_LOAD_FACTOR,
-                                   cuco::empty_key{-1},
-                                   {},
-                                   {},
-                                   {},
-                                   {},
-                                   rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
-                                   stream.get()};
+    filter_passing_set_type filter_passing_indices{
+      cuco::extent{static_cast<std::size_t>(left.num_rows())},
+      cudf::detail::CUCO_DESIRED_LOAD_FACTOR,
+      cuco::empty_key{-1},
+      {},
+      filter_passing_probing_scheme_type{filter_passing_hash_type{0}, filter_passing_hash_type{1}},
+      {},
+      {},
+      rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
+      stream.get()};
 
     auto predicate_func = [predicate_results_ptr] __device__(std::size_t idx) -> bool {
       return static_cast<bool>(predicate_results_ptr[idx]);
@@ -381,12 +370,8 @@ filter_join_indices_jit(cudf::table_view const& left,
                                             is_ptx,
                                             stream,
                                             mr);
-    return finalize_full_join(std::move(filtered_left),
-                              left.num_rows(),
-                              right.num_rows(),
-                              std::nullopt,
-                              stream,
-                              mr.get_temporary_mr());
+    return finalize_full_join(
+      std::move(filtered_left), left.num_rows(), right.num_rows(), stream, mr.get_temporary_mr());
   }
 
   // Compile JIT kernel
@@ -419,6 +404,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                             inputs,
                             predicate_results.data(),
                             std::nullopt,  // no user data for now
+                            {},
                             stream,
                             mr);
 
@@ -472,12 +458,8 @@ filter_join_indices_jit(cudf::table_view const& left,
                                             join_kind::LEFT_JOIN,
                                             stream,
                                             mr);
-    return finalize_full_join(std::move(filtered_left),
-                              left.num_rows(),
-                              right.num_rows(),
-                              std::nullopt,
-                              stream,
-                              mr.get_temporary_mr());
+    return finalize_full_join(
+      std::move(filtered_left), left.num_rows(), right.num_rows(), stream, mr.get_temporary_mr());
   }
 
   // Convert AST predicate to JIT code
@@ -516,6 +498,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                             filter_result.inputs,
                             predicate_results.data(),
                             filter_result.user_data,
+                            filter_result.error_operator_map,
                             stream,
                             mr);
 

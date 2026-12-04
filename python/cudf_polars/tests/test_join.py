@@ -615,10 +615,10 @@ def test_cross_join_filter_decimal_float_and_decimal_conditions(engine: pl.GPUEn
 def test_conditional_join_predicate_pickle():
     dt = DataType(pl.Int64())
     col_left = ir_expr.ColRef(
-        dt, 0, plc.expressions.TableReference.LEFT, ir_expr.Col(dt, "a")
+        dt, 0, plc.expressions.TableReference.LEFT, None, ir_expr.Col(dt, "a")
     )
     col_right = ir_expr.ColRef(
-        dt, 0, plc.expressions.TableReference.RIGHT, ir_expr.Col(dt, "a")
+        dt, 0, plc.expressions.TableReference.RIGHT, None, ir_expr.Col(dt, "a")
     )
     predicate_expr = ir_expr.BinOp(
         DataType(pl.Boolean()),
@@ -638,10 +638,10 @@ def test_conditional_join_cuda_context_initialized():
 
     dt = DataType(pl.Int64())
     col_left = ir_expr.ColRef(
-        dt, 0, plc.expressions.TableReference.LEFT, ir_expr.Col(dt, "a")
+        dt, 0, plc.expressions.TableReference.LEFT, None, ir_expr.Col(dt, "a")
     )
     col_right = ir_expr.ColRef(
-        dt, 0, plc.expressions.TableReference.RIGHT, ir_expr.Col(dt, "a")
+        dt, 0, plc.expressions.TableReference.RIGHT, None, ir_expr.Col(dt, "a")
     )
     predicate_expr = ir_expr.BinOp(
         DataType(pl.Boolean()),

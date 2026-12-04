@@ -128,7 +128,7 @@ def test_invalid_colref_construction_raises():
     literal = expr_nodes.Literal(DataType(pl.datatypes.Int8()), 1)
     with pytest.raises(TypeError):
         expr_nodes.ColRef(
-            literal.dtype, 0, plc.expressions.TableReference.LEFT, literal
+            literal.dtype, 0, plc.expressions.TableReference.LEFT, None, literal
         )
 
 
@@ -142,7 +142,9 @@ def test_to_ast_without_colref_raises():
 
 def test_to_parquet_filter_with_colref_raises():
     col = expr_nodes.Col(DataType(pl.datatypes.Int8()), "a")
-    colref = expr_nodes.ColRef(col.dtype, 0, plc.expressions.TableReference.LEFT, col)
+    colref = expr_nodes.ColRef(
+        col.dtype, 0, plc.expressions.TableReference.LEFT, None, col
+    )
 
     with pytest.raises(TypeError):
         to_parquet_filter(colref, stream=get_cuda_stream())

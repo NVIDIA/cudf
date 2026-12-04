@@ -1250,19 +1250,22 @@ void reprog::build_start_ids()
  * its behavior similarly to pattern `(A*)`. Handling this in the same
  * way does not look feasible with the current implementation.
  *
- * The OR instructions connected through only capture group instructions form a graph
- * and any cycle in this graph is an error. The cycles are found with a single depth-first
- * search so paths that converge (e.g. `(?:|)(?:|)`) are only visited once.
+ * The OR instructions connected through only capture group and zero-width assertion
+ * instructions (e.g. `^` and `\b`) form a graph and any cycle in this graph is an error.
+ * The cycles are found with a single depth-first search so paths that converge
+ * (e.g. `(?:|)(?:|)`) are only visited once.
  *
  * @throw cudf::logic_error if instruction logic error is found
  */
 void reprog::check_for_errors()
 {
   auto const count = insts_count();
-  // returns the OR instruction reached from id through only capture group instructions or -1
+  // returns the OR instruction reached from id through only capture group and
+  // zero-width assertion instructions or -1
   auto next_or = [this](int32_t id) {
     auto inst = inst_at(id);
-    while (inst.type == LBRA || inst.type == RBRA) {
+    while (inst.type == LBRA || inst.type == RBRA || inst.type == BOL || inst.type == EOL ||
+           inst.type == BOW || inst.type == NBOW) {
       id   = inst.u2.next_id;
       inst = inst_at(id);
     }

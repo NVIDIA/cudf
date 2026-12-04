@@ -368,6 +368,9 @@ TEST_F(StringsContainsTests, Errors)
   EXPECT_THROW(cudf::strings::regex_program::create("(?:3?)+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(3|)+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?:|3)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(^a?)*"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?:\\ba?)+"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(a|$)*"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("3?+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("{3}a"), cudf::logic_error);
 

@@ -159,11 +159,12 @@ public class AstJitProgramTest extends CudfTestBase {
     AstExpression expression = new JitOperation(JitOperator.ADD,
         new ColumnReference(0), Literal.ofInt(1));
     try (Table schemaTable = new Table.TestBuilder().column(1, 2, 3).build();
-         CompiledExpression compiled = expression.compileJit()) {
-      AstJitProgram program = AstJitProgram.compile(schemaTable, compiled);
-      try (ColumnVector column = ColumnVector.fromInts(1, 2, 3);
-           ColumnVector shorter = ColumnVector.fromInts(1, 2);
-           ColumnVector wrongType = ColumnVector.fromLongs(1L, 2L, 3L)) {
+         CompiledExpression compiled = expression.compileJit();
+         ColumnVector column = ColumnVector.fromInts(1, 2, 3);
+         ColumnVector shorter = ColumnVector.fromInts(1, 2);
+         ColumnVector wrongType = ColumnVector.fromLongs(1L, 2L, 3L)) {
+      AstJitProgram closedProgram;
+      try (AstJitProgram program = AstJitProgram.compile(schemaTable, compiled)) {
         Assertions.assertThrows(NullPointerException.class,
             () -> program.computeTable((ColumnView[]) null));
         Assertions.assertThrows(IllegalArgumentException.class,
@@ -180,11 +181,11 @@ public class AstJitProgramTest extends CudfTestBase {
         Assertions.assertThrows(IllegalStateException.class,
             () -> program.computeTable(closed));
 
-        program.close();
-        IllegalStateException closedProgram = Assertions.assertThrows(
-            IllegalStateException.class, () -> program.computeTable(column));
-        Assertions.assertEquals("AST JIT program is closed", closedProgram.getMessage());
+        closedProgram = program; // about to be closed by the try-with-resources
       }
+      IllegalStateException ex = Assertions.assertThrows(
+          IllegalStateException.class, () -> closedProgram.computeTable(column));
+      Assertions.assertEquals("AST JIT program is closed", ex.getMessage());
     }
   }
 

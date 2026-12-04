@@ -32,6 +32,8 @@ With `EXT_NEWLINE`, a carriage-return/line-feed pair (`\r\n`) is treated as a si
 - Empty groups, classes, or quantifiers. That is, `()` and `[]` without an enclosing expression and `{}` without a valid integer.
 - Unqualified quantifiers. That is, a quantifier with no preceding item to match like `*a`, `a⎮?`, `(+)`, `{2}a`, etc.
 
+Repeating a group that can match an empty string with an unbounded quantifier (`*`, `+`, or `{n,}`), such as `(a⎮)+` or `(a*)*`, is not supported and throws an exception when the regex program is created. Bounded repeats such as `(a⎮){2}` or `(a*)?` are supported.
+
 ## Features Supported
 
 ### Characters
@@ -53,7 +55,7 @@ With `EXT_NEWLINE`, a carriage-return/line-feed pair (`\r\n`) is treated as a si
 | Feature  | Syntax | Description | Example |
 | ---------- | ------------- | ------------- | ------------- |
 | Dot | . (dot) | Matches any single character except line break characters. Optionally match line break characters. The behavior of the dot when encountering a  `\n` character can be controlled by cudf::strings::regex_flags for some regex APIs. | . matches x or (almost) any other character |
-| Alternation | `⎮` (pipe) | Causes the regex engine to match either the part on the left side, or the part on the right side. Can be strung together into a series of alternations. | `abc⎮def⎮xyz` matches `abc`, `def` or `xyz` |
+| Alternation | `⎮` (pipe) | Causes the regex engine to match either the part on the left side, or the part on the right side. Can be strung together into a series of alternations. An alternative may be empty, which matches the empty string. When more than one alternative matches at the same position, the leftmost alternative is used. | `abc⎮def⎮xyz` matches `abc`, `def` or `xyz` and `x(a⎮)` matches `xa` or `x` |
 
 
 ### Character Classes

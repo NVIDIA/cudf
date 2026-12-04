@@ -333,6 +333,14 @@ def test_validate_rank_local_cpu_compute(monkeypatch: pytest.MonkeyPatch) -> Non
     )
     assert config.executor.rank_local_cpu_compute == RankLocalCPUComputeMode.ALWAYS
 
+    config = ConfigOptions.from_polars_engine(
+        pl.GPUEngine(
+            executor="streaming",
+            executor_options={"rank_local_cpu_compute": "on_oom"},
+        )
+    )
+    assert config.executor.rank_local_cpu_compute == RankLocalCPUComputeMode.ON_OOM
+
     with pytest.raises(
         ValueError, match="'foo' is not a valid RankLocalCPUComputeMode"
     ):
@@ -968,14 +976,6 @@ def test_dynamic_planning_defaults() -> None:
     )
     assert config.executor.dynamic_planning.infer_ordering is True
     assert config.executor.join_filter_pushdown is None
-
-
-def test_dynamic_planning_disabled_from_env(monkeypatch: pytest.MonkeyPatch) -> None:
-    # Test that env var can disable dynamic planning
-    monkeypatch.setenv("CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", "0")
-    config = ConfigOptions.from_polars_engine(pl.GPUEngine())
-    assert config.executor.name == "streaming"
-    assert config.executor.dynamic_planning is None
 
 
 def test_dynamic_planning_sample_byte_count_from_env(

@@ -7,6 +7,7 @@
 #include <cudf/column/column_child_offsets.hpp>
 #include <cudf/detail/offsets_iterator.cuh>
 #include <cudf/fixed_point/fixed_point.hpp>
+#include <cudf/strings/mutable_string_view.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
@@ -15,7 +16,6 @@
 
 #include <cuda/std/concepts>
 #include <cuda/std/optional>
-#include <cuda/std/span>
 #include <cuda/std/type_traits>
 
 /**
@@ -560,6 +560,7 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
    */
   template <cudf::concepts::dictionary_element T>
   [[nodiscard]] __device__ auto element(size_type element_index) const noexcept
+    -> cuda::std::decay_t<typename T::key_type>
   {
     auto const& indices = child(dictionary_indices_column_index);
     auto const& keys    = child(dictionary_keys_column_index);
@@ -578,6 +579,7 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
    */
   template <cudf::concepts::repr_element T>
   [[nodiscard]] __device__ auto element(size_type element_index) const noexcept
+    -> cuda::std::decay_t<typename T::value_type const>
   {
     return static_cast<typename T::value_type const*>(_data)[_offset + element_index];
   }
@@ -592,6 +594,7 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
    */
   template <typename T>
   [[nodiscard]] __device__ auto nullable_element(size_type element_index) const noexcept
+    -> cuda::std::optional<cuda::std::remove_cvref_t<decltype(element<T>(element_index))>>
   {
     using value_type = cuda::std::remove_cvref_t<decltype(element<T>(element_index))>;
     if (is_null(element_index)) { return cuda::std::optional<value_type>{}; }
@@ -792,12 +795,11 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
    *
    * The column offset is applied. The element must be valid, and mutations must stay
    * within the existing string's byte range.
-   * @tparam T `cuda::std::span<char>`
+   * @tparam T `mutable_string_view`
    * @param element_index Position of the desired string element
    * @return A mutable view of the string's preallocated character storage
    */
-  template <typename T>
-    requires(cuda::std::same_as<cuda::std::remove_cv_t<T>, cuda::std::span<char>>)
+  template <cudf::concepts::mutable_string_view T>
   [[nodiscard]] __device__ T element(size_type element_index) const noexcept
   {
     auto const index   = element_index + offset();
@@ -805,7 +807,7 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
     auto const itr     = detail::input_offsetalator(offsets.head(), offsets.type());
     auto const begin   = itr[index];
     auto const end     = itr[index + 1];
-    return T{head<char>() + begin, static_cast<size_t>(end - begin)};
+    return T{head<char>() + begin, static_cast<size_type>(end - begin)};
   }
 
   /**
@@ -818,6 +820,7 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
    */
   template <cudf::concepts::repr_element T>
   [[nodiscard]] __device__ auto element(size_type element_index) const noexcept
+    -> cuda::std::decay_t<typename T::value_type>
   {
     return static_cast<typename T::value_type*>(const_cast<void*>(_data))[_offset + element_index];
   }
@@ -832,6 +835,7 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
    */
   template <typename T>
   [[nodiscard]] __device__ auto nullable_element(size_type element_index) const noexcept
+    -> cuda::std::optional<cuda::std::remove_cvref_t<decltype(element<T>(element_index))>>
   {
     using value_type = cuda::std::remove_cvref_t<decltype(element<T>(element_index))>;
     if (is_null(element_index)) { return cuda::std::optional<value_type>{}; }
@@ -877,7 +881,7 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
    * @param value The value to assign
    */
   template <typename T>
-    requires(cuda::std::same_as<cuda::std::remove_cv_t<T>, cuda::std::span<char>>)
+    requires(cuda::std::same_as<cuda::std::remove_cv_t<T>, mutable_string_view>)
   __device__ void assign(size_type element_index, T value) const noexcept
   {
     // no-op for mutable string elements

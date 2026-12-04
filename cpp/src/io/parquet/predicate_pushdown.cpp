@@ -45,7 +45,7 @@ bool aggregate_reader_metadata::any_row_group_stats_available(
       if (row_group_indices.empty()) { continue; }
 
       auto const& first_row_group =
-        per_file_metadata[src_idx].row_groups[row_group_indices.front()];
+        per_file_metadata[src_idx]->row_groups[row_group_indices.front()];
       auto const mapped_schema_idx = map_schema_index(schema_idx, static_cast<int>(src_idx));
       colchunk_offset =
         find_colchunk_iter_offset(first_row_group, mapped_schema_idx, colchunk_offset);
@@ -175,15 +175,15 @@ aggregate_reader_metadata::filter_row_groups(
                                                ? stats_filtered_row_groups.value()
                                                : input_row_group_indices;
 
-  // Timestamp columns stored with another precision in any source cannot use bloom filters
-  auto const mismatched_timestamp_mask =
-    calc_mismatched_timestamp_mask(output_dtypes, output_column_schemas);
+  // Mismatched timestamp and narrowed decimal columns cannot use bloom filters
+  auto const bloom_hash_mismatch_mask =
+    calc_bloom_hash_mismatch_mask(output_dtypes, output_column_schemas);
 
   // Collect equality literals for each input table column for bloom filtering
   auto literals_collector = equality_literals_collector{
     filter.get(),
     output_dtypes,
-    std::span{mismatched_timestamp_mask.data(), mismatched_timestamp_mask.size()}};
+    std::span{bloom_hash_mismatch_mask.data(), bloom_hash_mismatch_mask.size()}};
 
   // Return early if bloom filters cannot prune any row groups with this filter.
   if (not literals_collector.can_filter()) {

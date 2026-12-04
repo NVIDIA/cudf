@@ -793,10 +793,67 @@ def _(node: plrs._ir_nodes.Join, translator: Translator, schema: Schema) -> ir.I
             translate_named_expr(translator, n=e, schema=inp_right.schema)
             for e in node.right_on
         ]
+    if isinstance(how := node.options[0], tuple) and how[0] == "AsOf":
+        (
+            _,
+            strategy,
+            tolerance,
+            tolerance_str,
+            left_by,
+            right_by,
+            exact_matches,
+            check_sortedness,
+        ) = how
+        if (
+            strategy != "backward"
+            or tolerance is not None
+            or tolerance_str is not None
+            or not exact_matches
+        ):
+            raise NotImplementedError(
+                "Only backward as-of joins with exact matches and no tolerance "
+                "are supported"
+            )
+        if len(left_on) != 1 or len(right_on) != 1:  # pragma: no cover
+            raise NotImplementedError("As-of joins require one ordered key per side")
+        left_by = tuple(left_by or ())
+        right_by = tuple(right_by or ())
+        if len(left_by) != len(right_by):  # pragma: no cover
+            raise NotImplementedError("As-of grouping keys must match on both sides")
+        if not all(
+            plc.traits.is_integral_not_bool(key.value.dtype.plc_type)
+            or plc.traits.is_timestamp(key.value.dtype.plc_type)
+            or plc.traits.is_duration(key.value.dtype.plc_type)
+            for key in (left_on[0], right_on[0])
+        ):
+            raise NotImplementedError("Unsupported as-of ordered key dtype")
+        if left_on[0].value.dtype != right_on[0].value.dtype:  # pragma: no cover
+            raise NotImplementedError("As-of ordered key dtypes must match")
+        if any(
+            inp_left.schema[left_name] != inp_right.schema[right_name]
+            or not (
+                plc.traits.is_fixed_width(inp_left.schema[left_name].plc_type)
+                or inp_left.schema[left_name].plc_type.id() == plc.types.TypeId.STRING
+            )
+            for left_name, right_name in zip(left_by, right_by, strict=True)
+        ):
+            raise NotImplementedError("Unsupported as-of grouping key dtype")
+        _, _, zlice, suffix, coalesce, _maintain_order = node.options
+        return ir.AsofJoin(
+            schema,
+            left_on[0],
+            right_on[0],
+            left_by,
+            right_by,
+            (zlice, suffix, coalesce, check_sortedness),
+            inp_left,
+            inp_right,
+        )
+
     if _contains_categorical_key(left_on) or _contains_categorical_key(right_on):
         raise NotImplementedError("Joining on Categorical/Enum keys is not supported")
 
-    if (how := node.options[0]) in {
+    if how in {
         "Inner",
         "Left",
         "Right",
@@ -827,7 +884,7 @@ def _(node: plrs._ir_nodes.Join, translator: Translator, schema: Schema) -> ir.I
             node, translator, schema, inp_left, inp_right, left_on, right_on
         )
     else:
-        if how[0] != "IEJoin":  # pragma: no cover; asof joins not yet exposed
+        if how[0] != "IEJoin":  # pragma: no cover
             raise NotImplementedError(f"Unsupported join type {how}")
         _, op1, op2 = how
         if op2 is None:
@@ -1619,11 +1676,18 @@ def _translate_function(
         elif name == "product":
             return expr.Agg(dtype, "product", None, translator._expr_context, *children)
         elif name == "corr":
-            if options != ("pearson",):
-                raise NotImplementedError("Only Pearson correlation is supported")
+            if options == ("pearson",):
+                agg_name, agg_options = "corr", None
+            elif len(options) == 2 and options[0] == "covariance":
+                agg_name, agg_options = "cov", options[1]
+            else:
+                raise NotImplementedError(
+                    "Only Pearson correlation and covariance are supported"
+                )
             if translator._expr_context != ExecutionContext.GROUPBY:
                 raise NotImplementedError(
-                    "Correlation is currently only supported in groupby context"
+                    "Correlation and covariance are currently only supported "
+                    "in groupby context"
                 )
             intermediate_dtype = DataType(pl.Float64())
             left, right = (
@@ -1640,21 +1704,26 @@ def _translate_function(
                     ]
                 )
             )
-            correlation = expr.Agg(
+            aggregation = expr.Agg(
                 intermediate_dtype,
-                "corr",
-                None,
+                agg_name,
+                agg_options,
                 translator._expr_context,
                 expr.UnaryFunction(pair_dtype, "as_struct", (), left, right),
             )
             # Polars returns NaN for undefined correlations, such as groups
             # with fewer than two valid pairs, while libcudf returns null.
-            result: expr.Expr = expr.UnaryFunction(
-                intermediate_dtype,
-                "fill_null",
-                (),
-                correlation,
-                expr.Literal(intermediate_dtype, float("nan")),
+            # Covariance is null in Polars too, so it is left as is.
+            result: expr.Expr = (
+                aggregation
+                if agg_name == "cov"
+                else expr.UnaryFunction(
+                    intermediate_dtype,
+                    "fill_null",
+                    (),
+                    aggregation,
+                    expr.Literal(intermediate_dtype, float("nan")),
+                )
             )
             return (
                 result

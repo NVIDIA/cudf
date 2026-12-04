@@ -42,7 +42,7 @@ Returned by `engine.execute()` to keep query results GPU-resident (see {doc}`exe
 
 ```{eval-rst}
 .. autoclass:: cudf_polars.engine.persisted_result.PersistedQueryResult
-   :members: lazy, release, take_local, local_is_duplicated
+   :members: lazy, release, take_local, local_is_duplicated, head, n_rows_total
 ```
 
 ## Configuration

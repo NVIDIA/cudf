@@ -57,7 +57,7 @@ from .traits cimport (
     is_nested,
 )
 from .types cimport DataType, size_of, type_id
-from pylibcudf.types import SIZE_TYPE_ID, TypeId
+from pylibcudf.types import SIZE_TYPE, TypeId
 from .utils cimport _get_stream, _get_memory_resource
 from pylibcudf.typing import SupportsArrayInterface, SupportsCudaArrayInterface
 from typing import TYPE_CHECKING
@@ -117,7 +117,7 @@ cdef Column _column_from_device_uvector(
         DeviceBuffer.c_from_unique_ptr(
             make_unique[device_buffer](data.get().release()), _stream, mr
         ),
-        DataType(SIZE_TYPE_ID),
+        SIZE_TYPE,
         size,
         [],
     )

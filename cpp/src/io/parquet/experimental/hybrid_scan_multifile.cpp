@@ -56,11 +56,11 @@ hybrid_scan_multifile_metadata::hybrid_scan_multifile_metadata(
 hybrid_scan_multifile_metadata::hybrid_scan_multifile_metadata(
   std::span<hybrid_scan_multifile_metadata const> metadatas)
   : hybrid_scan_multifile_metadata{[&] {
-      std::vector<std::shared_ptr<parquet::detail::metadata>> sources;
-      for (auto const& metadata : metadatas) {
-        std::ranges::copy(metadata._sources, std::back_inserter(sources));
-      }
-      return sources;
+      auto all_sources = metadatas |
+                         std::views::transform(&hybrid_scan_multifile_metadata::_sources) |
+                         std::views::join;
+      return std::vector<std::shared_ptr<parquet::detail::metadata>>(all_sources.begin(),
+                                                                     all_sources.end());
     }()}
 {
 }

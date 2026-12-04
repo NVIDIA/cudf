@@ -976,8 +976,8 @@ std::optional<reader_column_schema> reader_impl::output_column_schema(size_t ind
   auto const& schema      = _metadata->get_schema(_output_column_schemas[index]);
   auto const logical_type = schema.logical_type.value_or(LogicalType{});
   // Non-decimal FIXED_LEN_BYTE_ARRAY columns are always read as binary
-  // TODO: if we ever decide that the default reader behavior is to treat unannotated BINARY as
-  // binary and not strings, this test needs to change.
+  // NOTE: if the reader ever defaults to reading unannotated BINARY as binary instead of strings,
+  // this check needs to change.
   if (schema.type == Type::FIXED_LEN_BYTE_ARRAY and logical_type.type != LogicalType::DECIMAL) {
     auto metadata = std::make_optional<reader_column_schema>();
     metadata->set_convert_binary_to_strings(false);

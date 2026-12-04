@@ -85,8 +85,7 @@ kernel get_udf_kernel(std::string const& source_file,
   std::vector<rtcx::memory_fragment> fragments{
     {.data = kernel_fragment->view(), .type = rtcx::binary_type::LTO_IR, .name = nullptr}};
   for (auto const& fragment : link_fragments) {
-    fragments.push_back(
-      {.data = fragment.data, .type = as_rtcx_binary_type(fragment.type), .name = nullptr});
+    fragments.push_back(as_rtcx_fragment(fragment));
   }
   return get_lto_linked_kernel(source_file, {}, fragments);
 }
@@ -121,8 +120,7 @@ kernel get_lto_udf_kernel(std::string const& source_file,
     }};
 
   for (auto const& fragment : link_fragments) {
-    memory_fragments.emplace_back(rtcx::memory_fragment{
-      .data = fragment.data, .type = as_rtcx_binary_type(fragment.type), .name = nullptr});
+    memory_fragments.push_back(as_rtcx_fragment(fragment));
   }
 
   return get_lto_linked_kernel(source_file, {}, memory_fragments);
@@ -164,6 +162,11 @@ rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)
       CUDF_FAIL(std::format("Unrecognized LTO binary type {}", static_cast<int>(type)),
                 std::invalid_argument);
   }
+}
+
+rtcx::memory_fragment as_rtcx_fragment(lto_fragment const& fragment)
+{
+  return {.data = fragment.data, .type = as_rtcx_binary_type(fragment.type), .name = nullptr};
 }
 
 }  // namespace jit

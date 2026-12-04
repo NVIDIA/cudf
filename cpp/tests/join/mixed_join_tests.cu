@@ -2434,6 +2434,19 @@ __device__ cudf::errc predicate(
     EXPECT_EQ(to_pairs(run(
                 cudf::table_view{{nullable_left}}, cudf::table_view{{right}}, skipped_maps, maps)),
               expected);
+    // The extra column is read at the pair index: only pair 3 (left row 1) reads the limit of 3.
+    if (lto) {
+      try {
+        run(cudf::table_view{{valid_left}},
+            cudf::table_view{{valid_right}},
+            reordered_left_maps,
+            reordered_right_maps);
+        FAIL() << "Expected predicate evaluation to fail";
+      } catch (cudf::evaluation_error const& error) {
+        EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+        EXPECT_EQ(error.row_index(), 1);
+      }
+    }
   }
 }
 

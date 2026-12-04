@@ -129,5 +129,13 @@ std::string define_operation(std::string const& cuda_source,
  */
 rtcx::binary_type as_rtcx_binary_type(lto_binary_type type);
 
+/**
+ * @brief Convert an LTO fragment to an unnamed RTCX memory fragment.
+ *
+ * @param fragment The LTO fragment to convert
+ * @return The corresponding RTCX memory fragment, hashed by its binary
+ */
+rtcx::memory_fragment as_rtcx_fragment(lto_fragment const& fragment);
+
 }  // namespace jit
 }  // namespace cudf

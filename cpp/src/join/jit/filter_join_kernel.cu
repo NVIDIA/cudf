@@ -64,7 +64,7 @@ execute_predicate_op(void* user_data, size_type left_row, size_type right_row, T
 }
 
 template <bool has_user_data, bool is_null_aware, typename OutputType, typename Accessors>
-__device__ void filter_join_kernel(cudf::size_type num_rows,
+__device__ void filter_join_kernel(cudf::thread_index_type num_pairs,
                                    cudf::size_type const* __restrict__ left_indices,
                                    cudf::size_type const* __restrict__ right_indices,
                                    cudf::column_device_view_core const* __restrict__ columns,
@@ -77,7 +77,7 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
 
   auto thread_status = detail::evaluation_status::success;
 
-  for (auto i = start; i < num_rows; i += stride) {
+  for (auto i = start; i < num_pairs; i += stride) {
     auto const left_row  = left_indices[i];
     auto const right_row = right_indices[i];
     // Skip if either index is JoinNoMatch
@@ -130,7 +130,7 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
 }  // namespace cudf::join::jit
 
 extern "C" __global__ void cudf_kernel_entry(
-  cudf::size_type num_rows,
+  cudf::thread_index_type num_pairs,
   cudf::size_type const* __restrict__ left_indices,
   cudf::size_type const* __restrict__ right_indices,
   cudf::column_device_view_core const* __restrict__ columns,
@@ -139,5 +139,5 @@ extern "C" __global__ void cudf_kernel_entry(
   cudf::detail::packed_evaluation_status* __restrict__ status)
 {
   CUDF_KERNEL_INSTANCE(
-    num_rows, left_indices, right_indices, columns, predicate_results, user_data, status);
+    num_pairs, left_indices, right_indices, columns, predicate_results, user_data, status);
 }

@@ -528,11 +528,13 @@ filter_join_indices_output_size(
  * `extra_inputs`. Extra scalars are broadcast to every pair and extra columns are read at the
  * pair's index in `left_indices`/`right_indices`, so they must have as many rows as the maps.
  * The CUDA function may return `cudf::errc` instead of `void` to report evaluation errors.
- * PTX modules functions must return `cudf::errc` as a 32-bit integer status.
- * If `user_data` is provided, the function receives it as an additional leading `void*` parameter,
- * followed by the pair's `cudf::size_type` left and right row indices. If `is_null_aware` is
- * `YES`, the output is a `cuda::std::optional<bool>*` and the inputs are `cuda::std::optional`
- * values. An evaluation error's row index identifies the row in `left`.
+ * PTX predicates must return a 32-bit `cudf::errc` status and use physical storage types
+ * for the inputs and output. The PTX output argument is `uint8_t*`.
+ * If `user_data` is provided, the predicate takes `void*`, then the `cudf::size_type` left
+ * and right row indices, followed by the output pointer and input values. With `null_aware::YES`,
+ * the inputs are `cuda::std::optional` values and the output is `cuda::std::optional<bool>*`
+ * for CUDA source or `cuda::std::optional<uint8_t>*` for PTX. A null output rejects the pair.
+ * An evaluation error's row index identifies the row in `left`.
  *
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.

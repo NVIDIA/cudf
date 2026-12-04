@@ -110,8 +110,8 @@ kernel build_join_filter_kernel(std::span<uint8_t const> udf,
 
   if (auto const* binary_type = std::get_if<lto_binary_type>(&udf_type)) {
     auto const outputs = std::array{transform_output_spec{.type = type_id::BOOL8}};
+    // With user data, the predicate receives the pair's left and right row indices.
     auto signature =
-      // With user data, the predicate receives the pair's left and right row indices.
       cudf::jit::reflect_udf_signature(is_null_aware, has_user_data, input_specs, outputs, true, 2);
     auto fragment = cudf::jit::get_udf_kernel_fragment(source_file, kernel_name, signature);
     return cudf::jit::get_lto_udf_kernel(
@@ -152,14 +152,14 @@ void launch_join_filter_kernel(kernel const& kernel,
 
   device_scalar<packed_evaluation_status> d_status(
     evaluation_status::success, stream, mr.get_temporary_mr());
-  size_type const num_rows = left_indices.size();
-  auto const cfg           = kernel.max_occupancy_config(0, 0);
+  auto const num_pairs = static_cast<thread_index_type>(left_indices.size());
+  auto const cfg       = kernel.max_occupancy_config(0, 0);
 
   kernel.launch_with({cfg.min_grid_size},
                      {cfg.block_size},
                      0,
                      stream,
-                     num_rows,
+                     num_pairs,
                      left_indices.data(),
                      right_indices.data(),
                      device_views.data(),
@@ -203,14 +203,15 @@ apply_join_semantics(cudf::table_view const& left,
   // Handle different join semantics - same logic as AST version
   if (join_kind == join_kind::INNER_JOIN) {
     // INNER_JOIN: only keep pairs that satisfy the predicate
-    auto valid_predicate = [=] __device__(size_type i) -> bool { return predicate_results_ptr[i]; };
+    auto valid_predicate = [=] __device__(std::size_t i) -> bool {
+      return predicate_results_ptr[i];
+    };
 
-    auto const num_valid =
-      cudf::detail::count_if(cuda::counting_iterator<size_type>{0},
-                             cuda::counting_iterator{static_cast<size_type>(left_indices.size())},
-                             valid_predicate,
-                             stream,
-                             mrs.as_temporary());
+    auto const num_valid = cudf::detail::count_if(cuda::counting_iterator<std::size_t>{0},
+                                                  cuda::counting_iterator{left_indices.size()},
+                                                  valid_predicate,
+                                                  stream,
+                                                  mrs.as_temporary());
 
     if (num_valid == 0) { return make_empty_result(stream, mr); }
 
@@ -221,14 +222,13 @@ apply_join_semantics(cudf::table_view const& left,
     auto output_iter = cuda::make_zip_iterator(
       cuda::std::tuple{filtered_left_indices->begin(), filtered_right_indices->begin()});
 
-    cudf::detail::copy_if(
-      input_iter,
-      input_iter + left_indices.size(),
-      cuda::counting_iterator<size_type>{0},
-      output_iter,
-      [valid_predicate] __device__(size_type idx) -> bool { return valid_predicate(idx); },
-      stream,
-      mrs.as_temporary());
+    cudf::detail::copy_if(input_iter,
+                          input_iter + left_indices.size(),
+                          cuda::counting_iterator<std::size_t>{0},
+                          output_iter,
+                          valid_predicate,
+                          stream,
+                          mrs.as_temporary());
 
     return std::pair{std::move(filtered_left_indices), std::move(filtered_right_indices)};
 
@@ -259,9 +259,11 @@ apply_join_semantics(cudf::table_view const& left,
     auto const num_invalid = left.num_rows() - num_filter_passing;
 
     auto const num_valid = cudf::detail::count_if(
-      cuda::counting_iterator<size_type>{0},
-      cuda::counting_iterator{static_cast<size_type>(left_indices.size())},
-      [predicate_results_ptr] __device__(size_type i) -> bool { return predicate_results_ptr[i]; },
+      cuda::counting_iterator<std::size_t>{0},
+      cuda::counting_iterator{left_indices.size()},
+      [predicate_results_ptr] __device__(std::size_t i) -> bool {
+        return predicate_results_ptr[i];
+      },
       stream,
       mrs.as_temporary());
     auto const output_size = num_valid + num_invalid;
@@ -311,11 +313,11 @@ apply_join_semantics(cudf::table_view const& left,
 
 void validate_column_type(column_view const& col, char const* source)
 {
-  CUDF_EXPECTS(
-    cudf::is_fixed_width(col.type()) || col.type().id() == type_id::STRING,
-    "filter_join_indices_jit does not support nested or dictionary column types in the " +
-      std::string(source) + ".",
-    std::invalid_argument);
+  CUDF_EXPECTS(cudf::is_fixed_width(col.type()) || col.type().id() == type_id::STRING,
+               std::format("filter_join_indices_jit does not support column type {} in the {}.",
+                           cudf::type_to_name(col.type()),
+                           source),
+               std::invalid_argument);
 }
 
 void validate_filter_inputs(cudf::table_view const& left,

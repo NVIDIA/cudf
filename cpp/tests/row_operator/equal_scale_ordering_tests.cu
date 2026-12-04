@@ -18,10 +18,20 @@
 #include <thrust/transform.h>
 
 #include <initializer_list>
+#include <type_traits>
+#include <utility>
 
 namespace {
 
 namespace lex = cudf::detail::row::lexicographic;
+
+// Correct output alone cannot detect accidentally re-enabling the regressing specialization.
+static_assert(
+  std::is_same_v<
+    decltype(std::declval<lex::self_comparator const&>().less<false, false>(cudf::nullate::NO{})),
+    lex::less_comparator<lex::device_row_comparator<false,
+                                                    cudf::nullate::NO,
+                                                    lex::sorting_physical_element_comparator<>>>>);
 
 template <typename Comparator>
 struct ordered_row_pairs {

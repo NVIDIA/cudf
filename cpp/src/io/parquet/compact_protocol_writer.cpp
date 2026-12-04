@@ -392,10 +392,14 @@ size_t CompactProtocolWriter::write(PageHeader const& page_hdr)
 
 void CompactProtocolFieldWriter::put_byte(uint8_t v) { writer.m_buf.push_back(v); }
 
-void CompactProtocolFieldWriter::put_byte(uint8_t const* raw, uint32_t len)
+void CompactProtocolFieldWriter::put_bytes(uint8_t const* raw, uint32_t len)
 {
-  for (uint32_t i = 0; i < len; i++)
-    writer.m_buf.push_back(raw[i]);
+  writer.m_buf.insert(writer.m_buf.end(), raw, raw + len);
+}
+
+void CompactProtocolFieldWriter::put_bytes(std::string_view str)
+{
+  writer.m_buf.insert(writer.m_buf.end(), str.begin(), str.end());
 }
 
 uint32_t CompactProtocolFieldWriter::put_uint(uint64_t v)
@@ -527,7 +531,7 @@ inline void CompactProtocolFieldWriter::field_struct_blob(int field,
                                                           std::vector<uint8_t> const& val)
 {
   put_field_header(field, current_field_value, FieldType::STRUCT);
-  put_byte(val.data(), static_cast<uint32_t>(val.size()));
+  put_bytes(val.data(), static_cast<uint32_t>(val.size()));
   put_byte(0);
   current_field_value = field;
 }
@@ -536,7 +540,7 @@ inline void CompactProtocolFieldWriter::field_binary(int field, std::vector<uint
 {
   put_field_header(field, current_field_value, FieldType::BINARY);
   put_uint(val.size());
-  put_byte(val.data(), static_cast<uint32_t>(val.size()));
+  put_bytes(val.data(), static_cast<uint32_t>(val.size()));
   current_field_value = field;
 }
 
@@ -544,8 +548,7 @@ inline void CompactProtocolFieldWriter::field_string(int field, std::string cons
 {
   put_field_header(field, current_field_value, FieldType::BINARY);
   put_uint(val.size());
-  // FIXME : replace reinterpret_cast
-  put_byte(reinterpret_cast<uint8_t const*>(val.data()), static_cast<uint32_t>(val.size()));
+  put_bytes(val);
   current_field_value = field;
 }
 
@@ -557,8 +560,7 @@ inline void CompactProtocolFieldWriter::field_string_list(int field,
   if (val.size() >= 0xf) put_uint(val.size());
   for (auto& v : val) {
     put_uint(v.size());
-    // FIXME : replace reinterpret_cast
-    put_byte(reinterpret_cast<uint8_t const*>(v.data()), static_cast<uint32_t>(v.size()));
+    put_bytes(v);
   }
   current_field_value = field;
 }

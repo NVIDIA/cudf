@@ -60,6 +60,7 @@ import static ai.rapids.cudf.AssertUtils.assertPartialColumnsAreEqual;
 import static ai.rapids.cudf.AssertUtils.assertPartialTablesAreEqual;
 import static ai.rapids.cudf.AssertUtils.assertTableTypes;
 import static ai.rapids.cudf.AssertUtils.assertTablesAreEqual;
+import static ai.rapids.cudf.AssertUtils.assertThrowsWithMessageMatching;
 import static ai.rapids.cudf.ColumnWriterOptions.mapColumn;
 import static ai.rapids.cudf.ParquetWriterOptions.listBuilder;
 import static ai.rapids.cudf.ParquetWriterOptions.structBuilder;
@@ -619,8 +620,9 @@ public class TableTest extends CudfTestBase {
       .withNormalizeSingleQuotes(false)
       .build();
     try (MultiBufferDataSource source = sourceFrom(TEST_JSON_SINGLE_QUOTES_FILE)) {
-      assertThrows(CudfException.class, () ->
-        Table.readJSON(schema, opts, source));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: The logical stack is not empty!",
+          () -> Table.readJSON(schema, opts, source));
     }
   }
 
@@ -1022,8 +1024,9 @@ public class TableTest extends CudfTestBase {
             .withLines(true)
             .withMixedTypesAsStrings(false)
             .build();
-    assertThrows(CudfException.class, () ->
-      Table.readJSON(schema, opts, TEST_MIXED_TYPE_2_JSON));
+    assertThrowsWithMessageMatching(CudfException.class,
+        "CUDF failure at: \\S+:\\d+: A mix of lists and structs within the same column is not supported",
+        () -> Table.readJSON(schema, opts, TEST_MIXED_TYPE_2_JSON));
   }
 
   @Test
@@ -1108,8 +1111,9 @@ public class TableTest extends CudfTestBase {
               .withLines(true)
               .withRecoverWithNull(false)
               .build();
-      assertThrows(CudfException.class, () ->
-        Table.readJSON(schema, opts, TEST_JSON_ERROR_FILE));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: JSON Parser encountered an invalid format at location 68",
+          () -> Table.readJSON(schema, opts, TEST_JSON_ERROR_FILE));
     }
   }
 
@@ -4400,8 +4404,12 @@ public class TableTest extends CudfTestBase {
             .column(.3)
             .column(.7)
             .build()) {
-      assertThrows(CudfException.class, () -> getBoundsCv(descFlags, true, table, values));
-      assertThrows(CudfException.class, () ->  getBoundsCv(descFlags, false, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, true, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, false, table, values));
     }
   }
 
@@ -4417,8 +4425,12 @@ public class TableTest extends CudfTestBase {
             .column(120)
             .column(.3)
             .build()) {
-      assertThrows(CudfException.class, () -> getBoundsCv(descFlags, true, table, values));
-      assertThrows(CudfException.class, () -> getBoundsCv(descFlags, false, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, true, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, false, table, values));
     }
   }
 
@@ -4708,8 +4720,9 @@ public class TableTest extends CudfTestBase {
         .column(1f,2f,3f,4f,5f)
         .column(6,7,8,9,10)
         .build()) {
-      assertThrows(CudfException.class, () -> t.interleaveColumns(),
-          "All columns must have the same data type in interleave_columns");
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Input columns must have the same type",
+          t::interleaveColumns);
     }
   }
 

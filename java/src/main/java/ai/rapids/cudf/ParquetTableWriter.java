@@ -7,6 +7,8 @@ package ai.rapids.cudf;
 
 import java.io.File;
 
+import static ai.rapids.cudf.References.reachabilityFence;
+
 /** A chunked Parquet writer that can return its footer metadata when closed. */
 public final class ParquetTableWriter extends TableWriter {
   static {
@@ -69,7 +71,11 @@ public final class ParquetTableWriter extends TableWriter {
 
   @Override
   public void write(Table table) {
-    write(table.getNativeView(), table.getDeviceMemorySize());
+    try {
+      write(table.getNativeView(), table.getDeviceMemorySize());
+    } finally {
+      reachabilityFence(table);
+    }
   }
 
   // Used by Table.writeColumnViewsToParquet, which only has a native table-view handle.

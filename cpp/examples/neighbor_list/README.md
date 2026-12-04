@@ -31,14 +31,14 @@ Checking all $N^2 / 2$ pairs is too slow, so the example uses a cell list:
 
 The example uses reduced LJ units ($\varepsilon = \sigma = 1$), a density of 0.8 and $r_c = 2.5$.
 
-## Methods
+## Implementations
 
 Steps 1 and 2 run once and are shared by all methods: a transform UDF computes the cell of each
 particle, an indexed transform UDF lists the cells of each particle's half shell, and an inner join
 on the cell pairs each particle with the particles of those cells. Step 3 is implemented in the four
 following ways:
 
-| Method | Step 3 implemented with | Kernels per call |
+| Method | Details | Kernels per call |
 |---|---|---:|
 | Chained primitives | libcudf APIs, one kernel per arithmetic step | 96 |
 | JIT AST | AST join predicate (`filter_join_indices_jit`) that keeps each pair, then `gather` and an AST energy expression (`compute_column_jit`), followed by `reduce` | 19 |

@@ -691,6 +691,17 @@ TEST_F(PackedArrowHostTest, ListWithInt64Offsets)
     }));
 }
 
+TEST_F(PackedArrowHostTest, ListWithThreeChildren)
+{
+  auto const offsets = fwcw<int32_t>({0, 1, 2});
+  auto const child   = fwcw<int32_t>({10, 20, 30});
+  auto const extra   = fwcw<int32_t>({1, 2, 3});
+  expect_malformed(
+    repack_metadata(cudf::table_view{{offsets, child, extra}}, [](cudf::table_view const& t) {
+      return std::vector<cudf::column_view>{make_list(2, {t.column(0), t.column(1), t.column(2)})};
+    }));
+}
+
 TEST_F(PackedArrowHostTest, ListOffsetPastChild)
 {
   auto const offsets = fwcw<int32_t>({0, 2, 5});

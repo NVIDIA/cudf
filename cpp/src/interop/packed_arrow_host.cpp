@@ -85,8 +85,9 @@ void check_counts(metadata_column const& col)
  *
  * A strings column with rows has one child, and its offsets child, if any, is INT32 or INT64.
  * A dictionary column has no children, or an indices child of an index type with as many rows as
- * `col`, and a keys child. A lists column has no children or an INT32 offsets child. Offsets and
- * dictionary indices have no nulls. The children of a structs column have as many rows as `col`.
+ * `col`, and a keys child. A lists column has no children, or an INT32 offsets child and an
+ * element child. Offsets and dictionary indices have no nulls. The children of a structs column
+ * have as many rows as `col`.
  *
  * @throw std::invalid_argument if the children of `col` do not match its type
  *
@@ -121,6 +122,9 @@ void check_children(metadata_column const& col)
       }
       break;
     case type_id::LIST:
+      CUDF_EXPECTS(col.num_children() == 0 || col.num_children() == 2,
+                   "Packed metadata is malformed",
+                   std::invalid_argument);
       if (col.num_children() > 0) {
         auto const offsets = col.child(lists_column_view::offsets_column_index);
         CUDF_EXPECTS(offsets.type().id() == type_id::INT32 && offsets.null_count() == 0,

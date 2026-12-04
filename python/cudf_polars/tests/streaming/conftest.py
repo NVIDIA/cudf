@@ -7,8 +7,7 @@ import argparse
 import dataclasses
 import re
 import warnings
-from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, ClassVar
 
 import pytest
 
@@ -30,7 +29,7 @@ from cudf_polars.streaming.benchmarks.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Mapping
+    from collections.abc import Callable, Generator
 
     from cudf_polars.streaming.benchmarks.utils import QueryResult, RunConfig
 
@@ -151,9 +150,9 @@ class TPCSQLQueries:
     ``sort_keys`` from the LazyFrame query of the same number.
     """
 
-    EXPECTED_CASTS: Mapping[int, list[pl.Expr]] = MappingProxyType({})
-    EXPECTED_CASTS_DECIMAL: Mapping[int, list[pl.Expr]] = MappingProxyType({})
-    EXPECTED_CASTS_TIMESTAMP: Mapping[int, list[pl.Expr]] = MappingProxyType({})
+    EXPECTED_CASTS: ClassVar[dict[int, list[pl.Expr]]] = {}
+    EXPECTED_CASTS_DECIMAL: ClassVar[dict[int, list[pl.Expr]]] = {}
+    EXPECTED_CASTS_TIMESTAMP: ClassVar[dict[int, list[pl.Expr]]] = {}
 
     def __init__(
         self, polars_queries: Any, duckdb_queries: Any, table_names: list[str]
@@ -186,6 +185,7 @@ class TPCSQLQueries:
                 sort_by = [(rename.get(col, col), desc) for col, desc in sort_by]
             return dataclasses.replace(result, frame=frame, sort_by=sort_by)
 
+        setattr(self, attr, query)
         return query
 
 
@@ -204,61 +204,54 @@ def tpc_sql_validation_method(tpc_run_options: RunOptions) -> ValidationMethod:
     )
 
 
-@pytest.fixture(scope="session")
-def tpc_run_sql_query(
-    tpc_spmd_engine: SPMDEngine,
-    tpc_run_options: RunOptions,
-    tpc_sql_validation_method: ValidationMethod,
-) -> Callable[[Any, Any, list[str], int, RunConfig, str, str], None]:
+def run_tpc_sql_query(
+    engine: SPMDEngine,
+    run_options: RunOptions,
+    validation_method: ValidationMethod,
+    polars_queries: Any,
+    duckdb_queries: Any,
+    table_names: list[str],
+    q_id: int,
+    run_config: RunConfig,
+    numeric_type: str,
+    date_type: str,
+) -> None:
     """Run a SQL query on the GPU and check it against the CPU result."""
 
     def gather(df: pl.DataFrame) -> pl.DataFrame:
         # Each rank holds only its slice of the result: gather it before comparing
         # with the full CPU result. Every rank must make this call.
-        if tpc_spmd_engine.nranks > 1:  # pragma: no cover
+        if engine.nranks > 1:  # pragma: no cover
             with reserve_op_id() as op_id:
                 return allgather_polars_dataframe(
-                    engine=tpc_spmd_engine, local_df=df, op_id=op_id
+                    engine=engine, local_df=df, op_id=op_id
                 )
         return df
 
-    def run(
-        polars_queries: Any,
-        duckdb_queries: Any,
-        table_names: list[str],
-        q_id: int,
-        run_config: RunConfig,
-        numeric_type: str,
-        date_type: str,
-    ) -> None:
-        benchmark = TPCSQLQueries(polars_queries, duckdb_queries, table_names)
-        run_config = dataclasses.replace(
-            run_config, validation_method=tpc_sql_validation_method
+    benchmark = TPCSQLQueries(polars_queries, duckdb_queries, table_names)
+    run_config = dataclasses.replace(run_config, validation_method=validation_method)
+    with warnings.catch_warnings():
+        for message in TPC_SQL_ALLOWED_WARNINGS:
+            warnings.filterwarnings("ignore", message=message, category=UserWarning)
+        qr = run_polars_query(
+            q_id=q_id,
+            query_result=getattr(benchmark, f"q{q_id}")(run_config),
+            benchmark=benchmark,
+            run_config=run_config,
+            run_options=run_options,
+            engine=engine,
+            numeric_type=numeric_type,
+            date_type=date_type,
+            prepare_validation_result=gather,
         )
-        with warnings.catch_warnings():
-            for message in TPC_SQL_ALLOWED_WARNINGS:
-                warnings.filterwarnings("ignore", message=message, category=UserWarning)
-            qr = run_polars_query(
-                q_id=q_id,
-                query_result=getattr(benchmark, f"q{q_id}")(run_config),
-                benchmark=benchmark,
-                run_config=run_config,
-                run_options=tpc_run_options,
-                engine=tpc_spmd_engine,
-                numeric_type=numeric_type,
-                date_type=date_type,
-                prepare_validation_result=gather,
+    for record in qr.query_records:
+        if isinstance(record, FailedRecord):
+            pytest.fail(record.traceback, pytrace=False)
+        if (
+            record.validation_result is not None
+            and record.validation_result.status == "Failed"
+        ):
+            pytest.fail(
+                record.validation_result.message or "Validation failed",
+                pytrace=False,
             )
-        for record in qr.query_records:
-            if isinstance(record, FailedRecord):
-                pytest.fail(record.traceback, pytrace=False)
-            if (
-                record.validation_result is not None
-                and record.validation_result.status == "Failed"
-            ):
-                pytest.fail(
-                    record.validation_result.message or "Validation failed",
-                    pytrace=False,
-                )
-
-    return run

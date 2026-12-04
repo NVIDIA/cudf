@@ -26,10 +26,9 @@ from cudf_polars.streaming.benchmarks.utils import (
     run_polars_query,
 )
 from cudf_polars.testing.engine_utils import warns_on_spmd
+from tests.streaming.conftest import run_tpc_sql_query
 
 if TYPE_CHECKING:
-    from collections.abc import Callable
-
     from pytest_subtests import SubTests
 
     from cudf_polars.engine.spmd import SPMDEngine
@@ -226,13 +225,18 @@ def test_tpcds_sql_query(
     tpcds_run_config: RunConfig,
     tpcds_numeric_type: str,
     tpcds_date_type: str,
-    tpc_run_sql_query: Callable[..., None],
+    tpc_spmd_engine: SPMDEngine,
+    tpc_run_options: RunOptions,
+    tpc_sql_validation_method: ValidationMethod,
 ) -> None:
     reason = EXPECTED_SQL_FAILURES.get(q_id)
     if reason is not None:
         request.applymarker(pytest.mark.xfail(reason=reason))
 
-    tpc_run_sql_query(
+    run_tpc_sql_query(
+        tpc_spmd_engine,
+        tpc_run_options,
+        tpc_sql_validation_method,
         PDSDSPolarsQueries,
         PDSDSDuckDBQueries,
         PDSDS_TABLE_NAMES,

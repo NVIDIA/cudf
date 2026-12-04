@@ -40,10 +40,11 @@ def test_concat_single_preserves_sortedness():
     assert result.to_polars().flags == expected.flags
 
 
-def test_chunk_store_clears_unconsumed_messages_on_cancellation(spmd_engine):
+def test_chunk_store_clears_unconsumed_messages_on_exception(spmd_engine):
     context = spmd_engine.context
     stream = context.br().stream_pool.get_stream()
     store = ChunkStore(context)
+    spillable = context.spillable_messages()
 
     with suppress(asyncio.CancelledError), store:
         for i in range(2):
@@ -53,6 +54,8 @@ def test_chunk_store_clears_unconsumed_messages_on_cancellation(spmd_engine):
             )
             store.insert(Message(i, chunk))
         assert next(iter(store)).sequence_number == 0
+        assert len(spillable.get_content_descriptions()) == 1
         raise asyncio.CancelledError
 
     assert len(store) == 0
+    assert not spillable.get_content_descriptions()

@@ -1163,7 +1163,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
       bool bad       = false;
       for (int i = copied - first + lane; i < upto - first; i += warp_size) {
         auto const v = db.value_at(first + i);
-        bad          = bad or not cuda::std::in_range<int>(v);
+        bad          = bad or v < 0 or not cuda::std::in_range<int>(v);
         dst[i]       = static_cast<int>(v);
       }
       if (warp.any(bad)) { return length_status::malformed; }
@@ -1411,22 +1411,19 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
     }
     // Also the barrier that hands this iteration's lengths to the next iteration's builders.
     if (__syncthreads_or(stream_ended or malformed or overrun)) {
-      bool const any_malformed = __syncthreads_or(malformed);
-      bool const any_overrun   = __syncthreads_or(overrun);
-      bool const any_ended     = __syncthreads_or(stream_ended);
-      cg::invoke_one(block, [&] {
-        kernel_error::value_type error = 0;
-        if (any_malformed) {
-          error |= static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
-        }
-        if (any_overrun) {
-          error |= static_cast<kernel_error::value_type>(decode_error::STRING_DATA_OVERRUN);
-        }
-        if (any_ended) {
-          error |= static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
-        }
-        set_error(error, error_code);
-      });
+      // `set_error` ORs into the error code, so each warp reports its own errors.
+      kernel_error::value_type error = 0;
+      if (malformed) {
+        error |= static_cast<kernel_error::value_type>(decode_error::DELTA_PARAMS_UNSUPPORTED);
+      }
+      if (overrun) {
+        error |= static_cast<kernel_error::value_type>(decode_error::STRING_DATA_OVERRUN);
+      }
+      if (stream_ended) {
+        error |= static_cast<kernel_error::value_type>(decode_error::DATA_STREAM_OVERRUN);
+      }
+      error = cg::reduce(warp, error, cg::bit_or<kernel_error::value_type>{});
+      if (lane == 0 and error != 0) { set_error(error, error_code); }
       return;
     }
   }

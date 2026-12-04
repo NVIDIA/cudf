@@ -400,7 +400,7 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
   // bounded read is the one where the first chunk starts mid-page and the last ends mid-page.
   // The list of strings is left out: a chunked read of a list of DELTA_BYTE_ARRAY strings pads the
   // last string of a chunk with trailing bytes, with or without the nz map.
-  // TODO: Compare every column once that is fixed.
+  // TODO: Compare every column once that is fixed (https://github.com/NVIDIA/cudf/issues/25707).
   {
     std::vector<cudf::size_type> const chunked_cols{0, 1, 2, 3, 4, 5};
     auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
@@ -2527,6 +2527,9 @@ TEST_F(ParquetReaderTest, NzMapDeltaByteArrayRejectsMalformed)
   EXPECT_THROW(read(dba_file({0, 0}, {2, 5}, "abc", 2)), cudf::logic_error);
   // A negative suffix length.
   EXPECT_THROW(read(dba_file({0, 0}, {2, -1}, "ab", 2)), cudf::logic_error);
+  // Negative lengths whose strings' total size is still in range.
+  EXPECT_THROW(read(dba_file({0, -1}, {2, 1}, "abc", 2)), cudf::logic_error);
+  EXPECT_THROW(read(dba_file({0, 0, 0}, {1, -1, 2}, "abc", 3)), cudf::logic_error);
   // More suffixes than prefixes.
   EXPECT_THROW(read(dba_file({0, 0}, {1, 1, 1}, "abc", 2)), cudf::logic_error);
   // Fewer values than rows.

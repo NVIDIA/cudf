@@ -125,6 +125,39 @@ def test_decimal_predicate_with_integer_cast_that_may_overflow(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+@pytest.mark.parametrize(
+    "dtype, qty, product_scale, fits",
+    [
+        (pl.Int64, [2**63 - 1, -(2**63)], 19, True),
+        (pl.Int64, [2**63 - 1, -(2**63)], 20, False),
+        (pl.UInt64, [2**64 - 1, 0], 18, True),
+        (pl.UInt64, [2**64 - 1, 0], 19, False),
+    ],
+)
+def test_integer_cast_at_the_digit_limit(
+    in_memory_engine: pl.GPUEngine, dtype, qty, product_scale, fits
+):
+    # The widest value of the integer type needs 19 (Int64) or 20 (UInt64)
+    # digits, so the comparison fits in 38 digits only up to a given scale.
+    ps = pl.LazyFrame({"k": [1, 2], "qty": pl.Series(qty, dtype=dtype)})
+    scale = product_scale - 1
+    li = pl.LazyFrame(
+        {
+            "k": [1, 1, 2],
+            "q": pl.Series(["10.00", "20.00", "30.00"]).cast(
+                pl.Decimal(15 + scale, scale)
+            ),
+        }
+    )
+    q = pl.SQLContext(ps=ps, li=li).execute(
+        "SELECT k FROM ps WHERE qty > (SELECT 0.5 * sum(q) FROM li WHERE li.k = ps.k)"
+    )
+    if fits:
+        assert_gpu_result_equal(q, engine=in_memory_engine, check_row_order=False)
+    else:
+        assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 def test_empty_result(engine: pl.GPUEngine, orders, customers):
     q = orders.join(customers, on="key", how="inner").filter(
         pl.col("supp_nation") != pl.col("supp_nation")

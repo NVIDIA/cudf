@@ -32,8 +32,8 @@ constexpr int num_energy_buckets = 4096;
  *
  * The predicate keeps each candidate pair within the cutoff exactly once and atomically adds the
  * Lennard-Jones energy of each kept pair to one of `num_energy_buckets` FP64 partial sums, which
- * its user data points to. The LJ parameters are baked in as constants; the squared distance comes
- * from the `geometry` fragment.
+ * its user data points to. The LJ parameters are
+ * baked in as constants; the squared distance comes from the `geometry` fragment.
  *
  * @param real Position type, FLOAT32 or FLOAT64
  * @return CUDA source of the UDF
@@ -53,18 +53,15 @@ extern "C" __device__ real nl_dist2_{1}(real dx, real dy, real dz, real box, rea
 extern "C" __device__ cudf::errc nl_lj_within_cutoff_{1}(cudf::size_type home,
                                                         cudf::size_type neighbor,
                                                         bool* keep,
-                                                        real home_x,
-                                                        real home_y,
-                                                        real home_z,
                                                         int32_t home_cell,
-                                                        real neighbor_x,
-                                                        real neighbor_y,
-                                                        real neighbor_z,
                                                         int32_t neighbor_cell,
                                                         real box,
                                                         real inv_box,
                                                         real rc2,
                                                         bool half_shell,
+                                                        void* x,
+                                                        void* y,
+                                                        void* z,
                                                         void* partial_energy)
 {{
   constexpr real eps = {2:.9g}, sigma2 = {3:.9g};
@@ -73,8 +70,11 @@ extern "C" __device__ cudf::errc nl_lj_within_cutoff_{1}(cudf::size_type home,
   if (!(home < neighbor || (half_shell && home_cell != neighbor_cell))) {{
     return cudf::errc::SUCCESS;
   }}
-  auto const r2 =
-    nl_dist2_{1}(home_x - neighbor_x, home_y - neighbor_y, home_z - neighbor_z, box, inv_box);
+  auto const* xs = static_cast<real const*>(x);
+  auto const* ys = static_cast<real const*>(y);
+  auto const* zs = static_cast<real const*>(z);
+  auto const r2  = nl_dist2_{1}(
+    xs[home] - xs[neighbor], ys[home] - ys[neighbor], zs[home] - zs[neighbor], box, inv_box);
   if (!(r2 < rc2)) {{ return cudf::errc::SUCCESS; }}
   *keep          = true;
   auto const sr2 = sigma2 / r2;
@@ -113,12 +113,16 @@ result run_fused_jit(particle_system const& system,
   CUDF_CUDA_TRY(
     cudaMemsetAsync(partial_energy.data(), 0, num_energy_buckets * sizeof(double), stream.get()));
 
-  // Extra predicate inputs: the box and cutoff as broadcast scalars, and the energy partial sums as
-  // user data
+  // Extra predicate inputs: the box and cutoff as broadcast scalars, and the positions and the
+  // energy partial sums as user data
+  auto const [x, y, z]                = position_pointers(particles);
   cudf::transform_input const extra[] = {cudf::scalar_column_view{box->view()},
                                          cudf::scalar_column_view{inv_box->view()},
                                          cudf::scalar_column_view{rc2->view()},
                                          cudf::scalar_column_view{half_shell->view()},
+                                         x,
+                                         y,
+                                         z,
                                          cudf::user_data{partial_energy.data()}};
 
   // Compile the predicate at runtime and link it with the precompiled geometry fragment
@@ -127,9 +131,10 @@ result run_fused_jit(particle_system const& system,
   auto const symbol = real_symbol("nl_lj_within_cutoff", real);
 
   // Keep the candidate pairs within the cutoff and sum their energy in one predicate kernel
+  auto const cells      = particles.select({cell_column});
   auto [home, neighbor] = cudf::filter_join_indices_jit(
-    particles,
-    particles,
+    cells,
+    cells,
     as_span(system.candidates.home->view()),
     as_span(system.candidates.neighbor->view()),
     cudf::transform_udf{symbol, fragments, cudf::null_aware::NO, true},

@@ -10,18 +10,18 @@
 #include <cudf/copying.hpp>
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/device_scalar.hpp>
-#include <cudf/detail/null_mask.hpp>
+#include <cudf/detail/null_mask.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/lexicographic.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/stream_compaction.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
-#include <cudf/detail/valid_if.cuh>
 #include <cudf/join/join.hpp>
 #include <cudf/join/sort_merge_join.hpp>
+#include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
@@ -53,8 +53,6 @@
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
 
-#include <algorithm>
-#include <iterator>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -89,16 +87,77 @@ struct index_mapping {
 };
 
 /**
- * @brief Functor to check if a row equals itself.
- *
- * With nulls unequal, this is false for a row with a null at any nesting level.
+ * @brief Functor to map a list offset to the position of its element in a null mask.
  */
-template <typename RowEqual>
-struct is_self_equal {
-  RowEqual _row_equal;  ///< Row equality comparator of the table
+struct shift_offset {
+  size_type _shift;  ///< Distance from an offset to its bit position
 
-  __device__ bool operator()(size_type idx) const noexcept { return _row_equal(idx, idx); }
+  __device__ size_type operator()(size_type offset) const noexcept { return offset + _shift; }
 };
+
+/**
+ * @brief Collects the null masks that tell whether a row of `col` has a null at any nesting level.
+ *
+ * A row has no null if its bit is set in every collected mask, each read from its begin bit.
+ *
+ * @param col Column to inspect
+ * @param masks Null masks collected so far
+ * @param begin_bits Position of the first row of `col` in each collected mask
+ * @param owned Storage of the masks computed for list columns
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param temp_mr Device memory resource used to allocate the computed masks
+ */
+void append_nested_null_masks(column_view const& col,
+                              std::vector<bitmask_type const*>& masks,
+                              std::vector<size_type>& begin_bits,
+                              std::vector<cuda::device_buffer<bitmask_type>>& owned,
+                              cuda::stream_ref stream,
+                              rmm::device_async_resource_ref temp_mr)
+{
+  // The children of a zero-row slice can still have nulls
+  if (col.size() == 0) { return; }
+  // An EMPTY column has nulls but no null mask
+  if (col.nullable() && col.has_nulls()) {
+    masks.push_back(col.null_mask());
+    begin_bits.push_back(col.offset());
+  }
+  if (col.type().id() == type_id::STRUCT) {
+    structs_column_view const structs{col};
+    for (size_type idx = 0; idx < structs.num_children(); ++idx) {
+      append_nested_null_masks(
+        structs.get_sliced_child(idx, stream), masks, begin_bits, owned, stream, temp_mr);
+    }
+  } else if (col.type().id() == type_id::LIST) {
+    lists_column_view const lists{col};
+    auto const elements = lists.get_sliced_child(stream);
+    std::vector<bitmask_type const*> element_masks;
+    std::vector<size_type> element_begin_bits;
+    append_nested_null_masks(elements, element_masks, element_begin_bits, owned, stream, temp_mr);
+    if (element_masks.empty()) { return; }
+    if (element_masks.size() > 1) {
+      owned.push_back(cudf::detail::bitmask_and(
+                        element_masks, element_begin_bits, elements.size(), stream, temp_mr)
+                        .first);
+      element_masks      = {owned.back().data()};
+      element_begin_bits = {0};
+    }
+    // A list has no null if all of its elements have none. The offsets count from the first
+    // element of the unsliced child.
+    auto const shift = element_begin_bits.front() - (elements.offset() - lists.child().offset());
+    auto const first_bits = cuda::transform_iterator(lists.offsets_begin(), shift_offset{shift});
+    owned.push_back(detail::segmented_null_mask_reduction(element_masks.front(),
+                                                          first_bits,
+                                                          first_bits + col.size(),
+                                                          first_bits + 1,
+                                                          null_policy::INCLUDE,
+                                                          true,
+                                                          stream,
+                                                          temp_mr)
+                      .first);
+    masks.push_back(owned.back().data());
+    begin_bits.push_back(0);
+  }
+}
 
 /**
  * @brief Functor to check if a row is valid in an unprocessed table.
@@ -759,42 +818,17 @@ void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_r
   auto table   = this->_table_view;
   auto temp_mr = cudf::get_current_device_resource_ref();
   // remove rows that have nulls at any nesting level
-  // step 1: identify nulls at root level
-  auto [validity_mask, num_nulls] = cudf::bitmask_and(table, stream, temp_mr);
-
-  // If the table has no nullable top-level columns, then we need to create
-  // an all-valid bitmask that is passed to subsequent operations. This bitmask
-  // is updated if any of the nested struct/list children columns have nulls.
-  if (validity_mask.empty())
-    validity_mask =
-      cudf::create_null_mask(table.num_rows(), mask_state::ALL_VALID, stream, temp_mr);
-
-  // step 2: identify nulls at non-root levels
-  std::vector<column_view> nested_columns;
-  std::copy_if(table.begin(), table.end(), std::back_inserter(nested_columns), [](auto const& col) {
-    return cudf::is_nested(col.type()) and cudf::has_nested_nulls(table_view{{col}});
-  });
-  // The children of a zero-row slice can still have nulls
-  if (!nested_columns.empty() && table.num_rows() > 0) {
-    auto const comparator =
-      detail::row::equality::self_comparator{table_view{nested_columns}, stream, temp_mr};
-    auto const row_equal = comparator.equal_to<true>(nullate::YES{}, null_equality::UNEQUAL);
-    auto const nested_validity =
-      cudf::detail::valid_if(cuda::counting_iterator<size_type>{0},
-                             cuda::counting_iterator<size_type>{table.num_rows()},
-                             is_self_equal{row_equal},
-                             stream,
-                             temp_mr)
-        .first;
-    std::vector<bitmask_type const*> masks{validity_mask.data(), nested_validity.data()};
-    std::vector<size_type> begin_bits{0, 0};
-    cudf::detail::inplace_bitmask_and(
-      device_span<bitmask_type>(validity_mask.data(), num_bitmask_words(table.num_rows())),
-      masks,
-      begin_bits,
-      table.num_rows(),
-      stream);
+  std::vector<bitmask_type const*> masks;
+  std::vector<size_type> begin_bits;
+  std::vector<cuda::device_buffer<bitmask_type>> owned;
+  for (auto const& col : table) {
+    append_nested_null_masks(col, masks, begin_bits, owned, stream, temp_mr);
   }
+  // Subsequent operations need a bitmask even when no mask was collected
+  auto validity_mask =
+    masks.empty()
+      ? cudf::create_null_mask(table.num_rows(), mask_state::ALL_VALID, stream, temp_mr)
+      : cudf::detail::bitmask_and(masks, begin_bits, table.num_rows(), stream, temp_mr).first;
   this->_num_nulls     = null_count(validity_mask.data(), 0, table.num_rows(), stream);
   this->_validity_mask = std::move(validity_mask);
 }

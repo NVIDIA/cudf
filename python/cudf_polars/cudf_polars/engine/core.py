@@ -891,7 +891,6 @@ def evaluate_on_rank(
     ir: IR,
     config_options: ConfigOptions[StreamingExecutor],
     *,
-    collect_metadata: bool = False,
     quent_query_worker_state: QuentQueryWorkerState | None = None,
     query_id: uuid.UUID,
 ) -> tuple[DataFrame, list[ChannelMetadata]]:
@@ -918,8 +917,6 @@ def evaluate_on_rank(
         Root of the **pre-lowered** IR graph.
     config_options
         Executor configuration forwarded from the client.
-    collect_metadata
-        Whether to collect channel metadata during execution.
     quent_query_worker_state
         The Quent query-worker state for this rank, or ``None`` when tracing is
         disabled.
@@ -1025,7 +1022,7 @@ def _evaluate_on_rank(
         )
         attach_cached_parquet_metadata(ir, cached_parquet_info_map)
 
-    with ReserveOpIDs(ir, config_options) as collective_id_map:
+    with ReserveOpIDs(ir) as collective_id_map:
         return execute_ir_on_rank(
             ctx,
             comm,

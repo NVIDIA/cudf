@@ -11,6 +11,7 @@ import json
 import re
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
 from datetime import datetime, timezone
 from pathlib import Path
 from urllib.parse import urlencode
@@ -25,12 +26,16 @@ def timestamp():
 class GitHub:
     """Use gh's existing authentication and pagination without a shell."""
 
-    def get(self, endpoint, *, paginate=False, key=None):
+    def get(self, endpoint, *, paginate=False, key=None, timeout=180):
         command = ["gh", "api", "--method", "GET", endpoint]
         if paginate:
             command.extend(["--paginate", "--slurp"])
         result = subprocess.run(
-            command, capture_output=True, text=True, timeout=180, check=False
+            command,
+            capture_output=True,
+            text=True,
+            timeout=timeout,
+            check=False,
         )
         if result.returncode:
             raise RuntimeError(result.stderr.strip())
@@ -100,19 +105,64 @@ def sample(github, repository, size, triage_label, label=None):
     return list(selected), queries
 
 
-def collect_item(github, repository, number):
-    root = f"repos/{repository}"
-    issue = github.get(f"{root}/issues/{number}")
-    item = {
-        "issue": issue,
-        "timeline": github.get(
-            f"{root}/issues/{number}/timeline?per_page=100", paginate=True
-        ),
-        "warnings": [],
+def open_pull_requests(github, repository):
+    return github.get(
+        f"repos/{repository}/pulls?state=open&per_page=100",
+        paginate=True,
+    )
+
+
+def collect_pr_trial(github, repository, previously_tracked):
+    inventory = {
+        pr["number"]: pr for pr in open_pull_requests(github, repository)
     }
+    numbers = sorted(inventory.keys() | set(previously_tracked))
+
+    def collect(number):
+        return collect_item(
+            github,
+            repository,
+            number,
+            listed_pr=inventory.get(number),
+            skip_inactive=True,
+        )
+
+    # Every ready PR still needs timeline and review evidence. Limit concurrency
+    # so a full inventory cannot issue a burst of hundreds of requests.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(collect, numbers))
+
+
+def collect_item(
+    github, repository, number, *, listed_pr=None, skip_inactive=False
+):
+    root = f"repos/{repository}"
+    issue = (
+        {**listed_pr, "pull_request": {}}
+        if listed_pr is not None
+        else github.get(f"{root}/issues/{number}")
+    )
+    item = {"issue": issue, "timeline": [], "warnings": []}
+    if skip_inactive and issue["state"] == "closed":
+        return {**item, "observed_at": timestamp()}
+
+    pr = None
     if "pull_request" in issue:
-        pr = github.get(f"{root}/pulls/{number}")
+        pr = (
+            listed_pr
+            if skip_inactive and listed_pr and listed_pr["draft"]
+            else github.get(f"{root}/pulls/{number}")
+        )
         item["pull_request"] = pr
+        if skip_inactive and (pr["draft"] or pr["state"] == "closed"):
+            # This PR needs inventory membership/closeout, not reminder evidence.
+            issue["state"] = pr["state"]
+            return {**item, "reviews": [], "observed_at": timestamp()}
+
+    item["timeline"] = github.get(
+        f"{root}/issues/{number}/timeline?per_page=100", paginate=True
+    )
+    if pr:
         item["reviews"] = github.get(
             f"{root}/pulls/{number}/reviews?per_page=100", paginate=True
         )

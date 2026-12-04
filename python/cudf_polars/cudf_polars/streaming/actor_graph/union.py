@@ -417,7 +417,6 @@ async def union_node(
         context,
         chs_in=chs_in,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()

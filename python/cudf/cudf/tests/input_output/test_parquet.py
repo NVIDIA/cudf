@@ -3200,6 +3200,32 @@ def test_parquet_writer_column_validation():
             df.to_parquet(cudf_parquet)
 
 
+def test_parquet_writer_non_string_label_options():
+    df = cudf.DataFrame(
+        {
+            0: [1, 2],
+            1: ["ab", "cd"],
+            2: cudf.Series([[1, 2], [3, 4]], dtype=cudf.ListDtype("uint8")),
+            3: ["ab", "cd"],
+        }
+    )
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        df.to_parquet(
+            buffer,
+            skip_compression={0},
+            column_encoding={1: "DELTA_LENGTH_BYTE_ARRAY"},
+            column_type_length={2: 2},
+            output_as_binary={3},
+        )
+
+    fmd = pq.ParquetFile(buffer).metadata
+    assert fmd.row_group(0).column(0).compression == "UNCOMPRESSED"
+    assert "DELTA_LENGTH_BYTE_ARRAY" in fmd.row_group(0).column(1).encodings
+    assert fmd.schema.column(2).physical_type == "FIXED_LEN_BYTE_ARRAY"
+    assert fmd.schema.column(3).converted_type == "NONE"
+
+
 def test_parquet_writer_nulls_pandas_read(tmp_path, pdf):
     pdf = pdf.copy()
     if "col_bool" in pdf.columns:
@@ -4371,6 +4397,20 @@ def test_parquet_writer_roundtrip_with_arrow_schema(index):
     assert_eq(expected, got)
     assert_eq(expected, got2)
     assert_eq(expected, got3)
+
+
+def test_parquet_writer_binary_with_arrow_schema():
+    df = cudf.DataFrame(
+        {
+            "s": cudf.Series([1, 2], dtype="timedelta64[s]"),
+            "b": cudf.Series([[97], [98]], dtype=cudf.ListDtype("uint8")),
+        }
+    )
+    buffer = BytesIO()
+    df.to_parquet(buffer, store_schema=True, output_as_binary={"b"})
+
+    assert cudf.read_parquet(buffer)["s"].dtype == df["s"].dtype
+    assert pq.read_schema(buffer).field("b").type == pa.binary()
 
 
 def test_parquet_writer_int96_timestamps_and_arrow_schema():
@@ -5731,8 +5771,11 @@ def test_parquet_reader_one_null_row(datadir, filename):
     cudf.read_parquet(datadir / filename)
 
 
+@pytest.mark.parametrize("use_url", [False, True])
 @pytest.mark.parametrize("root_exists", [False, True])
-def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
+def test_parquet_dataset_writer_explicit_filesystem(
+    tmp_path, root_exists, use_url
+):
     """Chunked output must land on the configured filesystem, not local disk."""
     import fsspec
 
@@ -5744,7 +5787,10 @@ def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
     df2 = cudf.DataFrame({"a": [2, 3, 3], "b": [6, 5, 4]})
 
     with ParquetDatasetWriter(
-        root, partition_cols=["a"], index=False, filesystem=fs
+        f"memory://{root}" if use_url else root,
+        partition_cols=["a"],
+        index=False,
+        filesystem=None if use_url else fs,
     ) as cw:
         cw.write_table(df1)
         cw.write_table(df2)

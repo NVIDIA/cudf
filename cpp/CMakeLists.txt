@@ -867,6 +867,7 @@ add_library(
   src/io/utilities/type_inference.cu
   src/io/utilities/trie.cu
   src/jit/cache.cpp
+  src/jit/error.cpp
   src/jit/helpers.cpp
   src/jit/reflect.cpp
   src/jit/row_ir.cpp

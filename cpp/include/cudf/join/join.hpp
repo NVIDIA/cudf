@@ -524,7 +524,8 @@ filter_join_indices_output_size(
  * ## Predicate Function Requirements
  *
  * See @ref transform_udf for the CUDF UDF ABI, including argument order, indexing, null-aware
- * parameter types, and error reporting. The predicate produces one Boolean output.
+ * parameter types, and error reporting. The predicate produces one Boolean output and must
+ * assign it on every execution path. An evaluation error identifies the row in `left`.
  * Inputs are passed in order: all left-table columns, all right-table columns, then `extra_inputs`.
  * When `predicate.is_null_aware` is `null_aware::NO`, a candidate with any null input is a nonmatch
  * and its predicate is not called.
@@ -568,6 +569,7 @@ filter_join_indices_jit(table_view const& left,
  * This overload converts an AST expression referencing columns from both left and right
  * tables into JIT-compiled CUDA code and uses it to filter the join index pairs.
  * The input-map contract and join semantics are the same as `filter_join_indices`.
+ * Evaluation errors identify a row in `left`.
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.

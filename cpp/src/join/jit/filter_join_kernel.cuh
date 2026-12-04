@@ -6,11 +6,12 @@
 #pragma once
 
 #include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 
-#include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/limits>
 #include <cuda/std/optional>
 
@@ -28,7 +29,7 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
                                    cudf::size_type const* __restrict__ right_indices,
                                    cudf::column_device_view_core const* __restrict__ columns,
                                    bool* __restrict__ predicate_results,
-                                   int32_t* __restrict__ max_error,
+                                   packed_evaluation_status* __restrict__ status,
                                    RowOperation&& operation)
 {
   // Keep this sentinel consistent with cudf/join/join.hpp without including its host APIs.
@@ -36,7 +37,7 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
   auto const start           = cudf::detail::grid_1d::global_thread_id();
   auto const stride          = cudf::detail::grid_1d::grid_stride();
 
-  auto thread_error = errc::SUCCESS;
+  auto thread_status = evaluation_status::success;
 
   for (auto i = start; i < num_rows; i += stride) {
     // Skip if either index is JoinNoMatch
@@ -58,7 +59,8 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
                          &result,
                          A::nullable_element(columns, indices[A::table_index])...);
       });
-      thread_error         = cuda::std::max(thread_error, row_error);
+      thread_status =
+        cuda::std::min(thread_status, evaluation_status::make(row_error, left_indices[i]));
       predicate_results[i] = result.value_or(0) != 0;
     } else {
       // Non-null-aware path: if any input is null, predicate is false
@@ -75,14 +77,15 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
                          &result,
                          A::element(columns, indices[A::table_index])...);
       });
-      thread_error         = cuda::std::max(thread_error, row_error);
+      thread_status =
+        cuda::std::min(thread_status, evaluation_status::make(row_error, left_indices[i]));
       predicate_results[i] = result != 0;
     }
   }
 
-  if (thread_error == errc::SUCCESS) { return; }
+  if (thread_status == evaluation_status::success) { return; }
 
-  atomicMax(max_error, static_cast<int32_t>(thread_error));
+  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
 }
 
 }  // namespace cudf::detail

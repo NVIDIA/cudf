@@ -13,6 +13,8 @@ namespace jit {
  */
 template <typename... T>
 struct type_list {
+  static constexpr int size = sizeof...(T);
+
   template <typename Fn>
   static constexpr __device__ decltype(auto) map(Fn&& fn)
   {

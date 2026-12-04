@@ -3,6 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "jit/error.hpp"
 #include "join/filter_join_indices/filter_passing_set.cuh"
 #include "join/join_common_utils.hpp"
 
@@ -11,6 +12,7 @@
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/errc.hpp>
@@ -114,6 +116,7 @@ void launch_join_filter_kernel(kernel_ref kernel,
                                cudf::device_span<size_type const> right_indices,
                                std::span<transform_input const> inputs,
                                bool* predicate_results,
+                               std::span<detail::error_operator const> error_operator_map,
                                cuda::stream_ref stream,
                                cudf::memory_resources mr)
 {
@@ -141,32 +144,22 @@ void launch_join_filter_kernel(kernel_ref kernel,
     stream, mr.get_temporary_mr(), inputs.size(), cuda::no_init};
   detail::cuda_memcpy<column_device_view_core>(device_views, host_views, stream);
 
-  // Match the pointer parameters of the JIT kernel entry point.
-  cudf::size_type num_rows                         = left_indices.size();
-  cudf::size_type const* left_indices_ptr          = left_indices.data();
-  cudf::size_type const* right_indices_ptr         = right_indices.data();
-  cudf::column_device_view_core const* columns_ptr = device_views.data();
-
-  cudf::detail::device_scalar<int32_t> d_max_error(
-    static_cast<int32_t>(errc::SUCCESS), stream, mr.get_temporary_mr());
-  auto max_error_ptr = d_max_error.data();
-
-  void* args[]{&num_rows,
-               &left_indices_ptr,
-               &right_indices_ptr,
-               &columns_ptr,
-               &predicate_results,
-               &max_error_ptr};
-
-  auto cfg = kernel.max_occupancy_config(0, 0);
-
-  kernel.launch({cfg.min_grid_size}, {cfg.block_size}, 0, stream, args);
-
-  auto error = static_cast<errc>(d_max_error.value(stream));
-  if (error != errc::SUCCESS) {
-    throw evaluation_error(
-      error, std::format("Join filter evaluation failed with error `{}`", to_string(error)));
-  }
+  detail::device_scalar<detail::packed_evaluation_status> status(
+    detail::evaluation_status::success, stream, mr.get_temporary_mr());
+  size_type const num_rows = left_indices.size();
+  auto const cfg           = kernel.max_occupancy_config(0, 0);
+  kernel.launch_with({cfg.min_grid_size},
+                     {cfg.block_size},
+                     0,
+                     stream,
+                     num_rows,
+                     left_indices.data(),
+                     right_indices.data(),
+                     device_views.data(),
+                     predicate_results,
+                     status.data());
+  detail::handle_evaluation_status(
+    status.value(stream), error_operator_map, "Join filter evaluation", "left row");
 }
 
 // Same join semantics handling as the AST version
@@ -318,6 +311,7 @@ execute_join_filter(cudf::table_view const& left,
                     std::span<transform_input const> inputs,
                     std::span<std::optional<int32_t>> sources,
                     join_kind kind,
+                    std::span<detail::error_operator const> error_operator_map,
                     cuda::stream_ref stream,
                     cudf::memory_resources mr)
 {
@@ -325,7 +319,7 @@ execute_join_filter(cudf::table_view const& left,
   auto results =
     cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), left_indices.size(), cuda::no_init);
   launch_join_filter_kernel(
-    kernel, left_indices, right_indices, inputs, results.data(), stream, mr);
+    kernel, left_indices, right_indices, inputs, results.data(), error_operator_map, stream, mr);
   auto filtered = apply_join_semantics(left,
                                        left_indices,
                                        right_indices,
@@ -431,6 +425,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                              inputs,
                              table_sources,
                              join_kind,
+                             {},
                              stream,
                              mr);
 }
@@ -477,6 +472,7 @@ filter_join_indices_jit(cudf::table_view const& left,
                              args.inputs,
                              args.input_table_sources,
                              join_kind,
+                             args.error_operator_map,
                              stream,
                              mr);
 }

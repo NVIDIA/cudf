@@ -24,6 +24,7 @@
 #include <cudf/udf.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/evaluation_error.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -1777,7 +1778,7 @@ TYPED_TEST(MixedLeftSemiJoinTest, MixedLeftSemiJoinGatherMapLarge)
   for (auto [data, valids] : rights) {
     right_wrappers.emplace_back(
       cudf::test::fixed_width_column_wrapper<T1>(data.begin(), data.end(), valids.begin()));
-    right_columns.emplace_back(left_wrappers.back());
+    right_columns.emplace_back(right_wrappers.back());
   };
 
   // Left and right table views.
@@ -2300,17 +2301,31 @@ TEST_P(FilterJoinJitErrorTest, UdfErrorHandling)
   cudf::column_view const index_view = indices;
   cudf::device_span<cudf::size_type const> const maps{index_view.data<cudf::size_type>(), 4};
 
-  // Errors from multiple rows must be aggregated using the maximum code.
+  // Report the lowest failing left row, even when its candidate pair appears later.
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> reordered_indices{3, 2, 0, 1};
+  cudf::column_view const reordered_view = reordered_indices;
+  cudf::device_span<cudf::size_type const> const reordered_maps{
+    reordered_view.data<cudf::size_type>(), 4};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> reordered_right_indices{2, 3, 0, 1};
+  cudf::column_view const reordered_right_view = reordered_right_indices;
+  cudf::device_span<cudf::size_type const> const reordered_right_maps{
+    reordered_right_view.data<cudf::size_type>(), 4};
   try {
     cudf::filter_join_indices_jit(cudf::table_view{{left}},
                                   cudf::table_view{{right}},
-                                  maps,
-                                  maps,
+                                  reordered_maps,
+                                  reordered_right_maps,
                                   cudf::test::get_udf(udf),
                                   GetParam());
     FAIL() << "Expected predicate evaluation to fail";
   } catch (cudf::evaluation_error const& error) {
-    EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
+    EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+    EXPECT_EQ(error.row_index(), 1);
+    EXPECT_FALSE(error.op_name().has_value());
+    EXPECT_FALSE(error.op().has_value());
+    EXPECT_STREQ(
+      error.what(),
+      "Join filter evaluation failed at left row 1 with error `ARITHMETIC_OVERFLOW` (2)");
   }
 
   cudf::test::fixed_width_column_wrapper<int> valid_left{1, 2, 3, 4};
@@ -2353,8 +2368,12 @@ TEST_P(FilterJoinJitErrorTest, UdfErrorHandling)
 TEST_P(FilterJoinJitErrorTest, AstErrorHandling)
 {
   cudf::ast::tree tree;
-  auto const& division = cudf::ast::jit::operation(
-    tree, cudf::ast::jit::op::DIV_OVERFLOW, {col_ref_left_0, col_ref_right_0});
+  auto const& division = cudf::ast::jit::operation(tree,
+                                                   cudf::ast::jit::op::DIV_OVERFLOW,
+                                                   {col_ref_left_0, col_ref_right_0},
+                                                   cudf::error_policy::PROPAGATE,
+                                                   std::nullopt,
+                                                   91);
   auto const predicate =
     cudf::ast::operation{cudf::ast::ast_operator::EQUAL, division, col_ref_left_0};
   cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2, 3};
@@ -2373,6 +2392,14 @@ TEST_P(FilterJoinJitErrorTest, AstErrorHandling)
       FAIL() << "Expected predicate evaluation to fail";
     } catch (cudf::evaluation_error const& error) {
       EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
+      EXPECT_EQ(error.row_index(), 2);
+      EXPECT_EQ(error.expression_id(), 91);
+      EXPECT_STREQ(
+        error.what(),
+        "Join filter evaluation failed at left row 2 at operator `"
+        "cudf::ast::jit::op::DIV_OVERFLOW` (expression ID: 91) with error `DIVISION_BY_ZERO` (1)");
+      EXPECT_EQ(error.op_name(), "DIV_OVERFLOW");
+      EXPECT_EQ(error.op(), cudf::ast::jit::op::DIV_OVERFLOW);
     }
     std::vector<index_pair> expected{{0, 0}, {2, 2}, {3, 3}};
     if (!nullable) {

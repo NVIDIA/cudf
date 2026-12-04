@@ -4,6 +4,7 @@
  */
 
 #include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 
@@ -42,10 +43,10 @@ __global__ void cudf_kernel_entry(size_type num_rows,
                                   bitmask_type const* __restrict__ stencil,
                                   column_device_view_core const* __restrict__ input_cols,
                                   mutable_column_device_view_core const* __restrict__ output_cols,
-                                  int32_t* __restrict__ max_error)
+                                  detail::packed_evaluation_status* __restrict__ status)
 {
   CUDF_KERNEL_INSTANCE(
-    num_rows, stencil, input_cols, output_cols, max_error, [](size_type index, auto... args) {
+    num_rows, stencil, input_cols, output_cols, status, [](size_type index, auto... args) {
 #if CUDF_TRANSFORM_UDF_INDEXED
       return cudf_transform_udf(index, args...);
 #else

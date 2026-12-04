@@ -25,6 +25,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/strings/detail/utilities.hpp>
+#include <cudf/unary.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
@@ -730,6 +731,7 @@ void reader_impl::preprocess_chunk_strings(read_mode mode, row_range const& read
 
   if (need_string_size_recompute) {
     constexpr bool compute_all_string_sizes = false;
+    kernel_error error_code(_stream, _mr.as_temporary());
     compute_page_string_sizes_pass1(subpass.pages,
                                     pass.chunks,
                                     subpass_page_mask_span(),
@@ -739,7 +741,12 @@ void reader_impl::preprocess_chunk_strings(read_mode mode, row_range const& read
                                     subpass.kernel_mask,
                                     compute_all_string_sizes,
                                     _pass_itm_data->level_type_size,
+                                    error_code.data(),
                                     _stream);
+    if (auto const error = error_code.value_sync(_stream); error != 0) {
+      CUDF_FAIL("Parquet string size computation failed with code(s) " +
+                kernel_error::to_string(error));
+    }
   }
   compute_page_string_sizes_pass2(subpass.pages, pass.chunks, subpass.delta_temp_buf, _stream);
 }
@@ -831,7 +838,7 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   // `prepare_dict_transcode`, the entries in `out_columns` are currently INT32 indices columns.
   // Assemble them into DICTIONARY32 columns here by attaching per-chunk keys; concatenate
   // remaps indices to the unified keys child.
-  assemble_dict_transcoded_columns(out_columns);
+  assemble_dict_transcoded_columns(out_columns, mr);
 
   out_columns = cudf::structs::detail::enforce_null_consistency(
     std::move(out_columns), _stream, mr.get_output_mr());
@@ -1007,6 +1014,45 @@ column_selection_options reader_impl::make_column_selection_options(
     .case_sensitive_names   = options.is_enabled_case_sensitive_names()};
 }
 
+std::unique_ptr<column> reader_impl::compute_row_filter(table_view input) const
+{
+  auto const& expr = _expr_conv.get_converted_expr();
+  CUDF_EXPECTS(expr.has_value(), "Missing filter expression", std::logic_error);
+
+  auto const num_prepended_cols = static_cast<size_type>(_options.prepend_source_index_column) +
+                                  static_cast<size_type>(_options.prepend_row_index_column);
+
+  auto col_types = std::vector<data_type>{};
+  col_types.reserve(input.num_columns());
+  std::ranges::transform(
+    input, std::back_inserter(col_types), [](auto const& col) { return col.type(); });
+
+  // `tree` owns the nodes of `filter_expr` and must outlive its evaluation
+  [[maybe_unused]] auto const [tree, filter_expr, null_check_col_indices] =
+    row_filter_expression_converter{expr->get(), num_prepended_cols, col_types}
+      .get_converted_expr();
+
+  auto const evaluate = [this](table_view const& filter_input, ast::expression const& filter) {
+    auto const mr      = _mr.get_temporary_mr();
+    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
+    return use_jit ? cudf::compute_column_jit(filter_input, filter, {}, _stream, mr)
+                   : cudf::detail::compute_column(filter_input, filter, _stream, mr);
+  };
+
+  if (null_check_col_indices.empty()) { return evaluate(input, filter_expr.get()); }
+
+  // Append a null check column for each nested column under IS_NULL, in slot order
+  auto null_check_cols = std::vector<std::unique_ptr<column>>{};
+  null_check_cols.reserve(null_check_col_indices.size());
+  auto filter_cols = std::vector<column_view>(input.begin(), input.end());
+  filter_cols.reserve(filter_cols.size() + null_check_col_indices.size());
+  for (auto const col_idx : null_check_col_indices) {
+    null_check_cols.push_back(cudf::is_null(input.column(col_idx), _stream, _mr.as_temporary()));
+    filter_cols.push_back(null_check_cols.back()->view());
+  }
+  return evaluate(table_view{filter_cols}, filter_expr.get());
+}
+
 table_with_metadata reader_impl::finalize_output(read_mode mode,
                                                  table_metadata& out_metadata,
                                                  std::vector<std::unique_ptr<column>>& out_columns,
@@ -1075,12 +1121,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     }
   }
 
-  // Offset column references in `_expr_conv` by the number of prepended columns
-  auto const final_filter      = compute_offset_filter();
-  auto const final_filter_expr = final_filter.get_converted_expr();
-
-  // check if the output filter AST expression (= _expr_conv.get_converted_expr()) exists
-  if (final_filter_expr.has_value()) {
+  if (_expr_conv.get_converted_expr().has_value()) {
     auto const output_count = out_columns.size() - _num_filter_only_columns;
     auto read_table         = std::make_unique<table>(std::move(out_columns));
     auto counting_it        = cuda::counting_iterator<std::size_t>{0};
@@ -1092,15 +1133,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     // Clear the number of rows per source as it is not valid after filtering
     out_metadata.num_rows_per_source.clear();
 
-    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
-    auto predicate =
-      use_jit ? cudf::compute_column_jit(read_table->view(),
-                                         final_filter_expr.value().get(),
-                                         {},
-                                         _stream,
-                                         _mr.get_temporary_mr())
-              : cudf::detail::compute_column(
-                  *read_table, final_filter_expr.value().get(), _stream, _mr.get_temporary_mr());
+    auto predicate = compute_row_filter(read_table->view());
 
     CUDF_EXPECTS(predicate->view().type().id() == type_id::BOOL8,
                  "Predicate filter should return a boolean");

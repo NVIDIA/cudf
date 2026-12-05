@@ -7,17 +7,17 @@ import argparse
 from typing import TYPE_CHECKING, Any
 
 import pytest
-
-from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.engine.spmd import SPMDEngine
-from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
-from cudf_polars.streaming.benchmarks.pdsh import PDSHQueries
-from cudf_polars.streaming.benchmarks.utils import (
+from cudf_benchmarks.polars.pdsds import PDSDSPolarsQueries
+from cudf_benchmarks.polars.pdsh import PDSHQueries
+from cudf_benchmarks.polars.utils import (
     POLARS_VALIDATION_OPTIONS,
     RunOptions,
     ValidationMethod,
     _add_dataset_args,
 )
+
+from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import SPMDEngine
 
 if TYPE_CHECKING:
     from collections.abc import Generator

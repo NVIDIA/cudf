@@ -54,6 +54,11 @@ set +u
 conda activate test
 set -u
 
+# cudf_benchmarks is a pure-Python package that is not built as a conda package. The
+# cudf-polars tests import it, so use the source tree.
+PYTHONPATH="$(dirname "$(realpath "${BASH_SOURCE[0]}")")/../python/cudf_benchmarks${PYTHONPATH:+:${PYTHONPATH}}"
+export PYTHONPATH
+
 RESULTS_DIR=${RAPIDS_TESTS_DIR:-"$(mktemp -d)"}
 RAPIDS_TESTS_DIR=${RAPIDS_TESTS_DIR:-"${RESULTS_DIR}/test-results"}/
 RAPIDS_COVERAGE_DIR=${RAPIDS_COVERAGE_DIR:-"${RESULTS_DIR}/coverage-results"}

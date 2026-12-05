@@ -624,7 +624,7 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
   std::vector<std::string> options;
 
   options.emplace_back("-lto");
-  options.emplace_back("-kernels-used=cudf_kernel_entry");
+  options.emplace_back("-kernels-used=__cudf_kernel");
   options.emplace_back("-optimize-unused-variables");
   options.emplace_back(std::format("-arch=sm_{}", sm));
 
@@ -714,7 +714,7 @@ bundle={}
   auto fut = cache.get_or_add_library(key, rtcx::library_compile_func::from_functor(compile));
 
   auto lib = fut.get();
-  return kernel{lib, lib->get_kernel("cudf_kernel_entry")};
+  return kernel{lib, lib->get_kernel("__cudf_kernel")};
 }
 
 }  // namespace CUDF_EXPORT cudf

@@ -43,6 +43,9 @@ enum class lto_binary_type : uint8_t {
  *
  * A module may define multiple functions and reference functions in other modules. Keep its bytes
  * alive until evaluation completes or a reusable transform program has been constructed.
+ *
+ * Symbols prefixed with `__cudf_` are reserved for internal cuDF use. Defining such symbols
+ * in a UDF module results in undefined behavior.
  */
 struct lto_fragment {
   lto_binary_type type          = lto_binary_type::LTO_IR;  ///< Binary format of the module

@@ -13,6 +13,15 @@
 
 namespace cudf::test_udfs {
 
+using cuda::std::nullopt;
+using cuda::std::optional;
+using cuda::std::chrono::days;
+using numeric::scale_type;
+using numeric::scaled_integer;
+using decimal32  = numeric::decimal32;
+using decimal64  = numeric::decimal64;
+using decimal128 = numeric::decimal128;
+
 template <typename Decimal>
 __device__ errc decimal_arithmetic(Decimal* out, Decimal a, Decimal b, Decimal c)
 {
@@ -24,7 +33,7 @@ extern "C" {
 
 __device__ errc add_day(timestamp_us* output, timestamp_us input)
 {
-  *output = input + cuda::std::chrono::days{1};
+  *output = input + days{1};
 
   return errc::SUCCESS;
 }
@@ -79,16 +88,14 @@ max_string(string_view* out, string_view a, string_view b, string_view c, string
   return errc::SUCCESS;
 }
 
-__device__ errc nullable_string_identity(cuda::std::optional<string_view>* output,
-                                         cuda::std::optional<string_view> input)
+__device__ errc nullable_string_identity(optional<string_view>* output, optional<string_view> input)
 {
   *output = input;
 
   return errc::SUCCESS;
 }
 
-__device__ errc nullable_int_identity(cuda::std::optional<int32_t>* output,
-                                      cuda::std::optional<int32_t> input)
+__device__ errc nullable_int_identity(optional<int32_t>* output, optional<int32_t> input)
 {
   *output = input;
   return errc::SUCCESS;
@@ -191,17 +198,17 @@ __device__ errc capture_group(string_view* area_code,
   return errc::SUCCESS;
 }
 
-__device__ errc is_null(cuda::std::optional<bool>* output, cuda::std::optional<float> input)
+__device__ errc is_null(optional<bool>* output, optional<float> input)
 {
   *output = !input.has_value();
 
   return errc::SUCCESS;
 }
 
-__device__ errc null_lerp(cuda::std::optional<float>* output,
-                          cuda::std::optional<float> low,
-                          cuda::std::optional<float> high,
-                          cuda::std::optional<float> t)
+__device__ errc null_lerp(optional<float>* output,
+                          optional<float> low,
+                          optional<float> high,
+                          optional<float> t)
 {
   auto lerp = [](auto l, auto h, auto t) { return l - t * l + t * h; };
   *output   = low.has_value() && high.has_value() && t.has_value() ? lerp(*low, *high, *t) : 0.0F;
@@ -217,13 +224,11 @@ __device__ errc divide_checked(int* c, int a, int b)
   return errc::SUCCESS;
 }
 
-#define DEFINE_DECIMAL_ARITHMETIC(bits)                                  \
-  __device__ errc decimal_arithmetic_##bits(numeric::decimal##bits* out, \
-                                            numeric::decimal##bits a,    \
-                                            numeric::decimal##bits b,    \
-                                            numeric::decimal##bits c)    \
-  {                                                                      \
-    return decimal_arithmetic(out, a, b, c);                             \
+#define DEFINE_DECIMAL_ARITHMETIC(bits)                                    \
+  __device__ errc decimal_arithmetic_##bits(                               \
+    decimal##bits* out, decimal##bits a, decimal##bits b, decimal##bits c) \
+  {                                                                        \
+    return decimal_arithmetic(out, a, b, c);                               \
   }
 
 DEFINE_DECIMAL_ARITHMETIC(32)
@@ -381,15 +386,12 @@ __device__ errc lto_week_start_ns(timestamp_ns* out, timestamp_ns in)
   return errc::SUCCESS;
 }
 
-__device__ errc lto_decimal_add(numeric::decimal64* out,
-                                numeric::decimal32 a,
-                                numeric::decimal64 b,
-                                int32_t output_scale)
+__device__ errc lto_decimal_add(decimal64* out, decimal32 a, decimal64 b, int32_t output_scale)
 {
-  auto const widened_a = numeric::decimal64{numeric::scaled_integer<int64_t>{a.value(), a.scale()}};
-  auto const sum       = (widened_a + b).rescaled(numeric::scale_type{output_scale});
+  auto const widened_a = decimal64{scaled_integer<int64_t>{a.value(), a.scale()}};
+  auto const sum       = (widened_a + b).rescaled(scale_type{output_scale});
   // The caller uses only the representation, so this scale deliberately differs from output_scale.
-  *out = numeric::decimal64{numeric::scaled_integer<int64_t>{sum.value(), numeric::scale_type{0}}};
+  *out = decimal64{scaled_integer<int64_t>{sum.value(), scale_type{0}}};
   return errc::SUCCESS;
 }
 
@@ -399,8 +401,7 @@ __device__ errc lto_string_tail(string_view* out, string_view input)
   return errc::SUCCESS;
 }
 
-__device__ errc lto_nullable_string_tail(cuda::std::optional<string_view>* out,
-                                         cuda::std::optional<string_view> input)
+__device__ errc lto_nullable_string_tail(optional<string_view>* out, optional<string_view> input)
 {
   auto const value = input.value_or(string_view{});
   *out             = value.empty() ? value : value.substr(1, value.length() - 1);
@@ -413,17 +414,13 @@ __device__ errc lto_constant(int32_t* out)
   return errc::SUCCESS;
 }
 
-__device__ errc lto_nullable_constant(cuda::std::optional<int32_t>* out)
+__device__ errc lto_nullable_constant(optional<int32_t>* out)
 {
-  *out = cuda::std::nullopt;
+  *out = nullopt;
   return errc::SUCCESS;
 }
 
 }  // extern "C"
-
-using numeric::decimal128;
-using numeric::decimal32;
-using numeric::decimal64;
 
 template <typename T>
 __device__ errc is_equal(bool* out, T a, T b)
@@ -470,7 +467,7 @@ __device__ errc is_even(bool* out, int32_t a)
   return errc::SUCCESS;
 }
 
-__device__ errc nullable_is_even(cuda::std::optional<bool>* out, cuda::std::optional<int32_t> a)
+__device__ errc nullable_is_even(optional<bool>* out, optional<int32_t> a)
 {
   *out = a.has_value() && (*a % 2 == 0);
   return errc::SUCCESS;
@@ -583,13 +580,13 @@ __device__ errc join_overflow_filter_with_user_data(
   return join_overflow_filter(output, a, b, static_cast<int32_t const*>(user_data)[left_row]);
 }
 
-__device__ errc join_null_aware_filter(cuda::std::optional<uint8_t>* output,
-                                       cuda::std::optional<int32_t> a,
-                                       cuda::std::optional<int32_t> b,
-                                       cuda::std::optional<int32_t> offset)
+__device__ errc join_null_aware_filter(optional<uint8_t>* output,
+                                       optional<int32_t> a,
+                                       optional<int32_t> b,
+                                       optional<int32_t> offset)
 {
   if (!b.has_value()) {
-    *output = cuda::std::nullopt;
+    *output = nullopt;
     return errc::SUCCESS;
   }
   *output = !a.has_value() || *a + *offset >= *b;

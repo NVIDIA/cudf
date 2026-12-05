@@ -76,7 +76,7 @@ cudf::kernel get_kernel(cudf::transform_udf const& udf,
   std::vector<rtcx::memory_fragment> fragments{
     {.data = kernel_lto_ir->view(), .type = rtcx::binary_type::LTO_IR}};
   auto adapter = cudf::get_udf_adapter(
-    udf.symbol, "cudf_transform_udf", false, inputs, outputs, false, index_count);
+    udf.symbol, "__cudf_transform", false, inputs, outputs, false, index_count);
   if (adapter) {
     fragments.push_back(
       cudf::jit::as_rtcx_fragment({cudf::lto_binary_type::LTO_IR, adapter->view()}));

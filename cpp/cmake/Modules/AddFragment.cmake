@@ -40,7 +40,7 @@ macro(add_fragment)
 
   if(DEFINED ARG_KERNEL_ONLY AND ARG_KERNEL_ONLY)
     # ensure that the FATBIN symbols only contain the specified kernel
-    target_compile_options(${OBJECT_ID} PRIVATE -Xnvlink=--kernels-used=cudf_kernel_entry)
+    target_compile_options(${OBJECT_ID} PRIVATE -Xnvlink=--kernels-used=__cudf_kernel)
   endif()
 
   set(INSTANTIATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}/instantiations/${ARG_FRAGMENT}")

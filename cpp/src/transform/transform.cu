@@ -122,7 +122,7 @@ kernel get_kernel(transform_udf const& udf,
   }
 
   auto adapter = get_udf_adapter(
-    udf.symbol, "cudf_transform_udf", is_null_aware, inputs, outputs, true, index_count);
+    udf.symbol, "__cudf_transform", is_null_aware, inputs, outputs, true, index_count);
 
   std::vector<rtcx::memory_fragment> fragments{jit::as_rtcx_fragment(fragment.fragment)};
 
@@ -769,7 +769,7 @@ std::unique_ptr<table> compute_table_jit(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           "cudf_transform_udf",
+                                                           "__cudf_transform",
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);
@@ -895,7 +895,7 @@ transform_program::transform_program(
                                                            fragments,
                                                            table,
                                                                {},
-                                                           "cudf_transform_udf",
+                                                           "__cudf_transform",
                                                            stream,
                                                            mr);
   auto compiled = get_user_fragment("cudf_row_ir.cu", args.udf.c_str(), {}, {}, {}, true);

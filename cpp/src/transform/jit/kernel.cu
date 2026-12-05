@@ -26,7 +26,7 @@ using transform_udf_type = CUDF_TRANSFORM_UDF_TYPE;
 
 /// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI
 /// mangling.
-__device__ transform_udf_type cudf_transform_udf;
+__device__ transform_udf_type __cudf_transform;
 
 /// @brief The entry point for the kernel.
 /// It is a C-ABI function that will be used to retrieve the `CuFunction` for the kernel from
@@ -34,18 +34,18 @@ __device__ transform_udf_type cudf_transform_udf;
 /// mangled name of the kernel is complex and error-prone without compiler support. We use
 /// this fixed C-ABI symbol to reference the kernel and retrieve the `CuFunction` handle of the
 /// kernel.
-__global__ void cudf_kernel_entry(size_type num_rows,
-                                  bitmask_type const* __restrict__ stencil,
-                                  column_device_view_core const* __restrict__ input_cols,
-                                  mutable_column_device_view_core const* __restrict__ output_cols,
-                                  detail::packed_evaluation_status* __restrict__ status)
+__global__ void __cudf_kernel(size_type num_rows,
+                              bitmask_type const* __restrict__ stencil,
+                              column_device_view_core const* __restrict__ input_cols,
+                              mutable_column_device_view_core const* __restrict__ output_cols,
+                              detail::packed_evaluation_status* __restrict__ status)
 {
   CUDF_KERNEL_INSTANCE(
     num_rows, stencil, input_cols, output_cols, status, [](size_type index, auto... args) {
 #if CUDF_TRANSFORM_UDF_INDEXED
-      return cudf_transform_udf(index, args...);
+      return __cudf_transform(index, args...);
 #else
-      return cudf_transform_udf(args...);
+      return __cudf_transform(args...);
 #endif
     });
 }

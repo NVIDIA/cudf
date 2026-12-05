@@ -11,6 +11,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/testing_main.hpp>
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_device_view_base.cuh>
@@ -65,7 +66,7 @@ cudf::kernel get_kernel(cudf::transform_udf const& udf,
   auto const index_count = udf.indexed ? 1 : 0;
   auto const instance    = reflect_ternary_op_kernel(t0, t1, t2, output_type);
   auto const signature =
-    cudf::jit::reflect_udf_signature(false, inputs, outputs, false, index_count, false);
+    cudf::jit::reflect_udf_signature(false, inputs, outputs, false, index_count);
   auto kernel_lto_ir = cudf::jit::get_udf_kernel_fragment(
     "cudf/cpp/src/sample_ternary_op_kernel/jit/ternary_op_kernel.cu",
     instance,
@@ -77,11 +78,11 @@ cudf::kernel get_kernel(cudf::transform_udf const& udf,
   auto adapter = cudf::get_udf_adapter(
     udf.symbol, "cudf_transform_udf", false, inputs, outputs, false, index_count);
   if (adapter) {
-    fragments.push_back({.data = adapter->view().data, .type = rtcx::binary_type::LTO_IR});
+    fragments.push_back(
+      cudf::jit::as_rtcx_fragment({cudf::lto_binary_type::LTO_IR, adapter->view()}));
   }
   for (auto const& fragment : udf.fragments) {
-    fragments.push_back(
-      {.data = fragment.data, .type = cudf::jit::as_rtcx_binary_type(fragment.type)});
+    fragments.push_back(cudf::jit::as_rtcx_fragment(fragment));
   }
 
   return cudf::get_lto_linked_kernel(
@@ -173,3 +174,5 @@ TEST_F(KernelAuthoringTest, AsymmetricSquaredLoss)
 }
 
 }  // namespace
+
+CUDF_TEST_PROGRAM_MAIN()

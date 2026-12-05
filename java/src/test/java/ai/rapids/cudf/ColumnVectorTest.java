@@ -10,9 +10,12 @@ package ai.rapids.cudf;
 import ai.rapids.cudf.ColumnView.FindOptions;
 import ai.rapids.cudf.HostColumnVector.*;
 import com.google.common.collect.Lists;
+import com.google.common.io.Resources;
+import org.junit.jupiter.api.BeforeAll;
 import org.junit.jupiter.api.Disabled;
 import org.junit.jupiter.api.Test;
 
+import java.io.IOException;
 import java.math.BigDecimal;
 import java.math.BigInteger;
 import java.math.RoundingMode;
@@ -55,6 +58,282 @@ public class ColumnVectorTest extends CudfTestBase {
   static final double POSITIVE_DOUBLE_NAN_UPPER_RANGE = Double.longBitsToDouble(0x7fffffffffffffffL);
   static final double NEGATIVE_DOUBLE_NAN_LOWER_RANGE = Double.longBitsToDouble(0xfff0000000000001L);
   static final double NEGATIVE_DOUBLE_NAN_UPPER_RANGE = Double.longBitsToDouble(0xffffffffffffffffL);
+
+  private static LtoFragment udfFragment;
+
+  @BeforeAll
+  static void loadTestUdfs() throws IOException {
+    assumeTrue(Cuda.isEnvCompatibleForTesting());
+    udfFragment = new LtoFragment(LtoBinaryType.FATBIN,
+        Resources.toByteArray(Resources.getResource("transform_test_udfs.fatbin")));
+  }
+
+  // The string output tests format INT32 values in [0, 100) as decimal digits, so the UDF writes
+  // new characters, one or two per row.
+  private static final int DIGITS_SLOT_SIZE = 2;
+
+  private static ColumnVector digitsInput() {
+    return ColumnVector.fromBoxedInts(7, 42, null, 0, 99);
+  }
+
+  /** Asserts the result has the digits of the input, and its characters have no gaps. */
+  private static void assertDigitsResult(ColumnVector result) {
+    try (ColumnVector expected = ColumnVector.fromStrings("7", "42", null, "0", "99")) {
+      assertColumnsAreEqual(expected, result);
+      assertEquals(expected.getData().getLength(), result.getData().getLength());
+    }
+  }
+
+  private static ColumnVector transformWithUserDataScratch(ColumnView input, TransformUDF udf) {
+    try (DeviceMemoryBuffer scratch =
+             DeviceMemoryBuffer.allocate(input.getRowCount() * DIGITS_SLOT_SIZE)) {
+      return input.transform(udf, DType.STRING, scratch, null);
+    }
+  }
+
+  /** Builds the offsets of a STRING output from the output sizes computed by sizeUdf. */
+  private static ColumnVector stringOffsets(ColumnView input, TransformUDF sizeUdf) {
+    try (ColumnVector sizes = input.transform(sizeUdf, DType.INT32, null, null);
+         Scalar zero = Scalar.fromInt(0);
+         // The UDF is not called for null rows; their slots must be empty.
+         ColumnVector nonNullSizes = sizes.replaceNulls(zero);
+         ColumnVector ends = nonNullSizes.scan(ScanAggregation.sum(), ScanType.INCLUSIVE);
+         ColumnVector start = ColumnVector.fromInts(0)) {
+      return ColumnVector.concatenate(start, ends);
+    }
+  }
+
+  /** Computes the output sizes with sizeUdf, then writes the output with writeUdf. */
+  private static ColumnVector transformWithStringOffsets(ColumnView input, TransformUDF sizeUdf,
+      TransformUDF writeUdf) {
+    try (ColumnVector offsets = stringOffsets(input, sizeUdf)) {
+      return input.transform(writeUdf, DType.STRING, null, offsets);
+    }
+  }
+
+  @Test
+  void testTransformVectorStringOutputUserDataScratch() {
+    try (ColumnVector cv = digitsInput();
+         ColumnVector result = transformWithUserDataScratch(cv,
+             new TransformUDF("digits_scratch", false, true, udfFragment))) {
+      assertDigitsResult(result);
+    }
+  }
+
+  @Test
+  void testTransformVectorStringOutputStringOffsets() {
+    try (ColumnVector cv = digitsInput();
+         ColumnVector result =
+             transformWithStringOffsets(cv, new TransformUDF("digits_size", udfFragment),
+                 new TransformUDF("digits_write", udfFragment))) {
+      assertDigitsResult(result);
+    }
+  }
+
+  @Test
+  void testTransformVectorStringOutputEmptyInput() {
+    try (ColumnVector cv = ColumnVector.fromBoxedInts();
+         ColumnVector scratchResult = transformWithUserDataScratch(cv,
+             new TransformUDF("digits_scratch", false, true, udfFragment));
+         ColumnVector offsetsResult =
+             transformWithStringOffsets(cv, new TransformUDF("digits_size", udfFragment),
+                 new TransformUDF("digits_write", udfFragment));
+         ColumnVector expected = ColumnVector.fromStrings()) {
+      assertColumnsAreEqual(expected, scratchResult);
+      assertColumnsAreEqual(expected, offsetsResult);
+    }
+  }
+
+  @Test
+  void testTransformVectorStringOutputSlicedInputAndOffsets() {
+    try (ColumnVector padded = ColumnVector.fromBoxedInts(1, 7, 42, null, 0, 99, 5)) {
+      ColumnView[] inputs = padded.splitAsViews(1, 6);
+      try {
+        ColumnView input = inputs[1];
+        try (ColumnVector scratchResult =
+                 transformWithUserDataScratch(input,
+                     new TransformUDF("digits_scratch", false, true, udfFragment));
+             ColumnVector offsets = stringOffsets(input, new TransformUDF("digits_size", udfFragment));
+             ColumnVector before = ColumnVector.fromInts(-1);
+             ColumnVector after = ColumnVector.fromInts(-1);
+             ColumnVector paddedOffsets = ColumnVector.concatenate(before, offsets, after)) {
+          assertDigitsResult(scratchResult);
+          ColumnView[] slicedOffsets =
+              paddedOffsets.splitAsViews(1, 1 + (int) offsets.getRowCount());
+          try (ColumnVector offsetsResult =
+                   input.transform(new TransformUDF("digits_write", udfFragment),
+                       DType.STRING, null, slicedOffsets[1])) {
+            assertDigitsResult(offsetsResult);
+          } finally {
+            for (ColumnView view : slicedOffsets) {
+              view.close();
+            }
+          }
+        }
+      } finally {
+        for (ColumnView view : inputs) {
+          view.close();
+        }
+      }
+    }
+  }
+
+  @Test
+  void testTransformVectorStringOutputStringOffsetsWithUserData() {
+    // The user data is a lookup table, mapping each digit to a letter.
+    try (ColumnVector cv = digitsInput();
+         ColumnVector letters = ColumnVector.fromBytes(
+             "abcdefghij".getBytes(StandardCharsets.US_ASCII));
+         ColumnVector offsets = stringOffsets(cv, new TransformUDF("digits_size", udfFragment));
+         ColumnVector result =
+             cv.transform(new TransformUDF("letters_write", udfFragment),
+                 DType.STRING, letters.getData(), offsets);
+         ColumnVector expected = ColumnVector.fromStrings("h", "ec", null, "a", "jj")) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorRejectsInvalidStringOffsets() {
+    TransformUDF udf = new TransformUDF("mulsub", udfFragment);
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3);
+         ColumnVector offsets = ColumnVector.fromInts(0, 1, 2);
+         ColumnVector shortOffsets = ColumnVector.fromInts(0, 1);
+         ColumnVector floatOffsets = ColumnVector.fromFloats(0, 1, 2);
+         ColumnVector longOffsets = ColumnVector.fromLongs(0, 1, 2);
+         ColumnVector nullOffsets = ColumnVector.fromBoxedInts(0, null, 2)) {
+      IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
+          cv.transform(udf, DType.INT32, null, offsets));
+      assertEquals("string offsets are only supported for STRING output, got INT32",
+          ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () ->
+          cv.transform(udf, DType.STRING, null, shortOffsets));
+      assertEquals("string offsets must have 3 rows, got 2", ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () ->
+          cv.transform(udf, DType.STRING, null, floatOffsets));
+      assertEquals("string offsets must be INT32, got FLOAT32", ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () ->
+          cv.transform(udf, DType.STRING, null, longOffsets));
+      assertEquals("string offsets must be INT32, got INT64", ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () ->
+          cv.transform(udf, DType.STRING, null, nullOffsets));
+      assertEquals("string offsets must not have nulls", ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () ->
+          cv.transform(udf, DType.LIST, null, null));
+      assertEquals("transform only supports fixed-width and STRING output types, got LIST",
+          ex.getMessage());
+    }
+  }
+
+  @Test
+  void testTransformVector() {
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3, null, 4);
+         ColumnVector cv1 = cv.transform(new TransformUDF("mulsub", udfFragment),
+             DType.INT32, null, null);
+         ColumnVector expected = ColumnVector.fromBoxedInts(2 * 2 - 2, 3 * 3 - 3, null, 4 * 4 - 4)) {
+      assertColumnsAreEqual(expected, cv1);
+    }
+  }
+
+  @Test
+  void testTransformVectorUserData() {
+    TransformUDF udf = new TransformUDF("scale_add_row", false, true, udfFragment);
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3, null, 4);
+         ColumnVector factor = ColumnVector.fromInts(10);
+         ColumnVector result = cv.transform(udf, DType.INT32, factor.getData(), null);
+         ColumnVector expected = ColumnVector.fromBoxedInts(20, 31, null, 43)) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorInt64Output() {
+    TransformUDF udf = new TransformUDF("square", udfFragment);
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, null, Integer.MAX_VALUE);
+         ColumnVector result = cv.transform(udf, DType.INT64, null, null);
+         ColumnVector expected = ColumnVector.fromBoxedLongs(
+             4L, null, (long) Integer.MAX_VALUE * Integer.MAX_VALUE)) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorInt64OutputFromFloat64() {
+    TransformUDF udf = new TransformUDF("truncate_scaled", udfFragment);
+    try (ColumnVector cv = ColumnVector.fromBoxedDoubles(1.5, null, -3.25);
+         ColumnVector result = cv.transform(udf, DType.INT64, null, null);
+         ColumnVector expected = ColumnVector.fromBoxedLongs(3L, null, -6L)) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorFloat64Output() {
+    TransformUDF udf = new TransformUDF("scale_add", udfFragment);
+    try (ColumnVector cv = ColumnVector.fromBoxedDoubles(2.0, null, -3.0);
+         ColumnVector result = cv.transform(udf, DType.FLOAT64, null, null);
+         ColumnVector expected = ColumnVector.fromBoxedDoubles(2.0, null, -0.5)) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorTimestampOutput() {
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3, null, 4);
+         ColumnVector result = cv.transform(new TransformUDF("mulsub_days", udfFragment),
+             DType.TIMESTAMP_DAYS, null, null);
+         ColumnVector expected = ColumnVector.timestampDaysFromBoxedInts(
+             2 * 2 - 2, 3 * 3 - 3, null, 4 * 4 - 4)) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorDecimal64Output() {
+    TransformUDF udf = new TransformUDF("to_decimal", udfFragment);
+    DType decimalType = DType.create(DType.DTypeEnum.DECIMAL64, -2);
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, null, -3);
+         ColumnVector result = cv.transform(udf, decimalType, null, null);
+         ColumnVector expected = ColumnVector.decimalFromBoxedLongs(-2, 200L, null, -300L)) {
+      assertEquals(decimalType, result.getType());
+      assertEquals(-2, result.getType().getScale());
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorStringOutput() {
+    TransformUDF udf = new TransformUDF("prefix3", udfFragment);
+    try (ColumnVector cv = ColumnVector.fromStrings("abcdef", null, "", "xy", "123");
+         ColumnVector result = cv.transform(udf, DType.STRING, null, null);
+         ColumnVector expected = ColumnVector.fromStrings("abc", null, "", "xy", "123")) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorStringOutputFromInt() {
+    TransformUDF udf = new TransformUDF("parity", udfFragment);
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3, null, -5);
+         ColumnVector result = cv.transform(udf, DType.STRING, null, null);
+         ColumnVector expected = ColumnVector.fromStrings("even", "odd", null, "odd")) {
+      assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  @Test
+  void testTransformVectorRejectsUnsupportedOutput() {
+    TransformUDF udf = new TransformUDF("mulsub", udfFragment);
+    try (ColumnVector cv = ColumnVector.fromBoxedInts(2, 3)) {
+      IllegalArgumentException ex = assertThrows(IllegalArgumentException.class, () ->
+          cv.transform(udf, DType.LIST, null, null));
+      assertEquals("transform only supports fixed-width and STRING output types, got LIST",
+          ex.getMessage());
+      ex = assertThrows(IllegalArgumentException.class, () -> cv.transform(udf, DType.STRUCT, null, null));
+      assertEquals("transform only supports fixed-width and STRING output types, got STRUCT",
+          ex.getMessage());
+    }
+  }
 
   @Test
   void testDistinctCount() {

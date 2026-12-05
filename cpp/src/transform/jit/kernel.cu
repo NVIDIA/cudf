@@ -3,14 +3,15 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "jit/column_accessor.cuh"
+#include "jit/type_list.cuh"
+
 #include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/evaluation_status.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 
-#include <jit/column_accessor.cuh>
-#include <jit/type_list.cuh>
-#include <transform/jit/transform_kernel.cuh>
+#include <jit/transform_kernel.cuh>
 
 // Keep kernel_instance.cuh outside the PCH because its definitions vary per kernel instance.
 #pragma nv_hdrstop

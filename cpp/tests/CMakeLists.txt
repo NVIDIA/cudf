@@ -37,6 +37,22 @@ rapids_cmake_install_lib_dir(lib_dir)
 # The peak memory usage of all tests can be determined with cpp/scripts/gtest_memory_usage.sh.
 # ##################################################################################################
 
+rtcx_add_embed(cudf_test_fragments)
+
+add_fragment(cudf_test_fragments FRAGMENT udfs_lto_ir SOURCE fragments/udfs.cu)
+add_fragment(cudf_test_fragments FRAGMENT udfs_ptx SOURCE fragments/udfs.cu PTX)
+
+if(BUILD_DOCS_TESTS)
+  add_fragment(
+    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
+    docs/fragments/asymmetric_squared_loss_udf.cu
+  )
+endif()
+
+rtcx_embed(
+  cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
+)
+
 # This function takes in a test name and test source and handles setting all of the associated
 # properties and linking to build the test
 function(ConfigureTest CMAKE_TEST_NAME)
@@ -63,6 +79,10 @@ function(ConfigureTest CMAKE_TEST_NAME)
   endif()
 
   add_executable(${CMAKE_TEST_NAME} ${_CUDF_TEST_UNPARSED_ARGUMENTS})
+  target_sources(${CMAKE_TEST_NAME} PRIVATE ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s)
+  add_dependencies(${CMAKE_TEST_NAME} cudf_test_fragments)
+  target_include_directories(${CMAKE_TEST_NAME} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+
   set_target_properties(
     ${CMAKE_TEST_NAME}
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUDF_BINARY_DIR}/gtests>"
@@ -722,35 +742,15 @@ ConfigureTest(
 )
 
 # ##################################################################################################
-# * shared test UDF fragments and transform LTO tests
+# * transform LTO tests
 # -------------------------------------------------------------------------------------
-rtcx_add_embed(cudf_test_fragments)
-
-add_fragment(cudf_test_fragments FRAGMENT udfs_lto_ir SOURCE fragments/udfs.cu)
-add_fragment(cudf_test_fragments FRAGMENT udfs_ptx SOURCE fragments/udfs.cu PTX)
-
-if(BUILD_DOCS_TESTS)
-  add_fragment(
-    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
-    docs/fragments/asymmetric_squared_loss_udf.cu
-  )
-endif()
-
-rtcx_embed(
-  cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
-)
 
 ConfigureTest(TRANSFORM_LTO_TEST transform/transform_lto_test.cpp)
 
 # ##################################################################################################
 # * documentation tests ---------------------------------------------------------------------------
 if(BUILD_DOCS_TESTS)
-  ConfigureTest(
-    DOCS_TEST docs/kernel_authoring_test.cu ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
-    EXTRA_LIBS rtcx::rtcx
-  )
-  add_dependencies(DOCS_TEST cudf_test_fragments)
-  target_include_directories(DOCS_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+  ConfigureTest(DOCS_TEST docs/kernel_authoring_test.cu EXTRA_LIBS rtcx::rtcx)
 endif()
 
 # ##################################################################################################
@@ -889,26 +889,6 @@ ConfigureTest(
   ROARING_DISABLE_AVX=1
   CROARING_COMPILER_SUPPORTS_AVX512=0
 )
-
-# Share the LTO and PTX modules between the test executables.
-foreach(
-  test IN
-  ITEMS AST_TEST
-        BINARYOP_TEST
-        FILTER_TEST
-        JOIN_TEST
-        MIXED_JOIN_TEST
-        STREAM_BINARYOP_TEST
-        STREAM_JOIN_TEST
-        STREAM_STREAM_COMPACTION_TEST
-        STREAM_TRANSFORM_TEST
-        TRANSFORM_LTO_TEST
-        TRANSFORM_TEST
-)
-  target_sources(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s)
-  add_dependencies(${test} cudf_test_fragments)
-  target_include_directories(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
-endforeach()
 
 # ##################################################################################################
 # Install tests ####################################################################################

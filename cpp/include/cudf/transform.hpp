@@ -69,10 +69,12 @@ struct transform_output {
  * distinguished.
  */
 struct transform_input_spec {
-  type_id type = type_id::EMPTY;  ///< Logical input type for column or scalar inputs
+  type_id type = type_id::EMPTY;  ///< Logical type of the input
 
-  bool is_scalar    = false;  ///< Whether the input is presented to the UDF as a scalar
-  bool is_user_data = false;  ///< Whether this input supplies a raw pointer instead of a value
+  bool is_scalar = false;  ///< Whether the input is presented to the UDF as a scalar
+
+  /// Whether this input supplies a raw pointer instead of a value
+  bool is_user_data = false;
 
   std::vector<transform_input_spec> children =
     {};  ///< Specifications of dictionary children or string offsets
@@ -228,7 +230,6 @@ struct transform_program {
  * `(outputs[i]...) =  UDF(inputs[i]...)`.
  *
  * UDFs are linked as complete modules. See @ref transform_udf for the CUDF UDF ABI.
- * Compile CUDA source with `compile_cuda_to_lto_ir` before calling.
  *
  * For both null-aware and non-null-aware UDFs, output values have the following initialization:
  * - Fixed-width outputs have uninitialized values.

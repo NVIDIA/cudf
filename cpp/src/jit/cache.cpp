@@ -3,19 +3,16 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "jit/reflect.hpp"
+
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/utilities/error.hpp>
-#include <cudf/utilities/traits.hpp>
-#include <cudf/utilities/type_dispatcher.hpp>
 
-#include <cuda/std/optional>
-#include <cuda/std/span>
 #include <cuda_runtime.h>
 
 #include <cudf_cuda_embed.hpp>
 #include <jit/cache.hpp>
-#include <jit/reflect.hpp>
 #include <rtcx/rtcx.hpp>
 #include <runtime/context.hpp>
 
@@ -36,7 +33,6 @@
 #include <string>
 #include <string_view>
 #include <system_error>
-#include <type_traits>
 #include <utility>
 #include <vector>
 
@@ -314,8 +310,7 @@ void append_cccl_options(std::vector<std::string>& options)
 
 std::vector<std::string> make_lto_compile_options(char const* name,
                                                   std::span<char const* const> include_paths,
-                                                  bool use_pch,
-                                                  std::string_view std)
+                                                  bool use_pch)
 {
   auto& ctx = cudf::get_context();
   auto& cfg = ctx.config();
@@ -340,7 +335,7 @@ std::vector<std::string> make_lto_compile_options(char const* name,
 
   if (LTO_ARCHITECTURE >= 100) { options.emplace_back("--device-float128"); }
 
-  options.emplace_back(std::format("-std={}", std));
+  options.emplace_back("-std=c++20");
   append_cccl_options(options);
   options.emplace_back("--device-as-default-execution-space");
   options.emplace_back("--generate-line-info");
@@ -398,7 +393,7 @@ rtcx::blob compile_kernel_fragment(char const* name,
 {
   CUDF_FUNC_RANGE();
 
-  auto options = make_lto_compile_options(name, {}, true, "c++20");
+  auto options = make_lto_compile_options(name, {}, true);
 
   return compile_fragment(name, cuda_code, header_include_names, headers, options);
 }
@@ -408,17 +403,25 @@ rtcx::blob compile_user_fragment(char const* name,
                                  std::span<char const* const> header_include_names,
                                  std::span<char const* const> headers,
                                  std::span<char const* const> include_paths,
-                                 bool use_pch,
-                                 std::string_view std)
+                                 bool use_pch)
 {
   CUDF_FUNC_RANGE();
 
-  auto options = make_lto_compile_options(name, include_paths, use_pch, std);
+  auto options = make_lto_compile_options(name, include_paths, use_pch);
 
   return compile_fragment(name, cuda_code, header_include_names, headers, options);
 }
 
 }  // namespace
+
+void kernel_ref::launch(rtcx::cuda_dim3 grid_dim,
+                        rtcx::cuda_dim3 block_dim,
+                        uint32_t shared_mem_bytes,
+                        cuda::stream_ref stream,
+                        void** kernel_params) const
+{
+  _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
+}
 
 lto_fragment compiled_fragment::view() const noexcept
 {
@@ -430,8 +433,7 @@ rtcx::blob get_user_fragment(char const* name,
                              std::span<char const* const> header_include_names,
                              std::span<char const* const> headers,
                              std::span<char const* const> include_paths,
-                             bool use_pch,
-                             std::string_view std)
+                             bool use_pch)
 {
   CUDF_FUNC_RANGE();
 
@@ -445,16 +447,14 @@ rtcx::blob get_user_fragment(char const* name,
             "driver={}\n"
             "arch={}\n"
             "bundle={}\n"
-            "use_pch={}\n"
-            "std={}\n",
+            "use_pch={}\n",
     name,
     ctx.nvrtc_version().value(),
     props.runtime_version,
     props.driver_version,
     LTO_ARCHITECTURE,
     ctx.jit_bundle().get_hash(),
-    use_pch,
-    std);
+    use_pch);
 
   XXH3_state_t state;
   XXH3_INITSTATE(&state);
@@ -475,7 +475,7 @@ rtcx::blob get_user_fragment(char const* name,
 
   auto compile = [&] {
     return compile_user_fragment(
-      name, source_code, header_include_names, headers, include_paths, use_pch, std);
+      name, source_code, header_include_names, headers, include_paths, use_pch);
   };
 
   return ctx.rtcx_cache()
@@ -487,34 +487,30 @@ compiled_fragment compile_cuda_to_lto_ir(char const* source_code,
                                          std::span<char const* const> include_names,
                                          std::span<char const* const> includes,
                                          std::span<char const* const> include_paths,
-                                         bool use_pch,
-                                         std::string_view pch_key,
-                                         std::string_view std)
+                                         bool use_pch)
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(include_names.size() == includes.size(),
                "Header names and contents must have the same size",
                std::invalid_argument);
 
-  auto const source_name = std::format("{}.cu", pch_key);
   return compiled_fragment(get_user_fragment(
-    source_name.c_str(), source_code, include_names, includes, include_paths, use_pch, std));
+    "cudf_user_fragment.cu", source_code, include_names, includes, include_paths, use_pch));
 }
 
-std::optional<compiled_fragment> get_udf_adapter(std::string_view symbol,
-                                                 std::string_view target_symbol,
-                                                 bool is_null_aware,
-                                                 std::span<transform_input_spec const> inputs,
-                                                 std::span<transform_output_spec const> outputs,
-                                                 bool use_physical_types,
-                                                 int32_t index_count)
+rtcx::blob get_udf_adapter(std::string_view symbol,
+                           std::string_view target_symbol,
+                           bool is_null_aware,
+                           std::span<transform_input_spec const> inputs,
+                           std::span<transform_output_spec const> outputs,
+                           bool use_physical_types,
+                           int32_t index_count)
 {
-  // A UDF exporting the target symbol already provides the entry point; generating a forwarding
-  // adapter would redefine it. This is also an optimization to avoid generating unnecessary code.
-  if (symbol == target_symbol) { return std::nullopt; }
+  // Skip the adapter if the UDF already exports the entry point.
+  if (symbol == target_symbol) { return {}; }
 
   auto parameters = jit::reflect_udf_parameter_types(
-    is_null_aware, inputs, outputs, use_physical_types, index_count, true);
+    is_null_aware, inputs, outputs, use_physical_types, index_count);
   auto append = [&](std::string& target, size_t i, bool with_type) {
     if (!target.empty()) { target += ", "; }
     if (with_type) { target += parameters[i] + " "; }
@@ -527,18 +523,18 @@ std::optional<compiled_fragment> get_udf_adapter(std::string_view symbol,
     append(arguments, i, false);
   }
   auto source = std::format(R"CUDA(
-#include <jit/cudf_abi.cuh>
+#include <cudf/udf_includes.hpp>
 #pragma nv_hdrstop
 
-extern "C" __device__ cudf_abi::errc {0}({1});
+extern "C" __device__ cudf::errc {0}({1});
 
-extern "C" __device__ cudf_abi::errc {3}({1}) {{ return ::{0}({2}); }}
+extern "C" __device__ cudf::errc {3}({1}) {{ return ::{0}({2}); }}
 )CUDA",
                             symbol,
                             declarations,
                             arguments,
                             target_symbol);
-  return compile_cuda_to_lto_ir(source.c_str(), {}, {}, {}, true, "cudf_udf_adapter");
+  return get_user_fragment("cudf_udf_adapter.cu", source.c_str(), {}, {}, {}, true);
 }
 
 rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)
@@ -644,12 +640,11 @@ std::tuple<rtcx::library, rtcx::blob> link_library_uncached(
     options_cstr.emplace_back(option.c_str());
   }
 
-  // Keep copies of unterminated PTX alive until linking finishes. Binary modules and
-  // already-terminated PTX retain their original storage.
   std::vector<rtcx::memory_fragment> link_fragments(memory_fragments.begin(),
                                                     memory_fragments.end());
   std::vector<std::vector<uint8_t>> ptx_buffers;
   for (auto& fragment : link_fragments) {
+    // nvJitLink requires null-terminated PTX
     if (fragment.type == rtcx::binary_type::PTX &&
         (fragment.data.empty() || fragment.data.back() != 0)) {
       auto& ptx = ptx_buffers.emplace_back(fragment.data.begin(), fragment.data.end());

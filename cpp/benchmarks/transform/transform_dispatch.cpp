@@ -43,9 +43,9 @@ cudf::compiled_fragment make_udf(cudf::size_type expression_depth)
 {
   std::string expression = "in + in";
   for (cudf::size_type level = 1; level < expression_depth; ++level) {
-    expression = std::format("({}) + in", expression);
+    expression = "(" + expression + ") + in";
   }
-  auto source = std::format(R"CUDA(
+  std::string source = std::format(R"CUDA(
 #include <cudf/udf_includes.hpp>
 extern "C" __device__ cudf::errc transform(int32_t* out, int32_t in)
 {{
@@ -53,7 +53,7 @@ extern "C" __device__ cudf::errc transform(int32_t* out, int32_t in)
   return cudf::errc::SUCCESS;
 }}
 )CUDA",
-                            expression);
+                                   expression);
   return cudf::compile_cuda_to_lto_ir(source.c_str());
 }
 

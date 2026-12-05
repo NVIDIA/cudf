@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 from libcpp cimport bool
 from pylibcudf.libcudf.types cimport bitmask_type, data_type
+from pylibcudf.libcudf.types cimport output_nullability
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from .column cimport Column
@@ -35,15 +36,14 @@ cpdef Column mask_to_bools(
     DeviceMemoryResource mr = *,
 )
 
-cpdef Table transform(
+cpdef Column transform(
     inputs,
     udf,
-    output_type,
-    null_policy = *,
+    DataType output_type,
+    output_nullability null_policy,
     object row_size = *,
     object stream = *,
     DeviceMemoryResource mr = *,
-    string_offsets = *,
 )
 
 cpdef tuple[Table, Column] encode(

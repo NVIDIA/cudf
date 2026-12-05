@@ -13,11 +13,12 @@
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
-#include <cudf/utilities/traits.hpp>
 
 #include <cuda/std/algorithm.min.h>
 
+#include <jit/column_accessor.cuh>
 #include <jit/sync.cuh>
+#include <jit/type_list.cuh>
 
 namespace cudf::detail {
 

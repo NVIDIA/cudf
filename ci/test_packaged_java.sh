@@ -11,9 +11,9 @@
 # rapids-download-from-github (pr.yaml for PRs, build.yaml otherwise).
 #
 # Inputs (environment variables):
-#   JAVA_JAR                       Optional. Absolute path to the classifier JAR.
-#                                  If unset, the JAR is downloaded from the
-#                                  matching java-build artifact.
+#   JAVA_JAR                       Optional. Path to the classifier JAR with its
+#                                  <jar-name>.test-resources directory alongside.
+#                                  If unset, both come from the matching java-build artifact.
 #   LIBCUDF_LARGE_STRINGS_ENABLED  Optional; defaults to 0.
 
 set -euo pipefail

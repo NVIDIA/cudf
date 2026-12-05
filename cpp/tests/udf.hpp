@@ -13,7 +13,6 @@
 
 namespace cudf::test {
 
-/// @brief Returns the shared embedded test module with static storage.
 template <auto Fragment = cudf_test_fragments::udfs_lto_ir>
 inline lto_fragments get_udf_fragments()
 {
@@ -21,7 +20,6 @@ inline lto_fragments get_udf_fragments()
   return {&fragment, 1};
 }
 
-/// @brief Returns a named UDF from the shared embedded test module.
 template <auto Fragment = cudf_test_fragments::udfs_lto_ir>
 inline transform_udf get_udf(std::string_view symbol,
                              null_aware is_null_aware = null_aware::NO,
@@ -30,7 +28,6 @@ inline transform_udf get_udf(std::string_view symbol,
   return {symbol, get_udf_fragments<Fragment>(), is_null_aware, indexed};
 }
 
-/// @brief Returns a named UDF from the PTX version of the shared test module.
 inline transform_udf get_ptx_udf(std::string_view symbol,
                                  null_aware is_null_aware = null_aware::NO,
                                  bool indexed             = false)

@@ -75,15 +75,15 @@ static void BM_transform_polynomials_concurrent(nvbench::state& state)
       nvtxRangePushA("polynomial_transform");
 
       std::string type        = cudf::type_to_name(cudf::data_type{cudf::type_to_id<key_type>()});
-      std::string params_decl = std::format("{} c0", type);
+      std::string params_decl = type + " c0";
       std::string expr        = "c0";
 
       for (cudf::size_type i = 1; i < order + 1; i++) {
-        expr = std::format("({}) * x + c{}", expr, i);
-        params_decl += std::format(", {} c{}", type, i);
+        expr = "( " + expr + " ) * x +  c" + std::to_string(i);
+        params_decl += ", " + type + " c" + std::to_string(i);
       }
 
-      auto const udf = std::format(R"CUDA(
+      std::string udf = std::format(R"CUDA(
 #include <cudf/udf_includes.hpp>
 extern "C" __device__ cudf::errc compute_polynomial({0}* out, {0} x, {1})
 {{
@@ -91,9 +91,9 @@ extern "C" __device__ cudf::errc compute_polynomial({0}* out, {0} x, {1})
   return cudf::errc::SUCCESS;
 }}
 )CUDA",
-                                   type,
-                                   params_decl,
-                                   expr);
+                                    type,
+                                    params_decl,
+                                    expr);
 
       auto compiled = cudf::compile_cuda_to_lto_ir(udf.c_str());
       auto module   = compiled.view();

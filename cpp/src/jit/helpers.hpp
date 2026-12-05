@@ -71,7 +71,7 @@ column_views_to_device(std::span<ColumnView const> views,
 rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
                                    std::string const& kernel_name,
                                    std::string const& udf_type,
-                                   bool indexed);
+                                   bool indexed = false);
 
 /**
  * @brief Convert an LTO binary type to an RTCX binary type.
@@ -80,6 +80,14 @@ rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
  * @return The corresponding RTCX binary type
  */
 rtcx::binary_type as_rtcx_binary_type(lto_binary_type type);
+
+/**
+ * @brief Convert an LTO fragment to an unnamed RTCX memory fragment.
+ *
+ * @param fragment The LTO fragment to convert
+ * @return The corresponding RTCX memory fragment, hashed by its binary
+ */
+rtcx::memory_fragment as_rtcx_fragment(lto_fragment const& fragment);
 
 }  // namespace jit
 }  // namespace cudf

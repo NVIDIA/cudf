@@ -3,11 +3,11 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "benchmarks/common/udf.hpp"
 #include "generate_input_tables.hpp"
 #include "join_common.hpp"
 
 #include <benchmarks/common/memory_stats.hpp>
-#include <benchmarks/common/udf.hpp>
 
 #include <cudf/ast/expressions.hpp>
 #include <cudf/join/hash_join.hpp>

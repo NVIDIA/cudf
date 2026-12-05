@@ -8,7 +8,6 @@
 
 #include <cuda/std/algorithm>
 #include <cuda/std/chrono>
-#include <cuda/std/cmath>
 
 #include <cstdint>
 
@@ -23,10 +22,9 @@ __device__ errc decimal_arithmetic(Decimal* out, Decimal a, Decimal b, Decimal c
 
 extern "C" {
 
-__device__ errc add_day(int64_t* output, int64_t input)
+__device__ errc add_day(timestamp_us* output, timestamp_us input)
 {
-  using dur = cuda::std::chrono::duration<int32_t, cuda::std::ratio<86400>>;
-  *output   = (timestamp_us{duration_us{input}} + dur{1}).time_since_epoch().count();
+  *output = input + cuda::std::chrono::days{1};
 
   return errc::SUCCESS;
 }
@@ -35,6 +33,12 @@ __device__ errc decode_string(string_view* output, string_view input)
 {
   *output = input;
 
+  return errc::SUCCESS;
+}
+
+__device__ errc prefix3(string_view* output, string_view input)
+{
+  *output = string_view{input.data(), cuda::std::min(input.size_bytes(), size_type{3})};
   return errc::SUCCESS;
 }
 
@@ -59,14 +63,6 @@ __device__ errc string_find(int32_t* out, string_view a, string_view b)
   return errc::SUCCESS;
 }
 
-__device__ errc copy_string(mutable_string_view* output, string_view input)
-{
-  for (size_type i = 0; i < input.size_bytes(); ++i) {
-    output->data()[i] = input.data()[i];
-  }
-  return errc::SUCCESS;
-}
-
 __device__ errc
 compare_string_and_integer(bool* out, string_view a, string_view b, int32_t c, int32_t d)
 {
@@ -88,6 +84,13 @@ __device__ errc nullable_string_identity(cuda::std::optional<string_view>* outpu
 {
   *output = input;
 
+  return errc::SUCCESS;
+}
+
+__device__ errc nullable_int_identity(cuda::std::optional<int32_t>* output,
+                                      cuda::std::optional<int32_t> input)
+{
+  *output = input;
   return errc::SUCCESS;
 }
 
@@ -228,98 +231,6 @@ DEFINE_DECIMAL_ARITHMETIC(64)
 DEFINE_DECIMAL_ARITHMETIC(128)
 
 #undef DEFINE_DECIMAL_ARITHMETIC
-
-__device__ errc invsqrt(float* out, float a)
-{
-  *out = 1.0F / sqrtf(a);
-  return errc::SUCCESS;
-}
-
-__device__ errc distance(float* out, float x1, float y1, float x2, float y2)
-{
-  *out = cuda::std::sqrt((x2 - x1) * (x2 - x1) + (y2 - y1) * (y2 - y1));
-  return errc::SUCCESS;
-}
-
-__device__ errc to_upper(uint8_t* output, uint8_t input)
-{
-  *output = input > 96 && input < 123 ? input - 32 : input;
-  return errc::SUCCESS;
-}
-
-__device__ errc sum_of_squares(float* out, float a, float b)
-{
-  *out = a * a + b * b;
-  return errc::SUCCESS;
-}
-
-/**
- * @brief Calculates the integer Lehmer mean of two integers using checked arithmetic.
- * The Lehmer mean is defined as `(a^2 + b^2) / (a + b)`.
- * @param out The output integer.
- * @param a The first integer.
- * @param b The second integer.
- * @return Success, or an error code if checked arithmetic fails.
- *
- */
-__device__ errc lehmer_mean(int32_t* out, int32_t a, int32_t b)
-{
-  auto a2 = detail::ops::mul_overflow(a, a);
-  if (!a2) return a2.error();
-
-  auto b2 = detail::ops::mul_overflow(b, b);
-  if (!b2) return b2.error();
-
-  auto a_b_sum = detail::ops::add_overflow(a, b);
-  if (!a_b_sum) return a_b_sum.error();
-
-  auto a2_b2_sum = detail::ops::add_overflow(a2.value(), b2.value());
-  if (!a2_b2_sum) return a2_b2_sum.error();
-
-  auto result = detail::ops::div_overflow(a2_b2_sum.value(), a_b_sum.value());
-  if (!result) return result.error();
-  *out = result.value();
-  return errc::SUCCESS;
-}
-
-__device__ errc bankers_round(numeric::decimal128* out, numeric::decimal128 x)
-{
-  using Rep = numeric::decimal128::rep;
-
-  auto const scale = x.scale();
-  auto const value = x.value();
-
-  if (scale >= numeric::scale_type{0}) {
-    *out = x;
-    return errc::SUCCESS;
-  }
-
-  Rep factor = 1;
-  for (int32_t i = 0; i < -static_cast<int32_t>(scale); ++i) {
-    factor *= 10;
-  }
-
-  Rep q = value / factor;
-  Rep r = value % factor;
-
-  if (r < 0) r = -r;
-
-  auto const half = factor / 2;
-
-  bool round_up = false;
-
-  if (r > half) {
-    round_up = true;
-  } else if (r == half) {
-    // tie: round to even
-    round_up = (q % 2) != 0;
-  }
-
-  if (round_up) { q += value >= 0 ? Rep{1} : Rep{-1}; }
-
-  *out = numeric::decimal128{q, numeric::scale_type{0}};
-  return errc::SUCCESS;
-}
 
 __device__ errc fourth_power(float* C, float a)
 {
@@ -654,6 +565,34 @@ __device__ errc checked_greater_equal(bool* output, int a, int b)
   if (a < 0) { return errc::ARITHMETIC_OVERFLOW; }
   if (b == 0) { return errc::DIVISION_BY_ZERO; }
   *output = a >= b;
+  return errc::SUCCESS;
+}
+
+__device__ errc join_overflow_filter(uint8_t* output, int32_t a, int32_t b, int32_t limit)
+{
+  *output = 0;
+  if (a < limit) { return errc::ARITHMETIC_OVERFLOW; }
+  if (b == 0) { return errc::DIVISION_BY_ZERO; }
+  *output = a >= b;
+  return errc::SUCCESS;
+}
+
+__device__ errc join_overflow_filter_with_user_data(
+  size_type left_row, size_type, uint8_t* output, int32_t a, int32_t b, void* user_data)
+{
+  return join_overflow_filter(output, a, b, static_cast<int32_t const*>(user_data)[left_row]);
+}
+
+__device__ errc join_null_aware_filter(cuda::std::optional<uint8_t>* output,
+                                       cuda::std::optional<int32_t> a,
+                                       cuda::std::optional<int32_t> b,
+                                       cuda::std::optional<int32_t> offset)
+{
+  if (!b.has_value()) {
+    *output = cuda::std::nullopt;
+    return errc::SUCCESS;
+  }
+  *output = !a.has_value() || *a + *offset >= *b;
   return errc::SUCCESS;
 }
 

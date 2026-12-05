@@ -3,8 +3,6 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <tests/udf.hpp>
-
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/default_stream.hpp>
@@ -23,7 +21,6 @@
 #include <cudf/join/streaming_hash_join.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
-#include <cudf/udf.hpp>
 
 #include <cstdint>
 #include <memory>
@@ -253,11 +250,11 @@ TEST_F(JoinTest, FullJoinWithPostFilter)
                                           cudf::join_kind::FULL_JOIN,
                                           size,
                                           stream);
-  auto jit_result     = cudf::filter_join_indices_jit(conditional0.view().select({0}),
-                                                  conditional1.view().select({0}),
+  auto jit_result     = cudf::filter_join_indices_jit(conditional0,
+                                                  conditional1,
                                                   left_indices,
                                                   right_indices,
-                                                  cudf::test::get_udf("greater_int32_t"),
+                                                  predicate,
                                                   cudf::join_kind::FULL_JOIN,
                                                       {},
                                                   stream);

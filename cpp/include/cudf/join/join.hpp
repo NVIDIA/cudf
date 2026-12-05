@@ -511,11 +511,15 @@ filter_join_indices_output_size(
  * When `predicate.is_null_aware` is `null_aware::NO`, a candidate with any null input is a nonmatch
  * and its predicate is not called.
  *
- * Extra inputs are indexed after the left and right table columns in the predicate argument list.
- * They do not contribute rows or columns to either table for join semantics.
+ * Extra inputs follow the left and right table columns in the predicate argument list.
+ * Extra scalars are broadcast; extra columns are read at the candidate pair's position in the
+ * index maps and must have one row per pair. User-data inputs are raw `void*` values, including
+ * for null-aware predicates. Extra inputs do not contribute rows or columns to join semantics.
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw std::invalid_argument if left_indices and right_indices have different sizes.
+ * @throw std::invalid_argument if an extra input column has a different size than the index maps.
+ * @throw std::invalid_argument if an extra column or scalar has a nested or dictionary type.
  * @throw std::runtime_error if JIT compilation or linking fails.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.
  *

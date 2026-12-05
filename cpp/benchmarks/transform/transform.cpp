@@ -53,27 +53,28 @@ static void BM_transform(nvbench::state& state)
   std::string const op = "+";
   std::string expression;
   if constexpr (reuse_columns) {
-    expression = std::format("c0 {} c0", op);
+    expression = "c0 " + op + " c0";
     std::for_each(cuda::counting_iterator<cudf::size_type>{1},
                   cuda::counting_iterator{num_columns},
-                  [&](cudf::size_type) { expression = std::format("({}) {} c0", expression, op); });
+                  [&](cudf::size_type) { expression = "( " + expression + " ) " + op + " c0 "; });
   } else {
-    expression = std::format("c0 {} c1", op);
-    std::for_each(
-      cuda::counting_iterator<cudf::size_type>{2},
-      cuda::counting_iterator{num_columns},
-      [&](cudf::size_type col) { expression = std::format("({}) {} c{}", expression, op, col); });
+    expression = "c0 " + op + " c1";
+    std::for_each(cuda::counting_iterator<cudf::size_type>{2},
+                  cuda::counting_iterator{num_columns},
+                  [&](cudf::size_type col) {
+                    expression = "( " + expression + " ) " + op + " c" + std::to_string(col);
+                  });
   }
 
   std::string type_name = cudf::type_to_name(cudf::data_type{cudf::type_to_id<key_type>()});
-  std::string params    = std::format("{} c0", type_name);
+  std::string params    = type_name + " c0";
 
   std::for_each(
     cuda::counting_iterator<cudf::size_type>{1},
     cuda::counting_iterator{num_columns},
-    [&](cudf::size_type param) { params += std::format(", {} c{}", type_name, param); });
+    [&](cudf::size_type param) { params += ", " + type_name + " c" + std::to_string(param); });
 
-  auto const code = std::format(R"CUDA(
+  std::string code = std::format(R"CUDA(
 #include <cudf/udf_includes.hpp>
 extern "C" __device__ cudf::errc transform({0}* out, {1})
 {{
@@ -81,9 +82,9 @@ extern "C" __device__ cudf::errc transform({0}* out, {1})
   return cudf::errc::SUCCESS;
 }}
 )CUDA",
-                                type_name,
-                                params,
-                                expression);
+                                 type_name,
+                                 params,
+                                 expression);
 
   std::vector<cudf::transform_input> inputs;
 

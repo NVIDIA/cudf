@@ -7,6 +7,7 @@
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/export.hpp>
 
 #include <cuda/iterator>
 
@@ -41,10 +42,10 @@ size_type get_projection_size(std::span<transform_input const> inputs)
                            cuda::transform_iterator(inputs.end(), get_size));
 }
 
-rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
-                                   std::string const& kernel_name,
-                                   std::string const& udf_type,
-                                   bool indexed)
+CUDF_EXPORT rtcx::blob get_udf_kernel_fragment(std::string const& source_file,
+                                               std::string const& kernel_name,
+                                               std::string const& udf_type,
+                                               bool indexed)
 {
   auto kernel_instance_source = std::format(R"CUDA(
 #define CUDF_KERNEL_INSTANCE {}
@@ -71,6 +72,11 @@ rtcx::binary_type as_rtcx_binary_type(lto_binary_type type)
       CUDF_FAIL(std::format("Unrecognized LTO binary type {}", static_cast<int>(type)),
                 std::invalid_argument);
   }
+}
+
+CUDF_EXPORT rtcx::memory_fragment as_rtcx_fragment(lto_fragment const& fragment)
+{
+  return {.data = fragment.data, .type = as_rtcx_binary_type(fragment.type), .name = nullptr};
 }
 
 }  // namespace jit

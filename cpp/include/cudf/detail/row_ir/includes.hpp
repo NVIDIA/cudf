@@ -5,14 +5,8 @@
 
 #pragma once
 
-/**
- * @file
- * @brief Device headers required by CUDA source generated from row IR.
- *
- * The row-IR code generator emits this include to provide device operators and string, timestamp,
- * and duration types. Keeping this common prefix separate from generated expressions allows NVRTC
- * to reuse precompiled headers across row-IR compilations.
- */
+/// @file
+/// @brief Shared device headers for row-IR CUDA compilation and PCH reuse.
 
 #include <cudf/detail/row_ir/opcode.hpp>
 #include <cudf/strings/mutable_string_view.hpp>

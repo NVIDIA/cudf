@@ -77,10 +77,21 @@ add_custom_command(
   USES_TERMINAL
 )
 
+rtcx_add_embed(cudf_benchmark_fragments)
+add_fragment(cudf_benchmark_fragments FRAGMENT benchmark_udfs SOURCE fragments/udfs.cu)
+rtcx_embed(
+  cudf_benchmark_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
+)
+
 # This function takes in a benchmark name and benchmark source for nvbench benchmarks and handles
 # setting all of the associated properties and linking to build the benchmark
 function(ConfigureNVBench CMAKE_BENCH_NAME)
   add_executable(${CMAKE_BENCH_NAME} ${ARGN} fixture/nvbench_main.cpp)
+  target_sources(
+    ${CMAKE_BENCH_NAME} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR}/cudf_benchmark_fragments.s
+  )
+  target_include_directories(${CMAKE_BENCH_NAME} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR})
+  add_dependencies(${CMAKE_BENCH_NAME} cudf_benchmark_fragments)
   set_target_properties(
     ${CMAKE_BENCH_NAME}
     PROPERTIES RUNTIME_OUTPUT_DIRECTORY "$<BUILD_INTERFACE:${CUDF_BINARY_DIR}/benchmarks>"
@@ -412,21 +423,10 @@ ConfigureNVBench(CSV_WRITER_NVBENCH io/csv/csv_writer.cpp)
 ConfigureNVBench(AST_NVBENCH ast/polynomials.cpp ast/transform.cpp ast/transform_fp64.cpp)
 
 # ##################################################################################################
-# * LTO Fragments ----------------------------------------------------------------------------
-rtcx_add_embed(cudf_benchmark_fragments)
-add_fragment(cudf_benchmark_fragments FRAGMENT benchmark_udfs SOURCE fragments/udfs.cu)
-rtcx_embed(
-  cudf_benchmark_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed"
-)
-
-# ##################################################################################################
 # * binaryop benchmark ----------------------------------------------------------------------------
 ConfigureNVBench(
   BINARYOP_NVBENCH binaryop/binaryop.cpp binaryop/compiled_binaryop.cpp binaryop/polynomials.cpp
-  ${cudf_benchmark_fragments_SOURCE_DIR}/cudf_benchmark_fragments.s
 )
-target_include_directories(BINARYOP_NVBENCH PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR})
-add_dependencies(BINARYOP_NVBENCH cudf_benchmark_fragments)
 
 # ##################################################################################################
 # * transform benchmark
@@ -555,11 +555,3 @@ add_custom_target(
   DEPENDS CUDF_BENCHMARKS
   COMMENT "Custom command for running cudf benchmarks."
 )
-
-foreach(benchmark FILTER_NVBENCH JOIN_NVBENCH NDSH_Q09_NVBENCH)
-  target_sources(
-    ${benchmark} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR}/cudf_benchmark_fragments.s
-  )
-  target_include_directories(${benchmark} PRIVATE ${cudf_benchmark_fragments_SOURCE_DIR})
-  add_dependencies(${benchmark} cudf_benchmark_fragments)
-endforeach()

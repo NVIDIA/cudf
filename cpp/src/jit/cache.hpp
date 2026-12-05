@@ -11,8 +11,6 @@
 
 #include <rtcx/rtcx.hpp>
 
-#include <optional>
-
 namespace CUDF_EXPORT cudf {
 
 struct transform_input_spec;
@@ -57,10 +55,7 @@ struct [[nodiscard]] kernel_ref {
               rtcx::cuda_dim3 block_dim,
               uint32_t shared_mem_bytes,
               cuda::stream_ref stream,
-              void** kernel_params) const
-  {
-    return _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
-  }
+              void** kernel_params) const;
 
   template <typename... Args>
   void launch_with(rtcx::cuda_dim3 grid_dim,
@@ -101,15 +96,13 @@ struct [[nodiscard]] kernel : kernel_ref {
  * @param headers Matching null-terminated header contents
  * @param include_paths Filesystem header directories, searched before bundled directories
  * @param use_pch Enable automatic precompiled headers on supported NVRTC versions
- * @param std C++ language standard passed to NVRTC
  */
 rtcx::blob get_user_fragment(char const* name,
                              char const* source_code,
                              std::span<char const* const> header_include_names,
                              std::span<char const* const> headers,
                              std::span<char const* const> include_paths,
-                             bool use_pch,
-                             std::string_view std);
+                             bool use_pch);
 
 /**
  * @brief Gets a cached kernel LTO fragment from an embedded CUDA source file
@@ -128,18 +121,14 @@ rtcx::blob get_kernel_fragment(std::string const& name,
                                std::span<char const* const> headers,
                                std::string const& kernel_instance);
 
-/**
- * @brief Gets a cached adapter exporting target_symbol and forwarding to symbol.
- *
- * Returns nullopt when the UDF already exports the target symbol.
- */
-std::optional<compiled_fragment> get_udf_adapter(std::string_view symbol,
-                                                 std::string_view target_symbol,
-                                                 bool is_null_aware,
-                                                 std::span<transform_input_spec const> inputs,
-                                                 std::span<transform_output_spec const> outputs,
-                                                 bool use_physical_types,
-                                                 int32_t index_count);
+/// @brief Gets a forwarding adapter, or null if the UDF already exports target_symbol.
+rtcx::blob get_udf_adapter(std::string_view symbol,
+                           std::string_view target_symbol,
+                           bool is_null_aware,
+                           std::span<transform_input_spec const> inputs,
+                           std::span<transform_output_spec const> outputs,
+                           bool use_physical_types,
+                           int32_t index_count);
 
 /**
  * @brief Gets a kernel by linking together embedded binary fragments

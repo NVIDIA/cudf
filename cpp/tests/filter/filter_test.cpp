@@ -3,7 +3,7 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <tests/udf.hpp>
+#include "tests/udf.hpp"
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
@@ -20,7 +20,6 @@
 #include <array>
 #include <span>
 #include <string>
-#include <string_view>
 
 namespace filters {
 struct FilterTestFixture : public cudf::test::BaseFixture {

@@ -36,7 +36,7 @@ rapids_cmake_write_version_file(include/cudf/version_config.hpp)
 # * build options ---------------------------------------------------------------------------------
 option(USE_NVTX "Build with NVTX support" ON)
 option(BUILD_TESTS "Configure CMake to build tests" ON)
-option(BUILD_DOCS_TESTS "Build tests for documentation examples" OFF)
+option(BUILD_DOCS_TESTS "Build tests for documentation examples" ${BUILD_TESTS})
 option(BUILD_BENCHMARKS "Configure CMake to build benchmarks" OFF)
 option(BUILD_SHARED_LIBS "Build cuDF shared libraries" ON)
 option(CUDF_BUILD_TESTUTIL "Whether to build the test utilities contained in libcudf" ON)
@@ -512,7 +512,7 @@ function(precompile_fixed_width_kernel_fragments)
       FRAGMENT
       ${VARIANT_NAME}
       SOURCE
-      src/transform/jit/transform_kernel.cu
+      src/transform/jit/kernel.cu
       KERNEL_INSTANCE
       ${INSTANCE}
       UDF_TYPE
@@ -545,7 +545,7 @@ function(precompile_fixed_width_kernel_fragments)
         FRAGMENT
         ${VARIANT_NAME}
         SOURCE
-        src/transform/jit/transform_kernel.cu
+        src/transform/jit/kernel.cu
         KERNEL_INSTANCE
         ${INSTANCE}
         UDF_TYPE
@@ -598,7 +598,7 @@ function(precompile_string_kernel_fragments)
         FRAGMENT
         ${VARIANT_NAME}
         SOURCE
-        src/transform/jit/transform_kernel.cu
+        src/transform/jit/kernel.cu
         KERNEL_INSTANCE
         ${INSTANCE}
         UDF_TYPE

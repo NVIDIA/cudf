@@ -7,23 +7,14 @@ package ai.rapids.cudf;
 
 import java.util.Objects;
 
-/**
- * An explicitly named transform function and the fragments defining it.
- *
- * The referenced function must conform to the CUDF ABI described by
- * {@link Table#transform(TransformUDF, ColumnView[], BaseDeviceMemoryBuffer, TransformOutput...)}.
- */
+/** A named device function and its fragments, following the CUDF UDF ABI. */
 public final class TransformUDF {
   private final String symbol;
   private final LtoFragment[] fragments;
   private final boolean nullAware;
   private final boolean indexed;
 
-  /**
-   * Create an unindexed UDF using ordinary input and output values.
-   * @param symbol exact exported device symbol, expressible as a CUDA identifier
-   * @param fragments compiled fragments defining the function and its dependencies
-   */
+  /** Create a non-null-aware, unindexed UDF from its exported symbol and fragments. */
   public TransformUDF(String symbol, LtoFragment... fragments) {
     this(symbol, false, false, fragments);
   }
@@ -47,34 +38,22 @@ public final class TransformUDF {
     this.indexed = indexed;
   }
 
-  /**
-   * Returns the device symbol associated with this UDF.
-   * @return the device symbol.
-   */
+  /** @return the device symbol */
   public String getSymbol() {
     return symbol;
   }
 
-  /**
-   * Returns a copy of the fragments.
-   * @return the fragments defining the function and its dependencies
-   */
+  /** @return a copy of the fragments */
   public LtoFragment[] getFragments() {
     return fragments.clone();
   }
 
-  /**
-   * Returns whether column and output values use {@code cuda::std::optional}.
-   * @return whether column and output values use {@code cuda::std::optional}
-   */
+  /** @return whether column and output values use {@code cuda::std::optional} */
   public boolean isNullAware() {
     return nullAware;
   }
 
-  /**
-   * Returns whether a logical row index precedes all other arguments.
-   * @return whether a logical row index precedes all other arguments
-   */
+  /** @return whether a logical row index precedes all other arguments */
   public boolean isIndexed() {
     return indexed;
   }

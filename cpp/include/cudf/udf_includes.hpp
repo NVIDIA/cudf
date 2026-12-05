@@ -5,13 +5,8 @@
 
 #pragma once
 
-/**
- * @file
- * @brief Common device headers for CUDA UDF source.
- *
- * Provides cuDF value types, error codes, row operators, and CUDA standard-library utilities.
- * CUDA UDFs can include this header before compilation with `compile_cuda_to_lto_ir`.
- */
+/// @file
+/// @brief Common cuDF value types, error codes, operators, and CUDA utilities for UDFs.
 
 #include <cudf/detail/row_ir/includes.hpp>
 #include <cudf/errc.hpp>

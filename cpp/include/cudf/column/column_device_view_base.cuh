@@ -429,7 +429,7 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
   column_device_view_core& operator=(column_device_view_core&&) = default;
 
   /**
-   * @brief Stores an opaque user data pointer
+   * @brief Stores an opaque user data pointer.
    *
    * @param data Opaque user data pointer
    */
@@ -595,11 +595,11 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
   }
 
   /**
-   * @brief Returns the opaque user-data pointer
+   * @brief Returns the raw user-data pointer, independently of the row.
    *
-   * @tparam T The `cudf::user_data` element tag
-   * @param element_index Ignored; user data are independent of the row.
-   * @return The borrowed pointer, including nullptr
+   * @tparam T User-data type tag
+   * @param element_index Unused row index
+   * @return Raw user-data pointer
    */
   template <cudf::concepts::user_data T>
   [[nodiscard]] __device__ voidptr_t
@@ -626,11 +626,11 @@ class alignas(16) column_device_view_core : public detail::column_device_view_ba
   }
 
   /**
-   * @brief Returns the opaque user-data pointer.
+   * @brief Returns the raw user-data pointer, independently of the row.
    *
-   * @tparam T The `cudf::user_data` element tag
-   * @param element_index Ignored; user data are independent of the row.
-   * @return The opaque user-data pointer.
+   * @tparam T User-data type tag
+   * @param element_index Unused row index
+   * @return Raw user-data pointer
    */
   template <cudf::concepts::user_data T>
   [[nodiscard]] __device__ voidptr_t
@@ -864,11 +864,11 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
   }
 
   /**
-   * @brief Returns the opaque user-data pointer.
+   * @brief Returns the raw user-data pointer, independently of the row.
    *
-   * @tparam T The `cudf::user_data` element tag
-   * @param element_index Ignored; user data are independent of the row.
-   * @return The opaque user-data pointer, including nullptr
+   * @tparam T User-data type tag
+   * @param element_index Unused row index
+   * @return Raw user-data pointer
    */
   template <cudf::concepts::user_data T>
   [[nodiscard]] __device__ voidptr_t
@@ -895,11 +895,11 @@ class alignas(16) mutable_column_device_view_core : public detail::column_device
   }
 
   /**
-   * @brief Returns the opaque user-data pointer.
+   * @brief Returns the raw user-data pointer, independently of the row.
    *
-   * @tparam T The `cudf::user_data` element tag
-   * @param element_index Ignored; user data are independent of the row.
-   * @return The opaque user-data pointer.
+   * @tparam T User-data type tag
+   * @param element_index Unused row index
+   * @return Raw user-data pointer
    */
   template <cudf::concepts::user_data T>
   [[nodiscard]] __device__ voidptr_t

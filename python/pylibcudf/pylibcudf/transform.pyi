@@ -44,15 +44,12 @@ def mask_to_bools(
 def transform(
     inputs: Sequence[Column | UserData],
     udf: TransformUDF,
-    output_type: DataType | list[DataType],
-    null_policy: OutputNullability | Sequence[OutputNullability] = (
-        OutputNullability.PRESERVE
-    ),
+    output_type: DataType,
+    null_policy: OutputNullability = OutputNullability.PRESERVE,
     row_size: int | None = None,
     stream: CudaStreamLike | None = None,
     mr: DeviceMemoryResource | None = None,
-    string_offsets: Sequence[Column | None] | None = None,
-) -> Table: ...
+) -> Column: ...
 def encode(
     input: Table,
     stream: CudaStreamLike | None = None,

@@ -239,7 +239,7 @@ def test_reservation_context(
         ).values()
     )
 
-    br.start_reservation_event_recording()
+    br.start_memory_event_recording()
     if operation == "partition_and_pack":
         reservation = br.reserve_device_memory_and_spill(
             partition_and_pack_cost(expect, stream, br),
@@ -280,7 +280,7 @@ def test_reservation_context(
             reservation=reservation,
         )
         assert_eq(expect, got, sort_rows=0)
-    events = br.stop_reservation_event_recording().events
+    events = br.stop_memory_event_recording().reservation_events
 
     assert events
     if with_context:

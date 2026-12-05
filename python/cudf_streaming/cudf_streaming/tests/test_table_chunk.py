@@ -378,13 +378,13 @@ def test_make_available_and_spill_reservation_context(
     reservation_context = ReservationContextCreator().create()
     expect, host_chunk = _host_chunk(context, stream)
 
-    br.start_reservation_event_recording()
+    br.start_memory_event_recording()
     result = host_chunk.make_available_and_spill(
         br,
         allow_overbooking=True,
         reservation_context=reservation_context if with_context else None,
     )
-    events = br.stop_reservation_event_recording().events
+    events = br.stop_memory_event_recording().reservation_events
 
     assert_eq(expect, result.table_view())
     assert events
@@ -420,9 +420,9 @@ def test_make_available_or_wait_reservation_context(
         )
         result_holder.append(result)
 
-    br.start_reservation_event_recording()
+    br.start_memory_event_recording()
     run_actor_network(context, actors=[test_actor(context)])
-    events = br.stop_reservation_event_recording().events
+    events = br.stop_memory_event_recording().reservation_events
 
     assert_eq(expect, result_holder[0].table_view())
     assert events

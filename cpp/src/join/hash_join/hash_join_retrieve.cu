@@ -120,12 +120,9 @@ hash_join<Hasher>::join_retrieve(cudf::table_view const& left,
   }();
 
   if constexpr (Join == join_kind::FULL_JOIN) {
-    // The HashCSR retrieve kernels do not mark matched right rows, so let `finalize_full_join`
-    // derive the match flags from the emitted right indices.
     return detail::finalize_full_join(std::move(join_indices),
                                       left.num_rows(),
                                       _right.num_rows(),
-                                      std::nullopt,
                                       stream,
                                       mr,
                                       unmatched_right_rows);

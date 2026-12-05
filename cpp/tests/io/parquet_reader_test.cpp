@@ -21,6 +21,7 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/io/experimental/parquet_footer.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/null_mask.hpp>
@@ -39,11 +40,13 @@
 
 #include <src/io/parquet/parquet_gpu.hpp>
 #include <src/io/parquet/stats_filter_helpers.hpp>
+#include <src/io/utilities/base64_utilities.hpp>
 
 #include <algorithm>
 #include <array>
 #include <cstring>
 #include <format>
+#include <functional>
 #include <initializer_list>
 #include <limits>
 #include <locale>
@@ -2973,8 +2976,9 @@ TEST_F(ParquetReaderTest, FileLogicalType)
   auto const input = table_view{{file_col}};
   cudf::io::table_input_metadata input_metadata(input);
   auto& file_metadata = input_metadata.column_metadata[0].set_name("file");
-  file_metadata.child(0).set_name("offset").set_nullability(true);
-  file_metadata.child(1).set_name("inline").set_nullability(true).set_output_as_binary(true);
+  file_metadata.set_struct_column_as_file();
+  file_metadata.child(0).set_name("offset");
+  file_metadata.child(1).set_name("inline");
 
   std::vector<char> file_group;
   cudf::io::write_parquet(
@@ -2982,10 +2986,8 @@ TEST_F(ParquetReaderTest, FileLogicalType)
       .metadata(std::move(input_metadata))
       .build());
   edit_footer(file_group, [](cudf::io::parquet::FileMetaData& fmd) {
-    EXPECT_EQ(fmd.schema[1].name, "file");
     EXPECT_EQ(fmd.schema[2].name, "offset");
     EXPECT_EQ(fmd.schema[3].name, "inline");
-    fmd.schema[1].logical_type = LogicalType{LogicalType::FILE};
     // A signed 64-bit INTEGER annotation on `offset` is allowed and keeps the group FILE
     fmd.schema[2].logical_type = LogicalType{cudf::io::parquet::IntType{64, true}};
   });
@@ -3008,6 +3010,55 @@ TEST_F(ParquetReaderTest, FileLogicalType)
   auto const metadata = read_metadata(std::array{file_group});
   EXPECT_EQ(metadata.schema_info[0].is_file, true);
   EXPECT_EQ(metadata.schema_info[0].children[1].is_binary, true);
+
+  // The read metadata writes the group back as FILE
+  std::vector<char> rewritten;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&rewritten}, input)
+      .metadata(cudf::io::table_input_metadata{metadata})
+      .build());
+  EXPECT_EQ(read_metadata(std::array{rewritten}).schema_info[0].is_file, true);
+
+  auto const write_as_file = [](table_view const& table,
+                                std::vector<std::string> const& names,
+                                bool nullable                                           = true,
+                                std::function<void(cudf::io::column_in_metadata&)> edit = {}) {
+    cudf::io::table_input_metadata metadata(table);
+    auto& file = metadata.column_metadata[0].set_name("file").set_struct_column_as_file();
+    for (std::size_t i = 0; i < names.size(); ++i) {
+      file.child(i).set_name(names[i]).set_nullability(nullable);
+    }
+    if (edit) { edit(file); }
+    std::vector<char> out;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&out}, table)
+        .metadata(std::move(metadata))
+        .build());
+    return out;
+  };
+
+  // A list<uint8> `inline` is written as binary
+  cudf::test::lists_column_wrapper<uint8_t> inline_bytes{{'a'}};
+  auto const list_file_col = cudf::test::structs_column_wrapper{{offset_col, inline_bytes}};
+  auto const list_inline =
+    read_metadata(std::array{write_as_file(table_view{{list_file_col}}, {"offset", "inline"})});
+  EXPECT_EQ(list_inline.schema_info[0].is_file, true);
+  EXPECT_EQ(list_inline.schema_info[0].children[1].is_binary, true);
+
+  // Writing a struct that breaks the FILE spec, or a non-struct, as FILE throws
+  EXPECT_THROW(write_as_file(input, {"offset", "url"}), cudf::logic_error);
+  EXPECT_THROW(write_as_file(input, {"offset", "offset"}), cudf::logic_error);
+  EXPECT_THROW(write_as_file(input, {"uri", "inline"}), cudf::logic_error);
+  EXPECT_THROW(write_as_file(input, {"offset", "inline"}, false), cudf::logic_error);
+  EXPECT_THROW(write_as_file(table_view{{offset_col}}, {}), cudf::logic_error);
+  EXPECT_THROW(
+    write_as_file(
+      input, {"offset", "inline"}, true, [](auto& file) { file.child(1).set_type_length(1); }),
+    cudf::logic_error);
+  EXPECT_THROW(
+    write_as_file(
+      input, {"offset", "uri"}, true, [](auto& file) { file.child(1).set_output_as_binary(true); }),
+    cudf::logic_error);
 
   // A FILE group and a plain struct across sources throw, with or without mismatched schemas
   auto plain_struct = file_group;
@@ -7282,6 +7333,51 @@ TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
   }
 }
 
+TEST_F(ParquetReaderTest, DictionaryPageStringSizeOverflowThrows)
+{
+  namespace pq = cudf::io::parquet;
+
+  // Every row references the same 1 MiB dictionary entry, so the file is small but its single data
+  // page decodes to 4 GiB of string data, more than a page's 32-bit string size can hold
+  auto constexpr num_rows   = 4096;
+  auto constexpr string_len = int32_t{1} << 20;
+
+  // PLAIN dictionary page with one entry: [4-byte length][string bytes]
+  std::vector<uint8_t> dict_body(sizeof(int32_t) + string_len, 'x');
+  std::memcpy(dict_body.data(), &string_len, sizeof(string_len));
+
+  // RLE_DICTIONARY data page: a 1-bit index width, then one RLE run of `num_rows` zero indices
+  std::vector<uint8_t> data_body{1};
+  append_uleb128(data_body, num_rows << 1);
+  data_body.push_back(0);
+
+  // With the size in the offset index, the reader takes it from there instead of computing it
+  auto constexpr total_bytes = int64_t{num_rows} * string_len;
+  for (auto const unencoded_bytes : {std::optional<int64_t>{}, std::optional{total_bytes}}) {
+    auto const file      = wrap_single_page_parquet(data_body,
+                                               num_rows,
+                                               pq::Type::BYTE_ARRAY,
+                                               pq::Encoding::RLE_DICTIONARY,
+                                               true,
+                                               dict_body,
+                                               1,
+                                               unencoded_bytes);
+    auto const read_opts = delta_fixture_reader_options(file, 0, std::nullopt);
+    EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+
+    // The chunked reader computes string sizes in a separate preprocessing step
+    EXPECT_THROW(
+      {
+        auto reader =
+          cudf::io::chunked_parquet_reader(std::size_t{1} << 30, std::size_t{1} << 30, read_opts);
+        while (reader.has_next()) {
+          std::ignore = reader.read_chunk();
+        }
+      },
+      cudf::logic_error);
+  }
+}
+
 template <typename T>
 struct ParquetReaderDecimalWidthTest : public ParquetReaderTest {
   static constexpr auto scale = numeric::scale_type{-2};
@@ -8608,4 +8704,44 @@ TEST_F(ParquetReaderTest, RequiredStringLeafWithNullableAncestorUnderList)
 
   // Compare
   CUDF_TEST_EXPECT_TABLES_EQUAL(table_view{{expected->view()}}, result.tbl->view());
+}
+
+TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
+{
+  // Second-resolution durations are only read back as such when the arrow schema is applied
+  auto const durations =
+    cudf::test::fixed_width_column_wrapper<cudf::duration_s, int64_t>{{1, 2, 3}};
+  auto const input = table_view{{durations}};
+
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+      .write_arrow_schema(true)
+      .build());
+  auto footer = cudf::io::read_parquet_footers(cudf::io::make_datasources(
+    cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}}))[0];
+  auto const kv =
+    std::ranges::find(footer.key_value_metadata, "ARROW:schema", &cudf::io::parquet::KeyValue::key);
+  ASSERT_NE(kv, footer.key_value_metadata.end());
+
+  // Arrow Go appends an IPC end-of-stream marker to the serialized schema
+  kv->value = cudf::io::detail::base64_encode(cudf::io::detail::base64_decode(kv->value.value()) +
+                                              std::string("\xFF\xFF\xFF\xFF\0\0\0\0", 8));
+  auto const footer_bytes = cudf::io::parquet::experimental::write_parquet_footer_bytes(footer);
+
+  // Parquet files end with the footer, a 4-byte footer length, and the 4-byte "PAR1" magic
+  uint32_t footer_len = 0;
+  std::memcpy(&footer_len, buffer.data() + buffer.size() - 8, sizeof(footer_len));
+  buffer.resize(buffer.size() - 8 - footer_len);
+  buffer.insert(buffer.end(), footer_bytes.begin(), footer_bytes.end());
+  footer_len            = static_cast<uint32_t>(footer_bytes.size());
+  auto const* len_bytes = reinterpret_cast<char const*>(&footer_len);
+  buffer.insert(buffer.end(), len_bytes, len_bytes + sizeof(footer_len));
+  buffer.insert(buffer.end(), {'P', 'A', 'R', '1'});
+
+  auto const result = cudf::io::read_parquet(
+    cudf::io::parquet_reader_options::builder(
+      cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+      .build());
+  EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::DURATION_SECONDS);
 }

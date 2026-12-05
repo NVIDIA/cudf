@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import math
@@ -706,13 +706,6 @@ def py_shift_right_unsigned(x, y):
             "float64",
             plc.binaryop.BinaryOperator.NULL_LOGICAL_OR,
             pa.compute.or_,
-        ),
-        (
-            "int64",
-            "int64",
-            "int64",
-            plc.binaryop.BinaryOperator.GENERIC_BINARY,
-            None,
         ),
         (
             "int64",

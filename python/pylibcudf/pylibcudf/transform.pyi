@@ -45,10 +45,13 @@ def transform(
     inputs: Sequence[Column | UserData],
     udf: TransformUDF,
     output_type: DataType | list[DataType],
-    null_policy: OutputNullability = OutputNullability.PRESERVE,
+    null_policy: OutputNullability | Sequence[OutputNullability] = (
+        OutputNullability.PRESERVE
+    ),
     row_size: int | None = None,
     stream: CudaStreamLike | None = None,
     mr: DeviceMemoryResource | None = None,
+    string_offsets: Sequence[Column | None] | None = None,
 ) -> Table: ...
 def encode(
     input: Table,

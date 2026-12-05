@@ -213,6 +213,157 @@ public final class Table implements AutoCloseable {
   }
 
   /**
+   * Transform this table's columns into one or more output columns using a device UDF.
+   * Equivalent to {@link #transform(TransformUDF, BaseDeviceMemoryBuffer, TransformOutput...)}
+   * with no user data.
+   * @param udf named device function and compiled fragments
+   * @param outputs output specifications in UDF argument order
+   * @return a new table owned by the caller
+   */
+  public Table transform(TransformUDF udf, TransformOutput... outputs) {
+    return transform(udf, (BaseDeviceMemoryBuffer) null, outputs);
+  }
+
+  /**
+   * Transform this table's columns, optionally passing user data. See
+   * {@link #transform(TransformUDF, ColumnView[], BaseDeviceMemoryBuffer, TransformOutput...)}
+   * for the UDF contract. A zero-column table supplies its explicit row count to the UDF.
+   * @param udf named device function and compiled fragments
+   * @param userData optional device buffer, borrowed until the call returns
+   * @param outputs output specifications in UDF argument order
+   * @return a new table owned by the caller
+   * @throws IllegalStateException if this table is closed
+   */
+  public Table transform(TransformUDF udf, BaseDeviceMemoryBuffer userData,
+      TransformOutput... outputs) {
+    if (nativeHandle == 0) {
+      throw new IllegalStateException("Table is closed");
+    }
+    return transform(udf, rows, columns, userData, outputs);
+  }
+
+  /**
+   * Transform borrowed column views without copying them into a table. Equivalent to
+   * {@link #transform(TransformUDF, ColumnView[], BaseDeviceMemoryBuffer, TransformOutput...)}
+   * with no user data.
+   * @param udf named device function and compiled fragments
+   * @param inputs non-empty input columns, all with the same row count
+   * @param outputs output specifications in UDF argument order
+   * @return a new table owned by the caller
+   */
+  public static Table transform(TransformUDF udf, ColumnView[] inputs, TransformOutput... outputs) {
+    return transform(udf, inputs, null, outputs);
+  }
+
+  /**
+   * Apply a device UDF to multiple borrowed input columns, producing one or more output columns.
+   * Inputs may be non-owning views such as slices and bit casts. They, and any backing column
+   * vectors, must stay open until the call returns. Inputs are not copied or retained.
+   * <p>
+   * The function returns a signed 32-bit {@code cudf::errc} status. Arguments are the logical row
+   * index when {@link TransformUDF#isIndexed()} is true, then all output pointers, then the
+   * {@code void*} user-data input when supplied, then input values in array order. Null-aware
+   * functions use {@code cuda::std::optional<T>} for column inputs and outputs; user data is never
+   * optional-wrapped. A non-null-aware UDF is skipped for rows containing a null input. Output
+   * pointers must be assigned on every executed path, including when reporting an error.
+   * <p>
+   * Each output has its own type, null-mask policy, and optional string offsets. Decimal outputs
+   * must have the scale specified by their {@link DType}. String outputs without offsets return
+   * device string views; with offsets the UDF fills mutable string views into the result. See
+   * {@link TransformOutput} for offset requirements. UDF status reports evaluation failures;
+   * applications can also return an ordinary output column containing per-row error information.
+   * <p>
+   * User data can hold lookup tables, parameters, or string scratch storage. Its size is not passed
+   * to the UDF. String-view characters are copied on the default stream, so buffers freed on that
+   * stream may be closed when this method returns. Buffers freed on another stream must remain
+   * valid until the default stream completes the queued work.
+   * @param udf named device function and compiled fragments
+   * @param inputs non-empty input columns, all with the same row count
+   * @param userData optional device buffer; an empty buffer is still passed when non-null
+   * @param outputs non-empty output specifications in UDF argument order
+   * @return a new table owned by the caller
+   * @throws NullPointerException if the UDF, an array, or an array element is null
+   * @throws IllegalArgumentException if arrays are empty, row counts differ, or offsets have
+   *                                  the wrong number of rows
+   * @throws IllegalStateException if an input or offsets view is closed
+   * @throws CudfException if compilation or UDF evaluation fails
+   */
+  public static Table transform(TransformUDF udf, ColumnView[] inputs,
+      BaseDeviceMemoryBuffer userData, TransformOutput... outputs) {
+    Objects.requireNonNull(inputs, "inputs");
+    if (inputs.length == 0) {
+      throw new IllegalArgumentException("At least one input column is required");
+    }
+    long rowCount = Objects.requireNonNull(inputs[0], "input 0").getRowCount();
+    return transform(udf, rowCount, inputs, userData, outputs);
+  }
+
+  private static Table transform(TransformUDF udf, long rowCount, ColumnView[] inputs,
+      BaseDeviceMemoryBuffer userData, TransformOutput[] outputs) {
+    Objects.requireNonNull(udf, "udf");
+    Objects.requireNonNull(outputs, "outputs");
+    if (outputs.length == 0) {
+      throw new IllegalArgumentException("At least one output is required");
+    }
+    long[] inputViews = new long[inputs.length];
+    for (int i = 0; i < inputs.length; ++i) {
+      ColumnView input = Objects.requireNonNull(inputs[i], "input " + i);
+      inputViews[i] = input.getNativeView();
+      if (inputViews[i] == 0) {
+        throw new IllegalStateException("Input " + i + " is closed");
+      }
+      if (input.getRowCount() != rowCount) {
+        throw new IllegalArgumentException("All input columns must have " + rowCount + " rows");
+      }
+    }
+    int[] outputTypes = new int[outputs.length];
+    int[] outputScales = new int[outputs.length];
+    int[] nullabilities = new int[outputs.length];
+    long[] offsetsViews = new long[outputs.length];
+    for (int i = 0; i < outputs.length; ++i) {
+      TransformOutput output = Objects.requireNonNull(outputs[i], "output " + i);
+      outputTypes[i] = output.getType().getTypeId().getNativeId();
+      outputScales[i] = output.getType().getScale();
+      nullabilities[i] = output.getNullability().nativeId;
+      ColumnView offsets = output.getStringOffsets();
+      if (offsets != null) {
+        offsetsViews[i] = offsets.getNativeView();
+        if (offsetsViews[i] == 0) {
+          throw new IllegalStateException("String offsets " + i + " are closed");
+        }
+        if (offsets.getRowCount() != rowCount + 1) {
+          throw new IllegalArgumentException("string offsets must have " + (rowCount + 1)
+              + " rows, got " + offsets.getRowCount());
+        }
+      }
+    }
+    LtoFragment[] fragments = udf.getFragments();
+    byte[][] modules = new byte[fragments.length][];
+    int[] binaryTypes = new int[fragments.length];
+    for (int i = 0; i < fragments.length; ++i) {
+      modules[i] = fragments[i].getData();
+      binaryTypes[i] = fragments[i].getBinaryType().getNativeId();
+    }
+    try {
+      return fromRowCountAndColumns(transformNative(inputViews, rowCount, udf.getSymbol(),
+          modules, binaryTypes, udf.isNullAware(), udf.isIndexed(), outputTypes, outputScales,
+          nullabilities, userData != null, userData == null ? 0 : userData.getAddress(), offsetsViews));
+    } finally {
+      // Java 8 reachability fences keep the borrowed views and buffers live through JNI.
+      for (Object ref : new Object[]{inputs, outputs, userData}) {
+        if (ref != null) {
+          synchronized (ref) { }
+        }
+      }
+    }
+  }
+
+  private static native long[] transformNative(long[] inputViews, long rowCount, String symbol,
+      byte[][] modules, int[] binaryTypes, boolean nullAware, boolean indexed,
+      int[] outputTypes, int[] outputScales, int[] nullabilities, boolean hasUserData,
+      long userDataAddress, long[] stringOffsetsViews);
+
+  /**
    * This method is internal and exposed purely for testing purpopses
    */
   static Table removeNullMasksIfNeeded(Table table) {

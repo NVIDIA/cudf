@@ -45,7 +45,9 @@
 #include <cudf/sorting.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/udf.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
@@ -57,6 +59,7 @@
 #include <arrow/ipc/api.h>
 
 #include <algorithm>
+#include <limits>
 #include <span>
 
 namespace cudf {
@@ -1141,6 +1144,103 @@ using cudf::jni::ptr_as_jlong;
 using cudf::jni::release_as_jlong;
 
 extern "C" {
+
+JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_transformNative(JNIEnv* env,
+                                                                       jclass,
+                                                                       jlongArray j_input_views,
+                                                                       jlong j_row_count,
+                                                                       jstring j_symbol,
+                                                                       jobjectArray j_modules,
+                                                                       jintArray j_binary_types,
+                                                                       jboolean j_null_aware,
+                                                                       jboolean j_indexed,
+                                                                       jintArray j_output_types,
+                                                                       jintArray j_output_scales,
+                                                                       jintArray j_nullabilities,
+                                                                       jboolean j_has_user_data,
+                                                                       jlong j_user_data,
+                                                                       jlongArray j_offsets_views)
+{
+  JNI_NULL_CHECK(env, j_input_views, "Transform inputs are null", nullptr);
+  JNI_NULL_CHECK(env, j_symbol, "UDF symbol is null", nullptr);
+  JNI_NULL_CHECK(env, j_modules, "UDF modules are null", nullptr);
+  JNI_NULL_CHECK(env, j_binary_types, "UDF binary types are null", nullptr);
+  JNI_NULL_CHECK(env, j_output_types, "Transform output types are null", nullptr);
+  JNI_NULL_CHECK(env, j_output_scales, "Transform output scales are null", nullptr);
+  JNI_NULL_CHECK(env, j_nullabilities, "Transform nullabilities are null", nullptr);
+  JNI_NULL_CHECK(env, j_offsets_views, "Transform offsets are null", nullptr);
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    CUDF_EXPECTS(j_row_count >= 0 && j_row_count <= std::numeric_limits<cudf::size_type>::max(),
+                 "Transform row count is out of range",
+                 std::invalid_argument);
+    cudf::jni::native_jstring symbol(env, j_symbol);
+    std::string const udf_symbol = symbol;
+    cudf::jni::native_jobjectArray<jbyteArray> n_modules(env, j_modules);
+    cudf::jni::native_jintArray binary_types(env, j_binary_types);
+    CUDF_EXPECTS(n_modules.size() > 0 && n_modules.size() == binary_types.size(),
+                 "A UDF requires a binary type for each compiled module",
+                 std::invalid_argument);
+    std::vector<std::vector<uint8_t>> modules;
+    std::vector<cudf::lto_fragment> fragments;
+    modules.reserve(n_modules.size());
+    fragments.reserve(n_modules.size());
+    for (int i = 0; i < n_modules.size(); ++i) {
+      auto const module_array = n_modules[i];
+      {
+        cudf::jni::native_jbyteArray module(env, module_array);
+        modules.push_back(module.to_vector<uint8_t>());
+      }
+      env->DeleteLocalRef(module_array);
+      fragments.push_back({static_cast<cudf::lto_binary_type>(binary_types[i]), modules.back()});
+    }
+
+    cudf::jni::native_jlongArray input_views(env, j_input_views);
+    std::vector<cudf::transform_input> inputs;
+    // Preserve the presence of an empty user-data buffer even if its device address is null.
+    if (j_has_user_data) {
+      inputs.emplace_back(cudf::user_data{reinterpret_cast<void*>(j_user_data)});
+    }
+    for (int i = 0; i < input_views.size(); ++i) {
+      inputs.emplace_back(*reinterpret_cast<cudf::column_view const*>(input_views[i]));
+    }
+
+    cudf::jni::native_jintArray output_types(env, j_output_types);
+    cudf::jni::native_jintArray output_scales(env, j_output_scales);
+    cudf::jni::native_jintArray nullabilities(env, j_nullabilities);
+    cudf::jni::native_jlongArray offsets_views(env, j_offsets_views);
+    CUDF_EXPECTS(output_types.size() > 0 && output_types.size() == output_scales.size() &&
+                   output_types.size() == nullabilities.size() &&
+                   output_types.size() == offsets_views.size(),
+                 "Each transform output requires a type, scale, nullability, and offsets entry",
+                 std::invalid_argument);
+    std::vector<cudf::transform_output> outputs;
+    std::vector<std::unique_ptr<cudf::column>> string_offsets(output_types.size());
+    for (int i = 0; i < output_types.size(); ++i) {
+      outputs.push_back({cudf::jni::make_data_type(output_types[i], output_scales[i]),
+                         static_cast<cudf::output_nullability>(nullabilities[i])});
+      if (offsets_views[i] != 0) {
+        auto const& offsets = *reinterpret_cast<cudf::column_view const*>(offsets_views[i]);
+        // The result owns a copy of the offsets, without any all-valid input mask.
+        string_offsets[i] = std::make_unique<cudf::column>(cudf::column_view{
+          offsets.type(), offsets.size(), offsets.head(), nullptr, 0, offsets.offset()});
+      }
+    }
+    return convert_table_with_row_count_for_return(
+      env,
+      cudf::transform(
+        cudf::transform_udf{udf_symbol,
+                            fragments,
+                            j_null_aware ? cudf::null_aware::YES : cudf::null_aware::NO,
+                            static_cast<bool>(j_indexed)},
+        inputs,
+        outputs,
+        std::move(string_offsets),
+        static_cast<cudf::size_type>(j_row_count)));
+  }
+  JNI_CATCH(env, nullptr);
+}
 
 // This is a method purely added for testing remove_validity_if_needed method
 JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_removeNullMasksIfNeeded(JNIEnv* env,

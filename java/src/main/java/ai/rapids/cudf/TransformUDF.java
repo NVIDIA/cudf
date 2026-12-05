@@ -10,7 +10,8 @@ import java.util.Objects;
 /**
  * An explicitly named transform function and the fragments defining it.
  *
- * The referenced function must conform to the CUDF ABI.
+ * The referenced function must conform to the CUDF ABI described by
+ * {@link Table#transform(TransformUDF, ColumnView[], BaseDeviceMemoryBuffer, TransformOutput...)}.
  */
 public final class TransformUDF {
   private final String symbol;

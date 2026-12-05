@@ -10,9 +10,7 @@ include_guard(GLOBAL)
 # This macro is used to create object libraries for JIT compilation fragments, and embed them as
 # fatbins in the final library. It compiles the specified source file with the appropriate flags to
 # generate a fatbin containing the specified kernel instance, and then embeds that fatbin in the
-# final library with metadata that allows it to be looked up at runtime. The `PTX` option stores
-# virtual-architecture PTX in the fatbin instead of device LTO IR. `LINK_LIBRARIES` can supply
-# dependencies for standalone consumers instead of libcudf's internal dependencies.
+# final library with metadata that allows it to be looked up at runtime.
 macro(add_fragment)
   set(TARGET ${ARGV0})
   set(OPTIONS PTX)

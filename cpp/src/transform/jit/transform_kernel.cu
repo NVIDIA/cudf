@@ -12,14 +12,10 @@
 #include <jit/type_list.cuh>
 #include <transform/jit/transform_kernel.cuh>
 
-#pragma nv_hdrstop  // The above headers are used by the kernel below and need to be included before
-                    // this pragma. Each kernel instance will have a different `kernel_instance.cuh`
-                    // thus we need to have this pragma before including it to avoid type mismatches
-                    // in the PCH cache.
+// Keep kernel_instance.cuh outside the PCH because its definitions vary per kernel instance.
+#pragma nv_hdrstop
 
-// clang-format off
 #include <cudf/detail/kernel_instance.cuh>
-// clang-format on
 
 namespace cudf {
 
@@ -27,10 +23,7 @@ extern "C" {
 
 using transform_udf_type = CUDF_TRANSFORM_UDF_TYPE;
 
-/// @brief The user-defined function entry point for the kernel.
-/// It is a C-ABI function that will be used as a stable identifier for the UDF.
-/// This allows re-using the same kernel across different UDFs with different names without
-/// recompiling the kernel.
+/// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI mangling.
 __device__ transform_udf_type cudf_transform_udf;
 
 /// @brief The entry point for the kernel.

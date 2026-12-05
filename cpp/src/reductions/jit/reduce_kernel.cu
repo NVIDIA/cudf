@@ -23,31 +23,31 @@ extern "C" {
 
 using reduce_init_udf_type = CUDF_REDUCE_INIT_UDF_TYPE;
 
-__device__ reduce_init_udf_type cudf_reduce_init;
+__device__ reduce_init_udf_type __cudf_reduce_init;
 
 using reduce_filter_udf_type = CUDF_REDUCE_FILTER_UDF_TYPE;
 
-__device__ reduce_filter_udf_type cudf_reduce_filter;
+__device__ reduce_filter_udf_type __cudf_reduce_filter;
 
 using reduce_update_udf_type = CUDF_REDUCE_UPDATE_UDF_TYPE;
 
-__device__ reduce_update_udf_type cudf_reduce_update;
+__device__ reduce_update_udf_type __cudf_reduce_update;
 
 using reduce_merge_udf_type = CUDF_REDUCE_MERGE_UDF_TYPE;
 
-__device__ reduce_merge_udf_type cudf_reduce_merge;
+__device__ reduce_merge_udf_type __cudf_reduce_merge;
 
 using reduce_finalize_udf_type = CUDF_REDUCE_FINALIZE_UDF_TYPE;
 
-__device__ reduce_finalize_udf_type cudf_reduce_finalize;
+__device__ reduce_finalize_udf_type __cudf_reduce_finalize;
 
-__device__ errc cudf_all_true(bool* selected)
+__device__ errc __cudf_all_true(bool* selected)
 {
   *selected = true;
   return errc::SUCCESS;
 }
 
-__device__ errc cudf_all_true_indexed(size_type, bool* selected) { return cudf_all_true(selected); }
+__device__ errc __cudf_all_true_indexed(size_type, bool* selected) { return __cudf_all_true(selected); }
 
 static_assert(sizeof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_SIZE &&
                 alignof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_ALIGNMENT,
@@ -75,23 +75,23 @@ __global__ void cudf_kernel_entry(jit::reduce::phase phase,
     static_cast<CUDF_REDUCE_STATE*>(scratch),
     error,
     finalize_inline,
-    cudf_reduce_init,
+    __cudf_reduce_init,
     [](size_type row, auto... args) {
 #if CUDF_REDUCE_FILTER_INDEXED
-      return cudf_reduce_filter(row, args...);
+      return __cudf_reduce_filter(row, args...);
 #else
-      return cudf_reduce_filter(args...);
+      return __cudf_reduce_filter(args...);
 #endif
     },
     [](size_type row, auto... args) {
 #if CUDF_REDUCE_UPDATE_INDEXED
-      return cudf_reduce_update(row, args...);
+      return __cudf_reduce_update(row, args...);
 #else
-      return cudf_reduce_update(args...);
+      return __cudf_reduce_update(args...);
 #endif
     },
-    cudf_reduce_merge,
-    cudf_reduce_finalize);
+    __cudf_reduce_merge,
+    __cudf_reduce_finalize);
 }
 }
 

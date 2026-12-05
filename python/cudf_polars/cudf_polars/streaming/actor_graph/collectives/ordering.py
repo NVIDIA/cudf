@@ -43,6 +43,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     concat_batch,
     empty_table_chunk,
     recv_metadata,
+    search_bound_positions,
     send_metadata,
     shutdown_channels_on_error,
 )
@@ -591,8 +592,8 @@ def _boundary_search_positions(
     """
     Search output boundary positions for projected input boundary rows.
 
-    Boundary tables must be valid on ``stream``. The returned host lists are
-    materialized from device data on ``stream``.
+    Boundary tables must be valid on ``stream``. The search completes before
+    the returned host lists are read.
     """
     if input_boundary_table.num_rows() == 0:
         return [], []
@@ -601,27 +602,9 @@ def _boundary_search_positions(
     orders = [key.order for key in output_ordering.keys]
     null_orders = [key.null_order for key in output_ordering.keys]
     # Keep both sides of equal-boundary runs for prefix/non-strict cases.
-    lower_col = plc.search.lower_bound(
-        output_boundary_table,
-        input_prefix_boundaries,
-        orders,
-        null_orders,
-        stream=stream,
+    return search_bound_positions(
+        output_boundary_table, input_prefix_boundaries, orders, null_orders, stream
     )
-    upper_col = plc.search.upper_bound(
-        output_boundary_table,
-        input_prefix_boundaries,
-        orders,
-        null_orders,
-        stream=stream,
-    )
-    positions = DataFrame.from_table(
-        plc.Table([lower_col, upper_col]),
-        ["lower", "upper"],
-        [_PID_DTYPE, _PID_DTYPE],
-        stream,
-    ).to_polars()
-    return positions["lower"].to_list(), positions["upper"].to_list()
 
 
 def _source_output_range(

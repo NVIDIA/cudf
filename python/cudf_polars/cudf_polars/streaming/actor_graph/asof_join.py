@@ -4,8 +4,9 @@
 
 from __future__ import annotations
 
+import sys
 import warnings
-from contextlib import aclosing
+from contextlib import aclosing, suppress
 from typing import TYPE_CHECKING, Any, Literal
 
 import polars as pl
@@ -19,6 +20,10 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import IR, AsofJoin
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.streaming.actor_graph.asof_sparse import (
+    SparseAsofInput,
+    _non_null_right_chunk,
+)
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
@@ -66,6 +71,14 @@ async def _iter_channel_chunks(
     """Yield chunks from a channel until it drains."""
     while (msg := await channel.recv(context)) is not None:
         yield TableChunk.from_message(msg, br=context.br())
+
+
+async def _iter_numbered_chunks(
+    context: Context, channel: Channel[TableChunk]
+) -> AsyncGenerator[tuple[int, TableChunk], None]:
+    """Yield sequence numbers and chunks from an input channel."""
+    while (msg := await channel.recv(context)) is not None:
+        yield msg.sequence_number, TableChunk.from_message(msg, br=context.br())
 
 
 async def _iter_buffered_chunks(
@@ -278,6 +291,8 @@ class _AsofCursor:
         left: ChannelMetadata,
         right: ChannelMetadata,
         right_scope: RowOrderingScope,
+        *,
+        left_scope: RowOrderingScope = RowOrderingScope.RANK_LOCAL,
     ) -> bool:
         """Check for libcudf-compatible ``(by..., on)`` ordering."""
         left_keys = (
@@ -294,7 +309,7 @@ class _AsofCursor:
         return is_row_ordered_by(
             left.partitioning,
             tuple(OrderKey(index, order, null_order) for index in left_keys),
-            scope=RowOrderingScope.RANK_LOCAL,
+            scope=left_scope,
         ) and is_row_ordered_by(
             right.partitioning,
             tuple(OrderKey(index, order, null_order) for index in right_keys),
@@ -369,33 +384,6 @@ class _AsofCursor:
             already_sorted=not ir.right_by or self.mode == "key",
         )
 
-    async def _non_null_right_chunk(
-        self, chunk: TableChunk
-    ) -> AvailableTableChunk | None:
-        """Make one right chunk available and discard rows with null time."""
-        chunk, _ = await make_table_chunks_available_or_wait(
-            self.context, chunk, reserve_extra=0, net_memory_delta=0
-        )
-        if not chunk.shape[0]:
-            return None
-        if not chunk.table_view().columns()[self.right_index].null_count():
-            return chunk
-        non_null = await run_with_reservation(
-            self.context,
-            self.ir_context,
-            chunk.data_alloc_size(),
-            plc.stream_compaction.drop_nulls,
-            chunk.table_view(),
-            [self.right_index],
-            1,
-            stream=chunk.stream,
-        )
-        if non_null.num_rows() == 0:
-            return None
-        return TableChunk.from_pylibcudf_table(
-            non_null, chunk.stream, exclusive_view=True, br=self.context.br()
-        )
-
     async def _last_right_rows(self, current: DataFrame) -> DataFrame:
         """Retain the latest right row per group, or the final row."""
         if self.ir.right_by and self.mode != "key":
@@ -440,7 +428,9 @@ class _AsofCursor:
             if chunk is None:
                 self.at_eof = True
                 return
-            right_chunk = await self._non_null_right_chunk(chunk)
+            right_chunk = await _non_null_right_chunk(
+                self.context, self.ir_context, chunk, self.right_index
+            )
             if right_chunk is None:
                 continue
             keys = self._keys(right_chunk.table_view(), self.right_indices)
@@ -779,12 +769,13 @@ async def asof_join_actor(
 
     Notes
     -----
-    The current backward path broadcasts right chunks to every rank. Each
-    rank probes its left chunks in time-major or key-major order when metadata
-    proves either layout. Other grouped layouts prepare the full right table
-    once before probing left chunks and must fit within the cuDF row limit.
-    Left ownership is preserved in all cases. With sortedness checking disabled,
-    the cursor trusts input order.
+    For nonduplicated inputs with compatible global row ordering, a sparse
+    exchange sends each rank the right rows and predecessor state it needs.
+    Otherwise, right chunks are broadcast. Each rank probes in time-major
+    or key-major order when metadata proves either layout. Other grouped
+    layouts prepare the full right table once and must fit within the cuDF row
+    limit. Left ownership is preserved in all cases. With sortedness checking
+    disabled, the cursor trusts input order.
     """
     async with shutdown_on_error(
         context,
@@ -813,22 +804,46 @@ async def asof_join_actor(
         mode, left_order_promised, right_order_promised = _AsofCursor.select_order(
             ir, left_metadata, right_metadata, comm.nranks
         )
+        global_left_time = _AsofCursor.has_time_order(
+            left_metadata,
+            names_to_indices((ir.left_on.name,), ir.children[0].schema)[0],
+            RowOrderingScope.GLOBAL,
+        )
+        sparse_order = (mode == "time" and global_left_time) or (
+            mode == "key"
+            and _AsofCursor.has_key_major_order(
+                ir,
+                left_metadata,
+                right_metadata,
+                RowOrderingScope.GLOBAL,
+                left_scope=RowOrderingScope.GLOBAL,
+            )
+        )
+        sparse_right = (
+            has_payload
+            and comm.nranks > 1
+            and not left_metadata.duplicated
+            and not right_metadata.duplicated
+            and right_order_promised
+            and sparse_order
+        )
         check_global_left_order = (
             check_sortedness
             and not ir.right_by
             and comm.nranks > 1
             and not left_metadata.duplicated
-            and not _AsofCursor.has_time_order(
-                left_metadata,
-                names_to_indices((ir.left_on.name,), ir.children[0].schema)[0],
-                RowOrderingScope.GLOBAL,
-            )
+            and not global_left_time
         )
         if tracer is not None:
-            tracer.decision = "passthrough" if skip_probe else f"asof_{mode}"
+            tracer.decision = (
+                "passthrough"
+                if skip_probe
+                else f"asof_{mode}{'_sparse' if sparse_right else ''}"
+            )
             if left_metadata.duplicated:
                 tracer.set_duplicated()
         right_store: ChunkStore | None = None
+        sparse_input: SparseAsofInput | None = None
         cursor: _AsofCursor | None = None
         try:
             if skip_probe:
@@ -836,9 +851,23 @@ async def asof_join_actor(
                     pass
             elif right_metadata.duplicated or comm.nranks == 1:
                 right_source = _iter_channel_chunks(context, ch_right)
+            elif sparse_right:
+                assert mode != "prepared"
+                sparse_input = SparseAsofInput(
+                    context,
+                    comm,
+                    ir,
+                    ir_context,
+                    ch_left,
+                    ch_right,
+                    right_gather_id,
+                    mode=mode,
+                )
+                await sparse_input.prepare()
+                right_source = sparse_input.right_chunks()
             else:
-                # TODO: For large right inputs, use sparse exchange to send each rank
-                # its needed right rows and predecessor state instead of broadcasting.
+                # TODO: Bound the broadcast fallback when compatible global
+                # ordering is unavailable.
                 right_store = await _gather_right(
                     context, comm, ch_right, collective_id=right_gather_id
                 )
@@ -865,6 +894,11 @@ async def asof_join_actor(
                         tracer=tracer,
                     )
             else:
+                left_source = (
+                    sparse_input.left_chunks()
+                    if sparse_input is not None
+                    else _iter_numbered_chunks(context, ch_left)
+                )
                 cursor = _AsofCursor(
                     context,
                     ir_context,
@@ -875,27 +909,26 @@ async def asof_join_actor(
                     right_order_promised=right_order_promised,
                     check_global_left_order=check_global_left_order,
                 )
-                async with aclosing(right_source):
+                async with aclosing(left_source), aclosing(right_source):
                     if mode == "prepared" and has_payload:
                         await cursor.prepare_grouped_right()
-                    while (msg := await ch_left.recv(context)) is not None:
-                        chunk = TableChunk.from_message(msg, br=context.br())
-                        chunk, _ = await make_table_chunks_available_or_wait(
+                    async for sequence_number, chunk in left_source:
+                        available_chunk, _ = await make_table_chunks_available_or_wait(
                             context, chunk, reserve_extra=0, net_memory_delta=0
                         )
                         if has_payload:
-                            result = await cursor.probe(chunk)
+                            result = await cursor.probe(available_chunk)
                         else:
-                            await cursor.observe_left(chunk)
-                            result = chunk
+                            await cursor.observe_left(available_chunk)
+                            result = available_chunk
                         await send_chunk(
                             context,
                             ch_out,
                             result,
-                            msg.sequence_number,
+                            sequence_number,
                             tracer=tracer,
                         )
-                        del chunk, result
+                        del chunk, available_chunk, result
                     # A later disorder cannot change a completed match, but must fail
                     # the query rather than silently return a potentially wrong result.
                     await cursor.validate_remaining_right()
@@ -908,6 +941,12 @@ async def asof_join_actor(
             finally:
                 if right_store is not None:
                     right_store.clear()
+                if sparse_input is not None:
+                    if sys.exception() is None:
+                        await sparse_input.aclose()
+                    else:
+                        with suppress(BaseException):
+                            await sparse_input.aclose()
 
 
 @generate_ir_sub_network.register(AsofJoin)

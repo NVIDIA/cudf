@@ -14,14 +14,19 @@ from typing import TYPE_CHECKING
 
 import pytest
 
-from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
+from cudf_polars.streaming.benchmarks.pdsds import (
+    PDSDSDuckDBQueries,
+    PDSDSPolarsQueries,
+)
 from cudf_polars.streaming.benchmarks.utils import (
+    PDSDS_TABLE_NAMES,
     FailedRecord,
     RunConfig,
     check_input_data_type,
     run_polars_query,
 )
 from cudf_polars.testing.engine_utils import warns_on_spmd
+from tests.streaming.conftest import run_tpc_sql_query
 
 if TYPE_CHECKING:
     from pytest_subtests import SubTests
@@ -49,6 +54,39 @@ EXPECTED_WARNINGS: dict[int, str] = {
 # require it.
 OPTIONAL_WARNINGS: dict[int, str] = {
     24: CONDITIONAL_JOIN_NOT_SUPPORTED,
+}
+
+DECIMAL_DIVISOR = "`decimal_div` with an integer divisor, #25396"
+DECIMAL_SCALE = (
+    "Comparing Decimals whose common scale does not fit in 38 digits, #25709"
+)
+INT_RANGE = "RangeFunction.IntRange is not supported, #25397"
+GROUPED_WINDOW = (
+    "GroupedWindow with non-Col partition-by keys is not supported for "
+    "multiple partitions, #25641"
+)
+
+# The DuckDB-dialect SQL queries, run with Polars SQL, that do not yet run on the GPU, with the reason. The
+# tests are strict: fixing one fails its test until the entry is removed.
+EXPECTED_SQL_FAILURES: dict[int, str] = {
+    4: DECIMAL_DIVISOR,
+    23: f"{DECIMAL_SCALE}; broadcasting aggregated expressions in groupby, #20565",
+    34: (
+        "The ORDER BY mixes ASC (NULLS LAST) and DESC (NULLS FIRST), and the "
+        "sortedness check takes one NULL placement for all columns, #25706"
+    ),
+    36: GROUPED_WINDOW,
+    45: "ListFunction.Contains and ListFunction.Length are not supported, #25398",
+    47: INT_RANGE,
+    51: "fill_null over(...) of a non-pointwise expression other than cum_sum, #25711",
+    54: DECIMAL_DIVISOR,
+    57: INT_RANGE,
+    58: f"{DECIMAL_DIVISOR}; {DECIMAL_SCALE}",
+    66: DECIMAL_DIVISOR,
+    70: GROUPED_WINDOW,
+    72: "dt.offset_by on a Date in a join predicate (SQL `d + INTERVAL`), #25710",
+    78: DECIMAL_DIVISOR,
+    86: GROUPED_WINDOW,
 }
 
 
@@ -181,3 +219,31 @@ def test_tpcds_query(
                     and record.validation_result.status == "Failed"
                 ):
                     pytest.fail(record.validation_result.message or "Validation failed")
+
+
+def test_tpcds_sql_query(
+    request: pytest.FixtureRequest,
+    q_id: int,
+    tpcds_run_config: RunConfig,
+    tpcds_numeric_type: str,
+    tpcds_date_type: str,
+    tpc_spmd_engine: SPMDEngine,
+    tpc_run_options: RunOptions,
+    tpc_sql_validation_method: ValidationMethod,
+) -> None:
+    reason = EXPECTED_SQL_FAILURES.get(q_id)
+    if reason is not None:
+        request.applymarker(pytest.mark.xfail(reason=reason))
+
+    run_tpc_sql_query(
+        tpc_spmd_engine,
+        tpc_run_options,
+        tpc_sql_validation_method,
+        PDSDSPolarsQueries,
+        PDSDSDuckDBQueries,
+        PDSDS_TABLE_NAMES,
+        q_id,
+        tpcds_run_config,
+        tpcds_numeric_type,
+        tpcds_date_type,
+    )

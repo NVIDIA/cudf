@@ -12,6 +12,9 @@
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/string_view.cuh>
 
+#include <cuda/std/algorithm>
+#include <cuda/std/iterator>
+#include <cuda/std/limits>
 #include <cuda/std/utility>
 #include <cuda/stream>
 #include <thrust/execution_policy.h>
@@ -45,11 +48,14 @@ struct backrefs_fn {
       if (!d_chars) { d_sizes[idx] = 0; }
       return;
     }
+    auto out_ptr = d_chars ? (d_chars + d_offsets[idx]) : nullptr;
+    // nothing to write for an empty output row (which includes an oversized row)
+    if (out_ptr && d_offsets[idx + 1] == d_offsets[idx]) { return; }
+
     auto const d_str  = d_strings.element<string_view>(idx);
     auto const in_ptr = d_str.data();
     auto const nchars = d_str.length();      // number of characters in input string
     auto nbytes       = d_str.size_bytes();  // number of bytes for the output string
-    auto out_ptr      = d_chars ? (d_chars + d_offsets[idx]) : nullptr;
     auto itr          = d_str.begin();
     auto last_pos     = itr;
 
@@ -60,7 +66,16 @@ struct backrefs_fn {
       if (!match) { break; }
 
       auto const [start_pos, end_pos] = match_positions_to_bytes(*match, d_str, itr);
-      nbytes += d_repl.size_bytes() - (end_pos - start_pos);  // compute the output size
+      auto const match_size           = end_pos - start_pos;
+      // each backref is at most match_size bytes so this bounds the size added by this match
+      auto const max_delta =
+        static_cast<int64_t>(d_repl.size_bytes()) +
+        static_cast<int64_t>(match_size) * (cuda::std::distance(backrefs_begin, backrefs_end) - 1);
+      if (max_delta > cuda::std::numeric_limits<size_type>::max() - nbytes) {
+        nbytes = -1;  // the output row may be too large
+        break;
+      }
+      nbytes += d_repl.size_bytes() - match_size;  // compute the output size
 
       // copy the string data before the matched section
       if (out_ptr) {
@@ -106,7 +121,7 @@ struct backrefs_fn {
                      d_str.size_bytes() - last_pos.byte_offset(),
                      out_ptr);
     } else {
-      d_sizes[idx] = nbytes;
+      d_sizes[idx] = cuda::std::max(nbytes, 0);  // an oversized output row is empty
     }
   }
 };

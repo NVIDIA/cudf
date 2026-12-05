@@ -19,6 +19,7 @@
 
 #include <ranges>
 #include <span>
+#include <string>
 #include <vector>
 
 struct StringsReplaceRegexTest : public cudf::test::BaseFixture {};
@@ -425,6 +426,30 @@ TEST_F(StringsReplaceRegexTest, ReplaceBackrefsRegexErrorTest)
   EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, "\\1"), cudf::logic_error);
   prog = cudf::strings::regex_program::create("(\\w)");
   EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, ""), cudf::logic_error);
+}
+
+TEST_F(StringsReplaceRegexTest, OversizedOutputRow)
+{
+  // replacing each character of row 1 would produce a 4GB output row
+  auto const big = std::string(4096, 'a');
+  auto const input =
+    cudf::test::strings_column_wrapper({"xyz", big.c_str(), "", "zyx"}, {true, true, false, true});
+  auto const view = cudf::strings_column_view(input);
+  // an oversized output row is returned as an empty string
+  auto const expected =
+    cudf::test::strings_column_wrapper({"xyz", "", "", "zyx"}, {true, true, false, true});
+
+  // the character class avoids the literal-replace fast path
+  auto const prog    = cudf::strings::regex_program::create("[a]");
+  auto const repl    = std::string(1 << 20, 'b');
+  auto const results = cudf::strings::replace_re(view, *prog, cudf::string_scalar(repl));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  auto const backref_prog = cudf::strings::regex_program::create("(a)");
+  auto const backref_repl = std::string((1 << 20) - 1, 'b') + "\\1";
+  auto const backref_results =
+    cudf::strings::replace_with_backrefs(view, *backref_prog, backref_repl);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*backref_results, expected);
 }
 
 TEST_F(StringsReplaceRegexTest, MediumReplaceRegex)

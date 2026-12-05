@@ -79,9 +79,11 @@ struct [[nodiscard]] expression {
    * operator index.
    *
    * @param expression_id Identifier to report when this expression fails during JIT execution
+   * @param semantics How NaN values compare; see `set_nan_semantics`
    */
-  explicit expression(std::optional<int32_t> expression_id = std::nullopt)
-    : expression_id_{expression_id}
+  explicit expression(std::optional<int32_t> expression_id = std::nullopt,
+                      nan_semantics semantics              = nan_semantics::DEFAULT)
+    : _nan_semantics{semantics}, expression_id_{expression_id}
   {
   }
 
@@ -136,6 +138,26 @@ struct [[nodiscard]] expression {
                                                cuda::stream_ref stream) const = 0;
 
   /**
+   * @brief Sets how NaN values compare in the floating-point comparisons of the expression tree
+   *
+   * Only the setting of the root expression passed to an API (for example `compute_column`, a
+   * mixed or conditional join, or a Parquet reader filter) is used. It applies to the `EQUAL`,
+   * `NOT_EQUAL`, `LESS`, `GREATER`, `LESS_EQUAL`, `GREATER_EQUAL`, and `NULL_EQUAL` operations
+   * on floating-point operands throughout the tree. The settings of sub-expressions are ignored.
+   *
+   * @param semantics How NaN values compare
+   */
+  void set_nan_semantics(nan_semantics semantics) { _nan_semantics = semantics; }
+
+  /**
+   * @brief Returns how NaN values compare in the floating-point comparisons of the expression tree
+   *
+   * @return The value set with `set_nan_semantics` or the constructor, or `nan_semantics::DEFAULT`
+   * if it was not set
+   */
+  [[nodiscard]] virtual nan_semantics get_nan_semantics() const { return _nan_semantics; }
+
+  /**
    * @brief Returns the caller-provided expression identifier.
    *
    * @return Identifier, or std::nullopt if none was supplied
@@ -146,6 +168,7 @@ struct [[nodiscard]] expression {
   virtual ~expression() {}
 
  private:
+  nan_semantics _nan_semantics{nan_semantics::DEFAULT};  ///< How NaN values compare
   std::optional<int32_t> expression_id_{};
 };
 
@@ -532,10 +555,12 @@ class operation : public expression {
    * @param op Operator
    * @param input Input expression (operand)
    * @param expression_id Caller identifier reported on JIT evaluation failure
+   * @param semantics How NaN values compare; see `expression::set_nan_semantics`
    */
   operation(ast_operator op,
             expression const& input,
-            std::optional<int32_t> expression_id = std::nullopt);
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT);
 
   /**
    * @brief Construct a scale-aware RESCALE operation.
@@ -544,11 +569,13 @@ class operation : public expression {
    * @param input Input fixed-point expression
    * @param target_scale Desired output scale
    * @param expression_id Caller identifier reported on JIT evaluation failure
+   * @param semantics How NaN values compare; see `expression::set_nan_semantics`
    */
   operation(ast_operator op,
             expression const& input,
             numeric::scale_type target_scale,
-            std::optional<int32_t> expression_id = std::nullopt);
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT);
 
   /**
    * @brief Construct a new binary operation object.
@@ -557,33 +584,40 @@ class operation : public expression {
    * @param left Left input expression (left operand)
    * @param right Right input expression (right operand)
    * @param expression_id Caller identifier reported on JIT evaluation failure
+   * @param semantics How NaN values compare; see `expression::set_nan_semantics`
    */
   operation(ast_operator op,
             expression const& left,
             expression const& right,
-            std::optional<int32_t> expression_id = std::nullopt);
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT);
 
   // operation only stores references to expressions, so it does not accept r-value
   // references: the calling code must own the expressions.
   operation(ast_operator op,
             expression&& input,
-            std::optional<int32_t> expression_id = std::nullopt) = delete;
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT) = delete;
   operation(ast_operator op,
             expression&& input,
             numeric::scale_type target_scale,
-            std::optional<int32_t> expression_id = std::nullopt) = delete;
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT) = delete;
   operation(ast_operator op,
             expression&& left,
             expression&& right,
-            std::optional<int32_t> expression_id = std::nullopt) = delete;
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT) = delete;
   operation(ast_operator op,
             expression&& left,
             expression const& right,
-            std::optional<int32_t> expression_id = std::nullopt) = delete;
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT) = delete;
   operation(ast_operator op,
             expression const& left,
             expression&& right,
-            std::optional<int32_t> expression_id = std::nullopt) = delete;
+            std::optional<int32_t> expression_id = std::nullopt,
+            nan_semantics semantics              = nan_semantics::DEFAULT) = delete;
 
   /**
    * @brief Get the operator.
@@ -649,6 +683,18 @@ class predicate : public expression {
    * @param source The source expression from which the predicate value is taken
    */
   predicate(expression const& source) : source_{source} {}
+
+  /**
+   * @brief Returns how NaN values compare, as set on the source expression
+   *
+   * A value set with `set_nan_semantics` on the predicate itself is ignored.
+   *
+   * @return The NaN semantics of the source expression
+   */
+  [[nodiscard]] nan_semantics get_nan_semantics() const override
+  {
+    return source_.get().get_nan_semantics();
+  }
 
   /**
    * @copydoc expression::accept

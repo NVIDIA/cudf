@@ -121,7 +121,7 @@ TEST_F(ReduceUdf, ScalarOnly)
 
 TEST_F(ReduceUdf, WideOptionalState)
 {
-  constexpr int32_t fields      = 32;
+  constexpr int32_t fields      = 48;
   constexpr int64_t sum_weights = fields * (fields + 1) / 2;
   std::vector<cudf::data_type> states(fields, cudf::data_type{type_id::INT64});
   cudf::data_type outputs[]{cudf::data_type{type_id::INT64}};
@@ -287,6 +287,32 @@ TEST_F(ReduceUdf, ErrorHandling)
       FAIL() << "Expected a callback error";
     } catch (cudf::evaluation_error const& error) {
       EXPECT_EQ(error.error_code(), test.expected_error);
+      if (test.callback == &cudf::reduce_udf::filter ||
+          test.callback == &cudf::reduce_udf::update) {
+        EXPECT_EQ(error.row_index(), 0);
+      } else {
+        EXPECT_FALSE(error.row_index().has_value());
+      }
+    }
+  }
+
+  auto udf     = sum_count_avg_udf("nonnegative_sum_update");
+  udf.finalize = "error_finalize";
+  for (int32_t rows : {257, 100'003}) {
+    for (int32_t failing_row : {1, rows - 1}) {
+      SCOPED_TRACE(rows);
+      SCOPED_TRACE(failing_row);
+      values.assign(rows, 1);
+      values[failing_row] = -1;
+      wrapper<int32_t> input(values.begin(), values.end());
+      cudf::reduce_input inputs[]{input};
+      try {
+        cudf::reduce(udf, inputs, state_types, output_types);
+        FAIL() << "Errors from every thread must survive block and grid reductions";
+      } catch (cudf::evaluation_error const& error) {
+        EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+        EXPECT_EQ(error.row_index(), failing_row);
+      }
     }
   }
 }

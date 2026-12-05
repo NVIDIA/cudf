@@ -57,6 +57,7 @@ static_assert(sizeof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_SIZE &&
               "Fatal error: reduction state layout mismatch");
 
 __global__ void cudf_kernel_entry(jit::reduce::phase phase,
+                                  bool finalize_inline,
                                   size_type num_rows,
                                   column_device_view_core const* __restrict__ inputs,
                                   column_device_view_core const* __restrict__ filter_inputs,
@@ -64,11 +65,11 @@ __global__ void cudf_kernel_entry(jit::reduce::phase phase,
                                   void const* __restrict__ partials,
                                   void* __restrict__ results,
                                   void* __restrict__ scratch,
-                                  errc* __restrict__ error,
-                                  bool finalize_inline)
+                                  detail::packed_evaluation_status* __restrict__ status)
 {
   CUDF_KERNEL_INSTANCE(
     phase,
+    finalize_inline,
     num_rows,
     inputs,
     filter_inputs,
@@ -76,8 +77,7 @@ __global__ void cudf_kernel_entry(jit::reduce::phase phase,
     static_cast<CUDF_REDUCE_STATE const*>(partials),
     static_cast<CUDF_REDUCE_STATE*>(results),
     static_cast<CUDF_REDUCE_STATE*>(scratch),
-    error,
-    finalize_inline,
+    status,
     __cudf_reduce_init,
     [](size_type row, auto... args) {
 #if CUDF_REDUCE_FILTER_INDEXED

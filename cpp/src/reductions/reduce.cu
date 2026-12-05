@@ -12,6 +12,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
@@ -31,6 +32,7 @@
 #include <rmm/device_buffer.hpp>
 
 #include <cuda/buffer>
+#include <cuda/std/cstddef>
 #include <cuda/std/optional>
 #include <cuda/std/tuple>
 
@@ -65,6 +67,9 @@ constexpr size_t medium_state_bytes      = 256;
 constexpr size_t max_shuffle_state_bytes = 512;
 
 constexpr int32_t single_block_rows_per_thread = 16;
+
+constexpr auto state_buffer_env =
+  cuda::std::execution::prop{cuda::allocation_alignment, alignof(cuda::std::max_align_t)};
 
 struct reduction_launch_config {
   int32_t block_size = default_block_size;
@@ -233,7 +238,6 @@ struct reflection {
   static detail::layout state_layout(std::span<data_type const> states,
                                      std::span<uint8_t const> is_optional)
   {
-    // An empty tuple is still a member object and occupies storage before the error code.
     auto layout = states.empty() ? detail::layout_of<cuda::std::tuple<>> : detail::layout{};
     for (size_t i = 0; i < states.size(); ++i) {
       auto field_layout = type_dispatcher(jit::physical_type_of(states[i]), [&]<typename T> {
@@ -241,7 +245,7 @@ struct reflection {
       });
       layout            = layout.extend(field_layout);
     }
-    return layout.aligned().extend(detail::layout_of<errc>).aligned();
+    return layout.aligned();
   }
 
   static struct callback callback(std::string_view target,
@@ -291,10 +295,10 @@ struct reflection {
     std::string const filter_outputs[]{"bool*"};
 
     return {
-      .state_types        = state_types,
-      .state_layout       = layout,
-      .block_size         = block_size,
-      .warp_reduce        = warp_reduce,
+      .state_types  = state_types,
+      .state_layout = layout,
+      .block_size   = block_size,
+      .warp_reduce  = warp_reduce,
       .instance =
         rtcx::reflect_template("cudf::jit::reduce_kernel",
                                rtcx::reflect(optional_values),
@@ -458,8 +462,8 @@ struct scope_t {
   cuda::host_buffer<mutable_column_device_view_core> host_outputs;
   cuda::host_buffer<bitmask_type> host_masks;
   cuda::host_buffer<string_view> host_strings;
-  cuda::host_buffer<errc> host_errors;
-  cuda::device_buffer<errc> errors;
+  cuda::host_buffer<detail::packed_evaluation_status> host_errors;
+  cuda::device_buffer<detail::packed_evaluation_status> errors;
   cuda::device_buffer<std::byte> partials;
   cuda::device_buffer<std::byte> result;
   cuda::device_buffer<std::byte> scratch;
@@ -507,9 +511,9 @@ struct scope_t {
         cuda::no_init),
       host_errors(stream, get_pinned_memory_resource(), num_segments, cuda::no_init),
       errors(stream, mr.get_temporary_mr(), num_segments, cuda::no_init),
-      partials(stream, mr.get_temporary_mr()),
-      result(stream, mr.get_temporary_mr()),
-      scratch(stream, mr.get_temporary_mr()),
+      partials(stream, mr.get_temporary_mr(), state_buffer_env),
+      result(stream, mr.get_temporary_mr(), state_buffer_env),
+      scratch(stream, mr.get_temporary_mr(), state_buffer_env),
       filter_offset(inputs.size()),
       stream(stream),
       mr(mr)
@@ -538,7 +542,12 @@ struct scope_t {
       }
     }
 
-    // Staging belongs to this execution, so transfers can remain asynchronous.
+    std::fill_n(host_errors.data(), host_errors.size(), detail::evaluation_status::success);
+    detail::cuda_memcpy_async<detail::packed_evaluation_status>(
+      errors,
+      host_span<detail::packed_evaluation_status const>{
+        host_errors.data(), host_errors.size(), true},
+      stream);
     detail::cuda_memcpy_async<column_device_view_core>(
       input_views,
       host_span<column_device_view_core const>{host_inputs.data(), host_inputs.size(), true},
@@ -574,9 +583,10 @@ struct scope_t {
 
   std::vector<std::unique_ptr<column>> finalize()
   {
-    detail::cuda_memcpy_async<errc>(host_span<errc>{host_errors.data(), host_errors.size(), true},
-                                    device_span<errc const>{errors.data(), errors.size()},
-                                    stream);
+    detail::cuda_memcpy_async<detail::packed_evaluation_status>(
+      host_span<detail::packed_evaluation_status>{host_errors.data(), host_errors.size(), true},
+      device_span<detail::packed_evaluation_status const>{errors.data(), errors.size()},
+      stream);
 
     for (auto col : std::views::iota(size_t{0}, outputs.size())) {
       if (outputs[col].nullable()) {
@@ -596,9 +606,8 @@ struct scope_t {
 
     detail::sync_stream(stream);
 
-    auto error = *std::max_element(host_errors.data(), host_errors.data() + host_errors.size());
-    detail::handle_evaluation_status(
-      detail::evaluation_status::make(error, -1), {}, "Reduction UDF evaluation");
+    auto status = *std::min_element(host_errors.data(), host_errors.data() + host_errors.size());
+    detail::handle_evaluation_status(status, {}, "Reduction UDF evaluation");
 
     std::vector<std::unique_ptr<column>> columns;
 
@@ -647,28 +656,32 @@ void launch_reduce(kernel_ref kernel,
                                     occupancy.min_grid_size);
 
   // Empty inputs still need one block to initialize and finalize the identity state.
-  grid = std::max(1, grid);
+  grid             = std::max(1, grid);
+  auto needs_merge = grid > 1;
 
-  scope.partials =
-    cuda::device_buffer<std::byte>(stream, mr, grid * config.state_bytes, cuda::no_init);
-  scope.result  = cuda::device_buffer<std::byte>(stream, mr, config.state_bytes, cuda::no_init);
+  scope.partials = cuda::device_buffer<std::byte>(
+    stream, mr, grid * config.state_bytes, cuda::no_init, state_buffer_env);
+  scope.result =
+    cuda::device_buffer<std::byte>(stream, mr, config.state_bytes, cuda::no_init, state_buffer_env);
   scope.scratch = cuda::device_buffer<std::byte>(
     stream,
     mr,
     config.warp_reduce ? 0 : config.state_bytes * grid * config.block_size,
-    cuda::no_init);
+    cuda::no_init,
+    state_buffer_env);
 
   auto launch = [&](jit::reduce::phase phase,
+                    bool finalize_inline,
                     size_type rows,
                     int32_t blocks,
                     void const* source,
-                    void* destination,
-                    bool finalize) {
+                    void* destination) {
     kernel.launch_with({static_cast<uint32_t>(blocks)},
                        {static_cast<uint32_t>(config.block_size)},
                        0,
                        stream,
                        phase,
+                       finalize_inline,
                        rows,
                        scope.input_views.data(),
                        scope.input_views.data() + scope.filter_offset,
@@ -676,14 +689,14 @@ void launch_reduce(kernel_ref kernel,
                        source,
                        destination,
                        scope.scratch.data(),
-                       scope.errors.data(),
-                       finalize);
+                       scope.errors.data());
   };
 
-  launch(jit::reduce::phase::REDUCE, num_rows, grid, nullptr, scope.partials.data(), grid == 1);
+  launch(jit::reduce::phase::REDUCE, !needs_merge, num_rows, grid, nullptr, scope.partials.data());
 
-  if (grid > 1) {
-    launch(jit::reduce::phase::MERGE, grid, 1, scope.partials.data(), scope.result.data(), true);
+  if (needs_merge) {
+    launch(
+      jit::reduce::phase::GRID_MERGE, true, grid, 1, scope.partials.data(), scope.result.data());
   }
 }
 

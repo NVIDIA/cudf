@@ -5,16 +5,15 @@
 
 #pragma once
 
-#include "jit/type_list.cuh"
-
 #include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/evaluation_status.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/types.hpp>
 
-#include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/cstddef>
 #include <cuda/std/cstdint>
 #include <cuda/std/cstring>
@@ -28,16 +27,14 @@ namespace reduce {
 
 template <typename... T>
 struct state {
-  using types = type_list<T...>;
+  using indices = cuda::std::make_integer_sequence<int, sizeof...(T)>;
 
   cuda::std::tuple<T...> values{};
-  errc error{};
 };
 
 enum class phase : int8_t {
-  REDUCE   = 0,  ///< Update input rows and reduce them into block partials.
-  MERGE    = 1,  ///< Merge block partials into the final reduction state.
-  FINALIZE = 2   ///< Finalize an already reduced state into output columns.
+  REDUCE     = 0,  ///< Update input rows and reduce them into block partials.
+  GRID_MERGE = 1   ///< Merge block partials into the final reduction state.
 };
 
 template <bool NullAware,
@@ -47,7 +44,7 @@ template <bool NullAware,
           typename Filter,
           typename Update,
           typename... Context>
-__device__ void update_row(State& state,
+__device__ errc update_row(State& state,
                            column_device_view_core const* inputs,
                            column_device_view_core const* filter_inputs,
                            size_type row,
@@ -57,7 +54,7 @@ __device__ void update_row(State& state,
 {
   if constexpr (!NullAware) {
     auto valid = [&]<typename... A> { return (A::is_valid(inputs, row) && ... && true); };
-    if (!Inputs::map(valid)) { return; }
+    if (!Inputs::map(valid)) { return errc::SUCCESS; }
   }
 
   auto load = [&]<typename Accessor>(column_device_view_core const* columns) {
@@ -76,33 +73,24 @@ __device__ void update_row(State& state,
     return filter(context..., row, &selected, load.template operator()<A>(filter_inputs)...);
   });
 
-  state.error = cuda::std::max(state.error, filter_error);
+  if (!selected || filter_error != errc::SUCCESS) { return filter_error; }
 
-  if (!selected) { return; }
-
-  auto update_error = Inputs::map([&]<typename... A> {
+  return Inputs::map([&]<typename... A> {
     return [&]<int... I>(cuda::std::integer_sequence<int, I...>, auto... context) {
       return update(context...,
                     row,
                     &cuda::std::get<I>(state.values)...,
                     load.template operator()<A>(inputs)...);
-    }(State::types::indexed, context...);
+    }(typename State::indices{}, context...);
   });
-
-  state.error = cuda::std::max(state.error, update_error);
 }
 
 template <typename State, typename Merge, typename... Context>
-__device__ State merge(State a, State const& b, Merge&& fn, Context&&... context)
+__device__ errc merge(State& a, State const& b, Merge&& fn, Context&&... context)
 {
-  auto merge_error = [&]<int... I>(cuda::std::integer_sequence<int, I...>) {
+  return [&]<int... I>(cuda::std::integer_sequence<int, I...>) {
     return fn(context..., &cuda::std::get<I>(a.values)..., cuda::std::get<I>(b.values)...);
-  }(State::types::indexed);
-
-  a.error = cuda::std::max(a.error, b.error);
-  a.error = cuda::std::max(a.error, merge_error);
-
-  return a;
+  }(typename State::indices{});
 }
 
 template <typename T>
@@ -145,7 +133,7 @@ __device__ State block_combine(State local, Merge&& merge)
 
   if constexpr (warps > 1) {
     // Raw storage avoids constructing shared states; only initialized warp leaders are read.
-    __shared__ __align__(alignof(State)) unsigned char storage[warps * sizeof(State)];
+    __shared__ __align__(alignof(State)) char storage[warps * sizeof(State)];
     auto* leaders = reinterpret_cast<State*>(storage);
 
     if (lane == 0) { leaders[warp] = local; }
@@ -186,13 +174,12 @@ CUDF_HOST_DEVICE constexpr bool is_valid(T const&)
 }
 
 template <bool NullAware, typename Outputs, typename State, typename Finalize, typename... Context>
-__device__ void finalize(State const& state,
+__device__ errc finalize(State const& state,
                          mutable_column_device_view_core const* __restrict__ outputs,
-                         errc* __restrict__ error,
                          Finalize&& finalize,
                          Context&&... context)
 {
-  Outputs::map([&]<typename... A> {
+  return Outputs::map([&]<typename... A> {
     auto values = [&] {
       if constexpr (NullAware) {
         return cuda::std::tuple{A::nullable_output_arg(outputs, 0)...};
@@ -204,7 +191,7 @@ __device__ void finalize(State const& state,
     auto err = [&]<int... I>(cuda::std::integer_sequence<int, I...>, auto... context) {
       return finalize(
         context..., &cuda::std::get<A::index>(values)..., cuda::std::get<I>(state.values)...);
-    }(State::types::indexed, context...);
+    }(typename State::indices{}, context...);
 
     auto assign = [&]<typename Out> {
       auto& value = cuda::std::get<Out::index>(values);
@@ -213,7 +200,7 @@ __device__ void finalize(State const& state,
     };
     (assign.template operator()<A>(), ...);
 
-    *error = cuda::std::max(state.error, err);
+    return err;
   });
 }
 
@@ -225,13 +212,11 @@ __device__ void finalize(State const& state,
  * All threads participate in a grid-stride traversal and a block reduction:
  * - `REDUCE` initializes a state per thread, updates selected input rows, and writes one
  *   partial state per block to `results`.
- * - `MERGE` initializes an identity per thread, merges `num_rows` states from `partials`,
+ * - `GRID_MERGE` initializes an identity per thread, merges `num_rows` states from `partials`,
  *   and writes one reduced state per block to `results`.
- * - `FINALIZE` invokes the finalizer on `partials[0]` from global thread zero. It does not
- *   initialize or merge states, or use `results` and `scratch`.
  *
- * With `finalize_inline`, global thread zero also finalizes `results[0]` after `REDUCE` or
- * `MERGE`. This requires a single-block launch; the function has no grid-wide synchronization.
+ * With `finalize_inline`, thread zero finalizes `results[0]` after `REDUCE` or `GRID_MERGE`.
+ * This requires a single-block launch.
  * Dependent phases must execute in stream order. Empty inputs still reduce the identity state.
  *
  * @tparam NullAware Whether callbacks receive nullable input/output values
@@ -240,15 +225,14 @@ __device__ void finalize(State const& state,
  * @tparam Outputs Type list of output accessors in finalization-parameter order
  * @tparam BlockSize Number of threads per block
  * @tparam UseWarpReduce Use warp shuffles and shared warp leaders; otherwise use global scratch
+ * @param finalize_inline Whether to finalize `results[0]` in a single-block launch
  * @param inputs Device input views consumed by the update accessors in `REDUCE`
  * @param filter_inputs Device input views consumed by the filter accessors in `REDUCE`
  * @param outputs Device array of `Outputs::size` single-row views, used only during finalization
- * @param partials Source states for `MERGE`, or one final state for `FINALIZE`
+ * @param partials Source states for `GRID_MERGE`
  * @param results Writable array of `gridDim.x` states
- * @param scratch Writable array of `gridDim.x * BlockSize` states when `UseWarpReduce` is false and
- * the phase is not `FINALIZE`
- * @param error Device error slot written only when finalization runs
- * @param finalize_inline Whether to finalize `results[0]` in a single-block reduction/merge launch
+ * @param scratch Writable array of `gridDim.x * BlockSize` states when `UseWarpReduce` is false
+ * @param status Device error accumulator initialized to `detail::evaluation_status::success`
  */
 template <bool NullAware,
           typename Inputs,
@@ -264,6 +248,7 @@ template <bool NullAware,
           typename Finalize>
   requires((BlockSize & (BlockSize - 1)) == 0)
 __device__ void reduce_kernel(reduce::phase phase,
+                              bool finalize_inline,
                               size_type num_rows,
                               column_device_view_core const* __restrict__ inputs,
                               column_device_view_core const* __restrict__ filter_inputs,
@@ -271,40 +256,38 @@ __device__ void reduce_kernel(reduce::phase phase,
                               State const* __restrict__ partials,
                               State* __restrict__ results,
                               State* __restrict__ scratch,
-                              errc* __restrict__ error,
-                              bool finalize_inline,
+                              detail::packed_evaluation_status* __restrict__ status,
                               Init&& init,
                               Filter&& filter,
                               Update&& update,
                               Merge&& merge,
                               Finalize&& finalize)
 {
-  if (phase == reduce::phase::FINALIZE) {
-    if (detail::grid_1d::global_thread_id() == 0) {
-      reduce::finalize<NullAware, Outputs>(*partials, outputs, error, finalize);
-    }
-    return;
-  }
-
   State local;
 
-  local.error = [&]<int... I>(cuda::std::integer_sequence<int, I...>) {
+  auto init_error = [&]<int... I>(cuda::std::integer_sequence<int, I...>) {
     return init(&cuda::std::get<I>(local.values)...);
-  }(State::types::indexed);
+  }(typename State::indices{});
+  auto thread_status = detail::evaluation_status::make(init_error, -1);
 
   auto start  = detail::grid_1d::global_thread_id();
   auto stride = detail::grid_1d::grid_stride();
 
-  auto do_merge = [&](auto const& a, auto const& b) { return reduce::merge(a, b, merge); };
+  auto do_merge = [&](auto a, auto const& b) {
+    auto error    = reduce::merge(a, b, merge);
+    thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
+    return a;
+  };
 
   for (auto row = start; row < num_rows; row += stride) {
-    if (phase == reduce::phase::MERGE) {
+    if (phase == reduce::phase::GRID_MERGE) {
       local = do_merge(local, partials[row]);
       continue;
     }
 
-    reduce::update_row<NullAware, Inputs, FilterInputs>(
+    auto error = reduce::update_row<NullAware, Inputs, FilterInputs>(
       local, inputs, filter_inputs, row, filter, update);
+    thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, row));
   }
 
   if constexpr (UseWarpReduce) {
@@ -332,11 +315,14 @@ __device__ void reduce_kernel(reduce::phase phase,
 
   __syncthreads();
 
-  if (finalize_inline) {
-    if (detail::grid_1d::global_thread_id() == 0) {
-      reduce::finalize<NullAware, Outputs>(results[0], outputs, error, finalize);
-    }
+  if (finalize_inline && threadIdx.x == 0) {
+    auto error    = reduce::finalize<NullAware, Outputs>(results[0], outputs, finalize);
+    thread_status = cuda::std::min(thread_status, detail::evaluation_status::make(error, -1));
   }
+
+  if (thread_status == detail::evaluation_status::success) { return; }
+
+  atomicMin(reinterpret_cast<unsigned long long*>(status), thread_status);
 }
 
 }  // namespace cudf::jit

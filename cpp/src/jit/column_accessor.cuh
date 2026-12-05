@@ -15,7 +15,6 @@
 namespace cudf {
 namespace jit {
 
-/** @brief An opaque pointer input, broadcast to every row without optional wrapping. */
 template <int32_t Index>
 struct user_data_accessor {
   using element_type             = voidptr_t;

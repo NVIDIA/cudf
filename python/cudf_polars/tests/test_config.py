@@ -558,7 +558,7 @@ def test_max_concurrent_io_tasks_local_remote_env(
         m.setenv("CUDF_POLARS__EXECUTOR__MAX_CONCURRENT_IO_TASKS", '{"remote": 7}')
         config = ConfigOptions.from_polars_engine(pl.GPUEngine(executor="streaming"))
         assert config.executor.max_concurrent_io_tasks == MaxConcurrentIOTasks(
-            local=2, remote=7
+            local=4, remote=7
         )
 
 
@@ -831,7 +831,7 @@ def test_parquet_options_default_dict_factory() -> None:
     assert config.parquet_options.prefetch_file_metadata is False
     result = dataclasses.asdict(config, dict_factory=ConfigOptions.dict_factory)
     assert result["parquet_options"]["prefetch_file_metadata"] is False
-    assert result["executor"]["max_concurrent_io_tasks"] == {"local": 2, "remote": 8}
+    assert result["executor"]["max_concurrent_io_tasks"] == {"local": 4, "remote": 8}
 
 
 def test_validate_raise_on_fail() -> None:

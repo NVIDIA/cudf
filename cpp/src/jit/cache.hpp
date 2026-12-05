@@ -132,6 +132,9 @@ rtcx::blob get_udf_adapter(std::string_view symbol,
 
 /**
  * @brief Gets a kernel by linking together embedded binary fragments
+ *
+ * The linked module must export the `__cudf_kernel` entry point.
+ *
  * @param name Debug name for the kernel (used for caching and logging)
  * @param file_fragments Paths of the fragments to link together to form the kernel
  * @param memory_fragments Memory fragments to link

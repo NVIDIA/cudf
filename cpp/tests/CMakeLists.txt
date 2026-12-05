@@ -729,11 +729,29 @@ rtcx_add_embed(cudf_test_fragments)
 add_fragment(cudf_test_fragments FRAGMENT udfs_lto_ir SOURCE fragments/udfs.cu)
 add_fragment(cudf_test_fragments FRAGMENT udfs_ptx SOURCE fragments/udfs.cu PTX)
 
+if(BUILD_DOCS_TESTS)
+  add_fragment(
+    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
+    docs/fragments/asymmetric_squared_loss_udf.cu
+  )
+endif()
+
 rtcx_embed(
   cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
 )
 
 ConfigureTest(TRANSFORM_LTO_TEST transform/transform_lto_test.cpp)
+
+# ##################################################################################################
+# * documentation tests ---------------------------------------------------------------------------
+if(BUILD_DOCS_TESTS)
+  ConfigureTest(
+    DOCS_TEST docs/kernel_authoring_test.cu ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
+    EXTRA_LIBS rtcx::rtcx
+  )
+  add_dependencies(DOCS_TEST cudf_test_fragments)
+  target_include_directories(DOCS_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+endif()
 
 # ##################################################################################################
 # * lists tests ----------------------------------------------------------------------------------

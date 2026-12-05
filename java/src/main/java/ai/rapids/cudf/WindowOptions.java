@@ -235,12 +235,24 @@ public class WindowOptions implements AutoCloseable {
     }
 
     /**
-     * Set the size of the window, one entry per row. This does not take ownership of the
-     * columns passed in so you have to be sure that the lifetime of the column outlives
-     * this operation.
-     * @param precedingCol the number of rows in the window before and including the current row.
+     * Set the extent of each window as absolute row indices into the input column. There is one
+     * output row per window, so the result has {@code precedingCol.getRowCount()} rows, which
+     * need not match the input; LEAD, LAG and ROW_NUMBER require exactly one window per input
+     * row. Output row {@code i} aggregates input rows in the half-open interval
+     * {@code [precedingCol[i], followingCol[i])}. It is required that, for all {@code i},
+     * {@code 0 <= precedingCol[i] <= input.getRowCount()} and
+     * {@code 0 <= followingCol[i] <= input.getRowCount()}; this is not checked and violating it
+     * is undefined behaviour. If {@code precedingCol[i] >= followingCol[i]} the window is empty
+     * (matching SQL semantics for frames whose start lies after their end).
+     *
+     * Note that, unlike {@link #window(Scalar, Scalar)}, these are not window sizes relative
+     * to the current row.
+     *
+     * This does not take ownership of the columns passed in so you have to be sure that the
+     * lifetime of the column outlives this operation.
+     * @param precedingCol INT32 column of the (inclusive) first row index of each window.
      *                     precedingCol will be live outside of WindowOptions.
-     * @param followingCol the number of rows in the window after the current row.
+     * @param followingCol INT32 column of the (exclusive) last row index of each window.
      *                     followingCol will be live outside of WindowOptions.
      */
     public Builder window(ColumnVector precedingCol, ColumnVector followingCol) {

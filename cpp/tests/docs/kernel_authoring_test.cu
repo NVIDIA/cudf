@@ -11,6 +11,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/testing_main.hpp>
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_device_view_base.cuh>
@@ -75,13 +76,13 @@ cudf::kernel get_kernel(cudf::transform_udf const& udf,
   std::vector<rtcx::memory_fragment> fragments{
     {.data = kernel_lto_ir->view(), .type = rtcx::binary_type::LTO_IR}};
   auto adapter = cudf::get_udf_adapter(
-    udf.symbol, "cudf_transform_udf", false, inputs, outputs, false, index_count);
+    udf.symbol, "__cudf_transform", false, inputs, outputs, false, index_count);
   if (adapter) {
-    fragments.push_back({.data = adapter->view().data, .type = rtcx::binary_type::LTO_IR});
+    fragments.push_back(
+      cudf::jit::as_rtcx_fragment({cudf::lto_binary_type::LTO_IR, adapter->view()}));
   }
   for (auto const& fragment : udf.fragments) {
-    fragments.push_back(
-      {.data = fragment.data, .type = cudf::jit::as_rtcx_binary_type(fragment.type)});
+    fragments.push_back(cudf::jit::as_rtcx_fragment(fragment));
   }
 
   return cudf::get_lto_linked_kernel(
@@ -173,3 +174,5 @@ TEST_F(KernelAuthoringTest, AsymmetricSquaredLoss)
 }
 
 }  // namespace
+
+CUDF_TEST_PROGRAM_MAIN()

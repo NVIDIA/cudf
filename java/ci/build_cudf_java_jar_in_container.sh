@@ -168,6 +168,9 @@ done
 
 cp -f "${MAIN_JAR}" "${OUTPUT_DIR}/"
 cp -f pom.xml "${OUTPUT_DIR}/cudf-${CUDF_VERSION}.pom"
+TEST_RESOURCES_DIR="${OUTPUT_DIR}/$(basename "${MAIN_JAR}").test-resources"
+mkdir -p "${TEST_RESOURCES_DIR}"
+cp -f target/cmake-build/test-resources/transform_test_udfs.fatbin "${TEST_RESOURCES_DIR}/"
 
 # Exercise opt-in chunk packaging in one CI matrix cell without changing the
 # conventional artifact copied to OUTPUT_DIR.

@@ -7,6 +7,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/udf.hpp>
 
 #include <cuda/buffer>
 #include <cuda/stream>
@@ -23,13 +24,14 @@ std::tuple<std::unique_ptr<cudf::column>, std::vector<int32_t>> transform(
   /// Convert a phone number to E.164 international phone format
   /// (https://en.wikipedia.org/wiki/E.164)
   auto udf = R"***(
-__device__ void e164_format(void* scratch,
-                            cudf::size_type row,
+#include <cudf/udf_includes.hpp>
+extern "C" __device__ cudf::errc e164_format(cudf::size_type row,
                             cudf::string_view* out,
+                            void* scratch,
                             cudf::string_view const country_code,
                             cudf::string_view const area_code,
                             cudf::string_view const phone_number,
-                            int32_t age,
+                            int64_t age,
                             int32_t min_visible_age,
                             int32_t scratch_size)
 {
@@ -98,8 +100,12 @@ __device__ void e164_format(void* scratch,
   }
 
   *out = cudf::string_view{begin, static_cast<cudf::size_type>(it - static_cast<char*>(begin))};
+  return cudf::errc::SUCCESS;
 }
   )***";
+
+  auto compiled = cudf::compile_cuda_to_lto_ir(udf);
+  auto fragment = compiled.view();
 
   constexpr cudf::size_type maximum_size = 20;
   auto const num_rows                    = table.num_rows();
@@ -117,7 +123,8 @@ __device__ void e164_format(void* scratch,
   auto transformed     = std::vector<int32_t>{2, 3, 4, 5};
   auto min_visible_age = cudf::make_column_from_scalar(
     cudf::numeric_scalar<int32_t>(21, true, stream, mr), 1, stream, mr);
-  cudf::transform_input inputs[] = {country_code,
+  cudf::transform_input inputs[] = {cudf::user_data{scratch.data()},
+                                    country_code,
                                     area_code,
                                     phone_code,
                                     age,
@@ -125,10 +132,7 @@ __device__ void e164_format(void* scratch,
                                     cudf::scalar_column_view(*size)};
 
   auto formatted = std::move(
-    cudf::transform(udf,
-                    cudf::udf_source_type::CUDA,
-                    cudf::null_aware::NO,
-                    scratch.data(),
+    cudf::transform(cudf::transform_udf{"e164_format", {&fragment, 1}, cudf::null_aware::NO, true},
                     inputs,
                     std::array{cudf::transform_output{cudf::data_type{cudf::type_id::STRING},
                                                       cudf::output_nullability::PRESERVE}},

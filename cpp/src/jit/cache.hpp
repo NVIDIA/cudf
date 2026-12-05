@@ -13,6 +13,9 @@
 
 namespace CUDF_EXPORT cudf {
 
+struct transform_input_spec;
+struct transform_output_spec;
+
 struct [[nodiscard]] jit_bundle_t {
  private:
   std::string install_dir_;
@@ -52,10 +55,7 @@ struct [[nodiscard]] kernel_ref {
               rtcx::cuda_dim3 block_dim,
               uint32_t shared_mem_bytes,
               cuda::stream_ref stream,
-              void** kernel_params) const
-  {
-    return _kernel.launch(grid_dim, block_dim, shared_mem_bytes, stream.get(), kernel_params);
-  }
+              void** kernel_params) const;
 
   template <typename... Args>
   void launch_with(rtcx::cuda_dim3 grid_dim,
@@ -84,23 +84,6 @@ struct [[nodiscard]] kernel : kernel_ref {
 
   kernel_ref get() const { return *this; }
 };
-
-/**
- * @brief Gets a kernel from an embedded CUDA source file
- * @param name Debug name for the kernel (used for caching and logging)
- * @param source_file_id Identifier for the embedded source file (used to locate the source and for
- * caching)
- * @param header_include_names Names of any additional embedded header files to include during
- * compilation
- * @param headers Contents of any additional embedded header files to include during compilation
- * @param kernel_instance String identifier for the specific kernel instance being requested (used
- * for caching)
- */
-kernel get_kernel(std::string const& name,
-                  std::string const& source_file_id,
-                  std::span<char const* const> header_include_names,
-                  std::span<char const* const> headers,
-                  std::string const& kernel_instance);
 
 /**
  * @brief Gets a cached LTO fragment compiled from caller-provided CUDA source.
@@ -138,12 +121,23 @@ rtcx::blob get_kernel_fragment(std::string const& name,
                                std::span<char const* const> headers,
                                std::string const& kernel_instance);
 
+/// @brief Gets a forwarding adapter, or null if the UDF already exports target_symbol.
+rtcx::blob get_udf_adapter(std::string_view symbol,
+                           std::string_view target_symbol,
+                           bool is_null_aware,
+                           std::span<transform_input_spec const> inputs,
+                           std::span<transform_output_spec const> outputs,
+                           bool use_physical_types,
+                           int32_t index_count);
+
 /**
  * @brief Gets a kernel by linking together embedded binary fragments
+ *
+ * The linked module must export the `__cudf_kernel` entry point.
+ *
  * @param name Debug name for the kernel (used for caching and logging)
  * @param file_fragments Paths of the fragments to link together to form the kernel
  * @param memory_fragments Memory fragments to link
- * @param extra_options Additional linking options
  */
 kernel get_lto_linked_kernel(std::string const& name,
                              std::span<rtcx::file_fragment const> file_fragments,

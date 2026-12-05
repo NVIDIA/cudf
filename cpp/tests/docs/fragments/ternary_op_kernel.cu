@@ -16,7 +16,7 @@ namespace cudf::detail {
 
 using transform_udf_type = CUDF_TRANSFORM_UDF_TYPE;
 
-extern "C" __device__ transform_udf_type cudf_transform_udf;
+extern "C" __device__ transform_udf_type __cudf_transform;
 
 template <typename T0, typename T1, typename T2, typename Output>
 __device__ void ternary_op_kernel(column_device_view_core const* inputs,
@@ -28,7 +28,7 @@ __device__ void ternary_op_kernel(column_device_view_core const* inputs,
   auto const stride = grid_1d::grid_stride();
 
   for (auto row = start; row < n; row += stride) {
-    auto const error = cudf_transform_udf(
+    auto const error = __cudf_transform(
 #if CUDF_TRANSFORM_UDF_INDEXED
       row,
 #endif
@@ -40,10 +40,10 @@ __device__ void ternary_op_kernel(column_device_view_core const* inputs,
   }
 }
 
-extern "C" __global__ void cudf_kernel_entry(column_device_view_core const* inputs,
-                                             mutable_column_device_view_core const* output,
-                                             size_type n,
-                                             error_int* error_code)
+extern "C" __global__ void __cudf_kernel(column_device_view_core const* inputs,
+                                         mutable_column_device_view_core const* output,
+                                         size_type n,
+                                         error_int* error_code)
 {
   CUDF_KERNEL_INSTANCE(inputs, output, n, error_code);
 }

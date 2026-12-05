@@ -13,8 +13,9 @@ include_guard(GLOBAL)
 # final library with metadata that allows it to be looked up at runtime.
 macro(add_fragment)
   set(TARGET ${ARGV0})
+  set(OPTIONS PTX)
   set(ONE_VALUE_ARGS FRAGMENT SOURCE KERNEL_ONLY KERNEL_INSTANCE UDF_TYPE)
-  set(MULTI_VALUE_ARGS DEFINITIONS ARRAY_IDS ARRAY_VALUES)
+  set(MULTI_VALUE_ARGS DEFINITIONS ARRAY_IDS ARRAY_VALUES LINK_LIBRARIES)
   cmake_parse_arguments(ARG "${OPTIONS}" "${ONE_VALUE_ARGS}" "${MULTI_VALUE_ARGS}" ${ARGN})
 
   if(NOT ARG_FRAGMENT)
@@ -25,13 +26,21 @@ macro(add_fragment)
     message(FATAL_ERROR "add_fragment requires SOURCE argument")
   endif()
 
+  if(ARG_PTX)
+    set(FRAGMENT_ARCHITECTURES ${CUDF_LTO_ARCHITECTURE}-virtual)
+    set(FRAGMENT_IPO OFF)
+  else()
+    set(FRAGMENT_ARCHITECTURES ${CUDF_LTO_ARCHITECTURE}-real)
+    set(FRAGMENT_IPO ON)
+  endif()
+
   set(OBJECT_ID ${TARGET}_${ARG_FRAGMENT})
   add_library(${OBJECT_ID} OBJECT ${ARG_SOURCE})
   target_compile_options(${OBJECT_ID} PRIVATE --compress-mode=size)
 
   if(DEFINED ARG_KERNEL_ONLY AND ARG_KERNEL_ONLY)
     # ensure that the FATBIN symbols only contain the specified kernel
-    target_compile_options(${OBJECT_ID} PRIVATE -Xnvlink=--kernels-used=cudf_kernel_entry)
+    target_compile_options(${OBJECT_ID} PRIVATE -Xnvlink=--kernels-used=__cudf_kernel)
   endif()
 
   set(INSTANTIATION_DIR "${CMAKE_CURRENT_BINARY_DIR}/${TARGET}/instantiations/${ARG_FRAGMENT}")
@@ -41,15 +50,8 @@ macro(add_fragment)
     file(
       GENERATE
       OUTPUT "${INSTANTIATION_DIR}/cudf/detail/kernel_instance.cuh"
-      CONTENT "#pragma once\n#define CUDF_KERNEL_INSTANCE ${ARG_KERNEL_INSTANCE}"
-    )
-  endif()
-
-  if(ARG_UDF_TYPE)
-    file(
-      GENERATE
-      OUTPUT "${INSTANTIATION_DIR}/cudf/detail/operation_udf.cuh"
-      CONTENT "#pragma once\n#define CUDF_UDF_TYPE ${ARG_UDF_TYPE}"
+      CONTENT
+        "#define CUDF_KERNEL_INSTANCE ${ARG_KERNEL_INSTANCE}\n#define CUDF_TRANSFORM_UDF_TYPE ${ARG_UDF_TYPE}\n#define CUDF_TRANSFORM_UDF_INDEXED 0"
     )
   endif()
 
@@ -59,7 +61,7 @@ macro(add_fragment)
     PROPERTIES CUDA_SEPARABLE_COMPILATION ON
                CUDA_FATBIN_COMPILATION ON
                POSITION_INDEPENDENT_CODE ON
-               INTERPROCEDURAL_OPTIMIZATION ON
+               INTERPROCEDURAL_OPTIMIZATION ${FRAGMENT_IPO}
                CXX_STANDARD 20
                CXX_STANDARD_REQUIRED ON
                CXX_EXTENSIONS ON
@@ -67,18 +69,23 @@ macro(add_fragment)
                CUDA_STANDARD 20
                CUDA_STANDARD_REQUIRED ON
                CUDA_VISIBILITY_PRESET hidden
-               CUDA_ARCHITECTURES ${CUDF_LTO_ARCHITECTURE}-real
+               CUDA_ARCHITECTURES ${FRAGMENT_ARCHITECTURES}
   )
-  target_link_libraries(
-    ${OBJECT_ID}
-    PUBLIC CCCL::CCCL rapids_logger::rapids_logger rmm::rmm $<BUILD_LOCAL_INTERFACE:BS::thread_pool>
-    PRIVATE $<BUILD_LOCAL_INTERFACE:nvtx3::nvtx3-cpp> $<BUILD_LOCAL_INTERFACE:cuco::cuco>
-            ZLIB::ZLIB nvcomp::nvcomp kvikio::kvikio nanoarrow::nanoarrow zstd
-  )
-  target_include_directories(
-    ${OBJECT_ID} PRIVATE "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/include>"
-                         "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>"
-  )
+  if(ARG_LINK_LIBRARIES)
+    target_link_libraries(${OBJECT_ID} PRIVATE ${ARG_LINK_LIBRARIES})
+  else()
+    target_link_libraries(
+      ${OBJECT_ID}
+      PUBLIC CCCL::CCCL rapids_logger::rapids_logger rmm::rmm
+             $<BUILD_LOCAL_INTERFACE:BS::thread_pool>
+      PRIVATE $<BUILD_LOCAL_INTERFACE:nvtx3::nvtx3-cpp> $<BUILD_LOCAL_INTERFACE:cuco::cuco>
+              ZLIB::ZLIB nvcomp::nvcomp kvikio::kvikio nanoarrow::nanoarrow zstd
+    )
+    target_include_directories(
+      ${OBJECT_ID} PRIVATE "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/include>"
+                           "$<BUILD_INTERFACE:${CUDF_SOURCE_DIR}/src>"
+    )
+  endif()
   target_compile_options(${OBJECT_ID} PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDF_CUDA_FLAGS}>")
   if(CMAKE_CUDA_COMPILER_VERSION VERSION_LESS 13.0.0)
     # CUDF_LTO_ARCHITECTURE defaults to 70 (Volta) prior to CUDA 13 so that LTO fragments still link

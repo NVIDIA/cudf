@@ -3,11 +3,9 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cudf/strings/mutable_string_view.hpp>
-#include <cudf/strings/string_view.cuh>
-#include <cudf/types.hpp>
+#include <cudf/udf_includes.hpp>
 
-#include <cuda/std/cstdint>
+#include <cstdint>
 
 struct range32 {
   int32_t begin{};
@@ -152,6 +150,8 @@ __device__ bool parse_url(cudf::string_view input, url_ranges* out)
   return true;
 }
 
+extern "C" {
+
 // Computes exact output byte counts for the six URL component columns.
 __device__ int compute_url_component_sizes(int32_t* protocol_size,
                                            int32_t* host_size,
@@ -213,34 +213,4 @@ __device__ int write_url_components(cudf::mutable_string_view* protocol,
   }
   return 0;
 }
-
-#ifdef UDF_COMPUTE_SIZES
-// Exposes the sizing pass through the transform LTO ABI.
-extern "C" __device__ int transform(int32_t* protocol_size,
-                                    int32_t* host_size,
-                                    int32_t* port_size,
-                                    int32_t* path_size,
-                                    int32_t* query_size,
-                                    int32_t* fragment_size,
-                                    cudf::string_view input)
-{
-  return compute_url_component_sizes(
-    protocol_size, host_size, port_size, path_size, query_size, fragment_size, input);
 }
-#else
-#ifdef UDF_WRITE_OUTPUT
-// Exposes the component-writing pass through the transform LTO ABI.
-extern "C" __device__ int transform(cudf::mutable_string_view* protocol,
-                                    cudf::mutable_string_view* host,
-                                    cudf::mutable_string_view* port,
-                                    cudf::mutable_string_view* path,
-                                    cudf::mutable_string_view* query,
-                                    cudf::mutable_string_view* fragment,
-                                    cudf::string_view input)
-{
-  return write_url_components(protocol, host, port, path, query, fragment, input);
-}
-#else
-#error "Must define either UDF_COMPUTE_SIZES or UDF_WRITE_OUTPUT"
-#endif
-#endif

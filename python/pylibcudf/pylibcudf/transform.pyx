@@ -8,6 +8,9 @@ from libcpp.memory cimport unique_ptr
 from libcpp.optional cimport optional
 from libcpp.span cimport span
 from libcpp.string cimport string
+from libcpp.string_view cimport string_view
+from libc.stdint cimport uint8_t, uintptr_t
+from cpython.bytes cimport PyBytes_AsString
 from libcpp.vector cimport vector
 from libcpp.utility cimport move, pair
 
@@ -19,7 +22,6 @@ from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport (
     bitmask_type,
     size_type,
-    udf_source_type,
 )
 
 from rmm.pylibrmm.stream cimport Stream
@@ -30,6 +32,7 @@ from .expressions cimport Expression
 from .gpumemoryview cimport gpumemoryview, _from_cuda_device_buffer
 from pylibcudf.libcudf.utilities.device_buffer cimport device_buffer
 from .types cimport DataType, null_aware, output_nullability
+from .udf import TransformUDF, UserData
 from .utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
 
@@ -37,6 +40,7 @@ if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
 from cuda.bindings.cyruntime cimport cudaStream_t
 
+ctypedef cpp_transform.const_uint8_t const_uint8_t
 ctypedef const cpp_transform.transform_input const_transform_input
 ctypedef const cpp_transform.transform_output const_transform_output
 
@@ -252,13 +256,29 @@ cpdef Column mask_to_bools(
     return Column.from_libcudf(move(c_result), _stream, mr)
 
 
+cdef vector[cpp_transform.lto_fragment] _to_lto_fragments(fragments, list fragment_bytes):
+    cdef vector[cpp_transform.lto_fragment] result
+    cdef cpp_transform.lto_fragment fragment
+    cdef bytes data
+    cdef uint8_t binary_type
+    for source in fragments:
+        binary_type = source.type
+        fragment.type = <cpp_transform.lto_binary_type>binary_type
+        data = source.data
+        fragment_bytes.append(data)
+        fragment.data = span[const_uint8_t](
+            <const uint8_t*>PyBytes_AsString(data), len(data)
+        )
+        result.push_back(fragment)
+    return result
+
+
 cpdef Column transform(
-    inputs: Sequence[Column],
-    str transform_udf,
+    inputs: Sequence[Column | UserData],
+    udf,
     DataType output_type,
-    bool is_ptx,
-    null_aware is_null_aware,
     output_nullability null_policy,
+    object row_size=None,
     object stream: CudaStreamLike | None = None,
     DeviceMemoryResource mr=None,
 ):
@@ -267,22 +287,19 @@ cpdef Column transform(
 
     Parameters
     ----------
-    inputs : Sequence[Column]
-        Columns to transform.
-    transform_udf : str
-        The PTX/CUDA string of the transform function to apply.
+    inputs : Sequence[Column | UserData]
+        Ordered columns and borrowed pointers. Length-one columns broadcast.
+    udf : TransformUDF
+        User-defined function to apply.
+        See :class:`pylibcudf.udf.TransformUDF` for the calling convention.
     output_type : DataType
         The output type that is compatible with the output type in the unary_udf.
-    is_ptx : bool
-        If `True`, the UDF is treated as PTX code.
-        If `False`, the UDF is treated as CUDA code.
-    is_null_aware: NullAware
-        If `NO`, the UDF gets non-nullable parameters
-        If `YES`, the UDF gets nullable parameters
     null_policy: OutputNullability
         If `PRESERVE`, null-masks are produced if necessary.
         If `ALL_VALID`, null-masks are not produced.
         `ALL_VALID` has undefined behavior if the UDF can produce nulls.
+    row_size : int | None
+        Explicit row count. Required when inputs contain no columns.
     stream : Stream | None
         CUDA stream on which to perform the operation.
     mr : DeviceMemoryResource | None
@@ -301,32 +318,50 @@ cpdef Column transform(
     cdef vector[cpp_transform.transform_output] c_outputs
     cdef cpp_transform.transform_output c_output
     cdef unique_ptr[cpp_transform.scalar_column_view] c_scalar_input
-    cdef string c_transform_udf = transform_udf.encode()
-    cdef udf_source_type source_type = (
-        udf_source_type.PTX if is_ptx else udf_source_type.CUDA
-    )
-    cdef null_aware c_is_null_aware = is_null_aware
+    cdef cpp_transform.transform_udf c_udf
+    cdef vector[cpp_transform.lto_fragment] c_fragments
+    cdef list fragment_bytes = []
+    cdef string symbol
     cdef output_nullability c_null_policy = null_policy
-    cdef optional[void *] user_data
-    cdef optional[size_type] row_size
+    cdef optional[size_type] c_row_size
     cdef column_view input_view
+    cdef cpp_transform.user_data c_user_data
     cdef size_type smallest_size
     cdef size_type largest_size
     cdef size_type base_size
 
+    if not isinstance(udf, TransformUDF):
+        raise TypeError("udf must be a TransformUDF")
     cdef Stream _stream = _get_stream(stream)
     cdef cudaStream_t _cs = _stream.view().get()
     mr = _get_memory_resource(mr)
 
-    if inputs:
-        sizes = [(<Column?>input).view().size() for input in inputs]
+    columns = [value for value in inputs if not isinstance(value, UserData)]
+    if row_size is not None:
+        base_size = row_size
+        c_row_size = base_size
+    elif columns:
+        sizes = [(<Column?>input).view().size() for input in columns]
         smallest_size = min(sizes)
         largest_size = max(sizes)
 
         base_size = 0 if largest_size == 1 and smallest_size == 0 else largest_size
-        row_size = base_size
+        c_row_size = base_size
+    else:
+        raise ValueError("row_size is required when there are no column inputs")
+    # Keep the fragment bytes alive while C++ borrows them.
+    symbol = udf.symbol.encode()
+    c_fragments = _to_lto_fragments(udf.fragments, fragment_bytes)
+    c_udf.is_null_aware = null_aware.YES if udf.is_null_aware else null_aware.NO
+    c_udf.indexed = udf.indexed
+    c_udf.symbol = string_view(symbol.data(), symbol.size())
+    c_udf.fragments = span[cpp_transform.const_lto_fragment](c_fragments.data(), c_fragments.size())
 
     for input in inputs:
+        if isinstance(input, UserData):
+            c_user_data.data = <void*><uintptr_t>input.ptr
+            c_inputs.push_back(cpp_transform.transform_input(c_user_data))
+            continue
         input_view = (<Column?>input).view()
         if input_view.size() == 1 and input_view.size() != base_size:
             c_scalar_input.reset(
@@ -344,14 +379,11 @@ cpdef Column transform(
 
     with nogil:
         c_table_result = cpp_transform.transform(
-            c_transform_udf,
-            source_type,
-            c_is_null_aware,
-            user_data,
+            c_udf,
             span[const_transform_input](c_inputs.data(), c_inputs.size()),
             span[const_transform_output](c_outputs.data(), c_outputs.size()),
             move(string_offsets),
-            row_size,
+            c_row_size,
             _cs,
             mr.get_mr()
         )

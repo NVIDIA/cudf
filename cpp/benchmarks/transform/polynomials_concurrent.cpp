@@ -12,6 +12,7 @@
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/udf.hpp>
 
 #include <cuda/iterator>
 
@@ -20,6 +21,7 @@
 
 #include <algorithm>
 #include <array>
+#include <format>
 #include <random>
 
 template <typename key_type>
@@ -81,19 +83,22 @@ static void BM_transform_polynomials_concurrent(nvbench::state& state)
         params_decl += ", " + type + " c" + std::to_string(i);
       }
 
-      std::string udf = "__device__ inline void compute_polynomial(" + type + "* out, " + type +
-                        " x, " + params_decl + ")" +
-                        "{ "
-                        " *out = " +
-                        expr +
-                        ";"
-                        "}";
+      std::string udf = std::format(R"CUDA(
+#include <cudf/udf_includes.hpp>
+extern "C" __device__ cudf::errc compute_polynomial({0}* out, {0} x, {1})
+{{
+  *out = {2};
+  return cudf::errc::SUCCESS;
+}}
+)CUDA",
+                                    type,
+                                    params_decl,
+                                    expr);
 
+      auto compiled = cudf::compile_cuda_to_lto_ir(udf.c_str());
+      auto module   = compiled.view();
       cudf::transform(
-        udf,
-        cudf::udf_source_type::CUDA,
-        cudf::null_aware::NO,
-        std::nullopt,
+        cudf::transform_udf{"compute_polynomial", {&module, 1}},
         inputs,
         std::array{cudf::transform_output{cudf::data_type{cudf::type_to_id<key_type>()},
                                           cudf::output_nullability::PRESERVE}},

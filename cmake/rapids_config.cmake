@@ -1,15 +1,9 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-FileCopyrightText: Copyright (c) 2018-2026, NVIDIA CORPORATION.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 # =============================================================================
-# Test rapids-cmake PR #1134 (update cuCollections to 9f69f1f).
-set(CPM_DOWNLOAD_cuco ON)
-set(rapids-cmake-repo bdice/rapids-cmake)
-# rapids-pre-commit-hooks: disable-next-line
-set(rapids-cmake-branch update-cuco-26.12)
-
 file(READ "${CMAKE_CURRENT_LIST_DIR}/../VERSION" _rapids_version)
 if(_rapids_version MATCHES [[^([0-9][0-9])\.([0-9][0-9])\.([0-9][0-9])]])
   set(RAPIDS_VERSION_MAJOR "${CMAKE_MATCH_1}")

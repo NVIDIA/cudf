@@ -7,7 +7,9 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 
+#include <cudf/column/column_factories.hpp>
 #include <cudf/column/scalar_column_view.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/reduction.hpp>
@@ -384,6 +386,32 @@ TEST_F(ReduceUdf, DictionaryInput)
   auto result = cudf::reduce(udf, inputs, state_types, output_types);
 
   expect_sum_count_avg(result, 35, 4);
+
+  cudf::reduce_input sliced_inputs[]{cudf::slice(dictionary->view(), {1, 5}).front()};
+  expect_sum_count_avg(cudf::reduce(udf, sliced_inputs, state_types, output_types), 25, 3);
+
+  wrapper<int32_t> empty{};
+  wrapper<int32_t> all_null{{1, 2}, {false, false}};
+  for (cudf::column_view input : {cudf::column_view{empty}, cudf::column_view{all_null}}) {
+    auto encoded = cudf::dictionary::encode(input);
+    cudf::reduce_input empty_inputs[]{encoded->view()};
+    expect_sum_count_avg(cudf::reduce(udf, empty_inputs, state_types, output_types), 0, 0);
+  }
+
+  auto childless = cudf::make_empty_column(type_id::DICTIONARY32);
+  wrapper<int32_t> keys{1};
+  cudf::column_view indices_only{
+    data_type{type_id::DICTIONARY32}, 0, nullptr, nullptr, 0, 0, {empty}};
+  auto filtered   = udf;
+  filtered.filter = "boolean_filter";
+  cudf::reduce_input scalar_inputs[]{cudf::scalar_column_view{keys}};
+  for (auto invalid : {childless->view(), indices_only}) {
+    cudf::reduce_input invalid_inputs[]{invalid};
+    EXPECT_THROW(cudf::reduce(udf, invalid_inputs, state_types, output_types),
+                 std::invalid_argument);
+    EXPECT_THROW(cudf::reduce(filtered, scalar_inputs, state_types, output_types, invalid_inputs),
+                 std::invalid_argument);
+  }
 }
 
 TEST_F(ReduceUdf, StringReduction)

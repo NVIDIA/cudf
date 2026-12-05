@@ -301,13 +301,13 @@ using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
  *
  * Initialize every independent state to its identity. Merge must be associative and preserve
  * that identity; update/merge order is unspecified. An empty filter symbol makes all rows pass and
- * requires an empty filter-input list. A false selection skips update. Row indices use
- * `cudf::size_type` and are passed only when `indexed_filter` or `indexed_update` is true for the
- * corresponding callback.
+ * requires an empty filter-input list. A filter error or false selection skips update for that row.
+ * Row indices use `cudf::size_type` and are passed only when `indexed_filter` or `indexed_update`
+ * is true for the corresponding callback.
  *
  * Callback errors are tracked independently of state and reported after device execution completes.
  * Filter and update errors carry their input row; other callback errors have no specified row.
- * Returning an error does not stop subsequent callbacks. Callbacks must leave state safe for
+ * Errors do not otherwise stop subsequent callbacks. Callbacks must leave state safe for
  * later callbacks to consume.
  *
  * Inputs follow transform's decoded types, including dictionary keys and @c cudf::string_view.

@@ -13,9 +13,7 @@
 
 #pragma nv_hdrstop  // Generated kernel configuration and UDF declarations vary per compilation.
 
-// clang-format off
 #include <cudf/detail/kernel_instance.cuh>
-// clang-format on
 
 namespace cudf {
 

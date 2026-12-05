@@ -77,15 +77,34 @@ struct reduction_launch_config {
   bool warp_reduce   = true;
 };
 
-struct reduction_shape {
-  std::optional<size_type> rows = std::nullopt;
-};
+using jit::as_column_view;
 
-reduction_shape validate_reduce(reduce_udf const& udf,
-                                std::span<reduce_input const> inputs,
-                                std::span<reduce_input const> filter_inputs,
-                                std::span<data_type const> states,
-                                std::span<data_type const> outputs)
+column_view as_column_view(user_data const& value)
+{
+  return {data_type{type_id::INT8}, 0, value.ptr, nullptr, 0};
+}
+
+column_view as_column_view(reduce_input const& input)
+{
+  return std::visit([](auto const& value) { return as_column_view(value); }, input);
+}
+
+size_type get_projection_size(std::span<reduce_input const> inputs,
+                              std::span<reduce_input const> filter_inputs)
+{
+  for (auto args : {inputs, filter_inputs}) {
+    for (auto const& input : args) {
+      if (auto const* view = std::get_if<column_view>(&input)) { return view->size(); }
+    }
+  }
+  return 0;
+}
+
+void perform_checks(reduce_udf const& udf,
+                    std::span<reduce_input const> inputs,
+                    std::span<reduce_input const> filter_inputs,
+                    std::span<data_type const> states,
+                    std::span<data_type const> outputs)
 {
   CUDF_EXPECTS(filter_inputs.empty() || !udf.filter.empty(),
                "A filter symbol is required when filter inputs are specified",
@@ -105,32 +124,23 @@ reduction_shape validate_reduce(reduce_udf const& udf,
                "JIT reduction output types must be fixed-width or strings",
                std::invalid_argument);
 
-  reduction_shape result;
-
+  std::optional<size_type> rows;
   for (auto args : {inputs, filter_inputs}) {
-    for (auto& input : args) {
-      if (auto* view = std::get_if<column_view>(&input)) {
-        CUDF_EXPECTS(!result.rows || *result.rows == view->size(),
+    for (auto const& input : args) {
+      if (auto const* view = std::get_if<column_view>(&input)) {
+        CUDF_EXPECTS(!rows || *rows == view->size(),
                      "Reduction input lengths must match",
                      std::invalid_argument);
-        result.rows = view->size();
+        rows = view->size();
+      }
+      auto const view = as_column_view(input);
+      if (is_dictionary(view.type())) {
+        CUDF_EXPECTS(view.num_children() == 2,
+                     "Dictionary inputs must contain indices and keys children",
+                     std::invalid_argument);
       }
     }
   }
-
-  return result;
-}
-
-using jit::as_column_view;
-
-column_view as_column_view(user_data const& value)
-{
-  return {data_type{type_id::INT8}, 0, value.ptr, nullptr, 0};
-}
-
-column_view as_column_view(reduce_input const& input)
-{
-  return std::visit([](auto const& value) { return as_column_view(value); }, input);
 }
 
 constexpr int32_t block_size_from_layout(detail::layout const& layout)
@@ -712,9 +722,10 @@ std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
 {
   CUDF_FUNC_RANGE();
 
+  perform_checks(udf, inputs, filter_inputs, state_types, types);
+
+  auto rows               = get_projection_size(inputs, filter_inputs);
   auto optional_values    = udf.is_null_aware == null_aware::YES;
-  auto shape              = validate_reduce(udf, inputs, filter_inputs, state_types, types);
-  auto rows               = shape.rows.value_or(0);
   auto [compiled, config] = get_kernel(udf, inputs, filter_inputs, state_types, types);
 
   scope_t scope(inputs, filter_inputs, types, 1, optional_values, stream, mr);

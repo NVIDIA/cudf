@@ -13,6 +13,7 @@ from cudf_polars.dsl.ir import AsofJoin, ConditionalJoin, Join, Projection, Slic
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.dispatch import lower_ir_node
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.filter_hint import (
     ExternalDomain,
     JoinInputDomain,
@@ -202,16 +203,15 @@ def _(
     left_count = pi_left[left].count
     right_count = pi_right[right].count
     output_count = max(left_count, right_count)
+    warning_message = _fallback_inform(
+        "ConditionalJoin not supported for multiple partitions.", config_options
+    )
     if left_count < right_count:
-        left = Repartition(left.schema, left)
+        left = Fallback(left.schema, None, warning_message, left)
         pi_left[left] = PartitionInfo(count=1)
     else:
-        right = Repartition(right.schema, right)
+        right = Fallback(right.schema, None, warning_message, right)
         pi_right[right] = PartitionInfo(count=1)
-    _fallback_inform(
-        "ConditionalJoin not supported for multiple partitions.",
-        config_options,
-    )
 
     # Reconstruct and return
     new_node = ir.reconstruct([left, right])

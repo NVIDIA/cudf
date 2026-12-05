@@ -3,18 +3,27 @@
 from __future__ import annotations
 
 import asyncio
+import warnings
 from contextlib import suppress
+from unittest.mock import Mock
+
+import pytest
 
 import polars as pl
 
 import pylibcudf as plc
+from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.dsl import expr
 from cudf_polars.dsl.ir import IRExecutionContext
-from cudf_polars.streaming.actor_graph.utils import ChunkStore
+from cudf_polars.streaming.actor_graph.utils import (
+    ChunkStore,
+    gather_in_task_group,
+    warn_if_fallback,
+)
 from cudf_polars.streaming.utils import _concat, _leaf_column_names
 from cudf_polars.utils.cuda_stream import get_cuda_stream
 
@@ -59,3 +68,37 @@ def test_chunk_store_clears_unconsumed_messages_on_exception(spmd_engine):
 
     assert len(store) == 0
     assert not spillable.get_content_descriptions()
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("multiple_chunks", [False, True])
+def test_fallback_warning_uses_all_ranks(spmd_engine, multiple_chunks):
+    channel = Mock()
+    channel.metrics.return_value.message_count = (
+        2 if multiple_chunks and spmd_engine.comm.rank > 0 else 1
+    )
+    metadata = ChannelMetadata(local_count=1, duplicated=True)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        asyncio.run(
+            warn_if_fallback(
+                spmd_engine.context,
+                spmd_engine.comm,
+                0,
+                "Runtime fallback",
+                (channel,),
+                (metadata,),
+            )
+        )
+    assert len(caught) == (
+        multiple_chunks and spmd_engine.comm.nranks > 1 and spmd_engine.comm.rank == 0
+    )
+
+
+def test_gather_in_task_group_accepts_mixed_awaitables():
+    async def gather():
+        future = asyncio.get_running_loop().create_future()
+        future.set_result(7)
+        return await gather_in_task_group(asyncio.sleep(0, result=3), future)
+
+    assert asyncio.run(gather()) == [3, 7]

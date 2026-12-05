@@ -22,6 +22,7 @@ from cudf_polars.streaming.actor_graph.nodes import (
     generate_ir_sub_network_wrapper,
     metadata_drain_node,
 )
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.filter_hint import PushdownFilterHint
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.over import Over
@@ -172,7 +173,8 @@ def determine_fanout_nodes(
     unbounded_roots: list[IR] = []
     for node in traversal([ir]):
         if isinstance(
-            node, (Union, Join, AsofJoin, Over, HintSorted, PushdownFilterHint)
+            node,
+            (Union, Join, AsofJoin, Over, HintSorted, PushdownFilterHint, Fallback),
         ):
             # Union processes children sequentially; joins may broadcast an
             # input; Over buffers (or samples-then-replays) its input before

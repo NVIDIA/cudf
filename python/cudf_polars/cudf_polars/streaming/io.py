@@ -75,11 +75,7 @@ def _(
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     config_options = rec.state["config_options"]
 
-    # NOTE: We calculate the expected partition count
-    # to help trigger fallback warnings in lower_ir_graph.
-    # The generate_ir_sub_network logic is NOT required
-    # to obey this partition count. However, the count
-    # WILL match after an IO operation (for now).
+    # Estimate partition counts for lowering. Runtime partitioning may differ.
     rows_per_partition = config_options.executor.max_rows_per_partition
     nrows = max(ir.df.shape()[0], 1)
     count = math.ceil(nrows / rows_per_partition)
@@ -927,11 +923,7 @@ def _(
         and ir.skip_rows == 0
         and ir.row_index is None
     ):
-        # NOTE: We calculate the expected partition count
-        # to help trigger fallback warnings in lower_ir_graph.
-        # The generate_ir_sub_network logic is NOT required
-        # to obey this partition count. However, the count
-        # WILL match after an IO operation (for now).
+        # Estimate partition counts for lowering. Runtime partitioning may differ.
         plan = scan_partition_plan(ir, rec.state["stats"], config_options)
         paths = list(ir.paths)
         if plan.flavor == IOPartitionFlavor.SPLIT_FILES:

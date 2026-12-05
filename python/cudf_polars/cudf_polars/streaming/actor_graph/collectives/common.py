@@ -21,6 +21,7 @@ from cudf_polars.dsl.ir import (
     Union,
 )
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.filter_hint import PushdownFilterHint
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import StreamingScan
@@ -135,6 +136,7 @@ class ReserveOpIDs:
             CallbackSink,
             Distinct,
             FixedSizeRolling,
+            Fallback,
             GroupBy,
             HintSorted,
             Join,
@@ -187,6 +189,10 @@ class ReserveOpIDs:
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
+                    ]
+                elif isinstance(node, Fallback):
+                    self.collective_id_map[node] = [
+                        pool.acquire_unsafe() for _ in node.children
                     ]
                 elif isinstance(node, Union):
                     # Union needs one ID per child. Only an order-preserving

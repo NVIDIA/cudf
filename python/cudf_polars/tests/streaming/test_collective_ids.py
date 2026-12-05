@@ -19,6 +19,7 @@ from cudf_polars.streaming.actor_graph.collectives import (
     collective_id_scope,
     reserve_op_id,
 )
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.over import Over
 
 if TYPE_CHECKING:
@@ -121,11 +122,13 @@ def test_evaluate_on_rank_uses_fresh_scope(monkeypatch) -> None:
     assert seen == [expected]
 
 
+@pytest.mark.parametrize("fallback", [False, True])
 @pytest.mark.parametrize("nchildren", [2, 3])
-def test_union_reserves_one_id_per_child(nchildren) -> None:
-    ir = union = Union({}, None, True, *(Empty({}) for _ in range(nchildren)))  # noqa: FBT003
+def test_union_reserves_one_id_per_child(nchildren, fallback) -> None:
+    union = Union({}, None, True, *(Empty({}) for _ in range(nchildren)))  # noqa: FBT003
+    ir: IR = Fallback(union.schema, union, None, *union.children) if fallback else union
     with collective_id_scope(), ReserveOpIDs(ir) as collective_id_map:
-        assert len(collective_id_map[union]) == nchildren
+        assert len(collective_id_map[ir]) == nchildren
 
 
 @pytest.mark.parametrize(

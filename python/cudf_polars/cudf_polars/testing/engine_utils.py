@@ -115,7 +115,8 @@ def create_streaming_options(
     blocksize_mode
         Block size configuration. ``"medium"`` uses moderate partition sizes,
         while ``"small"`` uses very small partitions and sets
-        ``fallback_mode=SILENT`` to avoid excessive warnings from CPU fallback.
+        ``fallback_mode=SILENT`` to avoid excessive warnings from
+        single-partition GPU fallback.
 
     Returns
     -------

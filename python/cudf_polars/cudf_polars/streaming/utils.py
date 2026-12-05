@@ -51,21 +51,23 @@ def _concat(*dfs: DataFrame, context: IRExecutionContext) -> DataFrame:
 
 
 def _fallback_inform(
-    msg: str, config_options: ConfigOptions[StreamingExecutor]
-) -> None:
-    """Inform the user of single-partition fallback."""
-    match fallback_mode := config_options.executor.fallback_mode:
+    msg: str,
+    config_options: ConfigOptions[StreamingExecutor],
+) -> str | None:
+    """Apply planning policy or return a deferred fallback warning."""
+    fallback_mode = config_options.executor.fallback_mode
+    if fallback_mode == "warn-lazy":
+        return msg
+    match fallback_mode:
         case "warn":
             warnings.warn(msg, stacklevel=2)
         case "raise":
             raise NotImplementedError(msg)
         case "silent":
             pass
-        case _:  # pragma: no cover; Should never get here.
-            raise ValueError(
-                f"{fallback_mode} is not a supported 'fallback_mode' "
-                "option. Please use 'warn', 'raise', or 'silent'."
-            )
+        case _:  # pragma: no cover; validated by the configuration.
+            raise ValueError(f"Unsupported fallback_mode: {fallback_mode}")
+    return None
 
 
 def _lower_ir_fallback(
@@ -75,9 +77,7 @@ def _lower_ir_fallback(
     msg: str | None = None,
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     # Catch-all single-partition lowering logic.
-    # If any children contain multiple partitions,
-    # those children will be collapsed with `Repartition`.
-    from cudf_polars.streaming.repartition import Repartition
+    from cudf_polars.streaming.fallback import Fallback
     from cudf_polars.streaming.select import _inline_hstack_false
 
     # Make sure we avoid mixed-length columns in intermediate TableChunks.
@@ -91,23 +91,10 @@ def _lower_ir_fallback(
     lowered_children, _partition_info = zip(*(rec(c) for c in ir.children), strict=True)
     partition_info = reduce(operator.or_, _partition_info)
 
-    # Ensure all children are single-partitioned
-    children = []
-    inform = False
-    for c in lowered_children:
-        if partition_info[c].count > 1:
-            inform = True
-        child = Repartition(c.schema, c)
-        partition_info[child] = PartitionInfo(count=1)
-        children.append(child)
-
-    if inform and msg:
-        # Warn/raise the user if any children were collapsed
-        # and the "fallback_mode" configuration is not "silent"
-        _fallback_inform(msg, rec.state["config_options"])
-
-    # Reconstruct and return
-    new_node = ir.reconstruct(children)
+    warning_message = (
+        _fallback_inform(msg, rec.state["config_options"]) if msg is not None else None
+    )
+    new_node = Fallback(ir.schema, ir, warning_message, *lowered_children)
     partition_info[new_node] = PartitionInfo(count=1)
     return new_node, partition_info
 

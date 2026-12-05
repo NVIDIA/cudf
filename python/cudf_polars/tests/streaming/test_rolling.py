@@ -875,9 +875,14 @@ def test_over_already_partitioned(streaming_engine_factory, expr) -> None:
     )
 
 
-def test_over_in_filter_unsupported(request, streaming_engine_factory) -> None:
+@pytest.mark.parametrize("rows_per_partition", [1, 100])
+def test_over_in_filter_unsupported(
+    request, streaming_engine_factory, rows_per_partition
+) -> None:
     engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=1, fallback_mode="warn"),
+        StreamingOptions(
+            max_rows_per_partition=rows_per_partition, fallback_mode="warn"
+        ),
     )
     q = pl.concat(
         [

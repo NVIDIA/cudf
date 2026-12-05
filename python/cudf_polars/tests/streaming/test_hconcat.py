@@ -3,11 +3,16 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
+
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
+import cudf_polars.streaming.actor_graph.repartition as repartition_actors
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.streaming.actor_graph.tracing import ActorTracer
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 
 
@@ -27,3 +32,40 @@ def test_user_hconcat_falls_back_for_multiple_partitions(spmd_engine_factory) ->
         NotImplementedError, match="HConcat is not supported for multiple partitions"
     ):
         assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize(
+    "left_nonempty,right_nonempty",
+    [(True, True), (True, False), (False, True), (False, False)],
+)
+def test_hconcat_fallback_assembles_shared_inputs(
+    tmp_path, spmd_engine_factory, monkeypatch, left_nonempty, right_nonempty
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            target_partition_size=1, fallback_mode="silent", raise_on_fail=True
+        )
+    )
+    path = tmp_path / "shared.parquet"
+    pl.DataFrame({"a": [1, 2, 3, 4, 5]}).write_parquet(path)
+    source = pl.scan_parquet(path)
+    left = source.filter(pl.col("a") > (0 if left_nonempty else 10)).select(
+        pl.col("a").alias("left")
+    )
+    right = source.filter(pl.col("a") > (0 if right_nonempty else 10)).select(
+        pl.col("a").alias("right")
+    )
+    query = pl.concat([left, right], how="horizontal_extend")
+    tracer = ActorTracer()
+    ir_context_for_node = repartition_actors.ir_context_for_node
+    monkeypatch.setattr(
+        repartition_actors,
+        "ir_context_for_node",
+        lambda rec, ir: replace(ir_context_for_node(rec, ir), tracer=tracer),
+    )
+    expected = query.collect()
+    assert_frame_equal(query.collect(engine=engine), expected)
+    assert tracer.row_count == expected.height
+    if expected.height:
+        assert tracer.chunk_count == 1

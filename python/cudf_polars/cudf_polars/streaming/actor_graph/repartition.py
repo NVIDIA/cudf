@@ -4,35 +4,42 @@
 
 from __future__ import annotations
 
+from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
 from cudf_streaming.channel_metadata import ChannelMetadata
-from cudf_streaming.table_chunk import (
-    TableChunk,
-    make_table_chunks_available_or_wait,
-)
-from rapidsmpf.memory.memory_reservation import opaque_memory_usage
+from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.streaming.core.actor import define_actor
 
-from cudf_polars.containers import DataFrame
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
 )
-from cudf_polars.streaming.actor_graph.nodes import shutdown_on_error
+from cudf_polars.streaming.actor_graph.nodes import (
+    default_node_multi,
+    default_node_single,
+)
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    concat_batch,
     empty_table_chunk,
+    forward_channel_with_metadata,
+    gather_in_task_group,
+    process_children,
     recv_metadata,
     send_metadata,
     shutdown_channels_on_error,
+    shutdown_on_error,
+    warn_if_fallback,
 )
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.repartition import Repartition
-from cudf_polars.streaming.utils import _concat
 
 if TYPE_CHECKING:
+    from collections.abc import Awaitable
+
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -43,10 +50,10 @@ if TYPE_CHECKING:
 
 
 @define_actor()
-async def concatenate_node(
+async def concatenate_actor(
     context: Context,
     comm: Communicator,
-    ir: Repartition,
+    ir: IR,
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     ch_in: Channel[TableChunk],
@@ -54,7 +61,7 @@ async def concatenate_node(
     collective_id: int,
 ) -> None:
     """
-    Concatenate node for rapidsmpf.
+    Input concatenation actor.
 
     Gather the input into one chunk per rank. Non-duplicated input is
     allgathered so every rank receives the complete result; duplicated input
@@ -67,7 +74,7 @@ async def concatenate_node(
     comm
         The communicator.
     ir
-        The Repartition IR node.
+        The IR node defining the input schema.
     ir_context
         The execution context for the IR node.
     ch_out
@@ -151,33 +158,10 @@ async def concatenate_node(
                     (merged_chunk,) = chunks
                     del chunks
                 else:
-                    available, extra = await make_table_chunks_available_or_wait(
-                        context,
-                        chunks,
-                        reserve_extra=sum(chunk.data_alloc_size() for chunk in chunks),
-                        net_memory_delta=0,
+                    merged_chunk = await concat_batch(
+                        chunks, context, ir.schema, ir_context
                     )
-                    with opaque_memory_usage(extra):
-                        df = await ir_context.to_thread(
-                            _concat,
-                            *(
-                                DataFrame.from_table(
-                                    chunk.table_view(),
-                                    list(ir.schema.keys()),
-                                    list(ir.schema.values()),
-                                    chunk.stream,
-                                )
-                                for chunk in available
-                            ),
-                            context=ir_context,
-                        )
-                        merged_chunk = TableChunk.from_pylibcudf_table(
-                            df.table,
-                            df.stream,
-                            exclusive_view=True,
-                            br=context.br(),
-                        )
-                        del df, chunks, available
+                    del chunks
                 await send_chunk(context, ch_out, merged_chunk, 0, tracer=tracer)
 
         await ch_out.drain(context)
@@ -205,7 +189,7 @@ def _(
 
     # Add python node
     nodes[ir] = [
-        concatenate_node(
+        concatenate_actor(
             rec.state["context"],
             rec.state["comm"],
             ir,
@@ -213,6 +197,104 @@ def _(
             channels[ir].reserve_input_slot(),
             channels[ir.children[0]].reserve_output_slot(),
             collective_id=collective_id,
+        )
+    ]
+    return nodes, channels
+
+
+@define_actor()
+async def fallback_actor(
+    context: Context,
+    comm: Communicator,
+    ir: Fallback,
+    ir_context: IRExecutionContext,
+    ch_out: Channel[TableChunk],
+    chs_in: tuple[Channel[TableChunk], ...],
+    *,
+    collective_ids: list[int],
+) -> None:
+    """Single-partition fallback actor."""
+    replayed: tuple[Channel[TableChunk], ...] = tuple(
+        context.create_channel() for _ in chs_in
+    )
+    assembled: tuple[Channel[TableChunk], ...] = (
+        (ch_out,)
+        if ir.operation is None
+        else tuple(context.create_channel() for _ in chs_in)
+    )
+    async with shutdown_on_error(
+        context,
+        chs_in=chs_in,
+        chs_out=(ch_out,),
+        chs_aux=replayed + (assembled if ir.operation is not None else ()),
+        ir_context=ir_context,
+    ) as actor_scope:
+        ir_context = actor_scope.require_ir_context()
+        input_metadatas = await gather_in_task_group(
+            *(recv_metadata(ch, context) for ch in chs_in)
+        )
+        # Assembly is final output only when there is no wrapped operation.
+        concat_context = (
+            ir_context if ir.operation is None else replace(ir_context, tracer=None)
+        )
+        actors: list[Awaitable[None]] = [
+            forward_channel_with_metadata(context, ch, ch_in, metadata)
+            for ch, ch_in, metadata in zip(
+                replayed, chs_in, input_metadatas, strict=True
+            )
+        ]
+        actors.extend(
+            concatenate_actor(
+                context,
+                comm,
+                child,
+                concat_context,
+                ch,
+                ch_in,
+                collective_id=collective_id,
+            )
+            for child, ch, ch_in, collective_id in zip(
+                ir.children, assembled, replayed, collective_ids, strict=True
+            )
+        )
+        if ir.operation is not None:
+            actors.append(
+                default_node_single(
+                    context, ir.operation, ir_context, ch_out, assembled[0]
+                )
+                if len(assembled) == 1
+                else default_node_multi(
+                    context, ir.operation, ir_context, ch_out, assembled
+                )
+            )
+        await gather_in_task_group(*actors)
+        if ir.warning_message is not None:
+            # All concatenation collectives are closed, so their first ID can be reused.
+            await warn_if_fallback(
+                context,
+                comm,
+                collective_ids[0],
+                ir.warning_message,
+                chs_in,
+                input_metadatas,
+            )
+
+
+@generate_ir_sub_network.register(Fallback)
+def _(
+    ir: Fallback, rec: SubNetGenerator
+) -> tuple[dict[IR, list[Any]], dict[IR, ChannelManager]]:
+    nodes, channels = process_children(ir, rec)
+    channels[ir] = ChannelManager(rec.state["context"])
+    nodes[ir] = [
+        fallback_actor(
+            rec.state["context"],
+            rec.state["comm"],
+            ir,
+            ir_context_for_node(rec, ir),
+            channels[ir].reserve_input_slot(),
+            tuple(channels[child].reserve_output_slot() for child in ir.children),
+            collective_ids=rec.state["collective_id_map"][ir],
         )
     ]
     return nodes, channels

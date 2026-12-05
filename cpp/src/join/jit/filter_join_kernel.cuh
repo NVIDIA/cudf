@@ -53,7 +53,7 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
     if constexpr (is_null_aware) {
       // Null-aware path: pass optional<T> inputs, get optional<bool> result
       cuda::std::optional<uint8_t> result{0};
-      auto row_error       = Accessors::map([&]<typename... A>() {
+      auto row_error = Accessors::map([&]<typename... A>() {
         return operation(left_indices[i],
                          right_indices[i],
                          &result,
@@ -71,7 +71,7 @@ __device__ void filter_join_kernel(cudf::size_type num_rows,
         continue;
       }
       uint8_t result{0};
-      auto row_error       = Accessors::map([&]<typename... A>() {
+      auto row_error = Accessors::map([&]<typename... A>() {
         return operation(left_indices[i],
                          right_indices[i],
                          &result,

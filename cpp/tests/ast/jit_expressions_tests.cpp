@@ -373,7 +373,7 @@ TEST_F(JITExpressionTest, UdfErrorReportsContext)
   };
   check([&] { return run_column(table, call); });
   std::array<std::reference_wrapper<cudf::ast::expression const>, 1> expressions{call};
-  auto program = cudf::transform_program{table, expressions, modules()};
+  auto program = cudf::transform_program{table, expressions, cudf::test::get_udf_fragments()};
   check([&] { return program.run(table); });
 }
 

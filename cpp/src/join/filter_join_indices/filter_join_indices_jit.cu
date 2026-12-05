@@ -328,12 +328,8 @@ execute_join_filter(cudf::table_view const& left,
                                        stream,
                                        mr);
   if (kind == join_kind::FULL_JOIN) {
-    return detail::finalize_full_join(std::move(filtered),
-                                      left.num_rows(),
-                                      right.num_rows(),
-                                      std::nullopt,
-                                      stream,
-                                      mr.get_temporary_mr());
+    return detail::finalize_full_join(
+      std::move(filtered), left.num_rows(), right.num_rows(), stream, mr);
   }
   return filtered;
 }

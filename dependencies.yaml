@@ -1399,7 +1399,7 @@ dependencies:
     common:
       - output_types: [conda]
         packages:
-          - &numba_cuda_mlir numba-cuda-mlir>=0.3.0
+          - &numba_cuda_mlir numba-cuda-mlir>=0.6.1
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
@@ -1407,12 +1407,12 @@ dependencies:
               cuda: "12.*"
               cuda_suffixed: "true"
             packages:
-              - numba-cuda-mlir[cu12]>=0.3.0
+              - numba-cuda-mlir[cu12]>=0.6.1
           - matrix:
               cuda: "13.*"
               cuda_suffixed: "true"
             packages:
-              - numba-cuda-mlir[cu13]>=0.3.0
+              - numba-cuda-mlir[cu13]>=0.6.1
           # fallback to numba-cuda-mlir with no extra CUDA packages if
           # 'cuda_suffixed' isn't true
           - matrix:

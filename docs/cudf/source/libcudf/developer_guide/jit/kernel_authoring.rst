@@ -40,7 +40,7 @@ Place the kernel in ``cpp/src/sample_ternary_op_kernel/jit/ternary_op_kernel.cu`
    :language: cpp
    :start-at: #include <cudf/column/column_device_view_base.cuh>
 
-:ref:`__cudf_kernel <jit-authoring-kernel>` is the entry-point name required by `cudf::get_lto_linked_kernel <https://github.com/NVIDIA/cudf/blob/06447e1ee9c67d71c354248e67588c1d2f54449a/cpp/src/jit/cache.hpp#L150>`__. C linkage keeps the exported name independent of the kernel's C++ namespace and template parameters. Its pointer arguments let the host launch it without knowing the element types at compile time.
+:ref:`__cudf_kernel <jit-authoring-kernel>` is the entry-point name required by ``cudf::get_lto_linked_kernel``. C linkage keeps the exported name independent of the kernel's C++ namespace and template parameters. Its pointer arguments let the host launch it without knowing the element types at compile time.
 
 ``#pragma nv_hdrstop`` marks the end of the source prefix used to create a **precompiled header (PCH)**. With PCH enabled, NVRTC can reuse the compiler state produced by processing that prefix. The generated ``kernel_instance.cuh`` follows the pragma so each compilation processes its own ``CUDF_KERNEL_INSTANCE``, ``CUDF_TRANSFORM_UDF_TYPE``, and ``CUDF_TRANSFORM_UDF_INDEXED`` definitions.
 

@@ -526,9 +526,11 @@ rtcx::blob get_udf_adapter(std::string_view symbol,
 #include <cudf/udf_includes.hpp>
 #pragma nv_hdrstop
 
+namespace adaptee {{
 extern "C" __device__ cudf::errc {0}({1});
+}}
 
-extern "C" __device__ cudf::errc {3}({1}) {{ return ::{0}({2}); }}
+extern "C" __device__ cudf::errc {3}({1}) {{ return adaptee::{0}({2}); }}
 )CUDA",
                             symbol,
                             declarations,

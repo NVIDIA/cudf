@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING, Literal, cast, overload
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+from packaging.version import Version
 
 import pylibcudf as plc
 
@@ -24,10 +25,14 @@ from cudf.core.accessors.base_accessor import BaseAccessor
 from cudf.core.accessors.lists import ListMethods
 from cudf.core.column.column import ColumnBase, as_column, column_empty
 from cudf.core.dtypes import ListDtype
+from cudf.errors import MixedTypeError
+from cudf.options import _allow_pandas_fallback, _pandas_fallback_method
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     can_convert_to_column,
 )
+
+_ARROW_HAS_UNICODE_DIGIT = Version(pa.__version__) >= Version("21")
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -141,7 +146,51 @@ class StringMethods(BaseAccessor):
                 new_col = new_col.astype(
                     np.dtype("float64" if new_col.has_nulls() else "int64")
                 )
+        elif (
+            not len(new_col)
+            and self._column.dtype == np.dtype("object")
+            and _allow_pandas_fallback()
+        ):
+            new_col = new_col.astype(np.dtype("int64"))
         return self._return_or_inplace(new_col)
+
+    def _pandas_arrow_strings(self) -> bool:
+        dtype = self._column.dtype
+        return (
+            isinstance(dtype, pd.StringDtype)
+            and dtype.storage == "pyarrow"
+            and _allow_pandas_fallback()
+        )
+
+    def _check_pandas_end_anchor(self, pat: str) -> None:
+        if (
+            "$" in pat
+            and self._pandas_arrow_strings()
+            and any(
+                match[1]
+                for match in re.finditer(
+                    r"\\.|\[\^?\]?(?:\\.|[^\\\]])*\]|(\$)", pat
+                )
+            )
+        ):
+            raise NotImplementedError("Arrow regex end anchors require pandas")
+
+    def _check_pandas_list_result(self) -> None:
+        dtype = self._column.dtype
+        if (
+            _allow_pandas_fallback()
+            and isinstance(dtype, pd.StringDtype)
+            and (
+                not len(self._column)
+                or self._column.has_nulls()
+                or (dtype.storage == "pyarrow" and dtype.na_value is pd.NA)
+            )
+        ):
+            # Preserve object dtype and missing-value sentinels that native
+            # conversion cannot represent for these list results.
+            raise MixedTypeError(
+                "Pandas string operations return object lists"
+            )
 
     def htoi(self) -> Series | Index:
         """
@@ -203,6 +252,7 @@ class StringMethods(BaseAccessor):
         else:
             return self.get(key)
 
+    @_pandas_fallback_method
     def len(self) -> Series | Index:
         r"""
         Computes the length of each element in the Series/Index.
@@ -604,6 +654,7 @@ class StringMethods(BaseAccessor):
 
         return self._return_or_inplace(data)
 
+    @_pandas_fallback_method
     def extract(
         self, pat: str, flags: int = 0, expand: bool = True
     ) -> DataFrame | Series | Index:
@@ -687,6 +738,15 @@ class StringMethods(BaseAccessor):
         if group_names:
             pat = self._remove_named_capture_groups(pat)
         data = self._column.extract(pat, flags)
+        if (
+            self._column.dtype == np.dtype("object")
+            and _allow_pandas_fallback()
+            and any(column.has_nulls() for column in data.values())
+        ):
+            # Object output can distinguish missing input from an unmatched group.
+            raise MixedTypeError(
+                "Object string extraction requires pandas for null results"
+            )
         if len(data) == 1 and not expand:
             return self._return_or_inplace(
                 data[0], replace_name=group_names.get(0)
@@ -741,6 +801,7 @@ class StringMethods(BaseAccessor):
             position += 1
         return "".join(result)
 
+    @_pandas_fallback_method
     def contains(
         self,
         pat: str | Sequence,
@@ -888,8 +949,19 @@ class StringMethods(BaseAccessor):
                 "`case=False` only supported when `regex=False`"
             )
 
+        if (
+            na is pd.NA
+            and self._column.dtype == np.dtype("object")
+            and self._column.has_nulls()
+            and _allow_pandas_fallback()
+        ):
+            raise MixedTypeError(
+                "Object string results cannot preserve explicit pd.NA"
+            )
+
         if is_scalar(pat):
             if regex:
+                self._check_pandas_end_anchor(cast("str", pat))
                 pat = self._remove_named_capture_groups(pat)  # type: ignore[arg-type]
                 result_col = self._column.contains_re(pat, flags)
             else:
@@ -1035,6 +1107,7 @@ class StringMethods(BaseAccessor):
             repeats = as_column(repeats, dtype=np.dtype(np.int64))  # type: ignore[assignment]
         return self._return_or_inplace(self._column.repeat_strings(repeats))  # type: ignore[arg-type]
 
+    @_pandas_fallback_method
     def replace(
         self,
         pat: str | Sequence,
@@ -1140,6 +1213,11 @@ class StringMethods(BaseAccessor):
 
         # Pandas forces non-regex replace when pat is a single-character
         if regex is True and len(pat) > 0:
+            self._check_pandas_end_anchor(cast("str", pat))
+            if _allow_pandas_fallback() and re.search(r"\\[0-9]", repl):
+                raise NotImplementedError(
+                    "Regex replacement backreferences require pandas"
+                )
             result = self._column.replace_re(
                 pat,  # type: ignore[arg-type]
                 repl,
@@ -1655,6 +1733,7 @@ class StringMethods(BaseAccessor):
             )
         )
 
+    @_pandas_fallback_method
     def isdigit(self) -> Series | Index:
         """
         Check whether all characters in each string are digits.
@@ -1717,6 +1796,14 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
+        if (
+            _ARROW_HAS_UNICODE_DIGIT
+            and self._pandas_arrow_strings()
+            and self._column.contains_re(r"[^\x00-\x7f]", 0).any()
+        ):
+            raise NotImplementedError(
+                "Arrow Unicode digit classification requires pandas"
+            )
         return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.DIGIT
@@ -2458,6 +2545,7 @@ class StringMethods(BaseAccessor):
             start = np.iinfo(np.int32).max
         return self.slice_replace(start, start, repl)
 
+    @_pandas_fallback_method
     def get(self, i: int = 0) -> Series | Index:
         """
         Extract element from each component at specified position.
@@ -2500,7 +2588,16 @@ class StringMethods(BaseAccessor):
         dtype: str
         """
         if isinstance(self._column.dtype, ListDtype):
-            return ListMethods(self._parent).get(i)
+            result = ListMethods(self._parent).get(i)
+            if _allow_pandas_fallback() and isinstance(
+                self._column.dtype.leaf_type, pd.StringDtype
+            ):
+                if result._column.has_nulls():
+                    raise MixedTypeError(
+                        "Pandas list indexing can return strings and NaN"
+                    )
+                return result.astype(object)
+            return result
         str_lens = self.len()
         if i < 0:
             next_index = i - 1
@@ -2577,6 +2674,7 @@ class StringMethods(BaseAccessor):
             )
         )
 
+    @_pandas_fallback_method
     def split(
         self,
         pat: str | None = None,
@@ -2726,7 +2824,13 @@ class StringMethods(BaseAccessor):
 
         result_table: StringColumn | dict[int, StringColumn]
         if expand:
-            if self._column.is_all_null:
+            if (
+                isinstance(self._parent, cudf.Index)
+                and not len(self._column)
+                and _allow_pandas_fallback()
+            ):
+                result_table = {}
+            elif self._column.is_all_null:
                 result_table = {0: self._column.copy()}
             else:
                 if regex is True:
@@ -2743,6 +2847,7 @@ class StringMethods(BaseAccessor):
                 else:
                     result_table = data
         else:
+            self._check_pandas_list_result()
             if regex is True:
                 result_table = self._column.split_record_re(pat, n)
             else:
@@ -2755,6 +2860,7 @@ class StringMethods(BaseAccessor):
 
         return self._return_or_inplace(result_table, expand=expand)
 
+    @_pandas_fallback_method
     def rsplit(
         self,
         pat: str | None = None,
@@ -2922,6 +3028,7 @@ class StringMethods(BaseAccessor):
                 else:
                     result_table = data
         else:
+            self._check_pandas_list_result()
             if regex is True:
                 result_table = self._column.rsplit_record_re(pat, n)
             else:
@@ -2932,6 +3039,15 @@ class StringMethods(BaseAccessor):
                     n,
                 )
 
+        if (
+            expand
+            and len(result_table) == 1
+            and isinstance(self._parent, cudf.Index)
+            and _allow_pandas_fallback()
+        ):
+            raise NotImplementedError(
+                "Expanded Index right split may return an Index"
+            )
         return self._return_or_inplace(result_table, expand=expand)
 
     def split_part(
@@ -3678,6 +3794,7 @@ class StringMethods(BaseAccessor):
             )
         return self._return_or_inplace(self._column.wrap(width))
 
+    @_pandas_fallback_method
     def count(self, pat: str, flags: int = 0) -> Series | Index:
         r"""
         Count occurrences of pattern in each string of the Series/Index.
@@ -3744,6 +3861,13 @@ class StringMethods(BaseAccessor):
             raise NotImplementedError(
                 "unsupported value for `flags` parameter"
             )
+        self._check_pandas_end_anchor(pat)
+        if _allow_pandas_fallback() and self._column.dtype == np.dtype(
+            "object"
+        ):
+            raise NotImplementedError(
+                "Pandas object string counts require pandas"
+            )
         pat = self._remove_named_capture_groups(pat)
         return self._return_integer(self._column.count_re(pat, flags))
 
@@ -3767,6 +3891,7 @@ class StringMethods(BaseAccessor):
             self._column.findall(method, pat, flags)
         )
 
+    @_pandas_fallback_method
     def findall(self, pat: str, flags: int = 0) -> Series | Index:
         """
         Find all occurrences of pattern or regular expression in the
@@ -3832,6 +3957,7 @@ class StringMethods(BaseAccessor):
             The `flags` parameter currently only supports re.DOTALL,
             re.MULTILINE and re.IGNORECASE.
         """
+        self._check_pandas_list_result()
         return self._findall(plc.strings.findall.findall, pat, flags)
 
     def find_re(self, pat: str, flags: int = 0) -> Series | Index:
@@ -4219,6 +4345,7 @@ class StringMethods(BaseAccessor):
             )
         return self._return_integer(new_col)
 
+    @_pandas_fallback_method
     def find(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4264,6 +4391,7 @@ class StringMethods(BaseAccessor):
         """
         return self._find(plc.strings.find.find, sub, start, end)
 
+    @_pandas_fallback_method
     def rfind(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4313,6 +4441,7 @@ class StringMethods(BaseAccessor):
         """
         return self._find(plc.strings.find.rfind, sub, start, end)
 
+    @_pandas_fallback_method
     def index(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4373,6 +4502,7 @@ class StringMethods(BaseAccessor):
         else:
             return result
 
+    @_pandas_fallback_method
     def rindex(
         self, sub: str, start: int = 0, end: int | None = None
     ) -> Series | Index:
@@ -4433,6 +4563,7 @@ class StringMethods(BaseAccessor):
         else:
             return result
 
+    @_pandas_fallback_method
     def match(
         self,
         pat: str,
@@ -4499,6 +4630,16 @@ class StringMethods(BaseAccessor):
         if not _is_supported_regex_flags(flags):
             raise NotImplementedError(
                 "unsupported value for `flags` parameter"
+            )
+        self._check_pandas_end_anchor(pat)
+        if (
+            na is no_default
+            and self._column.dtype == np.dtype("object")
+            and self._column.has_nulls()
+            and _allow_pandas_fallback()
+        ):
+            raise MixedTypeError(
+                "Pandas match can return booleans and nulls in object results"
             )
         pat = self._remove_named_capture_groups(pat)
         result = self._column.matches_re(pat, flags)

@@ -72,6 +72,7 @@ from cudf.core.dtypes import (
 )
 from cudf.core.mixins import BinaryOperand, Reducible
 from cudf.errors import MixedTypeError
+from cudf.options import _allow_pandas_fallback
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -1966,6 +1967,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if not self.has_nulls(include_nan=True):
             return self.copy()
         elif method is None:
+            if (
+                fill_value is pd.NA
+                and self.dtype == np.dtype("object")
+                and _allow_pandas_fallback()
+            ):
+                raise MixedTypeError(
+                    "Object strings cannot represent an explicit pd.NA fill"
+                )
             if is_scalar(fill_value) and (
                 is_na_like(fill_value)
                 or (

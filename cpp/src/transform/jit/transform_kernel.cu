@@ -23,7 +23,8 @@ extern "C" {
 
 using transform_udf_type = CUDF_TRANSFORM_UDF_TYPE;
 
-/// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI mangling.
+/// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI
+/// mangling.
 __device__ transform_udf_type cudf_transform_udf;
 
 /// @brief The entry point for the kernel.

@@ -26,7 +26,8 @@ using transform_udf_type = CUDF_TRANSFORM_UDF_TYPE;
 /// @brief UDF entry point for the kernel.
 __device__ transform_udf_type cudf_transform_udf;
 
-/// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI mangling.
+/// @brief The entry point for the kernel. C-ABI is used to reference the kernel independent of ABI
+/// mangling.
 __global__ void cudf_kernel_entry(size_type num_rows,
                                   size_type const* __restrict__ left_indices,
                                   size_type const* __restrict__ right_indices,

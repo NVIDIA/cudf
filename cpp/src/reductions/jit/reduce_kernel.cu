@@ -47,7 +47,10 @@ __device__ errc __cudf_all_true(bool* selected)
   return errc::SUCCESS;
 }
 
-__device__ errc __cudf_all_true_indexed(size_type, bool* selected) { return __cudf_all_true(selected); }
+__device__ errc __cudf_all_true_indexed(size_type, bool* selected)
+{
+  return __cudf_all_true(selected);
+}
 
 static_assert(sizeof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_SIZE &&
                 alignof(CUDF_REDUCE_STATE) == CUDF_REDUCE_STATE_ALIGNMENT,

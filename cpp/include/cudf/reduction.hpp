@@ -308,8 +308,8 @@ using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
  * Callback error codes are merged as returned using the maximum error code and propagated
  * alongside state as values. Errors from initialization, update, or merge do not short-circuit
  * later callbacks or trigger conditional error handling. UDFs decide how to handle errors and
- * must leave state safe for subsequent callbacks to consume, even when returning an error. With @c
- * fallible::YES, the merged error is reported after device execution completes.
+ * must leave state safe for subsequent callbacks to consume, even when returning an error. The
+ * merged error is reported after device execution completes.
  *
  * Inputs follow transform's decoded types, including dictionary keys and @c cudf::string_view.
  * State and outputs support fixed-width types and strings.
@@ -342,14 +342,13 @@ struct reduce_udf {
  *
  * @throws std::invalid_argument for mismatched input lengths, unsupported state/output types, or
  * filter inputs supplied without a filter symbol
- * @throws cudf::evaluation_error for callback failures when `is_fallible` is `fallible::YES`
+ * @throws cudf::evaluation_error for callback failures
  * @param udf Compiled fragments and callback symbols
  * @param inputs Inputs in callback order
  * @param state_types State fields in callback order
  * @param outputs Returned types in finalization order
  * @param filter_inputs Inputs for the filter callback; empty by default. Supplying inputs requires
  * a nonempty `udf.filter`.
- * @param is_fallible Whether to check and propagate callback errors.
  * @param stream Execution stream
  * @param mr Output and temporary memory resources
  * @return One single-row column per output
@@ -360,7 +359,6 @@ std::vector<std::unique_ptr<column>> reduce(
   std::span<data_type const> state_types,
   std::span<data_type const> outputs,
   std::span<reduce_input const> filter_inputs = {},
-  fallible is_fallible                        = fallible::YES,
   cuda::stream_ref stream                     = cudf::get_default_stream(),
   cudf::memory_resources mr                   = cudf::get_current_device_resource_ref());
 

@@ -40,7 +40,6 @@ enum class phase : int8_t {
   FINALIZE = 2   ///< Finalize an already reduced state into output columns.
 };
 
-/** @brief Evaluate the filter before loading values for the update callback. */
 template <bool NullAware,
           typename Inputs,
           typename FilterInputs,
@@ -241,15 +240,6 @@ __device__ void finalize(State const& state,
  * @tparam Outputs Type list of output accessors in finalization-parameter order
  * @tparam BlockSize Number of threads per block
  * @tparam UseWarpReduce Use warp shuffles and shared warp leaders; otherwise use global scratch
- * @tparam Filter Callable selecting rows before the update callback
- * @tparam State State containing values and error
- * @tparam Init Callable `errc(state pointers...)` that initializes every field to its identity
- * @tparam Update Callable `errc(row, state pointers..., input values...)`
- * @tparam Merge Callable `errc(destination pointers..., source values...)`
- * @tparam Finalize Callable `errc(output pointers..., state values...)`
- *
- * @param phase Reduction phase to execute
- * @param num_rows Count of input rows
  * @param inputs Device input views consumed by the update accessors in `REDUCE`
  * @param filter_inputs Device input views consumed by the filter accessors in `REDUCE`
  * @param outputs Device array of `Outputs::size` single-row views, used only during finalization

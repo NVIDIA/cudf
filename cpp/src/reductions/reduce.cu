@@ -4,11 +4,11 @@
  */
 
 #include "jit/cache.hpp"
+#include "jit/error.hpp"
 #include "jit/helpers.hpp"
 #include "jit/reflect.hpp"
 #include "jit/util.hpp"
 #include "reductions/jit/reduce_kernel.cuh"
-#include "runtime/context.hpp"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
@@ -37,13 +37,11 @@
 #include <rtcx/rtcx.hpp>
 
 #include <algorithm>
-#include <bit>
 #include <cstddef>
 #include <cstdint>
 #include <format>
 #include <functional>
 #include <iterator>
-#include <limits>
 #include <memory>
 #include <optional>
 #include <ranges>
@@ -51,7 +49,6 @@
 #include <stdexcept>
 #include <string>
 #include <string_view>
-#include <tuple>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -155,9 +152,6 @@ struct reflection {
   };
 
   struct kernel {
-    std::vector<std::string> input_types{};
-    std::vector<std::string> filter_input_types{};
-    std::vector<std::string> output_types{};
     std::vector<std::string> state_types{};
     detail::layout state_layout{};
     int32_t block_size = default_block_size;
@@ -286,9 +280,9 @@ struct reflection {
       reflection::inputs(filter_inputs, filter_input_is_optional);
     auto [output_types, output_accessors] = reflection::outputs(outputs, output_is_optional);
     auto state_types                      = reflection::state(states, state_is_optional);
-    auto layout      = reflection::state_layout(states, state_is_optional);
-    auto block_size  = block_size_from_layout(layout);
-    auto warp_reduce = use_warp_reduce(layout);
+    auto layout                           = reflection::state_layout(states, state_is_optional);
+    auto block_size                       = block_size_from_layout(layout);
+    auto warp_reduce                      = use_warp_reduce(layout);
 
     auto pointer_type    = [](auto const& type) { return type + "*"; };
     auto output_pointers = output_types | std::views::transform(pointer_type);
@@ -297,9 +291,6 @@ struct reflection {
     std::string const filter_outputs[]{"bool*"};
 
     return {
-      .input_types        = input_types,
-      .filter_input_types = filter_types,
-      .output_types       = output_types,
       .state_types        = state_types,
       .state_layout       = layout,
       .block_size         = block_size,
@@ -473,7 +464,6 @@ struct scope_t {
   cuda::device_buffer<std::byte> result;
   cuda::device_buffer<std::byte> scratch;
   size_t filter_offset;
-  fallible is_fallible;
   cuda::stream_ref stream;
   memory_resources mr;
 
@@ -499,7 +489,6 @@ struct scope_t {
           std::span<data_type const> types,
           size_type num_segments,
           bool nullable,
-          fallible is_fallible,
           cuda::stream_ref stream,
           memory_resources mr)
     : input_views(
@@ -522,7 +511,6 @@ struct scope_t {
       result(stream, mr.get_temporary_mr()),
       scratch(stream, mr.get_temporary_mr()),
       filter_offset(inputs.size()),
-      is_fallible(is_fallible),
       stream(stream),
       mr(mr)
   {
@@ -560,14 +548,6 @@ struct scope_t {
       host_span<mutable_column_device_view_core const>{
         host_outputs.data(), host_outputs.size(), true},
       stream);
-  }
-
-  // Host-side error checking, null counts and string sizes require completed readbacks.
-  bool needs_host_readback() const
-  {
-    return is_fallible == fallible::YES || std::ranges::any_of(outputs, [](auto const& output) {
-             return output.nullable() || output.type.id() == type_id::STRING;
-           });
   }
 
   static std::unique_ptr<column> finalize_string(output_t& output,
@@ -614,15 +594,11 @@ struct scope_t {
       }
     }
 
-    if (needs_host_readback()) { detail::sync_stream(stream); }
+    detail::sync_stream(stream);
 
-    if (is_fallible == fallible::YES) {
-      auto error = *std::max_element(host_errors.data(), host_errors.data() + host_errors.size());
-      CUDF_EXPECTS(error == errc::SUCCESS,
-                   std::format("Reduction UDF evaluation failed with error `{}`", to_string(error)),
-                   evaluation_error,
-                   error);
-    }
+    auto error = *std::max_element(host_errors.data(), host_errors.data() + host_errors.size());
+    detail::handle_evaluation_status(
+      detail::evaluation_status::make(error, -1), {}, "Reduction UDF evaluation");
 
     std::vector<std::unique_ptr<column>> columns;
 
@@ -718,7 +694,6 @@ std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
                                             std::span<data_type const> state_types,
                                             std::span<data_type const> types,
                                             std::span<reduce_input const> filter_inputs,
-                                            fallible is_fallible,
                                             cuda::stream_ref stream,
                                             memory_resources mr)
 {
@@ -729,7 +704,7 @@ std::vector<std::unique_ptr<column>> reduce(reduce_udf const& udf,
   auto rows               = shape.rows.value_or(0);
   auto [compiled, config] = get_kernel(udf, inputs, filter_inputs, state_types, types);
 
-  scope_t scope(inputs, filter_inputs, types, 1, optional_values, is_fallible, stream, mr);
+  scope_t scope(inputs, filter_inputs, types, 1, optional_values, stream, mr);
 
   launch_reduce(compiled.get(), config, rows, scope);
 

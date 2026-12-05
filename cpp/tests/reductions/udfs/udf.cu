@@ -63,11 +63,6 @@ __device__ errc error_filter(bool* selected)
   return errc::ARITHMETIC_OVERFLOW;
 }
 
-__device__ errc error_update(optional<int64_t>*, optional<int64_t>*, optional<int32_t>)
-{
-  return errc::DIVISION_BY_ZERO;
-}
-
 __device__ errc error_init(optional<int64_t>* sum, optional<int64_t>* count)
 {
   *sum   = nullopt;

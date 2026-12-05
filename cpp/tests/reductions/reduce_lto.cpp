@@ -99,7 +99,6 @@ TEST_F(ReduceUdf, EmptyStateAndOutputs)
   } catch (cudf::evaluation_error const& error) {
     EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
   }
-  EXPECT_NO_THROW(cudf::reduce(udf, {}, {}, {}, {}, cudf::fallible::NO));
 }
 
 TEST_F(ReduceUdf, ScalarOnly)
@@ -164,8 +163,6 @@ TEST_F(ReduceUdf, NullHandling)
     auto result = cudf::reduce(udf, inputs, state_types, output_types);
 
     expect_sum_count_avg(result, test.expected_sum, test.expected_count);
-    result = cudf::reduce(udf, inputs, state_types, output_types, {}, cudf::fallible::NO);
-    expect_sum_count_avg(result, test.expected_sum, test.expected_count);
     auto indexed_filter           = udf;
     indexed_filter.indexed_filter = true;
     result                        = cudf::reduce(indexed_filter, inputs, state_types, output_types);
@@ -183,9 +180,7 @@ TEST_F(ReduceUdf, NullHandling)
 
     ASSERT_EQ(result.size(), std::size(types));
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_raw_sum);
-    result = cudf::reduce(raw, inputs, types, types, {}, cudf::fallible::NO);
     EXPECT_FALSE(result[0]->nullable());
-    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[0], expected_raw_sum);
   }
 }
 
@@ -208,6 +203,12 @@ TEST_F(ReduceUdf, FusedOutput)
   ASSERT_EQ(result.size(), std::size(outputs));
   expect_sum_count_avg(std::span{result}.first(std::size(output_types)), 120, 3);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result[std::size(output_types)], expected_qualifies);
+
+  EXPECT_NE(result[0]->view().head(), result[1]->view().head());
+  EXPECT_NE(result[0]->view().null_mask(), result[1]->view().null_mask());
+  auto sum = std::move(result[0]);
+  result.clear();
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*sum, (wrapper<int64_t>{{120}, {true}}));
 }
 
 TEST_F(ReduceUdf, FilterPushDownReduction)
@@ -344,31 +345,6 @@ TEST_F(ReduceUdf, MultiInput)
   expect_sum_count_avg(result, 195, 2);
 }
 
-TEST_F(ReduceUdf, MultiOutput)
-{
-  wrapper<int32_t> values{1, 2, 9};
-
-  constexpr int64_t expected_sum = 12;
-
-  wrapper<int64_t> expected_retained_sum{{expected_sum}, {true}};
-
-  cudf::reduce_input inputs[]{values};
-
-  auto udf = sum_count_avg_udf("sum_update");
-
-  auto result = cudf::reduce(udf, inputs, state_types, output_types);
-
-  expect_sum_count_avg(result, expected_sum, 3);
-
-  EXPECT_NE(result[0]->view().head(), result[1]->view().head());
-  EXPECT_NE(result[0]->view().null_mask(), result[1]->view().null_mask());
-
-  auto sum = std::move(result[0]);
-
-  result.clear();
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*sum, expected_retained_sum);
-}
-
 TEST_F(ReduceUdf, DictionaryInput)
 {
   wrapper<int32_t> values{{10, 99, 10, 20, -5}, {true, false, true, true, true}};
@@ -446,7 +422,7 @@ TEST_F(ReduceUdf, StringStateAndOutput)
       auto expected_length = na ? wrapper<int32_t>{length} : wrapper<int32_t>{{length}, {valid}};
       cudf::reduce_input inputs[]{input->view()};
 
-      auto result = cudf::reduce(udf, inputs, states, outputs, {}, cudf::fallible::NO);
+      auto result = cudf::reduce(udf, inputs, states, outputs);
       ASSERT_EQ(result.size(), std::size(outputs));
       if (!test.expected_max.empty()) { EXPECT_NE(result[0]->view().head(), input->view().head()); }
       input.reset();  // The result must own its characters after the input is destroyed.
@@ -481,66 +457,37 @@ TEST_F(ReduceUdf, UserDataInput)
   expect_sum_count_avg(result, 64, 2);
 }
 
-TEST_F(ReduceUdf, TpchQ6Sales)
+TEST_F(ReduceUdf, ConditionalUpdatesAcrossInputSizes)
 {
-  // WHERE active AND quantity > 0, then SUM/COUNT/AVG(price * quantity).
-  wrapper<int32_t> price{10, 20, 30, 40, 50};
-  wrapper<int32_t> quantity{2, 0, 3, -1, 2};
-  wrapper<bool> active{true, true, false, true, true};
-
-  auto udf = sum_count_avg_udf("filtered_product_update");
-
-  cudf::reduce_input inputs[]{price, quantity, active};
-
-  auto result = cudf::reduce(udf, inputs, state_types, output_types);
-
-  expect_sum_count_avg(result, 120, 2);
-}
-
-TEST_F(ReduceUdf, CudaSourceTpchQ6SalesNullsAndEmptyInput)
-{
-  auto udf = sum_count_avg_udf("filtered_product_update");
-
-  for (int32_t rows : {0, 3}) {
-    // SQL SUM/AVG are NULL and COUNT(expression) is zero for empty or all-null input.
-
-    std::vector<int32_t> prices(rows, 10);
-    std::vector<bool> valid(rows, false);
-    std::vector<int32_t> quantities(rows, 2);
-    std::vector<bool> enabled(rows, true);
-
-    wrapper<int32_t> price(prices.begin(), prices.end(), valid.begin());
-    wrapper<int32_t> quantity(quantities.begin(), quantities.end());
-    wrapper<bool> active(enabled.begin(), enabled.end());
-
-    cudf::reduce_input inputs[]{price, quantity, active};
-
-    auto result = cudf::reduce(udf, inputs, state_types, output_types);
-    expect_sum_count_avg(result, 0, 0);
-  }
-}
-
-TEST_F(ReduceUdf, CudaSourceTpchQ6SalesLargeInput)
-{
-  // The same fused query over enough rows to require merging partial aggregates.
-  constexpr int32_t rows = 100'003;
-  std::vector<int32_t> prices(rows, 10);
-  std::vector<int32_t> quantities(rows, 2);
-  std::vector<bool> enabled(rows, true);
-
+  // Large inputs require merging partial aggregates.
+  constexpr int32_t large_rows = 100'003;
+  std::vector<int32_t> prices(large_rows, 10);
+  std::vector<int32_t> quantities(large_rows, 2);
+  std::vector<bool> enabled(large_rows, true);
   enabled.back() = false;
 
-  wrapper<int32_t> price(prices.begin(), prices.end());
-  wrapper<int32_t> quantity(quantities.begin(), quantities.end());
-  wrapper<bool> active(enabled.begin(), enabled.end());
-
-  constexpr int64_t expected_count = rows - 1;
-  constexpr int64_t expected_sum   = int64_t{20} * expected_count;
-
-  cudf::reduce_input inputs[]{price, quantity, active};
+  struct test_case {
+    wrapper<int32_t> price;
+    wrapper<int32_t> quantity;
+    wrapper<bool> active;
+    int64_t expected_sum;
+    int64_t expected_count;
+  };
+  test_case cases[]{
+    {{10, 20, 30, 40, 50}, {2, 0, 3, -1, 2}, {true, true, false, true, true}, 120, 2},
+    {{}, {}, {}, 0, 0},
+    {{{10, 10, 10}, {false, false, false}}, {2, 2, 2}, {true, true, true}, 0, 0},
+    {wrapper<int32_t>(prices.begin(), prices.end()),
+     wrapper<int32_t>(quantities.begin(), quantities.end()),
+     wrapper<bool>(enabled.begin(), enabled.end()),
+     int64_t{20} * (large_rows - 1),
+     large_rows - 1}};
 
   auto udf = sum_count_avg_udf("filtered_product_update");
-
-  auto result = cudf::reduce(udf, inputs, state_types, output_types);
-  expect_sum_count_avg(result, expected_sum, expected_count);
+  for (auto& test : cases) {
+    SCOPED_TRACE(cudf::column_view{test.price}.size());
+    cudf::reduce_input inputs[]{test.price, test.quantity, test.active};
+    auto result = cudf::reduce(udf, inputs, state_types, output_types);
+    expect_sum_count_avg(result, test.expected_sum, test.expected_count);
+  }
 }

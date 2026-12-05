@@ -13,6 +13,7 @@
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -35,10 +36,14 @@
 #include <cuda/iterator>
 #include <cuda/std/bit>
 #include <cuda/stream>
+#include <cuda/warp>
+#include <thrust/binary_search.h>
 #include <thrust/scan.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
 
+#include <cstdint>
+#include <limits>
 #include <stdexcept>
 
 namespace cudf {
@@ -776,7 +781,7 @@ CUDF_KERNEL void compute_tile_partition_numbers(Hasher hasher,
                                                 Partitioner partitioner,
                                                 size_type num_rows,
                                                 size_type num_partitions,
-                                                size_type* __restrict__ row_partition_numbers,
+                                                uint16_t* __restrict__ row_partition_numbers,
                                                 size_type* __restrict__ block_partition_sizes)
 {
   extern __shared__ size_type tile_partition_sizes[];
@@ -788,11 +793,18 @@ CUDF_KERNEL void compute_tile_partition_numbers(Hasher hasher,
   auto const tile_begin = static_cast<thread_index_type>(blockIdx.x) * INDICES_ROWS_PER_BLOCK;
   for (auto i = static_cast<thread_index_type>(threadIdx.x); i < INDICES_ROWS_PER_BLOCK;
        i += blockDim.x) {
-    auto const row = tile_begin + i;
-    if (row < num_rows) {
-      auto const partition       = partitioner(hasher(static_cast<size_type>(row)));
+    auto const row      = tile_begin + i;
+    auto const is_valid = row < num_rows;
+    auto const active   = cuda::device::lane_mask{__ballot_sync(~0u, is_valid)};
+    if (is_valid) {
+      auto const partition =
+        static_cast<uint16_t>(partitioner(hasher(static_cast<size_type>(row))));
       row_partition_numbers[row] = partition;
-      atomicAdd(&tile_partition_sizes[partition], size_type{1});
+      auto const peers           = cuda::device::warp_match_any(partition, active);
+      if ((peers & cuda::device::lane_mask::all_less()) == cuda::device::lane_mask::none()) {
+        cuda::atomic_ref<size_type, cuda::thread_scope_block>{tile_partition_sizes[partition]}
+          .fetch_add(cuda::std::popcount(peers.value()), cuda::memory_order_relaxed);
+      }
     }
   }
   __syncthreads();
@@ -803,7 +815,7 @@ CUDF_KERNEL void compute_tile_partition_numbers(Hasher hasher,
   }
 }
 
-CUDF_KERNEL void scatter_tile_row_indices(size_type const* __restrict__ row_partition_numbers,
+CUDF_KERNEL void scatter_tile_row_indices(uint16_t const* __restrict__ row_partition_numbers,
                                           size_type num_rows,
                                           size_type num_partitions,
                                           size_type const* __restrict__ scanned_block_sizes,
@@ -814,7 +826,6 @@ CUDF_KERNEL void scatter_tile_row_indices(size_type const* __restrict__ row_part
   extern __shared__ size_type warp_offsets[];
   auto const warp        = static_cast<int>(threadIdx.x) / cudf::detail::warp_size;
   auto const lane        = static_cast<int>(threadIdx.x) % cudf::detail::warp_size;
-  auto const lane_mask   = (1u << lane) - 1;
   auto* const my_offsets = warp_offsets + warp * num_partitions;
   auto const warp_begin  = static_cast<thread_index_type>(blockIdx.x) * INDICES_ROWS_PER_BLOCK +
                           warp * INDICES_ROWS_PER_WARP;
@@ -825,14 +836,20 @@ CUDF_KERNEL void scatter_tile_row_indices(size_type const* __restrict__ row_part
   }
   __syncthreads();
 
-  for (int i = 0; i < INDICES_ROWS_PER_WARP; i += cudf::detail::warp_size) {
-    auto const row      = warp_begin + i + lane;
+  constexpr int rows_per_lane = INDICES_ROWS_PER_WARP / cudf::detail::warp_size;
+  uint16_t partitions[rows_per_lane];
+#pragma unroll
+  for (int j = 0; j < rows_per_lane; ++j) {
+    auto const row      = warp_begin + j * cudf::detail::warp_size + lane;
     auto const is_valid = row < num_rows;
-    auto const active   = __ballot_sync(~0u, is_valid);
+    auto const active   = cuda::device::lane_mask{__ballot_sync(~0u, is_valid)};
     if (is_valid) {
       auto const partition = row_partition_numbers[row];
-      auto const peers     = __match_any_sync(active, partition);
-      if (lane == __ffs(peers) - 1) { my_offsets[partition] += __popc(peers); }
+      partitions[j]        = partition;
+      auto const peers     = cuda::device::warp_match_any(partition, active);
+      if ((peers & cuda::device::lane_mask::all_less()) == cuda::device::lane_mask::none()) {
+        my_offsets[partition] += cuda::std::popcount(peers.value());
+      }
     }
     __syncwarp();
   }
@@ -848,17 +865,21 @@ CUDF_KERNEL void scatter_tile_row_indices(size_type const* __restrict__ row_part
   }
   __syncthreads();
 
-  for (int i = 0; i < INDICES_ROWS_PER_WARP; i += cudf::detail::warp_size) {
-    auto const row      = warp_begin + i + lane;
+#pragma unroll
+  for (int j = 0; j < rows_per_lane; ++j) {
+    auto const row      = warp_begin + j * cudf::detail::warp_size + lane;
     auto const is_valid = row < num_rows;
-    auto const active   = __ballot_sync(~0u, is_valid);
+    auto const active   = cuda::device::lane_mask{__ballot_sync(~0u, is_valid)};
     if (is_valid) {
-      auto const partition                         = row_partition_numbers[row];
-      auto const peers                             = __match_any_sync(active, partition);
-      auto const base                              = my_offsets[partition];
-      gather_map[base + __popc(peers & lane_mask)] = static_cast<size_type>(row);
-      __syncwarp(active);
-      if (lane == __ffs(peers) - 1) { my_offsets[partition] = base + __popc(peers); }
+      auto const partition = partitions[j];
+      auto const peers     = cuda::device::warp_match_any(partition, active);
+      auto const lower     = peers & cuda::device::lane_mask::all_less();
+      auto const base      = my_offsets[partition];
+      gather_map[base + cuda::std::popcount(lower.value())] = static_cast<size_type>(row);
+      __syncwarp(active.value());
+      if (lower == cuda::device::lane_mask::none()) {
+        my_offsets[partition] = base + cuda::std::popcount(peers.value());
+      }
     }
     __syncwarp();
   }
@@ -871,22 +892,26 @@ CUDF_KERNEL void scatter_row_indices_atomic(size_type const* __restrict__ row_pa
                                             size_type* __restrict__ partition_cursors,
                                             size_type* __restrict__ gather_map)
 {
-  auto const lane      = static_cast<int>(threadIdx.x) % cudf::detail::warp_size;
-  auto const lane_mask = (1u << lane) - 1;
-  auto const stride    = cudf::detail::grid_1d::grid_stride();
+  auto const lane   = static_cast<int>(threadIdx.x) % cudf::detail::warp_size;
+  auto const stride = cudf::detail::grid_1d::grid_stride();
   for (auto base = cudf::detail::grid_1d::global_thread_id() - lane; base < num_rows;
        base += stride) {
     auto const row      = base + lane;
     auto const is_valid = row < num_rows;
-    auto const active   = __ballot_sync(~0u, is_valid);
+    auto const active   = cuda::device::lane_mask{__ballot_sync(~0u, is_valid)};
     if (is_valid) {
       auto const partition = row_partition_numbers[row];
-      auto const peers     = __match_any_sync(active, partition);
-      auto const leader    = __ffs(peers) - 1;
+      auto const peers     = cuda::device::warp_match_any(partition, active);
+      auto const lower     = peers & cuda::device::lane_mask::all_less();
       size_type offset     = 0;
-      if (lane == leader) { offset = atomicAdd(&partition_cursors[partition], __popc(peers)); }
-      offset                                         = __shfl_sync(peers, offset, leader);
-      gather_map[offset + __popc(peers & lane_mask)] = static_cast<size_type>(row);
+      if (lower == cuda::device::lane_mask::none()) {
+        offset =
+          cuda::atomic_ref<size_type, cuda::thread_scope_device>{partition_cursors[partition]}
+            .fetch_add(cuda::std::popcount(peers.value()), cuda::memory_order_relaxed);
+      }
+      offset = cuda::device::warp_shuffle_idx(
+        offset, cuda::std::countr_zero(peers.value()), peers.value());
+      gather_map[offset + cuda::std::popcount(lower.value())] = static_cast<size_type>(row);
     }
   }
 }
@@ -916,12 +941,13 @@ std::pair<std::unique_ptr<column>, std::vector<size_type>> hash_partition_indice
   auto const tile_shared_memory =
     static_cast<std::size_t>(INDICES_WARPS) * num_partitions * sizeof(size_type);
 
-  if (tile_shared_memory <= max_shared_memory) {
+  if (tile_shared_memory <= max_shared_memory &&
+      num_partitions <= static_cast<size_type>(std::numeric_limits<uint16_t>::max())) {
     // Per-tile histograms, scanned in partition-major order, give each tile's output position in
     // each partition. The scatter then ranks rows in input order, so the result is always stable.
     auto const grid_size = cudf::detail::div_rounding_up_safe(num_rows, INDICES_ROWS_PER_BLOCK);
     auto const num_block_sizes = static_cast<std::size_t>(grid_size) * num_partitions;
-    cuda::device_buffer<size_type> row_partition_numbers(stream, temp_mr, num_rows, cuda::no_init);
+    cuda::device_buffer<uint16_t> row_partition_numbers(stream, temp_mr, num_rows, cuda::no_init);
     cuda::device_buffer<size_type> block_partition_sizes(
       stream, temp_mr, num_block_sizes, cuda::no_init);
 
@@ -936,16 +962,16 @@ std::pair<std::unique_ptr<column>, std::vector<size_type>> hash_partition_indice
                                                      block_partition_sizes.data());
     CUDF_CUDA_TRY(cudaGetLastError());
 
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                            block_partition_sizes.begin(),
                            block_partition_sizes.end(),
                            block_partition_sizes.begin());
 
     // The scanned size of block 0 in partition p is the offset of partition p
     auto offsets =
-      cudf::detail::make_zeroed_device_buffer_async<size_type>(num_partitions + 1, stream, temp_mr);
+      cuda::device_buffer<size_type>(stream, temp_mr, num_partitions + 1, cuda::no_init);
     thrust::transform(
-      rmm::exec_policy_nosync(stream, temp_mr),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>(0),
       cuda::counting_iterator<size_type>(num_partitions + 1),
       offsets.begin(),
@@ -969,42 +995,14 @@ std::pair<std::unique_ptr<column>, std::vector<size_type>> hash_partition_indice
   }
 
   cuda::device_buffer<size_type> row_partition_numbers(stream, temp_mr, num_rows, cuda::no_init);
-  thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>(0),
                     cuda::counting_iterator<size_type>(num_rows),
                     row_partition_numbers.begin(),
                     [hasher, partitioner] __device__(size_type row) -> size_type {
                       return partitioner(hasher(row));
                     });
-
-  // HistogramEven writes num_partitions bins; the extra element becomes num_rows after the scan
-  auto offsets =
-    cudf::detail::make_zeroed_device_buffer_async<size_type>(num_partitions + 1, stream, temp_mr);
-  {
-    std::size_t temp_storage_bytes{};
-    CUDF_CUDA_TRY(cub::DeviceHistogram::HistogramEven(nullptr,
-                                                      temp_storage_bytes,
-                                                      row_partition_numbers.data(),
-                                                      offsets.data(),
-                                                      num_partitions + 1,
-                                                      size_type{0},
-                                                      num_partitions,
-                                                      num_rows,
-                                                      stream.get()));
-    cuda::device_buffer<std::byte> temp_storage(stream, temp_mr, temp_storage_bytes, cuda::no_init);
-    CUDF_CUDA_TRY(cub::DeviceHistogram::HistogramEven(temp_storage.data(),
-                                                      temp_storage_bytes,
-                                                      row_partition_numbers.data(),
-                                                      offsets.data(),
-                                                      num_partitions + 1,
-                                                      size_type{0},
-                                                      num_partitions,
-                                                      num_rows,
-                                                      stream.get()));
-  }
-  thrust::exclusive_scan(
-    rmm::exec_policy_nosync(stream, temp_mr), offsets.begin(), offsets.end(), offsets.begin());
-  auto const partition_offsets = cudf::detail::make_pinned_vector_async(offsets, stream);
+  auto const env = cudf::detail::make_env(stream, mr);
 
   if (order == partition_order::STABLE) {
     // A stable sort on only the partition-number bits keeps input order within each partition
@@ -1012,40 +1010,49 @@ std::pair<std::unique_ptr<column>, std::vector<size_type>> hash_partition_indice
       stream, temp_mr, num_rows, cuda::no_init);
     cuda::device_buffer<size_type> row_indices(stream, temp_mr, num_rows, cuda::no_init);
     thrust::sequence(
-      rmm::exec_policy_nosync(stream, temp_mr), row_indices.begin(), row_indices.end());
+      cudf::detail::exec_policy_nosync(stream, mr), gather_map_ptr, gather_map_ptr + num_rows);
     auto const end_bit = cuda::std::bit_width(static_cast<uint32_t>(num_partitions - 1));
-    std::size_t temp_storage_bytes{};
-    CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(nullptr,
-                                                  temp_storage_bytes,
-                                                  row_partition_numbers.data(),
-                                                  sorted_partition_numbers.data(),
-                                                  row_indices.data(),
-                                                  gather_map_ptr,
-                                                  num_rows,
-                                                  0,
-                                                  end_bit,
-                                                  stream.get()));
-    cuda::device_buffer<std::byte> temp_storage(stream, temp_mr, temp_storage_bytes, cuda::no_init);
-    CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(temp_storage.data(),
-                                                  temp_storage_bytes,
-                                                  row_partition_numbers.data(),
-                                                  sorted_partition_numbers.data(),
-                                                  row_indices.data(),
-                                                  gather_map_ptr,
-                                                  num_rows,
-                                                  0,
-                                                  end_bit,
-                                                  stream.get()));
-  } else {
-    cuda::device_buffer<size_type> partition_cursors(
-      stream, temp_mr, num_partitions, cuda::no_init);
-    CUDF_CUDA_TRY(cudf::detail::memcpy_async(
-      partition_cursors.data(), offsets.data(), num_partitions * sizeof(size_type), stream));
-    auto const grid = cudf::detail::grid_1d{num_rows, INDICES_BLOCK_SIZE};
-    scatter_row_indices_atomic<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
-      row_partition_numbers.data(), num_rows, partition_cursors.data(), gather_map_ptr);
-    CUDF_CUDA_TRY(cudaGetLastError());
+    auto keys =
+      cub::DoubleBuffer<size_type>{row_partition_numbers.data(), sorted_partition_numbers.data()};
+    auto values = cub::DoubleBuffer<size_type>{gather_map_ptr, row_indices.data()};
+    CUDF_CUDA_TRY(cub::DeviceRadixSort::SortPairs(keys, values, num_rows, 0, end_bit, env));
+    if (values.Current() != gather_map_ptr) {
+      CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+        gather_map_ptr, values.Current(), num_rows * sizeof(size_type), stream));
+    }
+
+    auto offsets =
+      cuda::device_buffer<size_type>(stream, temp_mr, num_partitions + 1, cuda::no_init);
+    thrust::lower_bound(cudf::detail::exec_policy_nosync(stream, mr),
+                        keys.Current(),
+                        keys.Current() + num_rows,
+                        cuda::counting_iterator<size_type>(0),
+                        cuda::counting_iterator<size_type>(num_partitions + 1),
+                        offsets.begin());
+    auto const partition_offsets = cudf::detail::make_pinned_vector_async(offsets, stream);
+    stream.sync();  // Pinned async D2H copy must finish before returning host vec
+    return {std::move(gather_map),
+            std::vector<size_type>(partition_offsets.begin(), partition_offsets.end())};
   }
+
+  // HistogramEven writes num_partitions bins; the extra element becomes num_rows after the scan
+  auto offsets =
+    cudf::detail::make_zeroed_device_buffer_async<size_type>(num_partitions + 1, stream, temp_mr);
+  CUDF_CUDA_TRY(cub::DeviceHistogram::HistogramEven(row_partition_numbers.data(),
+                                                    offsets.data(),
+                                                    num_partitions + 1,
+                                                    size_type{0},
+                                                    num_partitions,
+                                                    num_rows,
+                                                    env));
+  thrust::exclusive_scan(
+    cudf::detail::exec_policy_nosync(stream, mr), offsets.begin(), offsets.end(), offsets.begin());
+  auto const partition_offsets = cudf::detail::make_pinned_vector_async(offsets, stream);
+
+  auto const grid = cudf::detail::grid_1d{num_rows, INDICES_BLOCK_SIZE};
+  scatter_row_indices_atomic<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
+    row_partition_numbers.data(), num_rows, offsets.data(), gather_map_ptr);
+  CUDF_CUDA_TRY(cudaGetLastError());
 
   stream.sync();  // Pinned async D2H copy must finish before returning host vec
   return {std::move(gather_map),

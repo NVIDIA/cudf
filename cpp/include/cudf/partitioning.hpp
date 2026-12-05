@@ -158,7 +158,9 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition(
  * Each row of `keys` is hashed and assigned to a partition. Returns a gather map of row indices
  * grouped by partition and a vector of `num_partitions + 1` offsets, where the indices of partition
  * `i` are in the range `[offsets[i], offsets[i+1])` of the gather map. The partition assignment of
- * each row matches `cudf::hash_partition` with the same `hash_function` and `seed`.
+ * each row matches `cudf::hash_partition` with the same `hash_function` and `seed`, though the
+ * order of rows within a partition can differ because `cudf::hash_partition` does not preserve
+ * input order.
  *
  * Unlike `cudf::hash_partition`, no table is materialized. Callers can gather any table with the
  * same number of rows as `keys`, either all at once or one partition at a time.

@@ -4848,7 +4848,7 @@ public final class Table implements AutoCloseable {
     /**
      * Compute a gather map that groups the rows of the table by hash partition, without
      * materializing the partitioned table. Uses the default MURMUR3 hashing and seed.
-     * @param numberOfPartitions number of partitions to use
+     * @param numberOfPartitions number of partitions to use (must be positive)
      * @param stable if true, row indices within each partition are in increasing order
      * @return the gather map and partition offsets
      */
@@ -4863,7 +4863,7 @@ public final class Table implements AutoCloseable {
      * @param type the type of hash to use. Depending on the type of hash different restrictions
      *             on the hash column(s) may exist. Not all hash functions are guaranteed to work
      *             besides IDENTITY and MURMUR3.
-     * @param numberOfPartitions number of partitions to use
+     * @param numberOfPartitions number of partitions to use (must be positive)
      * @param stable if true, row indices within each partition are in increasing order
      * @param seed the seed value for hashing
      * @return the gather map and partition offsets

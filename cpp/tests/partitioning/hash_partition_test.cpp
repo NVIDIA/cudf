@@ -582,7 +582,8 @@ void expect_valid_partition_indices(cudf::table_view const& keys,
                                     std::vector<cudf::size_type> const& offsets,
                                     int num_partitions,
                                     bool stable,
-                                    cudf::hash_id hash_function = cudf::hash_id::HASH_MURMUR3)
+                                    cudf::hash_id hash_function = cudf::hash_id::HASH_MURMUR3,
+                                    uint32_t seed               = cudf::DEFAULT_HASH_SEED)
 {
   auto const num_rows = keys.num_rows();
   ASSERT_EQ(offsets.size(), static_cast<std::size_t>(num_partitions + 1));
@@ -598,7 +599,7 @@ void expect_valid_partition_indices(cudf::table_view const& keys,
   auto key_idx = std::vector<cudf::size_type>(keys.num_columns());
   std::iota(key_idx.begin(), key_idx.end(), 0);
   auto [expected, expected_offsets] =
-    cudf::hash_partition(cudf::table_view(cols), key_idx, num_partitions, hash_function);
+    cudf::hash_partition(cudf::table_view(cols), key_idx, num_partitions, hash_function, seed);
   EXPECT_EQ(expected_offsets, offsets);
 
   auto const h_expected =
@@ -626,47 +627,28 @@ std::unique_ptr<cudf::column> make_int64_keys(cudf::size_type num_rows, int64_t 
 }
 }  // namespace
 
-TEST_F(HashPartitionIndices, NegativePartitions)
+TEST_F(HashPartitionIndices, EdgeCases)
 {
   fixed_width_column_wrapper<int32_t> col({1, 2, 3});
+  auto const keys  = cudf::table_view({col});
+  auto const order = cudf::partition_order::STABLE;
+  EXPECT_THROW(cudf::hash_partition_indices(keys, -1, order), std::invalid_argument);
   EXPECT_THROW(
-    cudf::hash_partition_indices(cudf::table_view({col}), -1, cudf::partition_order::STABLE),
+    cudf::hash_partition_indices(keys, std::numeric_limits<cudf::size_type>::max(), order),
     std::invalid_argument);
-}
 
-TEST_F(HashPartitionIndices, ZeroPartitions)
-{
-  fixed_width_column_wrapper<int32_t> col({1, 2, 3});
-  auto [map, offsets] =
-    cudf::hash_partition_indices(cudf::table_view({col}), 0, cudf::partition_order::STABLE);
-  EXPECT_EQ(map->size(), 0);
-  EXPECT_EQ(offsets, std::vector<cudf::size_type>({0}));
-}
-
-TEST_F(HashPartitionIndices, TooManyPartitions)
-{
-  fixed_width_column_wrapper<int32_t> col({1, 2, 3});
-  EXPECT_THROW(cudf::hash_partition_indices(cudf::table_view({col}),
-                                            std::numeric_limits<cudf::size_type>::max(),
-                                            cudf::partition_order::STABLE),
-               std::invalid_argument);
-}
-
-TEST_F(HashPartitionIndices, ZeroColumns)
-{
-  auto [map, offsets] = cudf::hash_partition_indices(
-    cudf::table_view(std::vector<cudf::column_view>{}), 3, cudf::partition_order::STABLE);
-  EXPECT_EQ(map->size(), 0);
-  EXPECT_EQ(offsets, std::vector<cudf::size_type>(4, 0));
-}
-
-TEST_F(HashPartitionIndices, ZeroRows)
-{
-  fixed_width_column_wrapper<int32_t> col({});
-  auto [map, offsets] =
-    cudf::hash_partition_indices(cudf::table_view({col}), 3, cudf::partition_order::UNSTABLE);
-  EXPECT_EQ(map->size(), 0);
-  EXPECT_EQ(offsets, std::vector<cudf::size_type>(4, 0));
+  auto const expect_empty = [](auto const& result, int num_partitions) {
+    EXPECT_EQ(result.first->size(), 0);
+    EXPECT_EQ(result.second, std::vector<cudf::size_type>(num_partitions + 1, 0));
+  };
+  expect_empty(cudf::hash_partition_indices(keys, 0, order), 0);
+  expect_empty(
+    cudf::hash_partition_indices(cudf::table_view(std::vector<cudf::column_view>{}), 3, order), 3);
+  expect_empty(
+    cudf::hash_partition_indices(cudf::table_view(std::vector<cudf::column_view>{}, 3), 3, order),
+    3);
+  fixed_width_column_wrapper<int32_t> empty({});
+  expect_empty(cudf::hash_partition_indices(cudf::table_view({empty}), 3, order), 3);
 }
 
 TEST_F(HashPartitionIndices, SinglePartition)
@@ -698,7 +680,7 @@ TEST_P(HashPartitionIndicesParams, MatchesHashPartition)
 INSTANTIATE_TEST_SUITE_P(
   HashPartitionIndices,
   HashPartitionIndicesParams,
-  ::testing::Combine(::testing::Values(1, 2, 7, 64, 1000, 1024, 1536, 1537, 5000, 70000),
+  ::testing::Combine(::testing::Values(1, 2, 7, 64, 1024, 1536, 1537, 2048, 5000, 70000),
                      ::testing::Values(1, 33, 4097, 100003),
                      ::testing::Values(cudf::partition_order::STABLE,
                                        cudf::partition_order::UNSTABLE)));
@@ -751,10 +733,8 @@ TEST_F(HashPartitionIndices, IdentityHashAndSeed)
 
   auto [map1, offsets1] = cudf::hash_partition_indices(
     keys_view, 4, cudf::partition_order::STABLE, cudf::hash_id::HASH_MURMUR3, 1);
-  auto [map2, offsets2] = cudf::hash_partition_indices(
-    keys_view, 4, cudf::partition_order::STABLE, cudf::hash_id::HASH_MURMUR3, 1);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(map1->view(), map2->view());
-  EXPECT_EQ(offsets1, offsets2);
+  expect_valid_partition_indices(
+    keys_view, map1->view(), offsets1, 4, true, cudf::hash_id::HASH_MURMUR3, 1);
 }
 
 TEST_F(HashPartitionIndices, IdentityHashFailure)

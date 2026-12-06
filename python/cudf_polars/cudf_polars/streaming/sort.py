@@ -6,9 +6,10 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from cudf_polars.dsl.expr import Col
-from cudf_polars.dsl.ir import Slice, Sort
+from cudf_polars.dsl.expr import Col, LiteralColumn, NamedExpr
+from cudf_polars.dsl.ir import HStack, Projection, Slice, Sort
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.utils.naming import unique_names
 from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.utils import (
     _lower_ir_fallback,
@@ -36,15 +37,33 @@ def _has_simple_zlice(zlice: tuple[int, int | None] | None) -> bool:
 def _(
     ir: Sort, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Check sort keys
-    if not all(
-        isinstance(expr, Col) for expr in traversal([e.value for e in ir.by])
-    ):  # pragma: no cover
-        return _lower_ir_fallback(
-            ir,
-            rec,
-            msg="sort currently only supports column names as `by` keys.",
-        )
+    if not all(isinstance(key.value, Col) for key in ir.by):
+        (child,) = ir.children
+        # A non-scalar literal series is tied to row positions in the full input.
+        if not child.schema or any(
+            not expr.is_pointwise
+            or (isinstance(expr, LiteralColumn) and len(expr.value) != 1)
+            for expr in traversal([key.value for key in ir.by])
+        ):
+            return _lower_ir_fallback(
+                ir, rec, msg="Sort keys require the full input for evaluation."
+            )
+
+        # Materialize computed keys per partition so the sort can use column names.
+        names = unique_names(child.schema)
+        columns = []
+        by = []
+        for key in ir.by:
+            if isinstance(key.value, Col):
+                by.append(key)
+            else:
+                name = next(names)
+                columns.append(NamedExpr(name, key.value))
+                by.append(NamedExpr(name, Col(key.value.dtype, name)))
+        schema = child.schema | {col.name: col.value.dtype for col in columns}
+        with_keys = HStack(schema, columns, should_broadcast=True, df=child)
+        sort = Sort(schema, by, ir.order, ir.null_order, ir.stable, ir.zlice, with_keys)
+        return rec(Projection(ir.schema, sort))
 
     if ir.zlice is not None and not _has_simple_zlice(ir.zlice):
         # Pull "complex" slices out of the Sort node altogether.

@@ -21,7 +21,7 @@ from cudf_polars.dsl.expressions.base import (
     Expr,
     NamedExpr,
 )
-from cudf_polars.dsl.expressions.binaryop import BinOp
+from cudf_polars.dsl.expressions.binaryop import BinOp, DecimalDivide
 from cudf_polars.dsl.expressions.bitwise import BitwiseFunction
 from cudf_polars.dsl.expressions.boolean import BooleanFunction
 from cudf_polars.dsl.expressions.datetime import TemporalFunction
@@ -48,6 +48,7 @@ __all__ = [
     "Cast",
     "Col",
     "ColRef",
+    "DecimalDivide",
     "ErrorExpr",
     "Expr",
     "Filter",

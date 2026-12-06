@@ -198,8 +198,94 @@ def test_sql_decimal_div_rounding_nulls(engine: pl.GPUEngine, scales):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def assert_decimal_div_by_zero_raises(q: pl.LazyFrame, engine: pl.GPUEngine):
-    match = "division by zero"
+def test_sql_decimal_div_rounds_ties_to_even(engine: pl.GPUEngine):
+    df = pl.LazyFrame(
+        {
+            "x": [Decimal("1.00"), Decimal("-1.00"), Decimal("3.00"), Decimal("7.35")],
+            "y": [Decimal("512.00")] * 4,
+        },
+        schema={"x": pl.Decimal(38, 2), "y": pl.Decimal(15, 2)},
+    )
+    q = df.sql("SELECT x / y AS share FROM self")
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_sql_decimal_div_large_dividend(engine: pl.GPUEngine):
+    # Scaling these dividends up to the output scale overflows 128 bits.
+    df = pl.LazyFrame(
+        {
+            "x": [
+                Decimal("10000000000000000000000000000.00"),
+                Decimal("-12345678901234567890123456789.01"),
+                Decimal("9999999999999999999999999999.99"),
+            ],
+            "y": [Decimal("2.00"), Decimal("7.00"), Decimal("3.00")],
+        },
+        schema={"x": pl.Decimal(38, 2), "y": pl.Decimal(15, 2)},
+    )
+    q = df.sql("SELECT x / y AS share FROM self")
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("dtype", [pl.Int8, pl.Int64, pl.UInt64])
+def test_sql_decimal_div_integer_divisor(engine: pl.GPUEngine, dtype):
+    df = pl.LazyFrame(
+        {
+            "x": [Decimal("10.00"), Decimal("7.35"), None, Decimal("-3.33"), None],
+            "n": pl.Series([3, 2, 7, 2, None], dtype=dtype),
+        },
+        schema={"x": pl.Decimal(15, 2), "n": dtype},
+    )
+    q = df.sql("SELECT x / n AS share FROM self")
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_sql_decimal_div_integer_literal_divisor(engine: pl.GPUEngine):
+    # The quotients of 0.05, 0.15, 0.25 and -0.05 by 2 are ties at two decimals.
+    df = pl.LazyFrame(
+        {
+            "x": [
+                Decimal("0.05"),
+                Decimal("0.15"),
+                Decimal("0.25"),
+                Decimal("-0.05"),
+                None,
+            ]
+        },
+        schema={"x": pl.Decimal(15, 2)},
+    )
+    q = df.sql("SELECT x / 2 AS half FROM self")
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_sql_decimal_div_dividend_literal(engine: pl.GPUEngine):
+    df = pl.LazyFrame(
+        {"y": [Decimal("3.00"), Decimal("512.00"), None]},
+        schema={"y": pl.Decimal(15, 2)},
+    )
+    q = df.sql("SELECT 1.00 / y AS inverse FROM self")
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_sql_decimal_div_overflow_raises(engine: pl.GPUEngine):
+    df = pl.LazyFrame(
+        {
+            "x": [Decimal("99999999999999999999999999999999999.99")],
+            "y": [Decimal("0.01")],
+        },
+        schema={"x": pl.Decimal(38, 2), "y": pl.Decimal(15, 2)},
+    )
+    q = df.sql("SELECT x / y AS share FROM self")
+    assert_decimal_div_by_zero_raises(
+        q,
+        engine,
+        match=r"overflow in decimal division: result doesn't fit Decimal\(38, 8\)",
+    )
+
+
+def assert_decimal_div_by_zero_raises(
+    q: pl.LazyFrame, engine: pl.GPUEngine, match: str = "division by zero"
+):
     if is_streaming_engine(engine):
         with pytest.RaisesGroup(
             pytest.RaisesExc(pl.exceptions.ComputeError, match=match)

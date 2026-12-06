@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.containers import DataFrame, DataType
 
-__all__ = ["BinOp"]
+__all__ = ["BinOp", "DecimalDivide"]
 
 _DECIMAL128_MAX_PRECISION = 38
 
@@ -217,10 +217,6 @@ class BinOp(Expr):
             and plc.traits.is_floating_point(right.dtype.plc_type)
         ):
             result = self._with_polars_nan_semantics(left, right, result, df.stream)
-        if self.op == plc.binaryop.BinaryOperator.DIV and plc.traits.is_fixed_point(
-            self.dtype.plc_type
-        ):
-            self._raise_on_decimal_division_by_zero(right, result, df.stream)
         return Column(result, dtype=self.dtype)
 
     def _with_polars_nan_semantics(
@@ -277,39 +273,60 @@ class BinOp(Expr):
         assert self.op in {binop.NOT_EQUAL, binop.NULL_NOT_EQUALS}
         return combine(binop.GREATER, result, both_nan)
 
-    @staticmethod
-    def _raise_on_decimal_division_by_zero(
-        right: Column, result: plc.Column, stream: Stream
-    ) -> None:
-        bool_type = plc.DataType(plc.TypeId.BOOL8)
 
-        def any_true(mask: plc.Column) -> bool:
-            return bool(
-                plc.reduce.reduce(
-                    mask, plc.aggregation.any(), bool_type, stream=stream
-                ).to_py(stream=stream)
-            )
+class DecimalDivide(Expr):
+    """
+    Divide decimals to the scale of the output, as Polars' ``decimal_div`` does.
 
-        is_zero = plc.binaryop.binary_operation(
-            right.obj,
-            plc.Scalar.from_py(Decimal(0), right.obj.type(), stream=stream),
-            plc.binaryop.BinaryOperator.EQUAL,
-            bool_type,
-            stream=stream,
+    The quotient is rounded to the nearest value at the output scale, with ties going
+    to the even digit. The dividend is rescaled in a wide intermediate, so that
+    cannot overflow. A zero divisor, and a quotient that does not fit the output
+    type, raise.
+    """
+
+    __slots__ = ()
+    _non_child = ("dtype",)
+
+    def __init__(self, dtype: DataType, left: Expr, right: Expr) -> None:
+        self.dtype = dtype
+        self.children = (left, right)
+        self.is_pointwise = True
+
+    def do_evaluate(
+        self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
+    ) -> Column:
+        """Evaluate this expression given a dataframe for context."""
+        left, right = (child.evaluate(df, context=context) for child in self.children)
+        args = (
+            self.dtype.plc_type,
+            plc.types.ErrorPolicy.PROPAGATE,
+            plc.round.RoundingMethod.HALF_EVEN,
+            plc.decimal_division.DecimalIntermediate.WIDE,
         )
-        if right.size == 1:
-            # A scalar divisor: one value decides, so the result is only
-            # looked at when that value is zero.
-            if not any_true(is_zero):
-                return
-            divides_by_zero = plc.unary.is_valid(result, stream=stream)
-        else:
-            divides_by_zero = plc.binaryop.binary_operation(
-                is_zero,
-                plc.unary.is_valid(result, stream=stream),
-                plc.binaryop.BinaryOperator.LOGICAL_AND,
-                bool_type,
-                stream=stream,
-            )
-        if any_true(divides_by_zero):
-            raise ComputeError("division by zero Decimal")
+        stream = df.stream
+        try:
+            if left.size != right.size and left.is_scalar:
+                result = plc.decimal_division.divide_decimal_scalar_column(
+                    left.obj_scalar(stream=stream), right.obj, *args, stream=stream
+                )
+            elif left.size != right.size and right.is_scalar:
+                result = plc.decimal_division.divide_decimal_column_scalar(
+                    left.obj, right.obj_scalar(stream=stream), *args, stream=stream
+                )
+            else:
+                result = plc.decimal_division.divide_decimal(
+                    left.obj, right.obj, *args, stream=stream
+                )
+        except RuntimeError as err:
+            message = str(err)
+            if "DIVISION_BY_ZERO" in message:
+                raise ComputeError("division by zero Decimal") from err
+            if "ARITHMETIC_OVERFLOW" in message:
+                out = self.dtype.polars_type
+                assert isinstance(out, pl.Decimal)
+                raise ComputeError(
+                    "overflow in decimal division: result doesn't fit "
+                    f"Decimal({out.precision}, {out.scale})"
+                ) from err
+            raise  # pragma: no cover; libcudf reports no other division error
+        return Column(result, dtype=self.dtype)

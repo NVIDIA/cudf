@@ -9,6 +9,7 @@ from decimal import Decimal
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 import pylibcudf as plc
 
@@ -55,17 +56,21 @@ def test_select(df, engine):
 
 
 @pytest.mark.parametrize("fallback_mode", ["silent", "raise", "warn", "foo"])
-def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode):
+@pytest.mark.parametrize(
+    "unsupported",
+    [
+        (pl.col("a") * 2 + pl.col("b")).alias("d").median(),
+        pl.lit(pl.Series("d", [7, 2, 3, 4, 3, 1, 2])).rank("min"),
+    ],
+    ids=["median", "rank_literal_column"],
+)
+def test_select_reduce_fallback(df, spmd_engine_factory, fallback_mode, unsupported):
     engine = spmd_engine_factory(
         StreamingOptions(max_rows_per_partition=3, fallback_mode=fallback_mode),
     )
     match = "This selection is not supported for multiple partitions."
 
-    query = df.select(
-        (pl.col("a") + pl.col("b")).max(),
-        # NOTE: We don't support `median` yet
-        (pl.col("a") * 2 + pl.col("b")).alias("d").median(),
-    )
+    query = df.select((pl.col("a") + pl.col("b")).max(), unsupported)
 
     if fallback_mode == "silent":
         ctx = contextlib.nullcontext()
@@ -143,6 +148,60 @@ def test_select_aggs(df, engine, aggs):
     # Test supported aggs (e.g. "min", "max", "mean", "n_unique")
     query = df.select(*aggs)
     assert_gpu_result_equal(query, engine=engine)
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize(
+    "values",
+    [[], [None] * 7, [3.0, None, 1.0, float("nan"), -0.0, 3.0, 0.0, 1.0, None]],
+)
+def test_select_global_rank(values, spmd_engine_factory):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            target_partition_size=64,
+            fallback_mode="raise",
+            raise_on_fail=True,
+        )
+    )
+    col = pl.col("a")
+    frame = pl.LazyFrame(
+        {"a": pl.Series(values, dtype=pl.Float64), "row": range(len(values))}
+    )
+    ranks = {
+        "ascending": col.rank("min").fill_null(col.count() + 1),
+        "descending": col.rank("min", descending=True),
+    }
+    got = frame.with_columns(**ranks).collect(engine=engine)
+    expect = pl.concat([frame] * engine.nranks).with_columns(**ranks).collect()
+    assert_frame_equal(got, expect.slice(engine.rank * len(values), len(values)))
+
+
+@pytest.mark.parametrize(
+    "allowed_rows, allow_empty, error",
+    [
+        ([], True, None),
+        ([], False, "got none"),
+        ([4], False, None),
+        ([5], True, None),
+        ([0, 2, 5], True, "got 3 values"),
+    ],
+)
+def test_select_item(allowed_rows, allow_empty, error, spmd_engine_factory):
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise")
+    )
+    frame = pl.LazyFrame({"value": [0, 1, 2, 3, 4, None], "row": range(6)})
+    query = frame.filter(pl.col("row").is_in(allowed_rows)).select(
+        pl.col("value").item(allow_empty=allow_empty)
+    )
+    if error is not None:
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(pl.exceptions.ComputeError, match=error)
+        ):
+            query.collect(engine=engine)
+    else:
+        assert_gpu_result_equal(query, engine=engine)
 
 
 @pytest.mark.parametrize(

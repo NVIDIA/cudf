@@ -187,7 +187,7 @@ async def shutdown_on_error(
     chs_in: Sequence[Channel[Any]] = (),
     chs_out: Sequence[Channel[Any]] = (),
     chs_aux: Sequence[Channel[Any]] = (),
-    trace_ir: IR,
+    trace_ir: IR | None = None,
     ir_context: IRExecutionContext | None = None,
 ) -> AsyncIterator[ActorScope]:
     """
@@ -1356,6 +1356,7 @@ async def allgather_reduce(
     comm: Communicator,
     op_id: int,
     *local_values: int,
+    exclusive_prefix: bool = False,
 ) -> tuple[int, ...]:
     """
     Allgather local scalar values and sum each across all ranks.
@@ -1370,6 +1371,8 @@ async def allgather_reduce(
         The collective operation ID for this allgather.
     *local_values
         One or more local scalar values to contribute.
+    exclusive_prefix
+        Sum values from ranks that precede the caller's rank.
 
     Returns
     -------
@@ -1377,11 +1380,12 @@ async def allgather_reduce(
         The sum of each local_value across all ranks.
     """
     if comm.nranks == 1:
-        return tuple(local_values)
+        return (0,) * len(local_values) if exclusive_prefix else local_values
 
     n = len(local_values)
-    fmt = f"<{'q' * n}"
-    data = struct.pack(fmt, *local_values)
+    payload = (*local_values, comm.rank) if exclusive_prefix else local_values
+    fmt = f"<{len(payload)}q"
+    data = struct.pack(fmt, *payload)
     packed = PackedData.from_host_bytes(data, context.br())
 
     allgather = AllGather(context, comm, op_id)
@@ -1396,6 +1400,10 @@ async def allgather_reduce(
     for packed_result in results:
         result_bytes = packed_result.to_host_bytes()
         values = struct.unpack(fmt, result_bytes)
+        if exclusive_prefix:
+            if values[-1] >= comm.rank:
+                continue
+            values = values[:-1]
         for i, v in enumerate(values):
             totals[i] += v
 

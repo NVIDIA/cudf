@@ -39,6 +39,7 @@ Forward + return shuffle (non-decomposable aggregations)
 
 from __future__ import annotations
 
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -53,6 +54,7 @@ from cudf_streaming.table_chunk import (
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.shuffler import PartitionAssignment
 from rapidsmpf.streaming.core.actor import define_actor
+from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import Column, DataFrame, DataType
@@ -97,6 +99,8 @@ from cudf_polars.streaming.utils import _contains_input_order_window_without_ord
 from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
@@ -552,7 +556,8 @@ async def _evaluate_and_route_to_origin(
     duplicated_origin: bool,
 ) -> None:
     """Window-evaluate each local forward partition, then ship rows back to their origin."""
-    async with return_shuffle.inserting() as inserter:
+
+    async def evaluate() -> AsyncGenerator[DataFrame, None]:
         for partition_id in forward_shuffle.local_partitions():
             stream = ir_context.get_cuda_stream()
             extracted = await forward_shuffle.extract_chunk(partition_id, stream)
@@ -561,14 +566,50 @@ async def _evaluate_and_route_to_origin(
             partition = TableChunk.from_pylibcudf_table(
                 extracted, stream, exclusive_view=True, br=context.br()
             )
-            evaluated = await ir_context.to_thread(
-                _evaluate_window_with_stamps,
-                partition,
-                ir,
-                ir_context,
-                stamps,
-                sort_by_input_order=sort_by_input_order,
+            del extracted
+            # Approximation: the window result holds the child columns plus
+            # the window columns, so it can be larger than the partition.
+            # The optional stable sort needs a second copy.
+            window_bytes = partition.data_alloc_size() * (
+                2 if sort_by_input_order else 1
             )
+            with opaque_memory_usage(
+                await reserve_memory(context, size=window_bytes, net_memory_delta=0)
+            ):
+                evaluated = await ir_context.to_thread(
+                    _evaluate_window_with_stamps,
+                    partition,
+                    ir,
+                    ir_context,
+                    stamps,
+                    sort_by_input_order=sort_by_input_order,
+                )
+            del partition
+            yield evaluated
+            del evaluated
+
+    await _route_to_origin(
+        context,
+        comm,
+        ir_context,
+        return_shuffle,
+        evaluate(),
+        duplicated_origin=duplicated_origin,
+    )
+
+
+async def _route_to_origin(
+    context: Context,
+    comm: Communicator,
+    ir_context: IRExecutionContext,
+    return_shuffle: ShuffleManager,
+    results: AsyncGenerator[DataFrame, None],
+    *,
+    duplicated_origin: bool,
+) -> None:
+    """Send stamped results to the original input owners."""
+    async with aclosing(results), return_shuffle.inserting() as inserter:
+        async for evaluated in results:
             routed = await ir_context.to_thread(
                 _split_off_origin_rank, evaluated, context.br()
             )
@@ -594,7 +635,7 @@ async def _reassemble_input_chunks(
     ir_context: IRExecutionContext,
     return_shuffle: ShuffleManager,
     sequence_numbers: list[int],
-    ir: Over,
+    ir: IR,
     tracer: Any,
 ) -> None:
     """Emit one output chunk per input chunk, in original order."""
@@ -602,7 +643,7 @@ async def _reassemble_input_chunks(
     if n_chunks == 0:
         return
 
-    n_exprs = len(ir.exprs)
+    n_exprs = len(ir.schema)
     chunk_index_column = n_exprs
 
     # TODO: thread ir_context through repartition_by_index so each

@@ -286,18 +286,17 @@ def resolve_kvikio_nthreads(
     executor_options: dict[str, Any],
     *,
     remote_io_backend: kvikio.RemoteIOBackend | None = None,
-) -> int | None:
+) -> int:
     """
     Resolve kvikio thread count from executor options with env var fallback.
 
     Defaults to 256 for the ``EASY_THREADPOOL`` backend (tuned for cloud
     object-store IO). Under ``MULTI_POLL``, this pool is only used for local
-    (non-remote) I/O, so unless explicitly overridden, resolution returns
-    ``None`` to defer to kvikio's own built-in default (the ``KVIKIO_NTHREADS``
-    environment variable, else 4). ``remote_io_backend`` should be the
-    already-resolved backend (e.g. via :func:`resolve_kvikio_remote_io_backend`);
-    if omitted, it is resolved from ``executor_options`` with the same env var
-    fallback.
+    (non-remote) I/O and defaults to 16, enough to keep a local NVMe drive
+    busy. Either default can be overridden with the ``KVIKIO_NTHREADS``
+    environment variable. ``remote_io_backend`` should be the already-resolved
+    backend (e.g. via :func:`resolve_kvikio_remote_io_backend`); if omitted, it
+    is resolved from ``executor_options`` with the same env var fallback.
     """
     value = executor_options.get(
         "kvikio_nthreads", os.environ.get("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS")
@@ -306,9 +305,12 @@ def resolve_kvikio_nthreads(
         return int(value)
     if remote_io_backend is None:
         remote_io_backend = resolve_kvikio_remote_io_backend(executor_options)
-    if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL:
-        return None
-    return int(os.environ.get("KVIKIO_NTHREADS", "256"))
+    # kvikio has one thread pool for local and remote reads. MULTI_POLL does
+    # remote reads on its own threads, so the pool only serves local reads and
+    # 16 keeps a local NVMe drive busy. EASY_THREADPOOL runs remote reads on the
+    # pool too, so local reads share its 256 threads.
+    default = 16 if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL else 256
+    return int(os.environ.get("KVIKIO_NTHREADS", default))
 
 
 def resolve_kvikio_remote_io_backend(
@@ -489,11 +491,11 @@ def configure_kvikio(
     """
     Configure kvikio for cudf-polars I/O.
 
-    ``nthreads=None`` defers the size of kvikio's local-I/O thread pool to its
-    own built-in default (the ``KVIKIO_NTHREADS`` environment variable, else 4).
-    This is the typical case under the ``MULTI_POLL`` remote I/O backend, whose
-    remote I/O does not use this pool at all.
+    ``nthreads=None`` resolves the size of kvikio's thread pool with
+    :func:`resolve_kvikio_nthreads` for ``remote_io_backend``.
     """
+    if nthreads is None:
+        nthreads = resolve_kvikio_nthreads({}, remote_io_backend=remote_io_backend)
     # HACK: libcudf calls set_up_kvikio() on the first IO op and that resets the thread
     # pool (default is 4 if KVIKIO_NTHREADS is unset), undoing anything we set via
     # kvikio.defaults. We call it here with our nthreads so later when it's called in
@@ -508,23 +510,18 @@ def configure_kvikio(
         # Sizes the host staging buffer for device-memory transfers. This applies
         # to local and remote I/O under both backends, so it is always set.
         "bounce_buffer_size": bounce_buffer_bytes,
+        # Local I/O uses this pool under both backends, and remote I/O uses it
+        # under EASY_THREADPOOL.
+        "num_threads": nthreads,
     }
     reactor_settings: dict[str, Any] = {}
     if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL:
-        # The MULTI_POLL backend ignores kvikio's EASY_THREADPOOL thread pool for
-        # remote I/O, so num_threads is not configured here. Local I/O still uses
-        # the thread pool created by `_set_up_kvikio` above. The reactor settings
-        # below are ignored by kvikio when EASY_THREADPOOL is active, so they are
-        # left unset in that case.
+        # The reactor settings are ignored by kvikio when EASY_THREADPOOL is
+        # active, so they are left unset in that case.
         reactor_settings = {
             "remote_io_num_reactors": reactor_count,
             "remote_io_max_concurrent_requests": request_ceiling,
         }
-    else:
-        if nthreads is None:
-            nthreads = resolve_kvikio_nthreads({}, remote_io_backend=remote_io_backend)
-            assert nthreads is not None  # EASY_THREADPOOL always resolves to an int
-        settings["num_threads"] = nthreads
     assert set(settings).isdisjoint(KVIKIO_REACTOR_POOL_PROPERTIES)
     assert set(settings) | set(reactor_settings) <= set(KVIKIO_CONFIGURABLE_PROPERTIES)
     kvikio.defaults.set(settings)
@@ -1165,11 +1162,13 @@ class StreamingExecutor:
         ``EASY_THREADPOOL``; ``MULTI_POLL`` remote I/O uses the reactor threads
         instead, controlled separately by ``kvikio_reactor_count``). Defaults
         to 256 (tuned for cloud object-store IO) when
-        ``kvikio_remote_io_backend`` is ``EASY_THREADPOOL``. Under
-        ``MULTI_POLL``, defaults to ``None``, which defers to kvikio's own
-        built-in default (the ``KVIKIO_NTHREADS`` environment variable, else 4)
-        rather than spinning up a 256-thread pool that backend would rarely
-        use. This can be set via
+        ``kvikio_remote_io_backend`` is ``EASY_THREADPOOL``, and to 16 under
+        ``MULTI_POLL``, where the pool only serves local file I/O. If you use
+        ``EASY_THREADPOOL`` and read local files, consider setting this too:
+        the default of 256 is sized for cloud object stores, where each thread
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point. This can be
+        set via
 
         - ``executor_options`` passed to ``polars.GPUEngine``
         - the ``CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS`` environment variable
@@ -1179,9 +1178,8 @@ class StreamingExecutor:
 
             kvikio uses a single process-wide thread pool. When a streaming
             engine is created, it configures that pool to ``kvikio_nthreads``
-            threads (skipped when ``kvikio_nthreads`` is ``None``). This
-            operation blocks until all in-flight kvikio IO in the process
-            completes and then rebuilds the pool. As a result:
+            threads. This operation blocks until all in-flight kvikio IO in the
+            process completes and then rebuilds the pool. As a result:
 
             - Any code in the same process that is using kvikio concurrently at
               engine creation time will be disrupted.
@@ -1455,8 +1453,6 @@ class StreamingExecutor:
                 kvikio.RemoteIOBackend[str(self.kvikio_remote_io_backend).upper()],
             )
         if self.kvikio_nthreads is None:
-            # May remain `None` here, deferring to kvikio's own built-in
-            # default; see `resolve_kvikio_nthreads`.
             object.__setattr__(
                 self,
                 "kvikio_nthreads",
@@ -1464,11 +1460,10 @@ class StreamingExecutor:
                     {}, remote_io_backend=self.kvikio_remote_io_backend
                 ),
             )
-        if self.kvikio_nthreads is not None:
-            if not isinstance(self.kvikio_nthreads, int):
-                raise TypeError("kvikio_nthreads must be an int or None")
-            if self.kvikio_nthreads <= 0:
-                raise ValueError("kvikio_nthreads must be positive")
+        if not isinstance(self.kvikio_nthreads, int):
+            raise TypeError("kvikio_nthreads must be an int")
+        if self.kvikio_nthreads <= 0:
+            raise ValueError("kvikio_nthreads must be positive")
         if self.kvikio_task_size is None:
             object.__setattr__(
                 self,

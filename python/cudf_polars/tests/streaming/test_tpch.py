@@ -24,6 +24,7 @@ from cudf_polars.testing.engine_utils import warns_on_spmd
 from tests.streaming.conftest import (
     CROSS_JOIN,
     HCONCAT,
+    LEFT_ORDERED_JOIN,
     ROW_INDEX,
     run_tpc_sql_query,
 )
@@ -45,7 +46,7 @@ EXPECTED_WARNINGS: dict[int, str] = {
 SQL_ALLOWED_WARNINGS: dict[int, tuple[str, ...]] = {
     11: (HCONCAT,),  # #25727
     16: (CROSS_JOIN,),  # #25728
-    21: (ROW_INDEX,),  # #25726
+    21: (ROW_INDEX, LEFT_ORDERED_JOIN),  # #25726, #21749
     22: (HCONCAT,),  # #25727
 }
 

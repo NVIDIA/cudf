@@ -31,6 +31,7 @@ from tests.streaming.conftest import (
     CROSS_JOIN,
     GROUPED_WINDOW_KEYS,
     HCONCAT,
+    LEFT_ORDERED_JOIN,
     ROW_INDEX,
     SELECTION,
     SORT_KEYS,
@@ -68,14 +69,14 @@ OPTIONAL_WARNINGS: dict[int, str] = {
 
 # The single-partition warnings the SQL form of a query may emit, with the issue.
 SQL_ALLOWED_WARNINGS: dict[int, tuple[str, ...]] = {
-    10: (ROW_INDEX,),  # #25726
+    10: (ROW_INDEX, LEFT_ORDERED_JOIN),  # #25726, #21749
     14: (HCONCAT,),  # #25727
     16: (ROW_INDEX,),  # #25726
     23: (CROSS_JOIN,),  # #25728
     24: (HCONCAT,),  # #25727
-    35: (ROW_INDEX,),  # #25726
+    35: (ROW_INDEX, LEFT_ORDERED_JOIN),  # #25726, #21749
     36: (GROUPED_WINDOW_KEYS, SELECTION),  # #25641
-    44: (AGG_SELECTION, SELECTION),  # #25730
+    44: (AGG_SELECTION, SELECTION, HCONCAT),  # #25730, #25727
     45: (HCONCAT,),  # #25727
     49: (UNARY_SELECTION, SELECTION),  # #25730
     54: (HCONCAT,),  # #25727

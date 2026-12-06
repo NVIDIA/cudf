@@ -376,7 +376,8 @@ __device__ size_t totalDictEntriesSize(uint8_t const* data,
         uint32_t const dict_pos = (dict_bits > 0) ? dict_val * sizeof(string_index_pair) : 0;
         if (pos + batch_len > start_value && dict_pos < (uint32_t)dict_size) {
           auto const* src = reinterpret_cast<string_index_pair const*>(dict_base + dict_pos);
-          l_str_len += (batch_len - start_off) * src->second;
+          l_str_len +=
+            static_cast<size_t>(batch_len - start_off) * static_cast<size_t>(src->second);
         }
       }
 
@@ -611,6 +612,25 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
 }
 
 /**
+ * @brief Stores the string data size of a page, or flags an error if it does not fit in
+ * `PageInfo::str_bytes`.
+ *
+ * On overflow, `str_bytes` is set to zero so that no allocation is sized from a truncated value
+ * before the error is checked on the host.
+ */
+__device__ void set_page_str_bytes(PageInfo* pp, size_t str_bytes, kernel_error::pointer error_code)
+{
+  using str_bytes_type = decltype(pp->str_bytes);
+  if (not cuda::std::in_range<str_bytes_type>(str_bytes)) {
+    set_error(static_cast<kernel_error::value_type>(decode_error::PAGE_STRING_SIZE_OVERFLOW),
+              error_code);
+    pp->str_bytes = 0;
+    return;
+  }
+  pp->str_bytes = static_cast<str_bytes_type>(str_bytes);
+}
+
+/**
  * @brief Kernel for computing string page output size information for delta_byte_array encoding.
  *
  * This call ignores columns that are not DELTA_BYTE_ARRAY encoded. On exit the `str_bytes` field
@@ -622,13 +642,15 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
  * @param page_mask Page mask indicating if this column needs to be decoded
  * @param min_rows crop all rows below min_row
  * @param num_rows Maximum number of rows to read
+ * @param error_code Error code to set if a page's string data size overflows
  */
 CUDF_KERNEL void __launch_bounds__(delta_preproc_block_size)
   compute_delta_page_string_sizes_kernel(PageInfo* pages,
                                          device_span<ColumnChunkDesc const> chunks,
                                          device_span<bool const> page_mask,
                                          size_t min_row,
-                                         size_t num_rows)
+                                         size_t num_rows,
+                                         kernel_error::pointer error_code)
 {
   __shared__ __align__(16) string_size_scan_state state_g;
 
@@ -661,7 +683,8 @@ CUDF_KERNEL void __launch_bounds__(delta_preproc_block_size)
   // if data size is known, can short circuit here
   if (chunks[pp->chunk_idx].physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
     if (t == 0) {
-      pp->str_bytes = pp->num_valids * s->output_cvt.dtype_len_in;
+      set_page_str_bytes(
+        pp, static_cast<size_t>(pp->num_valids) * s->output_cvt.dtype_len_in, error_code);
 
       // only need temp space if we're skipping values
       if (start_value > 0) {
@@ -691,7 +714,7 @@ CUDF_KERNEL void __launch_bounds__(delta_preproc_block_size)
     auto const [len, temp_bytes] = totalDeltaByteArraySize(data, end, start_value, end_value);
 
     if (t == 0) {
-      pp->str_bytes = len;
+      set_page_str_bytes(pp, len, error_code);
 
       // only need temp space if we're skipping values
       if (start_value > 0) { pp->temp_string_size = temp_bytes; }
@@ -713,13 +736,15 @@ CUDF_KERNEL void __launch_bounds__(delta_preproc_block_size)
  * @param page_mask Page mask indicating if this column needs to be decoded
  * @param min_rows crop all rows below min_row
  * @param num_rows Maximum number of rows to read
+ * @param error_code Error code to set if a page's string data size overflows
  */
 CUDF_KERNEL void __launch_bounds__(delta_length_block_size)
   compute_delta_length_page_string_sizes_kernel(PageInfo* pages,
                                                 device_span<ColumnChunkDesc const> chunks,
                                                 device_span<bool const> page_mask,
                                                 size_t min_row,
-                                                size_t num_rows)
+                                                size_t num_rows,
+                                                kernel_error::pointer error_code)
 {
   using cudf::detail::warp_size;
   __shared__ __align__(16) string_size_scan_state state_g;
@@ -770,8 +795,7 @@ CUDF_KERNEL void __launch_bounds__(delta_length_block_size)
     if (t == 0) {
       auto const* string_start =
         string_lengths.find_end_of_block(s->stream.data_start, s->stream.data_end);
-      size_t len    = static_cast<size_t>(s->stream.data_end - string_start);
-      pp->str_bytes = len;
+      set_page_str_bytes(pp, static_cast<size_t>(s->stream.data_end - string_start), error_code);
     }
   } else {
     // now process string info in the range [start_value, end_value)
@@ -819,7 +843,7 @@ CUDF_KERNEL void __launch_bounds__(delta_length_block_size)
 
     if (t == 0) {
       total_bytes += warp_sum;
-      pp->str_bytes = total_bytes;
+      set_page_str_bytes(pp, total_bytes, error_code);
     }
   }
 }
@@ -836,6 +860,7 @@ CUDF_KERNEL void __launch_bounds__(delta_length_block_size)
  * @param page_string_offset_indices Per-page indices into the string offset buffer
  * @param min_rows crop all rows below min_row
  * @param num_rows Maximum number of rows to read
+ * @param error_code Error code to set if a page's string data size overflows
  */
 CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   compute_page_string_sizes_kernel(PageInfo* pages,
@@ -843,7 +868,8 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
                                    device_span<bool const> page_mask,
                                    device_span<size_t const> page_string_offset_indices,
                                    size_t min_row,
-                                   size_t num_rows)
+                                   size_t num_rows,
+                                   kernel_error::pointer error_code)
 {
   __shared__ __align__(16) string_size_scan_state state_g;
 
@@ -888,7 +914,7 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   size_t str_bytes = 0;
   // short circuit for FIXED_LEN_BYTE_ARRAY
   if (col.physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
-    str_bytes = pp->num_valids * s->output_cvt.dtype_len_in;
+    str_bytes = static_cast<size_t>(pp->num_valids) * s->output_cvt.dtype_len_in;
   } else {
     // now process string info in the range [start_value, end_value)
     // set up for decoding strings...can be either plain or dictionary
@@ -943,8 +969,7 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   }
 
   if (t == 0) {
-    // TODO check for overflow
-    pp->str_bytes = str_bytes;
+    set_page_str_bytes(pp, str_bytes, error_code);
 
     // only need temp space for delta
     pp->temp_string_size = 0;
@@ -978,6 +1003,7 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
                                      uint32_t kernel_mask,
                                      bool all_rows,
                                      int level_type_size,
+                                     kernel_error::pointer error_code,
                                      cuda::stream_ref stream)
 {
   dim3 const dim_block(preprocess_block_size, 1);
@@ -1002,7 +1028,7 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
   if (BitAnd(kernel_mask, decode_kernel_mask::DELTA_BYTE_ARRAY) != 0) {
     dim3 dim_delta(delta_preproc_block_size, 1);
     compute_delta_page_string_sizes_kernel<<<dim_grid, dim_delta, 0, streams[s_idx++].get()>>>(
-      pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+      pages.device_ptr(), chunks, page_mask, min_row, num_rows, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   if (BitAnd(kernel_mask, decode_kernel_mask::DELTA_LENGTH_BA) != 0) {
@@ -1011,12 +1037,18 @@ void compute_page_string_sizes_pass1(cudf::detail::hostdevice_span<PageInfo> pag
                                                     dim_delta,
                                                     0,
                                                     streams[s_idx++].get()>>>(
-      pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+      pages.device_ptr(), chunks, page_mask, min_row, num_rows, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   if (BitAnd(kernel_mask, STRINGS_MASK_NON_DELTA) != 0) {
     compute_page_string_sizes_kernel<<<dim_grid, dim_block, 0, streams[s_idx++].get()>>>(
-      pages.device_ptr(), chunks, page_mask, page_string_offset_indices, min_row, num_rows);
+      pages.device_ptr(),
+      chunks,
+      page_mask,
+      page_string_offset_indices,
+      min_row,
+      num_rows,
+      error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 

@@ -8,11 +8,13 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/ast/expressions.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
@@ -47,6 +49,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -89,7 +92,7 @@ TEST_F(HybridScanFiltersTest, Metadata)
     options);
 
   // Get Parquet file metadata from the reader
-  auto parquet_metadata = reader->parquet_metadata();
+  auto parquet_metadata = *reader->parquet_metadata();
 
   // Check that the offset and column indices are not present
   EXPECT_FALSE(parquet_metadata.row_groups[0].columns[0].offset_index.has_value());
@@ -107,7 +110,7 @@ TEST_F(HybridScanFiltersTest, Metadata)
     static_cast<uint8_t const*>(page_index_buffer->data()), page_index_buffer->size()});
 
   // Get Parquet file metadata from the reader again
-  parquet_metadata = reader->parquet_metadata();
+  parquet_metadata = *reader->parquet_metadata();
 
   // Check that the offset and column indices are now present
   EXPECT_TRUE(parquet_metadata.row_groups[0].columns[0].offset_index.has_value());
@@ -222,7 +225,7 @@ TEST_F(HybridScanFiltersTest, ExternalMetadata)
     reader->setup_page_index(cudf::host_span<uint8_t const>{
       static_cast<uint8_t const*>(page_index_buffer->data()), page_index_buffer->size()});
 
-    return reader->parquet_metadata();
+    return *reader->parquet_metadata();
   }();
 
   // Filtering AST - 100 > table[0]
@@ -243,7 +246,7 @@ TEST_F(HybridScanFiltersTest, ExternalMetadata)
     parquet_metadata, options);
 
   // Get Parquet file metadata from the reader
-  parquet_metadata = reader->parquet_metadata();
+  parquet_metadata = *reader->parquet_metadata();
 
   // Check that the offset and column indices are present
   EXPECT_TRUE(parquet_metadata.row_groups[0].columns[0].offset_index.has_value());
@@ -1127,7 +1130,7 @@ TEST_F(HybridScanFiltersTest, OffsetIndexOnlyDataPageMask)
     cudf::io::parquet::fetch_page_index_to_host(*datasource, reader.page_index_byte_range());
   reader.setup_page_index(*page_index_buffer);
 
-  auto metadata = reader.parquet_metadata();
+  auto metadata = *reader.parquet_metadata();
   for (auto& row_group : metadata.row_groups) {
     for (auto& column : row_group.columns) {
       column.column_index.reset();
@@ -2521,7 +2524,7 @@ struct DecimalFiltering : public HybridScanFiltersTest {
   static bool is_dictionary_encoded(
     cudf::io::parquet::experimental::hybrid_scan_reader const& reader)
   {
-    return std::ranges::all_of(reader.parquet_metadata().row_groups, [](auto const& row_group) {
+    return std::ranges::all_of(reader.parquet_metadata()->row_groups, [](auto const& row_group) {
       return std::ranges::all_of(row_group.columns, [](auto const& column) {
         return std::ranges::any_of(column.meta_data.encodings, [](auto const encoding) {
           return encoding == cudf::io::parquet::Encoding::PLAIN_DICTIONARY or
@@ -2930,7 +2933,7 @@ TEST_F(HybridScanFiltersTest, DictionaryByteRangesIncludeUnbounded)
   auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
   auto const footer_reader = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(
     *footer_buffer, cudf::io::parquet_reader_options::builder().build());
-  auto const footer_metadata = footer_reader->parquet_metadata();
+  auto const footer_metadata = *footer_reader->parquet_metadata();
 
   for (auto const drop_stats : {false, true}) {
     for (auto const hide_offsets : {false, true}) {
@@ -3007,4 +3010,56 @@ TEST_F(HybridScanFiltersTest, DictionaryByteRangesIncludeUnbounded)
         (std::vector<cudf::size_type>{1}));
     }
   }
+}
+
+TEST_F(HybridScanFiltersTest, FilterRowGroupsWithBloomFiltersValidatesBitsets)
+{
+  srand(0xb10f);
+  using T = uint32_t;
+
+  // 4 row groups. cuDF's Parquet writer does not emit bloom filters, but the bitsets passed to
+  // `filter_row_groups_with_bloom_filters` are validated regardless
+  auto const& file_buffer = std::get<1>(create_parquet_with_stats<T, 1>());
+
+  auto const stream  = cudf::get_default_stream();
+  auto literal_value = cudf::numeric_scalar<T>(T{42}, true, stream);
+  auto literal       = cudf::ast::literal(literal_value);
+  auto col_ref       = cudf::ast::column_name_reference("col0");
+  auto filter        = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+  auto options       = cudf::io::parquet_reader_options::builder().filter(filter).build();
+
+  auto const datasource    = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(file_buffer.data()), file_buffer.size()));
+  auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
+  auto const reader        = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(
+    cudf::host_span<uint8_t const>{static_cast<uint8_t const*>(footer_buffer->data()),
+                                          footer_buffer->size()},
+    options);
+  auto const row_groups = reader->all_row_groups(options);
+  ASSERT_EQ(row_groups.size(), 4);
+
+  // One bitset span per row group for the single equality predicate column
+  auto const buffer = cudf::detail::make_zeroed_device_buffer<uint8_t>(
+    256, stream, cudf::get_current_device_resource_ref());
+  auto const* base = buffer.data();
+  auto const spans = [&](std::size_t offset, std::size_t size) {
+    return std::vector<cudf::device_span<uint8_t const>>(
+      row_groups.size(), cudf::device_span<uint8_t const>{base + offset, size});
+  };
+
+  // Empty spans mean "no bloom filter" and keep every row group
+  EXPECT_EQ(reader->filter_row_groups_with_bloom_filters(spans(0, 0), row_groups, options, stream),
+            row_groups);
+  // An all-zero bitset holds no values, so every row group is pruned
+  EXPECT_TRUE(
+    reader->filter_row_groups_with_bloom_filters(spans(0, 64), row_groups, options, stream)
+      .empty());
+  // Sizes that are not a multiple of 32 bytes are rejected (e.g. most header-included ranges)
+  EXPECT_THROW(std::ignore = reader->filter_row_groups_with_bloom_filters(
+                 spans(0, 47), row_groups, options, stream),
+               std::invalid_argument);
+  // Bitsets must be 32-byte aligned
+  EXPECT_THROW(std::ignore = reader->filter_row_groups_with_bloom_filters(
+                 spans(15, 32), row_groups, options, stream),
+               std::invalid_argument);
 }

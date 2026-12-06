@@ -67,6 +67,7 @@ __all__ = [
     "JoinFilterPushdownOptions",
     "MaxConcurrentIOTasks",
     "ParquetOptions",
+    "RankLocalCPUComputeMode",
     "RayContext",
     "SPMDContext",
     "StreamingExecutor",
@@ -217,6 +218,26 @@ class StreamingFallbackMode(enum.StrEnum):
     WARN = "warn"
     RAISE = "raise"
     SILENT = "silent"
+
+
+class RankLocalCPUComputeMode(enum.StrEnum):
+    """
+    When the streaming executor evaluates an operation on the CPU with Polars.
+
+    * ``RankLocalCPUComputeMode.NEVER`` : Always evaluate on the GPU.
+    * ``RankLocalCPUComputeMode.ON_OOM`` : Evaluate on the GPU. If that raises
+      ``MemoryError`` and the operation is supported, evaluate it again on the
+      CPU with Polars. If the memory reservation for an evaluation overbooks
+      the device memory limit, evaluate the supported operations on the CPU
+      without a GPU attempt. These reservations may overbook even when
+      ``allow_overbooking_by_default`` is off.
+    * ``RankLocalCPUComputeMode.ALWAYS`` : Evaluate every supported operation
+      on the CPU with Polars. Unsupported operations are evaluated on the GPU.
+    """
+
+    NEVER = "never"
+    ON_OOM = "on_oom"
+    ALWAYS = "always"
 
 
 class Cluster(enum.StrEnum):
@@ -733,21 +754,21 @@ class DynamicPlanningOptions:
     """
     Configuration for runtime planning decisions.
 
-    When enabled, the streaming executor may make selected planning decisions
+    The streaming executor makes selected planning decisions
     at runtime using metadata or sampled chunks.
 
-    To enable dynamic planning, pass a ``DynamicPlanningOptions`` instance
-    to ``StreamingExecutor(dynamic_planning=...)``. To disable it, pass
-    ``None`` (the default).
+    To tune dynamic planning, pass a ``DynamicPlanningOptions`` instance
+    to ``StreamingExecutor(dynamic_planning=...)``.
 
     These options can be configured via environment variables
     with the prefix ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__``.
 
     Parameters
     ----------
-    sample_chunk_count
-        The maximum number of chunks to sample before making
-        dynamic-planning decisions. Default is 2.
+    sample_byte_count
+        The maximum number of bytes to sample before making
+        dynamic-planning decisions. The default of 0 uses
+        ``target_partition_size``.
     infer_ordering
         Whether to infer scan ordering from input metadata. Parquet scans use
         footer min/max statistics. For floating-point columns, this assumes row
@@ -758,9 +779,9 @@ class DynamicPlanningOptions:
 
     _env_prefix = "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING"
 
-    sample_chunk_count: int = dataclasses.field(
+    sample_byte_count: int = dataclasses.field(
         default_factory=_make_default_factory(
-            f"{_env_prefix}__SAMPLE_CHUNK_COUNT", int, default=2
+            f"{_env_prefix}__SAMPLE_BYTE_COUNT", int, default=0
         )
     )
     infer_ordering: bool = dataclasses.field(
@@ -770,10 +791,10 @@ class DynamicPlanningOptions:
     )
 
     def __post_init__(self) -> None:  # noqa: D105
-        if not isinstance(self.sample_chunk_count, int):
-            raise TypeError("sample_chunk_count must be an int")
-        if self.sample_chunk_count < 1:
-            raise ValueError("sample_chunk_count must be at least 1")
+        if type(self.sample_byte_count) is not int:
+            raise TypeError("sample_byte_count must be an int if specified")
+        if self.sample_byte_count < 0:
+            raise ValueError("sample_byte_count must be at least 0")
         if not isinstance(self.infer_ordering, bool):
             raise TypeError("infer_ordering must be a bool")
 
@@ -1075,6 +1096,11 @@ class StreamingExecutor:
 
         This can be set using the ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``
         environment variable.
+    rank_local_cpu_compute
+        When to evaluate operations on the CPU with Polars instead of on the GPU.
+        ``RankLocalCPUComputeMode.NEVER`` by default. Only applies inside streaming
+        actors. This can be set using the
+        ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE`` environment variable.
     max_rows_per_partition
         The maximum number of rows to process per partition. 1_000_000 by default.
         When the number of rows exceeds this value, the query will be split into
@@ -1110,8 +1136,8 @@ class StreamingExecutor:
         Enable only when all callbacks are safe to invoke concurrently across
         ranks. Disabled by default.
     dynamic_planning
-        Options controlling dynamic shuffle planning. See
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` for more.
+        Runtime planning configuration, as a dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
     join_filter_pushdown
         Options controlling the logical join-domain prefilter rewrite. See
         :class:`~cudf_polars.utils.config.JoinFilterPushdownOptions` for
@@ -1239,6 +1265,13 @@ class StreamingExecutor:
             default=StreamingFallbackMode.WARN,
         )
     )
+    rank_local_cpu_compute: RankLocalCPUComputeMode = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__RANK_LOCAL_CPU_COMPUTE",
+            RankLocalCPUComputeMode.__call__,
+            default=RankLocalCPUComputeMode.NEVER,
+        )
+    )
     max_rows_per_partition: int = dataclasses.field(
         default_factory=_make_default_factory(
             f"{_env_prefix}__MAX_ROWS_PER_PARTITION", int, default=1_000_000
@@ -1269,7 +1302,7 @@ class StreamingExecutor:
             f"{_env_prefix}__PARALLEL_SINK_BATCHES", _bool_converter, default=False
         )
     )
-    dynamic_planning: DynamicPlanningOptions | None = dataclasses.field(
+    dynamic_planning: DynamicPlanningOptions = dataclasses.field(
         default_factory=DynamicPlanningOptions
     )
     join_filter_pushdown: JoinFilterPushdownOptions | None = dataclasses.field(
@@ -1335,6 +1368,11 @@ class StreamingExecutor:
         object.__setattr__(
             self, "fallback_mode", StreamingFallbackMode(self.fallback_mode)
         )
+        object.__setattr__(
+            self,
+            "rank_local_cpu_compute",
+            RankLocalCPUComputeMode(self.rank_local_cpu_compute),
+        )
         if (
             isinstance(self.target_partition_size, int)
             and self.target_partition_size < 1
@@ -1352,15 +1390,27 @@ class StreamingExecutor:
             )
         object.__setattr__(self, "cluster", Cluster(self.cluster))
 
-        # Handle dynamic_planning.
-        # Can be None, dict, or DynamicPlanningOptions
         if isinstance(self.dynamic_planning, dict):
             object.__setattr__(
                 self,
                 "dynamic_planning",
                 DynamicPlanningOptions(**self.dynamic_planning),
             )
-
+        elif not isinstance(self.dynamic_planning, DynamicPlanningOptions):
+            raise TypeError(
+                "dynamic_planning must be a DynamicPlanningOptions instance or dict, "
+                f"got {type(self.dynamic_planning).__name__}"
+            )
+        if (planning := self.dynamic_planning).sample_byte_count == 0 and isinstance(
+            self.target_partition_size, int
+        ):
+            object.__setattr__(
+                self,
+                "dynamic_planning",
+                dataclasses.replace(
+                    planning, sample_byte_count=self.target_partition_size
+                ),
+            )
         if isinstance(self.join_filter_pushdown, dict):
             object.__setattr__(
                 self,
@@ -1645,17 +1695,6 @@ class ConfigOptions[ExecutorType: (StreamingExecutor, InMemoryExecutor)]:
                             user_executor_options["max_concurrent_io_tasks"]
                         )
                     )
-
-                # Handle dynamic_planning: check user config, then env var
-                user_dynamic_planning = user_executor_options.get(
-                    "dynamic_planning", None
-                )
-                if user_dynamic_planning is None:
-                    env_dynamic_planning = os.environ.get(
-                        "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", "1"
-                    )
-                    if not _bool_converter(env_dynamic_planning):
-                        user_executor_options["dynamic_planning"] = None
 
                 # Handle join_filter_pushdown: check user config, then env var
                 if "join_filter_pushdown" not in user_executor_options:

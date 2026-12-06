@@ -12,14 +12,18 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/ast/jit/udf.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/errc.hpp>
 #include <cudf/join/conditional_join.hpp>
 #include <cudf/join/hash_join.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/join/mixed_join.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/transform.hpp>
+#include <cudf/udf.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/evaluation_error.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/exec_policy.hpp>
@@ -35,10 +39,12 @@
 #include <array>
 #include <cstdint>
 #include <numeric>
+#include <optional>
 #include <random>
 #include <span>
 #include <sstream>
 #include <stdexcept>
+#include <string>
 #include <tuple>
 #include <utility>
 #include <vector>
@@ -679,10 +685,14 @@ TEST_F(MixedInnerJoinTestInt32, LargeDataMultiBlockCoordination)
   EXPECT_GT(expected_size, 0);
 
   auto to_sorted_pairs = [](PairJoinReturn const& join_result) {
+    auto const left_indices =
+      cudf::detail::make_std_vector(*join_result.first, cudf::get_default_stream());
+    auto const right_indices =
+      cudf::detail::make_std_vector(*join_result.second, cudf::get_default_stream());
     std::vector<std::pair<cudf::size_type, cudf::size_type>> result_pairs;
-    for (size_t i = 0; i < join_result.first->size(); ++i) {
-      result_pairs.emplace_back(join_result.first->element(i, cudf::get_default_stream()),
-                                join_result.second->element(i, cudf::get_default_stream()));
+    result_pairs.reserve(left_indices.size());
+    for (size_t i = 0; i < left_indices.size(); ++i) {
+      result_pairs.emplace_back(left_indices[i], right_indices[i]);
     }
     std::sort(result_pairs.begin(), result_pairs.end());
     return result_pairs;
@@ -695,18 +705,18 @@ TEST_F(MixedInnerJoinTestInt32, LargeDataMultiBlockCoordination)
 
   EXPECT_EQ(result.first->size(), result2.first->size());
   EXPECT_EQ(result.first->size(), result3.first->size());
+  ASSERT_EQ(result.first->size(), result.second->size());
+  ASSERT_EQ(result2.first->size(), result2.second->size());
+  ASSERT_EQ(result3.first->size(), result3.second->size());
 
   auto pairs1 = to_sorted_pairs(result);
   auto pairs2 = to_sorted_pairs(result2);
   auto pairs3 = to_sorted_pairs(result3);
 
-  EXPECT_TRUE(std::equal(pairs1.begin(), pairs1.end(), pairs2.begin()));
-  EXPECT_TRUE(std::equal(pairs1.begin(), pairs1.end(), pairs3.begin()));
+  EXPECT_TRUE(pairs1 == pairs2);
+  EXPECT_TRUE(pairs1 == pairs3);
 
-  for (size_t i = 0; i < result.first->size(); ++i) {
-    auto left_idx  = result.first->element(i, cudf::get_default_stream());
-    auto right_idx = result.second->element(i, cudf::get_default_stream());
-
+  for (auto const& [left_idx, right_idx] : pairs1) {
     EXPECT_GE(left_idx, 0);
     EXPECT_LT(left_idx, left_size);
     EXPECT_GE(right_idx, 0);
@@ -983,6 +993,20 @@ TEST_F(MixedInnerJoinTest2, UnsupportedColumnType)
   // JIT filter (AST predicate) — struct in right table
   EXPECT_THROW(cudf::filter_join_indices_jit(
                  valid_table, struct_table, span, span, pred, cudf::join_kind::INNER_JOIN),
+               std::invalid_argument);
+
+  // JIT filter (string predicate) — struct extra input
+  auto const extra_inputs = std::vector<cudf::transform_input>{cudf::column_view{struct_col}};
+  EXPECT_THROW(cudf::filter_join_indices_jit(valid_table,
+                                             valid_table,
+                                             span,
+                                             span,
+                                             jit_pred,
+                                             cudf::join_kind::INNER_JOIN,
+                                             cudf::udf_source_type::CUDA,
+                                             cudf::null_aware::NO,
+                                             std::nullopt,
+                                             extra_inputs),
                std::invalid_argument);
 }
 
@@ -1795,7 +1819,7 @@ TYPED_TEST(MixedLeftSemiJoinTest, MixedLeftSemiJoinGatherMapLarge)
   for (auto [data, valids] : rights) {
     right_wrappers.emplace_back(
       cudf::test::fixed_width_column_wrapper<T1>(data.begin(), data.end(), valids.begin()));
-    right_columns.emplace_back(left_wrappers.back());
+    right_columns.emplace_back(right_wrappers.back());
   };
 
   // Left and right table views.
@@ -2309,39 +2333,41 @@ struct FilterJoinJitErrorTest : public FilteredFullJoinTest,
 
 TEST_P(FilterJoinJitErrorTest, UdfErrorHandling)
 {
+  // The same fallible predicate reads an overflow limit from user_data at the left row in CUDA and
+  // from a per-pair extra input column in the fragment (join/fragments/join_overflow_filter.cu).
   auto const udf = R"(
-__device__ cudf::errc predicate(bool* output, int a, int b)
+__device__ cudf::errc predicate(
+  void* user_data, cudf::size_type left_row, cudf::size_type right_row, bool* output, int a, int b)
 {
-  if (a < 0) { return cudf::errc::ARITHMETIC_OVERFLOW; }
+  if (a < static_cast<int const*>(user_data)[left_row]) { return cudf::errc::ARITHMETIC_OVERFLOW; }
   if (b == 0) { return cudf::errc::DIVISION_BY_ZERO; }
   *output = a >= b;
   return cudf::errc::SUCCESS;
 }
 )";
+
+  cudf::test::fixed_width_column_wrapper<int> limits{0, 0, 0, 3};
+  cudf::column_view const limits_view = limits;
+  void* const user_data               = const_cast<int*>(limits_view.data<int>());
+  std::vector<cudf::transform_input> const extra_inputs{limits_view};
+
   cudf::test::fixed_width_column_wrapper<int> left{1, -1, 3, 4};
   cudf::test::fixed_width_column_wrapper<int> right{1, 1, 0, 2};
+  cudf::test::fixed_width_column_wrapper<int> valid_left{1, 2, 3, 4};
+  cudf::test::fixed_width_column_wrapper<int> valid_right{1, 1, 2, 2};
   cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2, 3};
   cudf::column_view const index_view = indices;
   cudf::device_span<cudf::size_type const> const maps{index_view.data<cudf::size_type>(), 4};
 
-  // Errors from multiple rows must be aggregated using the maximum code.
-  try {
-    cudf::filter_join_indices_jit(
-      cudf::table_view{{left}}, cudf::table_view{{right}}, maps, maps, udf, GetParam());
-    FAIL() << "Expected predicate evaluation to fail";
-  } catch (cudf::evaluation_error const& error) {
-    EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
-  }
-
-  cudf::test::fixed_width_column_wrapper<int> valid_left{1, 2, 3, 4};
-  cudf::test::fixed_width_column_wrapper<int> valid_right{1, 1, 2, 2};
-  EXPECT_EQ(to_pairs(cudf::filter_join_indices_jit(cudf::table_view{{valid_left}},
-                                                   cudf::table_view{{valid_right}},
-                                                   maps,
-                                                   maps,
-                                                   udf,
-                                                   GetParam())),
-            (std::vector<index_pair>{{0, 0}, {1, 1}, {2, 2}, {3, 3}}));
+  // Pairs (3, 2) and (1, 1) fail first and last; the lowest failing left row is reported.
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> reordered_left_indices{3, 2, 0, 1};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> reordered_right_indices{2, 3, 0, 1};
+  cudf::column_view const reordered_left_view  = reordered_left_indices;
+  cudf::column_view const reordered_right_view = reordered_right_indices;
+  cudf::device_span<cudf::size_type const> const reordered_left_maps{
+    reordered_left_view.data<cudf::size_type>(), 4};
+  cudf::device_span<cudf::size_type const> const reordered_right_maps{
+    reordered_right_view.data<cudf::size_type>(), 4};
 
   // Null inputs and unmatched pairs must not execute the fallible predicate.
   cudf::test::fixed_width_column_wrapper<int> nullable_left{{1, -1, 3, 4},
@@ -2361,20 +2387,138 @@ __device__ cudf::errc predicate(bool* output, int a, int b)
     expected.emplace_back(cudf::JoinNoMatch, 2);
   }
   std::sort(expected.begin(), expected.end());
-  EXPECT_EQ(to_pairs(cudf::filter_join_indices_jit(cudf::table_view{{nullable_left}},
+
+  for (bool lto : {false, true}) {
+    auto const run = [&](cudf::table_view const& left_table,
+                         cudf::table_view const& right_table,
+                         cudf::device_span<cudf::size_type const> left_map,
+                         cudf::device_span<cudf::size_type const> right_map) {
+      if (lto) {
+        return cudf::filter_join_indices_jit_lto(
+          left_table,
+          right_table,
+          left_map,
+          right_map,
+          cudf_test_fragments::get(cudf_test_fragments::join_overflow_filter),
+          GetParam(),
+          cudf::lto_binary_type::FATBIN,
+          cudf::null_aware::NO,
+          std::nullopt,
+          extra_inputs);
+      }
+      return cudf::filter_join_indices_jit(left_table,
+                                           right_table,
+                                           left_map,
+                                           right_map,
+                                           udf,
+                                           GetParam(),
+                                           cudf::udf_source_type::CUDA,
+                                           cudf::null_aware::NO,
+                                           user_data);
+    };
+
+    try {
+      run(cudf::table_view{{left}},
+          cudf::table_view{{right}},
+          reordered_left_maps,
+          reordered_right_maps);
+      FAIL() << "Expected predicate evaluation to fail";
+    } catch (cudf::evaluation_error const& error) {
+      EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+      EXPECT_EQ(error.row_index(), 1);
+    }
+
+    EXPECT_EQ(
+      to_pairs(run(cudf::table_view{{valid_left}}, cudf::table_view{{valid_right}}, maps, maps)),
+      (std::vector<index_pair>{{0, 0}, {1, 1}, {2, 2}, {3, 3}}));
+    EXPECT_EQ(to_pairs(run(
+                cudf::table_view{{nullable_left}}, cudf::table_view{{right}}, skipped_maps, maps)),
+              expected);
+    // The extra column is read at the pair index: only pair 3 (left row 1) reads the limit of 3.
+    if (lto) {
+      try {
+        run(cudf::table_view{{valid_left}},
+            cudf::table_view{{valid_right}},
+            reordered_left_maps,
+            reordered_right_maps);
+        FAIL() << "Expected predicate evaluation to fail";
+      } catch (cudf::evaluation_error const& error) {
+        EXPECT_EQ(error.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+        EXPECT_EQ(error.row_index(), 1);
+      }
+    }
+  }
+}
+
+TEST_P(FilterJoinJitErrorTest, NullAwareUdf)
+{
+  // Null inputs reach the predicate, and a null output rejects the pair. The fragment is
+  // join/fragments/join_null_aware_filter.cu.
+  auto const udf = R"(
+__device__ void predicate(cuda::std::optional<bool>* output,
+                          cuda::std::optional<int> a,
+                          cuda::std::optional<int> b,
+                          cuda::std::optional<int> offset)
+{
+  if (!b.has_value()) {
+    *output = cuda::std::nullopt;
+    return;
+  }
+  *output = !a.has_value() || *a + *offset >= *b;
+}
+)";
+  cudf::test::fixed_width_column_wrapper<int> offset{1};
+  std::vector<cudf::transform_input> const extra_inputs{cudf::scalar_column_view{offset}};
+
+  cudf::test::fixed_width_column_wrapper<int> left{{1, 0, 3, 4}, {true, false, true, true}};
+  cudf::test::fixed_width_column_wrapper<int> right{{1, 1, 5, 0}, {true, true, true, false}};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2, 3};
+  cudf::column_view const index_view = indices;
+  cudf::device_span<cudf::size_type const> const maps{index_view.data<cudf::size_type>(), 4};
+  std::vector<index_pair> expected{{0, 0}, {1, 1}};
+  if (GetParam() != cudf::join_kind::INNER_JOIN) {
+    expected.emplace_back(2, cudf::JoinNoMatch);
+    expected.emplace_back(3, cudf::JoinNoMatch);
+  }
+  if (GetParam() == cudf::join_kind::FULL_JOIN) {
+    expected.emplace_back(cudf::JoinNoMatch, 2);
+    expected.emplace_back(cudf::JoinNoMatch, 3);
+  }
+  std::sort(expected.begin(), expected.end());
+  EXPECT_EQ(to_pairs(cudf::filter_join_indices_jit(cudf::table_view{{left}},
                                                    cudf::table_view{{right}},
-                                                   skipped_maps,
+                                                   maps,
                                                    maps,
                                                    udf,
-                                                   GetParam())),
+                                                   GetParam(),
+                                                   cudf::udf_source_type::CUDA,
+                                                   cudf::null_aware::YES,
+                                                   std::nullopt,
+                                                   extra_inputs)),
+            expected);
+  EXPECT_EQ(to_pairs(cudf::filter_join_indices_jit_lto(
+              cudf::table_view{{left}},
+              cudf::table_view{{right}},
+              maps,
+              maps,
+              cudf_test_fragments::get(cudf_test_fragments::join_null_aware_filter),
+              GetParam(),
+              cudf::lto_binary_type::FATBIN,
+              cudf::null_aware::YES,
+              std::nullopt,
+              extra_inputs)),
             expected);
 }
 
 TEST_P(FilterJoinJitErrorTest, AstErrorHandling)
 {
   cudf::ast::tree tree;
-  auto const& division = cudf::ast::jit::operation(
-    tree, cudf::ast::jit::op::DIV_OVERFLOW, {col_ref_left_0, col_ref_right_0});
+  auto const& division = cudf::ast::jit::operation(tree,
+                                                   cudf::ast::jit::op::DIV_OVERFLOW,
+                                                   {col_ref_left_0, col_ref_right_0},
+                                                   cudf::error_policy::PROPAGATE,
+                                                   std::nullopt,
+                                                   91);
   auto const predicate =
     cudf::ast::operation{cudf::ast::ast_operator::EQUAL, division, col_ref_left_0};
   cudf::test::fixed_width_column_wrapper<cudf::size_type> indices{0, 1, 2, 3};
@@ -2393,6 +2537,14 @@ TEST_P(FilterJoinJitErrorTest, AstErrorHandling)
       FAIL() << "Expected predicate evaluation to fail";
     } catch (cudf::evaluation_error const& error) {
       EXPECT_EQ(error.error_code(), cudf::errc::DIVISION_BY_ZERO);
+      EXPECT_EQ(error.row_index(), 2);
+      EXPECT_EQ(error.expression_id(), 91);
+      EXPECT_STREQ(
+        error.what(),
+        "Join filter evaluation failed at left row 2 at operator `"
+        "cudf::ast::jit::op::DIV_OVERFLOW` (expression ID: 91) with error `DIVISION_BY_ZERO` (1)");
+      EXPECT_EQ(error.op_name(), "DIV_OVERFLOW");
+      EXPECT_EQ(error.op(), cudf::ast::jit::op::DIV_OVERFLOW);
     }
     std::vector<index_pair> expected{{0, 0}, {2, 2}, {3, 3}};
     if (!nullable) {

@@ -345,6 +345,11 @@ def _(
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
     # Pull slice operations out of the Join before lowering
     if (zlice := ir.options[2]) is not None:
+        if ir.options[0] == "Cross":
+            # A slice selects rows from the complete Cartesian product.
+            return _lower_ir_fallback(
+                ir, rec, msg="Cross join with a slice uses single-partition fallback."
+            )
         offset, length = zlice
         if length is None:  # pragma: no cover
             return _lower_ir_fallback(
@@ -394,7 +399,9 @@ def _(
         new_node = ir.reconstruct(children)
         partition_info[new_node] = PartitionInfo(count=1)
         return new_node, partition_info
-    elif ir.options[0] == "Cross":  # pragma: no cover
+    elif ir.options[0] == "Cross" and (
+        output_count == 1 or not dynamic_planning or ir.options[5] != "none"
+    ):
         return _lower_ir_fallback(
             ir, rec, msg="Cross join not support for multiple partitions."
         )

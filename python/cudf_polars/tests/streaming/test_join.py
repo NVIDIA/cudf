@@ -5,11 +5,13 @@
 
 from __future__ import annotations
 
+from pathlib import Path
 from typing import TYPE_CHECKING
 
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import (
@@ -27,7 +29,10 @@ from cudf_polars import Translator
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import Cache, Join
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.engine.core import all_gather_host_data
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import SPMDEngine
+from cudf_polars.streaming.actor_graph.collectives import reserve_op_id
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.actor_graph.join import (
     _forward_join_partitioning,
@@ -95,6 +100,54 @@ def test_dynamic_join_distributed_backends(left, right, streaming_engine_factory
     )
     q = left.join(right, on="y", how=how)
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+@pytest.mark.spmd
+@pytest.mark.engine_params(["spmd", "dask", "ray"])
+@pytest.mark.parametrize(
+    "left_rows,right_rows,broadcast_limit",
+    [(7, 1, 1024), (7, 5, 1024), (7, 0, 1024), (7, 5, 1), (1, 1, 1)],
+)
+def test_cross_join(
+    left_rows, right_rows, broadcast_limit, streaming_engine_factory, tmp_path
+):
+    singleton = left_rows == right_rows == 1
+    fallback = broadcast_limit == 1 and not singleton
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=3,
+            target_partition_size=64,
+            broadcast_limit=broadcast_limit,
+            fallback_mode="warn" if fallback else "raise",
+        )
+    )
+    rank = getattr(engine, "rank", 0)
+    if rank == 0:
+        for side, rows in (("left", left_rows), ("right", right_rows)):
+            pl.DataFrame({"a": range(rows)}, schema={"a": pl.Int64}).write_parquet(
+                tmp_path / f"{side}.parquet", row_group_size=2
+            )
+    if isinstance(engine, SPMDEngine) and engine.nranks > 1:
+        path = str(tmp_path).encode() if rank == 0 else b""
+        with reserve_op_id() as op_id:
+            paths = all_gather_host_data(engine.comm, engine.context.br(), op_id, path)
+            tmp_path = Path(paths[0].decode())
+    left = pl.scan_parquet(tmp_path / "left.parquet")
+    right = pl.scan_parquet(tmp_path / "right.parquet")
+    q = left.join(right, how="cross")
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="Cross join uses single-partition fallback",
+        when=fallback and rank == 0,
+    ):
+        if fallback or singleton:
+            # A single-partition join produces a complete copy on every SPMD rank.
+            assert_frame_equal(
+                q.collect(engine=engine), q.collect(), check_row_order=False
+            )
+        else:
+            assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
 @pytest.mark.engine_params(["spmd", "spmd-small"])
@@ -567,8 +620,9 @@ def test_join_and_slice(request, zlice, streaming_engine_factory):
 @pytest.mark.parametrize(
     "maintain_order", ["left_right", "right_left", "left", "right"]
 )
+@pytest.mark.parametrize("how", ["inner", "cross"])
 def test_join_maintain_order_fallback_streaming(
-    left, right, maintain_order, streaming_engine_factory
+    left, right, how, maintain_order, streaming_engine_factory
 ):
     streaming_engine = streaming_engine_factory(
         StreamingOptions(
@@ -578,12 +632,21 @@ def test_join_maintain_order_fallback_streaming(
             fallback_mode="warn",
         ),
     )
-    q = left.join(right, on="y", how="inner", maintain_order=maintain_order)
+    q = left.join(
+        right,
+        on="y" if how == "inner" else None,
+        how=how,
+        maintain_order=maintain_order,
+    )
 
     with warns_on_spmd(
         streaming_engine,
         UserWarning,
-        match=r"Join\(maintain_order=.*\) not supported for multiple partitions\.",
+        match=(
+            r"Join\(maintain_order=.*\) not supported for multiple partitions\."
+            if how == "inner"
+            else r"Cross join not support for multiple partitions\."
+        ),
     ):
         assert_gpu_result_equal(q, engine=streaming_engine)
 

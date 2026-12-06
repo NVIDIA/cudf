@@ -107,7 +107,6 @@ EXPECTED_SQL_FAILURES: dict[int, str] = {
     57: "RangeFunction.IntRange is not supported, #25397",
     58: DECIMAL_DIVISOR,
     66: DECIMAL_DIVISOR,
-    72: "dt.offset_by on a Date in a join predicate (SQL `d + INTERVAL`), #25710",
     78: DECIMAL_DIVISOR,
 }
 

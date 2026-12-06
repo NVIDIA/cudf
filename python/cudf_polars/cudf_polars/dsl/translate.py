@@ -1760,7 +1760,7 @@ def _translate_function(
             elif not isinstance(right_type, pl.Decimal):
                 raise NotImplementedError(
                     f"decimal_div with divisor dtype {right_type}"
-                )
+                )  # pragma: no cover; Polars only plans decimal_div for decimal and integer divisors
             out_scale = out_type.scale
             return expr.UnaryFunction(
                 dtype,

@@ -1745,14 +1745,14 @@ def _translate_function(
             fisher, bias = options
             return expr.Kurtosis(dtype, fisher, bias, *children)
         if name == "decimal_div":
-            left, right = children
             out_type = dtype.polars_type
-            right_type = right.dtype.polars_type
             assert isinstance(out_type, pl.Decimal)
-            if right_type.is_integer():
-                right = expr.Cast(DataType(pl.Decimal(38, 0)), True, right)  # noqa: FBT003
-            else:
-                assert isinstance(right_type, pl.Decimal)
+            left, right = (
+                expr.Cast(DataType(pl.Decimal(38, 0)), True, child)  # noqa: FBT003
+                if child.dtype.polars_type.is_integer()
+                else child
+                for child in children
+            )
             return expr.DecimalDivide(dtype, left, right)
         if name == "arg_max" and len(options) == 2:
             # IRFunctionExpr::ArgSort is exposed as ("arg_max", descending, nulls_last)

@@ -291,6 +291,10 @@ class DecimalDivide(Expr):
         self.dtype = dtype
         self.children = (left, right)
         self.is_pointwise = True
+        if not all(plc.traits.is_fixed_point(c.dtype.plc_type) for c in (left, right)):
+            raise NotImplementedError(
+                "Decimal division of a non-decimal operand"
+            )  # pragma: no cover; Polars plans decimal_div only for decimal and integer operands
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME

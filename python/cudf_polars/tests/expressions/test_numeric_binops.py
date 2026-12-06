@@ -258,6 +258,19 @@ def test_sql_decimal_div_integer_literal_divisor(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("dtype", [pl.Int32, pl.Int64])
+def test_sql_decimal_div_integer_dividend(engine: pl.GPUEngine, dtype):
+    df = pl.LazyFrame(
+        {
+            "n": pl.Series([1, 7, -3, None, 5], dtype=dtype),
+            "y": [Decimal("3.00"), Decimal("2.50"), Decimal("512.00"), None, None],
+        },
+        schema={"n": dtype, "y": pl.Decimal(15, 2)},
+    )
+    q = df.sql("SELECT n / y AS share FROM self")
+    assert_gpu_result_equal(q, engine=engine)
+
+
 def test_sql_decimal_div_dividend_literal(engine: pl.GPUEngine):
     df = pl.LazyFrame(
         {"y": [Decimal("3.00"), Decimal("512.00"), None]},

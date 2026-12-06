@@ -64,12 +64,8 @@ cdef class ScanCacheConfig:
         A request that moves under 64 KiB/s for this long is aborted and retried.
     pinning_threads : int or None
         Threads that pin the cache when it is created.
-    immutable_objects : bool or None
-        Whether objects never change once written. Then an opened file is kept
-        and reopened without a request; otherwise every open asks the store for
-        the current version.
     footer_cache_bytes : int or None
-        With ``immutable_objects``, the footer bytes the kept files may hold.
+        The footer bytes the kept handles of opened files may hold.
     numa_node : int or None
         NUMA node to place the cache on. ``None`` uses the node of the current
         CUDA device. -1 leaves the placement to the CUDA driver, which pins one pool
@@ -93,7 +89,6 @@ cdef class ScanCacheConfig:
         connections=None,
         stall_seconds=None,
         pinning_threads=None,
-        immutable_objects=None,
         footer_cache_bytes=None,
         numa_node=None,
     ):
@@ -116,8 +111,6 @@ cdef class ScanCacheConfig:
             self.c_obj.stall_seconds = stall_seconds
         if pinning_threads is not None:
             self.c_obj.pinning_threads = pinning_threads
-        if immutable_objects is not None:
-            self.c_obj.immutable_objects = immutable_objects
         if footer_cache_bytes is not None:
             self.c_obj.footer_cache_bytes = footer_cache_bytes
         if numa_node is not None:

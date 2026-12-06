@@ -27,7 +27,7 @@ function(find_and_configure_cucascade)
     GIT_REPOSITORY
     https://github.com/Matt711/cuCascade.git
     GIT_TAG
-    75d3a03f07953f560959c2628938e3996f4bb862
+    290bfed536951cb97b11cd40a7bfafa1f57b1b42
     GIT_SHALLOW
     FALSE
     OPTIONS

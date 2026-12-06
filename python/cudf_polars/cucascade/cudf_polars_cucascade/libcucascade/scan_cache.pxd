@@ -2,7 +2,6 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from libc.stdint cimport uint32_t, uint64_t
-from libcpp cimport bool
 from libcpp.memory cimport unique_ptr
 from libcpp.optional cimport optional
 from libcpp.span cimport span
@@ -43,7 +42,6 @@ cdef extern from "cucascade/io/scan_cache.hpp" namespace "cucascade::io" nogil:
         size_t connections
         long stall_seconds
         size_t pinning_threads
-        bool immutable_objects
         size_t footer_cache_bytes
         optional[int] numa_node
         object_store_config object_store

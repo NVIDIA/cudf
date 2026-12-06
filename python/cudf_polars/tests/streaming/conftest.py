@@ -39,8 +39,8 @@ if TYPE_CHECKING:
 # scale factor and hardware, so a listed warning is tolerated and not required.
 CONDITIONAL_JOIN = "ConditionalJoin not supported for multiple partitions."  # #21749
 LEFT_ORDERED_JOIN = (
-    "Join(maintain_order='left') not supported for multiple partitions."
-)  # #21749
+    "Join(maintain_order='left') not supported for multiple partitions."  # #21749
+)
 HCONCAT = "HConcat is not supported for multiple partitions."  # #25727
 ROW_INDEX = "row_index is not supported for multiple partitions."  # #25726
 CROSS_JOIN = "Cross join not support for multiple partitions."  # #25728

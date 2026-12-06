@@ -95,14 +95,19 @@ SQL_ALLOWED_WARNINGS: dict[int, tuple[str, ...]] = {
 # The DuckDB-dialect SQL queries, run with Polars SQL, that do not run on the GPU,
 # with the reason. The tests are strict: fixing one fails its test until the entry is
 # removed.
+DECIMAL_DIVISOR = "`decimal_div` with an integer divisor, #24774"
 EXPECTED_SQL_FAILURES: dict[int, str] = {
+    4: DECIMAL_DIVISOR,
     34: (
         "The ORDER BY mixes ASC (NULLS LAST) and DESC (NULLS FIRST), and the "
         "sortedness check takes one NULL placement for all columns, #25706"
     ),
     47: "RangeFunction.IntRange is not supported, #25397",
     57: "RangeFunction.IntRange is not supported, #25397",
+    58: DECIMAL_DIVISOR,
+    66: DECIMAL_DIVISOR,
     72: "dt.offset_by on a Date in a join predicate (SQL `d + INTERVAL`), #25710",
+    78: DECIMAL_DIVISOR,
 }
 
 

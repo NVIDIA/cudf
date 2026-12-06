@@ -21,7 +21,12 @@ from cudf_polars.streaming.benchmarks.utils import (
     run_polars_query,
 )
 from cudf_polars.testing.engine_utils import warns_on_spmd
-from tests.streaming.conftest import run_tpc_sql_query
+from tests.streaming.conftest import (
+    CROSS_JOIN,
+    HCONCAT,
+    ROW_INDEX,
+    run_tpc_sql_query,
+)
 
 if TYPE_CHECKING:
     from pytest_subtests import SubTests
@@ -36,12 +41,18 @@ EXPECTED_WARNINGS: dict[int, str] = {
     22: "ConditionalJoin not supported for multiple partitions.",
 }
 
-# The DuckDB-dialect SQL queries, run with Polars SQL, that do not yet run on the GPU, with the reason. The
-# tests are strict: fixing one fails its test until the entry is removed.
-EXPECTED_SQL_FAILURES: dict[int, str] = {
-    11: "Comparing Decimals whose common scale does not fit in 38 digits, #25709",
-    20: "Comparing Decimals whose common scale does not fit in 38 digits, #25395",
+# The single-partition warnings the SQL form of a query may emit, with the issue.
+SQL_ALLOWED_WARNINGS: dict[int, tuple[str, ...]] = {
+    11: (HCONCAT,),  # #25727
+    16: (CROSS_JOIN,),  # #25728
+    21: (ROW_INDEX,),  # #25726
+    22: (HCONCAT,),  # #25727
 }
+
+# The DuckDB-dialect SQL queries, run with Polars SQL, that do not run on the GPU,
+# with the reason. The tests are strict: fixing one fails its test until the entry is
+# removed.
+EXPECTED_SQL_FAILURES: dict[int, str] = {}
 
 
 @pytest.fixture(scope="session")
@@ -189,4 +200,5 @@ def test_tpch_sql_query(
         tpch_run_config,
         tpch_numeric_type,
         tpch_date_type,
+        SQL_ALLOWED_WARNINGS.get(q_id, ()),
     )

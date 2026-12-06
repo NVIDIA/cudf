@@ -26,7 +26,17 @@ from cudf_polars.streaming.benchmarks.utils import (
     run_polars_query,
 )
 from cudf_polars.testing.engine_utils import warns_on_spmd
-from tests.streaming.conftest import run_tpc_sql_query
+from tests.streaming.conftest import (
+    AGG_SELECTION,
+    CROSS_JOIN,
+    GROUPED_WINDOW_KEYS,
+    HCONCAT,
+    ROW_INDEX,
+    SELECTION,
+    SORT_KEYS,
+    UNARY_SELECTION,
+    run_tpc_sql_query,
+)
 
 if TYPE_CHECKING:
     from pytest_subtests import SubTests
@@ -56,37 +66,42 @@ OPTIONAL_WARNINGS: dict[int, str] = {
     24: CONDITIONAL_JOIN_NOT_SUPPORTED,
 }
 
-DECIMAL_DIVISOR = "`decimal_div` with an integer divisor, #25396"
-DECIMAL_SCALE = (
-    "Comparing Decimals whose common scale does not fit in 38 digits, #25709"
-)
-INT_RANGE = "RangeFunction.IntRange is not supported, #25397"
-GROUPED_WINDOW = (
-    "GroupedWindow with non-Col partition-by keys is not supported for "
-    "multiple partitions, #25641"
-)
+# The single-partition warnings the SQL form of a query may emit, with the issue.
+SQL_ALLOWED_WARNINGS: dict[int, tuple[str, ...]] = {
+    10: (ROW_INDEX,),  # #25726
+    14: (HCONCAT,),  # #25727
+    16: (ROW_INDEX,),  # #25726
+    23: (CROSS_JOIN,),  # #25728
+    24: (HCONCAT,),  # #25727
+    35: (ROW_INDEX,),  # #25726
+    36: (GROUPED_WINDOW_KEYS, SELECTION),  # #25641
+    44: (AGG_SELECTION, SELECTION),  # #25730
+    45: (HCONCAT,),  # #25727
+    49: (UNARY_SELECTION, SELECTION),  # #25730
+    54: (HCONCAT,),  # #25727
+    70: (GROUPED_WINDOW_KEYS, SELECTION),  # #25641
+    77: (CROSS_JOIN,),  # #25728
+    79: (SORT_KEYS,),  # #25729
+    85: (SORT_KEYS,),  # #25729
+    86: (GROUPED_WINDOW_KEYS, SELECTION),  # #25641
+    89: (SORT_KEYS,),  # #25729
+    92: (ROW_INDEX,),  # #25726
+    94: (ROW_INDEX,),  # #25726
+    95: (ROW_INDEX,),  # #25726
+    96: (ROW_INDEX,),  # #25726
+}
 
-# The DuckDB-dialect SQL queries, run with Polars SQL, that do not yet run on the GPU, with the reason. The
-# tests are strict: fixing one fails its test until the entry is removed.
+# The DuckDB-dialect SQL queries, run with Polars SQL, that do not run on the GPU,
+# with the reason. The tests are strict: fixing one fails its test until the entry is
+# removed.
 EXPECTED_SQL_FAILURES: dict[int, str] = {
-    4: DECIMAL_DIVISOR,
-    23: f"{DECIMAL_SCALE}; broadcasting aggregated expressions in groupby, #20565",
     34: (
         "The ORDER BY mixes ASC (NULLS LAST) and DESC (NULLS FIRST), and the "
         "sortedness check takes one NULL placement for all columns, #25706"
     ),
-    36: GROUPED_WINDOW,
-    45: "ListFunction.Contains and ListFunction.Length are not supported, #25398",
-    47: INT_RANGE,
-    51: "fill_null over(...) of a non-pointwise expression other than cum_sum, #25711",
-    54: DECIMAL_DIVISOR,
-    57: INT_RANGE,
-    58: f"{DECIMAL_DIVISOR}; {DECIMAL_SCALE}",
-    66: DECIMAL_DIVISOR,
-    70: GROUPED_WINDOW,
+    47: "RangeFunction.IntRange is not supported, #25397",
+    57: "RangeFunction.IntRange is not supported, #25397",
     72: "dt.offset_by on a Date in a join predicate (SQL `d + INTERVAL`), #25710",
-    78: DECIMAL_DIVISOR,
-    86: GROUPED_WINDOW,
 }
 
 
@@ -246,4 +261,5 @@ def test_tpcds_sql_query(
         tpcds_run_config,
         tpcds_numeric_type,
         tpcds_date_type,
+        SQL_ALLOWED_WARNINGS.get(q_id, ()),
     )

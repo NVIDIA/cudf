@@ -33,11 +33,28 @@ if TYPE_CHECKING:
 
     from cudf_polars.streaming.benchmarks.utils import QueryResult, RunConfig
 
-# Warnings about partitioning rather than fallback to the CPU.
-TPC_SQL_ALLOWED_WARNINGS = (
-    "ConditionalJoin not supported for multiple partitions.",
-    "sort currently only supports column names as `by` keys.",
-)
+# Warnings that a query runs on a single partition. The query still runs on the
+# GPU, so these are allowed, but only for the queries that list them. Whether a
+# query warns depends on how many partitions its inputs have, which varies with the
+# scale factor and hardware, so a listed warning is tolerated and not required.
+CONDITIONAL_JOIN = "ConditionalJoin not supported for multiple partitions."  # #21749
+HCONCAT = "HConcat is not supported for multiple partitions."  # #25727
+ROW_INDEX = "row_index is not supported for multiple partitions."  # #25726
+CROSS_JOIN = "Cross join not support for multiple partitions."  # #25728
+SORT_KEYS = "sort currently only supports column names as `by` keys."  # #25729
+SELECTION = "This selection is not supported for multiple partitions."  # #25730, #25641
+AGG_SELECTION = (
+    "<class 'cudf_polars.dsl.expressions.aggregation.Agg'> "
+    "not supported for multiple partitions."
+)  # #25730
+UNARY_SELECTION = (
+    "<class 'cudf_polars.dsl.expressions.unary.UnaryFunction'> "
+    "not supported for multiple partitions."
+)  # #25730
+GROUPED_WINDOW_KEYS = (
+    "GroupedWindow with non-Col partition-by keys is not supported for "
+    "multiple partitions."
+)  # #25641
 
 
 class PytestGroupAdapter:
@@ -215,9 +232,12 @@ def run_tpc_sql_query(
     run_config: RunConfig,
     numeric_type: str,
     date_type: str,
+    allowed_warnings: tuple[str, ...] = (),
 ) -> None:
     """
     Run a SQL query on the GPU and check it against the CPU result.
+
+    ``allowed_warnings`` are the single-partition warnings this query may emit.
 
     The SQL tests do not carry ``pytest.mark.spmd``, like the other TPC tests, so
     they are skipped under multi-rank ``rrun`` and the multi-rank gather below has
@@ -237,8 +257,10 @@ def run_tpc_sql_query(
     benchmark = TPCSQLQueries(polars_queries, duckdb_queries, table_names)
     run_config = dataclasses.replace(run_config, validation_method=validation_method)
     with warnings.catch_warnings():
-        for message in TPC_SQL_ALLOWED_WARNINGS:
-            warnings.filterwarnings("ignore", message=message, category=UserWarning)
+        for message in allowed_warnings:
+            warnings.filterwarnings(
+                "ignore", message=re.escape(message), category=UserWarning
+            )
         qr = run_polars_query(
             q_id=q_id,
             query_result=getattr(benchmark, f"q{q_id}")(run_config),

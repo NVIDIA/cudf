@@ -25,6 +25,7 @@ from cudf_polars.streaming.actor_graph.over import (
     _append_origin_stamps,
     _reassemble_input_chunks,
     _route_to_origin,
+    _split_off_origin_rank,
 )
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
@@ -50,6 +51,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
+    from cudf_polars.streaming.actor_graph.over import _OriginRoute
 
 
 @define_actor()
@@ -132,8 +134,8 @@ async def _buffer_sorted_keys(
     return rows
 
 
-def _rank_range(ir: Rank, chunk: TableChunk, offset: int, stream: Stream) -> DataFrame:
-    key, *stamps = chunk.table_view().columns()
+def _rank_range(ir: Rank, table: plc.Table, offset: int, stream: Stream) -> DataFrame:
+    key, *stamps = table.columns()
     ((key_name, key_dtype),) = ir.children[0].schema.items()
     frame = DataFrame.from_table(
         plc.Table([key]), [key_name], [key_dtype], stream=stream
@@ -161,7 +163,7 @@ async def _rank_sorted_ranges(
     ir_context: IRExecutionContext,
     store: ChunkStore,
     offset: int,
-) -> AsyncGenerator[DataFrame, None]:
+) -> AsyncGenerator[_OriginRoute | None, None]:
     for msg in store:
         chunk = TableChunk.from_message(msg, br=context.br())
         nrows = chunk.shape[0]
@@ -180,10 +182,16 @@ async def _rank_sorted_ranges(
                 ir_context.get_cuda_stream, upstreams=(chunk.stream,)
             ) as stream,
         ):
-            ranked = await ir_context.to_thread(_rank_range, ir, chunk, offset, stream)
+            ranked = await ir_context.to_thread(
+                _rank_range, ir, chunk.table_view(), offset, stream
+            )
         del chunk, msg
-        yield ranked
+        routed = await ir_context.to_thread(
+            _split_off_origin_rank, ranked, context.br()
+        )
         del ranked
+        yield routed
+        del routed
         # The sort puts nulls last, so preceding rows count towards the
         # offset for every non-null rank.
         offset += nrows
@@ -227,7 +235,6 @@ async def rank_actor(
             )
             async with returned.shuffler:
                 await _route_to_origin(
-                    context,
                     comm,
                     ir_context,
                     returned,

@@ -187,8 +187,8 @@ async def shutdown_on_error(
     chs_in: Sequence[Channel[Any]] = (),
     chs_out: Sequence[Channel[Any]] = (),
     chs_aux: Sequence[Channel[Any]] = (),
-    trace_ir: IR | None = None,
     ir_context: IRExecutionContext | None = None,
+    trace_ir: IR | None = None,
 ) -> AsyncIterator[ActorScope]:
     """
     Actor-level shutdown and Quent telemetry for rapidsmpf.
@@ -209,10 +209,11 @@ async def shutdown_on_error(
     chs_aux
         Auxiliary channels. Shut down on error, but not included in
         byte-volume tracing.
-    trace_ir
-        IR node represented by this streaming actor.
     ir_context
         The IR execution context from cudf-polars.
+    trace_ir
+        Accepted for callers still passing the IR node explicitly. Tracing
+        uses ``ir_context``.
 
     Yields
     ------

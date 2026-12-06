@@ -23,7 +23,7 @@ class TableChunk:
         *,
         exclusive_view: bool,
         br: BufferResource,
-    ) -> TableChunk: ...
+    ) -> AvailableTableChunk: ...
     @staticmethod
     def from_packed_data(pd: PackedData, br: BufferResource) -> TableChunk: ...
     @classmethod
@@ -54,6 +54,18 @@ class TableChunk:
     ) -> PackedData: ...
     @property
     def shape(self) -> tuple[int, int]: ...
+
+class AvailableTableChunk(TableChunk):
+    """
+    A ``TableChunk`` whose data was available on device when it was returned.
+
+    Exists only for type checking. At runtime every chunk is a ``TableChunk``.
+    The type does not change when the chunk is consumed by a call such as
+    ``make_available()``, or moved into a ``Message`` or ``ChunkStore``. After
+    that, ``table_view()`` raises.
+    """
+
+    def table_view(self) -> Table: ...
 
 @overload
 async def make_table_chunks_available_or_wait(

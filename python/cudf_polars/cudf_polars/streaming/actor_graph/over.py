@@ -99,8 +99,7 @@ from cudf_polars.streaming.utils import _contains_input_order_window_without_ord
 from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
-    from collections.abc import AsyncGenerator
-
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
@@ -111,6 +110,12 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.ir import IR, GroupBy, IRExecutionContext, Select
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.utils import TableSizeStats
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+
+type _OriginRoute = tuple[AvailableTableChunk, AvailableTableChunk]
 
 
 @dataclass(frozen=True)
@@ -345,7 +350,7 @@ def _evaluate_window_with_stamps(
 def _split_off_origin_rank(
     result: DataFrame,
     br: Any,
-) -> tuple[TableChunk, TableChunk] | None:
+) -> tuple[AvailableTableChunk, AvailableTableChunk] | None:
     """
     Split the origin-rank stamp off the evaluated result.
 
@@ -557,7 +562,7 @@ async def _evaluate_and_route_to_origin(
 ) -> None:
     """Window-evaluate each local forward partition, then ship rows back to their origin."""
 
-    async def evaluate() -> AsyncGenerator[DataFrame, None]:
+    async def evaluate() -> AsyncGenerator[_OriginRoute, None]:
         for partition_id in forward_shuffle.local_partitions():
             stream = ir_context.get_cuda_stream()
             extracted = await forward_shuffle.extract_chunk(partition_id, stream)
@@ -585,11 +590,15 @@ async def _evaluate_and_route_to_origin(
                     sort_by_input_order=sort_by_input_order,
                 )
             del partition
-            yield evaluated
+            routed = await ir_context.to_thread(
+                _split_off_origin_rank, evaluated, context.br()
+            )
             del evaluated
+            if routed is not None:
+                yield routed
+                del routed
 
     await _route_to_origin(
-        context,
         comm,
         ir_context,
         return_shuffle,
@@ -599,21 +608,17 @@ async def _evaluate_and_route_to_origin(
 
 
 async def _route_to_origin(
-    context: Context,
     comm: Communicator,
     ir_context: IRExecutionContext,
     return_shuffle: ShuffleManager,
-    results: AsyncGenerator[DataFrame, None],
+    results: AsyncGenerator[_OriginRoute | None, None],
     *,
     duplicated_origin: bool,
 ) -> None:
     """Send stamped results to the original input owners."""
     async with aclosing(results), return_shuffle.inserting() as inserter:
-        async for evaluated in results:
-            routed = await ir_context.to_thread(
-                _split_off_origin_rank, evaluated, context.br()
-            )
-            if routed is not None:
+        async for routed in results:
+            if routed:
                 if duplicated_origin:
                     # Duplicated input was inserted by rank 0 only. Every
                     # input owner needs the window result, with the same

@@ -103,6 +103,7 @@ EXPECTED_SQL_FAILURES: dict[int, str] = {
         "sortedness check takes one NULL placement for all columns, #25706"
     ),
     47: "RangeFunction.IntRange is not supported, #25397",
+    54: DECIMAL_DIVISOR,
     57: "RangeFunction.IntRange is not supported, #25397",
     58: DECIMAL_DIVISOR,
     66: DECIMAL_DIVISOR,

@@ -47,7 +47,6 @@ from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import _clear_source_info_cache
 from cudf_polars.streaming.plan_metadata import PlanMetadata
 from cudf_polars.streaming.repartition import Repartition
-from cudf_polars.streaming.select import _inline_hstack_false
 from cudf_polars.streaming.utils import (
     _contains_over,
     _dynamic_planning_on,
@@ -393,6 +392,8 @@ def _is_scalar_subquery(ir: IR) -> bool:
 def _lower_scalar_subquery(
     ir: IR, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    from cudf_polars.streaming.select import _inline_hstack_false
+
     ir = _inline_hstack_false(ir)
     (source,) = ir.children
     source, partition_info = rec(source)

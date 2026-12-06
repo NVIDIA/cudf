@@ -178,7 +178,13 @@ def _unsupported_fill_over_window(value: expr.Expr) -> bool:
     return cumulative.name == "cum_max" and (
         # A series literal can carry values sized for an individual group.
         any(
-            not node.is_pointwise or isinstance(node, expr.LiteralColumn)
+            not node.is_pointwise
+            or isinstance(node, expr.LiteralColumn)
+            # A fill reads other rows, so it cannot run on each group's rows.
+            or (
+                isinstance(node, expr.UnaryFunction)
+                and node.name == "fill_null_with_strategy"
+            )
             for node in traversal(cumulative.children)
         )
         or not (

@@ -853,6 +853,9 @@ def test_fill_cum_max_over(
         pytest.param(
             pl.lit(pl.Series([1, None])).cum_max().forward_fill(), id="series-input"
         ),
+        pytest.param(
+            pl.col("x").forward_fill().cum_max().forward_fill(), id="fill-in-input"
+        ),
     ],
 )
 def test_fill_over_unsupported(
@@ -1012,3 +1015,24 @@ def test_order_sensitive_over_scalar_aggs(
         assert_ir_translation_raises(q, engine, NotImplementedError)
     else:
         assert_gpu_result_equal(q, engine=engine)
+
+
+def test_cum_max_fill_without_order_by_needs_input_order() -> None:
+    from cudf_polars.dsl.ir import Select
+    from cudf_polars.dsl.translate import Translator
+    from cudf_polars.dsl.traversal import traversal
+    from cudf_polars.streaming.utils import (
+        _contains_input_order_window_without_order_by,
+    )
+
+    q = pl.LazyFrame({"g": [1, 1], "x": [3, None]}).select(
+        pl.col("x").cum_max().forward_fill().over("g")
+    )
+    ir = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
+    exprs = [
+        ne.value
+        for node in traversal([ir])
+        if isinstance(node, Select)
+        for ne in node.exprs
+    ]
+    assert _contains_input_order_window_without_order_by(exprs)

@@ -36,6 +36,7 @@ rapids_cmake_write_version_file(include/cudf/version_config.hpp)
 # * build options ---------------------------------------------------------------------------------
 option(USE_NVTX "Build with NVTX support" ON)
 option(BUILD_TESTS "Configure CMake to build tests" ON)
+option(BUILD_DOCS_TESTS "Build tests for documentation examples" OFF)
 option(BUILD_BENCHMARKS "Configure CMake to build benchmarks" OFF)
 option(BUILD_SHARED_LIBS "Build cuDF shared libraries" ON)
 option(CUDF_BUILD_TESTUTIL "Whether to build the test utilities contained in libcudf" ON)
@@ -487,6 +488,20 @@ foreach(INC_DIR IN LISTS LIBCUDACXX_RAW_INCLUDE_DIRS)
   )
 endforeach()
 
+if(BUILD_TESTS AND BUILD_DOCS_TESTS)
+  rtcx_embed_includes(
+    cudf_cuda_embed
+    SOURCE_DIRECTORY
+    "${CMAKE_CURRENT_SOURCE_DIR}/tests/docs/fragments"
+    DEST_DIRECTORY
+    cudf/cpp/src/sample_ternary_op_kernel/jit
+    INCLUDE_DIRECTORIES
+    cudf/cpp/src
+    FILES
+    ternary_op_kernel.cu
+  )
+endif()
+
 rtcx_embed(cudf_cuda_embed COMPRESSION zstd OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/embed")
 
 rtcx_add_embed(cudf_fragments)
@@ -892,6 +907,7 @@ add_library(
   src/io/utilities/type_inference.cu
   src/io/utilities/trie.cu
   src/jit/cache.cpp
+  src/jit/error.cpp
   src/jit/helpers.cpp
   src/jit/parser.cpp
   src/jit/reflect.cpp
@@ -1468,6 +1484,8 @@ rapids_cuda_set_runtime(cudf USE_STATIC ON)
 
 add_library(cudf::cudf ALIAS cudf)
 
+rapids_cmake_install_lib_dir(lib_dir)
+
 # ##################################################################################################
 # * tests and benchmarks --------------------------------------------------------------------------
 # ##################################################################################################
@@ -1558,16 +1576,26 @@ if(CUDF_BUILD_TESTUTIL)
   target_link_libraries(cudftestutil_impl INTERFACE cudf::cudftestutil)
   target_compile_features(cudftestutil_impl INTERFACE cxx_std_20)
 
-  # Base library for linking to cudf::cudftestutil, Note that targets should not directly link to
-  # cudf::cudftestutil_impl and should instead link to an OBJECT library that contains the compiled
-  # test utilities first
-  add_library(cudftestutil_objects OBJECT)
-  target_link_libraries(
-    cudftestutil_objects
-    PUBLIC cudf::cudftestutil GTest::gmock GTest::gtest
-    PRIVATE cudf::cudftestutil_impl
-  )
-  add_library(cudf::cudftestutil_objects ALIAS cudftestutil_objects)
+  # Share a single framework runtime between a shared helper and its executables.
+  function(cudf_link_test_frameworks target build_shared)
+    if(build_shared)
+      foreach(framework IN LISTS ARGN)
+        get_target_property(framework_type ${framework} TYPE)
+        if(NOT framework_type STREQUAL "STATIC_LIBRARY")
+          message(
+            FATAL_ERROR
+              "${target} requires ${framework} to be a static library (got ${framework_type})"
+          )
+        endif()
+        target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${framework}>")
+      endforeach()
+      target_link_libraries(${target} PUBLIC "$<COMPILE_ONLY:${ARGN}>")
+      # Catch missing framework symbols when linking the helper, before running its executables.
+      target_link_options(${target} PRIVATE "LINKER:-z,defs")
+    else()
+      target_link_libraries(${target} PUBLIC ${ARGN})
+    endif()
+  endfunction()
 
   install(FILES tests/io/metadata_utilities.cpp DESTINATION src/cudftestutil/io)
   install(
@@ -1651,7 +1679,6 @@ endif()
 
 # ##################################################################################################
 # * install targets -------------------------------------------------------------------------------
-rapids_cmake_install_lib_dir(lib_dir)
 include(CPack)
 include(GNUInstallDirs)
 

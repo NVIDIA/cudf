@@ -6,9 +6,9 @@
 import json
 import unittest
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from collect import GitHub, collect_item, sample
+from collect import GitHub, collect_item, collect_pr_trial, sample
 
 
 class CollectorTests(unittest.TestCase):
@@ -69,6 +69,41 @@ class CollectorTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "denied"):
                 GitHub().graphql("query { viewer { login } }")
+
+    def test_pr_trial_covers_draft_inventory_and_previously_tracked_closure(
+        self,
+    ):
+        github = Mock()
+
+        def response(endpoint, **kwargs):
+            if endpoint == "repos/NVIDIA/cudf/pulls?state=open&per_page=100":
+                return [
+                    {
+                        "number": 1,
+                        "state": "open",
+                        "draft": True,
+                        "node_id": "draft-pr",
+                    }
+                ]
+            if endpoint == "repos/NVIDIA/cudf/issues/2":
+                return {"number": 2, "state": "closed", "pull_request": {}}
+            raise AssertionError(endpoint)
+
+        github.get.side_effect = response
+        items = collect_pr_trial(github, "NVIDIA/cudf", [1, 2])
+        self.assertEqual([item["issue"]["number"] for item in items], [1, 2])
+        self.assertEqual(items[0]["pull_request"]["node_id"], "draft-pr")
+        self.assertEqual(items[1]["issue"]["state"], "closed")
+        github.get.assert_has_calls(
+            [
+                call(
+                    "repos/NVIDIA/cudf/pulls?state=open&per_page=100",
+                    paginate=True,
+                ),
+                call("repos/NVIDIA/cudf/issues/2"),
+            ]
+        )
+        self.assertEqual(github.get.call_count, 2)
 
     def test_collector_includes_paginated_inline_replies(self):
         github = GitHub()

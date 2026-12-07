@@ -290,7 +290,7 @@ dependencies:
           - numpy
           - pytorch>=2.4.0
           # Ensure we get a CUDA build.
-          - libtorch=*=cuda*
+          - pytorch-gpu
     specific:
       - output_types: conda
         matrices:

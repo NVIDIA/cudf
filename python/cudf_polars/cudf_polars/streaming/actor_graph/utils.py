@@ -13,6 +13,7 @@ import struct
 from collections import deque
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -773,14 +774,21 @@ def _is_unchanged_select(ir: IR) -> bool:
     )
 
 
+class ChunkInputMode(Enum):
+    """Availability and ownership contract for chunk evaluation."""
+
+    RETAIN = auto()
+    BORROW_AVAILABLE = auto()
+    CONSUME = auto()
+
+
 async def evaluate_chunk(
     context: Context,
     chunk: TableChunk,
     *irs: IR,
     ir_context: IRExecutionContext,
     ordering_metadata: OrderingMetadata | None = None,
-    already_available: bool = False,
-    consume_input: bool = False,
+    input_mode: ChunkInputMode = ChunkInputMode.RETAIN,
 ) -> TableChunk:
     """
     Make chunk available, reserve memory, and evaluate.
@@ -815,15 +823,13 @@ async def evaluate_chunk(
     ordering_metadata
         Optional precomputed ordering metadata to synthesize local DataFrame
         metadata from during the first evaluation.
-    already_available
-        If true, ``chunk`` must already be available on device. The caller
-        keeps ownership of the input chunk, so this helper only reserves memory
-        for evaluation. Incompatible with ``consume_input=True``.
-    consume_input
-        If true, the caller surrenders the input handle and all outstanding
-        views so evaluation can reuse its backing storage when possible.
-        An independent reference to the backing buffers prevents spilling
-        the result from reclaiming those bytes.
+    input_mode
+        With ``RETAIN``, the caller keeps ownership and evaluation makes the
+        chunk available as needed. With ``BORROW_AVAILABLE``, the caller also
+        guarantees the chunk is already available on device. With ``CONSUME``,
+        the caller surrenders the input handle and releases all outstanding
+        views so evaluation can reuse its backing storage without leaving
+        references that prevent a spill from reclaiming the memory.
 
     Returns
     -------
@@ -832,10 +838,10 @@ async def evaluate_chunk(
     assert len(irs) > 0, "Expected at least one IR node"
     on_oom = ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.ON_OOM
     overbooked = 0
-    if already_available and consume_input:
-        raise ValueError("already_available and consume_input are mutually exclusive")
-    if already_available and not chunk.is_available():
-        raise ValueError("already_available=True requires an available TableChunk")
+    borrow_available = input_mode is ChunkInputMode.BORROW_AVAILABLE
+    consume_input = input_mode is ChunkInputMode.CONSUME
+    if borrow_available and not chunk.is_available():
+        raise ValueError("BORROW_AVAILABLE requires an available TableChunk")
     reserve_extra = chunk.data_alloc_size()
     if (
         consume_input
@@ -847,14 +853,14 @@ async def evaluate_chunk(
         reserve_extra = 0
     if on_oom:
         size = reserve_extra
-        if not already_available:
+        if not borrow_available:
             size += chunk.make_available_cost()
         reservation, overbooked = await context.memory(
             MemoryType.DEVICE
         ).reserve_or_wait_or_overbook(size, net_memory_delta=0)
-        if not already_available:
+        if not borrow_available:
             chunk = chunk.make_available(reservation)
-    elif already_available:
+    elif borrow_available:
         reservation = await reserve_memory(
             context, size=reserve_extra, net_memory_delta=0
         )
@@ -1131,7 +1137,7 @@ async def chunkwise_evaluate(
             ir,
             ir_context=chunk_ir_context,
             ordering_metadata=input_ordering_metadata,
-            consume_input=True,
+            input_mode=ChunkInputMode.CONSUME,
         )
         await send_chunk(context, ch_out, result, seq_num, tracer=tracer)
 

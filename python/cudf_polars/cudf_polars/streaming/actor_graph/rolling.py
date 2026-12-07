@@ -31,6 +31,7 @@ from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partition
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    ChunkInputMode,
     evaluate_chunk,
     process_children,
     recv_metadata,
@@ -131,7 +132,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                 cursor.chunk,
                 self.ir,
                 ir_context=self.ir_context,
-                already_available=True,
+                input_mode=ChunkInputMode.BORROW_AVAILABLE,
             )
         pieces = []
         for item in chunks:
@@ -181,7 +182,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
             evaluation_chunk,
             self.ir,
             ir_context=self.ir_context,
-            already_available=True,
+            input_mode=ChunkInputMode.BORROW_AVAILABLE,
         )
         del evaluation_chunk
         (table,) = plc.copying.slice(
@@ -227,7 +228,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         chunk.chunk,
                         self.ir,
                         ir_context=self.ir_context,
-                        already_available=True,
+                        input_mode=ChunkInputMode.BORROW_AVAILABLE,
                     )
                     del staged, chunk
                     await send_chunk(

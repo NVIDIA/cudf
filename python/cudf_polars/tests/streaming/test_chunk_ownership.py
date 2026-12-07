@@ -246,7 +246,11 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
     result = asyncio.run(
         utils.evaluate_chunk(
-            context, chunk, ir, ir_context=ir_context, consume_input=True
+            context,
+            chunk,
+            ir,
+            ir_context=ir_context,
+            input_mode=utils.ChunkInputMode.CONSUME,
         )
     )
     assert result.is_spillable()
@@ -312,7 +316,11 @@ def test_consume_chunk_append_reuses_and_spills_backing(
         )
         chunk = asyncio.run(
             utils.evaluate_chunk(
-                context, chunk, ir, ir_context=ir_context, consume_input=True
+                context,
+                chunk,
+                ir,
+                ir_context=ir_context,
+                input_mode=utils.ChunkInputMode.CONSUME,
             )
         )
         host = host.with_columns((pl.col("a") + 1).alias(name))
@@ -387,7 +395,11 @@ def test_consume_projection_reclaims_dropped_allocation(
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
     result = asyncio.run(
         utils.evaluate_chunk(
-            context, chunk, ir, ir_context=ir_context, consume_input=True
+            context,
+            chunk,
+            ir,
+            ir_context=ir_context,
+            input_mode=utils.ChunkInputMode.CONSUME,
         )
     )
     del chunk
@@ -503,7 +515,11 @@ def test_consume_identity_select_fits_no_copy_memory_budget(spmd_engine_factory)
         assert br.memory_available_for_reservation(MemoryType.DEVICE) == 0
         result = asyncio.run(
             utils.evaluate_chunk(
-                context, chunk, ir, ir_context=ir_context, consume_input=True
+                context,
+                chunk,
+                ir,
+                ir_context=ir_context,
+                input_mode=utils.ChunkInputMode.CONSUME,
             )
         )
         assert result.is_spillable()

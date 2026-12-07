@@ -30,7 +30,6 @@
 #include <algorithm>
 #include <cmath>
 #include <limits>
-#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -909,21 +908,46 @@ TYPED_TEST(RollingMinMaxNaNTest, NaNPropagates)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_max, variable_max->view());
 }
 
-TYPED_TEST(RollingMinMaxNaNTest, TotallyOrderedNotSupported)
+TYPED_TEST(RollingMinMaxNaNTest, TotallyOrdered)
 {
-  using T          = TypeParam;
-  auto const input = cudf::test::fixed_width_column_wrapper<T>{T{1}, T{2}, T{3}};
-  auto const keys  = cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 1};
-  auto const agg =
-    cudf::make_min_aggregation<cudf::rolling_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED);
+  using T              = TypeParam;
+  auto constexpr NaN   = std::numeric_limits<T>::quiet_NaN();
+  auto constexpr order = cudf::nan_semantics::TOTALLY_ORDERED;
+  using wrapper        = cudf::test::fixed_width_column_wrapper<T>;
 
-  EXPECT_THROW(cudf::rolling_window(input, 2, 0, 1, *agg), std::invalid_argument);
-  // unbounded windows, with and without groups
-  auto const unbounded = cudf::window_bounds::unbounded();
-  for (auto const& group_keys : {cudf::table_view{}, cudf::table_view{{keys}}}) {
-    EXPECT_THROW(cudf::grouped_rolling_window(group_keys, input, unbounded, unbounded, 1, *agg),
-                 std::invalid_argument);
-  }
+  // NaN is greater than every other value, so a window is NaN only when all its valid rows are
+  auto const input =
+    wrapper{{T{1}, NaN, NaN, T{2}, T{3}, NaN, T{4}, NaN}, {1, 1, 1, 1, 1, 0, 1, 1}};
+  // window of the current and previous rows
+  auto const expected_min = wrapper{T{1}, T{1}, NaN, T{2}, T{2}, T{3}, T{4}, T{4}};
+  auto const expected_max = wrapper{T{1}, NaN, NaN, NaN, T{3}, T{3}, T{4}, NaN};
+  auto const min_agg      = cudf::make_min_aggregation<cudf::rolling_aggregation>(order);
+  auto const max_agg      = cudf::make_max_aggregation<cudf::rolling_aggregation>(order);
+
+  auto const fixed_min = cudf::rolling_window(input, 2, 0, 1, *min_agg);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_min, fixed_min->view());
+  auto const fixed_max = cudf::rolling_window(input, 2, 0, 1, *max_agg);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_max, fixed_max->view());
+
+  // the same windows specified per row exercise the variable-size window path
+  auto const preceding =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>{{1, 2, 2, 2, 2, 2, 2, 2}};
+  auto const following =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>{{0, 0, 0, 0, 0, 0, 0, 0}};
+  auto const variable_min = cudf::rolling_window(input, preceding, following, 1, *min_agg);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_min, variable_min->view());
+
+  // grouped windows do not cross groups: [1, NaN, NaN], [2, 3, null, 4, NaN]
+  auto const keys = cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 1, 1, 1, 1, 1};
+  auto const grouped_min =
+    cudf::grouped_rolling_window(cudf::table_view{{keys}}, input, 2, 0, 1, *min_agg);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(wrapper{T{1}, T{1}, NaN, T{2}, T{2}, T{3}, T{4}, T{4}},
+                                      grouped_min->view());
+  // a window covering each whole group
+  auto const whole_group_min =
+    cudf::grouped_rolling_window(cudf::table_view{{keys}}, input, 8, 8, 1, *min_agg);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(wrapper{T{1}, T{1}, T{1}, T{2}, T{2}, T{2}, T{2}, T{2}},
+                                      whole_group_min->view());
 }
 
 TYPED_TEST(RollingMinMaxNaNTest, Dictionary)
@@ -946,6 +970,28 @@ TYPED_TEST(RollingMinMaxNaNTest, Dictionary)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
     wrapper{T{3}, NaN, NaN, NaN, T{2}},
     rolling(*cudf::make_max_aggregation<cudf::rolling_aggregation>())->view());
+}
+
+TYPED_TEST(RollingMinMaxNaNTest, TotallyOrderedDictionary)
+{
+  using T              = TypeParam;
+  auto constexpr NaN   = std::numeric_limits<T>::quiet_NaN();
+  auto constexpr order = cudf::nan_semantics::TOTALLY_ORDERED;
+  using wrapper        = cudf::test::fixed_width_column_wrapper<T>;
+
+  // MIN/MAX of a dictionary column select rows by their keys
+  auto const input =
+    cudf::test::dictionary_column_wrapper<T>({T{3}, NaN, NaN, T{2}, T{1}}, {1, 1, 1, 1, 1});
+  auto const rolling = [&](cudf::rolling_aggregation const& agg) {
+    auto const result = cudf::rolling_window(input, 2, 0, 1, agg);
+    return cudf::dictionary::decode(cudf::dictionary_column_view(result->view()));
+  };
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    wrapper{T{3}, T{3}, NaN, T{2}, T{1}},
+    rolling(*cudf::make_min_aggregation<cudf::rolling_aggregation>(order))->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(
+    wrapper{T{3}, NaN, NaN, NaN, T{2}},
+    rolling(*cudf::make_max_aggregation<cudf::rolling_aggregation>(order))->view());
 }
 
 TYPED_TEST(RollingMinMaxNaNTest, DictionarySignedZeros)

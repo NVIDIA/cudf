@@ -592,7 +592,7 @@ def _try_project_consumed_chunk(
     return output
 
 
-def _evaluate_chunk_chain_sync(
+def _evaluate_chunk_sync(
     chunk: TableChunk,
     irs: tuple[IR, ...],
     ir_context: IRExecutionContext,
@@ -792,7 +792,7 @@ async def evaluate_chunk(
         )
     with opaque_memory_usage(reservation):
         return await ir_context.to_thread(
-            _evaluate_chunk_chain_sync,
+            _evaluate_chunk_sync,
             chunk,
             irs,
             ir_context,

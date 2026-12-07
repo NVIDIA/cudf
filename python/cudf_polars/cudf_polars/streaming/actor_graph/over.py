@@ -77,7 +77,7 @@ from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     ChunkStore,
-    _evaluate_chunk_chain_sync,
+    _evaluate_chunk_sync,
     _sample_chunks,
     allgather_and_reduce,
     allgather_reduce,
@@ -397,7 +397,7 @@ async def _allgather_and_broadcast(
         )
         with opaque_memory_usage(extra):
             partial = await ir_context.to_thread(
-                _evaluate_chunk_chain_sync,
+                _evaluate_chunk_sync,
                 chunk,
                 (piecewise_ir,),
                 ir_context,

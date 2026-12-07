@@ -780,7 +780,7 @@ async def evaluate_chunk(
     ir_context: IRExecutionContext,
     ordering_metadata: OrderingMetadata | None = None,
     already_available: bool = False,
-    _consume_input: bool = False,
+    consume_input: bool = False,
 ) -> TableChunk:
     """
     Make chunk available, reserve memory, and evaluate.
@@ -818,7 +818,12 @@ async def evaluate_chunk(
     already_available
         If true, ``chunk`` must already be available on device. The caller
         keeps ownership of the input chunk, so this helper only reserves memory
-        for evaluation.
+        for evaluation. Incompatible with ``consume_input=True``.
+    consume_input
+        If true, the caller surrenders the input handle and all outstanding
+        views so evaluation can reuse its backing storage when possible.
+        An independent reference to the backing buffers prevents spilling
+        the result from reclaiming those bytes.
 
     Returns
     -------
@@ -827,11 +832,13 @@ async def evaluate_chunk(
     assert len(irs) > 0, "Expected at least one IR node"
     on_oom = ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.ON_OOM
     overbooked = 0
+    if already_available and consume_input:
+        raise ValueError("already_available and consume_input are mutually exclusive")
     if already_available and not chunk.is_available():
         raise ValueError("already_available=True requires an available TableChunk")
     reserve_extra = chunk.data_alloc_size()
     if (
-        _consume_input
+        consume_input
         and ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.NEVER
         and chunk.is_spillable()
         and len(irs) == 1
@@ -873,32 +880,8 @@ async def evaluate_chunk(
             ir_context,
             context.br(),
             ordering_metadata=ordering_metadata,
-            consume_input=_consume_input,
+            consume_input=consume_input,
         )
-
-
-async def evaluate_and_consume_chunk(
-    context: Context,
-    chunk: TableChunk,
-    *irs: IR,
-    ir_context: IRExecutionContext,
-    ordering_metadata: OrderingMetadata | None = None,
-) -> TableChunk:
-    """
-    Evaluate a surrendered chunk and reuse its backing storage when possible.
-
-    The caller surrenders the input handle and must release all outstanding
-    views. An independent reference to the backing buffers prevents a spill
-    of the result from reclaiming those bytes.
-    """
-    return await evaluate_chunk(
-        context,
-        chunk,
-        *irs,
-        ir_context=ir_context,
-        ordering_metadata=ordering_metadata,
-        _consume_input=True,
-    )
 
 
 async def allgather_and_reduce(
@@ -1142,12 +1125,13 @@ async def chunkwise_evaluate(
                     spillable=cd.spillable,
                 ),
             )
-        result = await evaluate_and_consume_chunk(
+        result = await evaluate_chunk(
             context,
             TableChunk.from_message(msg, br=context.br()),
             ir,
             ir_context=chunk_ir_context,
             ordering_metadata=input_ordering_metadata,
+            consume_input=True,
         )
         await send_chunk(context, ch_out, result, seq_num, tracer=tracer)
 

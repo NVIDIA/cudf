@@ -245,7 +245,9 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
 
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
     result = asyncio.run(
-        utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+        utils.evaluate_chunk(
+            context, chunk, ir, ir_context=ir_context, consume_input=True
+        )
     )
     assert result.is_spillable()
     if operation == "stream-change":
@@ -309,7 +311,9 @@ def test_consume_chunk_append_reuses_and_spills_backing(
             df=DataFrameScan(schema, host._df, None),
         )
         chunk = asyncio.run(
-            utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+            utils.evaluate_chunk(
+                context, chunk, ir, ir_context=ir_context, consume_input=True
+            )
         )
         host = host.with_columns((pl.col("a") + 1).alias(name))
     result = chunk
@@ -382,7 +386,9 @@ def test_consume_projection_reclaims_dropped_allocation(
     )
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
     result = asyncio.run(
-        utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+        utils.evaluate_chunk(
+            context, chunk, ir, ir_context=ir_context, consume_input=True
+        )
     )
     del chunk
     assert result.is_spillable()
@@ -496,7 +502,9 @@ def test_consume_identity_select_fits_no_copy_memory_budget(spmd_engine_factory)
     try:
         assert br.memory_available_for_reservation(MemoryType.DEVICE) == 0
         result = asyncio.run(
-            utils.evaluate_and_consume_chunk(context, chunk, ir, ir_context=ir_context)
+            utils.evaluate_chunk(
+                context, chunk, ir, ir_context=ir_context, consume_input=True
+            )
         )
         assert result.is_spillable()
         assert result.table_view().columns()[0].data().ptr == ptr

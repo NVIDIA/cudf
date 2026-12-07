@@ -14,7 +14,6 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <cstdint>
 #include <memory>
 #include <optional>
 #include <stdexcept>

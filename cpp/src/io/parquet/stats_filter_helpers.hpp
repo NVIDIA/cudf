@@ -127,7 +127,6 @@ class stats_caster_base {
   {
     if constexpr (cudf::is_timestamp<T>()) {
       if (type == Type::INT64) {
-        if (ts_scale <= 0) { return false; }
         return std::ranges::any_of(std::array{&min, &max}, [ts_scale](auto const* value) {
           return value->has_value() and
                  scale_timestamp(

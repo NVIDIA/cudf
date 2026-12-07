@@ -83,6 +83,8 @@ def _massage_string_arg(
 @cache
 def _arrow_digit_pattern() -> str:
     # Use the installed Arrow table so its Unicode version controls semantics.
+    # The regex includes ASCII digits directly, and UTF-16 surrogates
+    # cannot be encoded as UTF-8.
     codepoints = np.r_[0x80:0xD800, 0xE000:0x110000]
     digits = codepoints[
         pc.utf8_is_digit(

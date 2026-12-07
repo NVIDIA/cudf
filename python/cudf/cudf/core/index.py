@@ -61,7 +61,7 @@ from cudf.core.dtypes import (
 from cudf.core.join._join_helpers import _match_join_keys
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.errors import MixedTypeError
-from cudf.options import _pandas_fallback_method
+from cudf.options import _pandas_fallback_method, _take_pandas_fallback
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
@@ -2274,7 +2274,9 @@ class Index(SingleColumnFrame):
     @_performance_tracking
     @_pandas_fallback_method
     def fillna(self, value) -> Self:
-        return super()._fillna(value)
+        return super()._fillna(
+            value, allow_pandas_fallback=_take_pandas_fallback()
+        )
 
     def append(self, other):
         if is_list_like(other):
@@ -2661,7 +2663,6 @@ class RangeIndex(Index):
             return self if not copy else self.copy()
         return self._as_int_index().astype(dtype, copy=copy)
 
-    @_pandas_fallback_method
     def fillna(self, value) -> Self:
         return self.copy()
 

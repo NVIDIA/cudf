@@ -41,6 +41,14 @@ def _allow_pandas_fallback() -> bool:
     )
 
 
+def _take_pandas_fallback() -> bool:
+    """Keep a dispatch grant local before evaluating user-provided arguments."""
+    enabled = _allow_pandas_fallback()
+    if enabled:
+        _PANDAS_FALLBACK_STATE.enabled = False
+    return enabled
+
+
 def _env_get_int(name, default):
     try:
         return int(os.getenv(name, default))

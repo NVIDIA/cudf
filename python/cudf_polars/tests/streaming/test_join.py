@@ -490,6 +490,44 @@ def test_join_conditional_build_size(reverse, empty, streaming_engine_factory):
     assert_frame_equal(result, expected, check_row_order=False)
 
 
+@pytest.mark.spmd
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("exceeds_limit", [False, True])
+def test_join_conditional_build_row_limit(
+    reverse, exceeds_limit, spmd_engine_factory, monkeypatch
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            dynamic_planning={"sample_byte_count": 1},
+            fallback_mode="silent",
+        )
+    )
+    row_count = 8 * engine.nranks
+    row_limit = row_count - int(exceeds_limit)
+    monkeypatch.setattr(
+        "cudf_polars.streaming.actor_graph.join.CUDF_ROW_LIMIT", row_limit
+    )
+    narrow = pl.LazyFrame({"x": range(8)})
+    wide = pl.LazyFrame({"y": [-1], "payload": ["a" * 10_000]})
+    left, right = (wide, narrow) if reverse else (narrow, wide)
+    query = left.join_where(right, pl.col("x") < pl.col("y"))
+    if exceeds_limit:
+        match = (
+            f"ConditionalJoin single-partition GPU fallback cannot assemble the "
+            f"selected build input has {row_count} rows, exceeding the cuDF table row "
+            f"limit of {row_limit}"
+        )
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(RuntimeError, match=match),
+            flatten_subgroups=True,
+            allow_unwrapped=True,
+        ):
+            query.collect(engine=engine)
+    else:
+        assert_gpu_result_equal(query, engine=engine)
+
+
 @pytest.mark.engine_params(["dask", "ray"])
 @pytest.mark.parametrize("reverse", [True, False])
 def test_join_conditional_distributed_backends(reverse, streaming_engine_factory):

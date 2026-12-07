@@ -278,6 +278,7 @@ async def _collect_small_side_for_broadcast(
     collective_id: int,
     ir_context: IRExecutionContext,
     must_concatenate: bool,
+    is_conditional_join: bool,
 ) -> tuple[list[DataFrame], int]:
     """
     Drain small-side channel into chunks, then build DataFrame(s) for broadcast.
@@ -290,6 +291,15 @@ async def _collect_small_side_for_broadcast(
         chunks.append(TableChunk.from_message(msg, br=context.br()))
         size += chunks[-1].data_alloc_size()
     row_count = sum(c.shape[0] for c in chunks)
+    if is_conditional_join and need_allgather:
+        # Finish counting before reusing this ID for the data allgather.
+        (row_count,) = await allgather_reduce(context, comm, collective_id, row_count)
+    if is_conditional_join and row_count > CUDF_ROW_LIMIT:
+        raise RuntimeError(
+            "ConditionalJoin single-partition GPU fallback cannot assemble the "
+            f"selected build input has {row_count} rows, exceeding the cuDF table row "
+            f"limit of {CUDF_ROW_LIMIT}"
+        )
 
     dfs: list[DataFrame] = []
     if need_allgather:
@@ -486,6 +496,7 @@ async def broadcast_join(
         collective_id=collective_id,
         ir_context=ir_context,
         must_concatenate=not can_join_build_chunks_separately,
+        is_conditional_join=isinstance(ir, ConditionalJoin),
     )
 
     # Publish output metadata only once the broadcast-side collective has

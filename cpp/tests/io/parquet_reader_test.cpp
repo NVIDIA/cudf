@@ -7399,16 +7399,11 @@ TEST_F(ParquetReaderTest, DictionaryIndexWidthTooLargeThrows)
   auto const read_opts = delta_fixture_reader_options(file, 0, std::nullopt);
   EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
 
-  // The chunked reader computes string sizes in a separate preprocessing step
-  EXPECT_THROW(
-    {
-      auto reader =
-        cudf::io::chunked_parquet_reader(std::size_t{1} << 30, std::size_t{1} << 30, read_opts);
-      while (reader.has_next()) {
-        std::ignore = reader.read_chunk();
-      }
-    },
-    cudf::logic_error);
+  // The chunked reader computes string sizes while preparing the first chunk, before decoding, so
+  // the width must be rejected there rather than by the decode kernel
+  auto reader =
+    cudf::io::chunked_parquet_reader(std::size_t{1} << 30, std::size_t{1} << 30, read_opts);
+  EXPECT_THROW(std::ignore = reader.has_next(), cudf::logic_error);
 }
 
 template <typename T>

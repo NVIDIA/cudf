@@ -181,11 +181,13 @@ def lower_broadcast_aggregates(
     NotImplementedError
         If ``allow_nested`` is false and a window would be needed inside an aggregation.
     """
-    cache: dict[expr.Expr, expr.Expr] = {}
+    # An expression under an aggregation is checked, and may raise, where one outside
+    # it is not, so the two are cached apart.
+    cache: dict[tuple[expr.Expr, bool], expr.Expr] = {}
 
     def lower(n: expr.Expr, *, in_aggregation: bool) -> expr.Expr:
-        if n in cache:
-            return cache[n]
+        if (n, in_aggregation) in cache:
+            return cache[n, in_aggregation]
         if not n.children or isinstance(n, expr.GroupedWindow):
             return n
         children = [
@@ -213,7 +215,7 @@ def lower_broadcast_aggregates(
                     for c, is_scalar in zip(children, scalar, strict=True)
                 ]
         out = n if children == list(n.children) else n.reconstruct(children)
-        cache[n] = out
+        cache[n, in_aggregation] = out
         return out
 
     return lower(node, in_aggregation=False)
@@ -698,7 +700,7 @@ def decompose_single_agg(
             if agg.name == "sum" and agg.options:
                 return [(named_expr, True)], expr.NamedExpr(name, col)
             # Polars semantics for sum differ by context:
-            # - GROUPBY: sum(all-null group) => 0; sum(empty group) => 0  (fill-null)
+            # - GROUPBY and WINDOW: sum(all-null group) => 0; sum(empty group) => 0  (fill-null)
             # - ROLLING: sum(all-null window) => null; sum(empty window) => 0 (fill only if empty)
             #
             # Must post-process because libcudf returns null for both empty and all-null windows/groups
@@ -707,7 +709,10 @@ def decompose_single_agg(
             return [(named_expr, True)], expr.NamedExpr(
                 name,
                 replace_nulls(
-                    col, identity, is_top=is_top or context == ExecutionContext.GROUPBY
+                    col,
+                    identity,
+                    is_top=is_top
+                    or context in {ExecutionContext.GROUPBY, ExecutionContext.WINDOW},
                 ),
             )
         elif agg.name in {"mean", "median", "quantile", "std", "var"}:

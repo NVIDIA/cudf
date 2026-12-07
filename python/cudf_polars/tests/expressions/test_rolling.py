@@ -1085,6 +1085,20 @@ def test_over_broadcast_aggregated_expression_inside_aggregation_raises(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+def test_over_broadcast_aggregated_expression_around_nested_window_raises(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    # The inner window applies within each partition of the outer one. Broadcasting
+    # the mean around it as a row-level expression would apply it to all the rows.
+    df = pl.LazyFrame(
+        {"g": ["x", "x", "y", "y"], "h": [1, 1, 1, 1], "a": [1.0, 3.0, 10.0, 30.0]}
+    )
+    q = df.select(
+        (pl.col("a").mean().over("h") - pl.col("a").min()).over("g").alias("r")
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 @pytest.mark.parametrize(
     "value",
     [

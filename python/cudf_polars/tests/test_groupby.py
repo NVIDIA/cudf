@@ -1243,3 +1243,16 @@ def test_groupby_broadcast_max_by_raises(
     # max_by is only supported when it is an aggregation of the group_by itself.
     q = centered_df.group_by("g").agg((_a - _a.max_by(_b)).sum().alias("r"))
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_groupby_broadcast_all_null_product_is_one(engine: pl.GPUEngine) -> None:
+    # The product of a group of nulls is 1, also when it is broadcast and then added to.
+    df = pl.LazyFrame(
+        {
+            "g": ["x", "x", "y", "y"],
+            "a": [2.0, 3.0, 1.0, 1.0],
+            "b": [None, None, 2.0, 3.0],
+        }
+    )
+    q = df.group_by("g").agg((_a * (_b.product() + 1)).sum().alias("r"))
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False, check_exact=False)

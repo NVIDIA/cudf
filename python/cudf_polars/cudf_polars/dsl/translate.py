@@ -1872,11 +1872,12 @@ def _lower_groupby_broadcasts(
     by_exprs = [key.value for key in keys]
     options = ("groups_to_rows", False, False, False)
 
-    created: list[expr.GroupedWindow] = []
+    created: dict[expr.Expr, expr.GroupedWindow] = {}
 
     def window(inner: expr.Expr) -> expr.Expr:
-        created.append(
-            gw := _grouped_window(
+        # Equal operands share one window, and so one column.
+        if inner not in created:
+            created[inner] = _grouped_window(
                 inner,
                 inner.dtype,
                 by_exprs=by_exprs,
@@ -1885,8 +1886,7 @@ def _lower_groupby_broadcasts(
                 name_gen=name_gen,
                 schema=inp.schema,
             )
-        )
-        return gw
+        return created[inner]
 
     lowered = [
         ne.reconstruct(lower_broadcast_aggregates(ne.value, window, allow_nested=True))
@@ -1898,7 +1898,7 @@ def _lower_groupby_broadcasts(
         node
         for ne in lowered
         for node in traversal([ne.value])
-        if isinstance(node, expr.GroupedWindow) and node in created
+        if isinstance(node, expr.GroupedWindow) and node in created.values()
     )
     if not windows:
         return list(aggs), inp
@@ -2011,6 +2011,12 @@ def _(
         # of their own, as ``a - a.mean().over("g")`` would be.
         lowered = lower_broadcast_aggregates(agg, grouped_window, allow_nested=False)
         if lowered is not agg and is_row_level(lowered):
+            if any(isinstance(e, expr.GroupedWindow) for e in traversal([agg])):
+                # The window inside applies within each partition of this one, not
+                # to all the rows, which a row-level expression would do.
+                raise NotImplementedError(
+                    "Broadcasting aggregated expressions around a nested window"
+                )
             return lowered
         return grouped_window(lowered, dtype)
     assert_never(node.options)

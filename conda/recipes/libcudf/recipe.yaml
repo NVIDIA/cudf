@@ -359,7 +359,9 @@ outputs:
   - package:
       name: libcudf-tests
       version: ${{ version }}
-    inherit: libcudf-build
+    inherit:
+      from: libcudf-build
+      run_exports: false
     build:
       skip: not build_cpp_tests
       script:
@@ -368,48 +370,63 @@ outputs:
       string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
       dynamic_linking:
         overlinking_behavior: "error"
+    requirements:
+      build:
+        - cmake ${{ cmake_version }}
+        - ${{ compiler("cxx") }}
+        - ${{ stdlib("c") }}
+      host:
+        - ${{ pin_subpackage("libcudf", exact=True) }}
+        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
+      run:
+        - ${{ pin_subpackage("libcudf", exact=True) }}
+        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
+        - croaring ${{ croaring_version }}
+        - librmm =${{ minor_version }}
+        - rapids-logger =0.3
+      ignore_run_exports:
+        by_name:
+          - libcudf
+    about:
+      homepage: ${{ load_from_file("python/libcudf/pyproject.toml").project.urls.Homepage }}
+      license: ${{ load_from_file("python/libcudf/pyproject.toml").project.license }}
+      summary: libcudf test executables
+
+  - package:
+      name: libcudf-benchmarks
+      version: ${{ version }}
+    inherit:
+      from: libcudf-build
+      run_exports: false
+    build:
+      skip: not build_cpp_tests
+      script: cmake --install cpp/build --component benchmarking
+      string: cuda${{ cuda_major }}_${{ datetime_string }}_${{ head_rev }}
+      dynamic_linking:
+        overlinking_behavior: "error"
+        # NVBench can link NVML, which GPU runners get from the NVIDIA driver.
         missing_dso_allowlist:
           - "libnvidia-ml.so.1"
     requirements:
       build:
         - cmake ${{ cmake_version }}
+        - ${{ compiler("cxx") }}
         - ${{ stdlib("c") }}
       host:
         - ${{ pin_subpackage("libcudf", exact=True) }}
-        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
-        - cuda-version =${{ cuda_version }}
-        - cuda-cudart-dev
-        - croaring ${{ croaring_version }}
-        - cuda-profiler-api
-        - cuda-sanitizer-api
       run:
+        - ${{ pin_subpackage("libcudf", exact=True) }}
+        - croaring ${{ croaring_version }}
         - libkvikio =${{ minor_version }}
         - librmm =${{ minor_version }}
         - rapids-logger =0.3
-        - libzlib ${{ zlib_version }}
-        - ${{ pin_compatible("cuda-version", upper_bound="x", lower_bound="x") }}
-        - ${{ pin_subpackage("libcudf", exact=True) }}
-        - ${{ pin_subpackage("libcudf_kafka", exact=True) }}
-        - cuda-sanitizer-api
       ignore_run_exports:
         by_name:
-          - cuda-cudart
-          - cuda-nvrtc
-          - cuda-nvtx
-          - cuda-sanitizer-api
-          - cuda-version
-          - flatbuffers
           - libcudf
-          - libcufile
-          - libkvikio
-          - librdkafka
-          - librmm
-          - libzlib
-          - libnvcomp
     about:
       homepage: ${{ load_from_file("python/libcudf/pyproject.toml").project.urls.Homepage }}
       license: ${{ load_from_file("python/libcudf/pyproject.toml").project.license }}
-      summary: libcudf test & benchmark executables
+      summary: libcudf benchmark executables
 
   - package:
       name: libcudf-streaming-tests

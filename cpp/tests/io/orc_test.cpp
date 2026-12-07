@@ -3384,7 +3384,9 @@ TEST_F(OrcWriterTest, BounceBufferBug)
 TEST_F(OrcReaderTest, SizeTypeRowsOverflow)
 {
   // this test runs over 1.5 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) {
+    GTEST_SKIP() << "Takes over 1.5 hours under racecheck";
+  }
 
   using cudf::test::iterators::no_nulls;
   constexpr auto num_rows   = 500'000'000l;
@@ -3636,6 +3638,10 @@ TEST_F(OrcWriterTest, DISABLED_Over65kColumns)
 
 TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
 {
+  // Regression test for host-side writing of stripe footers that span multiple compression
+  // blocks. Very slow under racecheck due to thousands of small kernel launches.
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Too slow under racecheck"; }
+
   std::vector<std::string> vals_col(8, "a");
   str_col col{vals_col.begin(), vals_col.end()};
   cudf::column_view col_view = col;

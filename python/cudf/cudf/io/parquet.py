@@ -113,6 +113,7 @@ def _plc_write_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     write_arrow_schema: bool = False,
     page_level_compression: bool = False,
 ) -> np.ndarray | None:
@@ -152,6 +153,24 @@ def _plc_write_parquet(
             tbl_meta = plc.io.types.TableInputMetadata(plc_table)
             num_index_cols_meta = 0
 
+        if get_option("mode.pandas_compatible"):
+            # Non-string column labels are written as `str(label)`, so match
+            # the column selectors against the same names
+            if skip_compression is not None:
+                skip_compression = {str(k) for k in skip_compression}
+            if output_as_binary is not None:
+                output_as_binary = {str(k) for k in output_as_binary}
+            if file_columns is not None:
+                file_columns = {str(k) for k in file_columns}
+            if column_encoding is not None:
+                column_encoding = {
+                    str(k): v for k, v in column_encoding.items()
+                }
+            if column_type_length is not None:
+                column_type_length = {
+                    str(k): v for k, v in column_type_length.items()
+                }
+
         for i, name in enumerate(table._column_names, num_index_cols_meta):
             if not isinstance(name, str):
                 if get_option("mode.pandas_compatible"):
@@ -172,6 +191,7 @@ def _plc_write_parquet(
                 column_encoding,
                 column_type_length,
                 output_as_binary,
+                file_columns,
             )
         if partitions_info is not None:
             user_data = [
@@ -284,6 +304,7 @@ def _write_parquet(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
     write_arrow_schema: bool = True,
     page_level_compression: bool = False,
     filesystem=None,
@@ -331,18 +352,37 @@ def _write_parquet(
         "column_encoding": column_encoding,
         "column_type_length": column_type_length,
         "output_as_binary": output_as_binary,
+        "file_columns": file_columns,
         "write_arrow_schema": write_arrow_schema,
         "page_level_compression": page_level_compression,
     }
     if all(ioutils.is_fsspec_open_file(buf) for buf in paths_or_bufs):
-        with ExitStack() as stack:
-            fsspec_objs = [stack.enter_context(file) for file in paths_or_bufs]
-            file_objs = [
-                ioutils.get_IOBase_writer(file_obj) for file_obj in fsspec_objs
-            ]
+        # Stream single files, and files in an active filesystem transaction,
+        # which must be opened through the filesystem to join it
+        if len(paths_or_bufs) == 1 or any(
+            getattr(file.fs, "_intrans", False) for file in paths_or_bufs
+        ):
+            with ExitStack() as stack:
+                file_objs = [
+                    ioutils.get_IOBase_writer(stack.enter_context(file))
+                    for file in paths_or_bufs
+                ]
+                write_parquet_res = _plc_write_parquet(
+                    df, filepaths_or_buffers=file_objs, **common_args
+                )
+        else:
+            # Closing fsspec files one by one issues a blocking upload per
+            # file; buffer partitions in host memory and upload them together.
+            host_bufs = [io.BytesIO() for _ in paths_or_bufs]
             write_parquet_res = _plc_write_parquet(
-                df, filepaths_or_buffers=file_objs, **common_args
+                df, filepaths_or_buffers=host_bufs, **common_args
             )
+            files_by_fs: dict[Any, dict[str, bytes]] = defaultdict(dict)
+            for file, buf in zip(paths_or_bufs, host_bufs, strict=True):
+                files_by_fs[file.fs][file.path] = buf.getvalue()
+                buf.close()
+            for fs, files in files_by_fs.items():
+                fs.pipe(files)
     else:
         write_parquet_res = _plc_write_parquet(
             df, filepaths_or_buffers=paths_or_bufs, **common_args
@@ -392,6 +432,7 @@ def write_to_dataset(
     store_schema=False,
     page_level_compression: bool = False,
     filesystem=None,
+    file_columns: set[Hashable] | None = None,
 ):
     """Wraps `to_parquet` to write partitioned Parquet datasets.
     For each combination of partition group and value,
@@ -488,6 +529,9 @@ def write_to_dataset(
         allow each page to independently decide whether to compress based on
         compression ratio. Pages that do not benefit from compression will
         be written uncompressed.
+    file_columns : set, optional, default None
+        If a struct column name is present in the set, that column will be
+        output with the Parquet ``FILE`` logical type.
     """
 
     if filesystem is not None:
@@ -535,6 +579,7 @@ def write_to_dataset(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             store_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -565,6 +610,7 @@ def write_to_dataset(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             store_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -1596,6 +1642,7 @@ def to_parquet(
     page_level_compression: bool = False,
     *args,
     filesystem=None,
+    file_columns: set[Hashable] | None = None,
     **kwargs,
 ):
     """{docstring}"""
@@ -1651,6 +1698,7 @@ def to_parquet(
                 column_encoding=column_encoding,
                 column_type_length=column_type_length,
                 output_as_binary=output_as_binary,
+                file_columns=file_columns,
                 store_schema=store_schema,
                 page_level_compression=page_level_compression,
             )
@@ -1683,6 +1731,7 @@ def to_parquet(
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             write_arrow_schema=store_schema,
             page_level_compression=page_level_compression,
         )
@@ -1767,6 +1816,7 @@ def _get_partitioned(
         fs, root_path, storage_options=storage_options
     )
     fs.mkdirs(root_path, exist_ok=True)
+    make_dirs = not ioutils._is_object_store(fs)
 
     part_names, grouped_df, part_offsets = _get_groups_and_offsets(
         df, partition_cols, preserve_index
@@ -1782,7 +1832,8 @@ def _get_partitioned(
             ]
         )
         prefix = fs.sep.join([root_path, subdir])
-        fs.mkdirs(prefix, exist_ok=True)
+        if make_dirs:
+            fs.mkdirs(prefix, exist_ok=True)
         filename = filename or _generate_filename()
         full_path = fs.sep.join([prefix, filename])
         full_paths.append(full_path)
@@ -2158,10 +2209,11 @@ class ParquetDatasetWriter:
 
         # libcudf's chunked sinks only take local paths, so remote output is
         # staged in a temp dir and uploaded in `close()`.
-        is_remote = (
-            filesystem is not None
-            and not ioutils._is_local_filesystem(filesystem)
-        ) or (isinstance(path, str) and path.startswith("s3://"))
+        is_remote = not ioutils._is_local_filesystem(
+            ioutils._ensure_filesystem(
+                filesystem, ioutils.stringify_pathlike(path), storage_options
+            )
+        )
 
         if is_remote:
             self.fs_meta = {"is_remote": True, "actual_path": path}
@@ -2458,12 +2510,14 @@ def _set_col_metadata(
     | None = None,
     column_type_length: dict | None = None,
     output_as_binary: set[Hashable] | None = None,
+    file_columns: set[Hashable] | None = None,
 ) -> None:
     need_path = (
         skip_compression is not None
         or column_encoding is not None
         or column_type_length is not None
         or output_as_binary is not None
+        or file_columns is not None
     )
     name = col_meta.get_name() if need_path else None
     full_path = (
@@ -2496,6 +2550,9 @@ def _set_col_metadata(
     if output_as_binary is not None and full_path in output_as_binary:
         col_meta.set_output_as_binary(True)
 
+    if file_columns is not None and full_path in file_columns:
+        col_meta.set_struct_column_as_file()
+
     if isinstance(dtype, StructDtype):
         for i, (name, field_dtype) in enumerate(dtype.fields.items()):
             col_meta.child(i).set_name(name)
@@ -2508,6 +2565,7 @@ def _set_col_metadata(
                 column_encoding,
                 column_type_length,
                 output_as_binary,
+                file_columns,
             )
     elif isinstance(dtype, ListDtype):
         if full_path is not None:
@@ -2522,6 +2580,7 @@ def _set_col_metadata(
             column_encoding,
             column_type_length,
             output_as_binary,
+            file_columns,
         )
     elif isinstance(dtype, DecimalDtype):
         col_meta.set_decimal_precision(dtype.precision)

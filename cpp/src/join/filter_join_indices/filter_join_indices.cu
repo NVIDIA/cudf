@@ -138,7 +138,6 @@ filter_join_indices(cudf::table_view const& left,
     return finalize_full_join(std::move(filtered_left),
                               left.num_rows(),
                               right.num_rows(),
-                              std::nullopt,
                               stream,
                               mr,
                               unmatched_right_count);

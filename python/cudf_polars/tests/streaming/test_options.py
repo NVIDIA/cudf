@@ -10,6 +10,8 @@ import os
 
 import pytest
 
+import polars as pl
+
 from cudf_polars.engine.hardware_binding import HardwareBindingPolicy
 from cudf_polars.engine.options import (
     UNSPECIFIED,
@@ -17,7 +19,12 @@ from cudf_polars.engine.options import (
     Unspecified,
     _parse_memory_resource_config,
 )
-from cudf_polars.utils.config import DynamicPlanningOptions, MemoryResourceConfig
+from cudf_polars.utils.config import (
+    ConfigOptions,
+    DynamicPlanningOptions,
+    MemoryResourceConfig,
+    StreamingExecutor,
+)
 
 # ---------------------------------------------------------------------------
 # Sentinel
@@ -355,24 +362,18 @@ def test_from_argparse_renames() -> None:
     assert opts.target_partition_size == 1_000_000
 
 
-def test_from_argparse_dynamic_planning() -> None:
+@pytest.mark.parametrize("flag", ["--dynamic-planning", "--no-dynamic-planning"])
+def test_dynamic_planning_cli_removed(flag) -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args([flag])
+
+
+def test_from_dict_dynamic_planning_none_is_unspecified() -> None:
     assert isinstance(
-        StreamingOptions._from_argparse(
-            argparse.Namespace(dynamic_planning=None)
-        ).dynamic_planning,
+        StreamingOptions.from_dict({"dynamic_planning": None}).dynamic_planning,
         Unspecified,
-    )
-    assert (
-        StreamingOptions._from_argparse(
-            argparse.Namespace(dynamic_planning=True)
-        ).dynamic_planning
-        == DynamicPlanningOptions()
-    )
-    assert (
-        StreamingOptions._from_argparse(
-            argparse.Namespace(dynamic_planning=False)
-        ).dynamic_planning
-        is None
     )
 
 
@@ -551,3 +552,35 @@ def test_rapidsmpf_options_spill_host_limit_cli() -> None:
         parser.parse_args(["--spill-host-limit", "64GiB"])
     )
     assert opts.spill_host_limit == "64GiB"
+
+
+@pytest.mark.parametrize("value", ["0", "false", "1", "true", "unused"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_dynamic_planning_env_is_ignored(monkeypatch, value, direct) -> None:
+    monkeypatch.setenv("CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", value)
+    if direct:
+        executor = StreamingExecutor()
+    else:
+        executor = ConfigOptions.from_polars_engine(
+            pl.GPUEngine(executor_options={"min_device_size": 8_000_000_000})
+        ).executor
+    assert isinstance(executor.dynamic_planning, DynamicPlanningOptions)
+
+
+@pytest.mark.parametrize("value", [None, False, 0, "off", [], object()])
+@pytest.mark.parametrize("direct", [False, True])
+def test_dynamic_planning_invalid_type(value, direct) -> None:
+    match = f"dynamic_planning must be .* instance or dict, got {type(value).__name__}"
+    if direct:
+        with pytest.raises(TypeError, match=match):
+            StreamingExecutor(dynamic_planning=value)
+    else:
+        with pytest.raises(TypeError, match=match):
+            ConfigOptions.from_polars_engine(
+                pl.GPUEngine(
+                    executor_options={
+                        "min_device_size": 8_000_000_000,
+                        "dynamic_planning": value,
+                    }
+                )
+            )

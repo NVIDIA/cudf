@@ -62,6 +62,9 @@ enum class unary_operator : int32_t {
  * @brief Performs unary op on all values in column
  *
  * Note: For `decimal32` and `decimal64`, only `ABS`, `CEIL` and `FLOOR` are supported.
+ * Decimal `CEIL` and `FLOOR` preserve the input scale. Scales whose unit rounding increment
+ * cannot be represented by the underlying integer type are unsupported; intermediate overflow
+ * is unchecked and results are not guaranteed.
  * Checked operators use error_policy::PROPAGATE; use the policy-aware overload to nullify
  * errors.
  *

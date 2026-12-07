@@ -160,7 +160,6 @@ class reprog {
   reprog(regex_flags);
   void collapse_nops();
   void build_start_ids();
-  void check_for_errors(int32_t id, int32_t next_id);
 };
 
 }  // namespace detail

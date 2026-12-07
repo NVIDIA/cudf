@@ -104,8 +104,8 @@ def search_bound_positions(
     null_orders
         Null placement for each column.
     stream
-        CUDA stream used for the searches. The stream is synchronized before
-        the positions are read on the host.
+        CUDA stream used for the searches and host transfers. The positions
+        are ready on the host when this function returns.
 
     Returns
     -------
@@ -120,11 +120,7 @@ def search_bound_positions(
     upper = plc.search.upper_bound(
         haystack, needles, orders, null_orders, stream=stream
     )
-    # to_pylist has no stream argument, so finish the searches before reading.
-    # NOTE: Microbenchmarks suggest that two device->host copies is slightly
-    # faster than one device->host copy after concatenation (for now).
-    stream.synchronize()
-    return lower.to_pylist(), upper.to_pylist()
+    return lower.to_pylist(stream=stream), upper.to_pylist(stream=stream)
 
 
 class ChunkStore:

@@ -853,9 +853,8 @@ class _OrderedGroupBy:
             lower_column = plc.search.lower_bound(
                 first_keys, first_keys, orders, null_orders, stream=stream
             )
-            stream.synchronize()
-            ranks = gathered.columns()[0].to_pylist()
-            lower = lower_column.to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=stream)
+            lower = lower_column.to_pylist(stream=stream)
             return {
                 source: ranks[position - 1] if position else ranks[0]
                 for source, position in zip(ranks, lower, strict=True)
@@ -869,7 +868,7 @@ class _OrderedGroupBy:
             lower, upper = search_bound_positions(
                 boundary_table, first_keys, orders, null_orders, search_stream
             )
-            ranks = gathered.columns()[0].to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=search_stream)
         return {
             source: first_boundary
             if first_boundary <= source - 1 < after_last

@@ -27,7 +27,7 @@ from rapidsmpf.streaming.core.context import Context
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expr import Col, NamedExpr
-from cudf_polars.dsl.ir import IR, Distinct, GroupBy, Select, Sort
+from cudf_polars.dsl.ir import Distinct, GroupBy, Select, Sort
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.collectives.ordering import adjust_ordering
@@ -72,12 +72,13 @@ from cudf_polars.streaming.utils import partition_range
 from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
     from rmm.pylibrmm.stream import Stream
 
-    from cudf_polars.dsl.ir import IRExecutionContext
+    from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.partitioning import PartitioningLevel
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
@@ -199,7 +200,7 @@ async def _local_aggregation(
     target_partition_size: int,
     *,
     allow_early_exit: bool = True,
-) -> tuple[TableChunk, bool, int]:
+) -> tuple[AvailableTableChunk, bool, int]:
     """
     Local groupby or distinct aggregation.
 
@@ -231,7 +232,7 @@ async def _local_aggregation(
     total_size = 0
     chunks_received = 0
     input_drained = False
-    evaluated_chunks: list[TableChunk] = []
+    evaluated_chunks: list[AvailableTableChunk] = []
     while True:
         msg = await ch_in.recv(context)
         if msg is None:
@@ -262,7 +263,7 @@ async def _local_aggregation(
         if total_size > target_partition_size and allow_early_exit:
             break
 
-    aggregated: TableChunk
+    aggregated: AvailableTableChunk
     if len(evaluated_chunks) > 1:
         aggregated = await evaluate_batch(
             evaluated_chunks,
@@ -292,7 +293,7 @@ async def _tree_reduce(
     collective_id: int,
     *,
     local: bool,
-    aggregated: TableChunk,
+    aggregated: AvailableTableChunk,
     tracer: ActorTracer | None = None,
 ) -> None:
     """
@@ -362,7 +363,7 @@ async def _shuffle_reduce(
     target_partition_size: int,
     *,
     local: bool,
-    aggregated: TableChunk,
+    aggregated: AvailableTableChunk,
     input_drained: bool = False,
     tracer: ActorTracer | None = None,
 ) -> None:
@@ -425,15 +426,14 @@ async def _shuffle_reduce(
         collective_id,
     ) as shuffle:
         async with shuffle.inserting() as inserter:
-            await inserter.insert_hash(
-                _enforce_schema(
-                    aggregated,
-                    decomposed.reduction_ir.schema,
-                    context.br(),
-                ),
-                decomposed.shuffle_indices,
+            # Drop our reference so `aggregated` is freed when insert_hash
+            # releases the chunk, which may view it.
+            enforced = _enforce_schema(
+                aggregated, decomposed.reduction_ir.schema, context.br()
             )
             del aggregated
+            await inserter.insert_hash(enforced, decomposed.shuffle_indices)
+            del enforced
 
             while not input_drained:
                 aggregated, input_drained, _ = await _local_aggregation(
@@ -443,13 +443,12 @@ async def _shuffle_reduce(
                     ch_in,
                     target_partition_size,
                 )
-                await inserter.insert_hash(
-                    _enforce_schema(
-                        aggregated, decomposed.reduction_ir.schema, context.br()
-                    ),
-                    decomposed.shuffle_indices,
+                enforced = _enforce_schema(
+                    aggregated, decomposed.reduction_ir.schema, context.br()
                 )
                 del aggregated
+                await inserter.insert_hash(enforced, decomposed.shuffle_indices)
+                del enforced
         for partition_id in shuffle.local_partitions():
             stream = ir_context.get_cuda_stream()
             partition_chunk = TableChunk.from_pylibcudf_table(
@@ -472,7 +471,7 @@ async def _shuffle_reduce(
 
 
 def _key_run_split(
-    chunk: TableChunk, keys: tuple[OrderKey, ...], *, leading: bool
+    chunk: AvailableTableChunk, keys: tuple[OrderKey, ...], *, leading: bool
 ) -> int:
     """Find the split after the first or before the last key run."""
     table = chunk.table_view()
@@ -605,7 +604,7 @@ async def _strictify_chunkwise_groupby(
         ),
         duplicated=adjusted_metadata.duplicated,
     )
-    ch_adjusted = context.create_channel()
+    ch_adjusted: Channel[TableChunk] = context.create_channel()
     if tracer is not None:
         tracer.decision = "strictify_chunkwise"
     async with shutdown_channels_on_error(context, ch_adjusted):
@@ -761,7 +760,7 @@ class _OrderedGroupBy:
             return keys
         return best
 
-    async def run(self, initial: TableChunk, *, input_drained: bool) -> None:
+    async def run(self, initial: AvailableTableChunk, *, input_drained: bool) -> None:
         """Prepare rank ownership and metadata, then stream the reduction."""
         initial = _enforce_schema(
             initial, self.decomposed.reduction_ir.schema, self.context.br()
@@ -842,7 +841,7 @@ class _OrderedGroupBy:
         gathered: plc.Table,
         keys: tuple[OrderKey, ...],
         stream: Stream,
-        boundaries: TableChunk | None,
+        boundaries: AvailableTableChunk | None,
         ir_context: IRExecutionContext,
     ) -> dict[int, int]:
         """Route leading runs using gathered keys and optional rank boundaries."""
@@ -853,9 +852,8 @@ class _OrderedGroupBy:
             lower_column = plc.search.lower_bound(
                 first_keys, first_keys, orders, null_orders, stream=stream
             )
-            stream.synchronize()
-            ranks = gathered.columns()[0].to_pylist()
-            lower = lower_column.to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=stream)
+            lower = lower_column.to_pylist(stream=stream)
             return {
                 source: ranks[position - 1] if position else ranks[0]
                 for source, position in zip(ranks, lower, strict=True)
@@ -872,10 +870,9 @@ class _OrderedGroupBy:
             upper_column = plc.search.upper_bound(
                 boundary_table, first_keys, orders, null_orders, stream=search_stream
             )
-            search_stream.synchronize()
-            ranks = gathered.columns()[0].to_pylist()
-            lower = lower_column.to_pylist()
-            upper = upper_column.to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=search_stream)
+            lower = lower_column.to_pylist(stream=search_stream)
+            upper = upper_column.to_pylist(stream=search_stream)
         return {
             source: first_boundary
             if first_boundary <= source - 1 < after_last
@@ -887,7 +884,7 @@ class _OrderedGroupBy:
 
     async def _first_key_routes(
         self, initial: TableChunk
-    ) -> tuple[dict[int, int], TableChunk]:
+    ) -> tuple[dict[int, int], AvailableTableChunk]:
         """Find the lower owner of each rank's leading prefix run."""
         stream = self.ir_context.get_cuda_stream()
         chunk, extra = await make_table_chunks_available_or_wait(
@@ -953,7 +950,9 @@ class _OrderedGroupBy:
             )
         return routes, chunk
 
-    async def _sort(self, chunk: TableChunk, sort_ir: Sort | None) -> TableChunk:
+    async def _sort[ChunkT: TableChunk](
+        self, chunk: ChunkT, sort_ir: Sort | None
+    ) -> ChunkT | AvailableTableChunk:
         return (
             await evaluate_chunk(
                 self.context, chunk, sort_ir, ir_context=self.ir_context
@@ -1054,8 +1053,7 @@ class _OrderedGroupBy:
                 exchange.start_finish()
             await exchange.finish()
             for source in sources:
-                remote = exchange.extract(source)
-                try:
+                with exchange.extract(source) as remote:
                     for message in remote:
                         piece = TableChunk.from_message(message, br=self.context.br())
                         cursor.carry = (
@@ -1068,8 +1066,6 @@ class _OrderedGroupBy:
                             if cursor.carry is not None
                             else piece
                         )
-                finally:
-                    remote.clear()
             if cursor.carry is not None and sources:
                 cursor.carry = await self._sort(cursor.carry, sort_ir)
             await cursor.emit(self, cursor.carry)
@@ -1077,10 +1073,10 @@ class _OrderedGroupBy:
 
 
 def _enforce_schema(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     canonical_schema: dict[str, Any],
     br: BufferResource,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """Enforce the canonical schema of a TableChunk."""
     tbl = chunk.table_view()
     cols = tbl.columns()
@@ -1295,7 +1291,6 @@ async def groupby_actor(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -1498,10 +1493,6 @@ def _(
     """Generate sub-network for GroupBy or Distinct operation."""
     config_options = rec.state["config_options"]
     assert config_options.executor.name == "streaming"
-
-    if config_options.executor.dynamic_planning is None:
-        # Fall back to the default IR handler (bypass GroupBy/Distinct dispatch)
-        return generate_ir_sub_network.dispatch(IR)(ir, rec)
 
     actors, channels = process_children(ir, rec)
     channels[ir] = ChannelManager(rec.state["context"])

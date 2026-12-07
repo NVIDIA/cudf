@@ -258,8 +258,8 @@ def test_cached_parquet_info_hybrid_scan_reader_lazy(tmp_path, df) -> None:
 @pytest.mark.parametrize(
     "paths,expected",
     [
-        ([], 2),
-        (["file.parquet"], 2),
+        ([], 4),
+        (["file.parquet"], 4),
         (["file.parquet", "s3://bucket/file.parquet"], 8),
         (["s3://bucket/file.parquet"], 8),
     ],
@@ -298,7 +298,7 @@ def test_resolve_max_concurrent_io_tasks_local_remote_policy(
 def test_resolve_max_concurrent_io_tasks_partial_override() -> None:
     max_concurrent_io_tasks = MaxConcurrentIOTasks(remote=7)
     assert (
-        resolve_max_concurrent_io_tasks(max_concurrent_io_tasks, ["file.parquet"]) == 2
+        resolve_max_concurrent_io_tasks(max_concurrent_io_tasks, ["file.parquet"]) == 4
     )
     assert (
         resolve_max_concurrent_io_tasks(

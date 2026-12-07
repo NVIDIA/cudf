@@ -8,6 +8,7 @@ import os
 import textwrap
 from contextlib import ContextDecorator
 from dataclasses import dataclass
+from threading import local
 from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
@@ -25,6 +26,19 @@ class Option:
 
 
 _OPTIONS: dict[str, Option] = {}
+_PANDAS_FALLBACK_STATE = local()
+
+
+def _pandas_fallback_method(func):
+    """Mark a synchronous native method whose proxy can retry it in pandas."""
+    func._cudf_pandas_fallback = True
+    return func
+
+
+def _allow_pandas_fallback() -> bool:
+    return getattr(_PANDAS_FALLBACK_STATE, "enabled", False) and get_option(
+        "mode.pandas_compatible"
+    )
 
 
 def _env_get_int(name, default):

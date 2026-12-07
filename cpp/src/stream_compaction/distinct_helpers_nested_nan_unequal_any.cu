@@ -21,7 +21,7 @@ template rmm::device_uvector<size_type> reduce_by_row_keep_any(
   distinct_set_t<cudf::detail::row::equality::device_row_comparator<
                    true,
                    cudf::nullate::DYNAMIC,
-                   cudf::detail::row::equality::physical_equality_comparator>,
+                   cudf::detail::row::equality::physical_equality_comparator<>>,
                  distinct_precomputed_hash>& set,
   size_type num_rows,
   cuda::stream_ref stream,

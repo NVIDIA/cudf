@@ -1011,7 +1011,7 @@ class DatetimeColumn(TemporalBaseColumn):
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
-        tzname = dtype.tz.key
+        tzname = str(dtype.tz)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
@@ -1049,6 +1049,16 @@ class DatetimeColumn(TemporalBaseColumn):
 
 
 class DatetimeTZColumn(DatetimeColumn):
+    def element_indexing(self, index: int) -> ScalarLike:
+        result = super().element_indexing(index)
+        if isinstance(result, pd.Timestamp) and isinstance(
+            self.dtype, pd.DatetimeTZDtype
+        ):
+            # Arrow names the tz by string, so "UTC" comes back as
+            # ZoneInfo("UTC"); return the dtype's own tz object instead.
+            return result.tz_convert(self.dtype.tz)
+        return result
+
     def _round_dt(
         self,
         round_func: Callable[

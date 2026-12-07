@@ -3208,13 +3208,9 @@ TEST_F(OrcReaderTest, DictionaryLargerThanLengthStreamThrows)
   cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, tbl)
                         .compression(cudf::io::compression_type::NONE));
 
-  auto const stripe    = read_only_stripe(buffer);
-  auto const& encoding = stripe.footer.columns.at(1);
-  ASSERT_EQ(encoding.kind, cudf::io::orc::DICTIONARY_V2);
-  ASSERT_EQ(encoding.dictionarySize, num_dict_vals);
-
   // Claim more dictionary entries than the LENGTH stream holds.
   // ColumnEncoding { kind = 1 (varint); dictionarySize = 2 (varint) }
+  auto const stripe       = read_only_stripe(buffer);
   auto const footer_begin = buffer.begin() + stripe.footer_offset();
   auto const footer_end   = footer_begin + stripe.info.footerLength;
   std::array<char, 4> const encoding_bytes{0x08, cudf::io::orc::DICTIONARY_V2, 0x10, num_dict_vals};
@@ -3223,29 +3219,26 @@ TEST_F(OrcReaderTest, DictionaryLargerThanLengthStreamThrows)
   ASSERT_FALSE(found.empty());
   found.back() = 2 * num_dict_vals;
 
-  auto const read_opts =
-    cudf::io::orc_reader_options::builder(
-      cudf::io::source_info{cudf::host_span<char const>(buffer.data(), buffer.size())})
-      .build();
+  auto const read_opts = cudf::io::orc_reader_options::builder(
+                           cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                           .build();
   EXPECT_THROW(cudf::io::read_orc(read_opts), cudf::logic_error);
 }
 
 TEST_F(OrcReaderTest, ListLengthOverflowThrows)
 {
+  // Lengths that don't follow a delta pattern, so the LENGTH stream is long enough to overwrite
   auto constexpr num_rows = 100;
   std::vector<int32_t> row_offsets(num_rows + 1, 0);
   for (int i = 0; i < num_rows; ++i) {
     row_offsets[i + 1] = row_offsets[i] + i % 7;
   }
-  int32_col offsets(row_offsets.begin(), row_offsets.end());
-  auto child = cudf::make_numeric_column(
-    cudf::data_type{cudf::type_id::INT32}, row_offsets.back(), cudf::mask_state::UNALLOCATED);
-  auto const list_col =
-    cudf::make_lists_column(num_rows,
-                            offsets.release(),
-                            std::move(child),
-                            0,
-                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto const list_col = cudf::make_lists_column(
+    num_rows,
+    int32_col(row_offsets.begin(), row_offsets.end()).release(),
+    cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32}, row_offsets.back()),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   table_view const tbl({*list_col});
 
   std::vector<char> buffer;
@@ -3257,22 +3250,19 @@ TEST_F(OrcReaderTest, ListLengthOverflowThrows)
   // SHORT_REPEAT header: bits 5-3 are the value width in bytes - 1, bits 2-0 the count - 3
   auto const [offset, length] = read_only_stripe(buffer).find_stream(cudf::io::orc::LENGTH, 1);
   auto const value_width      = length % 2 == 0 ? 5 : 6;
-  auto const num_zero_runs    = (length - 1 - value_width) / 2;
-  ASSERT_GE(3 + 10 * num_zero_runs, static_cast<size_t>(num_rows));
-  std::vector<uint8_t> lengths{static_cast<uint8_t>((value_width - 1) << 3)};
-  for (auto i = value_width - 1; i >= 0; --i) {
-    lengths.push_back(static_cast<uint8_t>((uint64_t{1} << 32) >> (8 * i)));
+  auto const num_zero_runs    = (static_cast<int64_t>(length) - 1 - value_width) / 2;
+  ASSERT_GE(3 + 10 * num_zero_runs, num_rows);
+  auto const lengths = buffer.begin() + offset;
+  std::fill(lengths, lengths + length, 0);
+  lengths[0]               = (value_width - 1) << 3;
+  lengths[value_width - 4] = 1;  // 2^32, big-endian
+  for (size_t i = 1 + value_width; i < length; i += 2) {
+    lengths[i] = 0x07;
   }
-  for (size_t i = 0; i < num_zero_runs; ++i) {
-    lengths.insert(lengths.end(), {0x07, 0x00});
-  }
-  ASSERT_EQ(lengths.size(), length);
-  std::copy(lengths.begin(), lengths.end(), buffer.begin() + offset);
 
-  auto const read_opts =
-    cudf::io::orc_reader_options::builder(
-      cudf::io::source_info{cudf::host_span<char const>(buffer.data(), buffer.size())})
-      .build();
+  auto const read_opts = cudf::io::orc_reader_options::builder(
+                           cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                           .build();
   EXPECT_THROW(cudf::io::read_orc(read_opts), cudf::logic_error);
 }
 

@@ -65,7 +65,6 @@ if TYPE_CHECKING:
     import cudf_polars_quent as _quent
 
     from cudf_streaming import CardinalityEstimator
-    from pylibcudf.span import Span
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
@@ -454,35 +453,20 @@ async def run_with_reservation[**P, T](
 
 
 def _column_buffer_tokens(column: plc.Column) -> Iterator[int]:
-    for buffer in (column.data(), column.null_mask()):
+    for span in (column.data(), column.null_mask()):
         # Even a zero-byte span can keep the entire input chunk alive.
-        if buffer is not None:
-            yield _buffer_token(buffer)
+        if span is None:
+            continue
+        buffer = span
+        # Byte slices retain their parent span, which can itself be a slice.
+        # The live columns keep these objects alive during the comparison.
+        while isinstance(buffer, plc.gpumemoryview) and isinstance(
+            buffer.obj, plc.gpumemoryview
+        ):
+            buffer = buffer.obj
+        yield id(buffer)
     for child in column.children():
         yield from _column_buffer_tokens(child)
-
-
-def _buffer_token(buffer: Span) -> int:
-    # Column views and reused masks keep the same span. A byte view retains
-    # its parent span, so follow that link through additional views. The
-    # live columns keep these objects alive throughout the comparison.
-    while isinstance(buffer, plc.gpumemoryview) and isinstance(
-        buffer.obj, plc.gpumemoryview
-    ):
-        buffer = buffer.obj
-    return id(buffer)
-
-
-def _shared_output_columns(df: DataFrame, source: DataFrame) -> list[bool]:
-    input_tokens = {
-        token
-        for column in source.table.columns()
-        for token in _column_buffer_tokens(column)
-    }
-    return [
-        any(token in input_tokens for token in _column_buffer_tokens(column))
-        for column in df.table.columns()
-    ]
 
 
 def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
@@ -492,7 +476,16 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
     Source buffers must be valid on ``source.stream``. Copies run on
     ``df.stream`` and may synchronize it for variable-width columns.
     """
-    shared = _shared_output_columns(df, source)
+    input_tokens = {
+        token
+        for column in source.table.columns()
+        for token in _column_buffer_tokens(column)
+    }
+    columns = df.table.columns()
+    shared = [
+        any(token in input_tokens for token in _column_buffer_tokens(column))
+        for column in columns
+    ]
     if not any(shared):
         return df.table
 
@@ -506,9 +499,7 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
         return plc.Table(
             [
                 column.copy(stream=stream) if aliases_input else column
-                for column, aliases_input in zip(
-                    df.table.columns(), shared, strict=True
-                )
+                for column, aliases_input in zip(columns, shared, strict=True)
             ],
             num_rows=df.num_rows,
         )
@@ -600,40 +591,54 @@ def _try_project_consumed_chunk(
     return output
 
 
-def _evaluate_chunk_sync(
+def _apply_ordering_metadata(
+    df: DataFrame, ordering_metadata: OrderingMetadata
+) -> DataFrame:
+    """Apply precomputed safe column-level sortedness metadata."""
+    for index, key in ordering_metadata.items():
+        if index >= df.num_columns:
+            continue
+        df.columns[index].set_sorted(
+            is_sorted=plc.types.Sorted.YES,
+            order=key.order,
+            null_order=key.null_order,
+        )
+    return df
+
+
+def chunk_to_frame(
     chunk: TableChunk,
     ir: IR,
-    ir_context: IRExecutionContext,
-    br: BufferResource,
     *,
     ordering_metadata: OrderingMetadata | None = None,
-) -> TableChunk:
+) -> DataFrame:
     """
-    Apply an IR node's do_evaluate to a table chunk (synchronous).
-
-    This is an internal helper. Use `evaluate_chunk` for the async version
-    with memory reservation.
+    Convert a TableChunk to a DataFrame.
 
     Parameters
     ----------
     chunk
-        The input table chunk (must be available).
+        The TableChunk to convert.
     ir
-        The IR node to evaluate.
-    ir_context
-        The IR execution context.
-    br
-        The buffer resource for lifetime tracking.
+        The IR node to use for the schema.
     ordering_metadata
         Optional precomputed ordering metadata to synthesize local DataFrame
         metadata from.
 
     Returns
     -------
-    The resulting table chunk after evaluation.
+    A DataFrame.
     """
-    return _evaluate_chunk_chain_sync(
-        chunk, (ir,), ir_context, br, ordering_metadata=ordering_metadata
+    df = DataFrame.from_table(
+        chunk.table_view(),
+        list(ir.schema.keys()),
+        list(ir.schema.values()),
+        chunk.stream,
+    )
+    return (
+        df
+        if ordering_metadata is None
+        else _apply_ordering_metadata(df, ordering_metadata)
     )
 
 
@@ -711,6 +716,60 @@ def _evaluate_chunk_chain_sync(
     output = _copy_shared_output_columns(result, handoff_input)
     return TableChunk.from_pylibcudf_table(
         output, result.stream, exclusive_view=True, br=br
+    )
+
+
+def _evaluate_chunk_sync(
+    chunk: TableChunk,
+    ir: IR,
+    ir_context: IRExecutionContext,
+    br: BufferResource,
+    *,
+    ordering_metadata: OrderingMetadata | None = None,
+) -> TableChunk:
+    """
+    Apply an IR node's do_evaluate to a table chunk (synchronous).
+
+    This is an internal helper. Use `evaluate_chunk` for the async version
+    with memory reservation.
+
+    Parameters
+    ----------
+    chunk
+        The input table chunk (must be available).
+    ir
+        The IR node to evaluate.
+    ir_context
+        The IR execution context.
+    br
+        The buffer resource for lifetime tracking.
+    ordering_metadata
+        Optional precomputed ordering metadata to synthesize local DataFrame
+        metadata from.
+
+    Returns
+    -------
+    The resulting table chunk after evaluation.
+    """
+    return _evaluate_chunk_chain_sync(
+        chunk, (ir,), ir_context, br, ordering_metadata=ordering_metadata
+    )
+
+
+def _is_unchanged_select(ir: IR) -> bool:
+    """Recognize a select that forwards every input column in the same order."""
+    if type(ir) is not Select:
+        return False
+    schema = ir.children[0].schema
+    return (
+        bool(schema)
+        and len(ir.exprs) == len(schema)
+        and all(
+            type(expr.value) is Col
+            and expr.name == name == expr.value.name
+            and expr.value.dtype == dtype
+            for expr, (name, dtype) in zip(ir.exprs, schema.items(), strict=True)
+        )
     )
 
 
@@ -816,23 +875,6 @@ async def evaluate_chunk(
             ordering_metadata=ordering_metadata,
             consume_input=_consume_input,
         )
-
-
-def _is_unchanged_select(ir: IR) -> bool:
-    """Recognize a select that forwards every input column in the same order."""
-    if type(ir) is not Select:
-        return False
-    schema = ir.children[0].schema
-    return (
-        bool(schema)
-        and len(ir.exprs) == len(schema)
-        and all(
-            type(expr.value) is Col
-            and expr.name == name == expr.value.name
-            and expr.value.dtype == dtype
-            for expr, (name, dtype) in zip(ir.exprs, schema.items(), strict=True)
-        )
-    )
 
 
 async def evaluate_and_consume_chunk(
@@ -992,6 +1034,49 @@ async def evaluate_batch(
     return await evaluate_chunk(context, chunk, *irs, ir_context=ir_context)
 
 
+def empty_table_chunk(ir: IR, context: Context, stream: Stream) -> TableChunk:
+    """
+    Make an empty table chunk.
+
+    Parameters
+    ----------
+    ir
+        The IR node to use for the schema.
+    context
+        The rapidsmpf context.
+    stream
+        The stream to use for the table chunk.
+
+    Returns
+    -------
+    The empty table chunk.
+    """
+    empty_columns = [make_empty_column(dtype, stream) for dtype in ir.schema.values()]
+    empty_table = plc.Table(empty_columns)
+
+    return TableChunk.from_pylibcudf_table(
+        empty_table,
+        stream,
+        exclusive_view=True,
+        br=context.br(),
+    )
+
+
+def _leading_order_keys(metadata: ChannelMetadata | None) -> OrderingMetadata:
+    """Return unambiguous leading order keys implied by channel metadata."""
+    if metadata is None or metadata.partitioning is None:
+        return {}
+
+    candidates: dict[int, OrderKey | None] = {}
+    for ordering in metadata.partitioning.row_orderings:
+        if ordering.group_keys or not ordering.order_keys:
+            continue
+        key = ordering.order_keys[0]
+        current = candidates.get(key.column_index, key)
+        candidates[key.column_index] = key if current == key else None
+    return {index: key for index, key in candidates.items() if key is not None}
+
+
 async def chunkwise_evaluate(
     context: Context,
     ir: IR,
@@ -1125,6 +1210,54 @@ class TableSizeStats:
                 / self.cardinality.row_count
             ),
         )
+
+
+async def allgather_reduce(
+    context: Context,
+    comm: Communicator,
+    op_id: int,
+    *local_values: int,
+) -> tuple[int, ...]:
+    """
+    Allgather local scalar values and sum each across all ranks.
+
+    Parameters
+    ----------
+    context
+        The rapidsmpf context.
+    comm
+        The communicator.
+    op_id
+        The collective operation ID for this allgather.
+    *local_values
+        One or more local scalar values to contribute.
+
+    Returns
+    -------
+    tuple[int, ...]
+        The sum of each local_value across all ranks.
+    """
+    if comm.nranks == 1:
+        return tuple(local_values)
+
+    n = len(local_values)
+    fmt = f"<{'q' * n}"
+    data = struct.pack(fmt, *local_values)
+    packed = PackedData.from_host_bytes(data, context.br())
+
+    async with aclosing(AllGather(context, comm, op_id)) as allgather:
+        with allgather:
+            allgather.insert(0, packed)
+        results = await allgather.extract_all(ordered=False)
+
+    totals = [0] * n
+    for packed_result in results:
+        result_bytes = packed_result.to_host_bytes()
+        values = struct.unpack(fmt, result_bytes)
+        for i, v in enumerate(values):
+            totals[i] += v
+
+    return tuple(totals)
 
 
 async def aggregate_table_size_stats(
@@ -1484,100 +1617,6 @@ def process_children(
     return nodes, channels
 
 
-def empty_table_chunk(ir: IR, context: Context, stream: Stream) -> TableChunk:
-    """
-    Make an empty table chunk.
-
-    Parameters
-    ----------
-    ir
-        The IR node to use for the schema.
-    context
-        The rapidsmpf context.
-    stream
-        The stream to use for the table chunk.
-
-    Returns
-    -------
-    The empty table chunk.
-    """
-    empty_columns = [make_empty_column(dtype, stream) for dtype in ir.schema.values()]
-    empty_table = plc.Table(empty_columns)
-
-    return TableChunk.from_pylibcudf_table(
-        empty_table,
-        stream,
-        exclusive_view=True,
-        br=context.br(),
-    )
-
-
-def _leading_order_keys(metadata: ChannelMetadata | None) -> OrderingMetadata:
-    """Return unambiguous leading order keys implied by channel metadata."""
-    if metadata is None or metadata.partitioning is None:
-        return {}
-
-    candidates: dict[int, OrderKey | None] = {}
-    for ordering in metadata.partitioning.row_orderings:
-        if ordering.group_keys or not ordering.order_keys:
-            continue
-        key = ordering.order_keys[0]
-        current = candidates.get(key.column_index, key)
-        candidates[key.column_index] = key if current == key else None
-    return {index: key for index, key in candidates.items() if key is not None}
-
-
-def _apply_ordering_metadata(
-    df: DataFrame, ordering_metadata: OrderingMetadata
-) -> DataFrame:
-    """Apply precomputed safe column-level sortedness metadata."""
-    for index, key in ordering_metadata.items():
-        if index >= df.num_columns:
-            continue
-        df.columns[index].set_sorted(
-            is_sorted=plc.types.Sorted.YES,
-            order=key.order,
-            null_order=key.null_order,
-        )
-    return df
-
-
-def chunk_to_frame(
-    chunk: TableChunk,
-    ir: IR,
-    *,
-    ordering_metadata: OrderingMetadata | None = None,
-) -> DataFrame:
-    """
-    Convert a TableChunk to a DataFrame.
-
-    Parameters
-    ----------
-    chunk
-        The TableChunk to convert.
-    ir
-        The IR node to use for the schema.
-    ordering_metadata
-        Optional precomputed ordering metadata to synthesize local DataFrame
-        metadata from.
-
-    Returns
-    -------
-    A DataFrame.
-    """
-    df = DataFrame.from_table(
-        chunk.table_view(),
-        list(ir.schema.keys()),
-        list(ir.schema.values()),
-        chunk.stream,
-    )
-    return (
-        df
-        if ordering_metadata is None
-        else _apply_ordering_metadata(df, ordering_metadata)
-    )
-
-
 def _is_already_partitioned(
     metadata: ChannelMetadata,
     columns_to_hash: tuple[int, ...],
@@ -1672,51 +1711,3 @@ def make_spill_function(
         return spilled
 
     return spill_func
-
-
-async def allgather_reduce(
-    context: Context,
-    comm: Communicator,
-    op_id: int,
-    *local_values: int,
-) -> tuple[int, ...]:
-    """
-    Allgather local scalar values and sum each across all ranks.
-
-    Parameters
-    ----------
-    context
-        The rapidsmpf context.
-    comm
-        The communicator.
-    op_id
-        The collective operation ID for this allgather.
-    *local_values
-        One or more local scalar values to contribute.
-
-    Returns
-    -------
-    tuple[int, ...]
-        The sum of each local_value across all ranks.
-    """
-    if comm.nranks == 1:
-        return tuple(local_values)
-
-    n = len(local_values)
-    fmt = f"<{'q' * n}"
-    data = struct.pack(fmt, *local_values)
-    packed = PackedData.from_host_bytes(data, context.br())
-
-    async with aclosing(AllGather(context, comm, op_id)) as allgather:
-        with allgather:
-            allgather.insert(0, packed)
-        results = await allgather.extract_all(ordered=False)
-
-    totals = [0] * n
-    for packed_result in results:
-        result_bytes = packed_result.to_host_bytes()
-        values = struct.unpack(fmt, result_bytes)
-        for i, v in enumerate(values):
-            totals[i] += v
-
-    return tuple(totals)

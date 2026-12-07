@@ -2285,6 +2285,8 @@ TEST_F(DirectGroupbyTest, NegativeIdsAndEmptyGroups)
     direct_int64.aggregate(cudf::column_view{ids}, cudf::table_view{{values}});
     auto const results_int64 = direct_int64.finalize();
     for (std::size_t i = 0; i < results.size(); ++i) {
+      SCOPED_TRACE(::testing::Message() << "count_valid_int64=" << (count_valid_type == int64_type)
+                                        << ", request=" << i);
       auto const& expected = *results[i].results[0];
       auto const& result   = *results_int64[i].results[0];
       if (i == 0 || (i == 1 && count_valid_type == int64_type)) {

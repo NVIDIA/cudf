@@ -577,11 +577,9 @@ TEST_F(ParquetReaderTest, NzMapDeltaByteArrayBatchBoundaries)
 
 TEST_F(ParquetReaderTest, NzMapDeltaByteArrayLongPrefixChains)
 {
-  // Runs of strings whose prefix lengths increase by one ("a", "aa", ..., 40 "a"s), each followed
-  // by "aZ", which shares only the first byte. That byte comes from the run's first string, and
-  // the nz map kernel's pointer jumping moves "aZ"'s pointer back one string per round, so its
-  // round limit is reached and building "aZ" follows the rest of the chain. The block repeats
-  // across batch boundaries, without and with nulls, read in full and from inside runs.
+  // Runs of "a", "aa", ..., 40 "a"s, each followed by "aZ", whose prefix chain is longer than the
+  // nz map kernel's pointer-jumping rounds can shorten. Repeated across batch boundaries, with and
+  // without nulls, read in full and from inside runs.
   constexpr int run_length = 40;
   constexpr int num_runs   = 30;
   std::vector<std::string> block;
@@ -2555,6 +2553,22 @@ TEST_F(ParquetReaderTest, NzMapDeltaByteArrayRejectsMalformed)
     SCOPED_TRACE("string " + std::to_string(idx));
     EXPECT_THROW(read(batch_two_file(idx, 5, 1)), cudf::logic_error);
     EXPECT_THROW(read(batch_two_file(idx, 0, -1)), cudf::logic_error);
+  }
+
+  // A FIXED_LEN_BYTE_ARRAY(16) page whose string 575, the last of the first batch, is 20000 bytes.
+  // The batch is skipped, so that string is built into a `temp_string_buf` slot, which holds 16.
+  {
+    constexpr int num_flba = 2 * b;
+    std::vector<int64_t> suffixes(num_flba, 16);
+    suffixes[b - 1] = 20000;
+    auto body       = encode_delta_binary_packed(std::vector<int64_t>(num_flba, 0), 128, 4);
+    auto const suffix_stream = encode_delta_binary_packed(suffixes, 128, 4);
+    body.insert(body.end(), suffix_stream.begin(), suffix_stream.end());
+    body.insert(body.end(), (num_flba - 1) * 16 + 20000, 'x');
+    auto const file = wrap_single_page_parquet(
+      body, num_flba, pq::Type::FIXED_LEN_BYTE_ARRAY, pq::Encoding::DELTA_BYTE_ARRAY, false, 16);
+    EXPECT_THROW(cudf::io::read_parquet(delta_fixture_reader_options(file, b + 1, std::nullopt)),
+                 cudf::logic_error);
   }
 
   // The control: the second batch's first string takes "x" from the string before it as its

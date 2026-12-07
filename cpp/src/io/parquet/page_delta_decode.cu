@@ -1240,7 +1240,9 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
 
       // Checks every string before any is built, since building a string reads the strings its
       // prefix comes from. A prefix longer than the string before it, a suffix past the end of the
-      // page, or output past the page's string bytes is an overrun.
+      // page, output past the page's string bytes, or a last string of a batch before `start_val`
+      // that does not fit in a `temp_string_buf` slot is an overrun. A slot fits any valid string,
+      // but on a FIXED_LEN_BYTE_ARRAY page it is sized from the type's length, not the strings.
       auto const suffix_bytes_left = static_cast<int64_t>(s->stream.data_end - bs.suffix_data);
       auto const out_bytes_left =
         static_cast<int64_t>(s->setup.page.str_bytes) - (bs.string_out - ni.string_out);
@@ -1255,6 +1257,11 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
           string_overrun       = string_overrun or p[idx] > prev_size or
                            suffix_off + l[idx] > suffix_bytes_left or
                            string_off + string_bytes[i] > out_bytes_left;
+          if (idx == n - 1 and batch_start + n <= s->setup.page.start_val) {
+            auto const slot_bytes =
+              static_cast<int64_t>(s->setup.page.temp_string_size / (delta_max_batch_size + 1));
+            string_overrun = string_overrun or int64_t{p[idx]} + l[idx] > slot_bytes;
+          }
           jump = jump or (idx > 0 and p[idx] > 0 and p[idx - 1] >= p[idx]);
         }
         string_off += string_bytes[i];

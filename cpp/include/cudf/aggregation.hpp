@@ -232,7 +232,9 @@ std::unique_ptr<Base> make_product_aggregation();
  * NaN result are not specified and may differ from those of the input NaNs.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs.
+ *        inputs by reductions, scans, and groupby. Rolling does not yet support
+ *        `nan_semantics::TOTALLY_ORDERED` and throws `std::invalid_argument` for it with any input
+ *        type.
  * @return A MIN aggregation object
  */
 template <typename Base = aggregation>
@@ -248,7 +250,9 @@ std::unique_ptr<Base> make_min_aggregation(nan_semantics semantics = nan_semanti
  * differ from those of the input NaNs.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs.
+ *        inputs by reductions, scans, and groupby. Rolling does not yet support
+ *        `nan_semantics::TOTALLY_ORDERED` and throws `std::invalid_argument` for it with any input
+ *        type.
  * @return A MAX aggregation object
  */
 template <typename Base = aggregation>
@@ -353,7 +357,9 @@ std::unique_ptr<Base> make_quantile_aggregation(std::vector<double> const& quant
  * and a +0.0 rather than a -0.0.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs.
+ *        inputs by reductions, scans, and groupby. Rolling does not yet support
+ *        `nan_semantics::TOTALLY_ORDERED` and throws `std::invalid_argument` for it with any input
+ *        type.
  * @return A ARGMAX aggregation object
  */
 template <typename Base = aggregation>
@@ -370,7 +376,9 @@ std::unique_ptr<Base> make_argmax_aggregation(nan_semantics semantics = nan_sema
  * selected only when every value is NaN.
  *
  * @param semantics How floating-point NaN values are ordered. Ignored for non-floating-point
- *        inputs.
+ *        inputs by reductions, scans, and groupby. Rolling does not yet support
+ *        `nan_semantics::TOTALLY_ORDERED` and throws `std::invalid_argument` for it with any input
+ *        type.
  * @return A ARGMIN aggregation object
  */
 template <typename Base = aggregation>

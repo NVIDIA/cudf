@@ -31,7 +31,7 @@ from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import Join
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.engine.spmd import allgather_polars_dataframe
+from cudf_polars.engine.spmd import SPMDEngine, allgather_polars_dataframe
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.actor_graph.join import (
     _forward_join_partitioning,
@@ -439,12 +439,24 @@ def assert_conditional_join(
         UserWarning,
         match="ConditionalJoin not supported for multiple partitions.",
         when=fallback_mode == "warn"
-        or max_rows_per_partition < 9
-        or streaming_engine.nranks > 1,
+        or (
+            isinstance(streaming_engine, SPMDEngine)
+            and streaming_engine.comm.rank == 0
+            and (max_rows_per_partition < 9 or streaming_engine.nranks > 1)
+        ),
     ):
-        assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
+        result = q.collect(engine=streaming_engine)
+        if isinstance(streaming_engine, SPMDEngine) and streaming_engine.nranks > 1:
+            result = allgather_polars_dataframe(
+                engine=streaming_engine, local_df=result, op_id=0
+            )
+            left = pl.concat([left] * streaming_engine.nranks)
+            right = pl.concat([right] * streaming_engine.nranks)
+        expected = left.join_where(right, pl.col("y") < pl.col("yy")).collect()
+        assert_frame_equal(result, expected, check_row_order=False)
 
 
+@pytest.mark.spmd
 @pytest.mark.engine_params(["spmd", "spmd-small"])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("max_rows_per_partition", [3, 9])

@@ -116,23 +116,24 @@ def hconcat_streaming_safe(shapes: Sequence[HConcatShape]) -> bool:
     )
 
 
-def align_hconcat_inputs(
-    inputs: Sequence[IR],
+def lower_hconcat(
+    ir: HConcat,
     partition_info: MutableMapping[IR, PartitionInfo],
     config_options: ConfigOptions,
-    *,
-    streaming_safe: bool,
-) -> list[IR]:
-    """Collapse unaligned HConcat inputs to single partitions."""
-    if streaming_safe:
-        return list(inputs)
+) -> IR:
+    """Lower HConcat over already lowered inputs."""
+    if ir.streaming_safe:
+        partition_info[ir] = PartitionInfo(
+            count=max(partition_info[child].count for child in ir.children)
+        )
+        return ir
 
     warning_message = _fallback_inform(
         "HConcat is not supported for multiple partitions.",
         config_options,
     )
-    result: list[IR] = [Fallback(ir.schema, None, warning_message, ir) for ir in inputs]
-    partition_info.update((ir, PartitionInfo(count=1)) for ir in result)
+    result = Fallback(ir.schema, ir, warning_message, *ir.children)
+    partition_info[result] = PartitionInfo(count=1)
     return result
 
 
@@ -586,24 +587,19 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
     unique_input_irs = [k for k in dict.fromkeys(input_irs) if not isinstance(k, Empty)]
     if len(unique_input_irs) > 1:
         streaming_safe = hconcat_streaming_safe(hconcat_shapes)
-        unique_input_irs = align_hconcat_inputs(
-            unique_input_irs,
-            partition_info,
-            rec.state["config_options"],
-            streaming_safe=streaming_safe,
-        )
         schema: Schema = {}
         for ir in unique_input_irs:
             schema.update(ir.schema)
-        input_ir = HConcat(
-            schema,
-            True,  # noqa: FBT003
-            False,  # noqa: FBT003
-            streaming_safe,
-            *unique_input_irs,
-        )
-        partition_info[input_ir] = PartitionInfo(
-            count=max(partition_info[ir].count for ir in unique_input_irs)
+        input_ir = lower_hconcat(
+            HConcat(
+                schema,
+                True,  # noqa: FBT003
+                False,  # noqa: FBT003
+                streaming_safe,
+                *unique_input_irs,
+            ),
+            partition_info,
+            rec.state["config_options"],
         )
     elif len(unique_input_irs) == 1:
         input_ir = unique_input_irs[0]

@@ -229,7 +229,9 @@ def test_select_fused_reductions_keep_unaligned_hconcat_unsafe(
         StatsCollector(),
     )
     hconcats = [
-        node for node in traversal([lowering.lowered]) if isinstance(node, HConcat)
+        node.operation
+        for node in traversal([lowering.lowered])
+        if isinstance(node, Fallback) and isinstance(node.operation, HConcat)
     ]
 
     assert hconcats
@@ -388,6 +390,7 @@ def test_select_with_mixed_fusable_non_fusable_exprs(df, engine):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.spmd
 @pytest.mark.parametrize("rows_per_partition", [2, 20])
 @pytest.mark.parametrize("operation", ["forward_fill", "drop_nulls"])
 def test_lazy_fallback_warning_timing(
@@ -399,11 +402,13 @@ def test_lazy_fallback_warning_timing(
         )
     )
     source = pl.LazyFrame({"a": [None, 1, None, 3], "b": [None, 2, None, 4]})
-    query = (
-        source.select(pl.col("a").forward_fill())
+    selections = (
+        [pl.col("a").forward_fill()]
         if operation == "forward_fill"
-        else source.select(pl.col("a").drop_nulls(), pl.col("b").drop_nulls())
+        else [pl.col("a").drop_nulls(), pl.col("b").drop_nulls()]
     )
+    query = source.select(selections)
+    expected = pl.concat([source] * engine.nranks).select(selections).collect()
     with warnings.catch_warnings(record=True) as caught:
         warnings.simplefilter("always")
         ir = Translator(query._ldf.visit(), engine).translate_ir()
@@ -412,8 +417,10 @@ def test_lazy_fallback_warning_timing(
         )
         assert pickle.loads(pickle.dumps(lowering.lowered)) == lowering.lowered
         assert not caught
-        assert_frame_equal(query.collect(engine=engine), query.collect())
-    assert bool(caught) == (rows_per_partition == 2)
+        assert_frame_equal(query.collect(engine=engine), expected)
+    assert len(caught) == (
+        engine.comm.rank == 0 and (rows_per_partition == 2 or engine.nranks > 1)
+    )
 
 
 @pytest.mark.spmd

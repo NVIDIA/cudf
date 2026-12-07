@@ -470,15 +470,16 @@ def _column_buffer_tokens(column: plc.Column) -> Iterator[int]:
         yield from _column_buffer_tokens(child)
 
 
-def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
+def _copy_shared_output_columns(df: DataFrame, *sources: DataFrame) -> plc.Table:
     """
     Copy output columns that share source buffers so the output can spill.
 
-    Source buffers must be valid on ``source.stream``. Copies run on
+    Source buffers must be valid on their respective streams. Copies run on
     ``df.stream`` and may synchronize it for variable-width columns.
     """
     input_tokens = {
         token
+        for source in sources
         for column in source.table.columns()
         for token in _column_buffer_tokens(column)
     }
@@ -491,10 +492,13 @@ def _copy_shared_output_columns(df: DataFrame, source: DataFrame) -> plc.Table:
         return df.table
 
     # A cross-stream copy must finish before its source can be freed.
+    upstreams = tuple(
+        source.stream for source in sources if source.stream is not df.stream
+    )
     ordered = (
-        contextlib.nullcontext(df.stream)
-        if df.stream is source.stream
-        else stream_ordered_after(lambda: df.stream, upstreams=(source.stream,))
+        stream_ordered_after(lambda: df.stream, upstreams=upstreams)
+        if upstreams
+        else contextlib.nullcontext(df.stream)
     )
     with ordered as stream:
         return plc.Table(
@@ -525,29 +529,32 @@ def _try_append_to_consumed_chunk(
     chunk: TableChunk, result: DataFrame, source: DataFrame, br: BufferResource
 ) -> TableChunk | None:
     """Reuse a surrendered backing allocation when the spill sizes are additive."""
+    # Reuse the backing columns to avoid wrapping every previous append in a view.
+    original = chunk._consumable_table()
+    inherited = source.table.columns() if original is None else original.columns()
+    appended = [col.obj for col in result.columns[source.num_columns :]]
     appended_bytes = 0
     owners: set[int] = set()
     appended_tokens: set[int] = set()
-    for column in result.columns[source.num_columns :]:
-        allocation = _independent_column_buffer(column.obj)
+    for column in appended:
+        allocation = _independent_column_buffer(column)
         # libcudf pads each packed buffer to 64 bytes. Reject obvious mismatches
         # before packed sizing can synchronize the stream.
         if allocation is None or allocation.size % 64 or id(allocation) in owners:
             return None
         owners.add(id(allocation))
-        appended_tokens.add(id(column.obj.data()))
+        appended_tokens.add(id(column.data()))
         appended_bytes += allocation.size
     if not appended_tokens.isdisjoint(
-        token
-        for column in source.columns
-        for token in _column_buffer_tokens(column.obj)
+        token for column in inherited for token in _column_buffer_tokens(column)
     ):
         return None
 
-    # The table's unchanged column views own the surrendered chunk. The result
-    # now owns that backing storage and the appended allocations as a unit.
     output = TableChunk.from_pylibcudf_table(
-        result.table, result.stream, exclusive_view=True, br=br
+        plc.Table([*inherited, *appended], num_rows=result.num_rows),
+        result.stream,
+        exclusive_view=True,
+        br=br,
     )
     if output.data_alloc_size() != chunk.data_alloc_size() + appended_bytes:
         return None
@@ -689,7 +696,7 @@ def _is_unchanged_select(ir: IR) -> bool:
 class ChunkInputMode(Enum):
     """Availability and ownership contract for chunk evaluation."""
 
-    RETAIN = auto()
+    DETACH_ALIASES = auto()
     BORROW_AVAILABLE = auto()
     CONSUME = auto()
 
@@ -700,7 +707,7 @@ async def evaluate_chunk(
     *irs: IR,
     ir_context: IRExecutionContext,
     ordering_metadata: OrderingMetadata | None = None,
-    input_mode: ChunkInputMode = ChunkInputMode.RETAIN,
+    input_mode: ChunkInputMode = ChunkInputMode.DETACH_ALIASES,
 ) -> TableChunk:
     """
     Make chunk available, reserve memory, and evaluate.
@@ -736,12 +743,12 @@ async def evaluate_chunk(
         Optional precomputed ordering metadata to synthesize local DataFrame
         metadata from during the first evaluation.
     input_mode
-        With ``RETAIN``, the caller keeps ownership and evaluation makes the
-        chunk available as needed. With ``BORROW_AVAILABLE``, the caller also
-        guarantees the chunk is already available on device. With ``CONSUME``,
-        the caller surrenders the input handle and releases all outstanding
-        views so evaluation can reuse its backing storage without leaving
-        references that prevent a spill from reclaiming the memory.
+        With ``DETACH_ALIASES``, evaluation moves the input handle and copies
+        any input buffers retained by the output. With ``BORROW_AVAILABLE``,
+        the caller keeps the handle and supplies an already available chunk.
+        With ``CONSUME``, the caller surrenders the handle and releases all
+        outstanding views so evaluation can reuse the backing storage and
+        the output can reclaim it on spill.
 
     Returns
     -------

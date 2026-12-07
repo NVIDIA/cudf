@@ -26,13 +26,14 @@ from cudf_polars.dsl.expressions.literal import Literal
 from cudf_polars.dsl.expressions.struct import StructFunction
 from cudf_polars.dsl.ir import (
     DataFrameScan,
+    HConcat,
     HStack,
     IRExecutionContext,
     PythonScan,
     Select,
 )
 from cudf_polars.engine.options import StreamingOptions
-from cudf_polars.streaming.actor_graph import io, utils
+from cudf_polars.streaming.actor_graph import io, nodes, utils
 
 
 @pytest.mark.parametrize("alias_kind", ["data", "byte-view", "mask", "nested"])
@@ -268,6 +269,33 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
     ]
 
 
+def _append_columns(context, chunk, host, append_count, ir_context):
+    dtype = DataType(pl.Int64())
+    add = BinOp(
+        dtype, plc.binaryop.BinaryOperator.ADD, Col(dtype, "a"), Literal(dtype, 1)
+    )
+    for i in range(append_count):
+        name = f"c{i}"
+        schema = dict.fromkeys(host.columns, dtype)
+        ir = HStack(
+            {**schema, name: dtype},
+            [NamedExpr(name, add)],
+            should_broadcast=True,
+            df=DataFrameScan(schema, host._df, None),
+        )
+        chunk = asyncio.run(
+            utils.evaluate_chunk(
+                context,
+                chunk,
+                ir,
+                ir_context=ir_context,
+                input_mode=utils.ChunkInputMode.CONSUME,
+            )
+        )
+        host = host.with_columns((pl.col("a") + 1).alias(name))
+    return chunk, host
+
+
 @pytest.mark.parametrize(
     "packed_input, rows, reuse, append_count",
     [
@@ -300,30 +328,8 @@ def test_consume_chunk_append_reuses_and_spills_backing(
     input_bytes = chunk.data_alloc_size(MemoryType.DEVICE)
     input_allocated = mr.current_allocated
 
-    dtype = DataType(pl.Int64())
-    add = BinOp(
-        dtype, plc.binaryop.BinaryOperator.ADD, Col(dtype, "a"), Literal(dtype, 1)
-    )
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
-    for i in range(append_count):
-        name = f"c{i}"
-        schema = dict.fromkeys(host.columns, dtype)
-        ir = HStack(
-            {**schema, name: dtype},
-            [NamedExpr(name, add)],
-            should_broadcast=True,
-            df=DataFrameScan(schema, host._df, None),
-        )
-        chunk = asyncio.run(
-            utils.evaluate_chunk(
-                context,
-                chunk,
-                ir,
-                ir_context=ir_context,
-                input_mode=utils.ChunkInputMode.CONSUME,
-            )
-        )
-        host = host.with_columns((pl.col("a") + 1).alias(name))
+    chunk, host = _append_columns(context, chunk, host, append_count, ir_context)
     result = chunk
     del chunk
     assert result.is_spillable()
@@ -348,8 +354,9 @@ def test_consume_chunk_append_reuses_and_spills_backing(
 
 
 @pytest.mark.parametrize("packed_input", [False, True])
+@pytest.mark.parametrize("append_count", [0, 2], ids=["direct", "after-appends"])
 def test_consume_projection_reclaims_dropped_allocation(
-    spmd_engine_factory, packed_input
+    spmd_engine_factory, packed_input, append_count
 ):
     engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
     context = engine.context
@@ -386,13 +393,14 @@ def test_consume_projection_reclaims_dropped_allocation(
     assert mr.current_allocated - initial == input_bytes
     chunk = TableChunk.from_message(Message(0, chunk), br=br)
 
+    ir_context = IRExecutionContext(py_executor=engine.py_executor)
+    chunk, host = _append_columns(context, chunk, host, append_count, ir_context)
     ir = Select(
         {"b": dtype},
         [NamedExpr("b", Col(dtype, "b"))],
         should_broadcast=True,
-        df=DataFrameScan({"a": dtype, "b": dtype}, host._df, None),
+        df=DataFrameScan(dict.fromkeys(host.columns, dtype), host._df, None),
     )
-    ir_context = IRExecutionContext(py_executor=engine.py_executor)
     result = asyncio.run(
         utils.evaluate_chunk(
             context,
@@ -431,7 +439,94 @@ def _spill_and_restore(result, br, expected, remaining_device_bytes):
     return restored
 
 
-def test_borrowed_gpu_scan_can_spill_after_chunkwise_evaluation(spmd_engine_factory):
+@pytest.mark.parametrize("consume", [False, True], ids=["hconcat", "consuming-select"])
+def test_hconcat_spill_reclaims_output_buffers(
+    spmd_engine_factory, timeout_seconds, consume
+):
+    engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
+    context = engine.context
+    br = context.br()
+    mr = br.device_mr_adaptor()
+    ir_context = IRExecutionContext(
+        py_executor=engine.py_executor, get_cuda_stream=br.stream_pool.get_stream
+    )
+    host = pl.DataFrame({"a": range(4096), "b": range(4096)})
+    dtype = DataType(pl.Int64())
+    schema = dict.fromkeys(host.columns, dtype)
+    scans = [
+        DataFrameScan({name: dtype}, host.select(name)._df, None) for name in schema
+    ]
+    ir = HConcat(schema, False, True, True, *scans)  # noqa: FBT003
+    select = Select(
+        schema,
+        [NamedExpr(name, Col(dtype, name)) for name in schema],
+        should_broadcast=True,
+        df=ir,
+    )
+
+    async def run():
+        inputs = tuple(context.create_channel() for _ in schema)
+        out = context.create_channel()
+        release_sources = asyncio.Event()
+
+        async def send(name, channel):
+            await utils.send_metadata(channel, context, ChannelMetadata(local_count=1))
+            stream = ir_context.get_cuda_stream()
+            table = DataFrame.from_polars(host.select(name), stream).table
+            chunk = TableChunk.from_pylibcudf_table(
+                table, stream, exclusive_view=True, br=br
+            )
+            del table
+            await utils.send_chunk(context, channel, chunk, 0, tracer=None)
+            # HConcat can drop the input owners once both channels drain.
+            await release_sources.wait()
+            await channel.drain(context)
+
+        async def receive():
+            try:
+                await utils.recv_metadata(out, context)
+                msg = await out.recv(context)
+                assert msg is not None
+                chunk = TableChunk.from_message(msg, br=br)
+                assert chunk.is_spillable()
+                if consume:
+                    chunk = await utils.evaluate_chunk(
+                        context,
+                        chunk,
+                        select,
+                        ir_context=ir_context,
+                        input_mode=utils.ChunkInputMode.CONSUME,
+                    )
+                expected = chunk.data_alloc_size(MemoryType.DEVICE)
+                assert expected == host.estimated_size()
+                restored = _spill_and_restore(
+                    chunk, br, expected, mr.current_allocated - expected
+                )
+                assert [col.to_pylist() for col in restored.table_view().columns()] == [
+                    col.to_list() for col in host
+                ]
+            finally:
+                release_sources.set()
+            assert await out.recv(context) is None
+
+        await asyncio.wait_for(
+            utils.gather_in_task_group(
+                *(
+                    send(name, channel)
+                    for name, channel in zip(schema, inputs, strict=True)
+                ),
+                nodes.default_node_multi(context, ir, ir_context, out, inputs),
+                receive(),
+            ),
+            timeout=timeout_seconds,
+        )
+
+    asyncio.run(run())
+
+
+def test_borrowed_gpu_scan_can_spill_after_chunkwise_evaluation(
+    spmd_engine_factory, timeout_seconds
+):
     engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
     context = engine.context
     br = context.br()
@@ -478,7 +573,7 @@ def test_borrowed_gpu_scan_can_spill_after_chunkwise_evaluation(spmd_engine_fact
                 ),
                 receive(),
             ),
-            timeout=10,
+            timeout=timeout_seconds,
         )
         return result
 

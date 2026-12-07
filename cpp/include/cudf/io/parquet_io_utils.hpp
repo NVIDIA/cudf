@@ -10,9 +10,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/buffer>
 #include <cuda/stream>
 
@@ -136,7 +133,7 @@ enum class io_submission_policy : int8_t {
  * @return A tuple containing the device buffers, the device spans of the fetched data, and a future
  * to wait on the read tasks
  */
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<cudf::device_span<uint8_t const>>,
            std::future<void>>
 fetch_byte_ranges_to_device_async(
@@ -160,7 +157,7 @@ fetch_byte_ranges_to_device_async(
  * @return A tuple containing a vector of device buffers, a vector of vectors of device spans (one
  * per byte range per datasource), and a future to wait on the read tasks
  */
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<std::vector<cudf::device_span<uint8_t const>>>,
            std::future<void>>
 fetch_byte_ranges_to_device_async(
@@ -235,7 +232,7 @@ fetch_bloom_filters_to_device(
  * to wait on the read tasks
  */
 [[deprecated("Use the overload that takes io_submission_policy.")]]
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<cudf::device_span<uint8_t const>>,
            std::future<void>>
 fetch_byte_ranges_to_device_async(
@@ -263,7 +260,7 @@ fetch_byte_ranges_to_device_async(
  * per byte range per datasource), and a future to wait on the read tasks
  */
 [[deprecated("Use the overload that takes io_submission_policy.")]]
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<std::vector<cudf::device_span<uint8_t const>>>,
            std::future<void>>
 fetch_byte_ranges_to_device_async(
@@ -380,7 +377,7 @@ fetch_page_indexes_to_host(
  */
 template <typename = void>
 [[deprecated("Use the overload that takes std::span.")]] std::tuple<
-  std::vector<rmm::device_buffer>,
+  std::vector<cuda::device_buffer<uint8_t>>,
   std::vector<std::vector<cudf::device_span<uint8_t const>>>,
   std::future<void>>
 fetch_byte_ranges_to_device_async(

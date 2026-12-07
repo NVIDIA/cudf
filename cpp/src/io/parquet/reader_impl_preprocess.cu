@@ -593,9 +593,6 @@ std::pair<bool, std::future<void>> reader_impl::read_column_chunks()
   // Association between each column chunk and its source
   std::vector<size_type> chunk_source_map(num_chunks);
 
-  // Tracker for eventually deallocating compressed and uncompressed data
-  raw_page_data = std::vector<rmm::device_buffer>(_num_sources);
-
   // Keep track of column chunk file offsets
   std::vector<size_t> column_chunk_offsets(num_chunks);
 

@@ -180,7 +180,7 @@ void generate_depth_remappings(
 
 [[nodiscard]] std::future<void> read_column_chunks_async(
   std::vector<std::unique_ptr<datasource>> const& sources,
-  cudf::host_span<rmm::device_buffer> page_data,
+  std::vector<cuda::device_buffer<uint8_t>>& page_data,
   cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
   size_t begin_chunk,
   size_t end_chunk,
@@ -225,11 +225,7 @@ void generate_depth_remappings(
                   if (range_idx == data_per_source[src_idx].size()) { range_idx = 0; }
                 });
 
-  // Transfer device buffer ownership to the page data span
-  CUDF_EXPECTS(page_data.size() == buffers.size(),
-               "Parquet reader encountered a mismatch in size of page data and read buffers");
-
-  std::move(buffers.begin(), buffers.end(), page_data.begin());
+  page_data = std::move(buffers);
 
   return std::move(read_task);
 }

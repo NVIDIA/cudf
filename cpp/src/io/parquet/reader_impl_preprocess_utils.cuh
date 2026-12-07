@@ -51,7 +51,7 @@ void generate_depth_remappings(
  * @brief Reads compressed page data to device memory.
  *
  * @param sources Dataset sources
- * @param page_data Buffers to hold compressed page data for each chunk
+ * @param[out] page_data Buffers that own the compressed page data for each source
  * @param chunks List of column chunk descriptors
  * @param begin_chunk Index of first column chunk to read
  * @param end_chunk Index after the last column chunk to read
@@ -64,7 +64,7 @@ void generate_depth_remappings(
  */
 [[nodiscard]] std::future<void> read_column_chunks_async(
   std::vector<std::unique_ptr<datasource>> const& sources,
-  cudf::host_span<rmm::device_buffer> page_data,
+  std::vector<cuda::device_buffer<uint8_t>>& page_data,
   cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
   size_t begin_chunk,
   size_t end_chunk,

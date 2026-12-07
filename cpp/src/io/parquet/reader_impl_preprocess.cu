@@ -581,6 +581,9 @@ void reader_impl::compute_page_string_offset_indices(size_t skip_rows, size_t nu
 
 std::pair<bool, std::future<void>> reader_impl::read_column_chunks()
 {
+  CUDF_EXPECTS(_pass_itm_data->raw_page_data.empty(),
+               "Parquet reader expects an empty page data vector");
+
   auto const& row_groups_info = _pass_itm_data->row_groups;
 
   auto& chunks = _pass_itm_data->chunks;

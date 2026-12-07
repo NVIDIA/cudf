@@ -10,6 +10,7 @@
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/utilities.hpp>
@@ -20,6 +21,7 @@
 #include <cudf/utilities/span.hpp>
 
 #include <cub/device/device_memcpy.cuh>
+#include <cub/device/device_scan.cuh>
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
@@ -76,14 +78,15 @@ struct string_offsets_fn {
  * @return An array of chars gathered from the input string-index pair iterator
  */
 template <typename IndexPairIterator>
-rmm::device_uvector<char> make_chars_buffer(column_view const& offsets,
+cuda::device_buffer<char> make_chars_buffer(column_view const& offsets,
                                             int64_t chars_size,
                                             IndexPairIterator begin,
                                             size_type strings_count,
                                             cuda::stream_ref stream,
                                             cudf::memory_resources mr)
 {
-  auto chars_data      = rmm::device_uvector<char>(chars_size, stream, mr.get_output_mr());
+  auto chars_data =
+    cuda::device_buffer<char>(stream, mr.get_output_mr(), chars_size, cuda::no_init);
   auto const d_offsets = cudf::detail::offsetalator_factory::make_input_iterator(offsets);
 
   auto const src_ptrs = cuda::transform_iterator(
@@ -137,8 +140,9 @@ std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(InputItera
 
   auto constexpr size_type_max = static_cast<int64_t>(std::numeric_limits<size_type>::max());
   auto const lcount            = static_cast<int64_t>(std::distance(begin, end));
+  // the offsets child requires lcount+1 elements which must also fit in size_type
   CUDF_EXPECTS(
-    lcount <= size_type_max, "Size of output exceeds the column size limit", std::overflow_error);
+    lcount < size_type_max, "Size of output exceeds the column size limit", std::overflow_error);
   auto const strings_count = static_cast<size_type>(lcount);
   auto offsets_column      = make_numeric_column(
     data_type{type_id::INT32}, strings_count + 1, mask_state::UNALLOCATED, stream, output_mr);
@@ -158,13 +162,19 @@ std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(InputItera
   CUDF_EXPECTS(cudf::strings::is_large_strings_enabled() || (total_bytes < threshold),
                "Size of output exceeds the column size limit",
                std::overflow_error);
-  if (total_bytes >= cudf::strings::get_offset64_threshold()) {
-    // recompute as int64 offsets when above the threshold
+  if (total_bytes >= threshold) {
+    // recompute as int64 offsets when above the threshold;
+    // the total is already known so a plain scan is sufficient here
     offsets_column = make_numeric_column(
       data_type{type_id::INT64}, strings_count + 1, mask_state::UNALLOCATED, stream, output_mr);
     auto d_offsets64 = offsets_column->mutable_view().template data<int64_t>();
-    cudf::detail::sizes_to_offsets(
-      input_itr, input_itr + strings_count + 1, d_offsets64, 0, stream, mr);
+    // the int64 init value makes the scan accumulate in int64
+    CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveScan(input_itr,
+                                                 d_offsets64,
+                                                 cuda::std::plus<>{},
+                                                 int64_t{0},
+                                                 strings_count + 1,
+                                                 cudf::detail::make_env(stream, mr)));
   }
 
   return std::pair(std::move(offsets_column), total_bytes);
@@ -259,8 +269,8 @@ auto make_strings_children(SizeAndExecuteFunction size_and_exec_fn,
     cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
 
   // Now build the chars column
-  rmm::device_uvector<char> chars(bytes, stream, mr.get_output_mr());
-  cudf::prefetch::detail::prefetch(chars, stream);
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
+  cudf::prefetch::detail::prefetch(chars.data(), chars.size(), stream);
   size_and_exec_fn.d_chars = chars.data();
 
   // Execute the function fn again to fill in the chars data.

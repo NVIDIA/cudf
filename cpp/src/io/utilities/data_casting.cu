@@ -28,6 +28,7 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/functional>
 #include <cuda/std/iterator>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -606,7 +607,7 @@ CUDF_KERNEL void parse_fn_string_parallel(str_tuple_it str_tuples,
         using ErrorReduce = cub::BlockReduce<bool, BLOCK_SIZE>;
         __shared__ typename ErrorReduce::TempStorage temp_storage_error;
         __shared__ bool error_reduced;
-        auto berr = ErrorReduce(temp_storage_error).Sum(error);  // TODO use cub::LogicalOR.
+        auto berr = ErrorReduce(temp_storage_error).Reduce(error, cuda::std::logical_or<>{});
         // only valid in thread0, so shared memory is used for broadcast.
         if (lane == 0) error_reduced = berr;
         __syncthreads();
@@ -863,7 +864,7 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
   auto d_offsets        = cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
 
   // CHARS column
-  rmm::device_uvector<char> chars(bytes, stream, mr.get_output_mr());
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
   auto d_chars = chars.data();
 
   single_thread_fn.d_chars   = d_chars;
@@ -907,7 +908,7 @@ static std::unique_ptr<column> parse_string(string_view_pair_it str_tuples,
 
   return make_strings_column(col_size,
                              std::move(offsets),
-                             chars.release(),
+                             std::move(chars),
                              d_null_count.value(stream),
                              std::move(null_mask));
 }

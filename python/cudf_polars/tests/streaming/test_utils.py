@@ -2,13 +2,19 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import asyncio
+from contextlib import suppress
+
 import polars as pl
 
 import pylibcudf as plc
+from cudf_streaming.table_chunk import TableChunk
+from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame, DataType
 from cudf_polars.dsl import expr
 from cudf_polars.dsl.ir import IRExecutionContext
+from cudf_polars.streaming.actor_graph.utils import ChunkStore
 from cudf_polars.streaming.utils import _concat, _leaf_column_names
 from cudf_polars.utils.cuda_stream import get_cuda_stream
 
@@ -32,3 +38,24 @@ def test_concat_single_preserves_sortedness():
 
     assert result is df
     assert result.to_polars().flags == expected.flags
+
+
+def test_chunk_store_clears_unconsumed_messages_on_exception(spmd_engine):
+    context = spmd_engine.context
+    stream = context.br().stream_pool.get_stream()
+    store = ChunkStore(context)
+    spillable = context.spillable_messages()
+
+    with suppress(asyncio.CancelledError), store:
+        for i in range(2):
+            df = DataFrame.from_polars(pl.DataFrame({"a": [i]}), stream)
+            chunk = TableChunk.from_pylibcudf_table(
+                df.table, stream, exclusive_view=True, br=context.br()
+            )
+            store.insert(Message(i, chunk))
+        assert next(iter(store)).sequence_number == 0
+        assert len(spillable.get_content_descriptions()) == 1
+        raise asyncio.CancelledError
+
+    assert len(store) == 0
+    assert not spillable.get_content_descriptions()

@@ -214,9 +214,10 @@ void dispatch_nan_comparator(table_view const& haystack,
     }
   }();
 
+  // contains() already checked exact recursive types, so decimal scales cannot differ.
   if (compare_nans == nan_equality::ALL_EQUAL) {
     using nan_equal_comparator =
-      cudf::detail::row::equality::nan_equal_physical_equality_comparator;
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
     // Nulls are equal here so identical rows are stored once; the probe comparator decides matches
     auto const d_self_equal = self_equal.equal_to<HasNested>(
       nullate::DYNAMIC{haystack_has_nulls}, null_equality::EQUAL, nan_equal_comparator{});
@@ -233,7 +234,7 @@ void dispatch_nan_comparator(table_view const& haystack,
                      contained,
                      stream);
   } else {
-    using nan_unequal_comparator = cudf::detail::row::equality::physical_equality_comparator;
+    using nan_unequal_comparator = cudf::detail::row::equality::physical_equality_comparator<true>;
     auto const d_self_equal      = self_equal.equal_to<HasNested>(
       nullate::DYNAMIC{haystack_has_nulls}, null_equality::EQUAL, nan_unequal_comparator{});
     auto const d_two_table_equal = two_table_equal.equal_to<HasNested>(

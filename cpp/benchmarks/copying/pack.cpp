@@ -6,6 +6,7 @@
 #include <benchmarks/common/memory_stats.hpp>
 
 #include <cudf/contiguous_split.hpp>
+#include <cudf/detail/fused_for.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -85,6 +86,27 @@ void bench_device_pack(nvbench::state& state) { run_pack(state, false); }
  */
 void bench_host_pack(nvbench::state& state) { run_pack(state, true); }
 
+/**
+ * @brief Packs a device table with the fused frame-of-reference transform. Small tables show the
+ * fixed cost of a pack.
+ */
+void bench_fused_for_pack(nvbench::state& state)
+{
+  auto const table      = setup_bench(state);
+  auto const table_view = table->view();
+  auto stream           = cudf::get_default_stream();
+  set_throughput_counters(state, *table);
+
+  auto const mem_stats_logger = cudf::memory_stats_logger();
+  auto const mr               = cudf::get_current_device_resource_ref();
+  state.exec(nvbench::exec_tag::sync, [&](nvbench::launch&) {
+    std::ignore = cudf::detail::pack_fused_for(table_view, stream, mr);
+  });
+
+  state.add_buffer_size(
+    mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");
+}
+
 }  // namespace
 
 auto const pack_num_rows_axis = std::vector<nvbench::int64_t>{4096, 32768, 262144};
@@ -102,3 +124,9 @@ NVBENCH_BENCH(bench_host_pack)
   .add_int64_axis("num_rows", pack_num_rows_axis)
   .add_int64_axis("num_cols", pack_num_cols_axis)
   .add_float64_axis("nulls", pack_nulls_axis);
+
+NVBENCH_BENCH(bench_fused_for_pack)
+  .set_name("fused_for_pack")
+  .add_int64_axis("num_rows", {1024, 16384, 262144, 4194304})
+  .add_int64_axis("num_cols", {1, 8})
+  .add_float64_axis("nulls", {0.0, 0.3});

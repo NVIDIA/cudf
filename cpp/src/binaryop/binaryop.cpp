@@ -63,6 +63,7 @@ bool is_supported_operation(data_type out, data_type lhs, data_type rhs, binary_
     }
     return is_numeric(lhs) && lhs.id() != type_id::BOOL8;
   }
+  if (cudf::binops::compiled::is_string_null_min_max(out, lhs, rhs, op)) { return true; }
   return cudf::binops::compiled::is_supported_operation(out, lhs, rhs, op);
 }
 
@@ -173,15 +174,14 @@ void fixed_point_binary_operation_validation(binary_operator op,
 
 /**
  * @copydoc cudf::binary_operation(column_view const&, column_view const&,
- * binary_operator, data_type, cuda::stream_ref, cudf::memory_resources)
- *
- * @param stream CUDA stream used for device memory operations and kernel launches.
+ * binary_operator, data_type, nan_semantics, cuda::stream_ref, cudf::memory_resources)
  */
 template <typename LhsType, typename RhsType>
 std::unique_ptr<column> binary_operation(LhsType const& lhs,
                                          RhsType const& rhs,
                                          binary_operator op,
                                          data_type output_type,
+                                         nan_semantics semantics,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
@@ -202,9 +202,7 @@ std::unique_ptr<column> binary_operation(LhsType const& lhs,
       lhs, rhs, op, output_type, error_policy::PROPAGATE, stream, mr);
   }
 
-  if (lhs.type().id() == type_id::STRING and rhs.type().id() == type_id::STRING and
-      output_type.id() == type_id::STRING and
-      (op == binary_operator::NULL_MAX or op == binary_operator::NULL_MIN))
+  if (cudf::binops::compiled::is_string_null_min_max(output_type, lhs.type(), rhs.type(), op))
     return cudf::binops::compiled::string_null_min_max(lhs, rhs, op, output_type, stream, mr);
 
   if (not cudf::binops::compiled::is_supported_operation(output_type, lhs.type(), rhs.type(), op))
@@ -224,7 +222,7 @@ std::unique_ptr<column> binary_operation(LhsType const& lhs,
 
   auto out_view = out->mutable_view();
   cudf::binops::compiled::binary_operation(
-    out_view, lhs, rhs, op, stream, cudf::memory_resources{temp_mr, temp_mr});
+    out_view, lhs, rhs, op, semantics, stream, cudf::memory_resources{temp_mr, temp_mr});
   // TODO: consider having the binary_operation count nulls instead
   out->set_null_count(cudf::detail::null_count(out_view.null_mask(), 0, out->size(), stream));
   return out;
@@ -328,31 +326,34 @@ std::unique_ptr<column> binary_operation(scalar const& lhs,
                                          column_view const& rhs,
                                          binary_operator op,
                                          data_type output_type,
+                                         nan_semantics semantics,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
   return binops::compiled::binary_operation<scalar, column_view>(
-    lhs, rhs, op, output_type, stream, mr);
+    lhs, rhs, op, output_type, semantics, stream, mr);
 }
 std::unique_ptr<column> binary_operation(column_view const& lhs,
                                          scalar const& rhs,
                                          binary_operator op,
                                          data_type output_type,
+                                         nan_semantics semantics,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
   return binops::compiled::binary_operation<column_view, scalar>(
-    lhs, rhs, op, output_type, stream, mr);
+    lhs, rhs, op, output_type, semantics, stream, mr);
 }
 std::unique_ptr<column> binary_operation(column_view const& lhs,
                                          column_view const& rhs,
                                          binary_operator op,
                                          data_type output_type,
+                                         nan_semantics semantics,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
   return binops::compiled::binary_operation<column_view, column_view>(
-    lhs, rhs, op, output_type, stream, mr);
+    lhs, rhs, op, output_type, semantics, stream, mr);
 }
 
 std::unique_ptr<column> binary_operation(column_view const& lhs,
@@ -427,7 +428,19 @@ std::unique_ptr<column> binary_operation(scalar const& lhs,
                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::binary_operation(lhs, rhs, op, output_type, stream, mr);
+  return detail::binary_operation(lhs, rhs, op, output_type, nan_semantics::DEFAULT, stream, mr);
+}
+
+std::unique_ptr<column> binary_operation(scalar const& lhs,
+                                         column_view const& rhs,
+                                         binary_operator op,
+                                         data_type output_type,
+                                         nan_semantics semantics,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::binary_operation(lhs, rhs, op, output_type, semantics, stream, mr);
 }
 std::unique_ptr<column> binary_operation(column_view const& lhs,
                                          scalar const& rhs,
@@ -437,7 +450,19 @@ std::unique_ptr<column> binary_operation(column_view const& lhs,
                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::binary_operation(lhs, rhs, op, output_type, stream, mr);
+  return detail::binary_operation(lhs, rhs, op, output_type, nan_semantics::DEFAULT, stream, mr);
+}
+
+std::unique_ptr<column> binary_operation(column_view const& lhs,
+                                         scalar const& rhs,
+                                         binary_operator op,
+                                         data_type output_type,
+                                         nan_semantics semantics,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::binary_operation(lhs, rhs, op, output_type, semantics, stream, mr);
 }
 std::unique_ptr<column> binary_operation(column_view const& lhs,
                                          column_view const& rhs,
@@ -447,7 +472,19 @@ std::unique_ptr<column> binary_operation(column_view const& lhs,
                                          cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::binary_operation(lhs, rhs, op, output_type, stream, mr);
+  return detail::binary_operation(lhs, rhs, op, output_type, nan_semantics::DEFAULT, stream, mr);
+}
+
+std::unique_ptr<column> binary_operation(column_view const& lhs,
+                                         column_view const& rhs,
+                                         binary_operator op,
+                                         data_type output_type,
+                                         nan_semantics semantics,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::binary_operation(lhs, rhs, op, output_type, semantics, stream, mr);
 }
 
 std::unique_ptr<column> binary_operation(scalar const& lhs,

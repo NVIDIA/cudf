@@ -37,6 +37,7 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/bit>
 #include <cuda/std/limits>
 #include <cuda/stream>
@@ -47,6 +48,7 @@
 
 #include <algorithm>
 #include <bit>
+#include <cstddef>
 #include <limits>
 
 namespace nvtext {
@@ -955,7 +957,7 @@ std::unique_ptr<cudf::column> byte_pair_encoding(cudf::strings_column_view const
     output_sizes.begin(), output_sizes.end(), stream, mr);
 
   // build the output: the inclusive count of separators gives each byte's output position
-  rmm::device_uvector<char> chars(bytes, stream, mr.get_output_mr());
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
   auto const sep_char = separator.to_string(stream)[0];
   auto const d_counts = cuda::transform_iterator(
     chars_begin,
@@ -968,13 +970,13 @@ std::unique_ptr<cudf::column> byte_pair_encoding(cudf::strings_column_view const
   std::size_t temp_bytes = 0;
   CUDF_CUDA_TRY(cub::DeviceScan::InclusiveSum(
     nullptr, temp_bytes, d_counts, d_output, chars_size, stream.get()));
-  auto temp_storage = rmm::device_buffer(temp_bytes, stream, temp_mr);
+  auto temp_storage = cuda::device_buffer<std::byte>(stream, temp_mr, temp_bytes, cuda::no_init);
   CUDF_CUDA_TRY(cub::DeviceScan::InclusiveSum(
     temp_storage.data(), temp_bytes, d_counts, d_output, chars_size, stream.get()));
 
   return cudf::make_strings_column(input.size(),
                                    std::move(offsets),
-                                   chars.release(),
+                                   std::move(chars),
                                    input.null_count(),
                                    cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

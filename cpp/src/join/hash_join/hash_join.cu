@@ -21,6 +21,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cub/device/device_scan.cuh>
 #include <cuda/buffer>
 #include <cuda/std/cstdint>
 
@@ -36,14 +37,8 @@ namespace cudf::detail {
 
 bool is_trivial_join(table_view const& left, table_view const& right, join_kind join_type)
 {
-  if (left.is_empty() || right.is_empty()) { return true; }
   if ((join_kind::LEFT_JOIN == join_type) && (0 == left.num_rows())) { return true; }
   if ((join_kind::INNER_JOIN == join_type) && ((0 == left.num_rows()) || (0 == right.num_rows()))) {
-    return true;
-  }
-  if ((join_kind::LEFT_SEMI_JOIN == join_type) && (0 == right.num_rows())) { return true; }
-  if ((join_kind::LEFT_SEMI_JOIN == join_type || join_kind::LEFT_ANTI_JOIN == join_type) &&
-      (0 == left.num_rows())) {
     return true;
   }
   return false;
@@ -229,7 +224,7 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
 hash_join::inner_join(cudf::table_view const& left,
                       std::optional<std::size_t> output_size,
                       cuda::stream_ref stream,
-                      rmm::device_async_resource_ref mr) const
+                      cudf::memory_resources mr) const
 {
   return _impl->inner_join(left, output_size, stream, mr);
 }
@@ -239,7 +234,7 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
 hash_join::left_join(cudf::table_view const& left,
                      std::optional<std::size_t> output_size,
                      cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr) const
+                     cudf::memory_resources mr) const
 {
   return _impl->left_join(left, output_size, stream, mr);
 }
@@ -249,7 +244,7 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
 hash_join::full_join(cudf::table_view const& left,
                      std::optional<std::size_t> output_size,
                      cuda::stream_ref stream,
-                     rmm::device_async_resource_ref mr) const
+                     cudf::memory_resources mr) const
 {
   return _impl->full_join(left, output_size, stream, mr);
 }
@@ -266,27 +261,28 @@ std::size_t hash_join::left_join_size(cudf::table_view const& left, cuda::stream
 
 std::size_t hash_join::full_join_size(cudf::table_view const& left,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr) const
+                                      cudf::memory_resources mr) const
 {
   return _impl->full_join_size(left, stream, mr);
 }
 
-cudf::join_match_context hash_join::inner_join_match_context(
-  cudf::table_view const& left, cuda::stream_ref stream, rmm::device_async_resource_ref mr) const
+cudf::join_match_context hash_join::inner_join_match_context(cudf::table_view const& left,
+                                                             cuda::stream_ref stream,
+                                                             cudf::memory_resources mr) const
 {
   return _impl->inner_join_match_context(left, stream, mr);
 }
 
 cudf::join_match_context hash_join::left_join_match_context(cudf::table_view const& left,
                                                             cuda::stream_ref stream,
-                                                            rmm::device_async_resource_ref mr) const
+                                                            cudf::memory_resources mr) const
 {
   return _impl->left_join_match_context(left, stream, mr);
 }
 
 cudf::join_match_context hash_join::full_join_match_context(cudf::table_view const& left,
                                                             cuda::stream_ref stream,
-                                                            rmm::device_async_resource_ref mr) const
+                                                            cudf::memory_resources mr) const
 {
   return _impl->full_join_match_context(left, stream, mr);
 }
@@ -295,7 +291,7 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
           std::unique_ptr<rmm::device_uvector<size_type>>>
 hash_join::partitioned_inner_join(cudf::join_partition_context const& context,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr) const
+                                  cudf::memory_resources mr) const
 {
   CUDF_FUNC_RANGE();
   return _impl->partitioned_inner_join(context, stream, mr);
@@ -305,7 +301,7 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
           std::unique_ptr<rmm::device_uvector<size_type>>>
 hash_join::partitioned_left_join(cudf::join_partition_context const& context,
                                  cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr) const
+                                 cudf::memory_resources mr) const
 {
   CUDF_FUNC_RANGE();
   return _impl->partitioned_left_join(context, stream, mr);
@@ -315,7 +311,7 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
           std::unique_ptr<rmm::device_uvector<size_type>>>
 hash_join::partitioned_full_join(cudf::join_partition_context const& context,
                                  cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr) const
+                                 cudf::memory_resources mr) const
 {
   CUDF_FUNC_RANGE();
   return _impl->partitioned_full_join(context, stream, mr);

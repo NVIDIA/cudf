@@ -26,7 +26,7 @@
 #include <cooperative_groups/reduce.h>
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/algorithm>
+#include <cuda/std/algorithm.max.h>
 #include <cuda/std/limits>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -133,16 +133,14 @@ CUDF_KERNEL void substring_from_kernel(column_device_view const d_strings,
     auto first_byte = start_counts.second;
     if (start_counts.first < start) {
       auto const sub_str = string_view(d_str.data() + first_byte, d_str.size_bytes() - first_byte);
-      first_byte +=
-        cuda::std::get<0>(bytes_to_character_position(sub_str, start - start_counts.first));
+      first_byte += bytes_to_character_position(sub_str, start - start_counts.first).byte_offset;
     }
 
     stop           = min(stop, char_count);
     auto last_byte = stop_counts.second;
     if (stop_counts.first < stop) {
       auto const sub_str = string_view(d_str.data() + last_byte, d_str.size_bytes() - last_byte);
-      last_byte +=
-        cuda::std::get<0>(bytes_to_character_position(sub_str, stop - stop_counts.first));
+      last_byte += bytes_to_character_position(sub_str, stop - stop_counts.first).byte_offset;
     }
 
     d_output[str_idx] = (first_byte < last_byte)
@@ -241,7 +239,7 @@ std::unique_ptr<column> compute_substrings_from_fn(strings_column_view const& in
                                                    IndexIterator starts,
                                                    IndexIterator stops,
                                                    cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   cudf::memory_resources mr)
 {
   auto results = cuda::device_buffer<string_index_pair>(
     stream, cudf::get_current_device_resource_ref(), input.size(), cuda::no_init);
@@ -273,7 +271,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
                                       numeric_scalar<size_type> const& stop,
                                       numeric_scalar<size_type> const& step,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   if (input.size() == input.null_count()) {
     return std::make_unique<column>(input.parent(), stream, mr);
@@ -311,7 +309,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
 
   return make_strings_column(input.size(),
                              std::move(offsets),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
@@ -321,7 +319,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
                                       std::optional<size_type> stop,
                                       std::optional<size_type> step,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   if (input.size() == input.null_count()) {
     return std::make_unique<column>(input.parent(), stream, mr);
@@ -358,7 +356,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
 
   return make_strings_column(input.size(),
                              std::move(offsets),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
@@ -367,7 +365,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
                                       column_view const& starts_column,
                                       column_view const& stops_column,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   if (input.size() == input.null_count()) {
     return std::make_unique<column>(input.parent(), stream, mr);
@@ -394,7 +392,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
                                       numeric_scalar<size_type> const& stop,
                                       numeric_scalar<size_type> const& step,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::slice_strings(input, start, stop, step, stream, mr);
@@ -405,7 +403,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
                                       std::optional<size_type> stop,
                                       std::optional<size_type> step,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::slice_strings(input, start, stop, step, stream, mr);
@@ -415,7 +413,7 @@ std::unique_ptr<column> slice_strings(strings_column_view const& input,
                                       column_view const& starts_column,
                                       column_view const& stops_column,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::slice_strings(input, starts_column, stops_column, stream, mr);

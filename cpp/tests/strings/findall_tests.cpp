@@ -337,6 +337,13 @@ TEST_F(StringsFindallTests, EmptyMatch)
   prog     = cudf::strings::regex_program::create("(\\b)");
   results  = cudf::strings::findall(sv, *prog);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  // all-empty strings means the chars buffer has no allocation
+  auto empties = cudf::test::strings_column_wrapper({"", ""});
+  expected     = LCW({{""}, {""}});
+  prog         = cudf::strings::regex_program::create("a*");
+  results      = cudf::strings::findall(cudf::strings_column_view(empties), *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
 TEST_F(StringsFindallTests, Errors)

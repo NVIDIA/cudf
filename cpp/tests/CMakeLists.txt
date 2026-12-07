@@ -355,6 +355,7 @@ ConfigureTest(
   interop/from_arrow_host_test.cpp
   interop/from_arrow_stream_test.cpp
   interop/dlpack_test.cpp
+  interop/packed_arrow_host_test.cpp
   EXTRA_LIBS
   nanoarrow::nanoarrow
 )
@@ -537,6 +538,8 @@ ConfigureTest(TABLE_TEST table/table_tests.cpp table/table_view_tests.cu)
 # * row operator tests ----------------------------------------------------------------------------
 ConfigureTest(
   ROW_OPERATOR_TEST
+  row_operator/equal_scale_ordering_tests.cu
+  row_operator/equal_scale_type_validation_tests.cu
   row_operator/row_operator_tests.cu
   row_operator/nan_tests.cpp
   row_operator/self_comparison_utilities.cu

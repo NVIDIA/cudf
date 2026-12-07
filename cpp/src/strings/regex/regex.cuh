@@ -80,11 +80,6 @@ class alignas(16) reprog_device {
   }
 
   /**
-   * @brief Returns true if this is an empty program.
-   */
-  [[nodiscard]] __device__ inline bool is_empty() const;
-
-  /**
    * @brief Returns true if the instructions in this program can match an empty string
    */
   [[nodiscard]] CUDF_HOST_DEVICE bool is_empty_match_possible() const

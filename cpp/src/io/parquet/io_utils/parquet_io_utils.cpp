@@ -820,50 +820,6 @@ fetch_bloom_filters_to_device(
                                             mr.get_output_mr());
 }
 
-std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
-           std::vector<cudf::device_span<uint8_t const>>,
-           std::future<void>>
-fetch_byte_ranges_to_device_async(cudf::io::datasource& datasource,
-                                  std::span<cudf::io::text::byte_range_info const> byte_ranges,
-                                  cuda::stream_ref stream,
-                                  cudf::memory_resources mr)
-{
-  return fetch_byte_ranges_to_device_async(
-    datasource, byte_ranges, io_submission_policy::SERIALIZE, stream, mr);
-}
-
-std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
-           std::vector<std::vector<cudf::device_span<uint8_t const>>>,
-           std::future<void>>
-fetch_byte_ranges_to_device_async(
-  cudf::host_span<std::reference_wrapper<cudf::io::datasource> const> datasources,
-  cudf::host_span<std::vector<cudf::io::text::byte_range_info> const> byte_ranges_per_source,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
-{
-  return fetch_byte_ranges_to_device_async(
-    std::span{datasources.data(), datasources.size()},
-    std::span{byte_ranges_per_source.data(), byte_ranges_per_source.size()},
-    io_submission_policy::SERIALIZE,
-    stream,
-    mr);
-}
-
-std::pair<std::vector<cuda::device_buffer<uint8_t>>, std::vector<cudf::device_span<uint8_t const>>>
-fetch_bloom_filters_to_device(
-  cudf::io::datasource& datasource,
-  cudf::host_span<cudf::io::text::byte_range_info const> bloom_filter_byte_ranges,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
-{
-  return fetch_bloom_filters_to_device(
-    datasource,
-    std::span{bloom_filter_byte_ranges.data(), bloom_filter_byte_ranges.size()},
-    io_submission_policy::SERIALIZE,
-    stream,
-    mr);
-}
-
 std::pair<std::vector<cuda::device_buffer<uint8_t>>,
           std::vector<std::vector<cudf::device_span<uint8_t const>>>>
 fetch_bloom_filters_to_device(

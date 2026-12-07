@@ -237,7 +237,6 @@ files:
     includes:
       - build_base
       - build_python_common
-      - depends_on_numba_cuda_mlir
       - depends_on_pylibcudf
       - depends_on_libcudf
       - depends_on_librmm

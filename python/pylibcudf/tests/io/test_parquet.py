@@ -1419,6 +1419,39 @@ def test_read_parquet_timestamp_units(tmp_path, units, mismatched):
             plc.io.parquet.read_parquet(options)
 
 
+@pytest.mark.parametrize(
+    "policy",
+    [
+        plc.io.types.OverflowPolicy.WRAP,
+        plc.io.types.OverflowPolicy.SATURATE,
+        plc.io.types.OverflowPolicy.THROW,
+    ],
+)
+def test_read_parquet_timestamp_overflow_policy(tmp_path, policy):
+    # Upscaling ms to ns overflows int64 for this value
+    value = 2**62
+    path = tmp_path / "overflow.parquet"
+    write_table(pa.table({"t": pa.array([value], pa.timestamp("ms"))}), path)
+    options = (
+        plc.io.parquet.ParquetReaderOptions.builder(plc.io.SourceInfo([path]))
+        .timestamp_type(plc.DataType(plc.types.TypeId.TIMESTAMP_NANOSECONDS))
+        .timestamp_overflow_policy(policy)
+        .build()
+    )
+    assert options.get_timestamp_overflow_policy() == policy
+    if policy == plc.io.types.OverflowPolicy.THROW:
+        with pytest.raises(OverflowError):
+            plc.io.parquet.read_parquet(options)
+        return
+    result = plc.io.parquet.read_parquet(options).tbl.to_arrow()
+    expected = (
+        2**63 - 1
+        if policy == plc.io.types.OverflowPolicy.SATURATE
+        else (value * 10**6 + 2**63) % 2**64 - 2**63
+    )
+    assert result.column(0).cast(pa.int64()).to_pylist() == [expected]
+
+
 @pytest.mark.parametrize("mismatched", [False, True])
 def test_read_parquet_converted_type(tmp_path, mismatched):
     # UTC timestamps also get the deprecated converted type, naive ones do not

@@ -15,6 +15,7 @@ from pylibcudf.libcudf.io.parquet_schema cimport FileMetaData
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     dictionary_policy,
+    overflow_policy,
     partition_info,
     sink_info,
     source_info,
@@ -37,6 +38,7 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
             except +libcudf_exception_handler
         data_type get_timestamp_type() except +libcudf_exception_handler
         type_id get_decimal_width() noexcept
+        overflow_policy get_timestamp_overflow_policy() noexcept
         bool is_enabled_use_pandas_metadata() except +libcudf_exception_handler
         bool is_enabled_arrow_schema() except +libcudf_exception_handler
         bool is_enabled_allow_mismatched_pq_schemas() except +libcudf_exception_handler
@@ -73,6 +75,9 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         void enable_use_pandas_metadata(bool val) except +libcudf_exception_handler
         void set_timestamp_type(data_type type) except +libcudf_exception_handler
         void set_decimal_width(type_id width) except +libcudf_exception_handler
+        void set_timestamp_overflow_policy(
+            overflow_policy policy
+        ) noexcept
         void enable_case_sensitive_names(bool val) noexcept
         void enable_prepend_source_index_column(bool val) noexcept
         void enable_output_dict_columns(bool val) noexcept
@@ -122,6 +127,9 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         ) except +libcudf_exception_handler
         parquet_reader_options_builder& decimal_width(
             type_id width
+        ) except +libcudf_exception_handler
+        parquet_reader_options_builder& timestamp_overflow_policy(
+            overflow_policy policy
         ) except +libcudf_exception_handler
         parquet_reader_options_builder& filter(
             const expression & f

@@ -9,6 +9,7 @@ from pylibcudf.io.parquet_metadata import FileMetaData
 from pylibcudf.io.types import (
     CompressionType,
     DictionaryPolicy,
+    OverflowPolicy,
     PartitionInfo,
     SinkInfo,
     SourceInfo,
@@ -17,7 +18,7 @@ from pylibcudf.io.types import (
     TableWithMetadata,
 )
 from pylibcudf.table import Table
-from pylibcudf.types import TypeId
+from pylibcudf.types import DataType, TypeId
 from pylibcudf.utils import CudaStreamLike
 
 class ParquetReaderOptions:
@@ -38,6 +39,11 @@ class ParquetReaderOptions:
     def is_enabled_prepend_source_index_column(self) -> bool: ...
     def enable_output_dict_columns(self, val: bool) -> None: ...
     def is_enabled_output_dict_columns(self) -> bool: ...
+    def set_timestamp_type(self, type_: DataType) -> None: ...
+    def get_timestamp_overflow_policy(self) -> OverflowPolicy: ...
+    def set_timestamp_overflow_policy(
+        self, policy: OverflowPolicy
+    ) -> None: ...
     @staticmethod
     def builder(source: SourceInfo) -> ParquetReaderOptionsBuilder: ...
 
@@ -79,6 +85,12 @@ class ParquetReaderOptionsBuilder:
         self, val: bool
     ) -> ParquetReaderOptionsBuilder: ...
     def decimal_width(self, width: TypeId) -> ParquetReaderOptionsBuilder: ...
+    def timestamp_type(
+        self, type_: DataType
+    ) -> ParquetReaderOptionsBuilder: ...
+    def timestamp_overflow_policy(
+        self, policy: OverflowPolicy
+    ) -> ParquetReaderOptionsBuilder: ...
     def build(self) -> ParquetReaderOptions: ...
 
 class ChunkedParquetReader:

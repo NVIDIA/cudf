@@ -16,6 +16,7 @@ from pylibcudf.libcudf.io.types cimport (
     dictionary_policy,
     filepath_source,
     io_type,
+    overflow_policy,
     partition_info,
     quote_style,
     sink_info,

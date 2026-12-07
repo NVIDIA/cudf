@@ -1259,6 +1259,7 @@ static __device__ int decode_decimals(orc_bytestream_s* bs,
  * @param[in] row_groups Row group descriptors [rowgroup][column], empty if the row index is unused
  * @param[in] decode_nulls_by_rowgroup Whether the null decode grid is sized one block per row group
  * rather than one per (column, stripe)
+ * @param[out] error_status Sticky bitmask of errors during decode
  */
 // blockDim {block_size,1,1}
 template <int block_size>
@@ -1269,7 +1270,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
                                               size_type num_stripes,
                                               int64_t first_row,
                                               device_2dspan<row_group> row_groups,
-                                              bool decode_nulls_by_rowgroup)
+                                              bool decode_nulls_by_rowgroup,
+                                              kernel_error::pointer error_status)
 {
   __shared__ __align__(16) orcdec_state_s state_g;
   using warp_reduce  = cub::WarpReduce<uint32_t>;
@@ -1488,7 +1490,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
         uint32_t total_len;
         block_scan(temp_storage.scan_storage).InclusiveSum(len, end_pos, total_len);
         if (numvals == 0) {
-          // This is an error (ran out of data)
+          // The length stream ran out before the dictionary did
+          if (t == 0) { set_error(error_status); }
           numvals = min(s->top.dict.dict_len, blockDim.x);
         }
         if (t < numvals) {
@@ -1946,8 +1949,8 @@ CUDF_KERNEL void __launch_bounds__(block_size)
       // decode
       DecodeRowPositions<block_size>(s, first_row, t, temp_storage);
       if (!s->top.data.nrows && !s->u.rowdec.nz_count && !vals_skipped) {
-        // This is a bug (could happen with bitstream errors with a bad run that would produce more
-        // values than the number of remaining rows)
+        // No progress is possible, e.g. a bad run produced more values than the remaining rows
+        if (t == 0) { set_error(error_status); }
         return;
       }
 
@@ -1975,11 +1978,10 @@ CUDF_KERNEL void __launch_bounds__(block_size)
               break;
             case MAP:
             case LIST: {
-              // Since the offsets column in cudf is `size_type`,
-              // If the limit exceeds then value will be 0, which is Fail.
-              cudf_assert(
-                (s->vals.u64[t + vals_skipped] <= cuda::std::numeric_limits<size_type>::max()) and
-                "Number of elements is more than what size_type can handle");
+              // The offsets column is `size_type`, so a longer list cannot be represented
+              if (s->vals.u64[t + vals_skipped] > cuda::std::numeric_limits<size_type>::max()) {
+                set_error(error_status);
+              }
               list_child_elements                   = s->vals.u64[t + vals_skipped];
               static_cast<uint32_t*>(data_out)[row] = list_child_elements;
             } break;
@@ -2133,6 +2135,7 @@ CUDF_KERNEL void __launch_bounds__(block_size)
  * @param[in] first_row Crop all rows below first_row
  * @param[in] row_groups Row group descriptors [rowgroup][column], empty if the row index is unused
  * @param[in] level Nesting level being decoded
+ * @param[out] error_status Sticky bitmask of errors during decode
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  */
 void __host__ decode_nulls_and_string_dictionaries(column_desc* chunks,
@@ -2142,6 +2145,7 @@ void __host__ decode_nulls_and_string_dictionaries(column_desc* chunks,
                                                    int64_t first_row,
                                                    device_2dspan<row_group> row_groups,
                                                    size_t level,
+                                                   kernel_error::pointer error_status,
                                                    cuda::stream_ref stream)
 {
   // A row index lets the null decode use one block per row group rather than one per stripe. Its
@@ -2165,7 +2169,8 @@ void __host__ decode_nulls_and_string_dictionaries(column_desc* chunks,
                                                 num_stripes,
                                                 first_row,
                                                 row_groups,
-                                                decode_nulls_by_rowgroup);
+                                                decode_nulls_by_rowgroup,
+                                                error_status);
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 

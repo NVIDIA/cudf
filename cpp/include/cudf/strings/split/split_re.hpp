@@ -39,8 +39,9 @@ struct regex_program;
  * The `pattern` is used to identify the delimiters within a string
  * and splitting stops when either `maxsplit` or the end of the string is reached.
  *
- * An empty input string will produce a corresponding empty string in the
- * corresponding row of the first column.
+ * An empty input string will produce an empty string in the corresponding row
+ * of the first column, and also of the second column if the pattern matches
+ * an empty string.
  * A null row will produce corresponding null rows in the output table.
  *
  * The regex_program's regex_flags are ignored.
@@ -93,8 +94,9 @@ std::unique_ptr<table> split_re(
  * and splitting stops when either `maxsplit` or the beginning of the string
  * is reached.
  *
- * An empty input string will produce a corresponding empty string in the
- * corresponding row of the first column.
+ * An empty input string will produce an empty string in the corresponding row
+ * of the first column, and also of the second column if the pattern matches
+ * an empty string.
  * A null row will produce corresponding null rows in the output table.
  *
  * The regex_program's regex_flags are ignored.
@@ -146,7 +148,8 @@ std::unique_ptr<table> rsplit_re(
  * The `pattern` is used to identify the delimiters within a string
  * and splitting stops when either `maxsplit` or the end of the string is reached.
  *
- * An empty input string will produce a corresponding empty list item output row.
+ * An empty input string will produce an output row with one empty string,
+ * or two if the pattern matches an empty string.
  * A null row will produce a corresponding null output row.
  *
  * The regex_program's regex_flags are ignored.
@@ -204,7 +207,8 @@ std::unique_ptr<column> split_record_re(
  * and splitting stops when either `maxsplit` or the beginning of the string
  * is reached.
  *
- * An empty input string will produce a corresponding empty list item output row.
+ * An empty input string will produce an output row with one empty string,
+ * or two if the pattern matches an empty string.
  * A null row will produce a corresponding null output row.
  *
  * The regex_program's regex_flags are ignored.

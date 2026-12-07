@@ -13,14 +13,14 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <stdexcept>
+
 namespace cudf::detail {
 namespace {
 
 /// Converts rolling_aggregation to corresponding reduce/groupby_aggregation.
 template <typename Base>
 struct aggregation_converter {
-  nan_semantics semantics;  ///< NaN ordering of a MIN/MAX aggregation
-
   template <aggregation::Kind k>
   std::unique_ptr<Base> operator()() const
   {
@@ -37,9 +37,9 @@ struct aggregation_converter {
     } else if constexpr (k == aggregation::Kind::SUM) {
       return cudf::make_sum_aggregation<Base>();
     } else if constexpr (k == aggregation::Kind::MIN) {
-      return cudf::make_min_aggregation<Base>(semantics);
+      return cudf::make_min_aggregation<Base>();
     } else if constexpr (k == aggregation::Kind::MAX) {
-      return cudf::make_max_aggregation<Base>(semantics);
+      return cudf::make_max_aggregation<Base>();
     } else {
       CUDF_FAIL("Unsupported aggregation kind for optimized unbounded windows.");
     }
@@ -49,8 +49,7 @@ struct aggregation_converter {
 template <typename Base>
 std::unique_ptr<Base> convert_to(cudf::rolling_aggregation const& aggr)
 {
-  return cudf::detail::aggregation_dispatcher(
-    aggr.kind, aggregation_converter<Base>{cudf::detail::get_nan_semantics(aggr)});
+  return cudf::detail::aggregation_dispatcher(aggr.kind, aggregation_converter<Base>{});
 }
 
 /// Compute unbounded rolling window via groupby-aggregation.
@@ -149,6 +148,9 @@ std::unique_ptr<column> optimized_unbounded_window(table_view const& group_keys,
                                                    cuda::stream_ref stream,
                                                    cudf::memory_resources mr)
 {
+  CUDF_EXPECTS(cudf::detail::get_nan_semantics(aggr) != nan_semantics::TOTALLY_ORDERED,
+               "Rolling windows do not yet support nan_semantics::TOTALLY_ORDERED.",
+               std::invalid_argument);
   return group_keys.num_columns() > 0
            ? aggregation_based_rolling_window(group_keys, input, aggr, stream, mr)
            : reduction_based_rolling_window(input, aggr, stream, mr);

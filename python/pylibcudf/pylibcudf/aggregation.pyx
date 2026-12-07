@@ -59,7 +59,6 @@ from pylibcudf.libcudf.aggregation cimport (
 from pylibcudf.libcudf.types cimport (
     interpolation,
     nan_equality,
-    nan_semantics,
     null_equality,
     null_order,
     null_policy,
@@ -250,45 +249,30 @@ cpdef Aggregation product():
     return Aggregation.from_libcudf(move(make_product_aggregation[aggregation]()))
 
 
-cpdef Aggregation min(nan_semantics semantics = nan_semantics.DEFAULT):
+cpdef Aggregation min():
     """Create a min aggregation.
 
     For details, see :cpp:func:`make_min_aggregation`.
-
-    Parameters
-    ----------
-    semantics : NanSemantics, default NanSemantics.DEFAULT
-        How floating-point NaN values are ordered. With ``UNORDERED`` (the
-        default), a NaN input makes the result NaN. With ``TOTALLY_ORDERED``,
-        NaN is greater than every other value, so the result is NaN only when
-        every input is NaN.
 
     Returns
     -------
     Aggregation
         The min aggregation.
     """
-    return Aggregation.from_libcudf(move(make_min_aggregation[aggregation](semantics)))
+    return Aggregation.from_libcudf(move(make_min_aggregation[aggregation]()))
 
 
-cpdef Aggregation max(nan_semantics semantics = nan_semantics.DEFAULT):
+cpdef Aggregation max():
     """Create a max aggregation.
 
     For details, see :cpp:func:`make_max_aggregation`.
-
-    Parameters
-    ----------
-    semantics : NanSemantics, default NanSemantics.DEFAULT
-        How floating-point NaN values are ordered. A NaN input makes the
-        result NaN with both ``UNORDERED`` (the default) and
-        ``TOTALLY_ORDERED``.
 
     Returns
     -------
     Aggregation
         The max aggregation.
     """
-    return Aggregation.from_libcudf(move(make_max_aggregation[aggregation](semantics)))
+    return Aggregation.from_libcudf(move(make_max_aggregation[aggregation]()))
 
 
 cpdef Aggregation ewma(float center_of_mass, ewm_history history):
@@ -462,49 +446,30 @@ cpdef Aggregation quantile(
     )
 
 
-cpdef Aggregation argmax(nan_semantics semantics = nan_semantics.DEFAULT):
+cpdef Aggregation argmax():
     """Create an argmax aggregation.
 
     For details, see :cpp:func:`make_argmax_aggregation`.
-
-    Parameters
-    ----------
-    semantics : NanSemantics, default NanSemantics.DEFAULT
-        How floating-point NaN values are ordered. The index of the first NaN
-        is returned with both ``UNORDERED`` (the default) and
-        ``TOTALLY_ORDERED``.
 
     Returns
     -------
     Aggregation
         The argmax aggregation.
     """
-    return Aggregation.from_libcudf(
-        move(make_argmax_aggregation[aggregation](semantics))
-    )
+    return Aggregation.from_libcudf(move(make_argmax_aggregation[aggregation]()))
 
 
-cpdef Aggregation argmin(nan_semantics semantics = nan_semantics.DEFAULT):
+cpdef Aggregation argmin():
     """Create an argmin aggregation.
 
     For details, see :cpp:func:`make_argmin_aggregation`.
-
-    Parameters
-    ----------
-    semantics : NanSemantics, default NanSemantics.DEFAULT
-        How floating-point NaN values are ordered. With ``UNORDERED`` (the
-        default), the index of the first NaN is returned. With
-        ``TOTALLY_ORDERED``, NaN is greater than every other value, so a NaN
-        index is returned only when every input is NaN.
 
     Returns
     -------
     Aggregation
         The argmin aggregation.
     """
-    return Aggregation.from_libcudf(
-        move(make_argmin_aggregation[aggregation](semantics))
-    )
+    return Aggregation.from_libcudf(move(make_argmin_aggregation[aggregation]()))
 
 
 cpdef Aggregation nunique(null_policy null_handling = null_policy.EXCLUDE):

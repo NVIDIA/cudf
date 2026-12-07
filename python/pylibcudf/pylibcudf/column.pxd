@@ -84,7 +84,7 @@ cdef class Column:
         object stream=*,
     )
 
-    cpdef list to_pylist(self)
+    cpdef list to_pylist(self, object stream=*, DeviceMemoryResource mr=*)
     cpdef Scalar to_scalar(self, object stream=*, DeviceMemoryResource mr=*)
     cpdef DataType type(self)
     cpdef Column child(self, size_type index)

@@ -18,6 +18,7 @@ import pylibcudf as plc
 from cudf_polars.containers import Column
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.expressions.literal import Literal
+from cudf_polars.dsl.expressions.unary import Cast
 
 pl_expr = polars._expr_nodes
 
@@ -100,6 +101,52 @@ class BinOp(Expr):
                 f"for types {left.dtype.id().name} and {right.dtype.id().name} "
                 f"with output type {self.dtype.id().name}"
             )
+
+    _STRICT_ORDERING: ClassVar[
+        dict[plc.binaryop.BinaryOperator, plc.binaryop.BinaryOperator]
+    ] = {
+        plc.binaryop.BinaryOperator.LESS: plc.binaryop.BinaryOperator.LESS,
+        plc.binaryop.BinaryOperator.LESS_EQUAL: plc.binaryop.BinaryOperator.LESS,
+        plc.binaryop.BinaryOperator.GREATER: plc.binaryop.BinaryOperator.GREATER,
+        plc.binaryop.BinaryOperator.GREATER_EQUAL: plc.binaryop.BinaryOperator.GREATER,
+    }
+
+    @classmethod
+    def from_polars(
+        cls,
+        dtype: DataType,
+        op: plc.binaryop.BinaryOperator,
+        left: Expr,
+        right: Expr,
+    ) -> BinOp:
+        """Translate a binary operation, aligning risky decimal ordering operands."""
+        strict_op = cls._STRICT_ORDERING.get(op)
+        if strict_op is None or not _decimal_rescale_may_overflow(left, right):
+            return cls(dtype, op, left, right)
+
+        # libcudf stores scales as negative exponents. Downscaling truncates
+        # toward zero, so the discarded digits only matter when the coarser
+        # values tie. Rescaling the truncated value back still fits.
+        reverse = left.dtype.plc_type.scale() < right.dtype.plc_type.scale()
+        coarse, fine = (right, left) if reverse else (left, right)
+        truncated = Cast(coarse.dtype, True, fine)  # noqa: FBT003
+        restored = Cast(fine.dtype, True, truncated)  # noqa: FBT003
+
+        def compare(op: plc.binaryop.BinaryOperator, a: Expr, b: Expr) -> BinOp:
+            return cls(dtype, op, b, a) if reverse else cls(dtype, op, a, b)
+
+        ops = plc.binaryop.BinaryOperator
+        return cls(
+            dtype,
+            ops.NULL_LOGICAL_OR,
+            compare(strict_op, coarse, truncated),
+            cls(
+                dtype,
+                ops.NULL_LOGICAL_AND,
+                compare(ops.EQUAL, coarse, truncated),
+                compare(op, restored, fine),
+            ),
+        )
 
     _COMPARISONS: ClassVar[frozenset[plc.binaryop.BinaryOperator]] = frozenset(
         {

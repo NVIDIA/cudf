@@ -116,7 +116,7 @@ def test_evaluated_chunk_owns_shared_output_columns(
         children=[SimpleNamespace(schema={"x": output_dtype, "y": dtype})]
     )
     if chain_length == 1:
-        result = utils._evaluate_chunk_sync(chunk, ir, None, br)
+        result = utils._evaluate_chunk_chain_sync(chunk, (ir,), None, br)
     else:
         irs = (ir,) + (subsequent_ir,) * (chain_length - 1)
         ir_context = IRExecutionContext(py_executor=engine.py_executor)

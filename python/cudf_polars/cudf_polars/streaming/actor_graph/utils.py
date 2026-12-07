@@ -669,43 +669,6 @@ def _evaluate_chunk_chain_sync(
     )
 
 
-def _evaluate_chunk_sync(
-    chunk: TableChunk,
-    ir: IR,
-    ir_context: IRExecutionContext,
-    br: BufferResource,
-    *,
-    ordering_metadata: OrderingMetadata | None = None,
-) -> TableChunk:
-    """
-    Apply an IR node's do_evaluate to a table chunk (synchronous).
-
-    This is an internal helper. Use `evaluate_chunk` for the async version
-    with memory reservation.
-
-    Parameters
-    ----------
-    chunk
-        The input table chunk (must be available).
-    ir
-        The IR node to evaluate.
-    ir_context
-        The IR execution context.
-    br
-        The buffer resource for lifetime tracking.
-    ordering_metadata
-        Optional precomputed ordering metadata to synthesize local DataFrame
-        metadata from.
-
-    Returns
-    -------
-    The resulting table chunk after evaluation.
-    """
-    return _evaluate_chunk_chain_sync(
-        chunk, (ir,), ir_context, br, ordering_metadata=ordering_metadata
-    )
-
-
 def _is_unchanged_select(ir: IR) -> bool:
     """Recognize a select that forwards every input column in the same order."""
     if type(ir) is not Select:

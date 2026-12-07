@@ -12,24 +12,12 @@
 #include <cudf/detail/row_operator/hashing.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 
+#include <cuco/pair.cuh>
 #include <cuda/stream>
 
 #include <memory>
 
 namespace cudf::detail {
-template <typename Hasher>
-struct pair_fn {
-  CUDF_HOST_DEVICE pair_fn(Hasher hash) : _hash{std::move(hash)} {}
-
-  __device__ cuco::pair<hash_value_type, size_type> operator()(size_type i) const noexcept
-  {
-    return cuco::pair{_hash(i), i};
-  }
-
- private:
-  Hasher _hash;
-};
-
 /**
  * @brief Device functor to determine if a row is valid.
  */

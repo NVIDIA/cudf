@@ -385,7 +385,7 @@ cdef class Table:
         cdef table_view c_self = self.view()
         mr = _get_memory_resource(mr)
         with nogil:
-            c_result = make_unique[table](c_self, _stream.view(), mr.get_mr())
+            c_result = make_unique[table](c_self, _stream.view(), to_device_resource_ref(mr.get_mr()))
         return Table.from_libcudf(move(c_result), _stream, mr)
 
     def _to_schema(self, metadata=None):

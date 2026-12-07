@@ -21,6 +21,7 @@
 #include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
+#include <cub/device/device_scan.cuh>
 #include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/std/cstdint>
@@ -37,14 +38,8 @@ namespace cudf::detail {
 
 bool is_trivial_join(table_view const& left, table_view const& right, join_kind join_type)
 {
-  if (left.is_empty() || right.is_empty()) { return true; }
   if ((join_kind::LEFT_JOIN == join_type) && (0 == left.num_rows())) { return true; }
   if ((join_kind::INNER_JOIN == join_type) && ((0 == left.num_rows()) || (0 == right.num_rows()))) {
-    return true;
-  }
-  if ((join_kind::LEFT_SEMI_JOIN == join_type) && (0 == right.num_rows())) { return true; }
-  if ((join_kind::LEFT_SEMI_JOIN == join_type || join_kind::LEFT_ANTI_JOIN == join_type) &&
-      (0 == left.num_rows())) {
     return true;
   }
   return false;

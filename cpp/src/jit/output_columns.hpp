@@ -12,8 +12,6 @@
 #include <cudf/strings/string_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/buffer>
 #include <cuda/stream>
 
@@ -120,7 +118,7 @@ struct mutable_strings_column {
   std::unique_ptr<column> _col = nullptr;
 
   [[nodiscard]] static auto make(size_type size,
-                                 rmm::device_buffer chars,
+                                 cuda::device_buffer<char> chars,
                                  std::unique_ptr<column> offsets,
                                  cuda::device_buffer<cudf::bitmask_type> null_mask,
                                  size_type null_count)

@@ -49,6 +49,20 @@ namespace detail::row::lexicographic {
 
 using optional_dremel_view = cuda::std::optional<detail::dremel_device_view const>;
 
+// Self comparisons share column scales, but custom comparators may inspect decimal metadata.
+template <typename PhysicalElementComparator>
+auto self_physical_element_comparator(PhysicalElementComparator comparator)
+{
+  if constexpr (cuda::std::is_same_v<PhysicalElementComparator, physical_element_comparator<>>) {
+    return physical_element_comparator<true>{};
+  } else if constexpr (cuda::std::is_same_v<PhysicalElementComparator,
+                                            sorting_physical_element_comparator<>>) {
+    return sorting_physical_element_comparator<true>{};
+  } else {
+    return comparator;
+  }
+}
+
 // The has_nested_columns template parameter of the device_row_comparator is
 // necessary to help the compiler optimize our code. Without it, the list and
 // struct view specializations are present in the code paths used for primitive
@@ -98,7 +112,7 @@ using optional_dremel_view = cuda::std::optional<detail::dremel_device_view cons
  */
 template <bool has_nested_columns,
           typename Nullate,
-          typename PhysicalElementComparator = sorting_physical_element_comparator>
+          typename PhysicalElementComparator = sorting_physical_element_comparator<>>
 class device_row_comparator {
  public:
   friend class self_comparator;
@@ -744,8 +758,11 @@ struct preprocessed_table {
   template <typename PhysicalElementComparator>
   void check_physical_element_comparator()
   {
+    // Equal scales do not affect the built-in ordering of preprocessed integer ranks.
     if constexpr (!cuda::std::is_same_v<PhysicalElementComparator,
-                                        sorting_physical_element_comparator>) {
+                                        sorting_physical_element_comparator<>> &&
+                  !cuda::std::is_same_v<PhysicalElementComparator,
+                                        sorting_physical_element_comparator<true>>) {
       CUDF_EXPECTS(!_has_ranked_children,
                    "The input table has nested type children and they were transformed using a "
                    "different type of physical element comparator.");
@@ -846,13 +863,14 @@ class self_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_t->check_physical_element_comparator<PhysicalElementComparator>();
+    auto element_comparator = self_physical_element_comparator(comparator);
 
     return less_comparator{
-      device_row_comparator<has_nested_columns, Nullate, PhysicalElementComparator>{
+      device_row_comparator<has_nested_columns, Nullate, decltype(element_comparator)>{
         nullate,
         *d_t,
         *d_t,
@@ -861,19 +879,20 @@ class self_comparator {
         d_t->depths(),
         d_t->column_order(),
         d_t->null_precedence(),
-        comparator}};
+        element_comparator}};
   }
 
   /// @copydoc less()
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less_equivalent(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_t->check_physical_element_comparator<PhysicalElementComparator>();
+    auto element_comparator = self_physical_element_comparator(comparator);
 
     return less_equivalent_comparator{
-      device_row_comparator<has_nested_columns, Nullate, PhysicalElementComparator>{
+      device_row_comparator<has_nested_columns, Nullate, decltype(element_comparator)>{
         nullate,
         *d_t,
         *d_t,
@@ -882,7 +901,7 @@ class self_comparator {
         d_t->depths(),
         d_t->column_order(),
         d_t->null_precedence(),
-        comparator}};
+        element_comparator}};
   }
 
  private:
@@ -1019,7 +1038,7 @@ class two_table_comparator {
    */
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_left_table->check_physical_element_comparator<PhysicalElementComparator>();
@@ -1041,7 +1060,7 @@ class two_table_comparator {
   /// @copydoc less()
   template <bool has_nested_columns,
             typename Nullate,
-            typename PhysicalElementComparator = sorting_physical_element_comparator>
+            typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less_equivalent(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_left_table->check_physical_element_comparator<PhysicalElementComparator>();

@@ -26,6 +26,7 @@
 
 #include <cuda/buffer>
 #include <cuda/std/concepts>
+#include <cuda/std/utility>
 
 #include <algorithm>
 #include <array>
@@ -36,6 +37,7 @@
 #include <span>
 #include <string_view>
 #include <type_traits>
+#include <utility>
 
 namespace cudf::io::parquet::detail {
 
@@ -74,14 +76,12 @@ class stats_caster_base {
   static inline T decode_fixed_width_decimal(uint8_t const* stats_val, size_t stats_size)
   {
     // Decimal statistics with physical BYTE_ARRAY or FIXED_LEN_BYTE_ARRAY are stored as
-    // signed two's-complement values using big-endian byte order. The physical width may be
-    // smaller than the selected cudf storage width, so sign extend while decoding
+    // signed two's-complement values using big-endian byte order. Sign extend if the physical
+    // width is smaller than the cudf storage width, or keep the low bytes to narrow.
 
     CUDF_EXPECTS(cudf::is_signed<T>(),
                  "FLBA/BYTE_ARRAY decimals must have signed representation types");
     CUDF_EXPECTS(stats_size > 0, "Parquet reader encountered an empty decimal statistics vector");
-    CUDF_EXPECTS(stats_size <= sizeof(T),
-                 "Parquet reader encountered a statistics vector larger than the type's size");
 
     return decode_big_endian_decimal<T>(stats_val, static_cast<int32_t>(stats_size));
   }
@@ -135,6 +135,29 @@ class stats_caster_base {
     } else {
       return false;
     }
+  }
+
+  /**
+   * @brief Computes the parameters to convert the statistics values of a column to `T`
+   *
+   * @param schema Schema element of the column in a source
+   * @return Pair of the timestamp scale and whether values may be truncated to `T`, e.g. decimals
+   * read with a narrower `decimal_width`
+   */
+  template <typename T>
+  [[nodiscard]] static inline cuda::std::pair<int32_t, bool> compute_conversion_info(
+    SchemaElement const& schema)
+  {
+    auto const ts_scale = [&] {
+      if constexpr (cudf::is_timestamp<T>()) {
+        return calc_timestamp_scale(schema.logical_type, static_cast<int32_t>(T::period::den));
+      }
+      return 0;
+    }();
+    auto const is_narrowing_column =
+      cuda::std::signed_integral<T> and
+      is_column_wider_than(schema.type, schema.type_length, sizeof(T));
+    return {ts_scale, is_narrowing_column};
   }
 
   template <typename ToType, typename FromType>
@@ -270,8 +293,152 @@ class stats_caster_base {
     {
     }
 
+    /**
+     * @brief Sets the min and max statistics
+     *
+     * Values truncated to `T` (e.g. decimals read with a narrower `decimal_width`) lose their
+     * order, so if the column can truncate, both are nulled unless both are present and fit in `T`
+     *
+     * @param min Min statistics column
+     * @param max Max statistics column
+     * @param index Row of the column chunk or page in this column
+     * @param min_value Optional binary min value
+     * @param max_value Optional binary max value
+     * @param is_narrowing_column Whether values may be truncated to `T`
+     * @param type Parquet physical type
+     * @param ts_scale Timestamp scale
+     */
+    static inline void set_min_max(host_column& min,
+                                   host_column& max,
+                                   size_type index,
+                                   std::optional<std::span<uint8_t const>> min_value,
+                                   std::optional<std::span<uint8_t const>> max_value,
+                                   bool is_narrowing_column,
+                                   Type const type,
+                                   int32_t ts_scale = 0)
+    {
+      // Truncated values lose their order, so use the stats only if both bounds are present and fit
+      auto const value_fits_in_type = [&](auto const& value) {
+        if constexpr (cuda::std::signed_integral<T>) {
+          return value.has_value() and
+                 cuda::std::in_range<T>(convert<__int128_t>(value->data(), value->size(), type));
+        }
+        return true;
+      };
+
+      auto const are_stats_usable = not is_narrowing_column or (value_fits_in_type(min_value) and
+                                                                value_fits_in_type(max_value));
+      if (are_stats_usable) {
+        min.set_index(index, min_value, type, ts_scale);
+        max.set_index(index, max_value, type, ts_scale);
+      } else {
+        min.set_index(index, std::nullopt, type);
+        max.set_index(index, std::nullopt, type);
+      }
+    }
+
+    /**
+     * @brief Sets a boolean value, or null if it is std::nullopt
+     *
+     * @param index Row of the column chunk or page in this column
+     * @param value Optional value to set
+     */
+    void inline set_value(size_type index, std::optional<bool> value)
+      requires std::same_as<T, bool>
+    {
+      if (value.has_value()) {
+        val[index] = value.value();
+      } else {
+        set_index(index, std::nullopt, {});
+      }
+    }
+
+    /**
+     * @brief Sets whether all values are null: true if all are, false if none are, and null if
+     * only some are or `null_count` is absent
+     *
+     * @param index Row of the column chunk or page in this column
+     * @param null_count Optional number of nulls
+     * @param num_values Number of values
+     */
+    void inline set_all_null(size_type index, std::optional<int64_t> null_count, int64_t num_values)
+      requires std::same_as<T, bool>
+    {
+      if (not null_count.has_value()) {
+        set_value(index, std::nullopt);
+      } else if (null_count == 0) {
+        val[index] = false;
+      } else if (null_count < num_values) {
+        set_value(index, std::nullopt);
+      } else if (null_count == num_values) {
+        val[index] = true;
+      } else {
+        CUDF_FAIL("Invalid null count");
+      }
+    }
+
+    static inline std::tuple<cuda::device_buffer<char>,
+                             cuda::device_buffer<size_type>,
+                             cuda::device_buffer<size_type>>
+    make_strings_children(cudf::host_span<cudf::string_view const> host_strings,
+                          cudf::host_span<char const> host_chars,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr)
+    {
+      auto offsets =
+        cudf::detail::make_empty_host_vector<cudf::size_type>(host_strings.size() + 1, stream);
+      auto sizes =
+        cudf::detail::make_empty_host_vector<cudf::size_type>(host_strings.size(), stream);
+      offsets.push_back(0);
+      for (auto const& str : host_strings) {
+        offsets.push_back(offsets.back() + str.size_bytes());
+        sizes.push_back(str.size_bytes());
+      }
+      auto d_chars = cudf::detail::make_device_buffer_async(host_chars, stream, mr.get_output_mr());
+      auto d_offsets = cudf::detail::make_device_buffer_async(offsets, stream, mr.get_output_mr());
+      auto d_sizes   = cudf::detail::make_device_buffer_async(sizes, stream, mr);
+      stream.sync();  // ensures the vectors are not destroyed before the copy is completed
+      return {std::move(d_chars), std::move(d_offsets), std::move(d_sizes)};
+    }
+
+    [[nodiscard]] std::unique_ptr<column> inline to_device(cudf::data_type dtype,
+                                                           cuda::stream_ref stream,
+                                                           cudf::memory_resources mr) const
+    {
+      if constexpr (std::is_same_v<T, string_view>) {
+        auto [d_chars, d_offsets, _] = make_strings_children(val, chars, stream, mr);
+        auto null_mask_buffer =
+          cudf::create_null_mask(val.size(), cudf::mask_state::UNINITIALIZED, stream, mr);
+        CUDF_CUDA_TRY(cudf::detail::memcpy_async(null_mask_buffer.data(),
+                                                 null_mask.data(),
+                                                 null_mask_buffer.size() * sizeof(bitmask_type),
+                                                 stream));
+        stream.sync();
+        return cudf::make_strings_column(
+          val.size(),
+          std::make_unique<column>(
+            std::move(d_offsets),
+            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
+            0),
+          std::move(d_chars),
+          null_count,
+          std::move(null_mask_buffer));
+      }
+      auto data = cudf::detail::make_device_buffer_async(val, stream, mr.get_output_mr());
+      auto null_mask_buffer =
+        cudf::create_null_mask(val.size(), cudf::mask_state::UNINITIALIZED, stream, mr);
+      CUDF_CUDA_TRY(cudf::detail::memcpy_async(null_mask_buffer.data(),
+                                               null_mask.data(),
+                                               null_mask_buffer.size() * sizeof(bitmask_type),
+                                               stream));
+      stream.sync();
+      return std::make_unique<column>(
+        dtype, val.size(), std::move(data), std::move(null_mask_buffer), null_count);
+    }
+
+   private:
     void inline set_index(size_type index,
-                          std::optional<std::vector<uint8_t>> const& binary_value,
+                          std::optional<std::span<uint8_t const>> binary_value,
                           Type const type,
                           int32_t ts_scale = 0)
     {
@@ -312,82 +479,6 @@ class stats_caster_base {
           }
         }
       }
-    }
-
-    /**
-     * @brief Sets a boolean value, or null if it is std::nullopt
-     *
-     * @param index Row of the column chunk or page in this column
-     * @param value Optional value to set
-     */
-    void inline set_value(size_type index, std::optional<bool> value)
-      requires std::same_as<T, bool>
-    {
-      if (value.has_value()) {
-        val[index] = value.value();
-      } else {
-        set_index(index, std::nullopt, {});
-      }
-    }
-
-    static inline std::tuple<rmm::device_uvector<char>,
-                             rmm::device_uvector<size_type>,
-                             cuda::device_buffer<size_type>>
-    make_strings_children(cudf::host_span<cudf::string_view const> host_strings,
-                          cudf::host_span<char const> host_chars,
-                          cuda::stream_ref stream,
-                          cudf::memory_resources mr)
-    {
-      auto offsets =
-        cudf::detail::make_empty_host_vector<cudf::size_type>(host_strings.size() + 1, stream);
-      auto sizes =
-        cudf::detail::make_empty_host_vector<cudf::size_type>(host_strings.size(), stream);
-      offsets.push_back(0);
-      for (auto const& str : host_strings) {
-        offsets.push_back(offsets.back() + str.size_bytes());
-        sizes.push_back(str.size_bytes());
-      }
-      auto d_chars =
-        cudf::detail::make_device_uvector_async(host_chars, stream, mr.get_output_mr());
-      auto d_offsets = cudf::detail::make_device_uvector_async(offsets, stream, mr.get_output_mr());
-      auto d_sizes   = cudf::detail::make_device_buffer_async(sizes, stream, mr);
-      stream.sync();  // ensures the vectors are not destroyed before the copy is completed
-      return {std::move(d_chars), std::move(d_offsets), std::move(d_sizes)};
-    }
-
-    [[nodiscard]] std::unique_ptr<column> inline to_device(cudf::data_type dtype,
-                                                           cuda::stream_ref stream,
-                                                           cudf::memory_resources mr) const
-    {
-      if constexpr (std::is_same_v<T, string_view>) {
-        auto [d_chars, d_offsets, _] = make_strings_children(val, chars, stream, mr);
-        auto null_mask_buffer =
-          cudf::create_null_mask(val.size(), cudf::mask_state::UNINITIALIZED, stream, mr);
-        CUDF_CUDA_TRY(cudf::detail::memcpy_async(null_mask_buffer.data(),
-                                                 null_mask.data(),
-                                                 null_mask_buffer.size() * sizeof(bitmask_type),
-                                                 stream));
-        stream.sync();
-        return cudf::make_strings_column(
-          val.size(),
-          std::make_unique<column>(
-            std::move(d_offsets),
-            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
-            0),
-          d_chars.release(),
-          null_count,
-          std::move(null_mask_buffer));
-      }
-      auto data = cudf::detail::make_device_uvector_async(val, stream, mr.get_output_mr());
-      auto null_mask_buffer =
-        cudf::create_null_mask(val.size(), cudf::mask_state::UNINITIALIZED, stream, mr);
-      CUDF_CUDA_TRY(cudf::detail::memcpy_async(null_mask_buffer.data(),
-                                               null_mask.data(),
-                                               null_mask_buffer.size() * sizeof(bitmask_type),
-                                               stream));
-      stream.sync();
-      return std::make_unique<column>(
-        dtype, val.size(), data.release(), std::move(null_mask_buffer), null_count);
     }
   };
 };

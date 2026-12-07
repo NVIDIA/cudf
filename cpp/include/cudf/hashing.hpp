@@ -6,6 +6,7 @@
 
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -62,6 +63,18 @@ std::unique_ptr<column> murmurhash3_x86_32(
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
+ * @copydoc murmurhash3_x86_32(table_view const&, uint32_t, cuda::stream_ref,
+ * cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> murmurhash3_x86_32(
+  table_view const& input,
+  uint32_t seed,
+  use_jit jit,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
  * @brief Computes the Apache Spark-compatible MurmurHash3 32-bit hash of each row
  *
  * This function follows Apache Spark value hashing and row traversal semantics. Each non-null value
@@ -100,6 +113,18 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
+ * @copydoc spark_murmurhash3_x86_32(table_view const&, uint32_t, cuda::stream_ref,
+ * cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> spark_murmurhash3_x86_32(
+  table_view const& input,
+  uint32_t seed,
+  use_jit jit,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
  * @brief Computes the MurmurHash3 64-bit hash value of each row in the given table
  *
  * This function takes a 64-bit seed value and returns hash values using the
@@ -115,6 +140,18 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(
 std::unique_ptr<table> murmurhash3_x64_128(
   table_view const& input,
   uint64_t seed             = DEFAULT_HASH_SEED,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @copydoc murmurhash3_x64_128(table_view const&, uint64_t, cuda::stream_ref,
+ * cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<table> murmurhash3_x64_128(
+  table_view const& input,
+  uint64_t seed,
+  use_jit jit,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
@@ -217,6 +254,17 @@ std::unique_ptr<column> xxhash_32(
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
+ * @copydoc xxhash_32(table_view const&, uint32_t, cuda::stream_ref, cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> xxhash_32(
+  table_view const& input,
+  uint32_t seed,
+  use_jit jit,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
  * @brief Computes the XXHash_64 hash value of each row in the given table
  *
  * This function takes a 64-bit seed value and returns a column of type UINT64.
@@ -231,6 +279,17 @@ std::unique_ptr<column> xxhash_32(
 std::unique_ptr<column> xxhash_64(
   table_view const& input,
   uint64_t seed             = DEFAULT_HASH_SEED,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @copydoc xxhash_64(table_view const&, uint64_t, cuda::stream_ref, cudf::memory_resources)
+ * @param jit Whether to use JIT execution
+ */
+std::unique_ptr<column> xxhash_64(
+  table_view const& input,
+  uint64_t seed,
+  use_jit jit,
   cuda::stream_ref stream   = cudf::get_default_stream(),
   cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 

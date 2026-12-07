@@ -665,8 +665,7 @@ class direct_groupby {
    *
    * @param num_groups Number of groups. Group IDs passed to `aggregate()` are in
    *        `[0, num_groups)`.
-   * @param requests The aggregations to perform. `column_index` refers to the `values` table
-   *        passed to `aggregate()`.
+   * @param requests The aggregations to perform and which columns to aggregate
    * @param mr Device memory resource used to allocate the aggregate state. Temporary
    *        allocations made by `aggregate()` use the temporary resource passed to that call.
    *
@@ -683,7 +682,7 @@ class direct_groupby {
    * @brief Aggregate a batch of values into the groups given by `group_ids`.
    *
    * Row `i` of `values` is aggregated into group `group_ids[i]`. A row with a negative group
-   * ID is skipped, so miss values such as `cudf::JoinNoMatch` can be passed through. The
+   * ID is skipped, so sentinel values such as `cudf::JoinNoMatch` can be passed through. The
    * behavior is undefined if any group ID is not less than `num_groups`, or if the value
    * columns of a batch do not have the types of the first non-empty batch.
    *
@@ -722,9 +721,9 @@ class direct_groupby {
   /**
    * @brief Finalize the accumulated aggregates into final results.
    *
-   * Every result column has `num_groups` rows, and row `g` is the result of group ID `g`. No
-   * key columns are returned. A group that received no rows is 0 for COUNT_VALID, COUNT_ALL
-   * and M2, and null for every other aggregation.
+   * Every result column has `num_groups` rows, and row `g` is the result of group ID `g`. A group
+   * that received no rows is 0 for COUNT_VALID, COUNT_ALL and M2, and null for every other
+   * aggregation.
    *
    * The results include every `aggregate()` call that returned before this call. This does
    * not modify the internal state; `aggregate()` may be called again afterward. This function

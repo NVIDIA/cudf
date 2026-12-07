@@ -583,8 +583,7 @@ std::pair<bool, std::future<void>> reader_impl::read_column_chunks()
 {
   auto const& row_groups_info = _pass_itm_data->row_groups;
 
-  auto& raw_page_data = _pass_itm_data->raw_page_data;
-  auto& chunks        = _pass_itm_data->chunks;
+  auto& chunks = _pass_itm_data->chunks;
 
   // Descriptors for all the chunks that make up the selected columns
   auto const num_input_columns = _input_columns.size();
@@ -629,16 +628,16 @@ std::pair<bool, std::future<void>> reader_impl::read_column_chunks()
   }
 
   // Read compressed chunk data to device memory
-  return {total_decompressed_size > 0,
-          read_column_chunks_async(_sources,
-                                   raw_page_data,
-                                   chunks,
-                                   0,
-                                   chunks.size(),
-                                   column_chunk_offsets,
-                                   chunk_source_map,
-                                   _stream,
-                                   _mr.get_temporary_mr())};
+  auto [buffers, read_task]     = read_column_chunks_async(_sources,
+                                                       chunks,
+                                                       0,
+                                                       chunks.size(),
+                                                       column_chunk_offsets,
+                                                       chunk_source_map,
+                                                       _stream,
+                                                       _mr.get_temporary_mr());
+  _pass_itm_data->raw_page_data = std::move(buffers);
+  return {total_decompressed_size > 0, std::move(read_task)};
 }
 
 void reader_impl::read_compressed_data()

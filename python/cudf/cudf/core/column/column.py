@@ -72,7 +72,6 @@ from cudf.core.dtypes import (
 )
 from cudf.core.mixins import BinaryOperand, Reducible
 from cudf.errors import MixedTypeError
-from cudf.options import _allow_pandas_fallback
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -1958,6 +1957,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         self,
         fill_value: ScalarLike | ColumnLike,
         method: plc.replace.ReplacePolicy | None = None,
+        *,
+        allow_pandas_fallback: bool = False,
     ) -> Self:
         """
         Fill null values with ``value``. Supports .fillna, .bfill, .ffill.
@@ -1970,7 +1971,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             if (
                 fill_value is pd.NA
                 and self.dtype == np.dtype("object")
-                and _allow_pandas_fallback()
+                and allow_pandas_fallback
             ):
                 raise MixedTypeError(
                     "Object strings cannot represent an explicit pd.NA fill"

@@ -1073,6 +1073,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
         inplace: bool = False,
         limit: int | None = None,
         limit_area: Literal["inside", "outside", None] = None,
+        allow_pandas_fallback: bool = False,
     ) -> Self | None:
         """Fill null values with ``value`` or specified ``method``.
 
@@ -1191,7 +1192,13 @@ class Frame(BinaryOperand, Scannable, Serializable):
             )
 
         filled_columns = [
-            col.fillna(value[name], method) if name in value else col.copy()
+            col.fillna(
+                value[name],
+                method,
+                allow_pandas_fallback=allow_pandas_fallback,
+            )
+            if name in value
+            else col.copy()
             for name, col in self._column_labels_and_values
         ]
 

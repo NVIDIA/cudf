@@ -13,10 +13,11 @@
 
 #include <vector>
 
-using physical_comparator_t = cudf::detail::row::lexicographic::physical_element_comparator;
-using sorting_comparator_t  = cudf::detail::row::lexicographic::sorting_physical_element_comparator;
-using physical_equality_t   = cudf::detail::row::equality::physical_equality_comparator;
-using nan_equality_t        = cudf::detail::row::equality::nan_equal_physical_equality_comparator;
+using physical_comparator_t = cudf::detail::row::lexicographic::physical_element_comparator<>;
+using sorting_comparator_t =
+  cudf::detail::row::lexicographic::sorting_physical_element_comparator<>;
+using physical_equality_t = cudf::detail::row::equality::physical_equality_comparator<>;
+using nan_equality_t      = cudf::detail::row::equality::nan_equal_physical_equality_comparator<>;
 
 template <typename PhysicalElementComparator>
 std::unique_ptr<cudf::column> self_comparison(cudf::table_view input,

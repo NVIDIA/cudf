@@ -636,3 +636,52 @@ and delivery live in scripts that run from a terminal.
 
 The release-sync pagination issue and existing Project status automation
 remain separate follow-up changes; this prototype does not alter them.
+
+## Incremental board refresh from a persistent host
+
+Reuse the same private output directory across runs:
+
+```sh
+python3 ci/repo_queue/scheduled.py --scope all-open-prs --mode refresh \
+  --reuse-evidence --output-dir /tmp/cudf-queue/incremental
+```
+
+The first run collects all evidence. Later runs always fetch the open PR
+inventory, revisit tracked sources absent from that inventory for closeout,
+and recalculate review age for every PR. Ready PRs with matching inventory and
+recent, complete evidence may skip the detailed API calls. The next run after
+evidence reaches 24 hours fetches it again, so base-branch changes and CI
+updates that do not alter the inventory can take up to 24 hours to appear.
+Known or undetermined merge conflicts are always checked fresh. The private
+checkpoint is replaced only after a successful run.
+
+Use `--mode preview` for read-only runs. Evidence reuse is unavailable in DM
+mode. This is an option for a persistent host; the hosted Actions schedule
+uses a fresh temporary directory and still collects full evidence. Do not
+upload the local checkpoint to a public workflow cache.
+
+### Schedule on a persistent host
+
+Once the board backlog is caught up, run the incremental entry point on a
+host with an authenticated GitHub CLI and Project write access. Use an
+absolute path to a dedicated checkout of merged `main` and a persistent,
+owner-only state directory. The legacy Actions schedule sends DMs and should
+remain disabled while this board-only schedule is in use.
+
+Test the exact command once in the intended scheduler environment, then
+install it in the owner's crontab. For example, with the paths replaced:
+
+```cron
+PATH=/path/to/gh/bin:/usr/bin:/bin
+GH_CONFIG_DIR=/path/to/authorized/gh/config
+17 */6 * * * /bin/bash /path/to/cudf/ci/repo_queue/refresh_board.sh /path/to/private/state
+```
+
+The entry point skips an overlapping run using the same state directory,
+disables interactive GitHub prompts, and removes the Slack bot token from
+the environment. It always runs in board-only mode. Check `progress.json`,
+`result.json`, and `diagnostics.log` in the private directory when
+troubleshooting. The checkpoint survives a restart on the same host.
+Remove the cron entry to pause, or update the dedicated checkout to install
+a newer merged revision. Avoid running a second scheduler against the same
+Project from a different host or directory.

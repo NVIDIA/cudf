@@ -12,7 +12,27 @@ enable_testing()
 
 include(rapids-test)
 rapids_test_init()
-rapids_cmake_install_lib_dir(lib_dir)
+
+add_library(cudf_test_helpers utilities/testing_main.cpp)
+set_target_properties(
+  cudf_test_helpers PROPERTIES INSTALL_RPATH "\$ORIGIN" POSITION_INDEPENDENT_CODE ON
+)
+target_link_libraries(
+  cudf_test_helpers
+  PUBLIC cudf::cudftestutil
+  PRIVATE cudf::cudftestutil_impl
+)
+cudf_link_test_frameworks(cudf_test_helpers ${BUILD_SHARED_LIBS} GTest::gmock GTest::gtest)
+target_compile_definitions(cudf_test_helpers PUBLIC CUDF_USE_PRIVATE_TEST_STARTUP)
+
+if(BUILD_SHARED_LIBS)
+  install(
+    TARGETS cudf_test_helpers
+    LIBRARY DESTINATION ${lib_dir}
+            COMPONENT testing
+            EXCLUDE_FROM_ALL
+  )
+endif()
 
 # ##################################################################################################
 # **Note about test memory usage:**
@@ -81,7 +101,7 @@ function(ConfigureTest CMAKE_TEST_NAME)
   )
 
   target_link_libraries(
-    ${CMAKE_TEST_NAME} PRIVATE cudf::cudftestutil_objects nvtx3::nvtx3-cpp
+    ${CMAKE_TEST_NAME} PRIVATE cudf_test_helpers nvtx3::nvtx3-cpp
                                $<TARGET_NAME_IF_EXISTS:conda_env> "${_CUDF_TEST_EXTRA_LIBS}"
   )
   rapids_cuda_set_runtime(${CMAKE_TEST_NAME} USE_STATIC ON)
@@ -335,6 +355,7 @@ ConfigureTest(
   interop/from_arrow_host_test.cpp
   interop/from_arrow_stream_test.cpp
   interop/dlpack_test.cpp
+  interop/packed_arrow_host_test.cpp
   EXTRA_LIBS
   nanoarrow::nanoarrow
 )
@@ -727,6 +748,13 @@ ConfigureTest(
 # -------------------------------------------------------------------------------------
 rtcx_add_embed(cudf_test_fragments)
 
+if(BUILD_DOCS_TESTS)
+  add_fragment(
+    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
+    docs/fragments/asymmetric_squared_loss_udf.cu
+  )
+endif()
+
 add_fragment(
   cudf_test_fragments FRAGMENT bankers_rounding SOURCE transform/fragments/bankers_rounding.cu
 )
@@ -749,6 +777,15 @@ add_fragment(
   cudf_test_fragments FRAGMENT ast_udf_callees SOURCE transform/fragments/ast_udf_callees.cu
 )
 
+add_fragment(
+  cudf_test_fragments FRAGMENT join_overflow_filter SOURCE join/fragments/join_overflow_filter.cu
+)
+
+add_fragment(
+  cudf_test_fragments FRAGMENT join_null_aware_filter SOURCE
+  join/fragments/join_null_aware_filter.cu
+)
+
 rtcx_embed(
   cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
 )
@@ -766,6 +803,17 @@ foreach(test AST_TEST JOIN_TEST MIXED_JOIN_TEST)
   add_dependencies(${test} cudf_test_fragments)
   target_include_directories(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
 endforeach()
+
+# ##################################################################################################
+# * documentation tests ---------------------------------------------------------------------------
+if(BUILD_DOCS_TESTS)
+  ConfigureTest(
+    DOCS_TEST docs/kernel_authoring_test.cu ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
+    EXTRA_LIBS rtcx::rtcx
+  )
+  add_dependencies(DOCS_TEST cudf_test_fragments)
+  target_include_directories(DOCS_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+endif()
 
 # ##################################################################################################
 # * lists tests ----------------------------------------------------------------------------------

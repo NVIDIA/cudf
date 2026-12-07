@@ -722,10 +722,20 @@ def test_strptime_regex_characters_in_format(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_strptime_leap_second(engine: pl.GPUEngine):
-    # polars reads a second of 60 as the first second of the next minute.
-    df = pl.LazyFrame({"a": ["2024-01-01 23:59:60", "2024-06-30 12:00:00"]})
-    q = df.select(pl.col("a").str.to_datetime("%Y-%m-%d %H:%M:%S", cache=False))
+@pytest.mark.parametrize(
+    "values, format",
+    [
+        (["2024-01-01 23:59:60", "2024-06-30 12:00:00"], "%Y-%m-%d %H:%M:%S"),
+        (["2024-01-01 23:59:60", "2024-01-01 12:00:00"], None),
+        (["2024-01-01 23:59:60.5", "2024-01-01 12:00:00.5"], None),
+    ],
+    ids=["explicit_format", "infer_leap_second_first", "infer_leap_fraction_first"],
+)
+def test_strptime_leap_second(engine: pl.GPUEngine, values, format):
+    # polars reads a second of 60 as the first second of the next minute,
+    # also when that value has to set the format.
+    df = pl.LazyFrame({"a": values})
+    q = df.select(pl.col("a").str.to_datetime(format, cache=False))
     assert_gpu_result_equal(q, engine=engine)
 
 

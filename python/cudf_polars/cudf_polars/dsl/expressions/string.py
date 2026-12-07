@@ -1685,6 +1685,16 @@ def _infer_datetime_format(val: str, *, date_only: bool) -> str | None:
             # regexes above allow up to 9. Drop the extra digits for this
             # check only.
             check_val = re.sub(r"(\.\d{6})\d+", r"\1", val)
+            # Python's datetime rejects a leap second, but polars and
+            # libcudf accept a second of 60. Read it as 59 for this check
+            # only, so a leap-second value can set the format. The seconds
+            # follow the hour and minute, and end the value or precede a
+            # fraction, a time zone, or a closing quote.
+            check_val = re.sub(
+                r"(\d{1,2}:\d{1,2}:)60(?=$|[\.+Z'\"]|-)",
+                r"\g<1>59",
+                check_val,
+            )
             for fmt in _INFER_FORMATS[pattern_name]:
                 if date_only and "%H" in fmt:
                     # polars guesses only formats without a time, such as

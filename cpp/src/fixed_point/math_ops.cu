@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "jit/error.hpp"
+
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
@@ -12,7 +14,6 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/operators/decimal_division.cuh>
 #include <cudf/detail/transform.hpp>
-#include <cudf/errc.hpp>
 #include <cudf/fixed_point/math_ops.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/concepts.hpp>
@@ -32,7 +33,6 @@
 #include <algorithm>
 #include <cstdint>
 #include <memory>
-#include <string>
 #include <type_traits>
 
 namespace cudf {
@@ -58,8 +58,8 @@ using compute_rep_t =
  * @brief Functor that divides `lhs[i]` by `rhs[i]` and writes the quotient to `output[i]`.
  *
  * The quotient is `lhs * 10^exponent / rhs`, rounded using `method`. A row is null, and its
- * output value is 0, if either operand is null or the division fails. The largest error code of
- * the failing rows is written to `max_error`.
+ * output value is 0, if either operand is null or the division fails. The first failing row and
+ * its error code are written to `status`.
  *
  * @tparam OutRep The representation type of the output
  * @tparam RhsRep The representation type of the divisor
@@ -80,7 +80,7 @@ struct divide_decimal_fn {
   decimal_intermediate intermediate;
   OutRep* output;
   bool* output_valid;
-  int32_t* max_error;
+  packed_evaluation_status* status;
 
   __device__ void operator()(size_type i) const
   {
@@ -99,8 +99,8 @@ struct divide_decimal_fn {
     output[i]           = quotient.value_or(OutRep{0});
     output_valid[i]     = quotient.has_value();
     if (!quotient.has_value()) {
-      cuda::atomic_ref ref(*max_error);
-      ref.fetch_max(static_cast<int32_t>(quotient.error()), cuda::std::memory_order_relaxed);
+      cuda::atomic_ref ref(*status);
+      ref.fetch_min(evaluation_status::make(quotient.error(), i), cuda::std::memory_order_relaxed);
     }
   }
 };
@@ -133,8 +133,8 @@ std::unique_ptr<column> divide_decimal_impl(LhsIterator lhs,
   auto result =
     make_fixed_width_column(output_type, size, mask_state::UNALLOCATED, stream, mr.get_output_mr());
   auto valid = cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), size, cuda::no_init);
-  cudf::detail::device_scalar<int32_t> max_error{
-    static_cast<int32_t>(errc::SUCCESS), stream, mr.get_temporary_mr()};
+  cudf::detail::device_scalar<packed_evaluation_status> status{
+    evaluation_status::success, stream, mr.get_temporary_mr()};
 
   using Fn = divide_decimal_fn<OutRep, typename RhsT::rep, CompRep, LhsIterator, RhsIterator>;
   thrust::for_each_n(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
@@ -147,14 +147,10 @@ std::unique_ptr<column> divide_decimal_impl(LhsIterator lhs,
                         intermediate,
                         result->mutable_view().begin<OutRep>(),
                         valid.data(),
-                        max_error.data()});
+                        status.data()});
 
   if (policy == error_policy::PROPAGATE) {
-    auto const error = static_cast<errc>(max_error.value(stream));
-    if (error != errc::SUCCESS) {
-      throw evaluation_error(
-        error, std::string{"Decimal division failed with error `"} + to_string(error) + "`");
-    }
+    handle_evaluation_status(status.value(stream), {}, "Decimal division");
   }
 
   auto [null_mask, null_count] = cudf::detail::bools_to_mask(

@@ -265,13 +265,16 @@ TYPED_TEST(FixedPointDivideDecimalTest, DivideByZeroIsNull)
     error_of([&] { return cudf::divide_decimal(lhs, rhs, decimal_type<T>(scale), propagate); }),
     cudf::errc::DIVISION_BY_ZERO);
 
-  // An overflowing row and a zero divisor report the larger error code
+  // An overflowing row followed by a zero divisor reports the first failing row
   auto const overflow = fp_wrapper<T>{{max_digits<T>() + 1, typename T::rep{1}}, scale};
   auto const divisors = fp_wrapper<T>{{1, 0}, scale};
-  EXPECT_EQ(error_of([&] {
-              return cudf::divide_decimal(overflow, divisors, decimal_type<T>(scale), propagate);
-            }),
-            cudf::errc::DIVISION_BY_ZERO);
+  try {
+    std::ignore = cudf::divide_decimal(overflow, divisors, decimal_type<T>(scale), propagate);
+    FAIL() << "expected cudf::evaluation_error";
+  } catch (cudf::evaluation_error const& e) {
+    EXPECT_EQ(e.error_code(), cudf::errc::ARITHMETIC_OVERFLOW);
+    EXPECT_EQ(e.row_index(), 0);
+  }
 }
 
 TYPED_TEST(FixedPointDivideDecimalTest, PrecisionLimit)

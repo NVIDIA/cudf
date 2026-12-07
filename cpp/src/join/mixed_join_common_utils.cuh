@@ -25,26 +25,23 @@ using row_equality = cudf::detail::row::equality::strong_index_comparator_adapte
  *
  * This class provides the common interface and attributes needed for equality
  * comparators that combine row equality checks with conditional expression evaluation.
- * It stores the expression evaluator, thread-local storage, table swap flag, and
- * the row equality comparator used for non-conditional equality checks.
+ * It stores the expression evaluator, thread-local storage, and the row equality
+ * comparator used for non-conditional equality checks.
  */
 template <bool has_nulls>
 struct expression_equality {
   __device__ expression_equality(
     cudf::ast::detail::expression_evaluator<has_nulls> const& evaluator,
     cudf::ast::detail::IntermediateDataType<has_nulls>* thread_intermediate_storage,
-    bool const swap_tables,
     row_equality const& equality_probe)
     : evaluator{evaluator},
       thread_intermediate_storage{thread_intermediate_storage},
-      swap_tables{swap_tables},
       equality_probe{equality_probe}
   {
   }
 
   cudf::ast::detail::IntermediateDataType<has_nulls>* thread_intermediate_storage;
   cudf::ast::detail::expression_evaluator<has_nulls> const& evaluator;
-  bool const swap_tables;
   row_equality const& equality_probe;
 };
 

@@ -102,8 +102,6 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
   auto& left                  = left_equality;
   auto& right                 = right_equality;
   auto const temp_mr          = cudf::get_current_device_resource_ref();
-  auto left_view              = table_device_view::create(left, stream, temp_mr);
-  auto right_view             = table_device_view::create(right, stream, temp_mr);
   auto left_conditional_view  = table_device_view::create(left_conditional, stream, temp_mr);
   auto right_conditional_view = table_device_view::create(right_conditional, stream, temp_mr);
 
@@ -187,8 +185,6 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
   launch_mixed_join_semi(has_nulls,
                          *left_conditional_view,
                          *right_conditional_view,
-                         *left_view,
-                         *right_view,
                          equality_left,
                          row_set_ref,
                          cudf::device_span<bool>(left_table_keep_mask),

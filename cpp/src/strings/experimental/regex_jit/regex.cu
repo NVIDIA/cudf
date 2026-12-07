@@ -1847,7 +1847,8 @@ std::unique_ptr<column> execute_column(strings_column_view const& original,
   if (spec.op == operation::CONTAINS || spec.op == operation::MATCHES) {
     return detail::fixed_result(original, spec, data_type{type_id::BOOL8}, stream, mr);
   }
-  if (spec.op == operation::COUNT || spec.op == operation::FIND || spec.op == operation::FIND_BYTES) {
+  if (spec.op == operation::COUNT || spec.op == operation::FIND ||
+      spec.op == operation::FIND_BYTES) {
     return detail::fixed_result(original, spec, data_type{type_id::INT32}, stream, mr);
   }
 

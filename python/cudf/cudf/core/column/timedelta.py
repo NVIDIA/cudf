@@ -284,7 +284,6 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 dtype,
                 "%H:%M:%S",
                 has_fraction=self.time_unit != "s",
-                has_nanos=self.time_unit == "ns",
             )
             return days.concatenate(
                 [clock], " days ", None
@@ -306,7 +305,6 @@ class TimeDeltaColumn(TemporalBaseColumn):
             dtype,
             "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
             has_fraction=has_fraction,
-            has_nanos=has_nanos,
         )
 
     def _as_string_pandas_compat(
@@ -315,7 +313,6 @@ class TimeDeltaColumn(TemporalBaseColumn):
         fmt: str,
         *,
         has_fraction: bool,
-        has_nanos: bool,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
         with self.access(mode="read", scope="internal"):
@@ -335,23 +332,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
 
         if has_fraction:
-            if has_nanos:
+            if self.time_unit == "ns":
                 # Rows that are exact microseconds: strip the
                 # trailing "000" → 6 digits.
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
                     plc_result,
                     plc.strings.regex_program.RegexProgram.create(
                         r"(\.\d{6})000$",
-                        plc.strings.regex_flags.RegexFlags.DEFAULT,
-                    ),
-                    r"\1",
-                )
-            elif self.time_unit == "ns":
-                # No actual nanos but stored as ns: trim 9 → 6.
-                plc_result = plc.strings.replace_re.replace_with_backrefs(
-                    plc_result,
-                    plc.strings.regex_program.RegexProgram.create(
-                        r"(\.\d{6})\d{3}$",
                         plc.strings.regex_flags.RegexFlags.DEFAULT,
                     ),
                     r"\1",

@@ -799,6 +799,7 @@ add_library(
   src/interop/from_arrow_host.cu
   src/interop/from_arrow_host_strings.cu
   src/interop/from_arrow_stream.cu
+  src/interop/packed_arrow_host.cpp
   src/interop/to_arrow_schema.cpp
   src/io/avro/avro.cpp
   src/io/avro/avro_gpu.cu
@@ -1483,6 +1484,8 @@ rapids_cuda_set_runtime(cudf USE_STATIC ON)
 
 add_library(cudf::cudf ALIAS cudf)
 
+rapids_cmake_install_lib_dir(lib_dir)
+
 # ##################################################################################################
 # * tests and benchmarks --------------------------------------------------------------------------
 # ##################################################################################################
@@ -1573,16 +1576,26 @@ if(CUDF_BUILD_TESTUTIL)
   target_link_libraries(cudftestutil_impl INTERFACE cudf::cudftestutil)
   target_compile_features(cudftestutil_impl INTERFACE cxx_std_20)
 
-  # Base library for linking to cudf::cudftestutil, Note that targets should not directly link to
-  # cudf::cudftestutil_impl and should instead link to an OBJECT library that contains the compiled
-  # test utilities first
-  add_library(cudftestutil_objects OBJECT)
-  target_link_libraries(
-    cudftestutil_objects
-    PUBLIC cudf::cudftestutil GTest::gmock GTest::gtest
-    PRIVATE cudf::cudftestutil_impl
-  )
-  add_library(cudf::cudftestutil_objects ALIAS cudftestutil_objects)
+  # Share a single framework runtime between a shared helper and its executables.
+  function(cudf_link_test_frameworks target build_shared)
+    if(build_shared)
+      foreach(framework IN LISTS ARGN)
+        get_target_property(framework_type ${framework} TYPE)
+        if(NOT framework_type STREQUAL "STATIC_LIBRARY")
+          message(
+            FATAL_ERROR
+              "${target} requires ${framework} to be a static library (got ${framework_type})"
+          )
+        endif()
+        target_link_libraries(${target} PRIVATE "$<LINK_LIBRARY:WHOLE_ARCHIVE,${framework}>")
+      endforeach()
+      target_link_libraries(${target} PUBLIC "$<COMPILE_ONLY:${ARGN}>")
+      # Catch missing framework symbols when linking the helper, before running its executables.
+      target_link_options(${target} PRIVATE "LINKER:-z,defs")
+    else()
+      target_link_libraries(${target} PUBLIC ${ARGN})
+    endif()
+  endfunction()
 
   install(FILES tests/io/metadata_utilities.cpp DESTINATION src/cudftestutil/io)
   install(
@@ -1666,7 +1679,6 @@ endif()
 
 # ##################################################################################################
 # * install targets -------------------------------------------------------------------------------
-rapids_cmake_install_lib_dir(lib_dir)
 include(CPack)
 include(GNUInstallDirs)
 

@@ -62,7 +62,7 @@ from cudf.core.mixins import NoNewAttributesMixin
 from cudf.core.resample import SeriesResampler
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.core.udf.mlir_backend.scalar_function import SeriesApplyKernel
-from cudf.options import _pandas_fallback_method
+from cudf.options import _pandas_fallback_method, _take_pandas_fallback
 from cudf.utils import docutils
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
@@ -1932,6 +1932,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         3    c
         dtype: str
         """
+        allow_pandas_fallback = _take_pandas_fallback()
         if isinstance(value, (pd.Series, Mapping)):
             value = Series(value)
         if isinstance(value, cudf.Series):
@@ -1939,7 +1940,11 @@ class Series(SingleColumnFrame, IndexedFrame):
                 value = value.reindex(self.index)
             value = {self.name: value._column}
         return super()._fillna(
-            value=value, axis=axis, inplace=inplace, limit=limit
+            value=value,
+            axis=axis,
+            inplace=inplace,
+            limit=limit,
+            allow_pandas_fallback=allow_pandas_fallback,
         )
 
     def between(

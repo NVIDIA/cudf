@@ -5,11 +5,13 @@ from __future__ import annotations
 
 import re
 import warnings
+from functools import cache
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 from packaging.version import Version
 
 import pylibcudf as plc
@@ -76,6 +78,28 @@ def _massage_string_arg(
         expected = ", ".join(allowed_types[:-1]) + ", or " + allowed_types[-1]
 
     raise ValueError(f"Expected {expected} for {name} but got {type(value)}")
+
+
+@cache
+def _arrow_digit_pattern() -> str:
+    # Use the installed Arrow table so its Unicode version controls semantics.
+    codepoints = np.r_[0x80:0xD800, 0xE000:0x110000]
+    digits = codepoints[
+        pc.utf8_is_digit(
+            pa.array([chr(point) for point in codepoints])
+        ).to_numpy(zero_copy_only=False)
+    ]
+    ranges = np.split(digits, np.flatnonzero(np.diff(digits) != 1) + 1)
+    return (
+        r"\A[0-9"
+        + "".join(
+            chr(group[0])
+            if len(group) == 1
+            else f"{chr(group[0])}-{chr(group[-1])}"
+            for group in ranges
+        )
+        + r"]+\Z"
+    )
 
 
 class StringMethods(BaseAccessor):
@@ -246,6 +270,7 @@ class StringMethods(BaseAccessor):
 
     ip_to_int = ip2int
 
+    @_pandas_fallback_method
     def __getitem__(self, key):
         if isinstance(key, slice):
             return self.slice(start=key.start, stop=key.stop, step=key.step)
@@ -1806,8 +1831,8 @@ class StringMethods(BaseAccessor):
             and self._pandas_arrow_strings()
             and self._column.contains_re(r"[^\x00-\x7f]", 0).any()
         ):
-            raise NotImplementedError(
-                "Arrow Unicode digit classification requires pandas"
+            return self._return_boolean(
+                self._column.contains_re(_arrow_digit_pattern(), 0)
             )
         return self._return_boolean(
             self._column.all_characters_of_type(
@@ -3868,14 +3893,16 @@ class StringMethods(BaseAccessor):
                 "unsupported value for `flags` parameter"
             )
         self._check_pandas_end_anchor(pat)
-        if _allow_pandas_fallback() and self._column.dtype == np.dtype(
-            "object"
-        ):
-            raise NotImplementedError(
-                "Pandas object string counts require pandas"
-            )
         pat = self._remove_named_capture_groups(pat)
-        return self._return_integer(self._column.count_re(pat, flags))
+        result: ColumnBase = self._column.count_re(pat, flags)
+        if (
+            self._column.dtype == np.dtype("object")
+            and _allow_pandas_fallback()
+        ):
+            result = result.astype(
+                np.dtype("float64" if result.has_nulls() else "int64")
+            )
+        return self._return_integer(result)
 
     def _findall(
         self,

@@ -110,6 +110,10 @@ std::unique_ptr<column> findall(strings_column_view const& input,
 {
   auto const groups = prog.groups_count();
   CUDF_EXPECTS(groups <= 1, "findall does not support more than 1 capture group");
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    auto const jit = regex_device_builder::jit_program(prog, regex_jit::operation::FINDALL);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
 
   if (input.is_empty()) {
     return cudf::lists::detail::make_empty_lists_column(input.parent().type());
@@ -199,6 +203,13 @@ std::unique_ptr<column> find_re_impl(strings_column_view const& input,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
 {
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    constexpr auto operation =
+      as_bytes ? regex_jit::operation::FIND_BYTES : regex_jit::operation::FIND;
+    auto const jit = regex_device_builder::jit_program(prog, operation);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
+
   auto results = make_numeric_column(data_type{type_to_id<size_type>()},
                                      input.size(),
                                      cudf::detail::copy_bitmask(input.parent(), stream, mr),

@@ -1,6 +1,6 @@
-# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2022-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
-from libc.stdint cimport int32_t
+from libc.stdint cimport int8_t, int32_t
 from pylibcudf.exception_handler cimport libcudf_exception_handler
 
 
@@ -13,3 +13,15 @@ cdef extern from "cudf/strings/regex/flags.hpp" namespace "cudf::strings" nogil:
         IGNORECASE "cudf::strings::regex_flags::IGNORECASE"
         MULTILINE "cudf::strings::regex_flags::MULTILINE"
         DOTALL "cudf::strings::regex_flags::DOTALL"
+
+    cdef enum class capture_groups(int):
+        EXTRACT
+        NON_CAPTURE
+
+
+cdef extern from "cudf/strings/regex/regex_program.hpp" \
+        namespace "cudf::strings" nogil:
+
+    cpdef enum class regex_backend(int8_t):
+        INTERPRETER
+        EXPERIMENTAL_JIT

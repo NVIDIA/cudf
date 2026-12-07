@@ -85,8 +85,9 @@ std::pair<std::string, std::vector<backref_type>> parse_backrefs(std::string_vie
     // remove the back-ref pattern to continue parsing
     str = str.substr(position + static_cast<size_type>(m.length(0)));
   }
-  if (!str.empty())  // add the remainder
-    rtn += str;      // of the string
+  if (!str.empty()) {  // add the remainder of the string
+    rtn += str;
+  }
   return {rtn, backrefs};
 }
 
@@ -99,10 +100,17 @@ std::unique_ptr<column> replace_with_backrefs(strings_column_view const& input,
                                               cuda::stream_ref stream,
                                               cudf::memory_resources mr)
 {
-  if (input.is_empty()) return make_empty_column(type_id::STRING);
+  if (input.is_empty()) { return make_empty_column(type_id::STRING); }
 
   CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
   CUDF_EXPECTS(!replacement.empty(), "Parameter replacement must not be empty");
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    regex_jit::execution_options options;
+    options.replacement = std::string(replacement);
+    auto const jit =
+      regex_device_builder::jit_program(prog, regex_jit::operation::REPLACE_WITH_BACKREFS, options);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
 
   // create device object from regex_program
   auto d_prog = regex_device_builder::create_prog_device(prog, stream);

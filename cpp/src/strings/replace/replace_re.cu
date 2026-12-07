@@ -100,6 +100,14 @@ std::unique_ptr<column> replace_re(strings_column_view const& input,
   if (input.is_empty()) { return make_empty_column(type_id::STRING); }
 
   CUDF_EXPECTS(replacement.is_valid(stream), "Parameter replacement must be valid");
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    regex_jit::execution_options options;
+    options.replacement       = replacement.to_string(stream);
+    options.max_replace_count = max_replace_count;
+    auto const jit =
+      regex_device_builder::jit_program(prog, regex_jit::operation::REPLACE, options);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
 
   auto const maxrepl = max_replace_count.value_or(-1);
 

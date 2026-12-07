@@ -94,6 +94,12 @@ std::unique_ptr<column> extract_all_record(strings_column_view const& input,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)
 {
+  if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    auto const jit =
+      regex_device_builder::jit_program(prog, regex_jit::operation::EXTRACT_ALL_RECORD);
+    return regex_jit::execute_column(input, *jit, stream, mr);
+  }
+
   auto const strings_count = input.size();
   auto const d_strings     = column_device_view::create(input.parent(), stream);
 

@@ -14,7 +14,10 @@
 
 #include <cuda/stream>
 
+#include <strings/experimental/regex_jit/execution.hpp>
+
 #include <memory>
+#include <optional>
 
 namespace cudf {
 namespace strings {
@@ -22,20 +25,33 @@ namespace strings {
 /**
  * @brief Implementation object for regex_program
  *
- * It encapsulates internal reprog object used for building its device equivalent.
+ * Holds the selected backend's metadata and, for the interpreter, its compiled program.
  */
 struct regex_program::regex_program_impl {
-  detail::reprog prog;
+  regex_backend backend{regex_backend::INTERPRETER};
+  std::optional<detail::reprog> prog;
+  detail::regex_jit::pattern_info info;
   std::unique_ptr<detail::gkprog> glushkov_prog;
 
-  regex_program_impl(detail::reprog const& p) : prog(p) {}
-  regex_program_impl(detail::reprog&& p) : prog(std::move(p)) {}
+  regex_program_impl(detail::reprog p)
+    : prog(std::move(p)), info{prog->insts_count(), prog->groups_count()}
+  {
+  }
+  regex_program_impl(detail::regex_jit::pattern_info metadata)
+    : backend(regex_backend::EXPERIMENTAL_JIT), info(metadata)
+  {
+  }
 
   // TODO: There will be other options added here in the future to handle issues
   // 10852 and possibly others like 11979
 };
 
 struct regex_device_builder {
+  static detail::regex_jit::execution_handle jit_program(
+    regex_program const& p,
+    detail::regex_jit::operation kind,
+    detail::regex_jit::execution_options options = {});
+
   static bool glushkov_fast_path_supported(regex_program const& p)
   {
     return p._impl->glushkov_prog.get() != nullptr;
@@ -43,7 +59,8 @@ struct regex_device_builder {
 
   static auto create_prog_device(regex_program const& p, cuda::stream_ref stream)
   {
-    return detail::reprog_device::create(p._impl->prog, stream);
+    CUDF_EXPECTS(p._impl->prog.has_value(), "Interpreter execution is disabled for this program");
+    return detail::reprog_device::create(*p._impl->prog, stream);
   }
 
   static auto create_gkprog_device(regex_program const& p, cuda::stream_ref stream)

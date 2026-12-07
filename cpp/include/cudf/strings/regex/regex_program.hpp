@@ -7,6 +7,7 @@
 #include <cudf/strings/regex/flags.hpp>
 #include <cudf/types.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <string>
 
@@ -18,6 +19,12 @@ namespace strings {
  * @{
  */
 
+/** @brief Execution backend for regular expression programs. */
+enum class regex_backend : int8_t {
+  INTERPRETER,       ///< Existing regex execution, including built-in fast paths
+  EXPERIMENTAL_JIT,  ///< Experimental operation-specialized JIT kernels
+};
+
 /**
  * @brief Regex program class
  *
@@ -27,6 +34,14 @@ namespace strings {
  * See the @ref md_regex "Regex Features" page for details on patterns and APIs that support regex.
  */
 struct regex_program {
+ private:
+  // Require a backend value so an empty brace argument can still select regex_flags.
+  struct backend_argument {
+    constexpr backend_argument(regex_backend backend) : value{backend} {}
+    regex_backend value;
+  };
+
+ public:
   struct regex_program_impl;
 
   /**
@@ -42,6 +57,44 @@ struct regex_program {
   static std::unique_ptr<regex_program> create(std::string_view pattern,
                                                regex_flags flags      = regex_flags::DEFAULT,
                                                capture_groups capture = capture_groups::EXTRACT);
+
+  /**
+   * @brief Create a program with an execution backend
+   *
+   * The selected backend parses and validates the pattern. EXPERIMENTAL_JIT also
+   * supports lookahead, lookbehind, extended-mode (?x), ASCII/Unicode inline
+   * flags (?a)/(?u), disabling flags within scoped groups, and Unicode
+   * math-symbol properties (\\p{Sm}/\\P{Sm}).
+   * With EXPERIMENTAL_JIT,
+   * operation-specific kernels are compiled lazily and cached per device,
+   * operation and operation parameters in the shared JIT cache.
+   * Each call holds its execution spec only for that call.
+   * Compilation errors are reported to the caller; execution does not fall back.
+   *
+   * @param pattern Regex pattern
+   * @param backend Execution backend
+   * @param flags Regex flags
+   * @param capture Capture-group policy
+   * @return Regex program
+   */
+  static std::unique_ptr<regex_program> create(std::string_view pattern,
+                                               regex_backend backend,
+                                               regex_flags flags,
+                                               capture_groups capture = capture_groups::EXTRACT);
+
+  /**
+   * @brief Create a program with an execution backend and default flags and capture policy.
+   * @param pattern Regex pattern
+   * @param backend Execution backend
+   * @return Instance of this object
+   */
+  static std::unique_ptr<regex_program> create(std::string_view pattern, backend_argument backend)
+  {
+    return create(pattern, backend.value, regex_flags::DEFAULT);
+  }
+
+  /** @brief Return the selected execution backend. @return Execution backend */
+  [[nodiscard]] regex_backend backend() const;
 
   regex_program()                                = delete;
   regex_program(regex_program const&)            = delete;
@@ -85,7 +138,7 @@ struct regex_program {
   [[nodiscard]] capture_groups capture() const;
 
   /**
-   * @brief Return the number of instructions in this instance
+   * @brief Return the number of instructions for the selected backend
    *
    * @return Number of instructions
    */
@@ -101,6 +154,9 @@ struct regex_program {
   /**
    * @brief Return the size of the working memory for the regex execution
    *
+   * JIT programs return zero; their operation-specific scratch memory is allocated
+   * during execution and is independent of the interpreter's working memory.
+   *
    * @param num_strings Number of strings for computation
    * @return Size of the working memory in bytes
    */
@@ -108,6 +164,9 @@ struct regex_program {
 
   /**
    * @brief Returns literal string if specific fast-path is possible
+   *
+   * Describes interpreter fast paths. JIT programs return NONE and select their
+   * own literal executors when compiling an operation.
    *
    * @return Which fast-path is available and the associate literal string
    */
@@ -125,7 +184,10 @@ struct regex_program {
    *
    * Called by create()
    */
-  regex_program(std::string_view pattern, regex_flags flags, capture_groups capture);
+  regex_program(std::string_view pattern,
+                regex_flags flags,
+                capture_groups capture,
+                regex_backend backend);
 
   friend struct regex_device_builder;
 };

@@ -628,13 +628,10 @@ ConfigureTest(
   strings/combine/join_list_elements_tests.cpp
   strings/combine/join_strings_tests.cpp
   strings/concatenate_tests.cpp
-  strings/contains_tests.cpp
   strings/datetime_tests.cpp
   strings/durations_tests.cpp
-  strings/extract_tests.cpp
   strings/factories_test.cu
   strings/fill_tests.cpp
-  strings/findall_tests.cpp
   strings/find_tests.cpp
   strings/find_multiple_tests.cpp
   strings/fixed_point_tests.cpp
@@ -645,7 +642,6 @@ ConfigureTest(
   strings/like_tests.cpp
   strings/pad_tests.cpp
   strings/repeat_strings_tests.cpp
-  strings/replace_regex_tests.cpp
   strings/replace_tests.cpp
   strings/reverse_tests.cpp
   strings/slice_tests.cpp
@@ -653,6 +649,13 @@ ConfigureTest(
   strings/strip_tests.cpp
   strings/translate_tests.cpp
   strings/urls_tests.cpp
+)
+
+# ##################################################################################################
+# * strings regex test ----------------------------------------------------------------------------
+ConfigureTest(
+  STRINGS_REGEX_TEST strings/contains_tests.cpp strings/extract_tests.cpp strings/findall_tests.cpp
+  strings/jit/regex_tests.cpp strings/replace_regex_tests.cpp strings/split_regex_tests.cpp
 )
 
 # ##################################################################################################

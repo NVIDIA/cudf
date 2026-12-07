@@ -31,6 +31,12 @@ static void bench_count(nvbench::state& state)
   auto const min_width     = static_cast<cudf::size_type>(state.get_int64("min_width"));
   auto const max_width     = static_cast<cudf::size_type>(state.get_int64("max_width"));
   auto const pattern_index = state.get_int64("pattern");
+  auto backend             = state.get_string("backend");
+
+  if (backend != "interpreter" && backend != "jit") {
+    state.skip("invalid backend");
+    return;
+  }
 
   if (pattern_index < 0 || std::cmp_greater_equal(pattern_index, patterns.size())) {
     state.skip("invalid pattern index");
@@ -43,7 +49,11 @@ static void bench_count(nvbench::state& state)
     create_random_table({cudf::type_id::STRING}, row_count{num_rows}, table_profile);
   cudf::strings_column_view input(table->view().column(0));
 
-  auto prog = cudf::strings::regex_program::create(patterns[pattern_index]);
+  auto& pattern = patterns[pattern_index];
+  auto prog     = cudf::strings::regex_program::create(
+    pattern,
+    backend == "jit" ? cudf::strings::regex_backend::EXPERIMENTAL_JIT
+                         : cudf::strings::regex_backend::INTERPRETER);
 
   state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
   // gather some throughput statistics as well
@@ -52,8 +62,10 @@ static void bench_count(nvbench::state& state)
   state.add_global_memory_writes<nvbench::int32_t>(input.size());
 
   auto const mem_stats_logger = cudf::memory_stats_logger();
-  state.exec(nvbench::exec_tag::sync,
-             [&](nvbench::launch& launch) { auto result = cudf::strings::count_re(input, *prog); });
+  state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
+    auto const stream = cuda::stream_ref{launch.get_stream().get_stream()};
+    static_cast<void>(cudf::strings::count_re(input, *prog, stream));
+  });
   state.add_buffer_size(
     mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");
 }
@@ -63,4 +75,5 @@ NVBENCH_BENCH(bench_count)
   .add_int64_axis("min_width", {0})
   .add_int64_axis("max_width", {64, 128, 256})
   .add_int64_axis("num_rows", {262144, 2097152})
-  .add_int64_axis("pattern", {0, 1, 2, 3, 4, 5, 6});
+  .add_int64_axis("pattern", {0, 1, 2, 3, 4, 5, 6})
+  .add_string_axis("backend", {"interpreter", "jit"});

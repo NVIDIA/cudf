@@ -35,6 +35,12 @@ static void bench_contains(nvbench::state& state)
   auto const row_width     = static_cast<cudf::size_type>(state.get_int64("row_width"));
   auto const hit_rate      = static_cast<cudf::size_type>(state.get_int64("hit_rate"));
   auto const pattern_index = state.get_int64("pattern");
+  auto backend             = state.get_string("backend");
+
+  if (backend != "interpreter" && backend != "jit") {
+    state.skip("invalid backend");
+    return;
+  }
 
   if (pattern_index < 0 || std::cmp_greater_equal(pattern_index, patterns.size())) {
     state.skip("invalid pattern index");
@@ -45,14 +51,20 @@ static void bench_contains(nvbench::state& state)
   auto input = cudf::strings_column_view(col->view());
 
   auto pattern = patterns[pattern_index];
-  auto program = cudf::strings::regex_program::create(pattern);
+  auto program = cudf::strings::regex_program::create(
+    pattern,
+    backend == "jit" ? cudf::strings::regex_backend::EXPERIMENTAL_JIT
+                     : cudf::strings::regex_backend::INTERPRETER);
 
   state.add_global_memory_reads<nvbench::int8_t>(col->alloc_size());
   state.add_global_memory_writes<nvbench::int32_t>(input.size());
 
+  state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
   auto const mem_stats_logger = cudf::memory_stats_logger();
-  state.exec(nvbench::exec_tag::sync,
-             [&](nvbench::launch& launch) { cudf::strings::contains_re(input, *program); });
+  state.exec(nvbench::exec_tag::sync, [&](nvbench::launch& launch) {
+    auto const stream = cuda::stream_ref{launch.get_stream().get_stream()};
+    static_cast<void>(cudf::strings::contains_re(input, *program, stream));
+  });
   state.add_buffer_size(
     mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");
 }
@@ -62,7 +74,8 @@ NVBENCH_BENCH(bench_contains)
   .add_int64_axis("row_width", {64, 128, 256})
   .add_int64_axis("num_rows", {262144, 2097152})
   .add_int64_axis("hit_rate", {50, 100})  // percentage
-  .add_int64_axis("pattern", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10});
+  .add_int64_axis("pattern", {0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10})
+  .add_string_axis("backend", {"interpreter", "jit"});
 
 static void bench_find_re(nvbench::state& state)
 {

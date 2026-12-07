@@ -294,23 +294,27 @@ TEST_F(RegexJitProgramTest, IgnoreCaseCharacterClassRanges)
 
 TEST_F(RegexJitProgramTest, AsciiWhitespaceBoundaries)
 {
-  // The interpreter retains the old range semantics; these exercise the JIT correction.
-  auto input = cudf::test::strings_column_wrapper({"\x1b", " ", "\t", "\n", "\x0e", "\x1f"});
-  auto view  = cudf::strings_column_view(input);
-  auto flags = cudf::strings::regex_flags::ASCII;
+  // The ASCII flag defines whitespace as the inclusive range from tab through space.
+  auto const input = cudf::test::strings_column_wrapper(
+    {"\b", "\t", "\n", "\x0e", "\x1b", "\x1f", " ", "!", "\u00a0"});
+  auto const view  = cudf::strings_column_view(input);
+  auto const flags = cudf::strings::regex_flags::ASCII;
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const whitespace_expected(
+    {0, 1, 1, 1, 1, 1, 1, 0, 0});
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const non_whitespace_expected(
+    {1, 0, 0, 0, 0, 0, 0, 1, 1});
 
-  auto whitespace = cudf::strings::detail::regex_jit::get_spec(
-    R"(\s)", cudf::strings::detail::regex_jit::operation::COUNT, {}, flags);
-  auto results = cudf::strings::detail::regex_jit::execute_column(view, *whitespace);
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> whitespace_expected({0, 1, 1, 1, 0, 0});
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, whitespace_expected);
+  for (auto backend : {cudf::strings::regex_backend::INTERPRETER,
+                       cudf::strings::regex_backend::EXPERIMENTAL_JIT}) {
+    SCOPED_TRACE(static_cast<int>(backend));
+    auto const whitespace = cudf::strings::regex_program::create(R"(\s)", backend, flags);
+    auto results          = cudf::strings::count_re(view, *whitespace);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, whitespace_expected);
 
-  auto non_whitespace = cudf::strings::detail::regex_jit::get_spec(
-    R"(\S)", cudf::strings::detail::regex_jit::operation::COUNT, {}, flags);
-  results = cudf::strings::detail::regex_jit::execute_column(view, *non_whitespace);
-  cudf::test::fixed_width_column_wrapper<cudf::size_type> non_whitespace_expected(
-    {1, 0, 0, 0, 1, 1});
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, non_whitespace_expected);
+    auto const non_whitespace = cudf::strings::regex_program::create(R"(\S)", backend, flags);
+    results                   = cudf::strings::count_re(view, *non_whitespace);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, non_whitespace_expected);
+  }
 }
 
 TEST_F(RegexJitProgramTest, LookbehindCapturesOutsideMatch)

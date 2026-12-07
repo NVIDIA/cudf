@@ -128,8 +128,9 @@ compute_row_frequencies(table_view const& input,
   auto const row_comp   = cudf::detail::row::equality::self_comparator(preprocessed_input);
 
   // Always compare NaNs as equal.
-  using nan_equal_comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator;
-  auto const value_comp      = nan_equal_comparator{};
+  using nan_equal_comparator =
+    cudf::detail::row::equality::nan_equal_physical_equality_comparator<>;
+  auto const value_comp = nan_equal_comparator{};
   // Hard set the tparam `has_nested_columns` = false for now as we don't yet support nested columns
   auto const key_equal = row_comp.equal_to<false>(has_nulls, null_equality::EQUAL, value_comp);
 

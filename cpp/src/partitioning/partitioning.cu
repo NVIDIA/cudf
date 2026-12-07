@@ -418,6 +418,9 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_s
   auto partition_offsets =
     cudf::detail::make_pinned_vector_async<size_type>(num_partitions + 1, stream);
   partition_offsets.back() = num_rows;
+  // Allocated before any kernel launch because the pinned allocation synchronizes the stream
+  auto fixed_width_copies = cudf::detail::make_pinned_vector_async<column_copy_descriptor>(
+    fixed_width_input.num_columns(), stream);
   {
     cuda::device_buffer<row_location> row_locations(stream, temp_mr, num_rows, cuda::no_init);
 
@@ -486,8 +489,6 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_s
     }
 
     // Columns without nulls do not need their null masks gathered
-    auto fixed_width_copies = cudf::detail::make_pinned_vector_async<column_copy_descriptor>(
-      fixed_width_input.num_columns(), stream);
     for (size_type i = 0; i < fixed_width_input.num_columns(); ++i) {
       auto const& col = fixed_width_input.column(i);
       auto const mask_state =

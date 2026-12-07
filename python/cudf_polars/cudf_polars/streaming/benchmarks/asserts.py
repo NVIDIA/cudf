@@ -11,6 +11,7 @@ import polars as pl
 import polars.testing
 
 if TYPE_CHECKING:
+    from collections.abc import Sequence
     from typing import Any
 
 
@@ -44,7 +45,7 @@ def assert_tpch_result_equal(
     abs_tol: float = 1e-08,
     categorical_as_str: bool = False,
     sort_by: list[tuple[str, bool]] | None,
-    nulls_last: bool = True,
+    nulls_last: bool | Sequence[bool] = True,
     sort_keys: list[tuple[pl.Expr, bool]] | None = None,
     limit: int | None = None,
 ) -> None:
@@ -66,13 +67,12 @@ def assert_tpch_result_equal(
         ``None`` means the query's sort order is unknown (e.g. queries defined
         as SQL text), so rows are compared in the order they were returned,
         without the sortedness, ties, or ``limit`` handling described below.
-    nulls_last : bool, optional
-        Whether NULLs should be placed last when checking sortedness.
-        Must match the NULL placement used by the query's ``ORDER BY``.
-        DuckDB defaults to NULLS LAST for ``ASC`` and NULLS FIRST for
-        ``DESC``; some TPC-DS queries override this with explicit
-        ``NULLS FIRST`` on all columns, which requires ``nulls_last=False``.
-        Defaults to ``True`` (NULLS LAST), matching DuckDB's ``ASC`` default.
+    nulls_last : bool | Sequence[bool], optional
+        NULL placement for the query's ``ORDER BY``, either a single bool for
+        all keys or one bool per ``sort_by`` column in query order. A sequence
+        must also match the positions of ``sort_keys`` if supplied. For result
+        comparison, columns outside ``sort_by`` use NULLS LAST with a sequence.
+        Defaults to ``True`` (NULLS LAST).
     sort_keys : list[tuple[pl.Expr, bool]] | None, optional
         Polars expressions for the sortedness check. Use this when the query
         sorts by a conditional expression that cannot be represented as a plain
@@ -219,6 +219,13 @@ def assert_tpch_result_equal(
     ]
     grouped_sort_columns = [*non_float_columns, *float_columns]
 
+    default_nulls_last = True
+    key_nulls_last: dict[str, bool] = {}
+    if isinstance(nulls_last, bool):
+        default_nulls_last = nulls_last
+    elif sort_by is not None:
+        key_nulls_last = dict(zip((col for col, _ in sort_by), nulls_last, strict=True))
+
     def sort_for_comparison(df: pl.DataFrame) -> pl.DataFrame:
         # We know that each dataframe is sorted on `sort_by` according to itself.
         # Now we have some freedom to reorder the rows. We'll use this freedom to avoid
@@ -235,10 +242,14 @@ def assert_tpch_result_equal(
         # the frame (e.g. to compare only `sort_by` columns) without payload
         # columns influencing the order.
         local_sort_columns = [c for c in grouped_sort_columns if c in df.schema]
-        return (
-            df.sort(by=local_sort_columns, nulls_last=nulls_last)
-            if local_sort_columns
-            else df
+        if not local_sort_columns:
+            return df
+        return df.sort(
+            by=local_sort_columns,
+            nulls_last=[
+                key_nulls_last.get(col, default_nulls_last)
+                for col in local_sort_columns
+            ],
         )
 
     if sort_by is None:
@@ -335,22 +346,17 @@ def assert_tpch_result_equal(
 
             filter_exprs = []
             for (col, val), desc in zip(split_at.items(), descending, strict=True):
-                if isinstance(val, float):
-                    filter_exprs.append(
-                        pl.col(col).lt(val - 2 * abs_tol)
-                        | pl.col(col).gt(val + 2 * abs_tol)
-                    )
-                elif val is None:
-                    filter_exprs.append(
-                        pl.col(col).is_not_null() if nulls_last else pl.lit(value=False)
-                    )
+                key = pl.col(col)
+                null_last = key_nulls_last.get(col, default_nulls_last)
+                if val is None:
+                    before = key.is_not_null() if null_last else pl.lit(value=False)
+                elif isinstance(val, float):
+                    before = key.lt(val - 2 * abs_tol) | key.gt(val + 2 * abs_tol)
+                elif desc:
+                    before = key.gt(val)
                 else:
-                    if desc:
-                        # then "before" means "greater than"
-                        op = pl.col(col).gt
-                    else:
-                        op = pl.col(col).lt
-                    filter_exprs.append(op(val))
+                    before = key.lt(val)
+                filter_exprs.append(before.fill_null(not null_last))
 
             expr = pl.Expr.or_(*filter_exprs)
 

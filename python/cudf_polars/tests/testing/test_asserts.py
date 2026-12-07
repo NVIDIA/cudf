@@ -286,6 +286,13 @@ def test_assert_tpch_result_equal_limit_with_mixed_null_placement() -> None:
             left, wrong_payload, sort_by=sort_by, nulls_last=nulls_last, limit=4
         )
 
+    # The third row ties on a, so b alone places it before the cutoff.
+    wrong_payload = right.with_columns(pl.Series("payload", ["a", "b", "x", "z"]))
+    with pytest.raises(ValidationError, match="Result mismatch in non-ties part"):
+        assert_tpch_result_equal(
+            left, wrong_payload, sort_by=sort_by, nulls_last=nulls_last, limit=4
+        )
+
 
 def test_assert_tpch_result_equal_raises_column_names_mismatch() -> None:
     left = pl.DataFrame({"a": [1, 2], "b": [3, 4]})

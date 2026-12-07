@@ -111,13 +111,11 @@ std::unique_ptr<column> sorted_order(table_view input,
   } else {
     auto const comp = cudf::detail::row::lexicographic::self_comparator(
       input, column_order, null_precedence, stream, mr.as_temporary());
-    // Equal-scale specialization changes CUB block-sort code generation and regresses some
-    // non-decimal sorts, so retain the general comparator for this algorithm.
     if (cudf::detail::has_nested_columns(input)) {
-      auto const comparator = comp.less<true, false>(nullate::DYNAMIC{has_nested_nulls(input)});
+      auto const comparator = comp.less<true>(nullate::DYNAMIC{has_nested_nulls(input)});
       do_sort(comparator);
     } else {
-      auto const comparator = comp.less<false, false>(nullate::DYNAMIC{has_nested_nulls(input)});
+      auto const comparator = comp.less<false>(nullate::DYNAMIC{has_nested_nulls(input)});
       do_sort(comparator);
     }
   }

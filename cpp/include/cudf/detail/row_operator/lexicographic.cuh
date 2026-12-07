@@ -51,13 +51,10 @@ namespace detail::row::lexicographic {
 using optional_dremel_view = cuda::std::optional<detail::dremel_device_view const>;
 
 // Self comparisons share column scales, but custom comparators may inspect decimal metadata.
-template <bool UseEqualScale = true, typename PhysicalElementComparator>
+template <typename PhysicalElementComparator>
 auto self_physical_element_comparator(PhysicalElementComparator comparator)
 {
-  if constexpr (!UseEqualScale) {
-    return comparator;
-  } else if constexpr (cuda::std::is_same_v<PhysicalElementComparator,
-                                            physical_element_comparator<>>) {
+  if constexpr (cuda::std::is_same_v<PhysicalElementComparator, physical_element_comparator<>>) {
     return physical_element_comparator<true>{};
   } else if constexpr (cuda::std::is_same_v<PhysicalElementComparator,
                                             sorting_physical_element_comparator<>>) {
@@ -854,7 +851,6 @@ class self_comparator {
    *         `cudf::has_nested_columns(input)`. `true` compiles operator
    *         overloads for nested types, while `false` only compiles operator
    *         overloads for primitive types.
-   * @tparam UseEqualScale Whether to specialize built-in comparators for equal column scales.
    * @tparam Nullate A cudf::nullate type describing whether to check for nulls.
    * @tparam PhysicalElementComparator A relational comparator functor that compares individual
    *         values rather than logical elements, defaults to `NaN` aware relational comparator
@@ -867,13 +863,12 @@ class self_comparator {
    * @return A binary callable object.
    */
   template <bool has_nested_columns,
-            bool UseEqualScale = true,
             typename Nullate,
             typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_t->check_physical_element_comparator<PhysicalElementComparator>();
-    auto element_comparator = self_physical_element_comparator<UseEqualScale>(comparator);
+    auto element_comparator = self_physical_element_comparator(comparator);
 
     return less_comparator{
       device_row_comparator<has_nested_columns, Nullate, decltype(element_comparator)>{
@@ -890,13 +885,12 @@ class self_comparator {
 
   /// @copydoc less()
   template <bool has_nested_columns,
-            bool UseEqualScale = true,
             typename Nullate,
             typename PhysicalElementComparator = sorting_physical_element_comparator<>>
   auto less_equivalent(Nullate nullate = {}, PhysicalElementComparator comparator = {}) const
   {
     d_t->check_physical_element_comparator<PhysicalElementComparator>();
-    auto element_comparator = self_physical_element_comparator<UseEqualScale>(comparator);
+    auto element_comparator = self_physical_element_comparator(comparator);
 
     return less_equivalent_comparator{
       device_row_comparator<has_nested_columns, Nullate, decltype(element_comparator)>{

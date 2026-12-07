@@ -51,24 +51,6 @@ class source_buffer {
   std::string value_ = "";
 };
 
-class constant_memory_budget {
- public:
-  bool reserve(std::size_t bytes)
-  {
-    // Round each array up conservatively, including padding between namespaces.
-    constexpr std::size_t alignment = 16;
-    auto const aligned              = (bytes + alignment - 1) / alignment * alignment;
-    if (aligned > remaining_) { return false; }
-    remaining_ -= aligned;
-    return true;
-  }
-
- private:
-  // CUDA provides 64 KiB; leave room for constants in the embedding wrapper.
-  static constexpr std::size_t capacity = 0x10000 - 0x1000;
-  std::size_t remaining_                = capacity;
-};
-
 void require_identifier(std::string_view value, std::string_view field)
 {
   auto first_is_valid = [](std::uint8_t character) {
@@ -1597,7 +1579,7 @@ namespace {{
 {} {{
   using namespace d_regex_ir;
   return split<pattern>({{data, size}}, spans, {}, limit,
-                        capacity, overflow);
+                        capacity, overflow, skip);
 }}
 }}  // namespace)CUDA",
                    matcher_signature(matcher_abi::LIMITED_SPLIT, "split_limited", false),
@@ -1713,11 +1695,14 @@ default:
       if (node.assertion) {
         auto kind         = *node.assertion;
         bool toggle_lines = module.multiline != plan_.ir_.options.multiline;
-        bool toggle_words = module.ascii_classes != plan_.ir_.options.ascii_classes;
         toggle_lines ^=
           kind == assertion_kind::SCOPED_BEGIN_LINE || kind == assertion_kind::SCOPED_END_LINE;
-        toggle_words ^= kind == assertion_kind::SCOPED_WORD_BOUNDARY ||
-                        kind == assertion_kind::SCOPED_NOT_WORD_BOUNDARY;
+        bool const scoped_word = kind == assertion_kind::SCOPED_WORD_BOUNDARY ||
+                                 kind == assertion_kind::SCOPED_NOT_WORD_BOUNDARY;
+        bool const word = scoped_word || kind == assertion_kind::WORD_BOUNDARY ||
+                          kind == assertion_kind::NOT_WORD_BOUNDARY;
+        bool const toggle_words =
+          word && ((module.ascii_classes != plan_.ir_.options.ascii_classes) != scoped_word);
         output_.emit(
           "case {}: return assertion<assertion_context<pattern, {}, {}>>(input_value, pos, {});",
           state,
@@ -2271,7 +2256,9 @@ namespace regex_ir {
 
 compile_result generate_cuda_source(instruction_ir const& ir, cuda_codegen_options const& options)
 {
-  return detail::render_cuda(ir, options);
+  auto result          = detail::render_cuda(ir, options);
+  result.empty_program = ir.empty_program;
+  return result;
 }
 
 }  // namespace regex_ir

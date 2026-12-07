@@ -600,11 +600,19 @@ __device__ __forceinline__ static bool test_builtin_character(u32 code_point, ch
 
 // Pattern-independent mechanics; parameter packs retain compile-time indices and values.
 template <u32 Count, typename First, typename End>
+__device__ __forceinline__ bool in_codepoint_ranges(u32 code_point,
+                                                    First const* firsts,
+                                                    End const* ends)
+{
+  auto low = interval_lower_bound<Count>(ends, code_point);
+  return low < Count && code_point >= firsts[low];
+}
+
+template <u32 Count, typename First, typename End>
 __device__ __forceinline__ bool unicode_word(u32 code_point, First const* firsts, End const* ends)
 {
   if (code_point < 128) { return ascii_word(code_point); }
-  auto low = interval_lower_bound<Count>(ends, code_point);
-  return low < Count && code_point >= firsts[low];
+  return in_codepoint_ranges<Count>(code_point, firsts, ends);
 }
 
 template <u32 Count, typename End, typename Class>
@@ -2020,7 +2028,8 @@ __device__ __forceinline__ bool boolean(input input_value, i64* workspace)
 // log(matches + 1)). The fixed-depth stack follows match ranks, not regex nesting.
 // This is a cold materialization path; keep its stack out of ordinary matchers.
 template <typename Pattern, typename Consumer>
-__device__ __noinline__ void reverse_emit(input text, i64 total, i64 take, Consumer consume)
+__device__ __noinline__ void reverse_emit(
+  input text, i64 total, i64 take, Consumer consume, i64 search = 0)
 {
   struct frame {
     i64 search, limit, count, take, begin, end;
@@ -2029,7 +2038,7 @@ __device__ __noinline__ void reverse_emit(input text, i64 total, i64 take, Consu
   constexpr auto maximum_depth = sizeof(i64) * constants::byte_bits;
   frame stack[maximum_depth];
   u32 depth = 1;
-  stack[0]  = {0, text.size, total, take, 0, 0, 0};
+  stack[0]  = {search, text.size, total, take, 0, 0, 0};
   while (depth) {
     auto& node      = stack[depth - 1];
     auto const left = node.take / 2;
@@ -2254,7 +2263,8 @@ __device__ __forceinline__ i64 split(input input_value,
                                      i64* workspace,
                                      i64 limit      = -1,
                                      i64 capacity   = -1,
-                                     char* overflow = nullptr)
+                                     char* overflow = nullptr,
+                                     i64 skip       = 0)
 {
   i64 search = 0;
   i64 copied = 0;
@@ -2271,8 +2281,9 @@ __device__ __forceinline__ i64 split(input input_value,
     spans[2 * count + 1] = end;
   };
   if constexpr (requires { Pattern::reverse_summary(input_value, i64{0}, i64{0}, i64{0}); }) {
-    auto const result  = Pattern::reverse_summary(input_value, 0, input_value.size, 1);
-    auto const matches = limit > 0 && limit < result.count ? limit : result.count;
+    auto const result    = Pattern::reverse_summary(input_value, 0, input_value.size, 1);
+    auto const remaining = result.count - skip;
+    auto const matches   = limit > 0 && limit < remaining ? limit : remaining;
     if (spans == nullptr) { return matches + 1; }
     if (capacity >= 0 && matches + 1 > capacity) {
       if (overflow != nullptr) { *overflow = 1; }
@@ -2286,16 +2297,25 @@ __device__ __forceinline__ i64 split(input input_value,
     if (result.count == 1 && take == 1) {
       emit(result.begin, result.end);
     } else if (take > 0) {
-      reverse_emit<Pattern>(input_value, result.count, take, emit);
+      // Start immediately after the last discarded delimiter. Leave copied at
+      // zero so the leading field includes the discarded part of the row.
+      auto const start =
+        skip == 0 ? i64{0}
+                  : Pattern::reverse_summary(input_value, 0, input_value.size, remaining + 1).end;
+      reverse_emit<Pattern>(input_value, remaining, take, emit, start);
     }
     write(input_value.size);
     return matches + 1;
   }
   while ((limit <= 0 || count < limit) &&
          find<Pattern>(input_value, search, begin, end, nullptr, workspace)) {
-    write(begin);
-    ++count;
-    copied = end;
+    if (skip > 0) {
+      --skip;
+    } else {
+      write(begin);
+      ++count;
+      copied = end;
+    }
     if (begin != end) {
       search = end;
     } else {

@@ -3,19 +3,23 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include <cudf/aggregation.hpp>
+#include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
-#include <cudf/reduction.hpp>
+#include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/lists/detail/lists_column_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/detail/char_tables.hpp>
 #include <cudf/strings/detail/split.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/strings_column_factories.cuh>
+#include <cudf/strings/detail/utilities.hpp>
+#include <cudf/strings/string_view.cuh>
 #include <cudf/strings/utilities.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
@@ -27,8 +31,11 @@
 #include <cuda/std/utility>
 #include <cuda_runtime_api.h>
 #include <thrust/for_each.h>
+#include <thrust/reduce.h>
+#include <thrust/transform.h>
 
 #include <jit/cache.hpp>
+#include <libregex_ir/detail/detail.hpp>
 #include <libregex_ir/detail/pair.cuh>
 #include <libregex_ir/regex_ir.hpp>
 #include <strings/experimental/regex_jit/execution.hpp>
@@ -93,8 +100,10 @@ struct execution_spec::compiled_spec {
   regex_ir::executor_kind executor;
   size_type cache_values;
   bool uses_character_flags;
+  bool empty_program;
   std::optional<std::string> validation_error;
   std::optional<std::string> split_literal;
+  bool split_literal_per_row;
 };
 
 struct execution_spec_accessor {
@@ -137,12 +146,19 @@ struct execution_spec_accessor {
     return prog._impl->split_literal;
   }
 
+  static bool split_literal_per_row(execution_spec const& prog)
+  {
+    return prog._impl->split_literal_per_row;
+  }
+
   static bool uses_character_flags(execution_spec const& prog)
   {
     return prog._impl->uses_character_flags;
   }
 
   static bool has_span_cache(execution_spec const& prog) { return prog._impl->cache_values > 0; }
+
+  static bool empty_program(execution_spec const& prog) { return prog._impl->empty_program; }
 
   static execution_options const& options(execution_spec const& prog) { return prog.options; }
 
@@ -216,13 +232,53 @@ bool has_literal_overlap(std::string_view literal)
   return !prefix.empty() && prefix.back() != 0;
 }
 
+// Overlapping delimiters use native right-to-left matching only when the
+// interpreter would compile the pattern to a plain character chain. Inspect
+// the unoptimized IR so singleton classes, captures and alternatives do not
+// become eligible merely because the JIT can optimize them to a literal.
+bool is_native_split_literal(std::string_view pattern,
+                             regex_ir::compile_options const& options,
+                             regex_flags flags)
+{
+  if (flags != regex_flags::DEFAULT) { return false; }
+  for (std::size_t i = 0; i < pattern.size(); ++i) {
+    if (pattern[i] == '\\' && i + 1 < pattern.size()) {
+      auto escape = pattern[++i];
+      if (escape == 'u' || escape == 'U' || escape == 'v') { return false; }
+    } else if (pattern.substr(i, 2) == "(?" && pattern.substr(i, 3) != "(?:") {
+      return false;
+    }
+  }
+  using kind    = regex_ir::automata_state_kind;
+  auto const ir = regex_ir::compile_automata(pattern, options);
+  auto id       = ir.entry;
+  while (id != ir.accept) {
+    auto const& state = ir.states[id];
+    if (state.edges.size() != 1) { return false; }
+    if (state.kind == kind::CONSUME) {
+      if (!state.predicate.is_singleton() || state.predicate.singleton() == 0 ||
+          pattern[state.source.offset] == '[') {
+        return false;
+      }
+      // Legacy hex and octal escapes can represent packed bytes, while the JIT
+      // encodes their Unicode code points as UTF-8.
+      if (pattern[state.source.offset] == '\\' && state.predicate.singleton() > 0x7f) {
+        return false;
+      }
+    } else if (state.kind != kind::JUMP) {
+      return false;
+    }
+    id = state.edges.front().target;
+  }
+  return true;
+}
+
 struct input_data {
   char const* chars;
   void const* offsets;
   bitmask_type const* validity;
   size_type row_offset;
   size_type rows;
-  std::int64_t chars_bytes;
   bool offset64;
 };
 
@@ -238,40 +294,44 @@ input_data get_input_data(strings_column_view const& input, cuda::stream_ref str
                     input.parent().null_mask(),
                     input.offset(),
                     input.size(),
-                    input.chars_size(stream),
                     offsets.type().id() == type_id::INT64};
 }
 
-std::string normalize_pattern(std::string_view pattern)
+std::int64_t input_bytes(strings_column_view const& input, cuda::stream_ref stream)
 {
-  std::string result;
-  result.reserve(pattern.size());
-  for (std::size_t position = 0; position < pattern.size();) {
-    if (pattern[position] != '\\' || position + 1 == pattern.size()) {
-      result.push_back(pattern[position++]);
-      continue;
-    }
+  if (input.is_empty()) { return 0; }
+  auto const offsets = input.offsets();
+  auto const first   = input.offset();
+  auto const last    = first + input.size();
+  if (first == 0) { return cudf::strings::detail::get_offset_value(offsets, last, stream); }
 
-    auto escaped = pattern[position + 1];
-    // Zero-prefixed octal is handled by the compiler; adapt legacy nonzero short forms.
-    if (escaped <= '0' || escaped > '7') {
-      result.append(pattern.substr(position, 2));
-      position += 2;
-      continue;
-    }
+  auto const type = offsets.type().id();
+  CUDF_EXPECTS(type == type_id::INT32 || type == type_id::INT64, "Unsupported strings offset type");
+  CUDF_EXPECTS(first > 0 && last < offsets.size(), "Invalid slice offsets");
+  auto const read = [&]<typename T>() -> std::int64_t {
+    auto const data = offsets.data<T>();
+    auto host       = cudf::detail::make_pinned_vector_async<T>(2, stream);
+    std::array<void*, 2> const destinations{host.data(), host.data() + 1};
+    std::array<void const*, 2> const sources{data + first, data + last};
+    std::array<std::size_t, 2> const sizes{sizeof(T), sizeof(T)};
+    CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
+      destinations.data(), sources.data(), sizes.data(), sizes.size(), stream));
+    cudf::detail::sync_stream(stream);
+    return static_cast<std::int64_t>(host[1]) - host[0];
+  };
+  return type == type_id::INT64 ? read.template operator()<std::int64_t>()
+                                : read.template operator()<std::int32_t>();
+}
 
-    position += 1;
-    std::uint32_t value = 0;
-    std::size_t digits  = 0;
-    while (position < pattern.size() && digits < 3 && pattern[position] >= '0' &&
-           pattern[position] <= '7') {
-      value = (value << 3U) | static_cast<std::uint32_t>(pattern[position] - '0');
-      ++position;
-      ++digits;
-    }
-    result += value <= 0xff ? std::format("\\x{:02X}", value) : std::format("\\u{:04X}", value);
-  }
-  return result;
+// All-null children of an expanded split may have no offsets child.
+std::unique_ptr<column> materialize_missing_offsets(strings_column_view const& input,
+                                                    cuda::stream_ref stream,
+                                                    cudf::memory_resources mr)
+{
+  if (input.is_empty() || input.parent().num_children() != 0) { return nullptr; }
+  CUDF_EXPECTS(input.null_count() == input.size(), "Strings without offsets must be all null");
+  auto const null = string_scalar("", false, stream, mr.get_temporary_mr());
+  return make_column_from_scalar(null, input.size(), stream, mr.as_temporary());
 }
 
 regex_ir::compile_options make_compile_options(strings::regex_flags flags)
@@ -283,6 +343,7 @@ regex_ir::compile_options make_compile_options(strings::regex_flags flags)
   options.ascii_classes             = strings::is_ascii(flags);
   options.extended_newline          = strings::is_ext_newline(flags);
   options.find_match_end_observable = false;
+  options.cudf_compatibility        = true;
   return options;
 }
 
@@ -435,7 +496,9 @@ struct span_cache_plan {
 };
 
 span_cache_plan select_span_cache(input_data const& input,
+                                  strings_column_view const& view,
                                   execution_spec const& prog,
+                                  std::optional<std::int64_t> const bytes,
                                   cuda::stream_ref stream,
                                   rmm::device_async_resource_ref mr)
 {
@@ -477,7 +540,8 @@ span_cache_plan select_span_cache(input_data const& input,
   auto executor_weight =
     span_cache_weight(execution_spec_accessor::executor(prog), split_operation);
   if (executor_weight == 0) { return {}; }
-  auto known_average_bytes = static_cast<double>(input.chars_bytes) / input.rows;
+  auto const known_bytes   = bytes ? *bytes : input_bytes(view, stream);
+  auto known_average_bytes = static_cast<double>(known_bytes) / input.rows;
   if (known_average_bytes * executor_weight < 384.0) { return {}; }
 
   auto samples = std::ranges::min(input.rows, maximum_samples);
@@ -555,9 +619,10 @@ struct cached_enumeration_writer {
         cache + (static_cast<std::size_t>(row >> cache_shift) * capacity + match) * capture_slots;
       auto selected_groups = findall ? size_type{1} : groups;
       for (size_type group = 0; group < selected_groups; ++group) {
-        auto slot     = findall ? (groups == 0 ? 0 : 2) : 2 * (group + 1);
-        auto begin    = captures[slot];
-        auto end      = captures[slot + 1];
+        auto slot  = findall ? (groups == 0 ? 0 : 2) : 2 * (group + 1);
+        auto begin = captures[slot];
+        auto end   = captures[slot + 1];
+        if (findall && begin < 0) { begin = end = 0; }
         auto index    = output_begin + match * selected_groups + group;
         output[index] = begin >= 0 && end >= 0
                           ? pair_t{end == begin ? reinterpret_cast<char const*>(input_offsets)
@@ -577,7 +642,7 @@ struct cached_split_writer {
   std::int64_t const* cache;
   std::uint8_t const* overflow;
   size_type const* effective_offsets;
-  size_type const* full_offsets;
+  std::int64_t const* full_counts;
   pair_t* output;
   size_type capacity;
   size_type cache_shift;
@@ -588,7 +653,7 @@ struct cached_split_writer {
     if (overflow[row] != 0) { return; }
     auto effective_begin = effective_offsets[row];
     auto effective_count = effective_offsets[row + 1] - effective_begin;
-    auto full_count      = full_offsets[row + 1] - full_offsets[row];
+    auto full_count      = full_counts[row];
     auto truncated       = full_count > effective_count;
     auto row_chars       = chars + input_offsets[row_offset + row];
     auto row_size        = static_cast<std::int64_t>(input_offsets[row_offset + row + 1] -
@@ -596,7 +661,7 @@ struct cached_split_writer {
     auto* row_spans      = cache + static_cast<std::size_t>(row >> cache_shift) *
                                 (static_cast<std::size_t>(capacity) + 1) * 2;
     for (size_type token = 0; token < effective_count; ++token) {
-      size_type source = token;
+      auto source = static_cast<std::int64_t>(token);
       if (reverse && truncated) {
         auto removed = full_count - effective_count;
         source       = token == 0 ? 0 : removed + token;
@@ -625,24 +690,27 @@ std::unique_ptr<column> fixed_result(strings_column_view const& input,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
 {
-  auto result =
-    make_numeric_column(output_type,
-                        input.size(),
-                        cudf::detail::copy_bitmask(input.parent(), stream, mr.get_output_mr()),
-                        input.null_count(),
-                        stream,
-                        mr.get_output_mr());
-  if (input.is_empty()) { return result; }
+  auto result = make_numeric_column(output_type,
+                                    input.size(),
+                                    cudf::detail::copy_bitmask(input.parent(), stream, mr),
+                                    input.null_count(),
+                                    stream,
+                                    mr);
+  if (input.null_count() == input.size()) { return result; }
   auto data          = get_input_data(input, stream);
   auto non_null_rows = input.size() - input.null_count();
   auto utf8_literal =
     execution_spec_accessor::executor(prog) == regex_ir::executor_kind::PACKED_UTF8_LITERAL;
-  auto average_bytes       = non_null_rows > 0 ? data.chars_bytes / non_null_rows : 0;
-  auto power_of_two_stride = average_bytes >= 128 && (average_bytes & (average_bytes - 1)) == 0;
+  // Only literal contains has a separate warp kernel. The scalar launch
+  // uses a bounded block size when we have no input-length information.
+  auto const average_bytes = execution_spec_accessor::has_warp_literal(prog)
+                               ? input_bytes(input, stream) / non_null_rows
+                               : 0;
+  auto const power_of_two_stride =
+    average_bytes >= 128 && (average_bytes & (average_bytes - 1)) == 0;
   // Power-of-two row strides give the warp literal reader naturally coalesced candidate rounds.
-  auto warp_parallel =
-    execution_spec_accessor::has_warp_literal(prog) && non_null_rows > 0 &&
-    (utf8_literal ? average_bytes > 191 || power_of_two_stride : average_bytes > 64);
+  auto const warp_parallel =
+    utf8_literal ? average_bytes > 191 || power_of_two_stride : average_bytes > 64;
   if (warp_parallel) {
     auto& prepared =
       execution_spec_accessor::kernel(prog, kernel_role::WARP_LITERAL, data.offset64);
@@ -689,7 +757,7 @@ std::unique_ptr<column> make_strings(rmm::device_uvector<pair_t> const& pairs,
                                      cudf::memory_resources mr)
 {
   return cudf::make_strings_column(
-    device_span<pair_t const>{pairs.data(), pairs.size()}, stream, mr.get_output_mr());
+    device_span<pair_t const>{pairs.data(), pairs.size()}, stream, mr);
 }
 
 std::unique_ptr<table> extract_impl(strings_column_view const& input,
@@ -711,15 +779,18 @@ std::unique_ptr<table> extract_impl(strings_column_view const& input,
 
   auto pair_count = static_cast<std::size_t>(input.size()) * static_cast<std::size_t>(groups);
   rmm::device_uvector<pair_t> pairs(pair_count, stream, mr.get_temporary_mr());
-  auto data      = get_input_data(input, stream);
-  auto& prepared = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
-  auto threads   = prepared.threads;
-  if (execution_spec_accessor::executor(prog) == regex_ir::executor_kind::ITERATIVE_THOMPSON &&
-      data.chars_bytes / data.rows <= 256) {
+  auto data           = get_input_data(input, stream);
+  auto& prepared      = execution_spec_accessor::kernel(prog, kernel_role::PRIMARY, data.offset64);
+  auto threads        = prepared.threads;
+  auto const executor = execution_spec_accessor::executor(prog);
+  auto const small_tagged =
+    executor == regex_ir::executor_kind::TAGGED_TABLE_DETERMINISTIC && data.rows <= 131072;
+  auto const small_rows =
+    (executor == regex_ir::executor_kind::ITERATIVE_THOMPSON || small_tagged) &&
+    input_bytes(input, stream) / data.rows <= 256;
+  if (small_rows && executor == regex_ir::executor_kind::ITERATIVE_THOMPSON) {
     threads = 128;
-  } else if (execution_spec_accessor::executor(prog) ==
-               regex_ir::executor_kind::TAGGED_TABLE_DETERMINISTIC &&
-             data.rows <= 131072 && data.chars_bytes / data.rows <= 256) {
+  } else if (small_rows && small_tagged) {
     // Spread short-row capture batches across more multiprocessors rather than
     // leaving them in a small number of register-heavy blocks.
     threads = std::ranges::min(threads, 256U);
@@ -731,7 +802,7 @@ std::unique_ptr<table> extract_impl(strings_column_view const& input,
   for (size_type group = 0; group < groups; ++group) {
     spans.emplace_back(pairs.data() + static_cast<std::size_t>(group) * input.size(), input.size());
   }
-  auto columns = cudf::make_strings_column_batch(spans, stream, mr.get_output_mr());
+  auto columns = cudf::make_strings_column_batch(spans, stream, mr);
   return std::make_unique<table>(std::move(columns));
 }
 
@@ -766,18 +837,13 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
   }
   if (input.is_empty()) { return make_empty_lists_column(data_type{type_id::STRING}); }
 
-  auto counts     = make_numeric_column(data_type{type_id::INT32},
-                                    input.size(),
-                                    mask_state::UNALLOCATED,
-                                    stream,
-                                    mr.get_temporary_mr());
-  auto validity   = make_numeric_column(data_type{type_id::BOOL8},
-                                      input.size(),
-                                      mask_state::UNALLOCATED,
-                                      stream,
-                                      mr.get_temporary_mr());
-  auto data       = get_input_data(input, stream);
-  auto cache_plan = select_span_cache(data, prog, stream, mr.get_temporary_mr());
+  auto counts = make_numeric_column(
+    data_type{type_id::INT64}, input.size(), mask_state::UNALLOCATED, stream, mr.as_temporary());
+  auto validity = make_numeric_column(
+    data_type{type_id::BOOL8}, input.size(), mask_state::UNALLOCATED, stream, mr.as_temporary());
+  auto data = get_input_data(input, stream);
+  auto cache_plan =
+    select_span_cache(data, input, prog, std::nullopt, stream, mr.get_temporary_mr());
   std::optional<rmm::device_uvector<std::int64_t>> cache;
   std::optional<rmm::device_uvector<std::uint8_t>> overflow;
   if (cache_plan) {
@@ -809,7 +875,7 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
   }
 
   auto [offsets, total] = cudf::detail::make_offsets_child_column(
-    counts->view().begin<size_type>(), counts->view().end<size_type>(), stream, mr);
+    counts->view().begin<std::int64_t>(), counts->view().end<std::int64_t>(), stream, mr);
   rmm::device_uvector<pair_t> pairs(total, stream, mr.get_temporary_mr());
   if (total > 0) {
     if (cache_plan) {
@@ -859,10 +925,9 @@ std::unique_ptr<column> enumerate_impl(strings_column_view const& input,
 
   auto [null_mask, null_count] = [&]() -> std::pair<cuda::device_buffer<bitmask_type>, size_type> {
     if (findall) {
-      return {cudf::detail::copy_bitmask(input.parent(), stream, mr.get_output_mr()),
-              input.null_count()};
+      return {cudf::detail::copy_bitmask(input.parent(), stream, mr), input.null_count()};
     }
-    auto converted = cudf::bools_to_mask(validity->view(), stream, mr.get_output_mr());
+    auto converted = cudf::bools_to_mask(validity->view(), stream, mr);
     return {std::move(*converted.first), converted.second};
   }();
   return make_lists_column(
@@ -927,14 +992,13 @@ std::vector<replacement_piece> parse_backref_replacement(std::string_view replac
       continue;
     }
 
-    std::uint64_t capture = 0;
+    auto const max_group = std::min(group_count.value_or(99), size_type{99});
+    size_type capture    = 0;
     for (auto index = capture_begin; index < capture_end; ++index) {
-      capture = capture * 10U + static_cast<std::uint64_t>(replacement[index] - '0');
+      capture = capture * 10 + (replacement[index] - '0');
+      CUDF_EXPECTS(capture <= max_group,
+                   "Group index numbers must be in the range 0 to group count");
     }
-    auto max_group =
-      group_count.has_value() ? std::ranges::min(*group_count, size_type{99}) : size_type{99};
-    CUDF_EXPECTS(capture <= static_cast<std::uint64_t>(max_group),
-                 "Group index numbers must be in the range 0 to group count");
     flush_literal();
     result.push_back({{}, static_cast<size_type>(capture)});
     position = uses_backslash ? capture_end : capture_end + 1;
@@ -949,16 +1013,14 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
                                      cudf::memory_resources mr)
 {
   if (input.is_empty()) { return make_empty_column(type_id::STRING); }
-  if (prog.pattern.empty()) {
-    return std::make_unique<column>(input.parent(), stream, mr.get_output_mr());
+  if (prog.op == operation::REPLACE && execution_spec_accessor::empty_program(prog)) {
+    return std::make_unique<column>(input.parent(), stream, mr);
   }
-  auto sizes         = make_numeric_column(data_type{type_id::INT32},
-                                   input.size(),
-                                   mask_state::UNALLOCATED,
-                                   stream,
-                                   mr.get_temporary_mr());
+  auto sizes = make_numeric_column(
+    data_type{type_id::INT32}, input.size(), mask_state::UNALLOCATED, stream, mr.as_temporary());
   auto data          = get_input_data(input, stream);
-  auto average_bytes = data.chars_bytes / data.rows;
+  auto const bytes   = input_bytes(input, stream);
+  auto average_bytes = bytes / data.rows;
   auto executor      = execution_spec_accessor::executor(prog);
   auto literal       = executor == regex_ir::executor_kind::SINGLE_BYTE_LITERAL ||
                  executor == regex_ir::executor_kind::PACKED_ASCII_LITERAL ||
@@ -974,7 +1036,7 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
                         mr.get_temporary_mr(),
                         args...);
   };
-  auto cache_plan = select_span_cache(data, prog, stream, mr.get_temporary_mr());
+  auto cache_plan = select_span_cache(data, input, prog, bytes, stream, mr.get_temporary_mr());
   std::optional<rmm::device_uvector<std::int64_t>> cache;
   std::optional<rmm::device_uvector<std::uint8_t>> overflow;
   std::optional<rmm::device_uvector<size_type>> match_counts;
@@ -1025,12 +1087,11 @@ std::unique_ptr<column> replace_impl(strings_column_view const& input,
       launch_replace(emit_kernel, chars.data(), offsets->view().head<void>());
     }
   }
-  return make_strings_column(
-    input.size(),
-    std::move(offsets),
-    std::move(chars),
-    input.null_count(),
-    cudf::detail::copy_bitmask(input.parent(), stream, mr.get_output_mr()));
+  return make_strings_column(input.size(),
+                             std::move(offsets),
+                             std::move(chars),
+                             input.null_count(),
+                             cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
 
 struct split_result {
@@ -1041,7 +1102,7 @@ struct split_result {
 
 struct split_pair_reader {
   pair_t const* pairs;
-  size_type const* offsets;
+  cudf::detail::input_offsetalator offsets;
   size_type column_index;
 
   __device__ pair_t operator()(size_type row) const
@@ -1052,6 +1113,112 @@ struct split_pair_reader {
   }
 };
 
+bool use_native_literal_split(strings_column_view const& input,
+                              execution_spec const& prog,
+                              cudf::memory_resources mr)
+{
+  return !execution_spec_accessor::split_literal_per_row(prog) && input.offset() == 0 &&
+         execution_spec_accessor::options(prog).maxsplit != std::numeric_limits<size_type>::max() &&
+         mr.get_output_mr() == mr.get_temporary_mr() &&
+         mr.get_temporary_mr() == cudf::get_current_device_resource_ref();
+}
+
+template <bool Reverse, typename Visit>
+__device__ size_type
+visit_literal_delimiters(string_view input, string_view delimiter, size_type limit, Visit visit)
+{
+  auto const width = delimiter.size_bytes();
+  auto const last  = input.size_bytes() - width;
+  auto pos         = Reverse ? last : 0;
+  size_type count  = 0;
+  while (pos >= 0 && pos <= last && count < limit) {
+    if (delimiter.compare(input.data() + pos, width) == 0) {
+      visit(pos);
+      ++count;
+      pos += Reverse ? -width : width;
+    } else {
+      pos += Reverse ? -1 : 1;
+    }
+  }
+  return count;
+}
+
+template <bool Reverse>
+std::pair<std::unique_ptr<column>, rmm::device_uvector<pair_t>> split_literal_tokens(
+  strings_column_view const& input,
+  string_view delimiter,
+  size_type maxsplit,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
+{
+  auto const limit          = std::numeric_limits<size_type>::max() - 1;
+  auto const splits         = maxsplit > 0 ? std::min(maxsplit, limit) : limit;
+  auto const device_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto const strings        = *device_strings;
+  auto const policy         = rmm::exec_policy_nosync(stream, mr.get_temporary_mr());
+  auto const rows           = cuda::counting_iterator<size_type>{0};
+  auto counts = rmm::device_uvector<size_type>(input.size(), stream, mr.get_temporary_mr());
+  thrust::transform(
+    policy,
+    rows,
+    rows + input.size(),
+    counts.begin(),
+    [strings, delimiter, splits] __device__(size_type row) -> size_type {
+      if (strings.is_null(row)) { return 0; }
+      auto const text = strings.element<string_view>(row);
+      return visit_literal_delimiters<Reverse>(text, delimiter, splits, [](size_type) {}) + 1;
+    });
+
+  auto [offsets, total] =
+    cudf::detail::make_offsets_child_column(counts.begin(), counts.end(), stream, mr);
+  auto const positions = cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
+  auto pairs           = rmm::device_uvector<pair_t>(total, stream, mr.get_temporary_mr());
+  thrust::for_each_n(
+    policy,
+    rows,
+    input.size(),
+    [strings, delimiter, positions, output = pairs.data()] __device__(size_type row) {
+      auto const begin = positions[row];
+      auto const end   = positions[row + 1];
+      if (begin == end) { return; }
+      auto const text  = strings.element<string_view>(row);
+      auto const chars = text.empty() ? "" : text.data();
+      auto boundary    = Reverse ? text.size_bytes() : 0;
+      auto index       = Reverse ? end : begin;
+      auto const write = [output, chars](auto slot, size_type first, size_type last) {
+        output[slot] = pair_t{chars + first, last - first};
+      };
+      visit_literal_delimiters<Reverse>(
+        text, delimiter, static_cast<size_type>(end - begin - 1), [&](size_type pos) {
+          auto const after = pos + delimiter.size_bytes();
+          if constexpr (Reverse) {
+            write(--index, after, boundary);
+            boundary = pos;
+          } else {
+            write(index++, boundary, pos);
+            boundary = after;
+          }
+        });
+      if constexpr (Reverse) {
+        write(--index, 0, boundary);
+      } else {
+        write(index, boundary, text.size_bytes());
+      }
+    });
+  return {std::move(offsets), std::move(pairs)};
+}
+
+auto split_literal_tokens(strings_column_view const& input,
+                          string_view delimiter,
+                          size_type maxsplit,
+                          bool reverse,
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr)
+{
+  return reverse ? split_literal_tokens<true>(input, delimiter, maxsplit, stream, mr)
+                 : split_literal_tokens<false>(input, delimiter, maxsplit, stream, mr);
+}
+
 split_result generate_split_pairs(strings_column_view const& input,
                                   execution_spec const& prog,
                                   bool offsets_are_output,
@@ -1059,18 +1226,15 @@ split_result generate_split_pairs(strings_column_view const& input,
                                   cudf::memory_resources mr)
 {
   CUDF_EXPECTS(!prog.pattern.empty(), "Parameter pattern must not be empty");
-  auto reverse  = prog.op == operation::RSPLIT || prog.op == operation::RSPLIT_RECORD;
-  auto maxsplit = execution_spec_accessor::options(prog).maxsplit;
-  auto reverse_limited =
-    reverse && maxsplit > 0 && maxsplit < std::numeric_limits<size_type>::max();
+  auto reverse         = prog.op == operation::RSPLIT || prog.op == operation::RSPLIT_RECORD;
+  auto maxsplit        = execution_spec_accessor::options(prog).maxsplit;
+  auto reverse_limited = reverse && maxsplit > 0;
 
-  auto counts     = make_numeric_column(data_type{type_id::INT32},
-                                    input.size(),
-                                    mask_state::UNALLOCATED,
-                                    stream,
-                                    mr.get_temporary_mr());
-  auto data       = get_input_data(input, stream);
-  auto cache_plan = select_span_cache(data, prog, stream, mr.get_temporary_mr());
+  auto counts = make_numeric_column(
+    data_type{type_id::INT64}, input.size(), mask_state::UNALLOCATED, stream, mr.as_temporary());
+  auto data = get_input_data(input, stream);
+  auto cache_plan =
+    select_span_cache(data, input, prog, std::nullopt, stream, mr.get_temporary_mr());
   std::optional<rmm::device_uvector<std::int64_t>> cache;
   std::optional<rmm::device_uvector<std::uint8_t>> overflow;
   if (cache_plan) {
@@ -1096,43 +1260,34 @@ split_result generate_split_pairs(strings_column_view const& input,
     launch(size_kernel, data, stream, mr.get_temporary_mr(), counts->mutable_view().head<void>());
   }
 
-  auto maximum = cudf::reduce(counts->view(),
-                              *make_max_aggregation<reduce_aggregation>(),
-                              data_type{type_id::INT32},
-                              stream,
-                              mr.get_temporary_mr());
-  auto columns = static_cast<numeric_scalar<size_type> const&>(*maximum).value(stream);
-  if (reverse_limited) { columns = std::ranges::min(columns, maxsplit + 1); }
-  columns = std::ranges::max(columns, size_type{1});
-
-  auto effective_count =
-    cuda::proclaim_return_type<size_type>([reverse_limited, maxsplit] __device__(size_type count) {
-      return reverse_limited ? cuda::std::ranges::min(count, maxsplit + 1) : count;
+  auto const effective_count = cuda::proclaim_return_type<std::int64_t>(
+    [reverse_limited, maxsplit] __device__(std::int64_t count) {
+      auto const bound = reverse_limited ? std::int64_t{maxsplit} + 1 : std::int64_t{1} << 31;
+      return count > bound ? bound : count;
     });
-  auto effective_begin =
-    cuda::transform_iterator(counts->view().begin<size_type>(), effective_count);
-  auto effective_end = effective_begin + input.size();
-  auto offsets_mr =
+  auto const counts_data     = counts->view().data<std::int64_t>();
+  auto const effective_begin = cuda::transform_iterator(counts_data, effective_count);
+  auto const effective_end   = effective_begin + input.size();
+  auto const offsets_mr =
     offsets_are_output ? mr : cudf::memory_resources{mr.get_temporary_mr(), mr.get_temporary_mr()};
   auto [effective_offsets, effective_total] =
     cudf::detail::make_offsets_child_column(effective_begin, effective_end, stream, offsets_mr);
 
-  std::unique_ptr<column> full_offsets;
-  auto full_total = effective_total;
-  if (reverse_limited) {
-    std::tie(full_offsets, full_total) = cudf::detail::make_offsets_child_column(
-      counts->view().begin<size_type>(),
-      counts->view().end<size_type>(),
-      stream,
-      cudf::memory_resources{mr.get_temporary_mr(), mr.get_temporary_mr()});
+  // Only the table form needs to know the maximum number of fields.
+  auto columns = std::int64_t{1};
+  if (!offsets_are_output) {
+    columns = thrust::reduce(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+                             effective_begin,
+                             effective_end,
+                             std::int64_t{1},
+                             cuda::maximum{});
   }
 
   rmm::device_uvector<pair_t> pairs(effective_total, stream, mr.get_temporary_mr());
   rmm::device_uvector<std::int64_t> spans(
-    static_cast<std::size_t>(full_total) * 2, stream, mr.get_temporary_mr());
+    static_cast<std::size_t>(effective_total) * 2, stream, mr.get_temporary_mr());
   if (effective_total > 0) {
     auto effective_data = effective_offsets->view().data<size_type>();
-    auto full_data      = reverse_limited ? full_offsets->view().data<size_type>() : effective_data;
     if (cache_plan) {
       auto write_cached = [&](auto* input_offsets) {
         thrust::for_each_n(
@@ -1145,7 +1300,7 @@ split_result generate_split_pairs(strings_column_view const& input,
                                                                               cache->data(),
                                                                               overflow->data(),
                                                                               effective_data,
-                                                                              full_data,
+                                                                              counts_data,
                                                                               pairs.data(),
                                                                               cache_plan.capacity,
                                                                               cache_plan.shift,
@@ -1163,7 +1318,7 @@ split_result generate_split_pairs(strings_column_view const& input,
              mr.get_temporary_mr(),
              pairs.data(),
              effective_data,
-             full_data,
+             counts_data,
              spans.data(),
              overflow->data());
     } else {
@@ -1174,11 +1329,11 @@ split_result generate_split_pairs(strings_column_view const& input,
              mr.get_temporary_mr(),
              pairs.data(),
              effective_data,
-             full_data,
+             counts_data,
              spans.data());
     }
   }
-  return {std::move(pairs), std::move(effective_offsets), columns};
+  return {std::move(pairs), std::move(effective_offsets), static_cast<size_type>(columns)};
 }
 
 std::unique_ptr<column> split_record_impl(strings_column_view const& input,
@@ -1187,16 +1342,34 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
                                           cudf::memory_resources mr)
 {
   CUDF_EXPECTS(!prog.pattern.empty(), "Parameter pattern must not be empty");
+  if (input.is_empty()) { return make_empty_lists_column(data_type{type_id::STRING}); }
+  if (input.size() == input.null_count()) {
+    CUDF_EXPECTS(input.size() < std::numeric_limits<size_type>::max(),
+                 "Size of output exceeds the column size limit",
+                 std::overflow_error);
+    return cudf::lists::detail::make_all_nulls_lists_column(
+      input.size(), data_type{type_id::STRING}, stream, mr);
+  }
   if (auto const& literal = execution_spec_accessor::split_literal(prog); literal) {
     auto const delimiter = string_scalar(*literal, true, stream, mr.get_temporary_mr());
     auto const limit     = execution_spec_accessor::options(prog).maxsplit;
-    return prog.op == operation::RSPLIT_RECORD
-             ? cudf::strings::detail::rsplit_record(
-                 input, delimiter, limit, stream, mr.get_output_mr())
-             : cudf::strings::detail::split_record(
-                 input, delimiter, limit, stream, mr.get_output_mr());
+    auto const reverse   = prog.op == operation::RSPLIT_RECORD;
+    if (use_native_literal_split(input, prog, mr)) {
+      return reverse ? cudf::strings::detail::rsplit_record(input, delimiter, limit, stream, mr)
+                     : cudf::strings::detail::split_record(input, delimiter, limit, stream, mr);
+    }
+    auto [offsets, pairs] =
+      split_literal_tokens(input, delimiter.value(stream), limit, reverse, stream, mr);
+    CUDF_EXPECTS(pairs.size() < static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
+                 "Size of output exceeds the column size limit",
+                 std::overflow_error);
+    auto strings_output = make_strings(pairs, stream, mr);
+    return make_lists_column(input.size(),
+                             std::move(offsets),
+                             std::move(strings_output),
+                             input.null_count(),
+                             cudf::detail::copy_bitmask(input.parent(), stream, mr));
   }
-  if (input.is_empty()) { return make_empty_lists_column(data_type{type_id::STRING}); }
 
   auto result         = generate_split_pairs(input, prog, true, stream, mr);
   auto strings_output = make_strings(result.pairs, stream, mr);
@@ -1204,7 +1377,25 @@ std::unique_ptr<column> split_record_impl(strings_column_view const& input,
                            std::move(result.offsets),
                            std::move(strings_output),
                            input.null_count(),
-                           cudf::detail::copy_bitmask(input.parent(), stream, mr.get_output_mr()));
+                           cudf::detail::copy_bitmask(input.parent(), stream, mr));
+}
+
+std::unique_ptr<table> make_split_table(size_type rows,
+                                        device_span<pair_t const> pairs,
+                                        cudf::detail::input_offsetalator offsets,
+                                        size_type columns,
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
+{
+  std::vector<std::unique_ptr<column>> result;
+  result.reserve(columns);
+  for (size_type index = 0; index < columns; ++index) {
+    auto begin = cudf::detail::make_counting_transform_iterator(
+      0, split_pair_reader{pairs.data(), offsets, index});
+    result.emplace_back(
+      cudf::strings::detail::make_strings_column(begin, begin + rows, stream, mr));
+  }
+  return std::make_unique<table>(std::move(result));
 }
 
 std::unique_ptr<table> split_table_impl(strings_column_view const& input,
@@ -1212,30 +1403,42 @@ std::unique_ptr<table> split_table_impl(strings_column_view const& input,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
 {
-  if (auto const& literal = execution_spec_accessor::split_literal(prog); literal) {
-    auto const delimiter = string_scalar(*literal, true, stream, mr.get_temporary_mr());
-    auto const limit     = execution_spec_accessor::options(prog).maxsplit;
-    return prog.op == operation::RSPLIT
-             ? cudf::strings::detail::rsplit(input, delimiter, limit, stream, mr.get_output_mr())
-             : cudf::strings::detail::split(input, delimiter, limit, stream, mr.get_output_mr());
-  }
   if (input.is_empty()) {
     std::vector<std::unique_ptr<column>> columns;
     columns.emplace_back(make_empty_column(type_id::STRING));
     return std::make_unique<table>(std::move(columns));
   }
 
-  auto result       = generate_split_pairs(input, prog, false, stream, mr);
-  auto offsets_data = result.offsets->view().data<size_type>();
-  std::vector<std::unique_ptr<column>> columns;
-  columns.reserve(result.columns);
-  for (size_type index = 0; index < result.columns; ++index) {
-    auto begin = cudf::detail::make_counting_transform_iterator(
-      0, split_pair_reader{result.pairs.data(), offsets_data, index});
-    columns.emplace_back(cudf::strings::detail::make_strings_column(
-      begin, begin + input.size(), stream, mr.get_output_mr()));
+  if (auto const& literal = execution_spec_accessor::split_literal(prog); literal) {
+    auto const delimiter = string_scalar(*literal, true, stream, mr.get_temporary_mr());
+    auto const limit     = execution_spec_accessor::options(prog).maxsplit;
+    auto const reverse   = prog.op == operation::RSPLIT;
+    if (use_native_literal_split(input, prog, mr)) {
+      return reverse ? cudf::strings::detail::rsplit(input, delimiter, limit, stream, mr)
+                     : cudf::strings::detail::split(input, delimiter, limit, stream, mr);
+    }
+    auto const [offsets, pairs] = split_literal_tokens(
+      input, delimiter.value(stream), limit, reverse, stream, mr.as_temporary());
+    auto const offsets_data =
+      cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
+    auto const counts = cudf::detail::make_counting_transform_iterator(
+      0, cuda::proclaim_return_type<size_type>([offsets_data] __device__(size_type row) {
+        return static_cast<size_type>(offsets_data[row + 1] - offsets_data[row]);
+      }));
+    auto const columns = thrust::reduce(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+                                        counts,
+                                        counts + input.size(),
+                                        size_type{1},
+                                        cuda::maximum{});
+    return make_split_table(
+      input.size(), {pairs.data(), pairs.size()}, offsets_data, columns, stream, mr);
   }
-  return std::make_unique<table>(std::move(columns));
+
+  auto result = generate_split_pairs(input, prog, false, stream, mr);
+  auto const offsets =
+    cudf::detail::offsetalator_factory::make_input_iterator(result.offsets->view());
+  return make_split_table(
+    input.size(), {result.pairs.data(), result.pairs.size()}, offsets, result.columns, stream, mr);
 }
 }  // namespace detail
 
@@ -1270,12 +1473,11 @@ execution_spec::execution_spec(std::string_view pattern,
   : pattern{pattern}, op{operation}, flags{flags}, captures{captures}, options{program_options}
 {
   try {
-    auto compile_pattern           = normalize_pattern(pattern);
     auto compile_options           = make_compile_options(flags);
     compile_options.capture_groups = captures == strings::capture_groups::EXTRACT;
     if (operation == operation::EXTRACT_SINGLE && program_options.group.has_value()) {
       compile_options.extract_capture_group =
-        static_cast<std::uint32_t>(*program_options.group + 1);
+        static_cast<std::uint32_t>(std::int64_t{*program_options.group} + 1);
     }
     auto internal = internal_operation(operation);
     if (operation == operation::FINDALL && captures == strings::capture_groups::NON_CAPTURE) {
@@ -1306,16 +1508,16 @@ execution_spec::execution_spec(std::string_view pattern,
 
     auto compiled = [&] {
       if (!native_replace) {
-        return regex_ir::compile(compile_pattern, internal, std::nullopt, compile_options);
+        return regex_ir::compile(pattern, internal, std::nullopt, compile_options);
       }
       try {
-        return regex_ir::compile(compile_pattern,
+        return regex_ir::compile(pattern,
                                  regex_ir::operation_kind::REPLACE,
                                  codegen::encode_replacement(replacement),
                                  compile_options);
       } catch (std::invalid_argument const& error) {
         if (operation != operation::REPLACE_WITH_BACKREFS) { throw; }
-        auto fallback = regex_ir::compile(compile_pattern, internal, std::nullopt, compile_options);
+        auto fallback    = regex_ir::compile(pattern, internal, std::nullopt, compile_options);
         validation_error = error.what();
         replacement      = detail::literal_replacement("");
         native_replace   = false;
@@ -1344,25 +1546,22 @@ execution_spec::execution_spec(std::string_view pattern,
     auto const split_operation = operation == operation::SPLIT || operation == operation::RSPLIT ||
                                  operation == operation::SPLIT_RECORD ||
                                  operation == operation::RSPLIT_RECORD;
-    // This metadata proves a single nonempty literal language from the parsed
-    // IR, including escaped, grouped and singleton-class spellings.
-    // Retain the packed JIT matcher for multibyte delimiters, whose native
-    // split path can cost more than the literal matcher and span generation.
-    std::optional<std::string> split_literal;
-    if (split_operation && exact_literal_bytes && !exact_literal_bytes->empty() &&
-        std::ranges::all_of(*exact_literal_bytes, [](unsigned char byte) {
-          constexpr auto ascii_limit = 128U;
-          return byte < ascii_limit;
-        })) {
-      split_literal = exact_literal_bytes;
-    }
-    // Regex rsplit keeps the last forward, nonoverlapping matches. Native
-    // rsplit searches backwards, which is equivalent only for unbordered
-    // delimiters ("aba" on "ababa" distinguishes the two policies).
     auto const reverse_split =
       operation == operation::RSPLIT || operation == operation::RSPLIT_RECORD;
-    if (split_literal && reverse_split && has_literal_overlap(*split_literal)) {
-      split_literal.reset();
+    std::optional<std::string> split_literal;
+    bool split_literal_per_row = false;
+    if (split_operation && exact_literal_bytes && !exact_literal_bytes->empty()) {
+      auto const ascii =
+        std::ranges::all_of(*exact_literal_bytes, [](unsigned char byte) { return byte < 128U; });
+      // Nonoverlapping exact literals can take the ASCII string fast path.
+      // For overlapping reverse splits, eligibility determines which match
+      // order is observable, including for multibyte literals.
+      auto const overlapping = reverse_split && has_literal_overlap(*exact_literal_bytes);
+      if (overlapping ? is_native_split_literal(pattern, compile_options, flags) : ascii) {
+        split_literal = exact_literal_bytes;
+        // A reverse search visits only the selected nonoverlapping delimiters.
+        split_literal_per_row = overlapping;
+      }
     }
     auto const allow_span_cache = program_options.span_cache_policy == span_cache_policy::FORCE ||
                                   (program_options.span_cache_policy == span_cache_policy::AUTO &&
@@ -1572,17 +1771,19 @@ execution_spec::execution_spec(std::string_view pattern,
         break;
       }
     }
-    _impl                       = std::make_unique<compiled_spec>();
-    _impl->capture_count        = capture_count;
-    _impl->matcher              = std::move(matcher);
-    _impl->operation            = kernel_operation;
-    _impl->workspace_bytes      = compiled.workspace_bytes;
-    _impl->recipes              = std::move(recipes);
-    _impl->executor             = executor;
-    _impl->cache_values         = cache_values;
-    _impl->uses_character_flags = repeated_builtin.has_value();
-    _impl->validation_error     = std::move(validation_error);
-    _impl->split_literal        = std::move(split_literal);
+    _impl                        = std::make_unique<compiled_spec>();
+    _impl->capture_count         = capture_count;
+    _impl->matcher               = std::move(matcher);
+    _impl->operation             = kernel_operation;
+    _impl->workspace_bytes       = compiled.workspace_bytes;
+    _impl->recipes               = std::move(recipes);
+    _impl->executor              = executor;
+    _impl->cache_values          = cache_values;
+    _impl->uses_character_flags  = repeated_builtin.has_value();
+    _impl->empty_program         = compiled.empty_program;
+    _impl->validation_error      = std::move(validation_error);
+    _impl->split_literal         = std::move(split_literal);
+    _impl->split_literal_per_row = split_literal_per_row;
   } catch (std::invalid_argument const& error) {
     CUDF_FAIL(error.what());
   }
@@ -1590,6 +1791,29 @@ execution_spec::execution_spec(std::string_view pattern,
 
 execution_spec::~execution_spec() = default;
 size_type execution_spec::groups_count() const { return _impl->capture_count; }
+
+pattern_info inspect_pattern(std::string_view pattern, regex_flags flags, capture_groups captures)
+{
+  try {
+    auto options           = make_compile_options(flags);
+    options.capture_groups = captures == capture_groups::EXTRACT;
+    auto const ir          = regex_ir::compile_automata(pattern, options);
+    auto instructions      = std::size_t{0};
+    std::vector<regex_ir::automata_ir const*> pending{&ir};
+    while (!pending.empty()) {
+      auto const* program = pending.back();
+      pending.pop_back();
+      instructions += program->states.size();
+      for (auto const& assertion : program->lookarounds) {
+        pending.push_back(&assertion);
+      }
+    }
+    return {static_cast<int32_t>(instructions), static_cast<int32_t>(ir.capture_count)};
+  } catch (regex_ir::compile_failure const& error) {
+    CUDF_FAIL(
+      std::format("regex compilation failed at byte {}: {}", error.source.offset, error.message));
+  }
+}
 
 execution_handle get_spec(std::string_view pattern,
                           operation op,
@@ -1609,18 +1833,21 @@ execution_handle get_spec(std::string_view pattern,
   return result;
 }
 
-std::unique_ptr<column> execute_column(strings_column_view const& input,
+std::unique_ptr<column> execute_column(strings_column_view const& original,
                                        execution_spec const& spec,
                                        cuda::stream_ref stream,
                                        cudf::memory_resources mr)
 {
+  if (spec.op == operation::CONTAINS || spec.op == operation::MATCHES) {
+    return detail::fixed_result(original, spec, data_type{type_id::BOOL8}, stream, mr);
+  }
+  if (spec.op == operation::COUNT || spec.op == operation::FIND) {
+    return detail::fixed_result(original, spec, data_type{type_id::INT32}, stream, mr);
+  }
+
+  auto storage     = materialize_missing_offsets(original, stream, mr);
+  auto const input = storage ? strings_column_view{*storage} : original;
   switch (spec.op) {
-    case operation::CONTAINS:
-    case operation::MATCHES:
-      return detail::fixed_result(input, spec, data_type{type_id::BOOL8}, stream, mr);
-    case operation::COUNT:
-    case operation::FIND:
-      return detail::fixed_result(input, spec, data_type{type_id::INT32}, stream, mr);
     case operation::EXTRACT_SINGLE: {
       if (input.is_empty()) { return make_empty_column(type_id::STRING); }
       auto group = spec.options.group.value();
@@ -1642,11 +1869,13 @@ std::unique_ptr<column> execute_column(strings_column_view const& input,
   }
 }
 
-std::unique_ptr<table> execute_table(strings_column_view const& input,
+std::unique_ptr<table> execute_table(strings_column_view const& original,
                                      execution_spec const& spec,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
 {
+  auto storage     = materialize_missing_offsets(original, stream, mr);
+  auto const input = storage ? strings_column_view{*storage} : original;
   if (spec.op == operation::EXTRACT) { return detail::extract_impl(input, spec, stream, mr); }
   CUDF_EXPECTS(spec.op == operation::SPLIT || spec.op == operation::RSPLIT,
                "Regex operation requires a column result");

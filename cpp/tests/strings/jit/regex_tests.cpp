@@ -11,6 +11,12 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/null_mask.hpp>
+#include <cudf/strings/contains.hpp>
+#include <cudf/strings/extract.hpp>
+#include <cudf/strings/findall.hpp>
+#include <cudf/strings/regex/regex_program.hpp>
+#include <cudf/strings/replace_re.hpp>
+#include <cudf/strings/split/split_re.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/strings/utilities.hpp>
 #include <cudf/table/table.hpp>
@@ -115,10 +121,9 @@ TEST_F(RegexJitProgramTest, ScopedFlags)
     SCOPED_TRACE(test.pattern);
     SCOPED_TRACE(test.text);
     cudf::test::strings_column_wrapper input({test.text});
-    auto program = cudf::strings::detail::regex_jit::get_spec(
-      test.pattern, cudf::strings::detail::regex_jit::operation::CONTAINS);
-    auto result =
-      cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *program);
+    auto program = cudf::strings::regex_program::create(
+      test.pattern, cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+    auto result = cudf::strings::contains_re(cudf::strings_column_view{input}, *program);
     cudf::test::fixed_width_column_wrapper<bool> expected({test.expected});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expected);
   }
@@ -127,10 +132,9 @@ TEST_F(RegexJitProgramTest, ScopedFlags)
 TEST_F(RegexJitProgramTest, ScopedFlagsPreserveCaptures)
 {
   cudf::test::strings_column_wrapper input({"ABc", "AbC", "abC"});
-  auto program = cudf::strings::detail::regex_jit::get_spec(
-    R"((?i:(a)(?-i:B))(?i:(c)))", cudf::strings::detail::regex_jit::operation::EXTRACT);
-  auto result =
-    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+  auto program = cudf::strings::regex_program::create(
+    R"((?i:(a)(?-i:B))(?i:(c)))", cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+  auto result = cudf::strings::extract(cudf::strings_column_view{input}, *program);
   cudf::test::strings_column_wrapper first({"A", "", ""}, {true, false, false});
   cudf::test::strings_column_wrapper second({"c", "", ""}, {true, false, false});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view().column(0), first);
@@ -144,9 +148,9 @@ TEST_F(RegexJitProgramTest, ScopedClassesCount)
   auto check      = [&](char const* pattern,
                    cudf::strings::regex_flags flags,
                    std::initializer_list<cudf::size_type> values) {
-    auto program = cudf::strings::detail::regex_jit::get_spec(
-      pattern, cudf::strings::detail::regex_jit::operation::COUNT, {}, flags);
-    auto result = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    auto program = cudf::strings::regex_program::create(
+      pattern, cudf::strings::regex_backend::EXPERIMENTAL_JIT, flags);
+    auto result = cudf::strings::count_re(view, *program);
     cudf::test::fixed_width_column_wrapper<cudf::size_type> expected(values.begin(), values.end());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expected);
   };
@@ -211,10 +215,9 @@ TEST_F(RegexJitProgramTest, Lookahead)
 {
   auto input = cudf::test::strings_column_wrapper({"ab", "ac", "a", "", "aab", "cab"});
   auto check = [&](std::string_view pattern, std::initializer_list<bool> values) {
-    auto program = cudf::strings::detail::regex_jit::get_spec(
-      pattern, cudf::strings::detail::regex_jit::operation::CONTAINS);
-    auto actual =
-      cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *program);
+    auto program =
+      cudf::strings::regex_program::create(pattern, cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+    auto actual = cudf::strings::contains_re(cudf::strings_column_view{input}, *program);
     cudf::test::fixed_width_column_wrapper<bool> expected(values.begin(), values.end());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, expected);
   };
@@ -227,10 +230,9 @@ TEST_F(RegexJitProgramTest, Lookbehind)
 {
   auto input = cudf::test::strings_column_wrapper({"ab", "cb", "b", "", "aab", "abc"});
   auto check = [&](std::string_view pattern, std::initializer_list<bool> values) {
-    auto program = cudf::strings::detail::regex_jit::get_spec(
-      pattern, cudf::strings::detail::regex_jit::operation::CONTAINS);
-    auto actual =
-      cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *program);
+    auto program =
+      cudf::strings::regex_program::create(pattern, cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+    auto actual = cudf::strings::contains_re(cudf::strings_column_view{input}, *program);
     cudf::test::fixed_width_column_wrapper<bool> expected(values.begin(), values.end());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, expected);
   };
@@ -315,22 +317,18 @@ TEST_F(RegexJitProgramTest, LookbehindCapturesOutsideMatch)
 {
   auto input   = cudf::test::strings_column_wrapper({"abc", "aabc", "bc", "a", "", "abc"},
                                                     {true, true, true, true, true, false});
-  auto program = cudf::strings::detail::regex_jit::get_spec(
-    R"((?<=([ab]+)([bc]+))$)", cudf::strings::detail::regex_jit::operation::EXTRACT);
-  auto actual =
-    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+  auto program = cudf::strings::regex_program::create(
+    R"((?<=([ab]+)([bc]+))$)", cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+  auto actual = cudf::strings::extract(cudf::strings_column_view{input}, *program);
   cudf::test::strings_column_wrapper first({"a", "aa", "b", "", "", ""},
                                            {true, true, true, false, false, false});
   cudf::test::strings_column_wrapper second({"bc", "bc", "c", "", "", ""},
                                             {true, true, true, false, false, false});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(actual->view().column(0), first);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(actual->view().column(1), second);
-  auto single = cudf::strings::detail::regex_jit::get_spec(
-    R"((?<=([ab]+)([bc]+))$)",
-    cudf::strings::detail::regex_jit::operation::EXTRACT_SINGLE,
-    {.group = 1});
-  auto selected =
-    cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *single);
+  auto single = cudf::strings::regex_program::create(
+    R"((?<=([ab]+)([bc]+))$)", cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+  auto selected = cudf::strings::extract_single(cudf::strings_column_view{input}, *single, 1);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*selected, second);
 }
 
@@ -338,10 +336,9 @@ TEST_F(RegexJitProgramTest, LookaheadCapturesOutsideMatch)
 {
   auto input =
     cudf::test::strings_column_wrapper({"aaa", "ab", "", "aaa"}, {true, true, true, false});
-  auto program = cudf::strings::detail::regex_jit::get_spec(
-    R"((?=(a+))a)", cudf::strings::detail::regex_jit::operation::EXTRACT);
-  auto actual =
-    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+  auto program = cudf::strings::regex_program::create(
+    R"((?=(a+))a)", cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+  auto actual = cudf::strings::extract(cudf::strings_column_view{input}, *program);
   cudf::test::strings_column_wrapper expected({"aaa", "a", "", ""}, {true, true, false, false});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(actual->view().column(0), expected);
 }
@@ -349,10 +346,9 @@ TEST_F(RegexJitProgramTest, LookaheadCapturesOutsideMatch)
 TEST_F(RegexJitProgramTest, NegativeLookaheadDiscardsCaptures)
 {
   auto input   = cudf::test::strings_column_wrapper({"abx", "abc", "a"});
-  auto program = cudf::strings::detail::regex_jit::get_spec(
-    R"(a(?!(b)c))", cudf::strings::detail::regex_jit::operation::EXTRACT);
-  auto actual =
-    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+  auto program = cudf::strings::regex_program::create(
+    R"(a(?!(b)c))", cudf::strings::regex_backend::EXPERIMENTAL_JIT);
+  auto actual = cudf::strings::extract(cudf::strings_column_view{input}, *program);
   cudf::test::strings_column_wrapper expected({"", "", ""}, {false, false, false});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(actual->view().column(0), expected);
 }

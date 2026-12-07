@@ -160,6 +160,9 @@ std::unique_ptr<column> extract_single(strings_column_view const& input,
 {
   if (input.is_empty()) { return make_empty_column(type_id::STRING); }
   if (prog.backend() == regex_backend::EXPERIMENTAL_JIT) {
+    CUDF_EXPECTS(group >= 0 && group < prog.groups_count(),
+                 "group parameter outside the range of capture groups found in the regex pattern",
+                 std::invalid_argument);
     regex_jit::execution_options options;
     options.group = group;
     auto const jit =

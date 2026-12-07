@@ -40,17 +40,22 @@ regex_program::regex_program(std::string_view pattern,
                              regex_flags flags,
                              capture_groups capture,
                              regex_backend backend)
-  : _pattern(pattern),
-    _flags(flags),
-    _capture(capture),
-    _impl(
-      std::make_unique<regex_program_impl>(detail::reprog::create_from(pattern, flags, capture)))
+  : _pattern(pattern), _flags(flags), _capture(capture), _impl([&] {
+      CUDF_EXPECTS(
+        backend == regex_backend::INTERPRETER || backend == regex_backend::EXPERIMENTAL_JIT,
+        "Unknown regex backend");
+      if (backend == regex_backend::EXPERIMENTAL_JIT) {
+        return std::make_unique<regex_program_impl>(
+          detail::regex_jit::inspect_pattern(pattern, flags, capture));
+      }
+      return std::make_unique<regex_program_impl>(
+        detail::reprog::create_from(pattern, flags, capture));
+    }())
 {
-  CUDF_EXPECTS(backend == regex_backend::INTERPRETER || backend == regex_backend::EXPERIMENTAL_JIT,
-               "Unknown regex backend");
-  _impl->backend  = backend;
   auto const* env = std::getenv("LIBCUDF_DISABLE_GLUSHKOV");
-  if (env == nullptr) { _impl->glushkov_prog = detail::build_glushkov_program(_impl->prog); }
+  if (_impl->prog && env == nullptr) {
+    _impl->glushkov_prog = detail::build_glushkov_program(*_impl->prog);
+  }
 }
 
 regex_backend regex_program::backend() const { return _impl->backend; }
@@ -71,19 +76,22 @@ regex_flags regex_program::flags() const { return _flags; }
 
 capture_groups regex_program::capture() const { return _capture; }
 
-int32_t regex_program::instructions_count() const { return _impl->prog.insts_count(); }
+int32_t regex_program::instructions_count() const { return _impl->info.instructions_count; }
 
-int32_t regex_program::groups_count() const { return _impl->prog.groups_count(); }
+int32_t regex_program::groups_count() const { return _impl->info.groups_count; }
 
 std::size_t regex_program::compute_working_memory_size(int32_t num_strings) const
 {
-  if (_impl->glushkov_prog.get() != nullptr) { return 0; }
+  if (backend() == regex_backend::EXPERIMENTAL_JIT || _impl->glushkov_prog.get() != nullptr) {
+    return 0;
+  }
   return detail::reprog_device::compute_working_memory_size(num_strings, instructions_count());
 }
 
 std::pair<literal_fast_path, std::string> regex_program::get_literal_fast_path() const
 {
-  return _impl->prog.check_for_literal_fast_path();
+  if (!_impl->prog) { return {literal_fast_path::NONE, {}}; }
+  return _impl->prog->check_for_literal_fast_path();
 }
 
 }  // namespace strings

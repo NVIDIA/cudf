@@ -24,16 +24,19 @@ struct worker {
   i32 end;
   char* workspace;
 
-  __device__ worker(i32 worker_index,
+  __device__ worker(i64 worker_index,
                     char* scratch       = nullptr,
                     i32 begin           = 0,
                     i32 limit           = max_i32,
                     i64 workspace_bytes = 0)
-    : index(worker_index),
-      end(limit),
-      workspace(scratch == nullptr ? nullptr : scratch + i64(worker_index) * workspace_bytes)
+    : index(limit), end(limit), workspace(nullptr)
   {
-    index += begin;
+    auto const row = worker_index + begin;
+    // Threads padding the last block can fall beyond the 32-bit row range.
+    if (row >= 0 && row < limit) {
+      index = static_cast<i32>(row);
+      if (scratch != nullptr) { workspace = scratch + worker_index * workspace_bytes; }
+    }
   }
 
   __device__ bool active(i32 rows) const { return index < rows && index < end; }
@@ -75,16 +78,6 @@ struct column {
   }
 };
 
-__device__ inline i64 advance(input input_value, i64 pos)
-{
-  auto strings = input_value.byte(pos);
-  auto width   = (strings & 0xe0) == 0xc0   ? 2
-                 : (strings & 0xf0) == 0xe0 ? 3
-                 : (strings & 0xf8) == 0xf0 ? 4
-                                            : 1;
-  return pos + width < input_value.size ? pos + width : input_value.size;
-}
-
 __device__ inline i32 character_index(input input_value, i64 byte_offset)
 {
   constexpr i64 packed_bytes    = sizeof(u64);
@@ -99,8 +92,7 @@ __device__ inline i32 character_index(input input_value, i64 byte_offset)
     position += packed_bytes;
     count += packed_bytes;
   }
-  // Keep the existing character-width behavior after the first non-ASCII block.
-  for (; position < byte_offset; position = advance(input_value, position)) {
+  for (; position < byte_offset; position = input_value.advance<false>(position)) {
     ++count;
   }
   return count;
@@ -113,7 +105,7 @@ __device__ inline bool next(input input_value, i64 begin, i64 end, i64& search)
     return true;
   }
   if (end == input_value.size) { return false; }
-  search = advance(input_value, end);
+  search = input_value.advance<false>(end);
   return true;
 }
 
@@ -176,7 +168,7 @@ __device__ void capture(worker worker_state, Column strings, string_pair* output
 template <i32 Slots>
 __device__ void cache_match(i64* cache,
                             i32 row,
-                            i32 count,
+                            i64 count,
                             i32 capacity,
                             char* overflow,
                             i64 const* spans,
@@ -214,7 +206,7 @@ inline constexpr bool reverse_enumeration =
 template <typename Matcher, i32 Slots, i32 Multiplier, bool Require, bool Cache, typename Column>
 __device__ void enumeration_size(worker worker_state,
                                  Column strings,
-                                 i32* sizes,
+                                 i64* sizes,
                                  char* validity,
                                  i64* cache      = nullptr,
                                  i32 capacity    = 0,
@@ -223,7 +215,7 @@ __device__ void enumeration_size(worker worker_state,
 {
   if (!worker_state.active(strings.rows)) { return; }
   auto row   = worker_state.index;
-  i32 count  = 0;
+  i64 count  = 0;
   bool valid = strings.valid(row);
   if (valid) {
     auto input_value = strings.load(row);
@@ -231,7 +223,7 @@ __device__ void enumeration_size(worker worker_state,
     if constexpr (reverse_enumeration<Matcher>) {
       using Pattern     = typename Matcher::policy;
       auto const result = Pattern::reverse_summary(input_value, 0, input_value.size, Cache ? 1 : 0);
-      count             = static_cast<i32>(result.count);
+      count             = result.count;
       if constexpr (Cache) {
         bool const selected = (static_cast<u32>(row) & ((u32{1} << cache_shift) - 1)) == 0;
         if (!selected || count > capacity) {
@@ -266,7 +258,10 @@ __device__ void enumeration_size(worker worker_state,
       }
     }
   }
-  sizes[row]    = count * Multiplier;
+  // Saturate at a value that the checked list scan will reject. The sum of
+  // these sizes over a column still fits in int64_t.
+  constexpr i64 overflow_size = i64{1} << 31;
+  sizes[row]    = count > (overflow_size - 1) / Multiplier ? overflow_size : count * Multiplier;
   validity[row] = valid && (!Require || count != 0);
 }
 
@@ -290,7 +285,8 @@ __device__ void enumeration_emit(worker worker_state,
   auto write = [&] {
     if constexpr (FindAll) {
       constexpr i32 slot = Groups == 0 ? 0 : 2;
-      output[cursor++]   = strings.pair(input_value, spans[slot], spans[slot + 1]);
+      output[cursor++]   = spans[slot] < 0 ? strings.pair(input_value, 0, 0)
+                                           : strings.pair(input_value, spans[slot], spans[slot + 1]);
     } else {
       for (i32 group = 1; group <= Groups; ++group) {
         output[cursor++] = strings.pair(input_value, spans[group * 2], spans[group * 2 + 1]);
@@ -418,7 +414,7 @@ __device__ void limited_replace(worker worker_state,
 template <typename Matcher, i32 Limit, bool Cache, bool StridedCache, typename Column>
 __device__ void split_size(worker worker_state,
                            Column strings,
-                           i32* output,
+                           i64* output,
                            i64* cache      = nullptr,
                            i32 capacity    = 0,
                            char* overflow  = nullptr,
@@ -444,15 +440,15 @@ __device__ void split_size(worker worker_state,
                           cached ? capacity + 1 : -1,
                           cached ? overflow + row : nullptr);
   }
-  output[row] = i32(count);
+  output[row] = count;
 }
 
 template <typename Matcher, i32 Limit, bool Reverse, bool OverflowOnly, typename Column>
 __device__ void split_emit(worker worker_state,
                            Column strings,
                            string_pair* output,
-                           i32 const* effective,
-                           i32 const* full,
+                           i32 const* offsets,
+                           i64 const* counts,
                            i64* buffer,
                            char const* overflow = nullptr)
 {
@@ -461,27 +457,21 @@ __device__ void split_emit(worker worker_state,
   if constexpr (OverflowOnly) {
     if (!overflow[row]) { return; }
   }
-  auto input_value = strings.load(row);
-  auto spans       = buffer + i64(full[row]) * 2;
+  auto input_value  = strings.load(row);
+  auto spans        = buffer + i64(offsets[row]) * 2;
+  auto const fields = offsets[row + 1] - offsets[row];
+  auto const skip   = Reverse ? counts[row] - fields : i64{0};
   Matcher::call(worker_state.workspace,
                 input_value.data,
                 input_value.size,
                 spans,
                 Reverse ? -1 : Limit,
-                -1,
-                nullptr);
-  i32 field_count = effective[row + 1] - effective[row];
-  i32 total       = full[row + 1] - full[row];
-  for (i32 index = 0; index < field_count; ++index) {
-    i32 source = Reverse && field_count < total && index != 0 ? total - field_count + index : index;
-    auto begin = spans[source * 2];
-    auto end   = spans[source * 2 + 1];
-    if constexpr (Reverse) {
-      if (field_count < total && index == 0) { end = spans[(total - field_count) * 2 + 1]; }
-    } else {
-      if (field_count < total && index == field_count - 1) { end = input_value.size; }
-    }
-    output[effective[row] + index] = strings.pair(input_value, begin, end);
+                fields,
+                nullptr,
+                skip);
+  for (i64 index = 0; index < fields; ++index) {
+    output[offsets[row] + index] =
+      strings.pair(input_value, spans[index * 2], spans[index * 2 + 1]);
   }
 }
 
@@ -525,9 +515,10 @@ __device__ void warp_literal(Column strings, char* output)
   constexpr u32 byte_ones           = static_cast<u32>(constants::packed_byte_ones);
   constexpr u32 byte_high_bits      = static_cast<u32>(constants::packed_byte_high_bits);
   auto lane                         = threadIdx.x % warp_size;
-  auto row                          = (threadIdx.x + blockDim.x * blockIdx.x) / warp_size;
-  if (row >= strings.rows) { return; }
-  bool found = false;
+  auto const warp_row               = (i64{blockIdx.x} * blockDim.x + threadIdx.x) / warp_size;
+  if (warp_row >= strings.rows) { return; }
+  auto const row = static_cast<i32>(warp_row);
+  bool found     = false;
   if (strings.valid(row)) {
     auto text = strings.load(row);
     auto last = text.size - Pattern::size;

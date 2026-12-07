@@ -695,7 +695,7 @@ std::optional<pointed_machine> make_pointed_machine(
   deterministic_machine const& alphabet)
 {
   try {
-    auto ast = parse_syntax_tree(ir.pattern, ir.options);
+    auto ast = parse_syntax_tree(ir.pattern_text(), ir.options);
     arena expressions;
     expressions.representatives = representatives;
     auto root                   = expressions.convert(*ast);
@@ -715,7 +715,7 @@ std::vector<boolean_nfa_machine> make_boolean_nfa_candidates(
   std::vector<boolean_nfa_machine> result;
   if (representatives.size() * 64 > ir.options.limits.max_transitions) { return result; }
   try {
-    auto ast = parse_syntax_tree(ir.pattern, ir.options);
+    auto ast = parse_syntax_tree(ir.pattern_text(), ir.options);
     arena expressions;
     expressions.representatives = representatives;
     auto root                   = expressions.convert(*ast);
@@ -774,7 +774,7 @@ std::optional<context_derivative_machine> make_context_derivative_machine(
     return std::nullopt;
   }
   try {
-    auto ast = parse_syntax_tree(ir.pattern, ir.options);
+    auto ast = parse_syntax_tree(ir.pattern_text(), ir.options);
     arena expressions;
     expressions.allow_lookaround_contexts = true;
     expressions.representatives           = representatives;
@@ -833,7 +833,7 @@ std::optional<deterministic_machine> make_boolean_derivative_machine(
   instruction_ir const& ir, std::vector<std::uint32_t> const& reps, deterministic_machine machine)
 {
   try {
-    auto ast = parse_syntax_tree(ir.pattern, ir.options);
+    auto ast = parse_syntax_tree(ir.pattern_text(), ir.options);
     arena a;
     a.representatives = reps;
     std::int32_t root = a.convert(*ast);
@@ -903,7 +903,7 @@ std::optional<glushkov_machine> make_partial_derivative_machine(
   instruction_ir const& ir, std::vector<std::uint32_t> const& reps, deterministic_machine alphabet)
 {
   try {
-    auto ast = parse_syntax_tree(ir.pattern, ir.options);
+    auto ast = parse_syntax_tree(ir.pattern_text(), ir.options);
     arena a;
     a.representatives = reps;
     std::int32_t root = a.convert(*ast);

@@ -56,6 +56,8 @@ struct compile_options {
   character_mode characters = character_mode::UTF8;  ///< Input character decoding mode
   compile_limits limits     = compile_limits{};      ///< Compilation resource limits
   bool capture_groups       = true;  ///< False converts capturing groups to noncapturing groups
+  /// Use cuDF's legacy octal, shorthand class, escaped-literal, and capture numbering rules.
+  bool cudf_compatibility = false;
 };
 
 /**
@@ -126,7 +128,8 @@ struct compile_result {
   std::optional<std::string> exact_literal_bytes;  ///< Exact encoded literal recognized, if any
   std::optional<builtin_character_class> repeated_builtin;  ///< Adapted repeated predicate, if any
   std::size_t workspace_bytes =
-    0;  ///< Temporary bytes per worker; zero means no external workspace
+    0;                         ///< Temporary bytes per worker; zero means no external workspace
+  bool empty_program = false;  ///< Entry reaches acceptance without any matching instructions
 };
 
 /**

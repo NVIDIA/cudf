@@ -295,6 +295,7 @@ class parser {
     auto expression = parse_alternation();
     if (position_ != pattern_.size()) { fail({position_, 1}, "unexpected token"); }
 
+    number_captures(*expression);
     return expression;
   }
 
@@ -471,6 +472,24 @@ class parser {
     return static_cast<std::uint32_t>(value);
   }
 
+  bool starts_counted_repeat(std::size_t brace) const
+  {
+    if (brace >= pattern_.size() || pattern_[brace] != '{') { return false; }
+    auto end         = brace + 1;
+    auto skip_digits = [&] {
+      while (end < pattern_.size() && pattern_[end] >= '0' && pattern_[end] <= '9') {
+        ++end;
+      }
+    };
+    skip_digits();
+    if (end == brace + 1) { return false; }
+    if (end < pattern_.size() && pattern_[end] == ',') {
+      ++end;
+      skip_digits();
+    }
+    return end < pattern_.size() && pattern_[end] == '}';
+  }
+
   std::unique_ptr<node> parse_quantified()
   {
     auto atom = parse_atom();
@@ -490,8 +509,7 @@ class parser {
     } else if (consume('?')) {
       minimum = 0;
       maximum = 1;
-    } else if (peek() == '{' && position_ + 1 < pattern_.size() &&
-               std::isdigit(static_cast<std::uint8_t>(pattern_[position_ + 1])) != 0) {
+    } else if (starts_counted_repeat(position_)) {
       ++position_;
       minimum = parse_decimal();
       maximum = minimum;
@@ -506,7 +524,7 @@ class parser {
 
     if (!quantified) { return atom; }
     auto greedy = !consume('?');
-    if (peek() == '*' || peek() == '+' || peek() == '?' || peek() == '{') {
+    if (peek() == '*' || peek() == '+' || peek() == '?' || starts_counted_repeat(position_)) {
       fail({position_, 1}, "multiple repeat operators");
     }
     if (is_unconditional_empty(*atom) && !contains_capture(*atom)) {
@@ -594,7 +612,13 @@ class parser {
     auto append_ascii = [&](char kind) {
       if (kind == 'd') { result.ranges = {{U'0', U'9'}}; }
       if (kind == 'w') { result.ranges = {{U'0', U'9'}, {U'A', U'Z'}, {U'_', U'_'}, {U'a', U'z'}}; }
-      if (kind == 's') { result.ranges = {{U'\t', U'\r'}, {U' ', U' '}}; }
+      if (kind == 's') {
+        if (options_.cudf_compatibility) {
+          result.ranges = {{U'\t', U' '}};
+        } else {
+          result.ranges = {{U'\t', U'\r'}, {U' ', U' '}};
+        }
+      }
     };
     auto append_unicode = [&](char kind) {
       if (kind == 'd') { append_unicode_ranges(result, unicode_digit_ranges); }
@@ -614,7 +638,7 @@ class parser {
     bool negative = value == 'D' || value == 'W' || value == 'S';
     if (negative) {
       result.ranges = complement_ranges(std::move(result.ranges));
-      if (!flags_.ascii_classes && (value == 'D' || value == 'W')) {
+      if (options_.cudf_compatibility && !flags_.ascii_classes && (value == 'D' || value == 'W')) {
         remove_codepoint(result.ranges, U'\n');
       }
     }
@@ -716,12 +740,15 @@ class parser {
       bool three_digit_octal = value >= '0' && value <= '7' && position_ + 1 < pattern_.size() &&
                                pattern_[position_] >= '0' && pattern_[position_] <= '7' &&
                                pattern_[position_ + 1] >= '0' && pattern_[position_ + 1] <= '7';
-      if (value >= '1' && value <= '9' && !three_digit_octal) {
+      // Legacy cuDF accepts one to three octal digits even without a leading zero.
+      auto const octal = value == '0' || three_digit_octal ||
+                         (options_.cudf_compatibility && value >= '1' && value <= '7');
+      if (value >= '1' && value <= '9' && !octal) {
         fail({start, 2}, "backreferences are not supported");
       }
-      auto literal =
-        (three_digit_octal || value == '0') ? parse_octal(value) : escaped_literal(value, start);
-      if (flags_.case_insensitive && !in_class) {
+      auto literal = octal ? parse_octal(value) : escaped_literal(value, start);
+      // JIT Unicode escapes fold like ordinary literals under ignore-case.
+      if (flags_.case_insensitive && !in_class && (!options_.cudf_compatibility || value == 'u')) {
         add_case(result->predicate, literal, literal);
       } else {
         result->predicate.ranges.push_back({literal, literal});
@@ -746,23 +773,19 @@ class parser {
         break;
       }
       first = false;
-      if (peek() == '[' && position_ + 1U < pattern_.size() && pattern_[position_ + 1U] == ':') {
-        auto class_start = position_;
-        position_ += 2U;
-        auto name_start = position_;
-        while (position_ + 1U < pattern_.size() &&
-               !(pattern_[position_] == ':' && pattern_[position_ + 1U] == ']')) {
-          ++position_;
+      if (pattern_.substr(position_, 2) == "[:") {
+        auto const name_start = position_ + 2;
+        // A closing bracket before the POSIX terminator ends the class.
+        auto const end = pattern_.find_first_of(R"(:[]\)", name_start);
+        if (end != std::string_view::npos && pattern_.substr(end, 2) == ":]") {
+          auto const class_start = position_;
+          position_              = end + 2;
+          if (!append_posix_class(result->predicate,
+                                  pattern_.substr(name_start, end - name_start))) {
+            fail({class_start, position_ - class_start}, "unsupported POSIX character class");
+          }
+          continue;
         }
-        if (position_ + 1U >= pattern_.size()) {
-          fail({class_start, position_ - class_start}, "unterminated POSIX character class");
-        }
-        auto name = pattern_.substr(name_start, position_ - name_start);
-        position_ += 2U;
-        if (!append_posix_class(result->predicate, name)) {
-          fail({class_start, position_ - class_start}, "unsupported POSIX character class");
-        }
-        continue;
       }
       char32_t lower{};
       if (consume('\\')) {
@@ -829,8 +852,7 @@ class parser {
             if (!parse_flags(start)) {
               skip_ignored();
               if (peek() == '*' || peek() == '+' || peek() == '?' ||
-                  (peek() == '{' && position_ + 1 < pattern_.size() &&
-                   std::isdigit(static_cast<std::uint8_t>(pattern_[position_ + 1])) != 0)) {
+                  starts_counted_repeat(position_)) {
                 fail({position_, 1}, "inline flag directives cannot be repeated");
               }
               if (at_end() || peek() == ')' || peek() == '|') {
@@ -853,13 +875,6 @@ class parser {
         if (++depth_ > options_.limits.max_nesting) {
           fail({start, 1}, "group nesting exceeds max_nesting");
         }
-        std::uint32_t capture{};
-        if (capturing) {
-          if (capture_count >= options_.limits.max_captures) {
-            fail({start, 1}, "capture count exceeds max_captures");
-          }
-          capture = ++capture_count;
-        }
         auto child = parse_alternation();
         if (!consume(')')) { fail({start, position_ - start}, "unterminated group"); }
         flags_ = saved_flags;
@@ -869,8 +884,7 @@ class parser {
         group->reverse  = reverse;
         group->negative = negative;
         group->children.push_back(std::move(child));
-        group->capturing     = capturing;
-        group->capture_index = capture;
+        group->capturing = capturing;
         return group;
       }
       if (value == '[') { return parse_class(); }
@@ -889,7 +903,7 @@ class parser {
         return result;
       }
       if (value == ')' || value == '|' || value == '*' || value == '+' || value == '?' ||
-          (value == '{' && std::isdigit(static_cast<std::uint8_t>(peek())) != 0)) {
+          starts_counted_repeat(start)) {
         fail({start, 1}, "unexpected metacharacter");
       }
 
@@ -906,6 +920,24 @@ class parser {
       normalize_ranges(result->predicate);
       result->source.length = length;
       return result;
+    }
+  }
+
+  void number_captures(node& expression)
+  {
+    // cuDF removes zero-count repetitions before assigning capture IDs.
+    if (options_.cudf_compatibility && expression.kind == node_kind::REPEAT &&
+        expression.maximum == 0) {
+      return;
+    }
+    if (expression.capturing) {
+      if (capture_count >= options_.limits.max_captures) {
+        fail({expression.source.offset, 1}, "capture count exceeds max_captures");
+      }
+      expression.capture_index = ++capture_count;
+    }
+    for (auto& child : expression.children) {
+      number_captures(*child);
     }
   }
 
@@ -935,12 +967,12 @@ struct construction_budget {
 
 class thompson_builder {
  public:
-  thompson_builder(std::string_view pattern,
+  thompson_builder(std::shared_ptr<std::string const> pattern,
                    compile_options const& options,
                    construction_budget& budget)
     : budget_(budget)
   {
-    ir.pattern = std::string(pattern);
+    ir.pattern = std::move(pattern);
     ir.options = options;
   }
 
@@ -964,7 +996,7 @@ class thompson_builder {
 
   void finish(fragment expression, std::uint32_t captures)
   {
-    auto accept = add_state(automata_state_kind::ACCEPT, {ir.pattern.size(), 0});
+    auto accept = add_state(automata_state_kind::ACCEPT, {ir.pattern->size(), 0});
     patch(expression.outs, accept);
     auto entry = add_state(automata_state_kind::JUMP, {0, 0});
     add_edge(entry, expression.start, 0);
@@ -1335,7 +1367,7 @@ automata_ir compile_automata(std::string_view pattern, compile_options const& op
 
   construction_budget budget;
   budget.lookaround = parse_pattern.has_lookaround;
-  thompson_builder builder(pattern, options, budget);
+  thompson_builder builder(std::make_shared<std::string const>(pattern), options, budget);
   parse_pattern.apply_root_flags(builder.ir.options);
   auto fragment = builder.build(*expression);
   builder.finish(std::move(fragment), parse_pattern.capture_count);

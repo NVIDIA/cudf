@@ -162,6 +162,14 @@ instruction_ir lower(automata_ir const& automata, operation const& selected)
   result.accept              = automata.accept;
   result.capture_count       = automata.capture_count;
   result.has_lazy_quantifier = automata.has_lazy_quantifier;
+  // Find empty programs before optimization can erase unobserved captures.
+  auto first = automata.entry;
+  for (auto remaining = automata.states.size();
+       remaining != 0 && automata.states[first].kind == automata_state_kind::JUMP;
+       --remaining) {
+    first = automata.states[first].edges.front().target;
+  }
+  result.empty_program = first == automata.accept;
   result.blocks.reserve(automata.states.size());
 
   for (auto& state : automata.states) {

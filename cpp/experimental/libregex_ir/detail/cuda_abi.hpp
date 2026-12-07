@@ -73,7 +73,7 @@ inline std::string matcher_signature(matcher_abi abi, std::string_view name, boo
         name);
     case matcher_abi::LIMITED_SPLIT:
       return std::format(
-        R"CUDA({} __device__ d_regex_ir::i64 {}(char* workspace, char const* data, d_regex_ir::i64 size, d_regex_ir::i64* spans, d_regex_ir::i64 limit, d_regex_ir::i64 capacity, char* overflow))CUDA",
+        R"CUDA({} __device__ d_regex_ir::i64 {}(char* workspace, char const* data, d_regex_ir::i64 size, d_regex_ir::i64* spans, d_regex_ir::i64 limit, d_regex_ir::i64 capacity, char* overflow, d_regex_ir::i64 skip = 0))CUDA",
         qual,
         name);
   }

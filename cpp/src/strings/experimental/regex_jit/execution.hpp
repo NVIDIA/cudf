@@ -77,6 +77,16 @@ struct CUDF_EXPORT execution_spec {
 
 using execution_handle = std::shared_ptr<execution_spec const>;
 
+struct pattern_info {
+  int32_t instructions_count;
+  int32_t groups_count;
+};
+
+/** Validate with the JIT front end without generating or loading device kernels. */
+CUDF_EXPORT pattern_info inspect_pattern(std::string_view pattern,
+                                         regex_flags flags,
+                                         capture_groups captures);
+
 /**
  * Build a call-local spec; RTCX reuses kernels by generated-content identity.
  * No regex-specific cache, serialized metadata, or version tracking is maintained.

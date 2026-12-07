@@ -17,6 +17,7 @@
 
 #include <exception>
 #include <limits>
+#include <memory>
 #include <optional>
 #include <span>
 #include <string>
@@ -229,7 +230,7 @@ struct automata_state {
  * @brief Ordered Thompson automaton produced from a regular expression
  */
 struct automata_ir {
-  std::string pattern                = "";                             ///< Original UTF-8 pattern
+  std::shared_ptr<std::string const> pattern;  ///< UTF-8 source shared by all lookarounds
   compile_options options            = compile_options{};              ///< Parse options
   std::vector<automata_state> states = std::vector<automata_state>{};  ///< Dense states
   state_id entry                     = invalid_state;                  ///< Entry state
@@ -382,7 +383,7 @@ struct operation_control {
  * @brief Typed operation-specialized control-flow IR
  */
 struct instruction_ir {
-  std::string pattern                   = "";                       ///< Original UTF-8 pattern
+  std::shared_ptr<std::string const> pattern;  ///< UTF-8 source shared by all lookarounds
   compile_options options               = compile_options{};        ///< Compilation options
   operation_kind selected_operation     = operation_kind::MATCHES;  ///< Selected operation
   operation_control control             = operation_control{};      ///< Execution policy
@@ -394,7 +395,13 @@ struct instruction_ir {
   bool reverse                 = false;     ///< Consume backwards from the assertion position
   bool assertion_program       = false;     ///< Always execute with the ordered Thompson executor
   bool has_lazy_quantifier : 1 = false;     ///< Whether repetition priority is lazy
+  bool empty_program           = false;  ///< The original entry reaches accept through jumps only
   std::vector<replacement_token> replacement = std::vector<replacement_token>{};  ///< Template
+
+  [[nodiscard]] std::string_view pattern_text() const
+  {
+    return pattern ? std::string_view{*pattern} : std::string_view{};
+  }
 };
 
 /**

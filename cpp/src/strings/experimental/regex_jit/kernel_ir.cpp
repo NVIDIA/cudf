@@ -3,12 +3,14 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 #include <libregex_ir/detail/cuda_abi.hpp>
-#include <libregex_ir/detail/detail.hpp>
+#include <libregex_ir/detail/cuda_codegen.hpp>
+#include <libregex_ir/detail/unicode.hpp>
 #include <strings/experimental/regex_jit/kernel_ir.hpp>
 
 #include <algorithm>
 #include <cctype>
 #include <format>
+#include <iterator>
 #include <stdexcept>
 
 namespace cudf::strings::detail::regex_jit::codegen {
@@ -68,7 +70,7 @@ extern "C" __global__ void {}(char* scratch,
                                            i32 row_offset,
                                            i32 rows{})
 {{
-  worker worker_state{{i32(threadIdx.x + blockDim.x * blockIdx.x),
+  worker worker_state{{i64{{blockIdx.x}} * blockDim.x + threadIdx.x,
                        dispatch_workspace_bytes ? scratch : nullptr,
                        dispatch_workspace_bytes ? tile_begin : 0,
                        dispatch_workspace_bytes ? tile_end : max_i32,
@@ -129,12 +131,41 @@ std::string make_fixed_kernel(bool offset64,
       case regex_ir::builtin_character_class::NOT_SPACE: negated = true; [[fallthrough]];
       case regex_ir::builtin_character_class::SPACE: kind = "SPACE"; break;
     }
+    std::string supplementary_check;
+    if (kind != "SPACE") {
+      auto const ranges =
+        kind == "DIGIT"
+          ? std::span<regex_ir::unicode_data_range const>{regex_ir::unicode_digit_ranges}
+          : std::span<regex_ir::unicode_data_range const>{regex_ir::unicode_word_ranges};
+      auto const first =
+        std::ranges::find_if(ranges, [](auto range) { return range.first >= 0x10000; });
+      std::string starts, ends;
+      for (auto it = first; it != ranges.end(); ++it) {
+        std::format_to(std::back_inserter(starts), "{},", it->first);
+        std::format_to(std::back_inserter(ends), "{},", it->last);
+      }
+      source += std::format(
+        R"CUDA(__device__ u32 const supplementary_starts[] = {{{}}};
+__device__ u32 const supplementary_ends[] = {{{}}};
+)CUDA",
+        starts,
+        ends);
+      supplementary_check = std::format(
+        R"CUDA(if (code_point >= 0x10000) {{
+    return {}d_regex_ir::in_codepoint_ranges<{}>(
+      code_point, supplementary_starts, supplementary_ends);
+  }}
+  )CUDA",
+        negated ? "!" : "",
+        ranges.end() - first);
+    }
     source += std::format(
       R"CUDA(__device__ bool pattern::test_repeated_builtin(u32 code_point, char const* flags) {{
-  return d_regex_ir::test_builtin_character<
+  {}return d_regex_ir::test_builtin_character<
     d_regex_ir::builtin_character_kind::{}, {}>(code_point, flags);
 }}
 )CUDA",
+      supplementary_check,
       kind,
       negated);
   }
@@ -215,9 +246,9 @@ std::string make_enumeration_size_kernel(bool offset64,
   return entry(
     preamble(offset64, matcher_abi::CAPTURES),
     name,
-    cache ? ", i32* output, char* output_validity, i64* cache, i32 capacity, char* overflow, i32 "
+    cache ? ", i64* output, char* output_validity, i64* cache, i32 capacity, char* overflow, i32 "
             "cache_shift"
-          : ", i32* output, char* output_validity",
+          : ", i64* output, char* output_validity",
     std::format(
       R"CUDA(enumeration_size<matcher, {}, {}, {}, {}>(worker_state, strings, output, output_validity{});)CUDA",
       slots,
@@ -258,12 +289,17 @@ std::string make_limited_replace_kernel(bool offset64,
                                         std::string_view name)
 {
   auto source = preamble(offset64, matcher_abi::CAPTURES);
+  using regex_ir::detail::constant_memory_budget;
+  auto budget = constant_memory_budget{constant_memory_budget::wrapper_capacity};
   for (std::size_t piece_index = 0; piece_index < pieces.size(); ++piece_index) {
-    if (!pieces[piece_index].literal.empty()) {
-      source += std::format(R"CUDA(__device__ __constant__ u8 replacement_{}[] = {{{}}};
+    auto const& literal = pieces[piece_index].literal;
+    if (!literal.empty()) {
+      auto const use_constant_memory = budget.reserve(literal.size());
+      source += std::format(R"CUDA(__device__ {} u8 const replacement_{}[] = {{{}}};
 )CUDA",
+                            use_constant_memory ? "__constant__" : "",
                             piece_index,
-                            bytes(pieces[piece_index].literal));
+                            bytes(literal));
     }
   }
   source +=
@@ -368,8 +404,8 @@ std::string make_split_size_kernel(
 {
   return entry(preamble(offset64, matcher_abi::LIMITED_SPLIT),
                name,
-               cache ? ", i32* output, i64* cache, i32 capacity, char* overflow, i32 cache_shift"
-                     : ", i32* output",
+               cache ? ", i64* output, i64* cache, i32 capacity, char* overflow, i32 cache_shift"
+                     : ", i64* output",
                std::format("split_size<matcher, {}, {}, {}>(worker_state, strings, output{});",
                            limit,
                            cache,
@@ -383,14 +419,14 @@ std::string make_split_emit_kernel(
   return entry(
     preamble(offset64, matcher_abi::LIMITED_SPLIT),
     name,
-    std::format(", string_pair* output, i32 const* effective, i32 const* full, i64* spans{}",
+    std::format(", string_pair* output, i32 const* output_offsets, i64 const* counts, i64* spans{}",
                 overflow ? ", char const* overflow" : ""),
-    std::format(
-      "split_emit<matcher, {}, {}, {}>(worker_state, strings, output, effective, full, spans{});",
-      limit,
-      reverse,
-      overflow,
-      overflow ? ", overflow" : ""));
+    std::format("split_emit<matcher, {}, {}, {}>(worker_state, strings, output, output_offsets, "
+                "counts, spans{});",
+                limit,
+                reverse,
+                overflow,
+                overflow ? ", overflow" : ""));
 }
 
 std::string make_span_cache_sample_kernel(

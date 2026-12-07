@@ -2614,20 +2614,27 @@ bool execution_plan::is_whole_match_capture(std::uint32_t capture_index) const
 bool execution_plan::uses_unicode_word_boundaries() const
 {
   if (ir_.options.characters == character_mode::BYTES) { return false; }
+  auto const needs_unicode = [](assertion_kind kind, bool ascii_classes) {
+    return ascii_classes
+             ? kind == assertion_kind::SCOPED_WORD_BOUNDARY ||
+                 kind == assertion_kind::SCOPED_NOT_WORD_BOUNDARY
+             : kind == assertion_kind::WORD_BOUNDARY || kind == assertion_kind::NOT_WORD_BOUNDARY;
+  };
   for (instruction_block const& block : ir_.blocks) {
     for (instruction const& item : block.instructions) {
       auto* assertion = std::get_if<test_assertion>(&item);
-      if (assertion != nullptr &&
-          ((!ir_.options.ascii_classes && (assertion->kind == assertion_kind::WORD_BOUNDARY ||
-                                           assertion->kind == assertion_kind::NOT_WORD_BOUNDARY)) ||
-           (ir_.options.ascii_classes &&
-            (assertion->kind == assertion_kind::SCOPED_WORD_BOUNDARY ||
-             assertion->kind == assertion_kind::SCOPED_NOT_WORD_BOUNDARY)))) {
+      if (assertion != nullptr && needs_unicode(assertion->kind, ir_.options.ascii_classes)) {
         return true;
       }
     }
   }
-  return false;
+  // The position oracle evaluates every module's assertions with the outer pattern type.
+  return position_oracle_ &&
+         std::ranges::any_of(position_oracle_->modules, [&](auto const& module) {
+           return std::ranges::any_of(module.graph.nodes, [&](auto const& node) {
+             return node.assertion && needs_unicode(*node.assertion, module.ascii_classes);
+           });
+         });
 }
 
 void execution_plan::prepare_start_seeker(deterministic_nfa_graph const& graph)
@@ -3072,7 +3079,13 @@ void execution_plan::select()
   if (executor_ == executor_kind::ITERATIVE_THOMPSON) { prepare_thompson(); }
   if (ir_.control.result == result_shape::MATCH_COUNT && glushkov_ &&
       glushkov_->repeated_predicate_count && !ir_.options.ascii_classes) {
-    repeated_builtin_ = adapted_builtin(glushkov_->repeated_predicate_class);
+    auto const builtin = adapted_builtin(glushkov_->repeated_predicate_class);
+    // The adapter's negated word and digit predicates exclude newline in cuDF.
+    // Standalone negated shorthands use their complete compiled ranges.
+    if (ir_.options.cudf_compatibility || (builtin != builtin_character_class::NOT_DIGIT &&
+                                           builtin != builtin_character_class::NOT_WORD)) {
+      repeated_builtin_ = builtin;
+    }
   }
 }
 

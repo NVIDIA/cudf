@@ -675,10 +675,6 @@ TEST_P(StringsContainsTests, NestedQuantifier)
 
 TEST_P(StringsContainsTests, DeeplyNestedNoStackOverflow)
 {
-  if (GetParam() == cudf::strings::regex_backend::EXPERIMENTAL_JIT) {
-    GTEST_SKIP() << "regex JIT compilation intentionally bounds parser nesting";
-  }
-
   // A pattern with very deep group nesting but only a single character-consuming
   // position.  It passes the Glushkov state cap (1 position) yet forces the
   // compiler's ε-closure traversal to walk a very long ε-chain.
@@ -691,6 +687,12 @@ TEST_P(StringsContainsTests, DeeplyNestedNoStackOverflow)
   pattern += "a";
   for (int32_t i = 0; i < depth; ++i) {
     pattern += ")";
+  }
+
+  // The JIT parser bounds nesting to protect the host stack.
+  if (GetParam() == cudf::strings::regex_backend::EXPERIMENTAL_JIT) {
+    EXPECT_THROW(cudf::strings::regex_program::create(pattern, GetParam()), cudf::logic_error);
+    return;
   }
 
   auto input = cudf::test::strings_column_wrapper({"a", "b", "aaa", ""});
@@ -1197,8 +1199,12 @@ TEST_P(StringsContainsTests, InlineFlags)
   expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 1, 1, 1, 1, 1, 0, 0});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
-  // unsupported inline flags
-  EXPECT_THROW(cudf::strings::regex_program::create("(?x)abc", GetParam()), cudf::logic_error);
+  if (GetParam() == cudf::strings::regex_backend::EXPERIMENTAL_JIT) {
+    EXPECT_NO_THROW(cudf::strings::regex_program::create("(?x)abc", GetParam()));
+  } else {
+    EXPECT_THROW(cudf::strings::regex_program::create("(?x)abc", GetParam()), cudf::logic_error);
+  }
+  // Invalid syntax is rejected by the selected backend's parser.
   EXPECT_THROW(cudf::strings::regex_program::create("(?-i)abc", GetParam()), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?)abc", GetParam()), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?i)*abc", GetParam()), cudf::logic_error);

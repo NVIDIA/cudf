@@ -44,6 +44,8 @@ struct [[nodiscard]] kernel_ref {
  public:
   explicit kernel_ref(rtcx::kernel_ref kernel) : _kernel(kernel) {}
 
+  CUkernel get() const { return _kernel.get(); }
+
   rtcx::kernel_occupancy_config max_occupancy_config(size_t dynamic_shared_memory_bytes,
                                                      int32_t block_size_limit) const
   {

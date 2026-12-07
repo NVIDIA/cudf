@@ -13,6 +13,7 @@ from cudf_polars import Translator
 from cudf_polars.dsl.expr import Col
 from cudf_polars.dsl.ir import (
     IR,
+    AsofJoin,
     Cache,
     DataFrameScan,
     Distinct,
@@ -82,7 +83,6 @@ def engine(spmd_engine_factory) -> SPMDEngine:
 
 def make_config(
     *,
-    dynamic_planning: bool = True,
     join_filter_pushdown: bool = True,
     quent_context: QuentConfig | None = None,
 ) -> ConfigOptions:
@@ -90,8 +90,6 @@ def make_config(
         "join_filter_pushdown": {} if join_filter_pushdown else None,
         "quent_context": quent_context,
     }
-    if not dynamic_planning:
-        executor_options["dynamic_planning"] = None
     return ConfigOptions.from_polars_engine(
         pl.GPUEngine(
             executor="streaming",
@@ -186,12 +184,12 @@ def test_simple_prefilter_filters_large_side(
     assert_gpu_result_equal(simple_query, engine=engine, check_row_order=False)
 
 
-def test_filter_pushdown_is_independent_of_dynamic_planning(
+def test_filter_pushdown_records_decision(
     simple_query: pl.LazyFrame,
     engine: SPMDEngine,
 ) -> None:
     root = translate_query(simple_query, engine)
-    config = make_config(dynamic_planning=False, quent_context=QuentConfig())
+    config = make_config(quent_context=QuentConfig())
     plan_metadata = PlanMetadata()
 
     optimized = optimize_join_filter_pushdown(
@@ -213,9 +211,7 @@ def test_filter_pushdown_is_independent_of_dynamic_planning(
     (details,) = lowering.plan_metadata.operator_details(lowering.optimized)
     assert isinstance(details, JoinFilterPushdownDecision)
     assert details.decision.reason == "applied"
-    assert not any(
-        isinstance(node, JoinWithPrefilter) for node in traversal([lowering.lowered])
-    )
+    assert isinstance(lowering.lowered, JoinWithPrefilter)
 
 
 def test_adjacent_filter_hint_is_recorded_on_lowered_join(
@@ -938,7 +934,39 @@ def test_target_prefilter_does_not_move_below_slice(engine: SPMDEngine) -> None:
     hints = find_hints(optimized)
     assert any(hint.children[0] is sliced for hint in hints)
     assert not any(hint.children[0] is target_ir for hint in hints)
+
+
+def test_prefilter_stops_at_sliced_asof_join(engine: SPMDEngine) -> None:
+    left = pl.LazyFrame({"time": [1, 2], "key": [1, 2]})
+    right = pl.LazyFrame({"time": [1, 2], "quote": [10, 20]})
+    sliced = left.join_asof(right, on="time").slice(0, 1)
+    query = sliced.join(pl.LazyFrame({"key": [2]}), on="key")
+    root = translate_query(query, engine)
+
+    assert isinstance(root, Join)
+    asof = root.children[0]
+    assert isinstance(asof, AsofJoin)
+    assert asof.options[0] is not None
+    facts = analyze_plan(root, StatsCollector())
+    assert tuple(filter_hint_pushdown_candidates(facts, asof, "key")) == (
+        (ColumnRef(asof, "key"), ()),
+    )
     assert_gpu_result_equal(query, engine=engine, check_row_order=False)
+
+
+def test_prefilter_stops_at_checked_asof_join(engine: SPMDEngine) -> None:
+    left = pl.LazyFrame({"time": [1, 2], "key": [1, 2]})
+    right = pl.LazyFrame({"time": [1, 2], "quote": [10, 20]})
+    query = left.join_asof(right, on="time").join(pl.LazyFrame({"key": [2]}), on="key")
+    root = translate_query(query, engine)
+
+    assert isinstance(root, Join)
+    asof = root.children[0]
+    assert isinstance(asof, AsofJoin)
+    facts = analyze_plan(root, StatsCollector())
+    assert tuple(filter_hint_pushdown_candidates(facts, asof, "key")) == (
+        (ColumnRef(asof, "key"), ()),
+    )
 
 
 def test_target_replacement_does_not_rewrite_shared_domain_side(

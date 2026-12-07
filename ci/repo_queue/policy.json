@@ -1,6 +1,7 @@
 {
   "triage_label": "? - Needs Triage",
   "triage_owner": null,
+  "triage_duty": {},
   "parked_labels": [],
   "waiting_for_author_labels": [],
   "bot_logins": ["rapids-bot"],
@@ -8,8 +9,8 @@
   "thresholds": {
     "Needs triage": {"days": 3, "business_days": true},
     "Needs reviewer assignment": {"days": 0, "business_days": true},
-    "Waiting for first review": {"days": 3, "business_days": true},
-    "Waiting for another review": {"days": 3, "business_days": true},
+    "Waiting for first review": {"days": 7, "business_days": false},
+    "Waiting for another review": {"days": 7, "business_days": false},
     "Waiting for author": {"days": 14, "business_days": false},
     "Has approvals; inspect blockers": {"days": 2, "business_days": true}
   },

@@ -311,8 +311,8 @@ class StreamingOptions:
         Default: ``1_000_000``.
         Category: executor.
     broadcast_limit
-        Byte threshold for choosing broadcast joins.
-        Does not limit single-partition fallback.
+        Byte threshold used when selecting broadcast strategies.
+        Does not limit required single-partition fallback.
         Env: ``CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT``.
         Default: ``"auto"``.
         Category: executor.
@@ -901,8 +901,8 @@ class StreamingOptions:
             default=None,
             type=int,
             help=textwrap.dedent("""\
-                Byte threshold for choosing broadcast joins. 0 = auto.
-                Does not limit single-partition fallback.
+                Byte threshold used when selecting broadcast strategies. 0 = auto.
+                Does not limit required single-partition fallback.
                 Env: CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT."""),
         )
         g.add_argument(

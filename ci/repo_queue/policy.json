@@ -1,6 +1,7 @@
 {
   "triage_label": "? - Needs Triage",
   "triage_owner": null,
+  "triage_duty": {},
   "parked_labels": [],
   "waiting_for_author_labels": [],
   "bot_logins": ["rapids-bot"],

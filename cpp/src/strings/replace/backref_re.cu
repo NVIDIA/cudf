@@ -101,7 +101,6 @@ std::unique_ptr<column> replace_with_backrefs(strings_column_view const& input,
 {
   if (input.is_empty()) return make_empty_column(type_id::STRING);
 
-  CUDF_EXPECTS(!prog.pattern().empty(), "Parameter pattern must not be empty");
   CUDF_EXPECTS(!replacement.empty(), "Parameter replacement must not be empty");
 
   // create device object from regex_program

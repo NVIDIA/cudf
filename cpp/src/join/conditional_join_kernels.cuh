@@ -185,16 +185,18 @@ CUDF_KERNEL void compute_conditional_join_output_size(
       evaluator.evaluate(
         output_dest, left_row_index, right_row_index, 0, thread_intermediate_storage);
       if (output_dest.is_valid() && output_dest.value()) {
-        if ((join_type != join_kind::LEFT_ANTI_JOIN) &&
-            !(join_type == join_kind::LEFT_SEMI_JOIN && found_match)) {
-          ++thread_counter;
-        }
         found_match = true;
+        // A semi or anti join needs only the first match of a left row
+        if (join_type == join_kind::LEFT_SEMI_JOIN || join_type == join_kind::LEFT_ANTI_JOIN) {
+          break;
+        }
+        ++thread_counter;
       }
     }
-    if ((join_type == join_kind::LEFT_JOIN || join_type == join_kind::LEFT_ANTI_JOIN ||
-         join_type == join_kind::FULL_JOIN) &&
-        (!found_match)) {
+    if (found_match
+          ? join_type == join_kind::LEFT_SEMI_JOIN
+          : (join_type == join_kind::LEFT_JOIN || join_type == join_kind::LEFT_ANTI_JOIN ||
+             join_type == join_kind::FULL_JOIN)) {
       ++thread_counter;
     }
   }
@@ -377,6 +379,7 @@ CUDF_KERNEL void conditional_join_anti_semi(
   cudf::ast::detail::expression_device_view device_expression_data,
   std::size_t const max_size)
 {
+  static_assert(output_cache_size >= detail::warp_size);
   constexpr int num_warps = block_size / detail::warp_size;
   __shared__ std::size_t current_idx_shared[num_warps];
   __shared__ cudf::size_type join_shared_l[num_warps][output_cache_size];
@@ -406,40 +409,19 @@ CUDF_KERNEL void conditional_join_anti_semi(
   for (cudf::thread_index_type outer_row_index = start_idx; outer_row_index < outer_num_rows;
        outer_row_index += stride) {
     bool found_match = false;
-    for (cudf::thread_index_type inner_row_index(0); inner_row_index < inner_num_rows;
+    for (cudf::thread_index_type inner_row_index(0);
+         inner_row_index < inner_num_rows && !found_match;
          ++inner_row_index) {
       auto output_dest = cudf::ast::detail::value_expression_result<bool, has_nulls>();
 
       evaluator.evaluate(
         output_dest, outer_row_index, inner_row_index, 0, thread_intermediate_storage);
 
-      if (output_dest.is_valid() && output_dest.value()) {
-        if (join_type == join_kind::LEFT_SEMI_JOIN && !found_match) {
-          add_left_to_cache(outer_row_index, current_idx_shared, warp_id, join_shared_l[warp_id]);
-        }
-        found_match = true;
-      }
-
-      __syncwarp(activemask);
-
-      auto const do_flush   = current_idx_shared[warp_id] + detail::warp_size >= output_cache_size;
-      auto const flush_mask = __ballot_sync(activemask, do_flush);
-      if (do_flush) {
-        flush_output_cache<num_warps, output_cache_size>(flush_mask,
-                                                         max_size,
-                                                         warp_id,
-                                                         lane_id,
-                                                         current_idx,
-                                                         current_idx_shared,
-                                                         join_shared_l,
-                                                         join_output_l);
-        __syncwarp(flush_mask);
-        if (0 == lane_id) { current_idx_shared[warp_id] = 0; }
-      }
-      __syncwarp(activemask);
+      found_match = output_dest.is_valid() && output_dest.value();
     }
 
-    if ((join_type == join_kind::LEFT_ANTI_JOIN) && (!found_match)) {
+    // Each thread adds at most one row, so the cache cannot fill up before the flush below
+    if (found_match == (join_type == join_kind::LEFT_SEMI_JOIN)) {
       add_left_to_cache(outer_row_index, current_idx_shared, warp_id, join_shared_l[warp_id]);
     }
 

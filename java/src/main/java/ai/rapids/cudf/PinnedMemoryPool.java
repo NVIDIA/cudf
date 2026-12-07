@@ -26,7 +26,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
   // Do NOT use singleton_ directly!  Use the getSingleton accessor instead.
   private static volatile PinnedMemoryPool singleton_ = null;
   private static volatile Future<PinnedMemoryPool> initFuture = null;
-  private long poolHandle;
+  private volatile long poolHandle;
   private long poolSize;
 
   private static final class PinnedHostBufferCleaner extends MemoryBuffer.MemoryBufferCleaner {
@@ -261,7 +261,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
    * This makes an attempt to allocate pinned memory, and if the pinned memory allocation fails
    * it will return null, instead of throw.
    */
-  private synchronized HostMemoryBuffer tryAllocateInternal(long bytes) {
+  private HostMemoryBuffer tryAllocateInternal(long bytes) {
     long allocated = Rmm.allocFromPinnedPool(this.poolHandle, bytes);
     if (allocated == -1) {
       return null;
@@ -271,7 +271,7 @@ public final class PinnedMemoryPool implements AutoCloseable {
     }
   }
 
-  private synchronized void free(long address, long size) {
+  private void free(long address, long size) {
     Rmm.freeFromPinnedPool(this.poolHandle, address, size);
   }
 

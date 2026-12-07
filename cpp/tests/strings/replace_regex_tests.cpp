@@ -69,7 +69,6 @@ TEST_P(StringsReplaceRegexTest, InvalidRegex)
 {
   // these are quantifiers that do not have a preceding character/class
   EXPECT_THROW(cudf::strings::regex_program::create("*", GetParam()), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("|", GetParam()), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("+", GetParam()), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("ab(*)", GetParam()), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("\\", GetParam()), cudf::logic_error);

@@ -54,6 +54,7 @@ enum class operation : std::uint8_t {
   RSPLIT,                 ///< Splitting strings from the end into table columns
   SPLIT_RECORD,           ///< Splitting strings from the beginning into lists of fields
   RSPLIT_RECORD,          ///< Splitting strings from the end into lists of fields
+  FIND_BYTES,             ///< Finding the byte offset of the first match
 };
 
 /** Immutable request specification with lazily retained device kernels. */

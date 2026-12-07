@@ -353,7 +353,8 @@ regex_ir::operation_kind internal_operation(operation operation)
     case operation::CONTAINS: return regex_ir::operation_kind::CONTAINS;
     case operation::MATCHES: return regex_ir::operation_kind::MATCHES;
     case operation::COUNT: return regex_ir::operation_kind::COUNT;
-    case operation::FIND: return regex_ir::operation_kind::FIND;
+    case operation::FIND:
+    case operation::FIND_BYTES: return regex_ir::operation_kind::FIND;
     case operation::EXTRACT:
     case operation::EXTRACT_SINGLE:
     case operation::EXTRACT_ALL_RECORD:
@@ -726,7 +727,7 @@ std::unique_ptr<column> fixed_result(strings_column_view const& input,
     constexpr auto small_batch_rows = size_type{65536};
     if (data.rows <= small_batch_rows) { threads = std::ranges::min(threads, std::uint32_t{256}); }
     auto uses_character_flags = execution_spec_accessor::uses_character_flags(prog);
-    if (uses_character_flags && prog.op == operation::FIND) {
+    if (uses_character_flags && (prog.op == operation::FIND || prog.op == operation::FIND_BYTES)) {
       threads = std::ranges::min(threads, 256U);
     } else if (uses_character_flags && prog.op == operation::COUNT) {
       threads = std::ranges::min(threads, 512U);
@@ -1587,10 +1588,15 @@ execution_spec::execution_spec(std::string_view pattern,
       case operation::MATCHES:
       case operation::COUNT:
       case operation::FIND:
+      case operation::FIND_BYTES:
         add_pass(
           kernel_role::PRIMARY,
           [&](bool offset64) {
-            return codegen::make_fixed_kernel(offset64, internal, repeated_builtin, KERNEL_ENTRY);
+            return codegen::make_fixed_kernel(offset64,
+                                              internal,
+                                              operation == operation::FIND_BYTES,
+                                              repeated_builtin,
+                                              KERNEL_ENTRY);
           },
           "cudf.experimental.regex.fixed");
         if (operation == operation::CONTAINS) {
@@ -1841,7 +1847,7 @@ std::unique_ptr<column> execute_column(strings_column_view const& original,
   if (spec.op == operation::CONTAINS || spec.op == operation::MATCHES) {
     return detail::fixed_result(original, spec, data_type{type_id::BOOL8}, stream, mr);
   }
-  if (spec.op == operation::COUNT || spec.op == operation::FIND) {
+  if (spec.op == operation::COUNT || spec.op == operation::FIND || spec.op == operation::FIND_BYTES) {
     return detail::fixed_result(original, spec, data_type{type_id::INT32}, stream, mr);
   }
 

@@ -138,7 +138,11 @@ __device__ void fixed(worker worker_state,
       auto input_value = strings.load(row);
       i64 spans[2];
       if (Matcher::call(worker_state.workspace, input_value.data, input_value.size, spans)) {
-        value = character_index(input_value, spans[0]);
+        if constexpr (Kind == fixed_output_kind::FIND_BYTES) {
+          value = i32(spans[0]);
+        } else {
+          value = character_index(input_value, spans[0]);
+        }
       }
     }
     static_cast<i32*>(output)[row] = value;

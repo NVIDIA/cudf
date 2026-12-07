@@ -85,7 +85,7 @@ enum class builtin_character_kind : u8 { DIGIT = 0, WORD = 1, SPACE = 2 };
 inline constexpr u32 transition_accept_mask      = 0x8000U;
 inline constexpr u32 transition_stop_before_mask = 0x4000U;
 
-enum class fixed_output_kind : u8 { BOOLEAN = 0, COUNT = 1, FIND = 2 };
+enum class fixed_output_kind : u8 { BOOLEAN = 0, COUNT = 1, FIND = 2, FIND_BYTES = 3 };
 
 enum class unicode_decoder_kind : u8 { SCALAR = 0, BUFFERED = 1 };
 

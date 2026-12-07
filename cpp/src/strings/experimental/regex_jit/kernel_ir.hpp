@@ -37,6 +37,7 @@ struct replacement_piece {
  *
  * @param offset64 Whether input string offsets use 64-bit integers
  * @param operation Regex operation implemented by the kernel
+ * @param find_bytes Whether find returns a byte offset
  * @param repeated_builtin Built-in repeated predicate adapted by the kernel, if any
  * @param kernel_name Exported kernel entry-point name
  * @return CUDA C++ source for the kernel
@@ -45,6 +46,7 @@ struct replacement_piece {
 [[nodiscard]] std::string make_fixed_kernel(
   bool offset64,
   regex_ir::operation_kind operation,
+  bool find_bytes,
   std::optional<regex_ir::builtin_character_class> repeated_builtin,
   std::string_view kernel_name);
 

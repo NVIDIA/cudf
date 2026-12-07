@@ -110,6 +110,7 @@ constexpr d_regex_ir::i64 dispatch_workspace_bytes = {};
 
 std::string make_fixed_kernel(bool offset64,
                               regex_ir::operation_kind op,
+                              bool find_bytes,
                               std::optional<regex_ir::builtin_character_class> builtin,
                               std::string_view name)
 {
@@ -175,6 +176,7 @@ __device__ u32 const supplementary_ends[] = {{{}}};
                std::format("fixed<matcher, {}, {}>(worker_state, strings, output{});",
                            boolean                                 ? "fixed_output_kind::BOOLEAN"
                            : op == regex_ir::operation_kind::COUNT ? "fixed_output_kind::COUNT"
+                           : find_bytes                            ? "fixed_output_kind::FIND_BYTES"
                                                                    : "fixed_output_kind::FIND",
                            builtin.has_value(),
                            builtin ? ", flags" : ""));

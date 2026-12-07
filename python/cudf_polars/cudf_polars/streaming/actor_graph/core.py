@@ -13,6 +13,7 @@ from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
 
 from cudf_polars.dsl.ir import (
     AsofJoin,
+    ConditionalJoin,
     Join,
     Union,
 )
@@ -174,7 +175,16 @@ def determine_fanout_nodes(
     for node in traversal([ir]):
         if isinstance(
             node,
-            (Union, Join, AsofJoin, Over, HintSorted, PushdownFilterHint, Fallback),
+            (
+                Union,
+                Join,
+                ConditionalJoin,
+                AsofJoin,
+                Over,
+                HintSorted,
+                PushdownFilterHint,
+                Fallback,
+            ),
         ):
             # Union processes children sequentially; joins may broadcast an
             # input; Over buffers (or samples-then-replays) its input before

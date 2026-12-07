@@ -6,10 +6,12 @@
 from __future__ import annotations
 
 import asyncio
+import warnings
 
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import (
@@ -29,6 +31,7 @@ from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import Join
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import allgather_polars_dataframe
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.actor_graph.join import (
     _forward_join_partitioning,
@@ -452,6 +455,39 @@ def test_join_conditional(
     assert_conditional_join(
         reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode
     )
+
+
+@pytest.mark.spmd
+@pytest.mark.engine_params(["spmd", "spmd-small"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+def test_join_conditional_build_size(reverse, empty, streaming_engine_factory):
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            broadcast_limit=1,
+            dynamic_planning={"sample_byte_count": 1},
+            fallback_mode="warn-lazy",
+        )
+    )
+    # The wider input has fewer partitions but needs more memory to assemble.
+    narrow = pl.LazyFrame({"x": range(8)})
+    wide = pl.LazyFrame({"y": [4], "payload": ["a" * 10_000]})
+    if empty:
+        wide = wide.filter(pl.col("y") < 0)
+    left, right = (wide, narrow) if reverse else (narrow, wide)
+    query = left.join_where(right, pl.col("x") < pl.col("y"))
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        result = query.collect(engine=engine)
+    assert len(caught) == (engine.comm.rank == 0 and (not empty or engine.nranks > 1))
+    result = allgather_polars_dataframe(engine=engine, local_df=result, op_id=0)
+    expected = (
+        pl.concat([left] * engine.nranks)
+        .join_where(pl.concat([right] * engine.nranks), pl.col("x") < pl.col("y"))
+        .collect()
+    )
+    assert_frame_equal(result, expected, check_row_order=False)
 
 
 @pytest.mark.engine_params(["dask", "ray"])

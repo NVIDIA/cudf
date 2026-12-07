@@ -20,7 +20,7 @@ if TYPE_CHECKING:
     from cudf_streaming.table_chunk import TableChunk
     from rapidsmpf.streaming.core.channel import Channel
 
-    from cudf_polars.dsl.ir import IR, Join
+    from cudf_polars.dsl.ir import IR, ConditionalJoin, Join
     from cudf_polars.streaming.actor_graph.prefilter import (
         PrefilterDecision,
         RuntimePrefilterStatistics,
@@ -63,7 +63,7 @@ class JoinPlanningState:
     @classmethod
     def create(
         cls,
-        ir: Join,
+        ir: Join | ConditionalJoin,
         ch_left: Channel[TableChunk],
         ch_right: Channel[TableChunk],
         ch_prefilter_domains: tuple[Channel[TableChunk], ...],

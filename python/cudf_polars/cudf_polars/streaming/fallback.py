@@ -16,11 +16,7 @@ if TYPE_CHECKING:
 
 
 class Fallback(IR):
-    """
-    Single-partition fallback boundary.
-
-    An absent operation denotes single-input assembly without evaluation.
-    """
+    """Single-partition fallback boundary."""
 
     __slots__ = ("operation", "warning_message")
     _non_child = ("schema", "operation", "warning_message")
@@ -29,7 +25,7 @@ class Fallback(IR):
     def __init__(
         self,
         schema: Schema,
-        operation: IR | None,
+        operation: IR,
         warning_message: str | None,
         *children: IR,
     ):
@@ -42,12 +38,9 @@ class Fallback(IR):
     @classmethod
     def do_evaluate(
         cls,
-        operation: IR | None,
+        operation: IR,
         *dfs: DataFrame,
         context: IRExecutionContext,
     ) -> DataFrame:
         """Evaluate the original operation with its normal CPU policy."""
-        if operation is None:
-            (df,) = dfs
-            return df
         return evaluate_ir(operation, *dfs, context=context)

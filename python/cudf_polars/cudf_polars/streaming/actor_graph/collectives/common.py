@@ -14,6 +14,7 @@ from rapidsmpf.shuffler import Shuffler
 from cudf_polars.dsl.ir import (
     AsofJoin,
     CallbackSink,
+    ConditionalJoin,
     Distinct,
     GroupBy,
     Rolling,
@@ -134,6 +135,7 @@ class ReserveOpIDs:
         collective_types = (
             AsofJoin,
             CallbackSink,
+            ConditionalJoin,
             Distinct,
             FixedSizeRolling,
             Fallback,
@@ -176,7 +178,7 @@ class ReserveOpIDs:
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
                     ]
-                elif isinstance(node, Join):
+                elif isinstance(node, (Join, ConditionalJoin)):
                     # Join needs 3 IDs: allgather, left shuffle, right shuffle.
                     self.collective_id_map[node] = [
                         pool.acquire_unsafe(),

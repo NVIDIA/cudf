@@ -31,7 +31,7 @@ from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
-from cudf_polars.dsl.ir import IR, Join, Projection
+from cudf_polars.dsl.ir import IR, ConditionalJoin, Join, Projection
 from cudf_polars.dsl.utils.naming import names_to_indices
 from cudf_polars.streaming.actor_graph.collectives.allgather import (
     AllGatherManager,
@@ -79,12 +79,14 @@ from cudf_polars.streaming.actor_graph.utils import (
     sample_inputs,
     send_metadata,
     shutdown_on_error,
+    warn_if_fallback,
 )
 from cudf_polars.streaming.filter_hint import (
     ExternalDomain,
     JoinInputDomain,
     JoinWithPrefilter,
 )
+from cudf_polars.streaming.join import CONDITIONAL_JOIN_FALLBACK_MESSAGE
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import _concat, partition_range
 
@@ -137,12 +139,14 @@ def _preserved_join_side(ir: Join) -> Literal["left", "right"] | None:
 
 
 def _remap_join_partitioning(
-    ir: Join,
+    ir: Join | ConditionalJoin,
     metadata: ChannelMetadata,
     child_index: int,
     context: Context,
 ) -> Partitioning | None:
     """Remap one join input's metadata to the output schema."""
+    if isinstance(ir, ConditionalJoin):
+        return None
     side: Literal["left", "right"] = "left" if child_index == 0 else "right"
     return maybe_remap_partitioning(
         ir,
@@ -373,7 +377,7 @@ async def _collect_small_side_for_broadcast(
 
 async def _broadcast_join_large_chunk(
     context: Context,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     ir_context: IRExecutionContext,
     small_dfs: list[DataFrame],
     small_child: IR,
@@ -418,7 +422,7 @@ async def _broadcast_join_large_chunk(
 async def broadcast_join(
     context: Context,
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     ch_left: Channel[TableChunk],
@@ -1184,12 +1188,17 @@ def _broadcast_input_fits(
 
 def _can_join_build_chunks_separately(
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     metadata: ChannelMetadata,
 ) -> bool:
     """Return whether broadcast execution may retain separate build chunks."""
     need_allgather = comm.nranks > 1 and not metadata.duplicated
-    return not need_allgather and ir.options[0] == "Inner" and ir.options[5] == "none"
+    return (
+        isinstance(ir, Join)
+        and not need_allgather
+        and ir.options[0] == "Inner"
+        and ir.options[5] == "none"
+    )
 
 
 def _allow_decomposed_broadcast(
@@ -1632,7 +1641,7 @@ async def _validate_broadcast_candidate(
 async def choose_strategy(
     context: Context,
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     join_state: JoinPlanningState,
     executor: StreamingExecutor,
     collective_ids: JoinCollectiveIds,
@@ -1640,6 +1649,25 @@ async def choose_strategy(
     tracer: ActorTracer | None,
 ) -> JoinStrategy:
     """Collect any required samples and choose broadcast vs shuffle."""
+    if isinstance(ir, ConditionalJoin):
+        inputs = (join_state.left, join_state.right)
+        await collect_samples(
+            context,
+            comm,
+            join_state,
+            inputs,
+            executor.dynamic_planning.sample_byte_count,
+            collective_ids.size_estimate,
+        )
+        sizes = []
+        for input_ in inputs:
+            assert input_.sample is not None
+            sizes.append(
+                input_.sample.total_size
+                // (comm.nranks if input_.metadata.duplicated else 1)
+            )
+        return BroadcastJoinStrategy("left" if sizes[0] < sizes[1] else "right")
+
     left, right = ir.children[:2]
     left_metadata = join_state.left.metadata
     right_metadata = join_state.right.metadata
@@ -1807,7 +1835,7 @@ async def choose_strategy(
 async def join_actor(
     context: Context,
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     ch_left: Channel[TableChunk],
@@ -1953,6 +1981,7 @@ async def join_actor(
                     )
                 )
             elif isinstance(strategy, OrderedJoinStrategy):
+                assert isinstance(ir, Join)
                 actor_tasks.append(
                     _ordered_join(
                         context,
@@ -1968,6 +1997,7 @@ async def join_actor(
                     )
                 )
             elif isinstance(strategy, ShuffleJoinStrategy):
+                assert isinstance(ir, Join)
                 actor_tasks.append(
                     _shuffle_join(
                         context,
@@ -1986,6 +2016,18 @@ async def join_actor(
             else:
                 assert_never(strategy)
             await gather_in_task_group(*actor_tasks)
+
+        if isinstance(ir, ConditionalJoin) and executor.fallback_mode == "warn-lazy":
+            assert isinstance(strategy, BroadcastJoinStrategy)
+            build = join_state.left if strategy.side == "left" else join_state.right
+            await warn_if_fallback(
+                context,
+                comm,
+                collective_ids.size_estimate,
+                CONDITIONAL_JOIN_FALLBACK_MESSAGE,
+                (build.channel,),
+                (build.metadata,),
+            )
 
 
 def _use_pwise_join(ir: Join) -> bool:
@@ -2011,15 +2053,16 @@ def _forward_join_partitioning(
     )
 
 
+@generate_ir_sub_network.register(ConditionalJoin)
 @generate_ir_sub_network.register(Join)
 @generate_ir_sub_network.register(JoinWithPrefilter)
 def _(
-    ir: Join | JoinWithPrefilter, rec: SubNetGenerator
+    ir: Join | ConditionalJoin, rec: SubNetGenerator
 ) -> tuple[dict[IR, list[Any]], dict[IR, ChannelManager]]:
     # Join operation.
     left, right, *prefilter_domains = ir.children
     executor = rec.state["config_options"].executor
-    pwise_join = _use_pwise_join(ir)
+    pwise_join = isinstance(ir, Join) and _use_pwise_join(ir)
 
     if pwise_join and isinstance(ir, JoinWithPrefilter):
         raise AssertionError(
@@ -2034,6 +2077,7 @@ def _(
     ir_context = ir_context_for_node(rec, ir)
 
     if pwise_join:
+        assert isinstance(ir, Join)
         # Partition-wise join (use default_node_multi)
         actors[ir] = [
             default_node_multi(

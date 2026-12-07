@@ -217,26 +217,21 @@ async def fallback_actor(
     replayed: tuple[Channel[TableChunk], ...] = tuple(
         context.create_channel() for _ in chs_in
     )
-    assembled: tuple[Channel[TableChunk], ...] = (
-        (ch_out,)
-        if ir.operation is None
-        else tuple(context.create_channel() for _ in chs_in)
+    assembled: tuple[Channel[TableChunk], ...] = tuple(
+        context.create_channel() for _ in chs_in
     )
     async with shutdown_on_error(
         context,
         chs_in=chs_in,
         chs_out=(ch_out,),
-        chs_aux=replayed + (assembled if ir.operation is not None else ()),
+        chs_aux=replayed + assembled,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
         input_metadatas = await gather_in_task_group(
             *(recv_metadata(ch, context) for ch in chs_in)
         )
-        # Assembly is final output only when there is no wrapped operation.
-        concat_context = (
-            ir_context if ir.operation is None else replace(ir_context, tracer=None)
-        )
+        concat_context = replace(ir_context, tracer=None)
         actors: list[Awaitable[None]] = [
             forward_channel_with_metadata(context, ch, ch_in, metadata)
             for ch, ch_in, metadata in zip(
@@ -257,16 +252,13 @@ async def fallback_actor(
                 ir.children, assembled, replayed, collective_ids, strict=True
             )
         )
-        if ir.operation is not None:
-            actors.append(
-                default_node_single(
-                    context, ir.operation, ir_context, ch_out, assembled[0]
-                )
-                if len(assembled) == 1
-                else default_node_multi(
-                    context, ir.operation, ir_context, ch_out, assembled
-                )
+        actors.append(
+            default_node_single(context, ir.operation, ir_context, ch_out, assembled[0])
+            if len(assembled) == 1
+            else default_node_multi(
+                context, ir.operation, ir_context, ch_out, assembled
             )
+        )
         await gather_in_task_group(*actors)
         if ir.warning_message is not None:
             # All concatenation collectives are closed, so their first ID can be reused.

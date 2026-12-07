@@ -21,4 +21,6 @@ if [[ "${RAPIDS_CUDA_VERSION%%.*}" == "13" ]]; then
     build_noarch_wheel cudf_benchmarks_cpu cudf-benchmarks-cpu python/cudf_benchmarks_cpu 1M &
   cpu_args=("$!" cudf-benchmarks-cpu-parallel-build.log)
 fi
+# ``${cpu_args[@]+"${cpu_args[@]}"}`` expands to nothing when the array is empty. Before bash
+# 4.4, expanding an empty array is an "unbound variable" error under ``set -u``.
 wait_for_builds "${benchmarks_pid}" cudf-benchmarks-parallel-build.log ${cpu_args[@]+"${cpu_args[@]}"}

@@ -15,13 +15,6 @@ fi
 
 cd "$(dirname "$(realpath "${BASH_SOURCE[0]}")")"/../python/cudf_polars/
 
-# The tests import the pure-Python cudf_benchmarks package. Conda test environments do not
-# install it, so fall back to the source tree.
-if ! python -c "import cudf_benchmarks" 2> /dev/null; then
-    PYTHONPATH="$(realpath ../cudf_benchmarks)${PYTHONPATH:+:${PYTHONPATH}}"
-    export PYTHONPATH
-fi
-
 python "${TIMEOUT_TOOL_PATH}" --enable-python "${test_timeout}" \
        python -m pytest --cache-clear -p no:benchmark "$@" tests \
            --ignore=tests/streaming/test_tpch.py \

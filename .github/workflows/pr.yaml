@@ -943,7 +943,7 @@ jobs:
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       node_type: cpu8
       pure-wheel: true
-      package-set: benchmarks
+      build-benchmarks: true
       matrix_type: pull-request
   wheel-tests-cudf:
     needs: [wheel-build, wheel-python-build-noarch, changed-files]

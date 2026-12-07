@@ -418,7 +418,7 @@ jobs:
       date: ${{ inputs.date }}
       node_type: cpu8
       pure-wheel: true
-      package-set: benchmarks
+      build-benchmarks: true
       matrix_type: nightly
   wheel-publish-dask-cudf:
     needs: wheel-python-build-noarch

@@ -1568,6 +1568,7 @@ def _read_parquet(
                 use_pandas_metadata=True,
                 **kwargs,
             )
+        duration_types = {}
         for i, field in enumerate(table.schema):
             if pa.types.is_time(field.type):
                 # The native Parquet reader represents TIME as a duration.
@@ -1582,8 +1583,26 @@ def _read_parquet(
                     field.with_type(duration),
                     ticks.cast(pa.int64()).cast(duration),
                 )
+                duration_types[field.name] = duration
 
-        attrs = (table.schema.metadata or {}).get(b"PANDAS_ATTRS")
+        metadata = table.schema.metadata or {}
+        if duration_types and b"pandas" in metadata:
+            # Keep pandas from casting converted durations back to clock times.
+            pandas_metadata = json.loads(metadata[b"pandas"])
+            for column in pandas_metadata["columns"]:
+                name = column.get("field_name", column["name"])
+                if name in duration_types and column["pandas_type"] == "time":
+                    duration = duration_types[name]
+                    column["pandas_type"] = "object"
+                    column["numpy_type"] = (
+                        str(pd.ArrowDtype(duration))
+                        if column["numpy_type"].endswith("[pyarrow]")
+                        else str(duration.to_pandas_dtype())
+                    )
+            metadata[b"pandas"] = json.dumps(pandas_metadata).encode()
+            table = table.replace_schema_metadata(metadata)
+
+        attrs = metadata.get(b"PANDAS_ATTRS")
         result = DataFrame(arrow_table_to_pandas(table, **pandas_kwargs))
         if attrs is not None:
             result.attrs = json.loads(attrs)

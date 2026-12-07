@@ -3999,6 +3999,49 @@ def test_parquet_reader_time_as_duration(time_type, ticks, engine):
     assert_eq(expected, actual)
 
 
+@pytest.mark.parametrize(
+    "time_type, stored_unit",
+    [
+        (pa.time32("s"), "ms"),
+        (pa.time32("ms"), "ms"),
+        (pa.time64("us"), "us"),
+        (pa.time64("ns"), "ns"),
+    ],
+)
+def test_parquet_pyarrow_pandas_arrow_time_as_duration(time_type, stored_unit):
+    ticks = [1, None, 123]
+    source = pd.DataFrame(
+        {
+            "clock": pd.array(
+                pa.array(ticks, type=time_type), dtype=pd.ArrowDtype(time_type)
+            ),
+            "python_clock": [
+                datetime.time(microsecond=1),
+                None,
+                datetime.time(),
+            ],
+            "elapsed": np.array(ticks, dtype=f"timedelta64[{stored_unit}]"),
+            "value": pd.array([1, None, 3], dtype="Int32"),
+        },
+        index=pd.Index(["a", "b", "c"], name="row"),
+    )
+    source.attrs["source"] = "pandas"
+    buffer = BytesIO()
+    source.to_parquet(buffer, engine="pyarrow")
+
+    with _hide_pyarrow_parquet_cpu_warnings("pyarrow"):
+        actual = cudf.read_parquet(buffer, engine="pyarrow")
+
+    expected = source.copy()
+    expected["clock"] = pd.array(
+        np.array(ticks, dtype=f"timedelta64[{time_type.unit}]"),
+        dtype=pd.ArrowDtype(pa.duration(stored_unit)),
+    )
+    expected["python_clock"] = np.array([1, None, 0], dtype="timedelta64[us]")
+    assert_eq(expected, actual)
+    assert actual.attrs == expected.attrs
+
+
 @pytest.mark.parametrize("engine", ["cudf", "pyarrow"])
 def test_parquet_reader_time_index_projection(engine):
     ticks = [1, None, 3]

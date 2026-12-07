@@ -134,6 +134,9 @@ conservatively as fallback, even with at most one chunk per rank.
 GPU execution independently of `rank_local_cpu_compute`. With Ray and Dask,
 runtime warnings may appear in worker logs instead of the client process.
 
+Promoting lazy warnings to errors does not undo work already performed, including
+sink callbacks. Use `raise` to reject unsupported streaming plans before execution.
+
 ### Category: `engine`
 
 | Field                    | Description                                                                                                                   | Default                   |

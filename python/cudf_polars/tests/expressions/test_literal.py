@@ -140,7 +140,9 @@ def test_repeat_negative_expression_result_raises(engine: pl.GPUEngine):
     df = pl.LazyFrame({"a": [-3, 1, 2]})
     q = df.select(pl.repeat("x", pl.col("a").min()))
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+        with pytest.RaisesGroup(
+            pl.exceptions.InvalidOperationError, flatten_subgroups=True
+        ):
             q.collect(engine=engine)
     else:
         with pytest.raises(

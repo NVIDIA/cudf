@@ -50,7 +50,9 @@ def test_extend_constant_negative_n(engine: pl.GPUEngine, n: int | pl.Expr) -> N
     with pytest.raises(pl.exceptions.InvalidOperationError):
         q.collect(engine="in-memory")
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+        with pytest.RaisesGroup(
+            pl.exceptions.InvalidOperationError, flatten_subgroups=True
+        ):
             q.collect(engine=engine)
     else:
         with pytest.raises(pl.exceptions.InvalidOperationError):

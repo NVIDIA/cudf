@@ -182,7 +182,8 @@ def test_grouped_rolling_unsorted_raises(engine: pl.GPUEngine):
         with pytest.RaisesGroup(
             pytest.RaisesExc(
                 RuntimeError, match="Input for grouped rolling is not sorted"
-            )
+            ),
+            flatten_subgroups=True,
         ):
             q.collect(engine=engine)
     else:

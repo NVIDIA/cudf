@@ -101,7 +101,8 @@ struct reflect_input_value_fn {
   template <cudf::concepts::dictionary T>
   std::string operator()(transform_input_spec const& spec, bool use_physical_type) const
   {
-    return reflect_input_element(spec.children.at(dictionary_keys_column_index), use_physical_type);
+    return reflect_input_value_type(spec.children.at(dictionary_keys_column_index),
+                                    use_physical_type);
   }
 
   template <typename T>

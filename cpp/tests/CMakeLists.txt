@@ -269,6 +269,16 @@ ConfigureTest(
 
 # ##################################################################################################
 # * reduction tests -------------------------------------------------------------------------------
+rtcx_add_embed(cudf_reduce_test_embed)
+add_fragment(cudf_reduce_test_embed FRAGMENT fragment SOURCE reductions/udfs/udf.cu)
+rtcx_embed_blob(
+  cudf_reduce_test_embed FILE "${CMAKE_CURRENT_SOURCE_DIR}/reductions/udfs/udf.cu" DEST
+  cudf/src/reductions/udfs/udf.cu ID udf_cuda
+)
+rtcx_embed(
+  cudf_reduce_test_embed COMPRESSION none OUTPUT_DIRECTORY
+  "${CMAKE_CURRENT_BINARY_DIR}/reduce_lto_embed"
+)
 ConfigureTest(
   REDUCTIONS_TEST
   reductions/approx_distinct_count_tests.cpp
@@ -281,6 +291,7 @@ ConfigureTest(
   reductions/minmax_nan_tests.cpp
   reductions/rank_tests.cpp
   reductions/reduction_tests.cpp
+  reductions/reduce_lto.cpp
   reductions/scan_tests.cpp
   reductions/segmented_reduction_tests.cpp
   reductions/tdigest_tests.cpp
@@ -958,3 +969,9 @@ ConfigureTest(
 # Install tests ####################################################################################
 # ##################################################################################################
 rapids_test_install_relocatable(INSTALL_COMPONENT_SET testing DESTINATION bin/gtests/libcudf)
+
+foreach(target IN ITEMS REDUCTIONS_TEST)
+  target_sources(${target} PRIVATE ${cudf_reduce_test_embed_SOURCE_DIR}/cudf_reduce_test_embed.s)
+  target_include_directories(${target} PRIVATE ${cudf_reduce_test_embed_SOURCE_DIR})
+  add_dependencies(${target} cudf_reduce_test_embed)
+endforeach()

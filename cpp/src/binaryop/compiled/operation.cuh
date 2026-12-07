@@ -15,7 +15,6 @@
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.hpp>
 
-#include <cuda/std/cmath>
 #include <cuda/std/concepts>
 #include <cuda/std/optional>
 #include <cuda/std/type_traits>
@@ -55,29 +54,8 @@ template <typename TypeLhs, typename TypeRhs>
 concept has_floating_point_operand =
   cuda::std::floating_point<TypeLhs> or cuda::std::floating_point<TypeRhs>;
 
-/**
- * @brief Returns `x == y` with `nan_semantics::TOTALLY_ORDERED`: NaNs are equal to each other
- */
-template <typename TypeLhs, typename TypeRhs>
-__device__ inline bool totally_ordered_equal(TypeLhs x, TypeRhs y)
-{
-  auto const x_nan = cuda::std::isnan(x);
-  auto const y_nan = cuda::std::isnan(y);
-  return (x_nan or y_nan) ? (x_nan and y_nan) : (x == y);
-}
-
-/**
- * @brief Returns `x < y` with `nan_semantics::TOTALLY_ORDERED`: NaN is greater than every other
- * value
- */
-template <typename TypeLhs, typename TypeRhs>
-__device__ inline bool totally_ordered_less(TypeLhs x, TypeRhs y)
-{
-  auto const x_nan = cuda::std::isnan(x);
-  auto const y_nan = cuda::std::isnan(y);
-  // With a NaN operand, x < y only when y is the NaN and x is not
-  return (x_nan or y_nan) ? not x_nan : (x < y);
-}
+using cudf::detail::ops::totally_ordered_equal;
+using cudf::detail::ops::totally_ordered_less;
 
 // The comparison operators below hold how NaN values compare. Default construction selects
 // `nan_semantics::UNORDERED`; the `nan_semantics::TOTALLY_ORDERED` branch only exists for

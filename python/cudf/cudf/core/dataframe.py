@@ -105,7 +105,7 @@ from cudf.core.resample import DataFrameResampler
 from cudf.core.series import Series
 from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
-from cudf.options import get_option
+from cudf.options import _pandas_fallback_method, get_option
 from cudf.utils import docutils, ioutils, queryutils
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
@@ -3748,6 +3748,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         return df if not inplace else None
 
     @_performance_tracking
+    @_pandas_fallback_method
     def fillna(
         self,
         value,

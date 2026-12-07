@@ -237,7 +237,6 @@ files:
     includes:
       - build_base
       - build_python_common
-      - depends_on_numba_cuda_mlir
       - depends_on_pylibcudf
       - depends_on_libcudf
       - depends_on_librmm
@@ -1429,14 +1428,21 @@ dependencies:
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
+          # Keep the pip-installed compiler from shadowing the system toolkit in devcontainers.
+          - matrix:
+              use_cuda_wheels: "false"
+            packages:
+              - *numba_cuda_mlir
           - matrix:
               cuda: "12.*"
               cuda_suffixed: "true"
+              use_cuda_wheels: "true"
             packages:
               - numba-cuda-mlir[cu12]>=0.3.0
           - matrix:
               cuda: "13.*"
               cuda_suffixed: "true"
+              use_cuda_wheels: "true"
             packages:
               - numba-cuda-mlir[cu13]>=0.3.0
           # fallback to numba-cuda-mlir with no extra CUDA packages if

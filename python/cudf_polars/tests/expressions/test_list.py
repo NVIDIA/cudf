@@ -2,15 +2,13 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from decimal import Decimal
 from typing import Any
 
 import pytest
 
 import polars as pl
 
-from cudf_polars.containers import DataType
-from cudf_polars.dsl.expressions.base import Col
-from cudf_polars.dsl.expressions.list import ListFunction
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
@@ -200,26 +198,21 @@ def test_list_contains_literal_in_agg_not_supported(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
-def test_list_contains_unsupported_dtypes() -> None:
-    int_dtype = DataType(pl.Int64())
-    list_dtype = DataType(pl.List(pl.Int64()))
-    string_dtype = DataType(pl.String())
-    with pytest.raises(NotImplementedError, match="requires a list input"):
-        ListFunction(
-            DataType(pl.Boolean()),
-            ListFunction.Name.Contains,
-            (False,),
-            Col(int_dtype, "a"),
-            Col(int_dtype, "b"),
-        )
-    with pytest.raises(NotImplementedError, match="search key to match"):
-        ListFunction(
-            DataType(pl.Boolean()),
-            ListFunction.Name.Contains,
-            (False,),
-            Col(list_dtype, "a"),
-            Col(string_dtype, "b"),
-        )
+def test_list_contains_decimal_scale_mismatch(in_memory_engine: pl.GPUEngine) -> None:
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(
+                [[Decimal("1.23")], [Decimal("4.56")]],
+                dtype=pl.List(pl.Decimal(10, 2)),
+            ),
+            "key": pl.Series(
+                [Decimal("1.230"), Decimal("4.560")], dtype=pl.Decimal(12, 3)
+            ),
+        }
+    )
+    q = lf.select(pl.col("a").list.contains(pl.col("key")))
+    q.collect()
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
 def test_list_function_not_supported(in_memory_engine: pl.GPUEngine) -> None:

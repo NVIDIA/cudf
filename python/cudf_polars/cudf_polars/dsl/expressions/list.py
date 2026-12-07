@@ -89,9 +89,7 @@ class ListFunction(Expr):
             raise NotImplementedError(f"ListFunction.{self.name.name} is not supported")
         if self.name is ListFunction.Name.Contains:
             lists, key = children
-            if not isinstance(lists.dtype.polars_type, pl.List):
-                raise NotImplementedError("list.contains requires a list input")
-            inner = DataType(lists.dtype.polars_type.inner)
+            inner = DataType(cast("pl.List", lists.dtype.polars_type).inner)
             if key.dtype.polars_type != inner.polars_type:
                 raise NotImplementedError(
                     "list.contains requires the search key to match the list element dtype"

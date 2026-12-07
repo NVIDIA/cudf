@@ -335,7 +335,8 @@ hybrid_scan_reader_impl::prepare_dictionaries(
                                           nullptr,  // chunk_info
                                           0.0f,     // list_bytes_per_row_est
                                           false,    // strings_to_categorical
-                                          rg.source_index);
+                                          rg.source_index,
+                                          options.get_timestamp_overflow_policy());
       // Set the number of dictionary and data pages
       chunks[chunk_idx].num_dict_pages = static_cast<int32_t>(dict_page_data.size() > 0);
       chunks[chunk_idx].num_data_pages = 0;  // Always zero at this stage

@@ -189,8 +189,13 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
               // zero out most significant bytes
               memset(dst + 4, 0, 4);
             } else if (s->output_cvt.ts_scale) {
-              gpuOutputSplitInt64Timestamp(
-                reinterpret_cast<int64_t*>(dst), src, num_values, s->output_cvt.ts_scale);
+              if (gpuOutputSplitInt64Timestamp(reinterpret_cast<int64_t*>(dst),
+                                               src,
+                                               num_values,
+                                               s->output_cvt.ts_scale,
+                                               s->setup.col.ts_overflow_policy)) {
+                s->set_error_code(decode_error::TIMESTAMP_OVERFLOW);
+              }
             } else {
               gpuOutputByteStreamSplit<int64_t>(dst, src, num_values);
             }

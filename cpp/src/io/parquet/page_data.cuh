@@ -149,8 +149,11 @@ inline __device__ void read_int96_timestamp(auto* s, state_buf* sb, int src_pos,
     v.y           = __funnelshift_r(v.y, v.z, ofs);
     v.z           = __funnelshift_r(v.z, next, ofs);
   }
-  auto const nanos = static_cast<int64_t>((static_cast<uint64_t>(v.y) << 32) | v.x);
-  *dst = int96_to_timestamp(nanos, static_cast<int32_t>(v.z), s->setup.col.ts_clock_rate);
+  auto const nanos             = static_cast<int64_t>((static_cast<uint64_t>(v.y) << 32) | v.x);
+  auto const [value, overflow] = int96_to_timestamp(
+    nanos, static_cast<int32_t>(v.z), s->setup.col.ts_clock_rate, s->setup.col.ts_overflow_policy);
+  if (overflow) { s->set_error_code(decode_error::TIMESTAMP_OVERFLOW); }
+  *dst = value;
 }
 
 /**
@@ -197,7 +200,10 @@ inline __device__ void read_int64_timestamp(auto* s, state_buf* sb, int src_pos,
     val <<= 32;
     val |= v.x;
     // Output to desired clock rate
-    ts = apply_ts_scale(val, s->output_cvt.ts_scale);
+    auto const [scaled, overflow] =
+      scale_timestamp(val, s->output_cvt.ts_scale, s->setup.col.ts_overflow_policy);
+    if (overflow) { s->set_error_code(decode_error::TIMESTAMP_OVERFLOW); }
+    ts = scaled;
   } else {
     ts = 0;
   }
@@ -413,14 +419,19 @@ __device__ inline void read_byte_stream_split_decimal(auto* s,
  * @param src pointer to first byte of input data in stream 0
  * @param stride number of bytes per input stream (M)
  * @param ts_scale timestamp scale
+ * @param policy overflow policy
+ * @return Whether upscaling the value overflowed int64 under the `THROW` policy
  */
-inline __device__ void gpuOutputSplitInt64Timestamp(int64_t* dst,
+inline __device__ bool gpuOutputSplitInt64Timestamp(int64_t* dst,
                                                     uint8_t const* src,
                                                     size_type stride,
-                                                    int32_t ts_scale)
+                                                    int32_t ts_scale,
+                                                    cudf::io::overflow_policy policy)
 {
   gpuOutputByteStreamSplit<int64_t>(reinterpret_cast<uint8_t*>(dst), src, stride);
-  *dst = apply_ts_scale(*dst, ts_scale);
+  auto const [scaled, overflow] = scale_timestamp(*dst, ts_scale, policy);
+  *dst                          = scaled;
+  return overflow;
 }
 
 }  // namespace cudf::io::parquet::detail

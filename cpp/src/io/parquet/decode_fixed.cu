@@ -294,8 +294,13 @@ __device__ inline void decode_fixed_width_split_values(
         // zero out most significant bytes
         cuda::std::memset(dst + sizeof(int32_t), 0, sizeof(int32_t));
       } else if (s->output_cvt.ts_scale) {
-        gpuOutputSplitInt64Timestamp(
-          reinterpret_cast<int64_t*>(dst), src, num_values, s->output_cvt.ts_scale);
+        if (gpuOutputSplitInt64Timestamp(reinterpret_cast<int64_t*>(dst),
+                                         src,
+                                         num_values,
+                                         s->output_cvt.ts_scale,
+                                         s->setup.col.ts_overflow_policy)) {
+          s->set_error_code(decode_error::TIMESTAMP_OVERFLOW);
+        }
       } else {
         gpuOutputByteStreamSplit<int64_t>(dst, src, num_values);
       }

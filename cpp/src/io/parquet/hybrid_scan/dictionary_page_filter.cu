@@ -223,15 +223,18 @@ __device__ __forceinline__ int32_t get_int32_type_len(LogicalType const& logical
  * @param int96_ptr Pointer to the INT96 value to decode
  * @param clock_rate Clock rate of the column
  * @param timestamp64 Pointer to the timestamp64 value to store the decoded value
+ * @return Whether the value overflows a 64-bit timestamp at `clock_rate`
  */
-__device__ __forceinline__ void decode_int96timestamp(uint8_t const* int96_ptr,
+__device__ __forceinline__ bool decode_int96timestamp(uint8_t const* int96_ptr,
                                                       int32_t clock_rate,
                                                       int64_t* timestamp64)
 {
-  *timestamp64 = parquet::detail::int96_to_timestamp(
-    cudf::io::unaligned_load<int64_t>(int96_ptr),
-    cudf::io::unaligned_load<int32_t>(int96_ptr + sizeof(int64_t)),
-    clock_rate);
+  auto const nanos = cudf::io::unaligned_load<int64_t>(int96_ptr);
+  auto const days  = cudf::io::unaligned_load<int32_t>(int96_ptr + sizeof(int64_t));
+  auto const [value, overflow] =
+    parquet::detail::int96_to_timestamp(nanos, days, clock_rate, cudf::io::overflow_policy::THROW);
+  *timestamp64 = value;
+  return overflow;
 }
 
 /**
@@ -245,6 +248,7 @@ __device__ __forceinline__ void decode_int96timestamp(uint8_t const* int96_ptr,
  * @param set_storage Pointer to the start of the bulk cuco hash set slots
  * @param set_offsets Pointer to offsets into the bulk set storage for each dictionary
  * @param value_offsets Pointer to offsets into running sum of values in each dictionary
+ * @param unusable Per row group flags of dictionaries that cannot be used for pruning
  * @param total_row_groups Total number of row groups
  * @param physical_type Parquet physical type of the column
  */
@@ -256,6 +260,7 @@ CUDF_KERNEL void query_dictionaries(cudf::device_span<T> decoded_data,
                                     slot_type* set_storage,
                                     cudf::size_type const* set_offsets,
                                     cudf::size_type const* value_offsets,
+                                    bool const* unusable,
                                     cudf::size_type total_row_groups,
                                     parquet::Type physical_type)
 {
@@ -282,8 +287,9 @@ CUDF_KERNEL void query_dictionaries(cudf::device_span<T> decoded_data,
     // Skip the dictionary page filter for a column chunk with no dictionary page. Emptiness must be
     // read from the value count and not from the number of slots, because cuco rounds every
     // capacity up to at least one bucket, so an empty dictionary still has slots. Its set was never
-    // built, so probing it would report the literal as absent and prune the row group.
-    if (num_set_values == 0) {
+    // built, so probing it would report the literal as absent and prune the row group. The same
+    // holds for a dictionary with values that overflow the output timestamp type.
+    if (num_set_values == 0 or unusable[set_idx]) {
       result[set_idx] = operators[scalar_idx] == ast::ast_operator::EQUAL;
       continue;
     }
@@ -326,6 +332,7 @@ CUDF_KERNEL void query_dictionaries(cudf::device_span<T> decoded_data,
  * @param physical_type Parquet physical type of the column
  * @param byte_array_offset Offset of the next value in a BYTE_ARRAY page data buffer
  * @param error Pointer to the kernel error code
+ * @param overflow Set to true if a timestamp overflows 64 bits, in which case the value is unusable
  * @return Decoded value
  */
 template <SupportedFixedWidthType T>
@@ -334,7 +341,8 @@ __device__ T decode_fixed_width_value(PageInfo const& page,
                                       std::size_t value_idx,
                                       parquet::Type physical_type,
                                       int32_t& byte_array_offset,
-                                      kernel_error::pointer error)
+                                      kernel_error::pointer error,
+                                      bool& overflow)
 {
   // Page data pointer
   auto const& page_data = page.page_data;
@@ -369,9 +377,12 @@ __device__ T decode_fixed_width_value(PageInfo const& page,
       // `int96_size` is used to index the page data.
       if constexpr (sizeof(T) == sizeof(int64_t) and
                     (cudf::is_timestamp<T>() or cuda::std::is_same_v<T, int64_t>)) {
-        decode_int96timestamp(page_data + (value_idx * int96_size),
-                              chunk.ts_clock_rate,
-                              reinterpret_cast<int64_t*>(&decoded_value));
+        if (decode_int96timestamp(page_data + (value_idx * int96_size),
+                                  chunk.ts_clock_rate,
+                                  reinterpret_cast<int64_t*>(&decoded_value))) {
+          overflow = true;
+          return {};
+        }
       } else {
         set_error(error, decode_error::INVALID_DATA_TYPE);
         return {};
@@ -489,8 +500,13 @@ __device__ T decode_fixed_width_value(PageInfo const& page,
         int64_t const timestamp =
           cudf::io::unaligned_load<uint64_t>(page_data + (value_idx * sizeof(int64_t)));
         if (timestamp_scale != 0) {
-          decoded_value = T{typename T::duration(static_cast<typename T::rep>(
-            parquet::detail::apply_ts_scale(timestamp, timestamp_scale)))};
+          auto const [scaled, ts_overflow] = parquet::detail::scale_timestamp(
+            timestamp, timestamp_scale, cudf::io::overflow_policy::THROW);
+          if (ts_overflow) {
+            overflow = true;
+            return {};
+          }
+          decoded_value = T{typename T::duration(static_cast<typename T::rep>(scaled))};
         } else {
           decoded_value = T{typename T::duration(static_cast<typename T::rep>(timestamp))};
         }
@@ -668,6 +684,7 @@ CUDF_KERNEL void __launch_bounds__(DECODE_BLOCK_SIZE)
  * @param physical_type Parquet physical type of the column
  * @param num_dictionary_columns Total number of columns with dictionaries
  * @param dictionary_col_idx Index of the current dictionary column
+ * @param unusable Per row group flags set for dictionaries with overflowing timestamps
  * @param error Pointer to the kernel error code
  */
 template <SupportedFixedWidthType T>
@@ -681,6 +698,7 @@ CUDF_KERNEL void __launch_bounds__(DECODE_BLOCK_SIZE)
                                  parquet::Type physical_type,
                                  cudf::size_type num_dictionary_columns,
                                  cudf::size_type dictionary_col_idx,
+                                 bool* unusable,
                                  kernel_error::pointer error)
 {
   // Each thread block (cg) decodes values from one dictionary page and inserts into the
@@ -734,8 +752,13 @@ CUDF_KERNEL void __launch_bounds__(DECODE_BLOCK_SIZE)
     auto const insert_key = static_cast<key_type>(value_offset + value_idx);
 
     // Decode the value from the page data
-    decoded_data[insert_key] =
-      decode_fixed_width_value<T>(page, chunk, value_idx, physical_type, byte_array_offset, error);
+    auto overflow            = false;
+    decoded_data[insert_key] = decode_fixed_width_value<T>(
+      page, chunk, value_idx, physical_type, byte_array_offset, error, overflow);
+
+    // Flag the dictionary as unusable for pruning if the value overflows. The value is still
+    // inserted so that all threads of the block take the same path
+    if (overflow) { unusable[row_group_idx] = true; }
 
     // Return early if an error has been set
     if (is_error_set(error)) { return; }
@@ -927,11 +950,21 @@ CUDF_KERNEL void __launch_bounds__(DECODE_BLOCK_SIZE)
   for (auto value_idx = group.thread_rank(); value_idx < page.num_input_values;
        value_idx += is_byte_array ? 1 : group.num_threads()) {
     // Decode the value from the page data
-    auto const decoded_value =
-      decode_fixed_width_value<T>(page, chunk, value_idx, physical_type, byte_array_offset, error);
+    auto overflow            = false;
+    auto const decoded_value = decode_fixed_width_value<T>(
+      page, chunk, value_idx, physical_type, byte_array_offset, error, overflow);
 
     // Return early if an error has been set
     if (is_error_set(error)) { return; }
+
+    // Do not prune on a dictionary with overflowing values. Only the decoding thread writes results
+    // other than the keep value for an overflowing dictionary
+    if (overflow) {
+      for (auto i = 0; i < total_num_scalars; ++i) {
+        results[i][row_group_idx] = operators[i] == ast::ast_operator::EQUAL;
+      }
+      return;
+    }
 
     // Evaluate all input predicates against the decoded value
     for (auto scalar_idx = 0; scalar_idx < total_num_scalars; ++scalar_idx) {
@@ -1078,6 +1111,12 @@ struct dictionary_caster {
     cuda::device_buffer<T> decoded_data{stream, temp_mr, total_num_values, cuda::no_init};
     kernel_error error_code(stream, mr.as_temporary());
 
+    // Per row group flags of dictionaries with overflowing timestamps that must not be used to
+    // prune
+    cuda::device_buffer<bool> unusable{stream, temp_mr, total_row_groups, cuda::no_init};
+    CUDF_CUDA_TRY(
+      cudaMemsetAsync(unusable.data(), 0, total_row_groups * sizeof(bool), stream.get()));
+
     // Host vector of scalar device views from all literals
     std::vector<ast::generic_scalar_device_view> host_scalars;
     host_scalars.reserve(total_num_literals);
@@ -1117,6 +1156,7 @@ struct dictionary_caster {
                                                                    physical_type,
                                                                    num_dictionary_columns,
                                                                    dictionary_col_idx,
+                                                                   unusable.data(),
                                                                    error_code.data());
       CUDF_CUDA_TRY(cudaGetLastError());
 
@@ -1182,6 +1222,7 @@ struct dictionary_caster {
                                                                   set_storage.data(),
                                                                   set_offsets.data(),
                                                                   value_offsets.data(),
+                                                                  unusable.data(),
                                                                   total_row_groups,
                                                                   physical_type);
     CUDF_CUDA_TRY(cudaGetLastError());

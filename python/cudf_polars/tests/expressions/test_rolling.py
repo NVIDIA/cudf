@@ -1101,6 +1101,7 @@ def test_rolling_broadcast_aggregated_expression_raises(
     q = centered_over_df.rolling("i", period="3i").agg(value.alias("r"))
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
+
 def test_cum_max_fill_without_order_by_needs_input_order() -> None:
     from cudf_polars.dsl.ir import Select
     from cudf_polars.dsl.translate import Translator

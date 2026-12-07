@@ -66,6 +66,24 @@ def test_getitem_out_of_bounds():
     assert_eq(result, expected)
 
 
+def test_standalone_string_operations_in_pandas_compatible_mode():
+    with cudf.option_context("mode.pandas_compatible", True):
+        obj = cudf.Series(["1", None], dtype=object)
+        arrow = cudf.Series(["1"], dtype=pd.StringDtype(storage="pyarrow"))
+
+        assert obj.str.count("1").to_arrow().to_pylist() == [1, None]
+        assert obj.fillna(pd.NA).to_arrow().to_pylist() == ["1", None]
+        assert arrow.str.isdigit().to_arrow().to_pylist() == [True]
+        assert arrow.str.split().to_arrow().to_pylist() == [["1"]]
+
+
+def test_standalone_empty_index_split_expand():
+    result = cudf.Index([], dtype="str").str.split("_", expand=True)
+    assert isinstance(result, cudf.MultiIndex)
+    assert len(result) == 0
+    assert result.nlevels == 1
+
+
 @pytest.mark.parametrize(
     "dtype",
     [

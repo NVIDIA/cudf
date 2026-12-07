@@ -249,7 +249,6 @@ struct aggregate_state {
   std::vector<int8_t> _is_agg_intermediate;
   bool _has_compound_aggs{false};
 
-  // Result columns grow geometrically with observed groups; lookup capacity stays fixed.
   size_type _aggregate_capacity{0};
   // Physical partial row = partial * _aggregate_capacity + group. Budget counts partial rows,
   // growing only when an observed batch budget at least doubles the previous one.

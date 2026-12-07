@@ -5,6 +5,7 @@ from __future__ import annotations
 from decimal import Decimal
 
 import pytest
+from packaging.version import Version
 
 import polars as pl
 
@@ -12,6 +13,7 @@ from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
 )
+from cudf_polars.utils.versions import POLARS_VERSION
 
 
 @pytest.fixture
@@ -93,6 +95,37 @@ def test_over_fill_null_of_cumulative_raises(engine: pl.GPUEngine):
         pl.col("v").cum_min().fill_null(strategy="forward").over("g", order_by="o")
     )
     assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+@pytest.mark.skipif(
+    Version("2.2.0") > POLARS_VERSION,
+    reason="Polars 2.2 exposes the multi-key window ordering in the IR visitor",
+)
+@pytest.mark.parametrize("method", ["rank", "dense_rank"])
+@pytest.mark.parametrize(
+    "order",
+    [
+        "a, b",
+        "a DESC NULLS FIRST, b ASC NULLS LAST",
+        "a + 1 DESC, b DESC NULLS FIRST, c",
+    ],
+)
+@pytest.mark.parametrize("empty", [False, True])
+def test_rank_over_multiple_order_keys(engine: pl.GPUEngine, method, order, empty):
+    frame = pl.LazyFrame(
+        {
+            "g": [1, 1, None, 1, 1, None, 1, 1, 1, 2, 1],
+            "a": [2, 1, None, 1, 1, None, 1, None, 2, 1, 1],
+            "b": ["x", "x", None, "y", "x", None, None, "z", "x", "x", "x"],
+            "c": [1, 2, 1, 0, 2, 0, 2, 2, 2, 1, 2],
+        }
+    )
+    if empty:
+        frame = frame.head(0)
+    q = frame.sql(
+        f"SELECT {method}() OVER (PARTITION BY g ORDER BY {order}) AS r FROM self"
+    )
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize(

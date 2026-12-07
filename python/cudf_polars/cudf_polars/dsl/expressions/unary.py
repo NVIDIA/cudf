@@ -26,7 +26,7 @@ if TYPE_CHECKING:
 
     from cudf_polars.containers import DataFrame
 
-__all__ = ["Cast", "Len", "UnaryFunction"]
+__all__ = ["Cast", "IntRange", "Len", "UnaryFunction"]
 
 
 _INTEGER_BITS = {
@@ -176,6 +176,76 @@ class Len(Expr):
     @property
     def agg_request(self) -> plc.aggregation.Aggregation:  # noqa: D102
         return plc.aggregation.count(plc.types.NullPolicy.INCLUDE)
+
+
+class IntRange(Expr):
+    """Generate a half-open integer range from literals or the input length."""
+
+    __slots__ = ("step",)
+    _non_child = ("dtype", "step")
+
+    def __init__(self, dtype: DataType, step: int, start: Expr, stop: Expr) -> None:
+        if dtype.id() not in _INTEGER_BITS:
+            raise NotImplementedError(f"int_range with dtype {dtype.polars_type}")
+        if step == 0:
+            raise InvalidOperationError("step must not be zero")
+        # Validate the bounds without needing the input table.
+        for bound in (start, stop):
+            self._resolve_bound(bound, 0)
+        self.dtype = dtype
+        self.step = step
+        self.children = (start, stop)
+        self.is_pointwise = False
+
+    @staticmethod
+    def _resolve_bound(bound: Expr, num_rows: int) -> int:
+        if isinstance(bound, Literal):
+            value = bound.value
+        elif isinstance(bound, Len):
+            return num_rows
+        elif isinstance(bound, Cast) and bound.dtype.id() in _INTEGER_BITS:
+            (child,) = bound.children
+            value = IntRange._resolve_bound(child, num_rows)
+            lo, hi = _integer_range(bound.dtype.plc_type)
+            if not lo <= value <= hi:
+                value = pl.Series([value], dtype=child.dtype.polars_type).cast(
+                    bound.dtype.polars_type, strict=bound.strict
+                )[0]
+        else:
+            raise NotImplementedError("int_range bounds must be literals or len()")
+        if value is None:
+            raise ComputeError("invalid null input for `int_range`")
+        if type(value) is not int:
+            raise NotImplementedError("int_range requires integer bounds")
+        return value
+
+    def do_evaluate(  # noqa: D102
+        self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
+    ) -> Column:
+        start, stop = (
+            self._resolve_bound(bound, df.num_rows) for bound in self.children
+        )
+        size = max(0, -((start - stop) // self.step))
+        if size > _integer_range(plc.types.SIZE_TYPE)[1]:
+            raise NotImplementedError("int_range exceeds the libcudf column size limit")
+        dtype = self.dtype
+        step = self.step
+        lo, hi = _integer_range(dtype.plc_type)
+        last_index = max(0, size - 1)
+        if last_index > hi or not (lo <= step <= hi and lo <= step * last_index <= hi):
+            # libcudf computes start + step * i in the sequence dtype.
+            # Use unsigned arithmetic when the index or product may overflow.
+            dtype = DataType(pl.UInt64())
+            mask = _integer_range(dtype.plc_type)[1]
+            start &= mask
+            step &= mask
+        result = plc.filling.sequence(
+            size,
+            plc.Scalar.from_py(start, dtype.plc_type, stream=df.stream),
+            plc.Scalar.from_py(step, dtype.plc_type, stream=df.stream),
+            stream=df.stream,
+        )
+        return Column(result, dtype=dtype).astype(self.dtype, stream=df.stream)
 
 
 def _polars_dtype_name(dtype: pl.DataType) -> str:

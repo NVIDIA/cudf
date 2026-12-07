@@ -24,6 +24,7 @@ from cudf_polars.dsl.utils.windows import (
     offsets_to_windows,
     range_window_bounds,
 )
+from cudf_polars.utils.sorting import sort_order
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -76,6 +77,28 @@ class FixedSizeRollingOp(UnaryOp):
 @dataclass(frozen=True)
 class RollingWindowOp(UnaryOp):
     pass
+
+
+class OrderedRank(Expr):
+    """Rank peers by multiple keys inside an ordered SQL window."""
+
+    __slots__ = ("descending", "method", "nulls_last")
+    _non_child = ("dtype", "method", "descending", "nulls_last")
+
+    def __init__(
+        self,
+        dtype: DataType,
+        method: plc.aggregation.RankMethod,
+        descending: tuple[bool, ...],
+        nulls_last: tuple[bool, ...],
+        *keys: Expr,
+    ) -> None:
+        self.dtype = dtype
+        self.method = method
+        self.descending = descending
+        self.nulls_last = nulls_last
+        self.children = keys
+        self.is_pointwise = False
 
 
 def grouped_cumulative_expr(value: Expr) -> expr.UnaryFunction | None:
@@ -396,7 +419,13 @@ class GroupedWindow(Expr):
             if not (
                 isinstance(
                     named_expr.value,
-                    (expr.Len, expr.Agg, FixedSizeRollingWindow, RollingWindow),
+                    (
+                        expr.Len,
+                        expr.Agg,
+                        FixedSizeRollingWindow,
+                        RollingWindow,
+                        OrderedRank,
+                    ),
                 )
                 or (
                     isinstance(named_expr.value, expr.UnaryFunction)
@@ -960,6 +989,7 @@ class GroupedWindow(Expr):
         reductions: list[expr.NamedExpr] = []
         unary_window_ops: dict[str, list[expr.NamedExpr]] = {
             "rank": [],
+            "ordered_rank": [],
             "fill_null_with_strategy": [],
             "cumulative": [],
             "shift": [],
@@ -971,6 +1001,8 @@ class GroupedWindow(Expr):
             v = ne.value
             if grouped_cumulative_expr(v) is not None:
                 unary_window_ops["cumulative"].append(ne)
+            elif isinstance(v, OrderedRank):
+                unary_window_ops["ordered_rank"].append(ne)
             elif isinstance(v, expr.UnaryFunction) and v.name in {
                 "diff",
                 "shift_and_fill",
@@ -985,6 +1017,62 @@ class GroupedWindow(Expr):
             else:
                 reductions.append(ne)
         return reductions, unary_window_ops
+
+    def _evaluate_ordered_rank(
+        self,
+        named: expr.NamedExpr,
+        df: DataFrame,
+        by_cols: list[Column],
+        row_id: plc.Column,
+        grouper: plc.groupby.GroupBy,
+    ) -> list[Column]:
+        rank = named.value
+        assert isinstance(rank, OrderedRank)
+        keys = broadcast(
+            *(key.evaluate(df) for key in rank.children),
+            target_length=df.num_rows,
+            stream=df.stream,
+        )
+        orders, nulls = sort_order(
+            rank.descending, nulls_last=rank.nulls_last, num_keys=len(keys)
+        )
+        order_index = plc.sorting.sorted_order(
+            plc.Table([c.obj for c in (*by_cols, *keys)]),
+            [*(c.order for c in by_cols), *orders],
+            [*(c.null_order for c in by_cols), *nulls],
+            stream=df.stream,
+        )
+        ordered = self._gather_columns([*by_cols, *keys], order_index, stream=df.stream)
+        n_by = len(by_cols)
+        local = self._sorted_grouper(ordered[:n_by])
+        # The sort flags locate adjacent peers. The rank scan only compares
+        # those peers for equality, including null fields inside the struct.
+        peers = plc.Column(
+            plc.DataType(plc.TypeId.STRUCT),
+            df.num_rows,
+            data=None,
+            mask=None,
+            null_count=0,
+            offset=0,
+            children=[c.obj for c in ordered[n_by:]],
+        )
+        _, tables = local.scan(
+            [plc.groupby.GroupByRequest(peers, [plc.aggregation.rank(rank.method)])],
+            stream=df.stream,
+        )
+        return [
+            col.astype(rank.dtype, stream=df.stream)
+            for col in self._reorder_to_input(
+                row_id,
+                grouper,
+                df.num_rows,
+                tables,
+                [named.name],
+                [DataType(pl.Int32())],
+                order_index=order_index,
+                stream=df.stream,
+            )
+        ]
 
     @staticmethod
     def _rolling_orderby_name(named_exprs: Sequence[expr.NamedExpr]) -> str:
@@ -1369,6 +1457,11 @@ class GroupedWindow(Expr):
             )
         else:
             over_order_by_col, over_ob_desc, over_ob_nulls_last = (None, False, False)
+
+        for named in unary_window_ops["ordered_rank"]:
+            broadcasted_cols.extend(
+                self._evaluate_ordered_rank(named, df, by_cols, row_id, grouper)
+            )
 
         if rank_named := unary_window_ops["rank"]:
             if self._order_by_expr is not None:

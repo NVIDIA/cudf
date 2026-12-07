@@ -177,6 +177,30 @@ def test_null_count(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize(
+    "start, stop, step, dtype",
+    [
+        (2, 9, 3, pl.Int32),
+        (5, 0, -2, pl.UInt8),
+        (-128, 127, 130, pl.Int8),
+        (-5, 5, -1, pl.Int64),
+        (0, pl.len(), 1, pl.Int64),
+        (-1, pl.len(), 2, pl.Int16),
+    ],
+)
+@pytest.mark.parametrize("n", [0, 7])
+def test_int_range(engine, start, stop, step, dtype, n):
+    q = pl.LazyFrame({"a": range(n)}).select(
+        pl.int_range(start, stop, step, dtype=dtype)
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_int_range_data_dependent_bound(in_memory_engine):
+    q = pl.LazyFrame({"a": [1, 3]}).select(pl.int_range(0, pl.col("a").max()))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 @pytest.mark.parametrize("method", ["ordinal", "dense", "min", "max", "average"])
 @pytest.mark.parametrize("descending", [False, True])
 def test_rank_supported(

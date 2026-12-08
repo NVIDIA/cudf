@@ -3,8 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "error.hpp"
 #include "io/comp/common.hpp"
+#include "io/utilities/kernel_error.hpp"
 #include "page_decode.cuh"
 #include "reader_impl.hpp"
 #include "reader_impl_chunking_utils.cuh"
@@ -947,6 +947,7 @@ void reader_impl::preprocess_subpass_pages(read_mode mode, size_t chunk_read_lim
 
     if (has_string_page_without_info || has_flba) {
       constexpr bool compute_all_string_sizes = true;
+      kernel_error error_code(_stream, _mr.as_temporary());
       compute_page_string_sizes_pass1(subpass.pages,
                                       pass.chunks,
                                       subpass_page_mask_span(),
@@ -956,7 +957,12 @@ void reader_impl::preprocess_subpass_pages(read_mode mode, size_t chunk_read_lim
                                       subpass.kernel_mask,
                                       compute_all_string_sizes,
                                       _pass_itm_data->level_type_size,
+                                      error_code.data(),
                                       _stream);
+      if (auto const error = error_code.value_sync(_stream); error != 0) {
+        CUDF_FAIL("Parquet string size computation failed with code(s) " +
+                  kernel_error::to_string(error));
+      }
     }
     // set str_bytes_all
     thrust::for_each(cudf::detail::exec_policy_nosync(_stream, _mr),

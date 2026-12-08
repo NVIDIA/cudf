@@ -14,6 +14,7 @@
 #include <cudf/detail/sequence.hpp>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/hashing/detail/hashing.hpp>
@@ -27,8 +28,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <nvtext/minhash.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -724,7 +723,7 @@ std::pair<cudf::size_type, cuda::device_buffer<cudf::size_type>> partition_input
   auto const temp_mr = mr.get_temporary_mr();
   auto indices =
     cuda::device_buffer<cudf::size_type>(stream, mr.get_output_mr(), size, cuda::no_init);
-  thrust::sequence(rmm::exec_policy_nosync(stream, temp_mr), indices.begin(), indices.end());
+  thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr), indices.begin(), indices.end());
   cudf::size_type threshold_index = threshold_count < size ? size : 0;
 
   // if we counted a split of above/below threshold then
@@ -733,12 +732,12 @@ std::pair<cudf::size_type, cuda::device_buffer<cudf::size_type>> partition_input
     auto sizes = cuda::device_buffer<cudf::size_type>(stream, temp_mr, size, cuda::no_init);
     auto begin = cuda::counting_iterator<cudf::size_type>{0};
     auto end   = begin + size;
-    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr), begin, end, sizes.data(), tfn);
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr), begin, end, sizes.data(), tfn);
     // these 2 are slightly faster than using partition()
     thrust::sort_by_key(
-      rmm::exec_policy_nosync(stream, temp_mr), sizes.begin(), sizes.end(), indices.begin());
+      cudf::detail::exec_policy_nosync(stream, mr), sizes.begin(), sizes.end(), indices.begin());
     auto const lb = thrust::lower_bound(
-      rmm::exec_policy_nosync(stream, temp_mr), sizes.begin(), sizes.end(), wide_row_threshold);
+      cudf::detail::exec_policy_nosync(stream, mr), sizes.begin(), sizes.end(), wide_row_threshold);
     threshold_index = static_cast<cudf::size_type>(cuda::std::distance(sizes.begin(), lb));
   }
   return {threshold_index, std::move(indices)};
@@ -769,8 +768,9 @@ std::unique_ptr<cudf::column> minhash_fn(cudf::strings_column_view const& input,
   auto const output_type = cudf::data_type{cudf::type_to_id<hash_value_type>()};
   if (input.is_empty()) { return cudf::make_empty_column(output_type); }
 
-  auto const temp_mr   = mr.get_temporary_mr();
-  auto const d_strings = cudf::column_device_view::create(input.parent(), stream, temp_mr);
+  auto const temp_mr = mr.get_temporary_mr();
+  auto const d_strings =
+    cudf::column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto results =
     cudf::make_numeric_column(output_type,
@@ -799,7 +799,7 @@ std::unique_ptr<cudf::column> minhash_fn(cudf::strings_column_view const& input,
                "The input is too large for the minhash kernel",
                std::overflow_error);
   auto const num_blocks = static_cast<cudf::size_type>(total_blocks);
-  auto const policy     = rmm::exec_policy_nosync(stream, temp_mr);
+  auto const policy     = cudf::detail::exec_policy_nosync(stream, mr);
 
   // rows processed by multiple blocks use atomic-min and so require initializing to max
   if (num_blocks > num_rows) {
@@ -859,7 +859,7 @@ std::unique_ptr<cudf::column> minhash_ngrams_fn(
   if (input.is_empty()) { return cudf::make_empty_column(output_type); }
 
   auto const temp_mr = mr.get_temporary_mr();
-  auto const d_input = cudf::column_device_view::create(input.parent(), stream, temp_mr);
+  auto const d_input = cudf::column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto results =
     cudf::make_numeric_column(output_type,
@@ -941,11 +941,11 @@ std::unique_ptr<cudf::column> build_list_result(cudf::column_view const& input,
                                                 cudf::memory_resources mr)
 {
   // build the offsets for the output lists column
-  auto const temp_mr = mr.get_temporary_mr();
   auto const list_mr = list_build_mr(input, mr);
-  auto const zero    = cudf::numeric_scalar<cudf::size_type>(0, true, stream, temp_mr);
-  auto const size    = cudf::numeric_scalar<cudf::size_type>(seeds_size, true, stream, temp_mr);
-  auto offsets       = cudf::detail::sequence(input.size() + 1, zero, size, stream, list_mr);
+  auto const zero    = cudf::numeric_scalar<cudf::size_type>(0, true, stream, mr.as_temporary());
+  auto const size =
+    cudf::numeric_scalar<cudf::size_type>(seeds_size, true, stream, mr.as_temporary());
+  auto offsets = cudf::detail::sequence(input.size() + 1, zero, size, stream, list_mr);
   hashes->set_null_mask(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, list_mr),
                         0);  // children have no nulls
 

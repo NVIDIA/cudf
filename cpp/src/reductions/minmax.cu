@@ -5,14 +5,15 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/aggregation/algebra/compose.hpp>
+#include <cudf/detail/aggregation/algebra/monoids.hpp>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
-#include <cudf/detail/utilities/device_operators.cuh>
-#include <cudf/dictionary/detail/iterator.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction.hpp>
+#include <cudf/reduction/detail/reduction.cuh>
 #include <cudf/reduction/detail/reduction_functions.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/utilities/concepts.hpp>
@@ -22,10 +23,9 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/algorithm.max.h>
-#include <cuda/std/algorithm.min.h>
 #include <cuda/std/functional>
 #include <cuda/std/iterator>
+#include <cuda/std/tuple>
 #include <cuda/std/utility>
 #include <cuda/stream>
 
@@ -35,118 +35,48 @@ namespace detail {
 
 namespace {
 
-/**
- * @brief Basic element for the minmax reduce operation.
- *
- * Stores the minimum and maximum values that have been encountered so far
- */
+/// The minimum and the maximum of `T` elements, reduced together
 template <typename T>
-struct minmax_pair {
-  T min_val;
-  T max_val;
+using minmax_leaf = algebra::direct_product<algebra::min<T, T>, algebra::max<T, T>>;
 
-  __host__ __device__ minmax_pair()
-    : min_val(cudf::DeviceMin::identity<T>()), max_val(cudf::DeviceMax::identity<T>()) {};
-  __host__ __device__ minmax_pair(T val) : min_val(val), max_val(val) {};
-  __host__ __device__ minmax_pair(T min_val_, T max_val_) : min_val(min_val_), max_val(max_val_) {};
-};
-
-/**
- * @brief Reduce for the minmax operation and return a device scalar.
- *
- * @tparam Op Binary operator functor
- * @tparam InputIterator Input iterator Type
- * @tparam OutputType Output scalar type
- * @param d_in input iterator
- * @param num_items number of items to reduce
- * @param binary_op binary operator used to reduce
- * @param stream CUDA stream to run kernels on.
- * @param mr Memory resources; only the temporary resource is used
- * @return cudf::detail::device_scalar<OutputType>
- */
-template <typename Op,
-          typename InputIterator,
-          typename OutputType = cuda::std::iter_value_t<InputIterator>>
-auto reduce_device(InputIterator d_in,
-                   size_type num_items,
-                   Op binary_op,
-                   cuda::stream_ref stream,
-                   cudf::memory_resources mr)
+/// Reduces a column, or the keys of a dictionary column, to its minimum and maximum
+template <typename T>
+auto reduce_minmax(column_view const& col, cuda::stream_ref stream)
 {
-  OutputType identity{};
-  cudf::detail::device_scalar<OutputType> result{identity, stream, mr.get_temporary_mr()};
-
-  // Allocate temporary storage
-  size_t storage_bytes = 0;
-  cub::DeviceReduce::Reduce(
-    nullptr, storage_bytes, d_in, result.data(), num_items, binary_op, identity, stream.get());
-  auto temp_storage =
-    cuda::device_buffer<std::byte>{stream, mr.get_temporary_mr(), storage_bytes, cuda::no_init};
-
-  // Run reduction
-  cub::DeviceReduce::Reduce(temp_storage.data(),
-                            storage_bytes,
-                            d_in,
-                            result.data(),
-                            num_items,
-                            binary_op,
-                            identity,
-                            stream.get());
-
+  using State     = typename minmax_leaf<T>::state_type;
+  auto const leaf = minmax_leaf<T>{};
+  auto d_col      = column_device_view::create(col, stream);
+  cudf::detail::device_scalar<State> result{
+    leaf.identity(), stream, cudf::get_current_device_resource_ref()};
+  if (col.has_nulls() or cudf::is_dictionary(col.type())) {
+    reduce_states(make_row_state_iterator(col, *d_col, leaf),
+                  col.size(),
+                  leaf,
+                  leaf.identity(),
+                  result.data(),
+                  stream);
+  } else {
+    reduce_states(
+      cuda::transform_iterator(d_col->begin<T>(), algebra::lift_fn<minmax_leaf<T>>{leaf}),
+      col.size(),
+      leaf,
+      leaf.identity(),
+      result.data(),
+      stream);
+  }
   return result;
 }
 
-/**
- * @brief Functor that accepts two minmax_pairs and returns a
- * minmax_pair whose minimum and maximum values are the min() and max()
- * respectively of the minimums and maximums of the input pairs.
- */
+/// Copies the two components of a reduced state to the scalars for the minimum and maximum
 template <typename T>
-struct minmax_binary_op {
-  __device__ minmax_pair<T> operator()(minmax_pair<T> const& lhs, minmax_pair<T> const& rhs) const
-  {
-    return minmax_pair<T>{cudf::DeviceMin{}(lhs.min_val, rhs.min_val),
-                          cudf::DeviceMax{}(lhs.max_val, rhs.max_val)};
-  }
-};
-
-/**
- * @brief Creates a minmax_pair<T> from a T
- */
-template <typename T>
-struct create_minmax {
-  __device__ minmax_pair<T> operator()(T e) { return minmax_pair<T>{e}; }
-};
-
-/**
- * @brief Functor that takes a value and its validity and produces a minmax_pair
- * that is <T, T> for minimum and maximum or <cudf::DeviceMin::identity<T>(),
- * cudf::DeviceMax::identity<T>()>
- */
-template <typename T>
-struct create_minmax_with_nulls {
-  __device__ minmax_pair<T> operator()(auto const& input)
-  {
-    auto const [value, is_valid] = input;
-    return is_valid ? minmax_pair<T>{value} : minmax_pair<T>{};
-  }
-};
-
-/**
- * @brief Functor to copy a minmax_pair result to individual scalar instances.
- *
- * @tparam T type of the data
- * @tparam ResultType result type to assign min, max to minmax_pair<T>
- */
-template <typename T, typename ResultType = minmax_pair<T>>
 struct assign_min_max {
   __device__ void operator()()
   {
-    *min_data = result->min_val;
-    *max_data = result->max_val;
+    *min_data = cuda::std::get<0>(*result);
+    *max_data = cuda::std::get<1>(*result);
   }
 
-  ResultType* result;
+  typename minmax_leaf<T>::state_type const* result;
   T* min_data;
   T* max_data;
 };
@@ -163,138 +93,39 @@ std::unique_ptr<cudf::scalar_type_t<T>> make_minmax_scalar(cudf::data_type type,
   return std::make_unique<cudf::scalar_type_t<T>>(T{}, true, stream, mr);
 }
 
-/**
- * @brief Computes a minmax_pair<T> reduction directly over a dictionary column's decoded key
- * values, i.e. `keys[indices[i]]` for each row `i`.
- *
- * @tparam T The dictionary's key type
- */
-template <typename T>
-auto reduce_dictionary(column_view const& col, cuda::stream_ref stream, cudf::memory_resources mr)
-{
-  auto d_dictionary = column_device_view::create(col, stream);
-  if (col.has_nulls()) {
-    auto pair_to_minmax = cuda::make_transform_iterator(
-      cudf::dictionary::detail::make_dictionary_pair_iterator<T>(*d_dictionary, true),
-      create_minmax_with_nulls<T>{});
-    return reduce_device(pair_to_minmax, col.size(), minmax_binary_op<T>{}, stream, mr);
-  } else {
-    auto col_to_minmax = cuda::make_transform_iterator(
-      cudf::dictionary::detail::make_dictionary_iterator<T>(*d_dictionary), create_minmax<T>{});
-    return reduce_device(col_to_minmax, col.size(), minmax_binary_op<T>{}, stream, mr);
-  }
-}
-
-/**
- * @brief Dispatch functor for minmax operation on a dictionary column, dispatched on the
- * dictionary's key type.
- */
-struct minmax_dictionary_functor {
-  template <cudf::concepts::fixed_width T>
-  std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(column_view const& col,
-                                                                         cuda::stream_ref stream,
-                                                                         cudf::memory_resources mr)
-  {
-    using storage_type  = device_storage_type_t<T>;
-    auto dev_result     = reduce_dictionary<storage_type>(col, stream, mr);
-    auto const key_type = dictionary_column_view(col).keys().type();
-    auto minimum        = make_minmax_scalar<T>(key_type, stream, mr);
-    auto maximum        = make_minmax_scalar<T>(key_type, stream, mr);
-    cudf::detail::device_single_thread(
-      assign_min_max<storage_type>{dev_result.data(), minimum->data(), maximum->data()}, stream);
-    return {std::move(minimum), std::move(maximum)};
-  }
-
-  template <cudf::concepts::string_view T>
-  std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(column_view const& col,
-                                                                         cuda::stream_ref stream,
-                                                                         cudf::memory_resources mr)
-  {
-    auto dev_result        = reduce_dictionary<cudf::string_view>(col, stream, mr);
-    auto const host_result = dev_result.value(stream);
-    return {std::make_unique<string_scalar>(host_result.min_val, true, stream, mr),
-            std::make_unique<string_scalar>(host_result.max_val, true, stream, mr)};
-  }
-
-  template <typename T>
-  std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(column_view const&,
-                                                                         cuda::stream_ref,
-                                                                         cudf::memory_resources)
-  {
-    CUDF_FAIL("dictionary key type not supported for minmax() operation");
-  }
-};
-
-/**
- * @brief Dispatch functor for minmax operation.
- *
- * This uses the reduce function to compute the min and max values
- * simultaneously for a column of data.
- *
- * @tparam T The input column's type
- */
+/// Dispatched on the type of the elements: the keys of a dictionary column
 struct minmax_functor {
-  template <typename T>
-  auto reduce(column_view const& col, cuda::stream_ref stream, cudf::memory_resources mr)
-  {
-    auto device_col = column_device_view::create(col, stream);
-    // compute minimum and maximum values
-    if (col.has_nulls()) {
-      auto pair_to_minmax = cuda::make_transform_iterator(
-        cudf::detail::make_pair_iterator<T, true>(*device_col), create_minmax_with_nulls<T>{});
-      return reduce_device(pair_to_minmax, col.size(), minmax_binary_op<T>{}, stream, mr);
-    } else {
-      auto col_to_minmax =
-        cuda::make_transform_iterator(device_col->begin<T>(), create_minmax<T>{});
-      return reduce_device(col_to_minmax, col.size(), minmax_binary_op<T>{}, stream, mr);
-    }
-  }
-
   template <cudf::concepts::fixed_width T>
   std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(
-    cudf::column_view const& col, cuda::stream_ref stream, cudf::memory_resources mr)
+    cudf::column_view const& col,
+    data_type element_type,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr)
   {
     using storage_type = device_storage_type_t<T>;
-    // compute minimum and maximum values
-    auto dev_result = reduce<storage_type>(col, stream, mr);
-    // create output scalars
-    auto minimum = make_minmax_scalar<T>(col.type(), stream, mr);
-    auto maximum = make_minmax_scalar<T>(col.type(), stream, mr);
-    // copy dev_result to the output scalars
+    auto dev_result    = reduce_minmax<storage_type>(col, stream);
+    auto minimum       = make_minmax_scalar<T>(element_type, stream, mr);
+    auto maximum       = make_minmax_scalar<T>(element_type, stream, mr);
     cudf::detail::device_single_thread(
       assign_min_max<storage_type>{dev_result.data(), minimum->data(), maximum->data()}, stream);
     return {std::move(minimum), std::move(maximum)};
   }
 
-  /**
-   * @brief Specialization for strings column.
-   */
   template <cudf::concepts::string_view T>
   std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(
-    cudf::column_view const& col, cuda::stream_ref stream, cudf::memory_resources mr)
+    cudf::column_view const& col, data_type, cuda::stream_ref stream, cudf::memory_resources mr)
   {
-    // compute minimum and maximum values
-    auto dev_result = reduce<cudf::string_view>(col, stream, mr);
-    // copy the minmax_pair to the host; does not copy the strings
+    auto dev_result = reduce_minmax<cudf::string_view>(col, stream);
+    // copy the state to the host; does not copy the strings
     auto const host_result = dev_result.value(stream);
     // strings are copied to create the scalars here
-    return {std::make_unique<string_scalar>(host_result.min_val, true, stream, mr),
-            std::make_unique<string_scalar>(host_result.max_val, true, stream, mr)};
-  }
-
-  /**
-   * @brief Specialization for dictionary column.
-   */
-  template <cudf::concepts::dictionary T>
-  std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(
-    cudf::column_view const& col, cuda::stream_ref stream, cudf::memory_resources mr)
-  {
-    auto const keys_type = dictionary_column_view(col).keys().type();
-    return type_dispatcher(keys_type, minmax_dictionary_functor{}, col, stream, mr);
+    return {std::make_unique<string_scalar>(cuda::std::get<0>(host_result), true, stream, mr),
+            std::make_unique<string_scalar>(cuda::std::get<1>(host_result), true, stream, mr)};
   }
 
   template <typename T>
   std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(cudf::column_view const&,
+                                                                         data_type,
                                                                          cuda::stream_ref,
                                                                          cudf::memory_resources)
   {
@@ -313,18 +144,16 @@ std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> minmax(cudf::column_
                                                                    cuda::stream_ref stream,
                                                                    cudf::memory_resources mr)
 {
+  auto const element_type =
+    cudf::is_dictionary(col.type()) ? dictionary_column_view(col).keys().type() : col.type();
   if (col.null_count() == col.size()) {
     // this handles empty and all-null columns; return scalars with valid==false.
-    // For dictionary columns use the keys type — DICTIONARY32 has no scalar representation.
-    auto const scalar_type = col.type().id() == type_id::DICTIONARY32
-                               ? dictionary_column_view(col).keys().type()
-                               : col.type();
-    return {make_default_constructed_scalar(scalar_type, stream, mr),
-            make_default_constructed_scalar(scalar_type, stream, mr)};
+    return {make_default_constructed_scalar(element_type, stream, mr),
+            make_default_constructed_scalar(element_type, stream, mr)};
   }
-
-  return type_dispatcher(col.type(), minmax_functor{}, col, stream, mr);
+  return type_dispatcher(element_type, minmax_functor{}, col, element_type, stream, mr);
 }
+
 }  // namespace detail
 }  // namespace reduction
 

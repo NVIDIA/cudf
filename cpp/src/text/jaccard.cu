@@ -10,6 +10,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/hashing/detail/murmurhash3_x86_32.cuh>
@@ -18,8 +19,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <nvtext/jaccard.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
@@ -614,7 +613,7 @@ void count_partitions(cuda::std::span<hash_value_type const> hashes1,
   auto work_offsets = cuda::device_buffer<int64_t>(
     stream, temp_mr, static_cast<std::size_t>(rows) + 1, cuda::no_init);
   thrust::transform(
-    rmm::exec_policy_nosync(stream, temp_mr),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<cudf::size_type>{0},
     cuda::counting_iterator<cudf::size_type>{rows},
     work_offsets.begin(),
@@ -716,8 +715,10 @@ std::unique_ptr<cudf::column> jaccard_index(cudf::strings_column_view const& inp
 
   {
     // build hashes of the substrings
-    auto const d_strings1 = cudf::column_device_view::create(input1.parent(), stream, temp_mr);
-    auto const d_strings2 = cudf::column_device_view::create(input2.parent(), stream, temp_mr);
+    auto const d_strings1 =
+      cudf::column_device_view::create(input1.parent(), stream, temp_resources);
+    auto const d_strings2 =
+      cudf::column_device_view::create(input2.parent(), stream, temp_resources);
     auto const [hash1, offsets1] = hash_substrings(*d_strings1, width, stream, temp_resources);
     auto const [hash2, offsets2] = hash_substrings(*d_strings2, width, stream, temp_resources);
 
@@ -738,7 +739,7 @@ std::unique_ptr<cudf::column> jaccard_index(cudf::strings_column_view const& inp
   auto d_results = results->mutable_view().data<float>();
 
   // compute the jaccard using the unique counts and the intersect counts
-  thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<cudf::size_type>{0},
                     cuda::counting_iterator<cudf::size_type>{rows},
                     d_results,

@@ -139,14 +139,15 @@ struct is_atomic_aggregation_supported {
   {
     if constexpr (cudf::is_nested<T>()) {
       return false;
-    } else if constexpr (std::is_same_v<T, numeric::decimal128> && K == aggregation::SUM) {
+    } else if constexpr (std::is_same_v<T, numeric::decimal128> &&
+                         (K == aggregation::SUM || K == aggregation::MEAN)) {
       // The existing decimal128 SUM implementation provides its own atomic addition.
       return true;
     } else {
       using Target = cudf::detail::target_type_t<T, K>;
       constexpr auto uses_storage =
-        cudf::is_fixed_point<T>() &&
-        (K == aggregation::MIN || K == aggregation::MAX || K == aggregation::SUM);
+        cudf::is_fixed_point<T>() && (K == aggregation::MIN || K == aggregation::MAX ||
+                                      K == aggregation::SUM || K == aggregation::MEAN);
       using DeviceTarget =
         std::conditional_t<uses_storage, cudf::device_storage_type_t<Target>, Target>;
       if constexpr (!std::is_void_v<DeviceTarget>) {
@@ -220,9 +221,11 @@ streaming_groupby::impl::impl(host_span<size_type const> key_indices,
   }
 }
 
-void streaming_groupby::impl::initialize(table_view const& data, cuda::stream_ref stream)
+void streaming_groupby::impl::initialize(table_view const& data,
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources temp_mr)
 {
-  auto const mr = cudf::memory_resources{_mr, cudf::get_current_device_resource_ref()};
+  auto const mr = cudf::memory_resources{_mr, temp_mr.get_temporary_mr()};
 
   // Detect nested key columns (struct, list) for comparator template dispatch.
   std::vector<column_view> key_cols;
@@ -540,6 +543,8 @@ streaming_groupby::impl::finalize_gathered(std::unique_ptr<table> keys,
   // The stored aggregation objects already match the physical result order. Re-extracting
   // them here can reorder results or duplicate intermediates shared with explicit requests.
   cudf::detail::result_cache cache(_agg_kinds.size());
+  detail::hash::finalize_means(
+    table_view{cache_keys}, _agg_kinds, agg_gathered->mutable_view(), nullptr, stream);
   detail::hash::finalize_output(table_view{cache_keys}, _agg_objects, agg_gathered, &cache, stream);
 
   // Preserve the user's request order while sharing cached simple and compound results.
@@ -552,9 +557,8 @@ streaming_groupby::impl::finalize_gathered(std::unique_ptr<table> keys,
       dynamic_cast<groupby_aggregation*>(_requests_clone[i].aggregation->clone().release())});
     auto const& agg = *ar.aggregations.front();
     if (_has_compound_aggs && !cache.has_result(ar.values, agg)) {
-      // Gathered intermediates may lack null masks, so MEAN derives nulls from the counts.
       auto const finalizer =
-        detail::hash::hash_compound_agg_finalizer(ar.values, &cache, true, stream, mr);
+        detail::hash::hash_compound_agg_finalizer(ar.values, &cache, stream, mr);
       // Streaming accumulates raw moments, while ordinary HashCSR caches stable M2 directly.
       if (agg.kind == aggregation::M2 || agg.kind == aggregation::VARIANCE ||
           agg.kind == aggregation::STD) {
@@ -615,10 +619,10 @@ streaming_groupby::impl::do_finalize_and_release(cuda::stream_ref stream, cudf::
 }
 
 cuda::device_buffer<size_type> streaming_groupby::impl::probe_and_insert(
-  table_view const& batch_keys, bool use_partials, cuda::stream_ref stream)
+  table_view const& batch_keys, cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  if (_has_nested_keys) { return probe_and_insert_impl<true>(batch_keys, use_partials, stream); }
-  return probe_and_insert_impl<false>(batch_keys, use_partials, stream);
+  if (_has_nested_keys) { return probe_and_insert_impl<true>(batch_keys, stream, mr); }
+  return probe_and_insert_impl<false>(batch_keys, stream, mr);
 }
 
 // Constructor, destructor, and move ops require full impl definition.
@@ -640,17 +644,21 @@ streaming_groupby& streaming_groupby::operator=(streaming_groupby&&) noexcept = 
 
 // Private member functions defined here (requires full impl definition).
 // The public API wrappers in streaming_groupby.cpp call these.
-void streaming_groupby::do_aggregate(table_view const& data, cuda::stream_ref stream)
+void streaming_groupby::do_aggregate(table_view const& data,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
 {
   CUDF_EXPECTS(_impl != nullptr, "streaming_groupby has been consumed or moved from.");
-  _impl->do_aggregate(data, stream);
+  _impl->do_aggregate(data, stream, mr);
 }
 
-void streaming_groupby::do_merge(streaming_groupby const& other, cuda::stream_ref stream)
+void streaming_groupby::do_merge(streaming_groupby const& other,
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(_impl != nullptr && other._impl != nullptr,
                "streaming_groupby has been consumed or moved from.");
-  _impl->do_merge(*other._impl, stream);
+  _impl->do_merge(*other._impl, stream, mr);
 }
 
 std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> streaming_groupby::do_finalize(

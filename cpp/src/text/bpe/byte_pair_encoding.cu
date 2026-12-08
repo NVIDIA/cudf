@@ -16,6 +16,7 @@
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
@@ -26,8 +27,6 @@
 
 #include <nvtext/byte_pair_encoding.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cub/block/block_reduce.cuh>
 #include <cub/block/block_scan.cuh>
 #include <cub/device/device_for.cuh>
@@ -37,6 +36,7 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/bit>
 #include <cuda/std/limits>
 #include <cuda/stream>
@@ -729,7 +729,7 @@ void encode_segments(char const* d_input_chars,
                         cuda::std::identity{},
                         stream,
                         mr.as_temporary());
-  thrust::fill_n(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr),
                  d_segments.begin() + num_segments,
                  1,
                  static_cast<IndexType>(chars_size));
@@ -879,7 +879,7 @@ std::unique_ptr<cudf::column> byte_pair_encoding(cudf::strings_column_view const
   auto const temp_mr = mr.get_temporary_mr();
   if (input.chars_size(stream) == 0) {  // all rows are empty or null
     auto result = cudf::make_column_from_scalar(
-      cudf::string_scalar("", true, stream, temp_mr), input.size(), stream, mr.get_output_mr());
+      cudf::string_scalar("", true, stream, mr.as_temporary()), input.size(), stream, mr);
     result->set_null_mask(cudf::detail::copy_bitmask(input.parent(), stream, mr),
                           input.null_count());
     return result;
@@ -891,12 +891,14 @@ std::unique_ptr<cudf::column> byte_pair_encoding(cudf::strings_column_view const
 
   // the chars data for null rows would otherwise be encoded and written to the output
   if (input.has_nulls() && cudf::detail::has_nonempty_nulls(input.parent(), stream)) {
-    auto const sanitized = cudf::detail::purge_nonempty_nulls(input.parent(), stream, temp_mr);
+    auto const sanitized =
+      cudf::detail::purge_nonempty_nulls(input.parent(), stream, mr.as_temporary());
     return detail::byte_pair_encoding(
       cudf::strings_column_view(sanitized->view()), merge_pairs, separator, stream, mr);
   }
 
-  auto const d_strings = cudf::column_device_view::create(input.parent(), stream, temp_mr);
+  auto const d_strings =
+    cudf::column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   auto const first_offset  = (input.offset() == 0) ? 0L
                                                    : cudf::strings::detail::get_offset_value(
@@ -927,7 +929,7 @@ std::unique_ptr<cudf::column> byte_pair_encoding(cudf::strings_column_view const
     auto const input_offsets =
       cudf::detail::offsetalator_factory::make_input_iterator(input.offsets(), input.offset());
     thrust::for_each_n(
-      rmm::exec_policy_nosync(stream, temp_mr),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<cudf::size_type>{0},
       input.size(),
       [input_offsets, first_offset, d_spaces = d_spaces.data()] __device__(cudf::size_type idx) {
@@ -956,7 +958,7 @@ std::unique_ptr<cudf::column> byte_pair_encoding(cudf::strings_column_view const
     output_sizes.begin(), output_sizes.end(), stream, mr);
 
   // build the output: the inclusive count of separators gives each byte's output position
-  rmm::device_uvector<char> chars(bytes, stream, mr.get_output_mr());
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), bytes, cuda::no_init);
   auto const sep_char = separator.to_string(stream)[0];
   auto const d_counts = cuda::transform_iterator(
     chars_begin,
@@ -975,7 +977,7 @@ std::unique_ptr<cudf::column> byte_pair_encoding(cudf::strings_column_view const
 
   return cudf::make_strings_column(input.size(),
                                    std::move(offsets),
-                                   chars.release(),
+                                   std::move(chars),
                                    input.null_count(),
                                    cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

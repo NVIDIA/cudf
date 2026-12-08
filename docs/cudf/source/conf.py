@@ -162,10 +162,12 @@ extensions = [
     "breathe",
     "breathe_java",
     "sphinx.ext.intersphinx",
+    "sphinx.ext.extlinks",
     "sphinx.ext.autodoc",
     "sphinx.ext.autosummary",
     "sphinx_copybutton",
     "sphinx_remove_toctrees",
+    "sphinxcontrib.mermaid",
     "sphinx.ext.linkcode",
     "numpydoc",
     "IPython.sphinxext.ipython_console_highlighting",
@@ -478,14 +480,19 @@ with open("../../../RAPIDS_BRANCH", "r") as f:
     branch = f.read().strip()
 intersphinx_version = "latest" if branch == "main" else version
 
+# Only the dask-cuDF landing page is linked here. Avoid requiring its
+# inventory before either project's docs can be published for a new release.
+extlinks = {
+    "dask-cudf-doc": (
+        f"https://docs.nvidia.com/dask-cudf/{intersphinx_version}/%s",
+        "%s",
+    ),
+}
+
 intersphinx_mapping = {
     "cupy": ("https://docs.cupy.dev/en/stable/", None),
     "dask-cuda": (
         f"https://docs.nvidia.com/dask-cuda/{intersphinx_version}/",
-        None,
-    ),
-    "dask-cudf": (
-        f"https://docs.nvidia.com/dask-cudf/{intersphinx_version}/",
         None,
     ),
     "dlpack": ("https://dmlc.github.io/dlpack/latest/", None),
@@ -569,6 +576,7 @@ _all_namespaces = _generate_namespaces(
             "ast::expression",
             "io::text",
         },
+        "cudf::io": {"orc"},
         "numeric": {},
         "nvtext": {},
     }
@@ -866,6 +874,7 @@ nitpick_ignore = [
     ("py:class", "pl.Expr"),
     ("py:class", "pl.GPUEngine"),
     ("py:class", "pl.LazyFrame"),
+    ("py:class", "pl.QueryOptFlags"),
     ("py:class", "polars.LazyFrame"),
     ("py:class", "polars.DataFrame"),
     ("py:class", "polars.dataframe.frame.DataFrame"),
@@ -1045,7 +1054,7 @@ def register_sections_as_label(app: Sphinx, document: Node) -> None:
 
 
 _libcudf_developer_guide_documents = {
-    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/DEVELOPER_GUIDE",
+    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/index",
     "DOCUMENTATION.md": "libcudf/developer_guide/DOCUMENTATION",
     "TESTING.md": "libcudf/developer_guide/TESTING",
     "BENCHMARKING.md": "libcudf/developer_guide/BENCHMARKING",

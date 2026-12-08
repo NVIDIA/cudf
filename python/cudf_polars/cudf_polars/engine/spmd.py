@@ -1315,10 +1315,13 @@ class SPMDEngine(StreamingEngine):
 
         return [json.loads(r) for r in results]
 
-    # TODO: adopt polars' Engine.execute(lf, *, optimizations) contract so we can
-    # return our own result type from LazyFrame.execute(engine=...) too (See https://github.com/NVIDIA/cudf/issues/22917).
     @unstable()
-    def execute(self, lf: pl.LazyFrame) -> PersistedQueryResult:  # type: ignore[override]
+    def execute(
+        self,
+        lf: pl.LazyFrame,
+        *,
+        optimizations: pl.QueryOptFlags | None = None,
+    ) -> PersistedQueryResult:
         """
         Execute a :class:`~polars.LazyFrame` and return a GPU-resident result.
 
@@ -1335,6 +1338,9 @@ class SPMDEngine(StreamingEngine):
         ----------
         lf
             The lazy query to execute.
+        optimizations
+            Optimization passes to apply before execution. If ``None``, the
+            default optimizations apply.
 
         Returns
         -------
@@ -1355,7 +1361,9 @@ class SPMDEngine(StreamingEngine):
             self.py_executor,
             self._quent_worker_runtime,
         )
-        return execute_persisted_query(self, lf, backend, self._store_uid)
+        return execute_persisted_query(
+            self, lf, backend, self._store_uid, optimizations
+        )
 
 
 class SpmdPersistedBackend(PersistedBackend):

@@ -8,8 +8,12 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/strings/extract.hpp>
 #include <cudf/strings/regex/regex_program.hpp>
 #include <cudf/strings/strings_column_view.hpp>
@@ -341,6 +345,83 @@ TEST_F(StringsExtractTests, ExtractAllTest)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
+TEST_F(StringsExtractTests, ExtractAllEmptyMatch)
+{
+  auto input = cudf::test::strings_column_wrapper({"bab", "", "aaa", "baab", "", "日a本"},
+                                                  {true, true, true, true, false, true});
+  auto sv    = cudf::strings_column_view(input);
+
+  using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
+  auto prog    = cudf::strings::regex_program::create("(a*)");
+  auto results = cudf::strings::extract_all_record(sv, *prog);
+  LCW expected({{"", "a", "", ""}, {""}, {"aaa", ""}, {"", "aa", "", ""}, {}, {"", "a", "", ""}},
+               cudf::test::iterators::null_at(4));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  // capture group does not participate in some of the matches
+  prog         = cudf::strings::regex_program::create("(a)*");
+  results      = cudf::strings::extract_all_record(sv, *prog);
+  auto offsets = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 4, 5, 7, 11, 11, 15});
+  auto child   = cudf::test::strings_column_wrapper(
+    {"", "a", "", "", "", "a", "", "", "a", "", "", "", "a", "", ""},
+    cudf::test::iterators::nulls_at({0, 2, 3, 4, 6, 7, 9, 10, 11, 13, 14}));
+  auto row_valids    = cudf::test::iterators::null_at(4);
+  auto [mask, nulls] = cudf::test::detail::make_null_mask(row_valids, row_valids + 6);
+  auto const expected_nulls =
+    cudf::make_lists_column(6, offsets.release(), child.release(), nulls, std::move(mask));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected_nulls->view());
+}
+
+TEST_F(StringsExtractTests, ExtractAllEmptyInputStrings)
+{
+  // all-empty strings means the chars buffer has no allocation
+  auto input = cudf::test::strings_column_wrapper({"", ""});
+  auto sv    = cudf::strings_column_view(input);
+
+  auto prog    = cudf::strings::regex_program::create("(a*)");
+  auto results = cudf::strings::extract_all_record(sv, *prog);
+  using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
+  LCW expected({{""}, {""}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+
+  auto expected_strings = cudf::test::strings_column_wrapper({"", ""});
+  auto result_single    = cudf::strings::extract_single(sv, *prog, 0);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result_single->view(), expected_strings);
+  auto result_table = cudf::strings::extract(sv, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(result_table->get_column(0).view(), expected_strings);
+}
+
+TEST_F(StringsExtractTests, ExtractAllOptionalGroup)
+{
+  auto input = cudf::test::strings_column_wrapper({"1ab", "b", "2c3d"});
+  auto sv    = cudf::strings_column_view(input);
+
+  auto prog    = cudf::strings::regex_program::create("(\\d)?([a-z])");
+  auto results = cudf::strings::extract_all_record(sv, *prog);
+  // an unmatched optional group produces a null element
+  auto offsets = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 4, 6, 10});
+  auto child = cudf::test::strings_column_wrapper({"1", "a", "", "b", "", "b", "2", "c", "3", "d"},
+                                                  cudf::test::iterators::nulls_at({2, 4}));
+  auto expected = cudf::make_lists_column(3,
+                                          offsets.release(),
+                                          child.release(),
+                                          0,
+                                          cudf::create_null_mask(3, cudf::mask_state::UNALLOCATED));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected->view());
+}
+
+TEST_F(StringsExtractTests, ExtractAllNoMatches)
+{
+  auto input = cudf::test::strings_column_wrapper({"abc", "", "xyz", ""}, {1, 1, 1, 0});
+  auto sv    = cudf::strings_column_view(input);
+
+  auto prog    = cudf::strings::regex_program::create("(\\d)");
+  auto results = cudf::strings::extract_all_record(sv, *prog);
+  using LCW    = cudf::test::lists_column_wrapper<cudf::string_view>;
+  LCW expected({{}, {}, {}, {}}, cudf::test::iterators::all_nulls());
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+}
+
 TEST_F(StringsExtractTests, ExtractSingle)
 {
   auto input = cudf::test::strings_column_wrapper(
@@ -496,4 +577,33 @@ TEST_F(StringsExtractTests, CrlfLineAnchorExtNewline)
     h_expected.end(),
     cuda::transform_iterator(h_expected.begin(), [](auto str) { return str != nullptr; }));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->get_column(0), expected);
+}
+
+TEST_F(StringsExtractTests, SlicedWithNulls)
+{
+  // rows 0 and 7 are outside the slice and would match if the offset were ignored
+  auto const input = cudf::test::strings_column_wrapper(
+    {"a1 outside", "", "b22 c333", "", "", "d4", "no digits", "e5 outside"},
+    cudf::test::iterators::nulls_at({1, 4}));
+  auto const sliced = cudf::slice(input, {1, 7}).front();
+  auto const sv     = cudf::strings_column_view(sliced);
+
+  auto const prog = cudf::strings::regex_program::create("([a-z])(\\d+)");
+
+  // input nulls and rows with no match produce nulls
+  auto const no_match  = cudf::test::iterators::nulls_at({0, 2, 3, 5});
+  auto expected_letter = cudf::test::strings_column_wrapper({"", "b", "", "", "d", ""}, no_match);
+  auto expected_digits = cudf::test::strings_column_wrapper({"", "22", "", "", "4", ""}, no_match);
+
+  auto results        = cudf::strings::extract(sv, *prog);
+  auto expected_table = cudf::table_view({expected_letter, expected_digits});
+  CUDF_TEST_EXPECT_TABLES_EQUAL(*results, expected_table);
+
+  auto result = cudf::strings::extract_single(sv, *prog, 1);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expected_digits);
+
+  result    = cudf::strings::extract_all_record(sv, *prog);
+  using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
+  LCW expected_all({{}, {"b", "22", "c", "333"}, {}, {}, {"d", "4"}, {}}, no_match);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expected_all);
 }

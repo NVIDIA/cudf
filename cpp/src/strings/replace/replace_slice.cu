@@ -16,6 +16,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/stream>
 
@@ -80,7 +81,7 @@ std::unique_ptr<column> replace_slice(strings_column_view const& input,
 
   string_view d_repl(repl.data(), repl.size());
 
-  auto d_strings = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   // this utility calls the given functor to build the offsets and chars columns
   auto [offsets_column, chars] = make_strings_children(
@@ -88,7 +89,7 @@ std::unique_ptr<column> replace_slice(strings_column_view const& input,
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

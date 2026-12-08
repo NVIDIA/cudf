@@ -22,6 +22,8 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/functional>
 #include <cuda/std/iterator>
 #include <cuda/std/utility>
@@ -99,8 +101,8 @@ template <typename T>
 struct minmax_binary_op {
   __device__ minmax_pair<T> operator()(minmax_pair<T> const& lhs, minmax_pair<T> const& rhs) const
   {
-    return minmax_pair<T>{cuda::std::min(lhs.min_val, rhs.min_val),
-                          cuda::std::max(lhs.max_val, rhs.max_val)};
+    return minmax_pair<T>{cudf::DeviceMin{}(lhs.min_val, rhs.min_val),
+                          cudf::DeviceMax{}(lhs.max_val, rhs.max_val)};
   }
 };
 
@@ -113,15 +115,16 @@ struct create_minmax {
 };
 
 /**
- * @brief Functor that takes a cuda::std::pair<T, bool> and produces a minmax_pair
+ * @brief Functor that takes a value and its validity and produces a minmax_pair
  * that is <T, T> for minimum and maximum or <cudf::DeviceMin::identity<T>(),
  * cudf::DeviceMax::identity<T>()>
  */
 template <typename T>
 struct create_minmax_with_nulls {
-  __device__ minmax_pair<T> operator()(cuda::std::pair<T, bool> i)
+  __device__ minmax_pair<T> operator()(auto const& input)
   {
-    return i.second ? minmax_pair<T>{i.first} : minmax_pair<T>{};
+    auto const [value, is_valid] = input;
+    return is_valid ? minmax_pair<T>{value} : minmax_pair<T>{};
   }
 };
 

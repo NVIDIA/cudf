@@ -2213,7 +2213,25 @@ TEST_F(HybridScanTest, MaterializeDeltaEncodedColumns)
     auto const name_lt = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_name_ref, hi);
     auto const ref_ge  = cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, lo);
     auto const ref_lt  = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_ref, hi);
-    check(cudf::ast::operation(cudf::ast::ast_operator::LOGICAL_AND, name_ge, name_lt),
-          cudf::ast::operation(cudf::ast::ast_operator::LOGICAL_AND, ref_ge, ref_lt));
+
+    auto const filter =
+      cudf::ast::operation(cudf::ast::ast_operator::LOGICAL_AND, name_ge, name_lt);
+
+    // The stats keep row groups 0 to 2, and the page index keeps their pages 3 to 23.
+    auto const options = cudf::io::parquet_reader_options::builder().filter(filter).build();
+    auto reader        = cudf::io::parquet::experimental::hybrid_scan_reader(
+      *cudf::io::parquet::fetch_footer_to_host(*datasource), options);
+    reader.setup_page_index(
+      *cudf::io::parquet::fetch_page_index_to_host(*datasource, reader.page_index_byte_range()));
+    auto const row_groups =
+      reader.filter_row_groups_with_stats(reader.all_row_groups(options), options, stream);
+    EXPECT_EQ(row_groups, (std::vector<cudf::size_type>{0, 1, 2}));
+    auto const row_mask =
+      reader.build_row_mask_with_page_index_stats(row_groups, options, stream, mr);
+    EXPECT_EQ(row_mask->null_count(), 0);
+    EXPECT_EQ(std::ranges::count(cudf::test::to_host<bool>(*row_mask).first, true),
+              21 * rows_per_page);
+
+    check(filter, cudf::ast::operation(cudf::ast::ast_operator::LOGICAL_AND, ref_ge, ref_lt));
   }
 }

@@ -12,6 +12,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/filling.hpp>
@@ -707,6 +708,25 @@ TEST_F(HashPartitionIndices, StringsStructsAndNulls)
   auto const keys_view = cudf::table_view({strings, ints, structs});
   auto [map, offsets]  = cudf::hash_partition_indices(keys_view, 3, cudf::partition_order::STABLE);
   expect_valid_partition_indices(keys_view, map->view(), offsets, 3, true);
+}
+
+TEST_F(HashPartitionIndices, SlicedKeys)
+{
+  fixed_width_column_wrapper<int32_t> ints({10, 20, 1, 2, 3, 4, 1, 6, 2, 99, 100},
+                                           nulls_at({5, 9}));
+  strings_column_wrapper strings(
+    {"pre0", "pre1", "a", "bb", "", "ccc", "a", "dddd", "bb", "suf0", "suf1"}, nulls_at({4, 7}));
+  auto const sliced_ints    = cudf::slice(ints, {2, 9}).front();
+  auto const sliced_strings = cudf::slice(strings, {2, 9}).front();
+  auto const keys_view      = cudf::table_view({sliced_ints, sliced_strings});
+
+  for (auto const num_partitions : {4, 2048}) {
+    for (auto const order : {cudf::partition_order::STABLE, cudf::partition_order::UNSTABLE}) {
+      auto [map, offsets] = cudf::hash_partition_indices(keys_view, num_partitions, order);
+      expect_valid_partition_indices(
+        keys_view, map->view(), offsets, num_partitions, order == cudf::partition_order::STABLE);
+    }
+  }
 }
 
 TEST_F(HashPartitionIndices, ListsWithNulls)

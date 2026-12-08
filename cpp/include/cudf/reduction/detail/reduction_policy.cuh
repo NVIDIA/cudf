@@ -40,23 +40,22 @@ struct block_reduce_policy {
 };
 
 /**
- * @brief A custom tuning policy for segmented one-pass variance computation.
+ * @brief A custom tuning policy that selects the block reduction algorithm of a segmented
+ * reduction.
  * @tparam State Type of the state being reduced over.
  * @tparam Offset Type of the segment offsets.
  * @tparam BinaryOp Type of the binary operator used in the reduction.
- *
- * @note Preserves CUB's architecture-specific tuning, changing only the block
- * collective used to combine expensive intermediate states for variance.
+ * @tparam Algorithm The block reduction algorithm to use for large segments.
  */
-template <typename State, typename Offset, typename BinaryOp>
-struct variance_segmented_reduce_policy {
+template <typename State, typename Offset, typename BinaryOp, cub::BlockReduceAlgorithm Algorithm>
+struct segmented_block_reduce_policy {
   CUDF_HOST_DEVICE constexpr cub::SegmentedReducePolicy operator()(
     cuda::compute_capability cc) const
   {
     // TODO: Update to public CUB facilities using policy transformers once that exists.
     auto policy =
       cub::detail::segmented_reduce::policy_selector_from_types<State, Offset, BinaryOp>{}(cc);
-    policy.large_reduce.reduce_algorithm = cub::BLOCK_REDUCE_RAKING;
+    policy.large_reduce.reduce_algorithm = Algorithm;
     return policy;
   }
 };

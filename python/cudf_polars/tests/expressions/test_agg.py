@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import math
+import platform
 from datetime import date
 from decimal import Decimal
 
@@ -428,6 +430,35 @@ def test_arg_max_min(engine: pl.GPUEngine, agg: str) -> None:
         }
     )
     q = df.select(getattr(pl.col("a"), agg)(), getattr(pl.col("b"), agg)())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("agg", ["arg_max", "arg_min"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [1.0, float("nan"), 3.0, None],
+        [None, float("nan"), float("nan")],
+        [float("nan"), float("inf")],
+        [float("nan"), float("-inf")],
+    ],
+)
+def test_arg_max_min_nan(engine: pl.GPUEngine, agg: str, data: list) -> None:
+    # https://github.com/jvdd/argminmax/pull/102
+    if (
+        POLARS_VERSION_LT_21
+        and platform.machine() in {"aarch64", "arm64"}
+        and agg == "arg_min"
+        and len(data) == 2
+        and data[0] is not None
+        and math.isnan(data[0])
+        and data[1] == float("inf")
+    ):
+        pytest.skip("Polars 2.0 on ARM64 incorrectly returns the NaN index")
+
+    # NaN is ignored unless every non-null value is NaN
+    df = pl.LazyFrame({"a": pl.Series(data, dtype=pl.Float64)})
+    q = df.select(getattr(pl.col("a"), agg)())
     assert_gpu_result_equal(q, engine=engine)
 
 

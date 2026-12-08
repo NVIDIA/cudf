@@ -175,7 +175,7 @@ struct pass_intermediate_data {
   {
   }
 
-  std::vector<rmm::device_buffer> raw_page_data{};
+  std::vector<cuda::device_buffer<uint8_t>> raw_page_data{};
 
   // rowgroup, chunk and page information for the current pass.
   std::vector<row_group_info> row_groups{};

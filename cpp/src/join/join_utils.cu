@@ -106,7 +106,6 @@ struct to_no_match_pair {
 VectorPair finalize_full_join(VectorPair&& indices,
                               size_type left_table_num_rows,
                               size_type right_table_num_rows,
-                              std::optional<cudf::device_span<size_type const>> right_matches,
                               cuda::stream_ref stream,
                               cudf::memory_resources mr,
                               std::optional<size_type> unmatched_right_count)
@@ -146,26 +145,16 @@ VectorPair finalize_full_join(VectorPair&& indices,
   left_out->resize(upper, stream);
   right_out->resize(upper, stream);
 
-  CUDF_EXPECTS(
-    !right_matches || right_matches->size() == static_cast<std::size_t>(right_table_num_rows),
-    "right match flags must be absent or have one entry per right row",
-    std::invalid_argument);
-
-  // Hash joins mark right rows as part of retrieval and pass those flags here, eliminating an
-  // output-sized scatter. Other join implementations use this fallback to derive the same flags
-  // from their materialized right indices.
-  auto computed_matches = cudf::detail::make_zeroed_device_buffer_async<size_type>(
-    right_matches ? 0 : right_table_num_rows, stream, cudf::get_current_device_resource_ref());
-  if (!right_matches) {
-    thrust::scatter_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                       cuda::make_constant_iterator(size_type{1}),
-                       cuda::make_constant_iterator(size_type{1}) + match_total,
-                       right_out->begin(),
-                       right_out->begin(),
-                       computed_matches.begin(),
-                       valid_range<size_type>{0, right_table_num_rows});
-  }
-  auto const match_flags = right_matches ? right_matches->data() : computed_matches.data();
+  // Flag the right rows that appear in the emitted right indices
+  auto right_matches = cudf::detail::make_zeroed_device_buffer_async<size_type>(
+    right_table_num_rows, stream, cudf::get_current_device_resource_ref());
+  thrust::scatter_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                     cuda::make_constant_iterator(size_type{1}),
+                     cuda::make_constant_iterator(size_type{1}) + match_total,
+                     right_out->begin(),
+                     right_out->begin(),
+                     right_matches.begin(),
+                     valid_range<size_type>{0, right_table_num_rows});
 
   // Fused compaction: for each unmatched right row, emit (JoinNoMatch, right_idx) into
   // (left_out_tail, right_out_tail) in a single CUB DeviceSelect pass.
@@ -177,7 +166,7 @@ VectorPair finalize_full_join(VectorPair&& indices,
     cudf::detail::copy_if(cuda::counting_iterator<size_type>{0},
                           cuda::counting_iterator<size_type>{right_table_num_rows},
                           out_iter,
-                          unmatched_flag{match_flags},
+                          unmatched_flag{right_matches.data()},
                           stream,
                           mrs.as_temporary());
 
@@ -248,7 +237,6 @@ VectorPair finalize_full_join(
   return finalize_full_join(std::pair(std::move(left_out), std::move(right_out)),
                             left_table_num_rows,
                             right_table_num_rows,
-                            std::nullopt,
                             stream,
                             mr);
 }

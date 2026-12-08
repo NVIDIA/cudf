@@ -216,11 +216,11 @@ class hybrid_scan_metadata {
  * set up the page index to materialize page level stats used for data page pruning.
  * @code{.cpp}
  * // Get Parquet file metadata from the reader
- * auto metadata = reader->parquet_metadata();
+ * auto const metadata = reader->parquet_metadata();
  *
  * // Example metadata use: Calculate the number of rows in the file
- * auto nrows = std::accumulate(metadata.row_groups.begin(),
- *                              metadata.row_groups.end(),
+ * auto nrows = std::accumulate(metadata->row_groups.begin(),
+ *                              metadata->row_groups.end(),
  *                              size_type{0},
  *                              [](auto sum, auto const& rg) { return sum + rg.num_rows; });
  *
@@ -234,9 +234,9 @@ class hybrid_scan_metadata {
  * // Set up the page index
  * reader->setup_page_index(*page_index_buffer);
  *
- * // A new `FileMetaData` struct with populated page index structs may be obtained
- * // using `parquet_metadata()` at this point. Page index may be set up at any time.
- * auto metadata_with_page_index = reader->parquet_metadata();
+ * // The `FileMetaData` struct shared by `parquet_metadata()` now has populated page index
+ * // structs. Page index may be set up at any time.
+ * auto const metadata_with_page_index = reader->parquet_metadata();
  * @endcode
  *
  * Row group pruning (OPTIONAL): Start with either a list of custom or all row group indices in the
@@ -244,8 +244,10 @@ class hybrid_scan_metadata {
  * column chunk statistics, dictionaries and bloom filters. Byte ranges for column chunk dictionary
  * pages and bloom filters within parquet file may be obtained via the
  * `dictionary_pages_byte_ranges()` and `bloom_filters_byte_ranges()` functions respectively. The
- * byte ranges may be read into device buffers and their device spans may be passed to the row group
- * filtration functions.
+ * dictionary page byte ranges may be read into device buffers and their device spans may be passed
+ * to the row group filtration functions. Bloom filters must instead be fetched with
+ * `cudf::io::parquet::fetch_bloom_filters_to_device`, which strips each bloom filter's header and
+ * returns 32-byte aligned bitsets.
  * @code{.cpp}
  * // Start with a list of all parquet row group indices from the file footer
  * auto all_row_group_indices = reader->all_row_groups(options);
@@ -300,16 +302,13 @@ class hybrid_scan_metadata {
  * auto bloom_filtered_row_group_indices = std::vector<size_type>{};
  *
  * if (bloom_filter_byte_ranges.size()) {
- *   // Fetch 32-byte aligned bloom filter data buffers from the input file buffer
- *   auto constexpr bloom_filter_alignment = rmm::CUDA_ALLOCATION_ALIGNMENT;
- *   auto aligned_mr = rmm::mr::aligned_resource_adaptor(mr, bloom_filter_alignment);
- *   auto [bloom_filter_buffers, bloom_filter_data, bloom_filter_tasks] =
- *     parquet::fetch_byte_ranges_to_device_async(datasource,
- *                                                bloom_filter_byte_ranges,
- *                                                parquet::io_submission_policy::SERIALIZE,
- *                                                stream,
- *                                                aligned_mr);
- *   bloom_filter_tasks.get();
+ *   // Fetch the header-stripped, 32-byte aligned bloom filter bitsets from the input file
+ *   auto [bloom_filter_buffers, bloom_filter_data] =
+ *     parquet::fetch_bloom_filters_to_device(datasource,
+ *                                            bloom_filter_byte_ranges,
+ *                                            parquet::io_submission_policy::SERIALIZE,
+ *                                            stream,
+ *                                            mr);
  *
  *   // Prune row groups using bloom filters
  *   bloom_filtered_row_group_indices = reader->filter_row_groups_with_bloom_filters(
@@ -467,14 +466,14 @@ class hybrid_scan_reader {
   ~hybrid_scan_reader();
 
   /**
-   * @brief Get the Parquet file footer metadata
+   * @brief Get the Parquet file footer metadata without copying it
    *
    * Returns the materialized Parquet file footer metadata struct. The footer will contain the
    * materialized page index if called after `setup_page_index()`.
    *
-   * @return Parquet file footer metadata
+   * @return Shared Parquet file footer metadata
    */
-  [[nodiscard]] FileMetaData parquet_metadata() const;
+  [[nodiscard]] std::shared_ptr<FileMetaData const> parquet_metadata() const;
 
   /**
    * @brief Get the byte range of the page index in the Parquet file
@@ -544,18 +543,21 @@ class hybrid_scan_reader {
    * @param row_group_indices Input row groups indices
    * @param options Parquet reader options
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Filtered row group indices
    */
   [[nodiscard]] std::vector<size_type> filter_row_groups_with_stats(
     std::span<size_type const> row_group_indices,
     parquet_reader_options const& options,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Get byte ranges of bloom filters for row group pruning
    *
-   * @note Device buffers for bloom filter byte ranges must be allocated using a 32 byte
-   *       aligned memory resource
+   * @note Each byte range spans a complete bloom filter, including its header. Use
+   *       `cudf::io::parquet::fetch_bloom_filters_to_device` to fetch the header-stripped, 32-byte
+   *       aligned bitsets that `filter_row_groups_with_bloom_filters` expects
    *
    * @param row_group_indices Input row groups indices
    * @param options Parquet reader options
@@ -567,7 +569,8 @@ class hybrid_scan_reader {
   /**
    * @brief Filter the row groups using column chunk bloom filters
    *
-   * @note The `bloom_filter_data` device spans must point to 32-byte aligned addresses
+   * @throws std::invalid_argument if a non-empty bitset is not 32-byte aligned or its size is not
+   *         a multiple of 32 bytes
    *
    * @param bloom_filter_data Device spans of header-stripped bloom filter bitsets of column chunks
    *                          with an equality predicate, ordered to match the bloom filter byte
@@ -575,13 +578,15 @@ class hybrid_scan_reader {
    * @param row_group_indices Input row groups indices
    * @param options Parquet reader options
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Filtered row group indices
    */
   [[nodiscard]] std::vector<size_type> filter_row_groups_with_bloom_filters(
     std::span<cudf::device_span<uint8_t const> const> bloom_filter_data,
     std::span<size_type const> row_group_indices,
     parquet_reader_options const& options,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Get byte ranges of column chunk dictionary pages for row group pruning
@@ -616,13 +621,15 @@ class hybrid_scan_reader {
    * @param row_group_indices Input row groups indices
    * @param options Parquet reader options
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Filtered row group indices
    */
   [[nodiscard]] std::vector<size_type> filter_row_groups_with_dictionary_pages(
     std::span<cudf::device_span<uint8_t const> const> dictionary_page_data,
     std::span<size_type const> row_group_indices,
     parquet_reader_options const& options,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Builds a boolean (survival) column of size equal to the total number of rows in the row
@@ -711,13 +718,15 @@ class hybrid_scan_reader {
    * @param row_mask Boolean column indicating which rows need to be read
    * @param options Parquet reader options
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Vector of byte ranges to pages of payload columns
    */
   [[nodiscard]] std::vector<byte_range_info> payload_pages_byte_ranges(
     std::span<size_type const> row_group_indices,
     cudf::column_view const& row_mask,
     parquet_reader_options const& options,
-    cuda::stream_ref stream);
+    cuda::stream_ref stream,
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Materialize payload columns and applies the row mask to the output table

@@ -138,17 +138,17 @@ async def _simple_top_or_bottom_k(
     chunks.clear()
 
     if comm.nranks > 1 and not metadata_in.duplicated:
-        allgather = AllGatherManager(context, comm, collective_ids.pop())
-        with allgather.inserting() as inserter:
-            await inserter.insert(comm.rank, chunk)
-
         stream = ir_context.get_cuda_stream()
+        async with AllGatherManager(context, comm, collective_ids.pop()) as allgather:
+            with allgather.inserting() as inserter:
+                await inserter.insert(comm.rank, chunk)
+            gathered = await allgather.extract_concatenated(
+                stream, ordered=True, ir_context=ir_context
+            )
         chunk = await evaluate_chunk(
             context,
             TableChunk.from_pylibcudf_table(
-                await allgather.extract_concatenated(
-                    stream, ordered=True, ir_context=ir_context
-                ),
+                gathered,
                 stream,
                 exclusive_view=True,
                 br=context.br(),
@@ -166,7 +166,6 @@ async def _sample_chunks_for_size_estimate(
     context: Context,
     comm: Communicator,
     ch_in: Channel[TableChunk],
-    num_partitions: int,
     metadata_in: ChannelMetadata,
     executor: StreamingExecutor,
     collective_ids: list[int],
@@ -177,9 +176,6 @@ async def _sample_chunks_for_size_estimate(
     The sampled chunks are returned in replay order. The caller is
     responsible for replaying them into a channel via replay_buffered_channel.
     """
-    if executor.dynamic_planning is None:
-        return ChunkStore(context), num_partitions
-
     size_estimate_id = collective_ids.pop()
     target_partition_size = executor.target_partition_size
     sample_byte_count = executor.dynamic_planning.sample_byte_count
@@ -286,26 +282,18 @@ async def _insert_chunks_into_shuffle(
     ir: Sort,
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
-    num_partitions: int,
-    collective_ids: list[int],
+    shuffle: ShuffleManager,
     metadata_in: ChannelMetadata,
     sort_boundaries_df: DataFrame,
     by: list[str],
-) -> tuple[ShuffleManager, Sort]:
-    """Create shuffle manager and insert each buffered chunk with sort-based splits."""
+) -> Sort:
+    """Insert each buffered chunk into the shuffle with sort-based splits."""
     column_order = list(ir.order)
     null_order = list(ir.null_order)
     by_indices = names_to_indices(tuple(by), ir.schema)
 
     skip_insert = metadata_in.duplicated and comm.rank != 0
 
-    shuffle = ShuffleManager(
-        context,
-        comm,
-        num_partitions,
-        collective_ids.pop(),
-        partition_assignment=PartitionAssignment.CONTIGUOUS,
-    )
     async with shuffle.inserting() as inserter:
         while (msg := await ch_in.recv(context)) is not None:
             if skip_insert:
@@ -330,7 +318,8 @@ async def _insert_chunks_into_shuffle(
                 # TODO: Pre-sort chunks if they do not originate from the
                 # ChunkStore. (Not possible until we use _global_sort outside
                 # of sort_actor.)
-                splits = find_sort_splits(
+                splits = await ir_context.to_thread(
+                    find_sort_splits,
                     sort_cols_tbl,
                     sort_boundaries_df.table,
                     seq_num,
@@ -359,7 +348,7 @@ async def _insert_chunks_into_shuffle(
             ir.children[0],
         )
 
-    return shuffle, post_sort_ir
+    return post_sort_ir
 
 
 async def _extract_partitions_and_send(
@@ -397,8 +386,6 @@ async def _extract_partitions_and_send(
             )
             del df, table
             await send_chunk(context, ch_out, chunk, partition_id, tracer=tracer)
-
-    await ch_out.drain(context)
 
 
 def _can_sort_chunkwise(
@@ -463,27 +450,34 @@ async def _global_sort(
     )
     await send_metadata(ch_out, context, output_metadata)
 
-    shuffle, post_sort_ir = await _insert_chunks_into_shuffle(
+    async with ShuffleManager(
         context,
         comm,
-        ir,
-        ir_context,
-        ch_in,
         num_partitions,
-        collective_ids,
-        metadata_in,
-        sort_boundaries_df,
-        by,
-    )
-    await _extract_partitions_and_send(
-        context,
-        ch_out,
-        shuffle,
-        post_sort_ir,
-        ir_context,
-        ir.schema,
-        tracer=tracer,
-    )
+        collective_ids.pop(),
+        partition_assignment=PartitionAssignment.CONTIGUOUS,
+    ) as shuffle:
+        post_sort_ir = await _insert_chunks_into_shuffle(
+            context,
+            comm,
+            ir,
+            ir_context,
+            ch_in,
+            shuffle,
+            metadata_in,
+            sort_boundaries_df,
+            by,
+        )
+        await _extract_partitions_and_send(
+            context,
+            ch_out,
+            shuffle,
+            post_sort_ir,
+            ir_context,
+            ir.schema,
+            tracer=tracer,
+        )
+    await ch_out.drain(context)
 
 
 @define_actor()
@@ -495,19 +489,17 @@ async def sort_actor(
     ch_in: Channel[TableChunk],
     ch_out: Channel[TableChunk],
     by: list[str],
-    num_partitions: int,
     executor: StreamingExecutor,
     collective_ids: list[int],
 ) -> None:
     """Streaming sort actor."""
-    ch_sample_replay = context.create_channel()
-    ch_chunk_store = context.create_channel()
+    ch_sample_replay: Channel[TableChunk] = context.create_channel()
+    ch_chunk_store: Channel[TableChunk] = context.create_channel()
     async with shutdown_on_error(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         chs_aux=(ch_sample_replay, ch_chunk_store),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -575,73 +567,68 @@ async def sort_actor(
             return
 
         sampled_chunks, num_partitions = await _sample_chunks_for_size_estimate(
-            context, comm, ch_in, num_partitions, metadata_in, executor, collective_ids
+            context, comm, ch_in, metadata_in, executor, collective_ids
         )
 
-        chunk_store = ChunkStore(context)
-        _, local_candidates_list = await gather_in_task_group(
-            replay_buffered_channel(
+        with ChunkStore(context) as chunk_store:
+            _, local_candidates_list = await gather_in_task_group(
+                replay_buffered_channel(
+                    context,
+                    ch_sample_replay,
+                    ch_in,
+                    sampled_chunks,
+                    metadata_in,
+                ),
+                _receive_and_buffer_chunks(
+                    context,
+                    ch_sample_replay,
+                    chunk_store,
+                    ir,
+                    by,
+                    num_partitions,
+                    comm,
+                    ir_context,
+                ),
+            )
+
+            need_allgather = comm.nranks > 1 and not metadata_in.duplicated
+            sort_boundaries_df = await compute_sort_boundaries(
                 context,
-                ch_sample_replay,
-                ch_in,
-                sampled_chunks,
-                metadata_in,
-                trace_ir=ir,
-            ),
-            _receive_and_buffer_chunks(
-                context,
-                ch_sample_replay,
-                chunk_store,
+                comm,
+                ir_context,
+                local_candidates_list,
                 ir,
                 by,
                 num_partitions,
-                comm,
-                ir_context,
-            ),
-        )
+                collective_ids.pop() if need_allgather else None,
+            )
 
-        need_allgather = comm.nranks > 1 and not metadata_in.duplicated
-        sort_boundaries_df = await compute_sort_boundaries(
-            context,
-            comm,
-            ir_context,
-            local_candidates_list,
-            ir,
-            by,
-            num_partitions,
-            collective_ids.pop() if need_allgather else None,
-        )
-
-        await gather_in_task_group(
-            _forward_from_chunk_store(context, ch_chunk_store, chunk_store),
-            _global_sort(
-                context,
-                comm,
-                ir,
-                ir_context,
-                ch_out,
-                ch_chunk_store,
-                metadata_in,
-                by,
-                num_partitions,
-                sort_boundaries_df,
-                collective_ids,
-                tracer=tracer,
-            ),
-        )
+            await gather_in_task_group(
+                _forward_from_chunk_store(context, ch_chunk_store, chunk_store),
+                _global_sort(
+                    context,
+                    comm,
+                    ir,
+                    ir_context,
+                    ch_out,
+                    ch_chunk_store,
+                    metadata_in,
+                    by,
+                    num_partitions,
+                    sort_boundaries_df,
+                    collective_ids,
+                    tracer=tracer,
+                ),
+            )
 
 
 @generate_ir_sub_network.register(Sort)
 def _sort_rapidsmpf_network(ir: Sort, rec: SubNetGenerator) -> tuple[dict, dict]:
     """Use ``sort_actor`` for multi-partition sorts and the default actor otherwise."""
     executor = rec.state["config_options"].executor
-    partition_info = rec.state["partition_info"]
-    dynamic = executor.dynamic_planning is not None
     ir_context = ir_context_for_node(rec, ir)
 
-    if partition_info[ir].count == 1 and (
-        not dynamic or isinstance(ir.children[0], Repartition)
-    ):
+    if isinstance(ir.children[0], Repartition):
         nodes, channels = process_children(ir, rec)
         channels[ir] = ChannelManager(rec.state["context"])
         nodes[ir] = [
@@ -661,9 +648,8 @@ def _sort_rapidsmpf_network(ir: Sort, rec: SubNetGenerator) -> tuple[dict, dict]
     by = sort_by_column_names(ir)
 
     collective_ids = list(rec.state["collective_id_map"][ir])
-    expected_id_count = 3 if dynamic else 2
-    assert len(collective_ids) == expected_id_count, (
-        f"Sort must have {expected_id_count} collective IDs, got {len(collective_ids)}."
+    assert len(collective_ids) == 3, (
+        f"Sort must have 3 collective IDs, got {len(collective_ids)}."
     )
 
     channels[ir] = ChannelManager(rec.state["context"])
@@ -676,7 +662,6 @@ def _sort_rapidsmpf_network(ir: Sort, rec: SubNetGenerator) -> tuple[dict, dict]
             ch_in=channels[child].reserve_output_slot(),
             ch_out=channels[ir].reserve_input_slot(),
             by=by,
-            num_partitions=partition_info[ir].count,
             executor=executor,
             collective_ids=collective_ids,
         )

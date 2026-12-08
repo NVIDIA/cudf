@@ -207,8 +207,10 @@ class reader_impl {
    * `prepare_dict_transcode`.
    *
    * @param out_columns The output columns vector to transcode in place.
+   * @param mr Memory resources for the assembled columns
    */
-  void assemble_dict_transcoded_columns(std::vector<std::unique_ptr<column>>& out_columns);
+  void assemble_dict_transcoded_columns(std::vector<std::unique_ptr<column>>& out_columns,
+                                        cudf::memory_resources mr);
 
   /**
    * @brief Copies over the relevant page mask information for the subpass
@@ -352,8 +354,8 @@ class reader_impl {
                         cudf::memory_resources mr);
 
   /**
-   * @brief Checks if a decoded column buffer is copied again, by the decimal cast or by the
-   * dictionary encode, before it is returned
+   * @brief Checks if a decoded column buffer is copied again by the dictionary encode before it
+   * is returned
    *
    * @param buffer Column buffer
    * @param top_level_index Index of the top-level output column, or `std::nullopt` if nested
@@ -476,8 +478,8 @@ class reader_impl {
    */
   [[nodiscard]] bool uses_custom_row_bounds(read_mode mode) const
   {
-    // TODO: `read_mode` is hardcoded to `true` when `read_mode::CHUNKED_READ` to enforce
-    // `compute_page_sizes()` computation for all remaining chunks.
+    // Chunked reads always report custom row bounds so that `compute_page_sizes()` runs for all
+    // remaining chunks
     return (mode == read_mode::READ_ALL)
              ? (_options.num_rows.has_value() or _options.skip_rows != 0)
              : true;
@@ -499,17 +501,17 @@ class reader_impl {
   }
 
   /**
-   * @brief Offset the column references in `_expr_conv` by the number of columns prepended to
-   * the output
+   * @brief Evaluates the filter expression against the decoded rows
    *
-   * @return Offsetted expression converter
+   * Column references are offset by the number of prepended index columns, and `IS_NULL` on a
+   * nested column is evaluated via a synthesized null check column appended to `input`.
+   *
+   * @throws std::logic_error if there is no filter expression
+   *
+   * @param input Decoded columns, including any prepended index columns
+   * @return BOOL8 column, true for the rows that pass the filter
    */
-  [[nodiscard]] inline offset_column_references compute_offset_filter() const
-  {
-    auto const num_prepended_cols = static_cast<size_type>(_options.prepend_source_index_column) +
-                                    static_cast<size_type>(_options.prepend_row_index_column);
-    return offset_column_references(_expr_conv.get_converted_expr(), num_prepended_cols);
-  }
+  [[nodiscard]] std::unique_ptr<column> compute_row_filter(table_view input) const;
 
   /**
    * @brief Calculate the number of rows read from each source in the output chunk
@@ -529,15 +531,6 @@ class reader_impl {
    */
   [[nodiscard]] std::optional<std::vector<std::string>> get_column_projection(
     parquet_reader_options const& options) const;
-
-  /**
-   * @brief Cast any fixed-point output columns to the decimal width specified in options.
-   *
-   * @param out_columns Output columns to cast
-   * @param mr Memory resources for the decoded columns
-   */
-  void apply_decimal_width_cast(std::vector<std::unique_ptr<cudf::column>>& out_columns,
-                                cudf::memory_resources mr);
 
   cuda::stream_ref _stream;
   cudf::memory_resources _mr;

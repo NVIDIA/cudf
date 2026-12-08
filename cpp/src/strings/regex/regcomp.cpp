@@ -282,11 +282,51 @@ class regex_parser {
     }
   }
 
+  /**
+   * @brief Returns the opposite case of the given code point or the code point if it has no case
+   */
+  static uint32_t swap_case_codepoint(uint32_t codepoint)
+  {
+    static auto const lc = std::locale("C.UTF-8");  // always available
+    auto const cp        = static_cast<wchar_t>(codepoint);
+    return static_cast<uint32_t>(std::isupper(cp, lc) ? std::tolower(cp, lc)
+                                                      : std::toupper(cp, lc));
+  }
+
   char32_t swap_case(char32_t chr)
   {
-    auto const cp = static_cast<wchar_t>(utf8_to_codepoint(chr));
-    auto const lc = std::locale("C.UTF-8");  // always available
-    return codepoint_to_utf8(std::isupper(cp, lc) ? std::tolower(cp, lc) : std::toupper(cp, lc));
+    return codepoint_to_utf8(swap_case_codepoint(utf8_to_codepoint(chr)));
+  }
+
+  /**
+   * @brief Adds ranges for the opposite case of each character in the given range
+   *
+   * Each character is swapped individually since the opposite case characters of
+   * a range are not necessarily a contiguous range themselves.
+   *
+   * @param range Range of UTF-8 encoded characters
+   * @param ranges Output ranges to append to
+   */
+  static void add_swapped_case_ranges(reclass_range const range, std::vector<reclass_range>& ranges)
+  {
+    auto const first = utf8_to_codepoint(range.first);
+    auto const last  = utf8_to_codepoint(range.last);
+    std::vector<uint32_t> swapped;
+    for (auto cp = first; cp <= last; ++cp) {
+      auto const swap_cp = swap_case_codepoint(cp);
+      if (swap_cp != cp) { swapped.push_back(swap_cp); }
+    }
+    std::ranges::sort(swapped);
+    // combine consecutive code points into ranges
+    for (std::size_t idx = 0; idx < swapped.size();) {
+      auto end = idx + 1;
+      while (end < swapped.size() && swapped[end] <= swapped[end - 1] + 1) {
+        ++end;
+      }
+      ranges.push_back(
+        reclass_range{codepoint_to_utf8(swapped[idx]), codepoint_to_utf8(swapped[end - 1])});
+      idx = end;
+    }
   }
 
   int32_t build_cclass()
@@ -383,7 +423,8 @@ class regex_parser {
     }
 
     // transform pairs of literals to ranges
-    auto const counter = cuda::counting_iterator<std::size_t>{0};
+    auto const literal_ranges_begin = ranges.size();
+    auto const counter              = cuda::counting_iterator<std::size_t>{0};
     std::transform(counter,
                    counter + (literals.size() / 2),
                    std::back_inserter(ranges),
@@ -397,15 +438,11 @@ class regex_parser {
                      return reclass_range{lhs, rhs};
                    });
     if (is_ignorecase(_flags)) {
-      // add the swapped case ranges
-      std::transform(counter,
-                     counter + (literals.size() / 2),
-                     std::back_inserter(ranges),
-                     [&literals, this](auto idx) {
-                       auto const swap1 = swap_case(literals[idx * 2]);
-                       auto const swap2 = swap_case(literals[idx * 2 + 1]);
-                       return reclass_range{swap1, swap2};
-                     });
+      // add the swapped case ranges for each of the literal ranges
+      auto const literal_ranges_end = ranges.size();
+      for (auto idx = literal_ranges_begin; idx < literal_ranges_end; ++idx) {
+        add_swapped_case_ranges(ranges[idx], ranges);
+      }
     }
     // sort the ranges to help with detecting overlapping entries
     std::ranges::sort(ranges, [](auto l, auto r) {
@@ -653,6 +690,9 @@ class regex_parser {
       return CHAR;
     }
 
+    // handle alternation instruction; an alternative may be empty (e.g. `|a`)
+    if (chr == '|') return OR;
+
     // The quantifiers require at least one "real" previous item.
     // We are throwing errors for invalid quantifiers.
     // Another option is to just return CHAR silently here which effectively
@@ -660,9 +700,6 @@ class regex_parser {
     // This could lead to confusion where sometimes unescaped quantifier characters
     // are treated as regex expressions and sometimes they are not.
     CUDF_EXPECTS(!_items.empty(), "invalid regex pattern: nothing to repeat at position 0");
-
-    // handle alternation instruction
-    if (chr == '|') return OR;
 
     // Check that the previous item can be used with quantifiers.
     // If the previous item is a capture group, we need to check items inside the
@@ -1099,12 +1136,19 @@ class regex_compiler {
         token      = LBRA;
       }
 
+      // An empty alternative (e.g. `a|`, `(a|)`, or `(|a)`) has no operand.
+      // Add an empty one so the OR uses the correct operands in the correct order.
+      if ((token == OR || token == RBRA) && !_last_was_and) { handle_operand(NOP, push_subid); }
+
       if ((token & ITEM_MASK) == OPERATOR_MASK) {
         handle_operator(token, push_subid);
       } else {
         handle_operand(token, push_subid, item.d.chr, item.d.cclass_id);
       }
     }
+
+    // The last alternative may be empty (e.g. `a|`)
+    if (!items.empty() && !_last_was_and) { handle_operand(NOP, push_subid); }
 
     // Close with a low priority operator
     eval_until(START);
@@ -1198,17 +1242,20 @@ void reprog::collapse_nops()
 void reprog::build_start_ids()
 {
   _startinst_ids.clear();
+  // each instruction is only expanded once; paths through OR instructions
+  // may converge (e.g. `(?:|)(?:|)`) and would otherwise be expanded repeatedly
+  std::vector<bool> visited(_insts.size(), false);
   std::stack<int> ids;
   ids.push(_startinst_id);
   while (!ids.empty()) {
     int const id = ids.top();
     ids.pop();
+    if (visited[id]) { continue; }
+    visited[id]        = true;
     reinst const& inst = _insts[id];
     if (inst.type == OR) {
-      if (inst.u2.left_id != id)  // prevents infinite while-loop here
-        ids.push(inst.u2.left_id);
-      if (inst.u1.right_id != id)  // prevents infinite while-loop here
-        ids.push(inst.u1.right_id);
+      ids.push(inst.u2.left_id);
+      ids.push(inst.u1.right_id);
     } else {
       _startinst_ids.push_back(id);
     }
@@ -1217,7 +1264,7 @@ void reprog::build_start_ids()
 }
 
 /**
- * @brief Check a specific instruction for errors.
+ * @brief Check regex instruction set for any errors.
  *
  * Currently this is checking for an infinite-loop condition as documented in this issue:
  * https://github.com/NVIDIA/cudf/issues/10006
@@ -1232,48 +1279,58 @@ void reprog::build_start_ids()
  *   5:     END
  * ```
  *
- * Following the example above, the instruction at `id==1` (OR)
- * is being checked. If the instruction path returns to `id==1`
- * without including the `0==CHAR` or `5==END` as in this example,
+ * Following the example above, if the instruction path from the OR at `id==1`
+ * returns to `id==1` without including the `0==CHAR` or `5==END` as in this example,
  * then this would cause the runtime to go into an infinite-loop.
  *
  * It appears this example pattern is not valid. But Python interprets
  * its behavior similarly to pattern `(A*)`. Handling this in the same
  * way does not look feasible with the current implementation.
  *
+ * The OR instructions connected through only capture group and zero-width assertion
+ * instructions (e.g. `^` and `\b`) form a graph and any cycle in this graph is an error.
+ * The cycles are found with a single depth-first search so paths that converge
+ * (e.g. `(?:|)(?:|)`) are only visited once.
+ *
  * @throw cudf::logic_error if instruction logic error is found
- *
- * @param id Instruction to check if repeated.
- * @param next_id Next instruction to process.
- */
-void reprog::check_for_errors(int32_t id, int32_t next_id)
-{
-  auto inst = inst_at(next_id);
-  while (inst.type == LBRA || inst.type == RBRA) {
-    next_id = inst.u2.next_id;
-    inst    = inst_at(next_id);
-  }
-  if (inst.type == OR) {
-    CUDF_EXPECTS(next_id != id, "Unsupported regex pattern");
-    check_for_errors(id, inst.u2.left_id);
-    check_for_errors(id, inst.u1.right_id);
-  }
-}
-
-/**
- * @brief Check regex instruction set for any errors.
- *
- * Currently, this checks for OR instructions that eventually point back to themselves with only
- * intervening capture group instructions between causing an infinite-loop during runtime
- * evaluation.
  */
 void reprog::check_for_errors()
 {
-  for (auto id = 0; id < insts_count(); ++id) {
-    auto const inst = inst_at(id);
-    if (inst.type == OR) {
-      check_for_errors(id, inst.u2.left_id);
-      check_for_errors(id, inst.u1.right_id);
+  auto const count = insts_count();
+  // returns the OR instruction reached from id through only capture group and
+  // zero-width assertion instructions or -1
+  auto next_or = [this](int32_t id) {
+    auto inst = inst_at(id);
+    while (inst.type == LBRA || inst.type == RBRA || inst.type == BOL || inst.type == EOL ||
+           inst.type == BOW || inst.type == NBOW) {
+      id   = inst.u2.next_id;
+      inst = inst_at(id);
+    }
+    return inst.type == OR ? id : -1;
+  };
+
+  enum class state : uint8_t { UNVISITED, ACTIVE, DONE };
+  std::vector<state> states(count, state::UNVISITED);
+  std::stack<std::pair<int32_t, int32_t>> path;  // (OR instruction id, next branch to visit)
+  for (auto root = 0; root < count; ++root) {
+    if (inst_at(root).type != OR || states[root] != state::UNVISITED) { continue; }
+    states[root] = state::ACTIVE;
+    path.emplace(root, 0);
+    while (!path.empty()) {
+      auto& [id, branch] = path.top();
+      if (branch == 2) {
+        states[id] = state::DONE;
+        path.pop();
+        continue;
+      }
+      auto const inst = inst_at(id);
+      auto const next = next_or(branch++ == 0 ? inst.u2.left_id : inst.u1.right_id);
+      if (next < 0) { continue; }
+      CUDF_EXPECTS(states[next] != state::ACTIVE, "Unsupported regex pattern");
+      if (states[next] == state::UNVISITED) {
+        states[next] = state::ACTIVE;
+        path.emplace(next, 0);
+      }
     }
   }
 }

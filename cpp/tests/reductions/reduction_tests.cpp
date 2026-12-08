@@ -17,20 +17,25 @@
 #include <cudf/dictionary/update_keys.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/reduction.hpp>
+#include <cudf/reduction/detail/reduction_functions.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
+#include <cudf/wrappers/durations.hpp>
 #include <cudf/wrappers/timestamps.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/type_traits>
 
 #include <algorithm>
+#include <functional>
 #include <iterator>
 #include <limits>
 #include <numeric>
+#include <optional>
+#include <utility>
 #include <vector>
 
 using aggregation        = cudf::aggregation;
@@ -4248,6 +4253,78 @@ TEST_F(ReduceOverflowErrorTest, UnsupportedTypes)
                std::invalid_argument);
 }
 
+template <typename T>
+struct ReductionDurationTest : public cudf::test::BaseFixture {};
+
+TYPED_TEST_SUITE(ReductionDurationTest, cudf::test::DurationTypes);
+
+TYPED_TEST(ReductionDurationTest, Sum)
+{
+  using T          = TypeParam;
+  using Rep        = typename T::rep;
+  using ScalarType = cudf::scalar_type_t<T>;
+
+  auto const type    = cudf::data_type{cudf::type_to_id<T>()};
+  auto const sum_agg = cudf::make_sum_aggregation<reduce_aggregation>();
+  auto const sum_of  = [&](cudf::column_view const& col,
+                          std::optional<std::reference_wrapper<cudf::scalar const>> init = {}) {
+    auto const result = cudf::reduce(col, *sum_agg, type, init);
+    EXPECT_EQ(result->type(), type);
+    auto const sum = static_cast<ScalarType const*>(result.get());
+    return std::pair{sum->value(), sum->is_valid()};
+  };
+
+  auto const no_nulls = cudf::test::fixed_width_column_wrapper<T, Rep>{1, 2, 3, 4, -5, 6};
+  EXPECT_EQ(sum_of(no_nulls), std::pair(T{11}, true));
+
+  auto const nulls =
+    cudf::test::fixed_width_column_wrapper<T, Rep>{{1, 2, 3, 4, -5, 6}, {1, 0, 1, 1, 0, 1}};
+  EXPECT_EQ(sum_of(nulls), std::pair(T{14}, true));
+
+  auto const all_null =
+    cudf::test::fixed_width_column_wrapper<T, Rep>{{1, 2, 3, 4, -5, 6}, {0, 0, 0, 0, 0, 0}};
+  EXPECT_FALSE(sum_of(all_null).second);
+
+  auto const empty = cudf::test::fixed_width_column_wrapper<T, Rep>{};
+  EXPECT_FALSE(sum_of(empty).second);
+
+  // With an initial value
+  auto init = ScalarType{T{100}, true};
+  EXPECT_EQ(sum_of(no_nulls, init), std::pair(T{111}, true));
+  EXPECT_EQ(sum_of(nulls, init), std::pair(T{114}, true));
+  init.set_valid_async(false);
+  EXPECT_FALSE(sum_of(no_nulls, init).second);
+}
+
+TYPED_TEST(ReductionDurationTest, SumOutputType)
+{
+  using T   = TypeParam;
+  using Rep = typename T::rep;
+
+  auto const col     = cudf::test::fixed_width_column_wrapper<T, Rep>{1, 2, 3, 4, -5, 6};
+  auto const sum_agg = cudf::make_sum_aggregation<reduce_aggregation>();
+
+  // The sum of durations is a duration of the same type
+  for (auto const id : {cudf::type_id::INT64,
+                        cudf::type_id::FLOAT64,
+                        cudf::type_id::TIMESTAMP_SECONDS,
+                        cudf::type_to_id<T>() == cudf::type_id::DURATION_SECONDS
+                          ? cudf::type_id::DURATION_MILLISECONDS
+                          : cudf::type_id::DURATION_SECONDS}) {
+    EXPECT_THROW(cudf::reduce(col, *sum_agg, cudf::data_type{id}), cudf::logic_error);
+  }
+
+  // Durations have no product, mean, or sum of squares
+  auto const type = cudf::data_type{cudf::type_to_id<T>()};
+  EXPECT_THROW(cudf::reduce(col, *cudf::make_product_aggregation<reduce_aggregation>(), type),
+               std::invalid_argument);
+  EXPECT_THROW(
+    cudf::reduce(col, *cudf::make_sum_of_squares_aggregation<reduce_aggregation>(), type),
+    std::invalid_argument);
+  EXPECT_THROW(cudf::reduce(col, *cudf::make_mean_aggregation<reduce_aggregation>(), type),
+               std::invalid_argument);
+}
+
 struct ReductionIsValidTest : public cudf::test::BaseFixture {};
 
 TEST_F(ReductionIsValidTest, IsValidAggregation)
@@ -4301,6 +4378,14 @@ TEST_F(ReductionIsValidTest, IsValidAggregation)
   EXPECT_TRUE(cudf::reduction::is_valid_aggregation(string_type, cudf::aggregation::MIN));
   EXPECT_TRUE(cudf::reduction::is_valid_aggregation(string_type, cudf::aggregation::MAX));
 
+  auto const duration_type  = cudf::data_type{cudf::type_id::DURATION_MILLISECONDS};
+  auto const timestamp_type = cudf::data_type{cudf::type_id::TIMESTAMP_MILLISECONDS};
+  EXPECT_TRUE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::SUM));
+  EXPECT_TRUE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::MIN));
+  EXPECT_FALSE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::PRODUCT));
+  EXPECT_FALSE(cudf::reduction::is_valid_aggregation(duration_type, cudf::aggregation::MEAN));
+  EXPECT_FALSE(cudf::reduction::is_valid_aggregation(timestamp_type, cudf::aggregation::SUM));
+
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(string_type, cudf::aggregation::SUM));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(string_type, cudf::aggregation::PRODUCT));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(string_type, cudf::aggregation::ANY));
@@ -4314,6 +4399,37 @@ TEST_F(ReductionIsValidTest, IsValidAggregation)
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::LEAD));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::M2));
   EXPECT_FALSE(cudf::reduction::is_valid_aggregation(int64_type, cudf::aggregation::MERGE_M2));
+}
+
+TEST_F(ReductionIsValidTest, WidenedCastRoundingAndAlgebraBoundaries)
+{
+  namespace algebra = cudf::detail::algebra;
+  namespace rdetail = cudf::reduction::detail;
+
+  // Defining an algebra in `monoids.hpp` does not admit it into `reduce` without a rule.
+  static_assert(algebra::aggregation<algebra::mean<cudf::duration_ms, cudf::duration_ms>>);
+  static_assert(not rdetail::reduces_from<cudf::aggregation::MEAN, cudf::duration_ms>);
+  static_assert(algebra::commutative_monoid<algebra::moments<int32_t, double>>);
+  static_assert(not rdetail::reduces_from<cudf::aggregation::M2, int32_t>);
+
+  // FLOAT32 -> FLOAT64 reduces directly in double; FLOAT64 -> INT32 accumulates in double and
+  // casts.
+  static_assert(
+    algebra::result_is_state<rdetail::reduce_algebra_t<cudf::aggregation::SUM, float, double>>);
+  static_assert(
+    algebra::casts_state<rdetail::reduce_algebra_t<cudf::aggregation::SUM, double, int32_t>>);
+
+  auto const sum_agg    = cudf::make_sum_aggregation<reduce_aggregation>();
+  auto const int32_type = cudf::data_type{cudf::type_id::INT32};
+
+  auto const halves = cudf::test::fixed_width_column_wrapper<double>{0.5, 0.5};
+  auto const res    = cudf::reduce(halves, *sum_agg, int32_type);
+  EXPECT_EQ(static_cast<cudf::numeric_scalar<int32_t> const*>(res.get())->value(), 1);
+
+  auto const single_half = cudf::test::fixed_width_column_wrapper<double>{0.5};
+  auto const half_init   = cudf::numeric_scalar<double>{0.5, true};
+  auto const init_res    = cudf::reduce(single_half, *sum_agg, int32_type, half_init);
+  EXPECT_EQ(static_cast<cudf::numeric_scalar<int32_t> const*>(init_res.get())->value(), 1);
 }
 
 CUDF_TEST_PROGRAM_MAIN()

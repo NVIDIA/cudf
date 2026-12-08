@@ -3,28 +3,20 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
-#include "simple.cuh"
+#include "algebraic_reduction.cuh"
+#include "minmax_special_case.cuh"
 
-#include <cudf/dictionary/dictionary_column_view.hpp>
-#include <cudf/reduction/detail/reduction_functions.hpp>
-#include <cudf/utilities/memory_resource.hpp>
+namespace cudf::reduction::detail {
 
-namespace cudf {
-namespace reduction {
-namespace detail {
-std::unique_ptr<cudf::scalar> min(column_view const& col,
-                                  data_type const output_dtype,
-                                  std::optional<std::reference_wrapper<scalar const>> init,
-                                  cuda::stream_ref stream,
-                                  cudf::memory_resources mr)
-{
-  auto const input_type =
-    cudf::is_dictionary(col.type()) ? cudf::dictionary_column_view(col).keys().type() : col.type();
-  CUDF_EXPECTS(input_type == output_dtype, "min() operation requires matching output type");
+template <>
+struct reduce_special_case<aggregation::MIN> : minmax_special_case<aggregation::MIN> {};
 
-  using reducer = simple::detail::same_element_type_dispatcher<op::min>;
-  return cudf::type_dispatcher(input_type, reducer{}, col, init, stream, mr);
-}
-}  // namespace detail
-}  // namespace reduction
-}  // namespace cudf
+template std::unique_ptr<scalar> algebraic_reduce<aggregation::MIN>(
+  column_view const&,
+  data_type,
+  std::optional<std::reference_wrapper<scalar const>>,
+  reduce_aggregation const&,
+  cuda::stream_ref,
+  cudf::memory_resources);
+
+}  // namespace cudf::reduction::detail

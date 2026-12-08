@@ -5,12 +5,13 @@
 
 #pragma once
 
-#include "reduction_operators.cuh"
-
+#include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/aggregation/algebra/concepts.hpp>
 #include <cudf/detail/device_scalar.hpp>
-#include <cudf/detail/utilities/cast_functor.cuh>
+#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction/detail/reduction_policy.cuh>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
@@ -30,146 +31,139 @@
 
 namespace cudf {
 namespace reduction {
+
+namespace algebra = cudf::detail::algebra;
+
 namespace detail {
 
 /**
- * @brief Compute the specified simple reduction over the input range of elements.
+ * @brief Unary functor: the state of a leaf for a row of a column.
  *
- * @tparam Op               the reduction operator with device binary operator
- * @tparam InputIterator    the input column iterator
- * @tparam OutputType       the output type of reduction
- *
- * @param d_in      the begin iterator
- * @param num_items the number of items
- * @param op        the reduction operator
- * @param init      Optional initial value of the reduction
- * @param stream    CUDA stream used for device memory operations and kernel launches
- * @param mr        Device memory resource used to allocate the returned scalar's device memory
- * @returns Output scalar in device memory
+ * A null row is the identity of the leaf. A row of a dictionary column is lifted from its
+ * key, so `Leaf::value_type` is the type of the keys. Whether the column has nulls and
+ * whether it is a dictionary are members and not template parameters, so that one
+ * reduction is compiled for the columns that are not read through `begin`.
  */
-template <typename Op,
-          typename InputIterator,
-          cudf::concepts::fixed_width OutputType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::simple_op<Op> op,
-                               std::optional<OutputType> init,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
+template <algebra::monoid Leaf>
+struct row_state_fn {
+  column_device_view col;
+  void const* indices;  ///< The indices of the rows of a dictionary column
+  void const* keys;     ///< The keys of a dictionary column whose keys have fixed width
+  type_id index_type;   ///< The type of `indices`, EMPTY if `col` is not a dictionary column
+  bool has_nulls;       ///< Whether any row of `col` is null
+  Leaf leaf;
+
+  __device__ typename Leaf::state_type operator()(size_type row) const
+  {
+    using T = typename Leaf::value_type;
+    if (has_nulls and not col.is_valid_nocheck(row)) { return leaf.identity(); }
+    return leaf.lift(index_type == type_id::EMPTY ? col.element<T>(row) : key<T>(row));
+  }
+
+ private:
+  /**
+   * @brief The key of a row of a dictionary column
+   *
+   * It reads the indices and fixed-width keys through pointers rather than through the
+   * child columns: a reduction reads its input in many places, and the lookup through
+   * `element<dictionary32>`, which dispatches over every column type, compiled into each
+   * of them doubles the time to compile a reduction.
+   */
+  template <typename T>
+  [[nodiscard]] __device__ T key(size_type row) const
+  {
+    auto const index = [&]() -> size_type {
+      switch (index_type) {
+        case type_id::INT8: return static_cast<int8_t const*>(indices)[row];
+        case type_id::INT16: return static_cast<int16_t const*>(indices)[row];
+        case type_id::INT32: return static_cast<int32_t const*>(indices)[row];
+        default: return static_cast<size_type>(static_cast<int64_t const*>(indices)[row]);
+      }
+    }();
+    if constexpr (cudf::is_fixed_width<T>()) {
+      return static_cast<T const*>(keys)[index];
+    } else {
+      return col.child(dictionary_column_view::keys_column_index).template element<T>(index);
+    }
+  }
+};
+
+/**
+ * @brief An iterator over the states of a leaf for the rows of a column, for a column that
+ * has nulls or is a dictionary.
+ *
+ * A column that has no nulls and is not a dictionary is read faster through
+ * `column_device_view::begin` and `algebra::lift_fn`.
+ *
+ * @param col The column
+ * @param d_col The device view of `col`
+ * @param leaf The leaf, whose `value_type` is the type of the elements of `col`, or of
+ * its keys if it is a dictionary column
+ */
+template <algebra::monoid Leaf>
+auto make_row_state_iterator(column_view const& col,
+                             column_device_view const& d_col,
+                             Leaf const& leaf)
 {
-  auto const binary_op     = cudf::detail::cast_functor<OutputType>(op.get_binary_op());
-  auto const initial_value = init.value_or(op.template get_identity<OutputType>());
-  using ScalarType         = cudf::scalar_type_t<OutputType>;
-  auto result              = std::make_unique<ScalarType>(initial_value, true, stream, mr);
-
-  CUDF_CUDA_TRY(cub::DeviceReduce::Reduce(
-    d_in, result->data(), num_items, binary_op, initial_value, cudf::detail::make_env(stream, mr)));
-  return result;
-}
-
-template <typename Op,
-          typename InputIterator,
-          cudf::concepts::fixed_point OutputType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::simple_op<Op> op,
-                               std::optional<OutputType> init,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
-{
-  CUDF_FAIL(
-    "This function should never be called. fixed_point reduce should always go through the reduce "
-    "for the corresponding device_storage_type_t");
-}
-
-// @brief string_view specialization of simple reduction
-template <typename Op,
-          typename InputIterator,
-          cudf::concepts::string_view OutputType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::simple_op<Op> op,
-                               std::optional<OutputType> init,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
-{
-  auto const binary_op     = cudf::detail::cast_functor<OutputType>(op.get_binary_op());
-  auto const initial_value = init.value_or(op.template get_identity<OutputType>());
-  auto dev_result =
-    cudf::detail::device_scalar<OutputType>{initial_value, stream, mr.get_temporary_mr()};
-
-  CUDF_CUDA_TRY(cub::DeviceReduce::Reduce(d_in,
-                                          dev_result.data(),
-                                          num_items,
-                                          binary_op,
-                                          initial_value,
-                                          cudf::detail::make_env(stream, mr)));
-
-  return std::make_unique<cudf::string_scalar>(dev_result.value(stream), true, stream, mr);
+  if (not cudf::is_dictionary(col.type())) {
+    return cudf::detail::make_counting_transform_iterator(
+      size_type{0},
+      row_state_fn<Leaf>{d_col, nullptr, nullptr, type_id::EMPTY, col.has_nulls(), leaf});
+  }
+  auto const dictionary = dictionary_column_view(col);
+  auto const indices    = dictionary.get_indices_annotated();  // sliced as `col` is
+  auto const keys       = dictionary.keys();
+  return cudf::detail::make_counting_transform_iterator(
+    size_type{0},
+    row_state_fn<Leaf>{d_col,
+                       indices.head<uint8_t>() + indices.offset() * cudf::size_of(indices.type()),
+                       cudf::is_fixed_width(keys.type())
+                         ? keys.head<uint8_t>() + keys.offset() * cudf::size_of(keys.type())
+                         : nullptr,
+                       indices.type().id(),
+                       col.has_nulls(),
+                       leaf});
 }
 
 /**
- * @brief compute reduction by the compound operator (reduce and transform)
+ * @brief Combine a range of states of a leaf into one state.
  *
- * The reduction operator must have `intermediate::compute_result()` method.
- * This method performs reduction using binary operator `Op::Op` and transforms the
- * result to `OutputType` using `compute_result()` transform method.
+ * The reduction folds over a permutation of the input, so the leaf must be commutative.
  *
- * @tparam Op               the reduction operator with device binary operator
- * @tparam InputIterator    the input column iterator
- * @tparam OutputType       the output type of reduction
+ * @tparam Leaf           the leaf of `cudf::detail::algebra` whose states are combined
+ * @tparam InputIterator  the input iterator, yielding lifted states
+ * @tparam OutputIterator the output iterator, to which a state is assigned
  *
- * @param d_in        the begin iterator
- * @param num_items   the number of items
- * @param op          the reduction operator
- * @param valid_count Number of valid items
- * @param ddof        Delta degrees of freedom used for standard deviation and variance
- * @param stream      CUDA stream used for device memory operations and kernel launches
- * @param mr          Device memory resource used to allocate the returned scalar's device memory
- * @returns Output scalar in device memory
+ * @param d_in          the begin iterator
+ * @param num_items     the number of items
+ * @param leaf          the leaf
+ * @param initial_value the state to start from
+ * @param d_result      device iterator to write the resulting state to
+ * @param stream        CUDA stream used for device memory operations and kernel launches
  */
-template <typename Op,
-          typename InputIterator,
-          typename OutputType,
-          typename IntermediateType = cuda::std::iter_value_t<InputIterator>>
-std::unique_ptr<scalar> reduce(InputIterator d_in,
-                               cudf::size_type num_items,
-                               op::compound_op<Op> op,
-                               cudf::size_type valid_count,
-                               cudf::size_type ddof,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr)
+template <algebra::commutative_monoid Leaf, typename InputIterator, typename OutputIterator>
+void reduce_states(InputIterator d_in,
+                   cudf::size_type num_items,
+                   Leaf const& leaf,
+                   typename Leaf::state_type const& initial_value,
+                   OutputIterator d_result,
+                   cuda::stream_ref stream)
 {
-  auto const binary_op     = cudf::detail::cast_functor<IntermediateType>(op.get_binary_op());
-  auto const initial_value = op.template get_identity<IntermediateType>();
-
-  cudf::detail::device_scalar<IntermediateType> intermediate_result{
-    initial_value, stream, mr.get_temporary_mr()};
-
-  auto const env = [&] {
-    if constexpr (std::is_same_v<Op, op::variance> || std::is_same_v<Op, op::standard_deviation>) {
+  using BinaryOp       = algebra::combine_fn<Leaf>;
+  auto const binary_op = BinaryOp{leaf};
+  auto const env       = [&] {
+    if constexpr (algebra::prefers_raking_block_reduce<Leaf>) {
       return cudf::detail::make_env(
         stream,
-        mr,
+        cudf::get_current_device_resource_ref(),
         cuda::execution::tune(
-          variance_reduce_policy<IntermediateType, std::remove_cv_t<decltype(binary_op)>>{}));
+          block_reduce_policy<typename Leaf::state_type, BinaryOp, cub::BLOCK_REDUCE_RAKING>{}));
     } else {
-      return cudf::detail::make_env(stream, mr);
+      return cudf::detail::make_env(stream, cudf::get_current_device_resource_ref());
     }
   }();
-  CUDF_CUDA_TRY(cub::DeviceReduce::Reduce(
-    d_in, intermediate_result.data(), num_items, binary_op, initial_value, env));
-
-  // compute the result value from intermediate value in device
-  using ScalarType = cudf::scalar_type_t<OutputType>;
-  auto result      = std::make_unique<ScalarType>(OutputType{0}, true, stream, mr);
-  thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
-                     intermediate_result.data(),
-                     1,
-                     [dres = result->data(), op, valid_count, ddof] __device__(auto i) {
-                       *dres = op.template compute_result<OutputType>(i, valid_count, ddof);
-                     });
-  return result;
+  CUDF_CUDA_TRY(
+    cub::DeviceReduce::Reduce(d_in, d_result, num_items, binary_op, initial_value, env));
 }
 
 }  // namespace detail

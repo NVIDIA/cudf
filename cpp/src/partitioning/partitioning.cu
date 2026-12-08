@@ -363,9 +363,10 @@ void enable_max_dynamic_shared_memory(Kernel kernel, cuda::device_ref device)
  *
  * Each thread block stages its rows of one column at a time in shared memory, so the widest
  * staged element bounds the number of rows. Using as many rows as fit lengthens the runs of
- * consecutive output rows of each partition, as long as every multiprocessor still gets a thread
- * block. The shared memory hash partition does not apply when a thread block has fewer rows than
- * partitions, since the block partition offsets would then outnumber the rows.
+ * consecutive output rows of each partition. The rows per thread are capped at the smallest count
+ * that gives at most one thread block per multiprocessor, so a small input still spreads over the
+ * multiprocessors. The shared memory hash partition does not apply when a thread block has fewer
+ * rows than partitions, since the block partition offsets would then outnumber the rows.
  *
  * @param num_rows The number of rows
  * @param num_partitions The number of partitions

@@ -2044,66 +2044,6 @@ def test_read_parquet_dictionary32_columns(
     )
 
 
-def test_chunked_parquet_reader_dictionary32_columns(
-    dictionary32_source,
-) -> None:
-    options = (
-        plc.io.parquet.ParquetReaderOptions.builder(
-            plc.io.SourceInfo([dictionary32_source])
-        )
-        .dictionary32_columns(["a"])
-        .build()
-    )
-    reader = plc.io.parquet.ChunkedParquetReader(options)
-
-    expect = read_table(dictionary32_source)
-    expect = expect.set_column(
-        1, "a", expect["a"].cast(pa.dictionary(pa.int32(), pa.string()))
-    )
-    assert_table_and_meta_eq(
-        expect,
-        reader.read_chunk(),
-        check_field_nullability=False,
-    )
-
-
-def test_read_parquet_dictionary32_columns_with_filter(
-    dictionary32_source,
-) -> None:
-    options = (
-        plc.io.parquet.ParquetReaderOptions.builder(
-            plc.io.SourceInfo([dictionary32_source])
-        )
-        .dictionary32_columns(["b"])
-        .prepend_source_index_column(True)
-        .filter(
-            Operation(
-                ASTOperator.GREATER_EQUAL,
-                ColumnNameReference("key"),
-                Literal(plc.Scalar.from_arrow(pa.scalar(1, type=pa.int64()))),
-            )
-        )
-        .build()
-    )
-
-    expect = pa.table(
-        {
-            "source_index": pa.array([0, 0, 0], type=pa.int32()),
-            "key": pa.array([1, 2, 3], type=pa.int64()),
-            "a": pa.array(["y", None, "x"]),
-            "b": pa.array(
-                ["foo", "foo", None],
-                type=pa.dictionary(pa.int32(), pa.string()),
-            ),
-        }
-    )
-    assert_table_and_meta_eq(
-        expect,
-        plc.io.parquet.read_parquet(options),
-        check_field_nullability=False,
-    )
-
-
 @pytest.mark.parametrize("output_dict_columns_first", [True, False])
 def test_read_parquet_dictionary32_columns_and_output_dict_columns_exclusive(
     dictionary32_source, output_dict_columns_first

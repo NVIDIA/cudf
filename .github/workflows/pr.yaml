@@ -18,6 +18,8 @@ jobs:
       - cmake-tests
       - cudf-polars-quent
       - conda-cpp-build
+      - conda-combined-build
+      - conda-build-script-tests
       - cpp-linters
       - conda-cpp-checks
       - conda-cpp-tests
@@ -483,6 +485,34 @@ jobs:
       build-datetime: ${{ needs.build-details.outputs.build-datetime }}
       script: ci/build_python.sh
       # Build a conda package for each CUDA x ARCH x minimum supported Python version
+      matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
+      matrix_type: pull-request
+  conda-build-script-tests:
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - run: python3 -m unittest discover -s ci/tests -v
+  # Keep the existing jobs as controls while measuring the combined build.
+  conda-combined-build:
+    needs: [build-details, checks, conda-build-script-tests]
+    permissions:
+      actions: read
+      contents: read
+      id-token: write
+      packages: read
+      pull-requests: read
+    secrets: inherit # zizmor: ignore[secrets-inherit]
+    uses: rapidsai/shared-workflows/.github/workflows/conda-python-build.yaml@main
+    with:
+      build_type: pull-request
+      build-datetime: ${{ needs.build-details.outputs.build-datetime }}
+      node_type: cpu16
+      script: ci/build_conda_combined.sh
       matrix_filter: group_by({CUDA_VER, ARCH}) | map(min_by(.PY_VER | split(".") | map(tonumber)))
       matrix_type: pull-request
   conda-python-build-noarch:

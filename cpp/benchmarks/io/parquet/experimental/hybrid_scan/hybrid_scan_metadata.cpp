@@ -75,19 +75,6 @@ void BM_hybrid_scan_setup_page_index(nvbench::state& state,
   state.add_buffer_size(source_sink.size(), "encoded_file_size", "encoded_file_size");
 }
 
-// Fixed-width types differ only in the size of their min/max values, so INT32 stands in for all
-// of them. STRING adds `unencoded_byte_array_data_bytes` to the offset index
-using page_index_dtypes = nvbench::enum_type_list<cudf::type_id::INT32, cudf::type_id::STRING>;
-
-NVBENCH_BENCH_TYPES(BM_hybrid_scan_setup_page_index, NVBENCH_TYPE_AXES(page_index_dtypes))
-  .set_name("hybrid_scan_setup_page_index")
-  .set_type_axes_names({"dtype"})
-  .set_min_samples(4)
-  .add_string_axis("io_type", {"DEVICE_BUFFER"})
-  .add_int64_axis("data_size", {32 << 20, 128 << 20, 512 << 20})
-  .add_int64_axis("num_row_groups", {1, 10})
-  .add_int64_axis("pages_per_row_group", {100, 1'000, 10'000});
-
 // Measure the cost of constructing multi-file readers over disjoint subsets of the sources, from
 // footer bytes, from per-reader copies of parsed metadata, or from shared parsed metadata.
 void BM_hybrid_scan_reader_construction(nvbench::state& state)
@@ -156,6 +143,19 @@ void BM_hybrid_scan_reader_construction(nvbench::state& state)
   state.add_element_count(num_readers, "num_readers");
   state.add_buffer_size(footer->size(), "footer_size", "footer_size");
 }
+
+// Fixed-width types differ only in the size of their min/max values, so INT32 stands in for all
+// of them. STRING adds `unencoded_byte_array_data_bytes` to the offset index
+using page_index_dtypes = nvbench::enum_type_list<cudf::type_id::INT32, cudf::type_id::STRING>;
+
+NVBENCH_BENCH_TYPES(BM_hybrid_scan_setup_page_index, NVBENCH_TYPE_AXES(page_index_dtypes))
+  .set_name("hybrid_scan_setup_page_index")
+  .set_type_axes_names({"dtype"})
+  .set_min_samples(4)
+  .add_string_axis("io_type", {"DEVICE_BUFFER"})
+  .add_int64_axis("data_size", {32 << 20, 128 << 20, 512 << 20})
+  .add_int64_axis("num_row_groups", {1, 10})
+  .add_int64_axis("pages_per_row_group", {100, 1'000, 10'000});
 
 NVBENCH_BENCH(BM_hybrid_scan_reader_construction)
   .set_name("hybrid_scan_reader_construction")

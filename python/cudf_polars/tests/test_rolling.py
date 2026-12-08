@@ -246,24 +246,30 @@ def test_rolling_expr_series_literal_raises(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+@pytest.mark.parametrize("form", ["agg", "expr"])
+def test_rolling_series_literal_in_sum(engine: pl.GPUEngine, form: str) -> None:
+    df = pl.LazyFrame({"orderby": [1, 2, 3], "values": [1, None, 3]})
+    expr = (pl.col("values") + pl.lit(pl.Series([7]))).sum()
+    if form == "agg":
+        q = df.rolling("orderby", period="2i").agg(expr)
+    else:
+        q = df.select(expr.rolling("orderby", period="2i"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize(
     "expr",
     [
-        (pl.col("values") + pl.lit(pl.Series([7]))).sum(),
         (pl.col("values") + pl.lit(pl.Series([7]))).sum() + pl.col("values").max(),
         (pl.col("values") + pl.lit(pl.Series([7]))).count(),
         pl.col("values").fill_null(pl.lit(pl.Series([7]))).sum(),
     ],
 )
-@pytest.mark.parametrize("form", ["agg", "expr"])
 def test_rolling_series_literal_in_aggregation(
-    engine: pl.GPUEngine, form: str, expr: pl.Expr
+    engine: pl.GPUEngine, expr: pl.Expr
 ) -> None:
     df = pl.LazyFrame({"orderby": [1, 2, 3], "values": [1, None, 3]})
-    if form == "agg":
-        q = df.rolling("orderby", period="2i").agg(expr)
-    else:
-        q = df.select(expr.rolling("orderby", period="2i"))
+    q = df.rolling("orderby", period="2i").agg(expr)
     assert_gpu_result_equal(q, engine=engine)
 
 

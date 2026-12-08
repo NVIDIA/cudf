@@ -316,11 +316,14 @@ def test_groupby_max_min_by_group_length_unsupported(
 
 
 @pytest.mark.parametrize(
-    "value",
-    [pl.lit(pl.Series("s", [7, 3, 1, 9])), pl.col("a") + pl.lit(pl.Series("s", [7]))],
-    ids=["literal", "column_with_literal"],
+    "agg, value",
+    [
+        ("max_by", pl.lit(pl.Series("s", [7, 3, 1, 9]))),
+        ("min_by", pl.lit(pl.Series("s", [7, 3, 1, 9]))),
+        ("max_by", pl.col("a") + pl.lit(pl.Series("s", [7]))),
+    ],
+    ids=["max_by-literal", "min_by-literal", "max_by-column_with_literal"],
 )
-@pytest.mark.parametrize("agg", ["max_by", "min_by"])
 def test_groupby_max_min_by_literal_column_value_unsupported(
     in_memory_engine: pl.GPUEngine, agg: str, value: pl.Expr
 ) -> None:

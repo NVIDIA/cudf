@@ -442,7 +442,10 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_s
       stream, temp_mr, static_cast<std::size_t>(grid_size) * num_partitions, cuda::no_init);
 
     auto const kernel = compute_row_partition_numbers<Hasher, Partitioner>;
-    enable_max_dynamic_shared_memory(kernel, device);
+    if (num_partitions * sizeof(size_type) >
+        cuda::device_attributes::max_shared_memory_per_block(device)) {
+      enable_max_dynamic_shared_memory(kernel, device);
+    }
     kernel<<<grid_size, BLOCK_SIZE, num_partitions * sizeof(size_type), stream.get()>>>(
       hasher,
       num_rows,

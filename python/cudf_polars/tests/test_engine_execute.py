@@ -16,7 +16,7 @@ import polars as pl
 from polars.testing.asserts import assert_frame_equal
 
 from cudf_polars.dsl.translate import Translator
-from cudf_polars.engine import persisted_result, rank_local_store
+from cudf_polars.engine import core, persisted_result, rank_local_store
 from cudf_polars.engine.persisted_result import (
     PersistedHandle,
     PersistedSource,
@@ -104,7 +104,7 @@ def test_evaluate_and_persist_deduplicate_replicated(
     def _fake_evaluate(*args, **kwargs):
         return evaluated, metadata
 
-    monkeypatch.setattr(persisted_result, "evaluate_on_rank", _fake_evaluate)
+    monkeypatch.setattr(core, "_evaluate_on_rank", _fake_evaluate)
     monkeypatch.setattr(persisted_result, "drop_if_replicated", _fake_drop)
     monkeypatch.setattr(rank_local_store, "open_store", lambda uid: _Store())
 

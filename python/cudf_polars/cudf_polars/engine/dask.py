@@ -78,7 +78,6 @@ if TYPE_CHECKING:
     from cudf_polars.engine.core import T
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.engine.persisted_result import PersistedQueryResult
-    from cudf_polars.quent._context import QuentQueryWorkerState
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -759,7 +758,6 @@ def _worker_evaluate(
     uid: str,
     collect_metadata: bool = False,
     query_id: uuid.UUID,
-    quent_context: cudf_polars.quent.QuentConfig | None = None,
     dask_worker: distributed.Worker | None = None,
 ) -> tuple[int, pl.DataFrame, list[ChannelMetadata] | None]:
     """
@@ -784,8 +782,6 @@ def _worker_evaluate(
         Unique identifier for the query, propagated into actor traces.
     dask_worker
         Injected by ``distributed`` when called via :meth:`distributed.Client.run`.
-    quent_context
-        The client's current quent context.
 
     Returns
     -------
@@ -801,12 +797,6 @@ def _worker_evaluate(
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
     if mp_ctx.ctx is None or mp_ctx.comm is None or mp_ctx.py_executor is None:
         raise RuntimeError("_setup_worker must be called before _worker_evaluate")
-    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
-        contextlib.nullcontext()
-    )
-    if quent_context is not None:
-        assert mp_ctx.quent_worker_runtime is not None
-        quent_query = mp_ctx.quent_worker_runtime.query(query_id)
     # evaluate_on_rank always collects metadata internally so we can read
     # metadata[-1].duplicated to decide whether to suppress this rank's output.
     # The client concatenates each rank's result, so without this dedup an
@@ -814,16 +804,15 @@ def _worker_evaluate(
     # collect_metadata parameter still controls whether the collected list is
     # returned to the client (see the return statement), which is the cost we
     # care about saving when the caller doesn't need the metadata.
-    with quent_query as quent_query_worker_state:
-        gpu_df, metadata = evaluate_on_rank(
-            mp_ctx.ctx,
-            mp_ctx.comm,
-            mp_ctx.py_executor,
-            ir,
-            config_options,
-            quent_query_worker_state=quent_query_worker_state,
-            query_id=query_id,
-        )
+    gpu_df, metadata = evaluate_on_rank(
+        mp_ctx.ctx,
+        mp_ctx.comm,
+        mp_ctx.py_executor,
+        ir,
+        config_options,
+        quent_worker_runtime=mp_ctx.quent_worker_runtime,
+        query_id=query_id,
+    )
     gpu_df = drop_if_replicated(gpu_df, mp_ctx.comm.rank, metadata)
     return mp_ctx.comm.rank, gpu_df.to_polars(), metadata if collect_metadata else None
 
@@ -890,7 +879,6 @@ def evaluate_pipeline_dask_mode(
             ir,
             worker_config,
             collect_metadata=collect_metadata,
-            quent_context=quent_context,
             query_id=query_id,
         )
 

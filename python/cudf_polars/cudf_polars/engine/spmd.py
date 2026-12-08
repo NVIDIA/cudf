@@ -94,7 +94,6 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.ir import IR
     from cudf_polars.engine.core import T
     from cudf_polars.engine.persisted_result import PersistedQueryResult
-    from cudf_polars.quent._context import QuentQueryWorkerState
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -266,31 +265,26 @@ def evaluate_pipeline_spmd_mode(
     quent_worker_runtime = spmd_context.quent_worker_runtime
     quent_controller_runtime = spmd_context.quent_controller_runtime
     query_scope: contextlib.AbstractContextManager = contextlib.nullcontext()
-    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
-        contextlib.nullcontext()
-    )
     if quent_context is not None:
-        assert quent_worker_runtime is not None
         query_id = synchronize_quent_query_id(
             comm=comm,
             context=context,
             query_id=query_id,
         )
-        quent_query = quent_worker_runtime.query(query_id)
         if comm.rank == 0:
             assert quent_controller_runtime is not None
             query_scope = quent_controller_runtime.query(
                 query_id,
                 query_config=quent_context.query,
             )
-    with query_scope, quent_query as quent_query_worker_state:
+    with query_scope:
         df, metadata = evaluate_on_rank(
             context,
             comm,
             py_executor,
             ir,
             config_options,
-            quent_query_worker_state=quent_query_worker_state,
+            quent_worker_runtime=quent_worker_runtime,
             query_id=query_id,
         )
     return df, metadata if collect_metadata else None

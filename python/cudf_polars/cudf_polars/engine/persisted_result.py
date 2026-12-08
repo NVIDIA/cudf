@@ -34,7 +34,6 @@ Release (GC finalizer / :meth:`~PersistedQueryResult.release` / context manager)
 from __future__ import annotations
 
 import abc
-import contextlib
 import dataclasses
 import uuid
 import weakref
@@ -47,8 +46,8 @@ from cudf_polars.containers.datatype import _contains_dtype
 from cudf_polars.dsl.translate import Translator
 from cudf_polars.engine import rank_local_store
 from cudf_polars.engine.core import (
+    _evaluate_on_rank_context,
     drop_if_replicated,
-    evaluate_on_rank,
     is_duplicated_output,
     raise_for_translation_errors,
 )
@@ -66,7 +65,6 @@ if TYPE_CHECKING:
     from cudf_polars.containers import DataFrame
     from cudf_polars.dsl.ir import IR
     from cudf_polars.engine.core import StreamingEngine
-    from cudf_polars.quent._context import QuentQueryWorkerState
     from cudf_polars.quent._runtime import QuentWorkerRuntime
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
@@ -122,23 +120,16 @@ def evaluate_and_persist(
     -------
     This rank's index within the cluster (``comm.rank``).
     """
-    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
-        contextlib.nullcontext()
-    )
-    if config_options.executor.quent_context is not None:
-        assert quent_worker_runtime is not None
-        quent_query = quent_worker_runtime.query(query_id)
-
-    with quent_query as quent_query_worker_state:
-        gpu_df, metadata = evaluate_on_rank(
-            ctx,
-            comm,
-            py_executor,
-            ir,
-            config_options,
-            quent_query_worker_state=quent_query_worker_state,
-            query_id=query_id,
-        )
+    with _evaluate_on_rank_context(
+        ctx,
+        comm,
+        py_executor,
+        ir,
+        config_options,
+        quent_worker_runtime=quent_worker_runtime,
+        query_id=query_id,
+    ) as result:
+        gpu_df, metadata = result
         if deduplicate_replicated:
             gpu_df = drop_if_replicated(gpu_df, comm.rank, metadata)
         rank_local_store.open_store(uid).put(

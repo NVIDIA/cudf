@@ -77,7 +77,6 @@ if TYPE_CHECKING:
     from cudf_polars.engine.core import T
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.engine.persisted_result import PersistedQueryResult
-    from cudf_polars.quent._context import QuentQueryWorkerState
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -201,7 +200,6 @@ def evaluate_pipeline_ray_mode(
                     ir_ref,
                     actor_config_options,
                     collect_metadata=collect_metadata,
-                    quent_context=config_options.executor.quent_context,
                     query_id=query_id,
                 )
                 for rank in rank_actors
@@ -577,7 +575,6 @@ class RankActor:
         config_options: ConfigOptions[StreamingExecutor],
         *,
         collect_metadata: bool,
-        quent_context: cudf_polars.quent.QuentConfig | None,
         query_id: uuid.UUID,
     ) -> tuple[int, pl.DataFrame, list[ChannelMetadata] | None]:
         """
@@ -596,8 +593,6 @@ class RankActor:
             Executor configuration forwarded from the client.
         collect_metadata
             If ``True``, collect channel metadata during execution.
-        quent_context
-            The client's current quent context.
         query_id
             Unique identifier for the query, propagated into actor traces.
 
@@ -623,12 +618,6 @@ class RankActor:
         # object store (pickle / Arrow IPC). The DataFrame is already on CPU at
         # this point (to_polars() copies the result off-GPU), so no GPU memory
         # crosses process boundaries.
-        quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
-            contextlib.nullcontext()
-        )
-        if quent_context is not None:
-            assert self._quent_worker_runtime is not None
-            quent_query = self._quent_worker_runtime.query(query_id)
         # evaluate_on_rank always collects metadata internally so we can read
         # metadata[-1].duplicated to decide whether to suppress this rank's
         # output. The client concatenates each rank's result, so without this
@@ -637,16 +626,15 @@ class RankActor:
         # collected list is returned to the client (see the return statement),
         # which is the cost we care about saving when the caller doesn't need
         # the metadata.
-        with quent_query as quent_query_worker_state:
-            gpu_df, metadata = evaluate_on_rank(
-                self._ctx,
-                self._comm,
-                self._py_executor,
-                ir,
-                config_options,
-                quent_query_worker_state=quent_query_worker_state,
-                query_id=query_id,
-            )
+        gpu_df, metadata = evaluate_on_rank(
+            self._ctx,
+            self._comm,
+            self._py_executor,
+            ir,
+            config_options,
+            quent_worker_runtime=self._quent_worker_runtime,
+            query_id=query_id,
+        )
         gpu_df = drop_if_replicated(gpu_df, self._comm.rank, metadata)
         return (
             self._comm.rank,

@@ -1341,7 +1341,7 @@ cdef class Column:
         c_self = self.view()
         mr = _get_memory_resource(mr)
         with nogil:
-            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs, mr.get_mr())
+            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs, _get_memory_resources(mr))
         try:
             return _arrow_to_pylist_impl(dtype, raw_host_array_ptr, large_offsets)
         finally:

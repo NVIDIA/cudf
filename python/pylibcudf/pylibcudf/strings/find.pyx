@@ -206,7 +206,7 @@ cpdef Column find_bytes(
             start,
             stop,
             _cs,
-            mr.get_mr()
+            _get_memory_resources(mr)
         )
     return Column.from_libcudf(move(result), _stream, mr)
 
@@ -261,7 +261,7 @@ cpdef Column rfind_bytes(
             start,
             stop,
             _cs,
-            mr.get_mr()
+            _get_memory_resources(mr)
         )
     return Column.from_libcudf(move(result), _stream, mr)
 

@@ -231,7 +231,7 @@ cdef extern from *:
     cdef ArrowArray* to_arrow_host_raw(
         const column_view& tbl,
         cudaStream_t stream,
-        device_async_resource_ref mr,
+        memory_resources mr,
     ) except +libcudf_exception_handler nogil
     cdef void release_arrow_array_raw(
         ArrowArray *

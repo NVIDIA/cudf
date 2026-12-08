@@ -136,7 +136,7 @@ cpdef Column find_re_bytes(
             c_input,
             pattern.c_obj.get()[0],
             _cs,
-            mr.get_mr()
+            _get_memory_resources(mr)
         )
 
     return Column.from_libcudf(move(c_result), _stream, mr)

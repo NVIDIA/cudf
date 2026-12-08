@@ -336,7 +336,7 @@ cpdef Column make_dictionary_from_scalar(
             dereference(s.get()),
             size,
             _cs,
-            mr.get_mr()
+            _get_memory_resources(mr)
         )
 
     return Column.from_libcudf(move(result), _stream, mr)

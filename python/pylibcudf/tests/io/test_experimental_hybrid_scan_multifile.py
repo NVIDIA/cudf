@@ -207,7 +207,7 @@ def test_hybrid_scan_multifile_from_shared_metadata(
     selected = metadata.select([2, 0])
     assert selected.num_sources() == 2
 
-    # Page index setup on one handle is visible to all handles sharing a source
+    # Setting up the page index on one metadata updates all metadatas sharing the source
     sources = [*parquet_bytes, parquet_bytes[0]]
     metadata.setup_page_indexes(
         [

@@ -168,7 +168,7 @@ def test_hybrid_scan_reader_from_metadata(
         metadata, simple_parquet_options
     )
 
-    # Readers sharing parsed metadata take their own options
+    # Readers sharing the same metadata can use different options
     shared = plc.io.experimental.HybridScanMetadata.from_parquet_metadata(
         metadata
     )

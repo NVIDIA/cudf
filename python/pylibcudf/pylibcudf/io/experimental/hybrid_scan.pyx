@@ -89,13 +89,17 @@ cdef vector[std_span_const_uint8_t] _byte_spans(list buffers) except *:
 
 
 cdef class HybridScanMetadata:
-    """Shareable, pre-parsed Parquet file metadata for the hybrid scan reader.
+    """Pre-parsed Parquet metadatas, shareable by hybrid scan readers.
 
-    This class enables parsing the metadata of a Parquet file once, then
-    constructing multiple :class:`HybridScanReader` instances that share it
-    (one per row-group range of the file) instead of each re-parsing and copying
-    the metadata. The metadata holds no reader options: each reader validates
-    and interprets it with its own options.
+    Parses each Parquet source's metadata once, without any post-processing or
+    validation, so that multiple hybrid scan readers can share them without
+    re-parsing or deep copying. Each hybrid scan reader can be constructed from
+    any subset of the sources, and validates and interprets their metadata with
+    its own options.
+
+    Hybrid scan readers may modify a shared metadata when setting up its page
+    index. Therefore, the caller must ensure thread safety across readers
+    sharing the metadata while its page index is being set up.
 
     For details, see :cpp:class:`cudf::io::parquet::experimental::hybrid_scan_metadata`
 
@@ -158,7 +162,7 @@ cdef class HybridScanMetadata:
 
     @staticmethod
     def from_footers(object footer_bytes: Sequence[Buffer]):
-        """Parse shareable metadata of several files from their footer bytes.
+        """Parse Parquet metadatas from footer bytes.
 
         Parameters
         ----------
@@ -182,12 +186,12 @@ cdef class HybridScanMetadata:
 
     @staticmethod
     def combine(object metadatas: Sequence[HybridScanMetadata]):
-        """Combine the sources of several handles, in order, sharing their metadata.
+        """Combine several metadatas, in order, without copying.
 
         Parameters
         ----------
         metadatas : Sequence[HybridScanMetadata]
-            Handles to combine
+            Metadatas to combine
 
         Returns
         -------
@@ -212,7 +216,8 @@ cdef class HybridScanMetadata:
         Returns
         -------
         list[ByteRangeInfo]
-            Byte range of the page index per source; empty once set up
+            Byte range of the page index per source. The range is empty if the
+            page index is already set up.
         """
         cdef vector[byte_range_info] ranges
         with nogil:
@@ -222,13 +227,13 @@ cdef class HybridScanMetadata:
     def setup_page_indexes(self, object page_index_bytes: Sequence[Buffer]) -> None:
         """Set up the page index of all sources in place.
 
-        Visible to every handle and reader sharing a source. Not thread safe:
-        set up a source's page index before it is used concurrently.
+        See :class:`HybridScanMetadata` for thread safety.
 
         Parameters
         ----------
         page_index_bytes : Sequence[Buffer]
-            Page index bytes, one per source; empty buffers are skipped
+            Page index bytes, one per source. Sources with empty page index
+            bytes are skipped.
         """
         page_index_bytes = list(page_index_bytes)
         cdef vector[std_span_const_uint8_t] spans = _byte_spans(page_index_bytes)
@@ -240,7 +245,7 @@ cdef class HybridScanMetadata:
             )
 
     def slice(self, size_t begin, size_t end) -> HybridScanMetadata:
-        """Share the contiguous range of sources ``[begin, end)``.
+        """Get the metadata of sources in the range ``[begin, end)``.
 
         Returns
         -------
@@ -252,7 +257,7 @@ cdef class HybridScanMetadata:
         return result
 
     def select(self, object source_indices: Sequence[int]) -> HybridScanMetadata:
-        """Share the given sources, in the given order.
+        """Get the metadata of the specified sources, in order.
 
         Returns
         -------

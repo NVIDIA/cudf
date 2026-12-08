@@ -797,21 +797,21 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_reversed->view(),
                                      read_all(reader_c, reversed_inputs).tbl->view());
 
-  // A single-file reader shares a one-source slice and rejects any other source count
+  // A single-file reader can share a slice with one source and throws otherwise
   auto const single_reader =
     cudf::io::parquet::experimental::hybrid_scan_reader{metadata.slice(1, 2), options};
   EXPECT_EQ(single_reader.parquet_metadata().get(), metadata.parquet_metadata(1).get());
   EXPECT_THROW(std::ignore = cudf::io::parquet::experimental::hybrid_scan_reader(metadata, options),
                std::invalid_argument);
 
-  // A handle moved into a reader hands over its metadata, which outlives both
-  auto const outlived =
+  // The shared pointer returned by `parquet_metadata()` stays valid after the reader is destroyed
+  auto const outlived_metadata =
     cudf::io::parquet::experimental::hybrid_scan_reader{
       cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans}.slice(0, 1),
       options}
       .parquet_metadata();
-  EXPECT_EQ(outlived.use_count(), 1);
-  EXPECT_FALSE(outlived->row_groups.empty());
+  EXPECT_EQ(outlived_metadata.use_count(), 1);
+  EXPECT_FALSE(outlived_metadata->row_groups.empty());
 
   // Readers with different options share the same metadata
   EXPECT_NO_THROW(

@@ -47,7 +47,7 @@ cdef extern from "cudf/io/experimental/hybrid_scan.hpp" \
             std_span[const_std_span_const_uint8_t] footer_bytes
         ) except +libcudf_exception_handler
 
-        # Takes `FileMetaData&&`: pass `move(...)`
+        # The C++ constructor takes `FileMetaData&&`, so pass `move(...)`
         hybrid_scan_metadata(
             FileMetaData parquet_metadata
         ) except +libcudf_exception_handler

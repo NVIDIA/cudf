@@ -28,14 +28,6 @@
  * @brief Multi-file variant of the experimental Hybrid Scan Parquet reader.
  */
 
-namespace cudf::io::parquet::hybrid_scan::detail {
-/**
- * @brief Internal experimental Parquet reader optimized for highly selective filters, called a
- *        Hybrid Scan operation.
- */
-class hybrid_scan_reader_impl;
-}  // namespace cudf::io::parquet::hybrid_scan::detail
-
 //! Using `byte_range_info` from cudf::io::text
 using cudf::io::text::byte_range_info;
 
@@ -95,10 +87,9 @@ class hybrid_scan_multifile {
   /**
    * @brief Constructor that shares pre-parsed Parquet file metadata
    *
-   * The reader shares the per-file metadata of `metadata`, and validates and interprets it with
-   * `options`. Pass `metadata` by move to hand over its references instead of adding to them;
-   * either way, the per-file metadata stays alive while this reader, any handle or any pointer
-   * returned by `parquet_metadata(s)()` refers to it. See `hybrid_scan_metadata` for thread safety.
+   * The reader shares the pre-parsed metadata instead of copying it, and validates and interprets
+   * it with the given options. See `hybrid_scan_metadata` for thread safety when setting up the
+   * page index after construction.
    *
    * @throws std::invalid_argument if `metadata` has no sources
    *

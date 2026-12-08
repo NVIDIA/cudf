@@ -167,8 +167,10 @@ cdef class HybridScanMultiFile:
     ) -> HybridScanMultiFile:
         """Create a HybridScanMultiFile that shares pre-parsed metadata.
 
-        The reader shares the per-file metadata of ``metadata`` instead of
-        copying it, and validates it with ``options``.
+        The reader shares the pre-parsed metadata instead of copying it, and
+        validates and interprets it with the given options. See
+        :class:`HybridScanMetadata` for thread safety when setting up the page
+        index after construction.
 
         Parameters
         ----------

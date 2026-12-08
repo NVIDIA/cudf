@@ -1111,6 +1111,12 @@ def test_groupby_column_with_list_or_series_literal(
         pl.lit(pl.Series([None], dtype=pl.Int64)).min(),
         pl.lit(pl.Series([1.5])).max(),
         (pl.lit(pl.Series([5])) + 1).min(),
+        pl.when(pl.col("j").sum() > 3)
+        .then(pl.lit([7, 8]).first())
+        .otherwise(pl.lit([1, 2]).first()),
+        pl.when(pl.col("j").sum() > 3)
+        .then(pl.lit(pl.Series([7])).max())
+        .otherwise(pl.col("j").min()),
     ],
 )
 def test_groupby_single_value_literal_agg(engine: pl.GPUEngine, expr: pl.Expr) -> None:

@@ -147,10 +147,16 @@ def _combines_columns_with_multi_element_literal(value: expr.Expr) -> bool:
     return False
 
 
-def _has_literal_column_ternary_branch(value: expr.Expr) -> bool:
+def _has_literal_column_ternary_branch(
+    value: expr.Expr, context: ExecutionContext
+) -> bool:
     return any(
         isinstance(node, expr.Ternary)
-        and any(map(_is_literal_column_expr, node.children[1:]))
+        and any(
+            _is_literal_column_expr(branch)
+            and not _is_single_value_literal_agg(branch, context)
+            for branch in node.children[1:]
+        )
         for node in traversal([value])
     )
 
@@ -243,7 +249,7 @@ def decompose_single_agg(
             raise NotImplementedError(
                 "Combining aggregations with a list or Series literal in rolling or over"
             )
-        if _has_literal_column_ternary_branch(agg):
+        if _has_literal_column_ternary_branch(agg, context):
             raise NotImplementedError(
                 "A list or Series literal as a when/then/otherwise branch in groupby/rolling/over"
             )

@@ -11,6 +11,7 @@ from pylibcudf.libcudf.column.column cimport column
 from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.io.hybrid_scan cimport (
     const_device_span_const_uint8_t,
+    const_std_span_const_uint8_t,
     const_uint8_t,
     hybrid_scan_metadata,
     read_columns_mode,
@@ -26,8 +27,6 @@ from cuda.bindings.cyruntime cimport cudaStream_t
 from rmm.librmm.memory_resource cimport device_async_resource_ref
 
 ctypedef const vector[size_type] const_vector_size_type
-ctypedef host_span[const_uint8_t] host_span_const_uint8_t
-ctypedef const host_span_const_uint8_t const_host_span_const_uint8_t
 
 cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
         namespace "cudf::io::parquet::experimental" nogil:
@@ -50,7 +49,7 @@ cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
             except +libcudf_exception_handler
 
         void setup_page_indexes(
-            host_span[const_host_span_const_uint8_t] page_index_bytes
+            std_span[const_std_span_const_uint8_t] page_index_bytes
         ) except +libcudf_exception_handler
 
         vector[vector[size_type]] all_row_groups(

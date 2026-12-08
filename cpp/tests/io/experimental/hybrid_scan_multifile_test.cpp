@@ -613,7 +613,8 @@ TEST_F(HybridScanMultifileTest, MismatchedSchemaNullabilityDoesNotLeakIntoMetada
             cudf::io::parquet::FieldRepetitionType::REQUIRED);
 
   // Same for a reader sharing pre-parsed metadata: the promotion stays in the reader
-  auto const shared_metadata = make_multifile_metadata(inputs);
+  auto const shared_metadata =
+    cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans};
   auto reader_from_handles =
     cudf::io::parquet::experimental::hybrid_scan_multifile{shared_metadata, options};
   auto handles_column_data = fetch_multisource_device_data(
@@ -748,9 +749,10 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
   auto const source_info          = build_source_info(parquet_buffers);
   auto inputs                     = multifile_inputs(source_info);
   auto const options              = cudf::io::parquet_reader_options::builder().build();
-  auto const metadata             = make_multifile_metadata(inputs);
-  auto const stream               = cudf::get_default_stream();
-  auto const mr                   = cudf::get_current_device_resource_ref();
+  auto const metadata =
+    cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans};
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
 
   // Fetches column data from `source_inputs`, which must be in the reader's source order
   auto const read_all = [&](hybrid_scan_multifile& reader, multifile_inputs const& source_inputs) {
@@ -804,8 +806,9 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
 
   // A handle moved into a reader hands over its metadata, which outlives both
   auto const outlived =
-    cudf::io::parquet::experimental::hybrid_scan_reader{make_multifile_metadata(inputs).slice(0, 1),
-                                                        options}
+    cudf::io::parquet::experimental::hybrid_scan_reader{
+      cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans}.slice(0, 1),
+      options}
       .parquet_metadata();
   EXPECT_EQ(outlived.use_count(), 1);
   EXPECT_FALSE(outlived->row_groups.empty());
@@ -816,7 +819,8 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
       metadata, cudf::io::parquet_reader_options::builder().use_arrow_schema(false).build()));
 
   // Page indexes can be set up on the metadata itself, per source
-  auto const fresh_metadata     = make_multifile_metadata(inputs);
+  auto const fresh_metadata =
+    cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans};
   auto const page_index_buffers = cudf::io::parquet::fetch_page_indexes_to_host(
     inputs.datasource_refs, fresh_metadata.page_index_byte_ranges());
   auto const& first_page_index = *page_index_buffers.front();
@@ -844,7 +848,8 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadataArrowTypes)
                             .build());
   auto const source_info = build_source_info(parquet_buffers);
   auto const inputs      = multifile_inputs(source_info);
-  auto const metadata    = make_multifile_metadata(inputs);
+  auto const metadata =
+    cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans};
   EXPECT_EQ(metadata.parquet_metadata(0)->schema[1].arrow_type,
             cudf::type_id::DURATION_MILLISECONDS);
 }
@@ -856,7 +861,7 @@ TEST_F(HybridScanMultifileTest, EmptySources)
   auto const options = cudf::io::parquet_reader_options::builder().use_arrow_schema(true).build();
 
   EXPECT_THROW(cudf::io::parquet::experimental::hybrid_scan_multifile(
-                 cudf::host_span<cudf::host_span<uint8_t const> const>{}, options),
+                 std::span<std::span<uint8_t const> const>{}, options),
                std::invalid_argument);
   EXPECT_THROW(cudf::io::parquet::experimental::hybrid_scan_multifile(
                  cudf::host_span<cudf::io::parquet::FileMetaData const>{}, options),

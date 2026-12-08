@@ -64,10 +64,10 @@ class hybrid_scan_multifile {
    *
    * @throws std::invalid_argument if no sources are provided
    *
-   * @param footer_bytes Host span of Parquet file footer byte spans, one per source
+   * @param footer_bytes Span of Parquet file footer byte spans, one per source
    * @param options Parquet reader options
    */
-  explicit hybrid_scan_multifile(cudf::host_span<cudf::host_span<uint8_t const> const> footer_bytes,
+  explicit hybrid_scan_multifile(std::span<std::span<uint8_t const> const> footer_bytes,
                                  parquet_reader_options const& options);
 
   /**
@@ -138,10 +138,9 @@ class hybrid_scan_multifile {
    * @throws std::invalid_argument if the number of byte spans differs from the number of sources or
    * any page index buffer or byte range in the metadata is invalid
    *
-   * @param page_index_bytes Host span of Parquet page index buffer bytes, one per source
+   * @param page_index_bytes Span of Parquet page index buffer bytes, one per source
    */
-  void setup_page_indexes(
-    cudf::host_span<cudf::host_span<uint8_t const> const> page_index_bytes) const;
+  void setup_page_indexes(std::span<std::span<uint8_t const> const> page_index_bytes) const;
 
   /**
    * @brief Get all available per-source row group indices from the parquet files

@@ -829,6 +829,27 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseSensitivity)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, decoded->view());
 }
 
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseInsensitiveUsesFirstMatch)
+{
+  auto first_col  = make_low_cardinality_strings();
+  auto second_col = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
+
+  auto const input_tbl = cudf::table_view{{first_col, second_col}};
+  auto const filepath =
+    temp_env->get_temp_filepath("Dict32EncodedColumnsCaseInsensitiveUsesFirstMatch.parquet");
+  write_parquet(input_tbl, filepath, {"Fruit", "FRUIT"});
+
+  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                           .dict32_encoded_columns({"fruit"})
+                           .case_sensitive_names(false)
+                           .build();
+  auto const read_table = cudf::io::read_parquet(read_opts).tbl;
+  ASSERT_EQ(read_table->num_columns(), 2);
+
+  expect_dictionary_of(first_col, read_table->view().column(0));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(second_col, read_table->view().column(1));
+}
+
 TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsWithFilterAndIndexColumns)
 {
   auto key_col = make_int_key_column();

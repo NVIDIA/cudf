@@ -981,28 +981,28 @@ std::unordered_set<std::size_t> reader_impl::resolve_output_dict_column_indices(
   std::span<cudf::io::detail::inline_column_buffer const> output_buffers,
   bool ignore_missing_columns) const
 {
-  auto const output_all_columns = column_names.empty();
-  auto names = make_column_path_set(_options.case_sensitive_names, column_names.size());
-  names.insert(column_names.begin(), column_names.end());
-
   std::unordered_set<std::size_t> indices;
-  for (std::size_t i = 0; i < output_buffers.size(); ++i) {
-    if (output_all_columns or names.contains(output_buffers[i].name)) { indices.insert(i); }
+  if (column_names.empty()) {
+    for (std::size_t i = 0; i < output_buffers.size(); ++i) {
+      indices.insert(i);
+    }
+    return indices;
   }
 
-  if (not ignore_missing_columns) {
-    auto output_names = make_column_path_set(_options.case_sensitive_names, output_buffers.size());
-    for (auto const& buffer : output_buffers) {
-      output_names.insert(buffer.name);
+  for (auto const& name : column_names) {
+    auto const match = std::ranges::find_if(output_buffers, [&](auto const& buffer) {
+      return are_column_paths_equal(buffer.name, name, _options.case_sensitive_names);
+    });
+    if (match != output_buffers.end()) {
+      indices.insert(static_cast<std::size_t>(std::distance(output_buffers.begin(), match)));
+      continue;
     }
-    for (auto const& name : column_names) {
-      CUDF_EXPECTS(output_names.contains(name),
-                   std::format("Cannot output column '{}' as DICTIONARY32 because it is not a "
-                               "selected output column. Select the column for output or remove "
-                               "it from the DICTIONARY32 columns.",
-                               name),
-                   std::invalid_argument);
-    }
+    CUDF_EXPECTS(ignore_missing_columns,
+                 std::format("Cannot output column '{}' as DICTIONARY32 because it is not a "
+                             "selected output column. Select the column for output or remove "
+                             "it from the DICTIONARY32 columns.",
+                             name),
+                 std::invalid_argument);
   }
   return indices;
 }

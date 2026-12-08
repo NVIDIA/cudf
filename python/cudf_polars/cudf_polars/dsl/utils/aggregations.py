@@ -110,6 +110,17 @@ def _combines_aggregation_with_literal_column(value: expr.Expr) -> bool:
     return False
 
 
+def _contains_aggregation_and_literal_column(value: expr.Expr) -> bool:
+    saw_aggregation = False
+    saw_literal_column = False
+    for node in traversal([value]):
+        saw_aggregation = saw_aggregation or not node.is_pointwise
+        saw_literal_column = saw_literal_column or isinstance(node, expr.LiteralColumn)
+        if saw_aggregation and saw_literal_column:
+            return True
+    return False
+
+
 def _combines_columns_with_multi_element_literal(value: expr.Expr) -> bool:
     saw_multi_element_literal = False
     saw_non_literal_leaf = False
@@ -871,14 +882,12 @@ def apply_pre_evaluation(
         If the aggregations are somehow unsupported.
     """
     for named_agg in original_aggs:
-        nodes = tuple(traversal([named_agg.value]))
         # Polars collects an aggregation combined with a Series literal into
         # a list per group, which the aggregation does not produce.
         if (
             output_schema[named_agg.name].id() == plc.TypeId.LIST
             and named_agg.value.dtype.id() != plc.TypeId.LIST
-            and any(not node.is_pointwise for node in nodes)
-            and any(isinstance(node, expr.LiteralColumn) for node in nodes)
+            and _contains_aggregation_and_literal_column(named_agg.value)
         ):
             raise NotImplementedError(
                 "Combining aggregations with a list or Series literal in groupby/rolling"

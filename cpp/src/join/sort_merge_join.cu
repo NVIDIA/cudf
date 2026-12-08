@@ -105,14 +105,14 @@ struct shift_offset {
  * @param begin_bits Position of the first row of `col` in each collected mask
  * @param owned Storage of the masks computed for list columns
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param temp_mr Device memory resource used to allocate the computed masks
+ * @param mr Memory resources used to allocate the computed masks and scratch space
  */
 void append_nested_null_masks(column_view const& col,
                               std::vector<bitmask_type const*>& masks,
                               std::vector<size_type>& begin_bits,
                               std::vector<cuda::device_buffer<bitmask_type>>& owned,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref temp_mr)
+                              cudf::memory_resources mr)
 {
   // The children of a zero-row slice can still have nulls
   if (col.size() == 0) { return; }
@@ -125,19 +125,19 @@ void append_nested_null_masks(column_view const& col,
     structs_column_view const structs{col};
     for (size_type idx = 0; idx < structs.num_children(); ++idx) {
       append_nested_null_masks(
-        structs.get_sliced_child(idx, stream), masks, begin_bits, owned, stream, temp_mr);
+        structs.get_sliced_child(idx, stream), masks, begin_bits, owned, stream, mr);
     }
   } else if (col.type().id() == type_id::LIST) {
     lists_column_view const lists{col};
     auto const elements = lists.get_sliced_child(stream);
     std::vector<bitmask_type const*> element_masks;
     std::vector<size_type> element_begin_bits;
-    append_nested_null_masks(elements, element_masks, element_begin_bits, owned, stream, temp_mr);
+    append_nested_null_masks(elements, element_masks, element_begin_bits, owned, stream, mr);
     if (element_masks.empty()) { return; }
     if (element_masks.size() > 1) {
-      owned.push_back(cudf::detail::bitmask_and(
-                        element_masks, element_begin_bits, elements.size(), stream, temp_mr)
-                        .first);
+      owned.push_back(
+        cudf::detail::bitmask_and(element_masks, element_begin_bits, elements.size(), stream, mr)
+          .first);
       element_masks      = {owned.back().data()};
       element_begin_bits = {0};
     }
@@ -152,7 +152,7 @@ void append_nested_null_masks(column_view const& col,
                                                           null_policy::INCLUDE,
                                                           true,
                                                           stream,
-                                                          temp_mr)
+                                                          mr)
                       .first);
     masks.push_back(owned.back().data());
     begin_bits.push_back(0);
@@ -816,14 +816,13 @@ namespace detail {
 void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_ref stream,
                                                                   cudf::memory_resources mr)
 {
-  auto table   = this->_table_view;
-  auto temp_mr = mr.get_temporary_mr();
+  auto const table = this->_table_view;
   // remove rows that have nulls at any nesting level
   std::vector<bitmask_type const*> masks;
   std::vector<size_type> begin_bits;
   std::vector<cuda::device_buffer<bitmask_type>> owned;
   for (auto const& col : table) {
-    append_nested_null_masks(col, masks, begin_bits, owned, stream, temp_mr);
+    append_nested_null_masks(col, masks, begin_bits, owned, stream, mr.as_temporary());
   }
   // Subsequent operations need a bitmask even when no mask was collected
   auto validity_mask =

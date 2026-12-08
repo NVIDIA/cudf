@@ -107,7 +107,7 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
   auto const row_bitmask =
     _nulls_equal == null_equality::UNEQUAL
       ? cudf::detail::bitmask_and(right, stream, _mr.as_temporary()).first
-      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr);
+      : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
   auto const valid_rows = _nulls_equal == null_equality::UNEQUAL ? row_bitmask.data() : nullptr;
   // Hashing and comparing variable-width rows again can dominate construction. Cache one
   // representative index per row for keys containing lists or strings, including within structs.
@@ -146,8 +146,8 @@ hash_join<Hasher>::hash_join(cudf::table_view const& right,
                                                 stream.get()));
   }
   // The output array is not needed until the scan workspace has been released.
-  _impl->_values =
-    cuda::device_buffer<size_type>(stream, _mr.get_output_mr(), right.num_rows(), cuda::no_init);
+  _impl->_values = cuda::device_buffer<size_type>(
+    stream, _impl->_values.memory_resource(), right.num_rows(), cuda::no_init);
   // Reuse each cumulative end as a scatter cursor. Once all rows in a group have been
   // scattered, its cursor is the group's exclusive begin. No per-row positions are retained.
   if (cache_representatives) {

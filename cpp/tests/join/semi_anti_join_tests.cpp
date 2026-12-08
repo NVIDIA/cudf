@@ -9,6 +9,7 @@
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/large_memory.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
@@ -572,15 +573,16 @@ TEST_F(SemiAntiJoinTest, FilteredJoinMemoryResources)
   column_wrapper<int32_t> right_1{{4, 5, 6}, {true, true, false}};
   auto const right = cudf::table_view{{right_0, right_1}};
 
-  auto output_mr    = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  auto temporary_mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  cudf::filtered_join obj(right,
-                          cudf::null_equality::UNEQUAL,
-                          cudf::get_default_stream(),
-                          cudf::memory_resources{output_mr, temporary_mr});
-  EXPECT_GT(output_mr.get_bytes_counter().value, 0);
-  EXPECT_GT(temporary_mr.get_bytes_counter().peak, 0);
-  EXPECT_EQ(temporary_mr.get_bytes_counter().value, 0);
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard = resources.fail_on_current_device_resource_use();
+    cudf::filtered_join obj(
+      right, cudf::null_equality::UNEQUAL, cudf::get_default_stream(), resources.resources());
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+  }
 }
 
 TEST_F(SemiAntiJoinTest, MarkJoinMemoryResource)
@@ -602,16 +604,19 @@ TEST_F(SemiAntiJoinTest, MarkJoinMemoryResources)
   column_wrapper<int32_t> left_1{{4, 5, 6}, {true, true, false}};
   auto const left = cudf::table_view{{left_0, left_1}};
 
-  auto output_mr    = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  auto temporary_mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  cudf::mark_join obj(left,
-                      cudf::null_equality::UNEQUAL,
-                      cudf::join_prefilter::YES,
-                      cudf::get_default_stream(),
-                      cudf::memory_resources{output_mr, temporary_mr});
-  EXPECT_GT(output_mr.get_bytes_counter().value, 0);
-  EXPECT_GT(temporary_mr.get_bytes_counter().peak, 0);
-  EXPECT_EQ(temporary_mr.get_bytes_counter().value, 0);
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard = resources.fail_on_current_device_resource_use();
+    cudf::mark_join obj(left,
+                        cudf::null_equality::UNEQUAL,
+                        cudf::join_prefilter::YES,
+                        cudf::get_default_stream(),
+                        resources.resources());
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+  }
 }
 
 std::string test_name(join_implementation implementation)

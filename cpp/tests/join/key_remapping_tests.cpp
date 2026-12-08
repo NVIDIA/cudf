@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
@@ -779,17 +780,20 @@ TEST_F(KeyRemappingTest, MemoryResources)
   column_wrapper<int32_t> right_col{1, 2, 2, 3};
   auto right_table = cudf::table_view{{right_col}};
 
-  auto output_mr    = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  auto temporary_mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  cudf::key_remapping remap{right_table,
-                            cudf::null_equality::EQUAL,
-                            cudf::compute_metrics::YES,
-                            cudf::get_default_stream(),
-                            cudf::memory_resources{output_mr, temporary_mr}};
-  EXPECT_GT(output_mr.get_bytes_counter().value, 0);
-  EXPECT_GT(temporary_mr.get_bytes_counter().peak, 0);
-  EXPECT_EQ(temporary_mr.get_bytes_counter().value, 0);
-  EXPECT_EQ(remap.get_distinct_count(), 3);
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard = resources.fail_on_current_device_resource_use();
+    cudf::key_remapping remap{right_table,
+                              cudf::null_equality::EQUAL,
+                              cudf::compute_metrics::YES,
+                              cudf::get_default_stream(),
+                              resources.resources()};
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+    EXPECT_EQ(remap.get_distinct_count(), 3);
+  }
 }
 
 TEST_F(KeyRemappingTest, MetricsEnabled)

@@ -48,14 +48,13 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_ro
   CUDF_EXPECTS(nullable_columns.size() > 0,
                "The input table has nulls thus it should have nullable columns.");
 
-  auto const temp_mr = mr.get_temporary_mr();
   if (nullable_columns.size() > 1) {
     auto row_bitmask = cudf::detail::bitmask_and(table_view{nullable_columns}, stream, mr).first;
     auto const row_bitmask_ptr = row_bitmask.data();
     return std::pair(std::move(row_bitmask), row_bitmask_ptr);
   }
 
-  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr),
+  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
                    nullable_columns.front().null_mask());
 }
 
@@ -514,7 +513,7 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
 
   auto const right_has_nulls = has_nested_nulls(right);
   auto right_bitmask_buffer =
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr);
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr.as_temporary());
   bitmask_type const* right_bitmask_ptr = nullptr;
   if (right_has_nulls && _nulls_equal == null_equality::UNEQUAL) {
     auto bitmask_buffer_and_ptr = build_row_bitmask(right, stream, mr.as_temporary());
@@ -638,7 +637,7 @@ mark_join::mark_join(cudf::table_view const& left,
 
   auto const temp_mr = _mr.get_temporary_mr();
   auto row_bitmask_buffer =
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr);
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
   bitmask_type const* row_bitmask_ptr = nullptr;
   if (has_null_left_keys) {
     auto bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, _mr.as_temporary());
@@ -743,7 +742,8 @@ mark_join::mark_join(cudf::table_view const& left,
   }
 
   if (has_null_left_keys) {
-    _num_left_inserted = cudf::detail::count_set_bits(row_bitmask_ptr, 0, _left.num_rows(), stream);
+    _num_left_inserted = cudf::detail::count_set_bits(
+      row_bitmask_ptr, 0, _left.num_rows(), stream, _mr.as_temporary());
   } else {
     _num_left_inserted = _left.num_rows();
   }

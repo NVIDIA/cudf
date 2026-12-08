@@ -7,6 +7,7 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
@@ -1103,20 +1104,21 @@ TEST_F(JoinTest, SortMergeJoinMemoryResources)
 {
   column_wrapper<int32_t> left_key{{3, 1, 2, 0, 2}, {true, true, true, true, false}};
   column_wrapper<int32_t> right_key{{2, 2, 0, 4, 3}, {true, true, false, true, true}};
-  auto left   = cudf::table_view{{left_key}};
-  auto right  = cudf::table_view{{right_key}};
-  auto stream = cudf::get_default_stream();
+  auto const left   = cudf::table_view{{left_key}};
+  auto const right  = cudf::table_view{{right_key}};
+  auto const stream = cudf::get_default_stream();
 
-  auto output_mr    = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  auto temporary_mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  cudf::sort_merge_join obj(right,
-                            cudf::sorted::NO,
-                            cudf::null_equality::UNEQUAL,
-                            stream,
-                            cudf::memory_resources{output_mr, temporary_mr});
-  EXPECT_GT(output_mr.get_bytes_counter().value, 0);
-  EXPECT_GT(temporary_mr.get_bytes_counter().peak, 0);
-  EXPECT_EQ(temporary_mr.get_bytes_counter().value, 0);
+  auto resources = cudf::test::memory_resource_test_harness{};
+  auto obj       = [&] {
+    auto guard  = resources.fail_on_current_device_resource_use();
+    auto result = std::make_unique<cudf::sort_merge_join>(
+      right, cudf::sorted::NO, cudf::null_equality::UNEQUAL, stream, resources.resources());
+    resources.synchronize(stream);
+    return result;
+  }();
+  resources.expect_output_allocations_live(stream);
+  resources.expect_temporary_allocation_activity(stream);
+  resources.expect_temporary_allocations_released(stream);
 
   // The preprocessed left table is kept in the returned context, so it comes from the output
   // resource.
@@ -1124,7 +1126,7 @@ TEST_F(JoinTest, SortMergeJoinMemoryResources)
     rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
   auto context_temporary_mr =
     rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  auto match_context = obj.inner_join_match_context(
+  auto match_context = obj->inner_join_match_context(
     left, stream, cudf::memory_resources{context_output_mr, context_temporary_mr});
   EXPECT_GT(context_output_mr.get_bytes_counter().value, 0);
   EXPECT_EQ(context_temporary_mr.get_bytes_counter().value, 0);
@@ -1140,6 +1142,25 @@ TEST_F(JoinTest, SortMergeJoinMemoryResources)
   EXPECT_EQ(size_output_mr.get_bytes_counter().peak, 0);
   EXPECT_GT(size_temporary_mr.get_bytes_counter().peak, 0);
   EXPECT_EQ(size_temporary_mr.get_bytes_counter().value, 0);
+}
+
+TEST_F(JoinTest, SortMergeJoinNestedListMemoryResources)
+{
+  using lists = cudf::test::lists_column_wrapper<int32_t>;
+  using cudf::test::iterators::null_at;
+  // Filter out every row so this exercises nested mask reduction but not list gather (#25203).
+  lists child{{{2}, null_at(0)}, {{3}, null_at(0)}};
+  auto right_key    = cudf::test::structs_column_wrapper{{child}};
+  auto const right  = cudf::table_view{{right_key}};
+  auto const stream = cudf::get_default_stream();
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  auto guard     = resources.fail_on_current_device_resource_use();
+  cudf::sort_merge_join obj(
+    right, cudf::sorted::YES, cudf::null_equality::UNEQUAL, stream, resources.resources());
+  resources.expect_output_allocations_live(stream);
+  resources.expect_temporary_allocation_activity(stream);
+  resources.expect_temporary_allocations_released(stream);
 }
 
 TEST_F(JoinTest, SortMergeInnerJoinSizePerRowWithNulls)
@@ -2583,29 +2604,33 @@ TEST_F(JoinTest, HashJoinMemoryResources)
   column_wrapper<int32_t> right_1{{1, 1, 1, 1, 1}, {true, false, true, true, true}};
   column_wrapper<int32_t> left_0{{3, 1, 2, 0, 2}};
   column_wrapper<int32_t> left_1{{1, 1, 1, 1, 1}};
-  auto const right  = cudf::table_view{{right_0, right_1}};
   auto const left   = cudf::table_view{{left_0, left_1}};
+  auto const right  = cudf::table_view{{right_0, right_1}};
   auto const stream = cudf::get_default_stream();
 
-  auto output_mr    = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  auto temporary_mr = rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
-  cudf::hash_join hash_join(right,
-                            cudf::nullable_join::YES,
-                            cudf::null_equality::UNEQUAL,
-                            0.5,
-                            stream,
-                            cudf::memory_resources{output_mr, temporary_mr});
-  EXPECT_GT(output_mr.get_bytes_counter().value, 0);
-  EXPECT_GT(temporary_mr.get_bytes_counter().peak, 0);
-  EXPECT_EQ(temporary_mr.get_bytes_counter().value, 0);
+  auto resources = cudf::test::memory_resource_test_harness{};
+  auto hash_join = [&] {
+    auto guard  = resources.fail_on_current_device_resource_use();
+    auto result = std::make_unique<cudf::hash_join>(right,
+                                                    cudf::nullable_join::YES,
+                                                    cudf::null_equality::UNEQUAL,
+                                                    0.5,
+                                                    stream,
+                                                    resources.resources());
+    resources.synchronize(stream);
+    return result;
+  }();
+  resources.expect_output_allocations_live(stream);
+  resources.expect_temporary_allocation_activity(stream);
+  resources.expect_temporary_allocations_released(stream);
 
   auto size_output_mr =
     rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
   auto size_temporary_mr =
     rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
   auto const size_mr = cudf::memory_resources{size_output_mr, size_temporary_mr};
-  EXPECT_EQ(hash_join.inner_join_size(left, stream, size_mr), 3);
-  EXPECT_EQ(hash_join.left_join_size(left, stream, size_mr), 5);
+  EXPECT_EQ(hash_join->inner_join_size(left, stream, size_mr), 3);
+  EXPECT_EQ(hash_join->left_join_size(left, stream, size_mr), 5);
   EXPECT_EQ(size_output_mr.get_bytes_counter().peak, 0);
   EXPECT_GT(size_temporary_mr.get_bytes_counter().peak, 0);
   EXPECT_EQ(size_temporary_mr.get_bytes_counter().value, 0);

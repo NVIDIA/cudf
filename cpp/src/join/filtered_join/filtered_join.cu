@@ -48,7 +48,7 @@ make_filtered_join_row_bitmask(table_view const& input,
                                cudf::memory_resources mr)
 {
   if (nulls_equal == null_equality::EQUAL || !has_nested_nulls(input)) {
-    return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream), nullptr);
+    return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr), nullptr);
   }
 
   auto const nullable_columns = get_nullable_columns(input);
@@ -60,7 +60,7 @@ make_filtered_join_row_bitmask(table_view const& input,
     return std::pair(std::move(row_bitmask), row_bitmask_ptr);
   }
 
-  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
+  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
                    nullable_columns.front().null_mask());
 }
 

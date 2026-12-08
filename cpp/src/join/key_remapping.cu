@@ -315,9 +315,10 @@ class key_remap_table : public key_remap_table_interface {
     bool const skip_nulls =
       (_compare_nulls == cudf::null_equality::UNEQUAL) && cudf::nullable(right);
 
-    auto const row_bitmask = skip_nulls
-                               ? cudf::detail::bitmask_and(_right, stream, _mr.as_temporary()).first
-                               : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
+    auto const row_bitmask =
+      skip_nulls
+        ? cudf::detail::bitmask_and(_right, stream, _mr.as_temporary()).first
+        : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
     auto const bitmask_ptr = skip_nulls ? row_bitmask.data() : nullptr;
 
     if (compute_metrics) {

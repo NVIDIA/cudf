@@ -118,23 +118,6 @@ std::vector<std::shared_ptr<FileMetaData const>> hybrid_scan_metadata::parquet_m
   return {_sources.begin(), _sources.end()};
 }
 
-std::vector<byte_range_info> hybrid_scan_metadata::page_index_byte_ranges() const
-{
-  std::vector<byte_range_info> byte_ranges;
-  byte_ranges.reserve(_sources.size());
-  std::ranges::transform(_sources, std::back_inserter(byte_ranges), [](auto const& source) {
-    return source->page_index_byte_range();
-  });
-  return byte_ranges;
-}
-
-void hybrid_scan_metadata::setup_page_indexes(
-  std::span<std::span<uint8_t const> const> page_index_bytes) const
-{
-  CUDF_FUNC_RANGE();
-  hybrid_scan::detail::setup_page_indexes(_sources, page_index_bytes);
-}
-
 hybrid_scan_metadata hybrid_scan_metadata::slice(std::size_t begin, std::size_t end) const
 {
   CUDF_EXPECTS(begin <= end and end <= _sources.size(), "Invalid source range", std::out_of_range);

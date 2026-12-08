@@ -210,40 +210,6 @@ cdef class HybridScanMetadata:
         """Get the number of sources (files)."""
         return self.c_obj.get()[0].num_sources()
 
-    def page_index_byte_ranges(self) -> list[ByteRangeInfo]:
-        """Get the byte range of the page index of all sources.
-
-        Returns
-        -------
-        list[ByteRangeInfo]
-            Byte range of the page index per source. The range is empty if the
-            page index is already set up.
-        """
-        cdef vector[byte_range_info] ranges
-        with nogil:
-            ranges = move(self.c_obj.get()[0].page_index_byte_ranges())
-        return [ByteRangeInfo(r.offset(), r.size()) for r in ranges]
-
-    def setup_page_indexes(self, object page_index_bytes: Sequence[Buffer]) -> None:
-        """Set up the page index of all sources in place.
-
-        See :class:`HybridScanMetadata` for thread safety.
-
-        Parameters
-        ----------
-        page_index_bytes : Sequence[Buffer]
-            Page index bytes, one per source. Sources with empty page index
-            bytes are skipped.
-        """
-        page_index_bytes = list(page_index_bytes)
-        cdef vector[std_span_const_uint8_t] spans = _byte_spans(page_index_bytes)
-        with nogil:
-            self.c_obj.get()[0].setup_page_indexes(
-                std_span[const_std_span_const_uint8_t](
-                    <const_std_span_const_uint8_t*>spans.data(), spans.size()
-                )
-            )
-
     def slice(self, size_t begin, size_t end) -> HybridScanMetadata:
         """Get the metadata of sources in the range ``[begin, end)``.
 

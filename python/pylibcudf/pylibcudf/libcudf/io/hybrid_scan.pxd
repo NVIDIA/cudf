@@ -54,13 +54,6 @@ cdef extern from "cudf/io/experimental/hybrid_scan.hpp" \
 
         size_t num_sources() except +libcudf_exception_handler
 
-        vector[byte_range_info] page_index_byte_ranges() \
-            except +libcudf_exception_handler
-
-        void setup_page_indexes(
-            std_span[const_std_span_const_uint8_t] page_index_bytes
-        ) except +libcudf_exception_handler
-
     cdef cppclass hybrid_scan_reader:
         hybrid_scan_reader(
             host_span[const_uint8_t] footer_bytes,

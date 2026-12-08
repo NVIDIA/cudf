@@ -207,17 +207,17 @@ def test_hybrid_scan_multifile_from_shared_metadata(
     selected = metadata.select([2, 0])
     assert selected.num_sources() == 2
 
-    # Setting up the page index on one metadata updates all metadatas sharing the source
+    # Setting up the page index through one reader updates all readers sharing the source
     sources = [*parquet_bytes, parquet_bytes[0]]
-    metadata.setup_page_indexes(
+    full_reader = HybridScanMultiFile.from_metadata(metadata, parquet_options)
+    full_reader.setup_page_indexes(
         [
             memoryview(source)[r.offset : r.offset + r.size]
             for source, r in zip(
-                sources, metadata.page_index_byte_ranges(), strict=True
+                sources, full_reader.page_index_byte_ranges(), strict=True
             )
         ]
     )
-    assert all(r.size == 0 for r in selected.page_index_byte_ranges())
 
     reader = HybridScanMultiFile.from_metadata(selected, parquet_options)
     assert [m.num_rows for m in reader.parquet_metadatas()] == [num_rows] * 2

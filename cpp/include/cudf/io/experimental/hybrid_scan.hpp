@@ -181,28 +181,6 @@ class hybrid_scan_metadata {
   [[nodiscard]] std::vector<std::shared_ptr<FileMetaData const>> parquet_metadatas() const;
 
   /**
-   * @brief Get byte ranges of the page index for all sources
-   *
-   * @throws std::overflow_error if the page index byte ranges in any metadata overflow int64_t
-   *
-   * @return Byte range of the page index per source. The range is empty if the page index is
-   * already set up.
-   */
-  [[nodiscard]] std::vector<byte_range_info> page_index_byte_ranges() const;
-
-  /**
-   * @brief Set up the page index of all sources in place
-   *
-   * Sources with empty page index bytes are skipped. See the class note for thread safety.
-   *
-   * @throws std::invalid_argument if the number of byte spans differs from `num_sources()` or any
-   * page index buffer is invalid
-   *
-   * @param page_index_bytes Span of page index byte spans, one per source
-   */
-  void setup_page_indexes(std::span<std::span<uint8_t const> const> page_index_bytes) const;
-
-  /**
    * @brief Get the metadata of sources in the range [begin, end)
    *
    * @throws std::out_of_range if `begin > end` or `end > num_sources()`

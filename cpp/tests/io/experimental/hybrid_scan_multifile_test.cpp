@@ -818,18 +818,19 @@ TEST_F(HybridScanMultifileTest, SharedMultifileMetadata)
     std::ignore = hybrid_scan_multifile(
       metadata, cudf::io::parquet_reader_options::builder().use_arrow_schema(false).build()));
 
-  // Page indexes can be set up on the metadata itself, per source
+  // Setting up the page index through one reader updates the metadata shared by other readers
   auto const fresh_metadata =
     cudf::io::parquet::experimental::hybrid_scan_metadata{inputs.footer_byte_spans};
+  auto const fresh_reader       = hybrid_scan_multifile(fresh_metadata, options);
   auto const page_index_buffers = cudf::io::parquet::fetch_page_indexes_to_host(
-    inputs.datasource_refs, fresh_metadata.page_index_byte_ranges());
+    inputs.datasource_refs, fresh_reader.page_index_byte_ranges());
   auto const& first_page_index = *page_index_buffers.front();
   auto const page_index_spans =
     std::vector<std::span<uint8_t const>>{{first_page_index.data(), first_page_index.size()}, {}};
-  fresh_metadata.setup_page_indexes(page_index_spans);
-  auto const fresh_ranges = fresh_metadata.page_index_byte_ranges();
-  EXPECT_TRUE(fresh_ranges.front().is_empty());
-  EXPECT_FALSE(fresh_ranges.back().is_empty());
+  fresh_reader.setup_page_indexes(page_index_spans);
+  auto const other_ranges = hybrid_scan_multifile(fresh_metadata, options).page_index_byte_ranges();
+  EXPECT_TRUE(other_ranges.front().is_empty());
+  EXPECT_FALSE(other_ranges.back().is_empty());
 
   EXPECT_THROW(std::ignore = metadata.parquet_metadata(num_sources), std::out_of_range);
   EXPECT_THROW(std::ignore = metadata.slice(1, num_sources + 1), std::out_of_range);

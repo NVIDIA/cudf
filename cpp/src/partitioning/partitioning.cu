@@ -505,11 +505,12 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_s
       }
     }
 
-    // Columns without nulls do not need their null masks gathered
+    // The null masks of all nullable columns are gathered below if any column has nulls
     for (size_type i = 0; i < fixed_width_input.num_columns(); ++i) {
-      auto const& col = fixed_width_input.column(i);
-      auto const mask_state =
-        col.nullable() and not col.has_nulls() ? mask_state::ALL_VALID : mask_state::UNALLOCATED;
+      auto const& col       = fixed_width_input.column(i);
+      auto const mask_state = col.nullable() and not fixed_width_has_nulls
+                                ? mask_state::ALL_VALID
+                                : mask_state::UNALLOCATED;
       auto output           = make_fixed_width_column(col.type(), num_rows, mask_state, stream, mr);
       auto const size       = size_of(col.type());
       fixed_width_copies[i] = {

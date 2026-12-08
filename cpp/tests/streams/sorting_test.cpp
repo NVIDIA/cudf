@@ -139,6 +139,10 @@ TEST_F(SortingTest, TopK)
                                                                  {1, 0, 1, 1, 0}};
   cudf::top_k(nullable, 2, cudf::order::ASCENDING, stream);
   cudf::top_k_order(nullable, 4, cudf::order::ASCENDING, stream);
+  cudf::top_k(nullable, 2, cudf::order::ASCENDING, cudf::null_order::BEFORE, stream);
+  cudf::top_k_order(nullable, 4, cudf::order::ASCENDING, cudf::null_order::BEFORE, stream);
+  cudf::top_k(nullable, 2, cudf::order::DESCENDING, cudf::null_order::BEFORE, stream);
+  cudf::top_k_order(nullable, 4, cudf::order::DESCENDING, cudf::null_order::AFTER, stream);
   cudf::test::fixed_width_column_wrapper<double> const floating_point{1.0, -0.0, 3.0, 0.0, 2.0};
   cudf::top_k(floating_point, 2, cudf::order::ASCENDING, stream);
   cudf::test::fixed_width_column_wrapper<int32_t> const offsets{0, 5};

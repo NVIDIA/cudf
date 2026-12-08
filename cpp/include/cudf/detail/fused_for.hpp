@@ -105,9 +105,6 @@ struct fused_for_options {
  * narrowing to eligible top-level integral, fixed-point, timestamp, and
  * duration columns.
  *
- * This is intentionally a separate API from `contiguous_split`. The ordinary
- * path remains byte-for-byte unchanged when this function is not called.
- *
  * The transform is fused into the copy that materializes each packed
  * partition. The offsets of top-level strings columns are narrowed the same
  * way, or stored as one step when the rows of a tile have one width. The

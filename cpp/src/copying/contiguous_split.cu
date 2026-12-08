@@ -443,10 +443,7 @@ static_assert(packing_word_bits == sizeof(std::uint32_t) * bits_per_byte);
 static_assert(sizeof(detail::fused_for_segment) == segment_descriptor_bytes);
 
 /**
- * @brief Storage representation used to dispatch one eligible numeric source buffer.
- *
- * Chrono and fixed-point types are normalized to the integral representation
- * with which cuDF stores their values. Unsupported source buffers use `raw`.
+ * @brief Integral type as which a source buffer is encoded, or `raw` if it is not.
  */
 enum class storage_type : std::uint8_t {
   raw,
@@ -467,8 +464,6 @@ constexpr std::uint64_t partition_start_flag = std::uint64_t{1} << 63;
 
 /**
  * @brief Sum of aligned segment bytes that restarts at each partition's first tile.
- *
- * A sum never reaches `partition_start_flag`, because a wire buffer is far smaller than 2^63 bytes.
  */
 struct partition_sum {
   __device__ std::uint64_t operator()(std::uint64_t lhs, std::uint64_t rhs) const
@@ -477,9 +472,7 @@ struct partition_sum {
   }
 };
 
-/**
- * @brief Device state with which the tiles place their segments in the wire buffers.
- */
+/// Device state with which the tiles place their segments in the wire buffers.
 struct segment_placement {
   segment_placement_state state;       ///< Scan state, indexed by tile (block) index
   std::uint64_t const* segment_bases;  ///< Wire offset of each partition's first segment
@@ -487,16 +480,11 @@ struct segment_placement {
 };
 
 /**
- * @brief Places this block's segment after the segments of the earlier tiles of its partition.
+ * @brief Returns the wire offset of this block's segment of `bytes` bytes, placed after the
+ * segments of the earlier tiles of its partition.
  *
- * Segment offsets follow tile order, not the order in which blocks run, so packing the same input
- * twice writes the same wire bytes. Every thread of the block must call this.
- *
- * @param placement Scan state and per-partition offsets
- * @param partition Partition the tile belongs to
- * @param starts_partition Whether the tile is its partition's first
- * @param bytes Bytes the segment holds before alignment
- * @return Byte offset of the segment in the partition's wire buffer
+ * Segments follow tile order, not the order in which blocks run, so packing the same input twice
+ * writes the same wire bytes. Every thread of the block must call this.
  */
 __device__ std::size_t place_segment(segment_placement const& placement,
                                      int partition,
@@ -575,14 +563,9 @@ __device__ cuda::std::pair<T, T> tile_bounds(std::size_t first, std::size_t coun
 }
 
 /**
- * @brief Zeroes the bytes between the end of a segment's values and the end of its aligned
- * wire reservation.
+ * @brief Zeroes the bytes from `written_bytes` to the end of the segment's aligned reservation.
  *
- * The wire buffer is not initialized, so without this the alignment padding would carry whatever
- * the memory held before and two packs of the same input would differ.
- *
- * @param segment First byte of the segment in the wire buffer
- * @param written_bytes Bytes the tile writer stores at `segment`
+ * The wire buffer is not initialized, and the padding must not carry what the memory held before.
  */
 __device__ void zero_segment_padding(std::uint8_t* segment, std::size_t written_bytes)
 {
@@ -603,11 +586,7 @@ __device__ std::uint64_t low_bits_mask(std::size_t width)
 }
 
 /**
- * @brief Reads one offset that may span up to three 32-bit packing words.
- *
- * A bitpacked 64-bit value uses at most 63 bits. When it begins near the end
- * of a packing word, those bits occupy the current word and as many as two
- * following words.
+ * @brief Reads one offset, which spans up to three 32-bit packing words when it has up to 63 bits.
  */
 __device__ __forceinline__ std::uint64_t read_bitpacked_offset(std::uint32_t const* words,
                                                                std::size_t bit_position,
@@ -631,15 +610,9 @@ __device__ __forceinline__ std::uint64_t read_bitpacked_offset(std::uint32_t con
 }
 
 /**
- * @brief Writes unsigned FOR offsets using their exact bit width.
+ * @brief Writes `count` offsets of `width` bits, at most 63, each from `offset_at(i)`.
  *
- * Stores are whole packing words. The aligned segment padding provides room
- * for the final partial word.
- *
- * @param destination First byte of the offsets
- * @param count Number of offsets
- * @param width Bits of each offset, at most 63
- * @param offset_at Returns offset `i`, whose bits above `width` are ignored
+ * Stores are whole packing words. The aligned segment padding provides room for the last one.
  */
 template <typename OffsetAt>
 __device__ void write_bitpacked_offsets(std::uint8_t* destination,
@@ -677,13 +650,10 @@ __device__ void write_bitpacked_offsets(std::uint8_t* destination,
 }
 
 /**
- * @brief Stores a tile of values that grow by one constant step as its first value and the step.
+ * @brief Stores a tile of values that grow by one constant step, such as the offsets of rows of one
+ * width, as its first value and the step, and returns whether it did.
  *
- * The offsets of a strings column whose rows have one width grow by that width. Every thread of
- * the block must call this.
- *
- * @param values The tile's values, in shared memory
- * @return Whether the tile was stored. If not, nothing was written or placed.
+ * Every thread of the block must call this.
  */
 template <typename T, int block_size>
 __device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
@@ -886,18 +856,15 @@ CUDF_HOST_DEVICE constexpr std::size_t lane_stream_bytes(std::size_t rows, std::
 }
 
 /**
- * @brief Returns the lanes per row of a tile of strings characters, or zero when the tile is not
+ * @brief Returns the lanes per row of a tile of strings characters, or zero if the tile is not
  * encoded as lanes.
  *
- * The tile is encoded as lanes when every row it covers has one width of a power of two 64-bit
- * lanes, at most `max_lanes` of them. The width is taken from the partition's first row and
- * then checked against every offset of the tile's rows: those offsets must start at the tile's
- * first byte and grow by exactly the width. The other rows of the column do not matter. Every
- * thread of the block must call this.
+ * Every row of the tile must have the width of the partition's first row, a power of two of at
+ * most `max_lanes` 64-bit lanes: the offsets of the tile's rows must start at its first byte and
+ * grow by that width. Every thread of the block must call this.
  *
- * @param tile The tile of characters
  * @param offsets_buffer The partition's buffer of the same column's offsets
- * @param offsets The column's offsets, 32- or 64-bit as `offsets_buffer.element_size` says
+ * @param offsets The column's source offsets
  */
 __device__ int lanes_of_tile(dst_buf_info const& tile,
                              dst_buf_info const& offsets_buffer,
@@ -943,16 +910,11 @@ __device__ int lanes_of_tile(dst_buf_info const& tile,
 }
 
 /**
- * @brief Encodes one tile of fixed-width rows as 64-bit lanes when that makes it smaller.
+ * @brief Encodes a tile of rows of `lanes` 64-bit lanes as a lanes segment if that makes it
+ * smaller, and returns whether it did.
  *
- * Each lane has its own frame of reference: the smallest of its values read as signed integers,
- * and the bit width of its offsets from it. A lane whose offsets need 64 bits is stored raw. Every
- * thread of the block must call this.
- *
- * @param source The source characters buffer
- * @param tile The tile, whose bytes are `rows` rows of `lanes` lanes
- * @param lanes Lanes per row, from `lanes_of_tile`
- * @return Whether the tile was stored. If not, nothing was written or placed.
+ * Each lane's reference is the smallest of its values read as signed integers. A lane whose offsets
+ * need 64 bits is stored raw. Every thread of the block must call this.
  */
 __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
                                   segment_placement const& placement,
@@ -3444,10 +3406,7 @@ namespace fused_for {
 using ::cudf::fused_for_impl::storage_type;
 
 /**
- * @brief Maps a supported cuDF logical type to its integral storage representation.
- *
- * Unsupported and nested source buffers intentionally map to `raw`; they are
- * copied by the ordinary contiguous-split copy primitive.
+ * @brief Returns the integral type as which a buffer of type `id` is encoded, or `raw`.
  */
 storage_type storage_for(type_id id)
 {
@@ -3536,18 +3495,11 @@ CUDF_HOST_DEVICE cuda::std::pair<std::size_t, std::size_t> tiles_of(dst_buf_info
 
 /**
  * @brief Returns the destination buffers of `input` split at `splits`, in partition and source
- * buffer order and with their offsets in the partitions' packed allocations, and the size of each
- * partition's allocation.
+ * buffer order, and the size of each partition's packed allocation.
  *
  * In a single partition, a buffer that neither holds nor follows offsets copies its own column's
  * rows, which the host knows. Splits, and strings and lists, need offsets from the device, so they
  * are planned by `compute_num_bufs_and_splits`.
- *
- * @param input The table to pack
- * @param splits Row indices at which to split `input`
- * @param sources The source buffers of `input`, as listed by `setup_source_buf_info`
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param temp_mr Memory resource for temporaries
  */
 std::pair<std::vector<dst_buf_info>, std::vector<std::size_t>> plan_buffers(
   table_view const& input,
@@ -3579,14 +3531,7 @@ std::pair<std::vector<dst_buf_info>, std::vector<std::size_t>> plan_buffers(
 
 /**
  * @brief Cuts destination buffers into tiles on the device, as `chunk_iteration_state::create` cuts
- * them into copy batches.
- *
- * @param buffers Destination buffers, in device memory
- * @param num_buffers Number of destination buffers
- * @param batch_offsets Index of the first tile of each buffer, and the tile count, in device memory
- * @param num_tiles Number of tiles
- * @param tile_bytes Logical bytes of each tile
- * @param tiles Device output, one copy batch per tile
+ * them into copy batches. `batch_offsets` holds the index of each buffer's first tile.
  */
 void cut_tiles(dst_buf_info const* buffers,
                int num_buffers,
@@ -3625,13 +3570,10 @@ std::size_t segment_placement_state_bytes(size_type num_tiles)
 }
 
 /**
- * @brief The device memory of a fused FOR pack, built on the host and uploaded with one copy.
+ * @brief The device memory of a fused FOR pack, built in pinned host memory and uploaded with one
+ * copy, each section at a multiple of `split_align`.
  *
- * As in main's packed blocks of memory, every section starts at a multiple of `split_align`. The
- * host block is pinned, so the upload and the read back do not stage through pageable memory. Only
- * per-buffer information is uploaded: the tiles are cut on the device, as
- * `chunk_iteration_state::create` cuts copy batches, so the upload does not grow with the tile
- * count.
+ * Only per-buffer information is uploaded, so the upload does not grow with the tile count.
  */
 class fused_for_plan {
  public:
@@ -3640,13 +3582,8 @@ class fused_for_plan {
    *
    * @param buffers Destination buffers, in partition and source buffer order
    * @param batch_offsets Index of the first tile of each destination buffer, and the tile count
-   * @param tile_bytes Logical bytes of each tile
-   * @param storages Storage of each source buffer
-   * @param src_bufs Base pointer of each source buffer
-   * @param wire_buffers Wire buffer of each partition
-   * @param segment_bases Bytes reserved for segment descriptors at the start of each wire buffer
-   * @param stream CUDA stream used for the upload and the kernels
-   * @param temp_mr Memory resource for the device copy of the plan
+   * @param segment_bases Bytes reserved for descriptors at the start of each partition's wire
+   * buffer
    */
   fused_for_plan(std::span<dst_buf_info const> buffers,
                  std::span<size_type const> batch_offsets,
@@ -3952,9 +3889,7 @@ packed_columns decode_fused_for(fused_for_packed_columns&& input,
   auto output =
     std::make_unique<rmm::device_buffer>(input.logical_data_size, stream, mr.get_output_mr());
 
-  // The caller guarantees that the wire payload is ready on `stream`. Take
-  // ownership so the wire buffer is released on `stream` after the
-  // asynchronous decode launched below, not whenever the caller drops `input`.
+  // Release the wire buffer on `stream` after the decode, not whenever the caller drops `input`.
   auto const wire_data = std::move(input.wire_data);
   wire_data->set_stream(stream);
 

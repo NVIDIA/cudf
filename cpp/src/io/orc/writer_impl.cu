@@ -2194,7 +2194,8 @@ hostdevice_2dvector<rowgroup_rows> calculate_rowgroup_bounds(orc_table_view cons
 [[nodiscard]] auto compact_legacy_date_inputs(table_view const& input,
                                               orc_table_view const& orc_table,
                                               host_2dspan<rowgroup_rows const> bounds,
-                                              cuda::stream_ref stream)
+                                              cuda::stream_ref stream,
+                                              cudf::memory_resources mr)
 {
   std::vector<bool> compact(input.num_columns(), false);
   size_type root_index = -1;
@@ -2211,9 +2212,9 @@ hostdevice_2dvector<rowgroup_rows> calculate_rowgroup_bounds(orc_table_view cons
   std::vector<column_view> views(input.begin(), input.end());
   for (size_type index = 0; index < input.num_columns(); ++index) {
     if (not compact[index]) { continue; }
-    auto& compacted = owned_columns.emplace_back(std::make_unique<column>(
-      input.column(index), stream, cudf::get_current_device_resource_ref()));
-    views[index]    = compacted->view();
+    auto& compacted = owned_columns.emplace_back(
+      std::make_unique<column>(input.column(index), stream, mr.as_temporary()));
+    views[index] = compacted->view();
   }
   return std::pair{std::move(owned_columns), table_view{views}};
 }
@@ -2226,24 +2227,25 @@ hostdevice_2dvector<rowgroup_rows> calculate_rowgroup_bounds(orc_table_view cons
  */
 void rebase_date_columns(orc_table_view& orc_table,
                          host_2dspan<rowgroup_rows const> bounds,
-                         cuda::stream_ref stream)
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
 {
   for (auto const& col : orc_table.columns) {
     CUDF_EXPECTS(col.orc_kind() != TIMESTAMP,
                  "Legacy ORC calendar does not support TIMESTAMP columns");
   }
   if (orc_table.num_rows() == 0) { return; }
-  kernel_error error_status(stream, cudf::get_current_device_resource_ref());
+  kernel_error error_status(stream, mr.as_temporary());
   for (auto const& col : orc_table.columns) {
     if (col.orc_kind() != DATE) { continue; }
     auto const& view = col.view();
     auto const begin = bounds[0][col.index()].begin;
     auto const end   = bounds[bounds.size().first - 1][col.index()].end;
     if (begin == end) { continue; }
-    auto& data         = orc_table.rebased_dates.emplace_back(view.size(), stream);
+    auto& data = orc_table.rebased_dates.emplace_back(view.size(), stream, mr.get_temporary_mr());
     auto const columns = device_span<orc_column_device_view>{orc_table.d_columns};
     auto const mask    = view.null_mask();
-    thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
                        cuda::counting_iterator<size_type>{0},
                        view.size(),
                        [columns,
@@ -2264,7 +2266,9 @@ void rebase_date_columns(orc_table_view& orc_table,
                          }
                        });
     auto const rebased_view = column_device_view::create(
-      column_view{view.type(), view.size(), data.data(), mask, view.null_count()}, stream);
+      column_view{view.type(), view.size(), data.data(), mask, view.null_count()},
+      stream,
+      mr.as_temporary());
     cudf::detail::device_single_thread(
       [columns, idx = col.index(), rebased = *rebased_view] __device__() {
         static_cast<column_device_view&>(columns[idx]) = rebased;
@@ -2685,7 +2689,7 @@ auto convert_table_to_orc_data(table_view const& input,
   auto rowgroup_bounds = calculate_rowgroup_bounds(orc_table, row_index_stride, stream, mr);
   if (calendar == CalendarKind::JULIAN_GREGORIAN and orc_table.num_rows() != 0) {
     auto [compacted_columns, compacted_input] =
-      compact_legacy_date_inputs(input, orc_table, rowgroup_bounds.host_view(), stream);
+      compact_legacy_date_inputs(input, orc_table, rowgroup_bounds.host_view(), stream, mr);
     if (not compacted_columns.empty()) {
       input_tview     = table_device_view::create(compacted_input, stream, mr.as_temporary());
       orc_table       = make_orc_table_view(compacted_input, *input_tview, table_meta, stream, mr);
@@ -2698,7 +2702,7 @@ auto convert_table_to_orc_data(table_view const& input,
   [[maybe_unused]] auto const pd_masks = init_pushdown_null_masks(orc_table, stream, mr);
 
   if (calendar == CalendarKind::JULIAN_GREGORIAN) {
-    rebase_date_columns(orc_table, rowgroup_bounds.host_view(), stream);
+    rebase_date_columns(orc_table, rowgroup_bounds.host_view(), stream, mr);
   }
 
   [[maybe_unused]] auto const rg_char_counts_data =

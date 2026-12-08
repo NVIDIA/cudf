@@ -223,22 +223,22 @@ def decompose_single_agg(
         raise NotImplementedError(
             "Aggregating a list or Series literal in groupby/rolling"
         )
-    if is_top and _combines_columns_with_multi_element_literal(agg):
-        raise NotImplementedError(
-            "Combining columns with a multi-element list or Series literal in groupby/rolling"
-        )
-    if (
-        is_top
-        and context in {ExecutionContext.ROLLING, ExecutionContext.WINDOW}
-        and _combines_aggregation_with_literal_column(agg)
-    ):
-        raise NotImplementedError(
-            "Combining aggregations with a list or Series literal in rolling or over"
-        )
-    if is_top and _has_literal_column_ternary_branch(agg):
-        raise NotImplementedError(
-            "A list or Series literal as a when/then/otherwise branch in groupby/rolling/over"
-        )
+    if is_top:
+        if _combines_columns_with_multi_element_literal(agg):
+            raise NotImplementedError(
+                "Combining columns with a multi-element list or Series literal in groupby/rolling"
+            )
+        if context in {
+            ExecutionContext.ROLLING,
+            ExecutionContext.WINDOW,
+        } and _combines_aggregation_with_literal_column(agg):
+            raise NotImplementedError(
+                "Combining aggregations with a list or Series literal in rolling or over"
+            )
+        if _has_literal_column_ternary_branch(agg):
+            raise NotImplementedError(
+                "A list or Series literal as a when/then/otherwise branch in groupby/rolling/over"
+            )
     if isinstance(agg, expr.UnaryFunction) and agg.name in {"max_by", "min_by"}:
         if context != ExecutionContext.GROUPBY:
             raise NotImplementedError(

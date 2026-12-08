@@ -1972,7 +1972,8 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 and cudf.get_option("mode.pandas_compatible")
             ):
                 raise MixedTypeError(
-                    "Object strings cannot represent an explicit pd.NA fill"
+                    "cuDF cannot preserve an explicit pd.NA fill in object "
+                    "string columns in mode.pandas_compatible"
                 )
             if is_scalar(fill_value) and (
                 is_na_like(fill_value)

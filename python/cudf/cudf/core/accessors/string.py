@@ -198,7 +198,10 @@ class StringMethods(BaseAccessor):
                 )
             )
         ):
-            raise NotImplementedError("Arrow regex end anchors require pandas")
+            raise NotImplementedError(
+                "cuDF cannot match pandas regex end-anchor semantics for "
+                "Arrow strings in mode.pandas_compatible"
+            )
 
     def _check_pandas_list_result(self) -> None:
         dtype = self._column.dtype
@@ -214,7 +217,8 @@ class StringMethods(BaseAccessor):
             # Preserve object dtype and missing-value sentinels that native
             # conversion cannot represent for these list results.
             raise MixedTypeError(
-                "Pandas string operations return object lists"
+                "cuDF cannot preserve pandas object-list results for this "
+                "string column in mode.pandas_compatible"
             )
 
     def htoi(self) -> Series | Index:
@@ -768,7 +772,8 @@ class StringMethods(BaseAccessor):
         ):
             # Object output can distinguish missing input from an unmatched group.
             raise MixedTypeError(
-                "Object string extraction requires pandas for null results"
+                "cuDF cannot distinguish missing inputs from unmatched groups "
+                "in object string extraction in mode.pandas_compatible"
             )
         if len(data) == 1 and not expand:
             return self._return_or_inplace(
@@ -978,7 +983,8 @@ class StringMethods(BaseAccessor):
             and cudf.get_option("mode.pandas_compatible")
         ):
             raise MixedTypeError(
-                "Object string results cannot preserve explicit pd.NA"
+                "cuDF cannot preserve explicit pd.NA in object string predicate "
+                "results in mode.pandas_compatible"
             )
 
         if is_scalar(pat):
@@ -1244,7 +1250,8 @@ class StringMethods(BaseAccessor):
                     r"\\[0-9]", repl
                 ):
                     raise NotImplementedError(
-                        "Regex replacement backreferences require pandas"
+                        "cuDF cannot match pandas regex replacement backreference "
+                        "semantics in mode.pandas_compatible"
                     )
             result = self._column.replace_re(
                 pat,  # type: ignore[arg-type]
@@ -2620,7 +2627,8 @@ class StringMethods(BaseAccessor):
             ):
                 if result._column.has_nulls():
                     raise MixedTypeError(
-                        "Pandas list indexing can return strings and NaN"
+                        "cuDF cannot preserve mixed string and NaN results from "
+                        "list indexing in mode.pandas_compatible"
                     )
                 return result.astype(object)
             return result
@@ -2854,7 +2862,10 @@ class StringMethods(BaseAccessor):
                 and not len(self._column)
                 and cudf.get_option("mode.pandas_compatible")
             ):
-                result_table = {}
+                raise TypeError(
+                    "cuDF cannot match pandas empty Index split results "
+                    "with expand=True in mode.pandas_compatible"
+                )
             elif self._column.is_all_null:
                 result_table = {0: self._column.copy()}
             else:
@@ -3071,7 +3082,8 @@ class StringMethods(BaseAccessor):
             and cudf.get_option("mode.pandas_compatible")
         ):
             raise NotImplementedError(
-                "Expanded Index right split may return an Index"
+                "cuDF cannot match pandas single-level Index.str.rsplit "
+                "results with expand=True in mode.pandas_compatible"
             )
         return self._return_or_inplace(result_table, expand=expand)
 
@@ -4658,7 +4670,8 @@ class StringMethods(BaseAccessor):
             and cudf.get_option("mode.pandas_compatible")
         ):
             raise MixedTypeError(
-                "Pandas match can return booleans and nulls in object results"
+                "cuDF cannot preserve mixed boolean and missing values in "
+                "object string match results in mode.pandas_compatible"
             )
         pat = self._remove_named_capture_groups(pat)
         result = self._column.matches_re(pat, flags)

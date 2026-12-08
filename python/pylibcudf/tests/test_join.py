@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import gc
 import weakref
 
 import numpy as np
@@ -240,7 +239,6 @@ def test_join_object_keeps_memory_resource_alive(join_class):
     mr_ref = weakref.ref(mr)
     joiner = getattr(plc.join, join_class)(right, mr=mr)
     del mr
-    gc.collect()
     assert mr_ref() is not None
     if join_class == "HashJoin":
         lg, rg = joiner.inner_join(left)
@@ -249,7 +247,6 @@ def test_join_object_keeps_memory_resource_alive(join_class):
     else:
         assert sorted(joiner.semi_join(left).to_pylist()) == [0, 2]
     del joiner
-    gc.collect()
     assert mr_ref() is None
 
 

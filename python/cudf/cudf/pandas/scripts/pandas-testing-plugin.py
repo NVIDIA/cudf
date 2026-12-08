@@ -6,7 +6,7 @@ import importlib
 import json
 import math
 import sys
-import traceback
+import threading
 from collections import defaultdict
 from functools import wraps
 from pathlib import Path
@@ -216,27 +216,18 @@ def relax_exact_index_compare(request):
 # Dictionary to store function call counts
 function_call_counts = defaultdict(lambda: defaultdict(int))  # type: ignore[var-annotated]
 
-# The specific functions to track
-FUNCTION_NAME = {"_slow_function_call", "_fast_function_call"}
-
 
 def find_pytest_file(frame) -> str | None:
-    for frame in traceback.extract_stack():
-        file = frame.filename
-        if "pandas-testing/pandas-tests/tests" in file and file.rsplit("/", 1)[
+    filename = None
+    # The outermost test owns calls that go through helpers in other modules.
+    while frame is not None:
+        path = frame.f_code.co_filename
+        if "pandas-testing/pandas-tests/tests" in path and path.rsplit("/", 1)[
             -1
         ].startswith("test_"):
-            return str(file).rsplit("pandas-tests/", 1)[-1]
-    return None
-
-
-def trace_calls(frame, event, arg):
-    if (
-        event == "call"
-        and (func_name := frame.f_code.co_name) in FUNCTION_NAME
-        and (filename := find_pytest_file(frame)) is not None
-    ):
-        function_call_counts[filename][func_name] += 1
+            filename = path.rsplit("pandas-tests/", 1)[-1]
+        frame = frame.f_back
+    return filename
 
 
 def pytest_sessionstart(session):
@@ -246,13 +237,50 @@ def pytest_sessionstart(session):
     # tests/internals/test_api.py (which imports it) is not collected.
     # https://github.com/pandas-dev/pandas/blob/v3.0.6/pandas/tests/internals/test_api.py#L15
     importlib.import_module("pandas.api.internals")
-    # Set the profile function to trace calls
-    sys.setprofile(trace_calls)
+    config = session.config
+    if config.getoption("numprocesses", default=0) and not hasattr(
+        config, "workerinput"
+    ):
+        return
 
+    from cudf.pandas.fast_slow_proxy import (
+        _fast_function_call,
+        _slow_function_call,
+    )
 
-def pytest_sessionfinish(session, exitstatus):
-    # Remove the profile function
-    sys.setprofile(None)
+    monitoring = sys.monitoring
+    event = monitoring.events.PY_START
+    # Use the unreserved IDs so debuggers, coverage, and profilers can coexist.
+    tool_id = next(
+        (slot for slot in (3, 4) if monitoring.get_tool(slot) is None), None
+    )
+    if tool_id is None:
+        raise pytest.UsageError(
+            "No free sys.monitoring tool ID for pandas dispatch counts"
+        )
+
+    codes = (_fast_function_call.__code__, _slow_function_call.__code__)
+    session_thread = threading.get_ident()
+
+    def count_dispatch(code, instruction_offset):
+        # Match sys.setprofile's per-thread scope.
+        if threading.get_ident() == session_thread:
+            filename = find_pytest_file(sys._getframe(1))
+            if filename is not None:
+                function_call_counts[filename][code.co_name] += 1
+
+    def stop_counting():
+        for code in codes:
+            monitoring.set_local_events(tool_id, code, 0)
+        monitoring.register_callback(tool_id, event, None)
+        monitoring.free_tool_id(tool_id)
+
+    monitoring.use_tool_id(tool_id, "pandas dispatch counts")
+    config.add_cleanup(stop_counting)
+    # Local events avoid tracing unrelated calls and survive sys.setprofile resets.
+    monitoring.register_callback(tool_id, event, count_dispatch)
+    for code in codes:
+        monitoring.set_local_events(tool_id, code, event)
 
 
 @pytest.hookimpl(trylast=True)

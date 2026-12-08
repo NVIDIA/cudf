@@ -106,32 +106,19 @@ std::unique_ptr<cudf::column> make_low_cardinality_lists_of_strings()
                                  cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
-void write_parquet(cudf::table_view const& input, std::string const& filepath)
-{
-  // Produce row groups consisting of `row_group_size` rows, with a single (non-chunked) write. Row
-  // groups are built from whole page fragments, so `max_page_fragment_size` must also be lowered to
-  // `row_group_size`
-  // -- otherwise the default 5000-row fragment would force row groups to snap to multiples of 5000
-  // instead of the requested size.
-  auto const options =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, input)
-      .dictionary_policy(cudf::io::dictionary_policy::ALWAYS)
-      .compression(cudf::io::compression_type::NONE)
-      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
-      .row_group_size_rows(row_group_size)
-      .max_page_fragment_size(row_group_size)
-      .build();
-  cudf::io::write_parquet(options);
-}
-
 void write_parquet(cudf::table_view const& input,
-                   std::vector<std::string> const& column_names,
-                   std::string const& filepath)
+                   std::string const& filepath,
+                   std::vector<std::string> const& column_names = {})
 {
   auto metadata = cudf::io::table_input_metadata{input};
   for (std::size_t i = 0; i < column_names.size(); ++i) {
     metadata.column_metadata[i].set_name(column_names[i]);
   }
+  // Produce row groups consisting of `row_group_size` rows, with a single (non-chunked) write. Row
+  // groups are built from whole page fragments, so `max_page_fragment_size` must also be lowered to
+  // `row_group_size`
+  // -- otherwise the default 5000-row fragment would force row groups to snap to multiples of 5000
+  // instead of the requested size.
   auto const options =
     cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, input)
       .metadata(std::move(metadata))
@@ -720,7 +707,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsSelectsSubset)
 
   auto const input_tbl = cudf::table_view{{key_col, col_a, col_b}};
   auto const filepath  = temp_env->get_temp_filepath("Dictionary32ColumnsSelectsSubset.parquet");
-  write_parquet(input_tbl, {"key", "a", "b"}, filepath);
+  write_parquet(input_tbl, filepath, {"key", "a", "b"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
                            .dictionary32_columns({"b"})
@@ -749,7 +736,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsIgnoresUnmatchedNames)
   auto const input_tbl = cudf::table_view{{key_col, list_col->view(), str_col}};
   auto const filepath =
     temp_env->get_temp_filepath("Dictionary32ColumnsIgnoresUnmatchedNames.parquet");
-  write_parquet(input_tbl, {"key", "list", "str"}, filepath);
+  write_parquet(input_tbl, filepath, {"key", "list", "str"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
                            .dictionary32_columns({"missing", "key", "list", "list.element"})
@@ -770,7 +757,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsMissingNamesThrowWithoutIgnoreM
 
   auto const input_tbl = cudf::table_view{{key_col, list_col->view(), str_col}};
   auto const filepath = temp_env->get_temp_filepath("Dictionary32ColumnsMissingNamesThrow.parquet");
-  write_parquet(input_tbl, {"key", "list", "str"}, filepath);
+  write_parquet(input_tbl, filepath, {"key", "list", "str"});
 
   for (auto const& missing_name : {"missing", "list.element"}) {
     auto const read_opts =
@@ -800,7 +787,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsCaseSensitivity)
 
   auto const input_tbl = cudf::table_view{{str_col}};
   auto const filepath  = temp_env->get_temp_filepath("Dictionary32ColumnsCaseSensitivity.parquet");
-  write_parquet(input_tbl, {"Fruit"}, filepath);
+  write_parquet(input_tbl, filepath, {"Fruit"});
 
   auto const case_sensitive_opts =
     cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
@@ -830,7 +817,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsWithFilterAndIndexColumns)
   auto const input_tbl = cudf::table_view{{key_col, col_a, col_b}};
   auto const filepath =
     temp_env->get_temp_filepath("Dictionary32ColumnsWithFilterAndIndexColumns.parquet");
-  write_parquet(input_tbl, {"key", "a", "b"}, filepath);
+  write_parquet(input_tbl, filepath, {"key", "a", "b"});
 
   auto literal_value = cudf::numeric_scalar<int32_t>(num_rows / 2);
   auto literal       = cudf::ast::literal(literal_value);
@@ -866,7 +853,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsChunkedRead)
 
   auto const input_tbl = cudf::table_view{{col_a, col_b}};
   auto const filepath  = temp_env->get_temp_filepath("Dictionary32ColumnsChunkedRead.parquet");
-  write_parquet(input_tbl, {"a", "b"}, filepath);
+  write_parquet(input_tbl, filepath, {"a", "b"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
                            .dictionary32_columns({"a"})

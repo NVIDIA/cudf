@@ -49,7 +49,9 @@ void aggregate_state::aggregate_values(table_view const& data,
   record_aggregate_completion(stream);
 }
 
-void streaming_groupby::impl::do_aggregate(table_view const& data, cuda::stream_ref stream)
+void streaming_groupby::impl::do_aggregate(table_view const& data,
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
 {
   ensure_not_invalidated();
 
@@ -71,17 +73,16 @@ void streaming_groupby::impl::do_aggregate(table_view const& data, cuda::stream_
   ensure_not_invalidated();
   bool insertion_started = false;
   try {
-    if (!_initialized) { initialize(data, stream); }
+    if (!_initialized) { initialize(data, stream, mr); }
     update_partial_budget(batch_size);
     auto const batch_keys = data.select(_key_indices);
     update_nullable_state(batch_keys);
     if (!_key_set) { create_key_set(stream); }
     _insert_done.wait(stream);
     insertion_started    = true;
-    auto const group_ids = probe_and_insert(batch_keys, stream);
+    auto const group_ids = probe_and_insert(batch_keys, stream, mr);
     _insert_done.record(stream);
-    aggregate_values(
-      data, {group_ids.data(), group_ids.size()}, stream, cudf::get_current_device_resource_ref());
+    aggregate_values(data, {group_ids.data(), group_ids.size()}, stream, mr);
   } catch (...) {
     if (insertion_started) { _invalidated = true; }
     // Do not let partially enqueued writes escape tracking before a subsequent resize/read.

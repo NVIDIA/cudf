@@ -1,10 +1,11 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Testing utilities for cudf_streaming."""
 
 from __future__ import annotations
 
+from contextlib import contextmanager
 from typing import TYPE_CHECKING
 
 import pylibcudf
@@ -12,7 +13,47 @@ import pylibcudf
 from rmm.pylibrmm.stream import DEFAULT_STREAM
 
 if TYPE_CHECKING:
+    from collections.abc import Iterator
+
+    from rapidsmpf.memory.buffer_resource import (
+        BufferResource,
+        ReservationEvent,
+    )
     from rmm.pylibrmm.stream import Stream
+
+
+@contextmanager
+def record_reservation_events(
+    br: BufferResource,
+) -> Iterator[list[ReservationEvent]]:
+    """
+    Record the reservation events of a buffer resource while in the context.
+
+    Works with rapidsmpf versions before and after the reservation-event
+    recording methods were renamed to ``*_memory_event_recording``.
+
+    Parameters
+    ----------
+    br
+        The buffer resource to record.
+
+    Yields
+    ------
+    A list that is filled with the recorded reservation events on exit.
+    """
+    events: list[ReservationEvent] = []
+    if hasattr(br, "start_memory_event_recording"):
+        br.start_memory_event_recording()
+        try:
+            yield events
+        finally:
+            events.extend(br.stop_memory_event_recording().reservation_events)
+    else:
+        br.start_reservation_event_recording()
+        try:
+            yield events
+        finally:
+            events.extend(br.stop_reservation_event_recording().events)
 
 
 def assert_eq(

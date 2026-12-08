@@ -48,7 +48,7 @@ from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
 from cudf_polars.streaming.statistics import collect_statistics
 from cudf_polars.streaming.utils import _concat
-from cudf_polars.utils.config import get_total_device_memory
+from cudf_polars.utils.config import RankLocalCPUComputeMode, get_total_device_memory
 
 if TYPE_CHECKING:
     from collections.abc import Callable, MutableMapping
@@ -311,15 +311,14 @@ class StreamingEngine(pl.GPUEngine):
     singleton, this overrides mutable prior ``kvikio.defaults.set(...)`` calls
     made in the process. The ``MULTI_POLL`` reactor settings are process-lifetime
     values: after the first remote I/O, subsequent engines must use the same
-    values. When the backend is ``EASY_THREADPOOL``, engine creation
-    also configures kvikio's thread pool (default 256 threads), which blocks
-    any concurrent kvikio IO in the process until in-flight IO completes. Use
-    the ``kvikio_nthreads`` executor option or the ``KVIKIO_NTHREADS``
-    environment variable to control the thread count. Under ``MULTI_POLL``,
-    cudf-polars does not resolve a thread-pool size at all (kvikio itself may
-    still honor ``KVIKIO_NTHREADS`` via its own deferred default); remote I/O
-    concurrency is instead controlled by the ``kvikio_reactor_count`` and
-    ``kvikio_request_ceiling`` executor options.
+    values. Engine creation also configures kvikio's thread pool (default 16
+    threads under ``MULTI_POLL``, where it serves only local file I/O, and 256
+    under ``EASY_THREADPOOL``), which blocks any concurrent kvikio IO in the
+    process until in-flight IO completes. Use the ``kvikio_nthreads`` executor
+    option or the ``KVIKIO_NTHREADS`` environment variable to control the
+    thread count. Under ``MULTI_POLL``, remote I/O concurrency is instead
+    controlled by the ``kvikio_reactor_count`` and ``kvikio_request_ceiling``
+    executor options.
 
     Parameters
     ----------
@@ -707,9 +706,17 @@ def execute_ir_on_rank(
     except (MemoryError, BaseExceptionGroup) as e:
         if (mem_error := _find_memory_error(e)) is not None:
             target_partition_size = config_options.executor.target_partition_size
+            cpu_hint = (
+                ' Setting `rank_local_cpu_compute="on_oom"` may help if the error '
+                "comes from an operation that supports evaluation on the CPU."
+                if config_options.executor.rank_local_cpu_compute
+                == RankLocalCPUComputeMode.NEVER
+                else ""
+            )
             hint = (
                 f"Try lowering `target_partition_size` (current {target_partition_size}) "
                 f"and/or RAPIDSMPF_SPILL_DEVICE_LIMIT (default '80%') to reduce peak memory."
+                f"{cpu_hint}"
                 f"\nSee https://docs.nvidia.com/cudf/latest/cudf_polars/memory_errors/ "
                 f"for troubleshooting guidance."
                 f"\nOriginal error:\n{mem_error}"
@@ -883,7 +890,6 @@ def evaluate_on_rank(
     ir: IR,
     config_options: ConfigOptions[StreamingExecutor],
     *,
-    collect_metadata: bool = False,
     quent_query_worker_state: QuentQueryWorkerState | None = None,
     query_id: uuid.UUID,
 ) -> tuple[DataFrame, list[ChannelMetadata]]:
@@ -910,8 +916,6 @@ def evaluate_on_rank(
         Root of the **pre-lowered** IR graph.
     config_options
         Executor configuration forwarded from the client.
-    collect_metadata
-        Whether to collect channel metadata during execution.
     quent_query_worker_state
         The Quent query-worker state for this rank, or ``None`` when tracing is
         disabled.
@@ -1004,6 +1008,7 @@ def _evaluate_on_rank(
         get_cuda_stream=ctx.br().stream_pool.get_stream,
         query_id=query_id,
         rank_local_cpu_compute=config_options.executor.rank_local_cpu_compute,
+        statistics=ctx.statistics(),
     )
 
     prefetch_file_metadata = config_options.parquet_options.prefetch_file_metadata
@@ -1016,7 +1021,7 @@ def _evaluate_on_rank(
         )
         attach_cached_parquet_metadata(ir, cached_parquet_info_map)
 
-    with ReserveOpIDs(ir, config_options) as collective_id_map:
+    with ReserveOpIDs(ir) as collective_id_map:
         return execute_ir_on_rank(
             ctx,
             comm,

@@ -619,15 +619,10 @@ streaming_groupby::impl::do_finalize_and_release(cuda::stream_ref stream, cudf::
 }
 
 cuda::device_buffer<size_type> streaming_groupby::impl::probe_and_insert(
-  table_view const& batch_keys,
-  bool use_partials,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
+  table_view const& batch_keys, cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  if (_has_nested_keys) {
-    return probe_and_insert_impl<true>(batch_keys, use_partials, stream, mr);
-  }
-  return probe_and_insert_impl<false>(batch_keys, use_partials, stream, mr);
+  if (_has_nested_keys) { return probe_and_insert_impl<true>(batch_keys, stream, mr); }
+  return probe_and_insert_impl<false>(batch_keys, stream, mr);
 }
 
 // Constructor, destructor, and move ops require full impl definition.

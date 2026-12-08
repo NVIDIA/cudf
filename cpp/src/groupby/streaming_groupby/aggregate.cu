@@ -54,14 +54,16 @@ void streaming_groupby::impl::do_aggregate(table_view const& data,
     update_nullable_state(batch_keys);
     if (!_key_set) { create_key_set(stream); }
     _insert_done.wait(stream);
-    insertion_started  = true;
-    auto const targets = probe_and_insert(batch_keys, true, stream, mr);
+    insertion_started    = true;
+    auto const group_ids = probe_and_insert(batch_keys, stream, mr);
     _insert_done.record(stream);
     _results_read_done.wait(stream);
 
     compute_warp_aggregates(data.select(_value_col_indices),
                             _agg_kinds,
-                            {targets.data(), targets.size()},
+                            {group_ids.data(), group_ids.size()},
+                            _aggregate_capacity,
+                            _partials_per_group,
                             _agg_results->mutable_view(),
                             stream,
                             mr);

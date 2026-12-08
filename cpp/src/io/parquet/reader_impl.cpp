@@ -26,7 +26,9 @@
 #include <cudf/stream_compaction.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -994,6 +996,13 @@ std::unordered_set<std::size_t> reader_impl::resolve_output_dict_column_indices(
       return are_column_paths_equal(buffer.name, name, _options.case_sensitive_names);
     });
     if (match != output_buffers.end()) {
+      CUDF_EXPECTS(match->type.id() == type_id::STRING,
+                   std::format("Cannot output column '{}' as DICTIONARY32 because it is a {} "
+                               "column. Only flat STRING columns can be output as DICTIONARY32; "
+                               "remove it from the DICTIONARY32 columns.",
+                               name,
+                               cudf::type_to_name(match->type)),
+                   cudf::data_type_error);
       indices.insert(static_cast<std::size_t>(std::distance(output_buffers.begin(), match)));
       continue;
     }

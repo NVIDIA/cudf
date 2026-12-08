@@ -390,10 +390,11 @@ cdef class ParquetReaderOptions:
         Sets names of top-level string columns to read as DICTIONARY32 columns.
 
         An empty list reads all flat string columns as DICTIONARY32 columns.
-        Names that match a non-string or nested column are ignored. Names
-        that do not match a column selected for output, including a column
-        used only by the filter, are ignored unless ``ignore_missing_columns``
-        is set to ``False``, in which case reading raises a ``ValueError``.
+        Reading raises a ``TypeError`` if a name matches a selected column
+        that is not a flat string column. Names that do not match a column
+        selected for output, including a column used only by the filter, are
+        ignored unless ``ignore_missing_columns`` is set to ``False``, in
+        which case reading raises a ``ValueError``.
 
         Parameters
         ----------
@@ -672,10 +673,11 @@ cdef class ParquetReaderOptionsBuilder:
         Sets names of top-level string columns to read as DICTIONARY32 columns.
 
         An empty list reads all flat string columns as DICTIONARY32 columns.
-        Names that match a non-string or nested column are ignored. Names
-        that do not match a column selected for output, including a column
-        used only by the filter, are ignored unless ``ignore_missing_columns``
-        is set to ``False``, in which case reading raises a ``ValueError``.
+        Reading raises a ``TypeError`` if a name matches a selected column
+        that is not a flat string column. Names that do not match a column
+        selected for output, including a column used only by the filter, are
+        ignored unless ``ignore_missing_columns`` is set to ``False``, in
+        which case reading raises a ``ValueError``.
 
         Parameters
         ----------

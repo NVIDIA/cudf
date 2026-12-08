@@ -731,26 +731,43 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsSelectsSubset)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_b, decoded_b->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsIgnoresUnmatchedNames)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsIgnoresMissingNames)
 {
-  auto key_col  = make_int_key_column();
   auto list_col = make_low_cardinality_lists_of_strings();
   auto str_col  = make_low_cardinality_strings();
 
-  auto const input_tbl = cudf::table_view{{key_col, list_col->view(), str_col}};
+  auto const input_tbl = cudf::table_view{{list_col->view(), str_col}};
   auto const filepath =
-    temp_env->get_temp_filepath("Dict32EncodedColumnsIgnoresUnmatchedNames.parquet");
-  write_parquet(input_tbl, filepath, {"key", "list", "str"});
+    temp_env->get_temp_filepath("Dict32EncodedColumnsIgnoresMissingNames.parquet");
+  write_parquet(input_tbl, filepath, {"list", "str"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dict32_encoded_columns({"missing", "key", "list", "list.element"})
+                           .dict32_encoded_columns({"missing", "list.element"})
                            .build();
   auto const read_table = cudf::io::read_parquet(read_opts).tbl;
-  ASSERT_EQ(read_table->num_columns(), 3);
+  ASSERT_EQ(read_table->num_columns(), 2);
 
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(key_col, read_table->view().column(0));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(list_col->view(), read_table->view().column(1));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, read_table->view().column(2));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(list_col->view(), read_table->view().column(0));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, read_table->view().column(1));
+}
+
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsNonStringNamesThrow)
+{
+  auto key_col  = make_int_key_column();
+  auto list_col = make_low_cardinality_lists_of_strings();
+
+  auto const input_tbl = cudf::table_view{{key_col, list_col->view()}};
+  auto const filepath =
+    temp_env->get_temp_filepath("Dict32EncodedColumnsNonStringNamesThrow.parquet");
+  write_parquet(input_tbl, filepath, {"key", "list"});
+
+  for (auto const& non_string_name : {"key", "list"}) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .dict32_encoded_columns({non_string_name})
+        .build();
+    EXPECT_THROW(std::ignore = cudf::io::read_parquet(read_opts), cudf::data_type_error);
+  }
 }
 
 TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsMissingNamesThrowWithoutIgnoreMissingColumns)

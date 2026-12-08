@@ -693,9 +693,9 @@ class parquet_reader_options {
    *
    * An empty `col_names` outputs all flat STRING columns as DICTIONARY32 encoded columns.
    *
-   * Only flat STRING columns are affected. Names that match a non-string or nested column are
-   * ignored. Names that do not match a column selected for output, including a column used only by
-   * the filter, are ignored silently. This behavior can be changed by setting
+   * Reading throws `cudf::data_type_error` if a name matches a selected column that is not a flat
+   * STRING column. Names that do not match a column selected for output, including a column used
+   * only by the filter, are ignored silently. This behavior can be changed by setting
    * `enable_ignore_missing_columns` to false. Names are matched according to
    * `is_enabled_case_sensitive_names()`.
    *

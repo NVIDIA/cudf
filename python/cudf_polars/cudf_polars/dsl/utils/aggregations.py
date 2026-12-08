@@ -98,11 +98,16 @@ def _pointwise_traversal(value: expr.Expr) -> Generator[expr.Expr, None, None]:
 
 
 def _combines_aggregation_with_literal_column(value: expr.Expr) -> bool:
-    nodes = tuple(_pointwise_traversal(value))
-    return any(not node.is_pointwise for node in nodes) and any(
-        isinstance(node, expr.LiteralColumn) and not _is_list_elements_literal(node)
-        for node in nodes
-    )
+    saw_aggregation = False
+    saw_literal_column = False
+    for node in _pointwise_traversal(value):
+        saw_aggregation = saw_aggregation or not node.is_pointwise
+        saw_literal_column = saw_literal_column or (
+            isinstance(node, expr.LiteralColumn) and not _is_list_elements_literal(node)
+        )
+        if saw_aggregation and saw_literal_column:
+            return True
+    return False
 
 
 def _combines_columns_with_multi_element_literal(value: expr.Expr) -> bool:

@@ -5,7 +5,10 @@ description: Refresh or validate cuDF's pandas test shard timing snapshot during
 
 # Refresh pandas shard timings
 
-The snapshot at `ci/cudf_pandas_scripts/pandas-tests/shard-file-timings.json` balances PR test shards by measured file duration. Nightly CI uses node-ID sharding and provides the comparison layout.
+A shard layout defines how pandas tests are assigned to CI jobs.
+
+- **Node-ID sharding (nightly CI)** collects the full suite on every shard, then assigns each test to a shard by hashing its pytest node ID.
+- **Hybrid sharding (PR CI)** assigns most files whole to one shard, balancing them with the measured runtimes in `ci/cudf_pandas_scripts/pandas-tests/shard-file-timings.json`. Other shards skip collecting those files. Six heavy files are collected on every shard and split by node ID.
 
 Use a fresh working directory outside the checkout and set `repo` to the absolute checkout path. Activate a CI-like environment with the target pandas version and the pandas test dependencies. Verify that `python -c "import cudf; print(cudf.__file__)"` points to the checkout being tested. For an off-cycle refresh, use the pandas version whose suite PR CI currently runs.
 

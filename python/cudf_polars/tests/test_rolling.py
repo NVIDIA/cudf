@@ -219,6 +219,15 @@ def test_unsupported_agg(in_memory_engine):
         .otherwise(pl.lit(pl.Series([7])) + 1)
         .max(),
     ],
+    ids=[
+        "sum_plus_series",
+        "sum_of_series",
+        "sum_is_in_series",
+        "sum_of_column_plus_longer_series-cpu_shape_error",
+        "max_of_series",
+        "sum_of_series_then_branch-cpu_shape_error",
+        "max_of_series_otherwise_branch-cpu_shape_error",
+    ],
 )
 def test_rolling_series_literal_raises(
     in_memory_engine: pl.GPUEngine, expr: pl.Expr
@@ -237,6 +246,7 @@ def test_rolling_series_literal_raises(
         .otherwise(pl.col("values"))
         .sum(),
     ],
+    ids=["sum_plus_series", "sum_of_series_then_branch-cpu_shape_error"],
 )
 def test_rolling_expr_series_literal_raises(
     in_memory_engine: pl.GPUEngine, expr: pl.Expr
@@ -246,14 +256,17 @@ def test_rolling_expr_series_literal_raises(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
-@pytest.mark.parametrize("form", ["agg", "expr"])
-def test_rolling_series_literal_in_sum(engine: pl.GPUEngine, form: str) -> None:
+def test_rolling_agg_series_literal_in_sum(engine: pl.GPUEngine) -> None:
     df = pl.LazyFrame({"orderby": [1, 2, 3], "values": [1, None, 3]})
     expr = (pl.col("values") + pl.lit(pl.Series([7]))).sum()
-    if form == "agg":
-        q = df.rolling("orderby", period="2i").agg(expr)
-    else:
-        q = df.select(expr.rolling("orderby", period="2i"))
+    q = df.rolling("orderby", period="2i").agg(expr)
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_rolling_expr_series_literal_in_sum(engine: pl.GPUEngine) -> None:
+    df = pl.LazyFrame({"orderby": [1, 2, 3], "values": [1, None, 3]})
+    expr = (pl.col("values") + pl.lit(pl.Series([7]))).sum()
+    q = df.select(expr.rolling("orderby", period="2i"))
     assert_gpu_result_equal(q, engine=engine)
 
 

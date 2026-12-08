@@ -194,6 +194,13 @@ def test_rolling_closed(engine: pl.GPUEngine, request, df: pl.LazyFrame, closed:
         .then(pl.lit(pl.Series([7])))
         .otherwise(pl.col("j"))
         .cum_sum(),
+        pl.col("j").sum().rank() + pl.lit(pl.Series([7])),
+    ],
+    ids=[
+        "sum_plus_series-cpu_shape_error",
+        "sum_of_series_then_branch-cpu_shape_error",
+        "cum_sum_of_series_then_branch-cpu_shape_error",
+        "rank_of_sum_plus_series-cpu_shape_error",
     ],
 )
 def test_over_series_literal_raises(
@@ -212,6 +219,10 @@ def test_over_series_literal_raises(
         (pl.col("j") + pl.lit(pl.Series([7]))).count(),
         pl.col("j").fill_null(pl.lit(pl.Series([7]))).sum(),
         (pl.col("j") + pl.lit(pl.Series([7]))).cum_sum(),
+        pl.col("j").rank() + pl.lit(pl.Series([7])),
+        pl.col("j").cum_sum() + pl.lit(pl.Series([7])),
+        pl.col("j").shift(1) + pl.lit(pl.Series([7])),
+        pl.col("j").rolling_sum(2) + pl.lit(pl.Series([7])),
     ],
 )
 def test_over_series_literal_in_aggregation(

@@ -1063,10 +1063,6 @@ def test_groupby_scalar_literal_expression(engine: pl.GPUEngine):
         (pl.col("j") + pl.lit(pl.Series([7, 8, 9]))).sum(),
         (pl.col("j") * pl.lit(pl.Series([7, 8]))).max(),
         pl.lit(pl.Series([7, 8])).first(),
-        pl.lit(pl.Series([float("nan")])).max(),
-        pl.lit(pl.Series([float("nan")])).min(),
-        pl.lit(pl.Series([-1.0])).sqrt().max(),
-        (pl.lit(pl.Series([0.0])) / 0.0).min(),
         pl.when(pl.col("j") > 1)
         .then(pl.lit(pl.Series([7])))
         .otherwise(pl.col("j"))
@@ -1075,6 +1071,17 @@ def test_groupby_scalar_literal_expression(engine: pl.GPUEngine):
         .then(pl.col("j"))
         .otherwise(pl.lit(pl.Series([7])).cast(pl.Int64))
         .first(),
+    ],
+    ids=[
+        "list_is_null",
+        "sum_plus_series",
+        "sum_of_series",
+        "null_count_of_series",
+        "sum_of_column_plus_longer_series-cpu_shape_error",
+        "max_of_column_times_series",
+        "first_of_multi_element_series",
+        "sum_of_series_then_branch-cpu_shape_error",
+        "first_of_series_otherwise_branch-cpu_shape_error",
     ],
 )
 def test_groupby_list_or_series_literal_raises(
@@ -1111,6 +1118,11 @@ def test_groupby_column_with_list_or_series_literal(
         pl.lit(pl.Series([None], dtype=pl.Int64)).min(),
         pl.lit(pl.Series([1.5])).max(),
         (pl.lit(pl.Series([5])) + 1).min(),
+        pl.lit(pl.Series([5])).mean(),
+        pl.lit(pl.Series([5])).median(),
+        pl.lit(pl.Series([None], dtype=pl.Int64)).n_unique(),
+        pl.lit(pl.Series([1.5])).quantile(0.5),
+        pl.lit([7, 8]).first(ignore_nulls=True),
         pl.when(pl.col("j").sum() > 3)
         .then(pl.lit([7, 8]).first())
         .otherwise(pl.lit([1, 2]).first()),

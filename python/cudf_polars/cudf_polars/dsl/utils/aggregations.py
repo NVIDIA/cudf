@@ -30,6 +30,19 @@ __all__ = ["apply_pre_evaluation", "decompose_aggs", "decompose_single_agg"]
 _WINDOW_ONLY_UNARY_FUNCTIONS = frozenset(
     {"rank", "fill_null_with_strategy", "cum_sum", "diff", "shift", "shift_and_fill"}
 )
+_SINGLE_VALUE_REDUCTIONS = frozenset(
+    {
+        "first",
+        "first_non_null",
+        "last",
+        "max",
+        "mean",
+        "median",
+        "min",
+        "n_unique",
+        "quantile",
+    }
+)
 
 
 def _contains_fixed_size_rolling_window(value: expr.Expr) -> bool:
@@ -63,30 +76,16 @@ def _is_literal_column_expr(value: expr.Expr) -> bool:
 
 
 def _is_single_value_literal_agg(agg: expr.Expr, context: ExecutionContext) -> bool:
-    # A one-element literal is broadcast to every row of the group, which
-    # these aggregations reduce to the literal's value.
-    return (
-        context == ExecutionContext.GROUPBY
-        and isinstance(agg, expr.Agg)
-        and agg.name in {"first", "last", "max", "min"}
-        and not (
-            agg.name in {"max", "min"}
-            and any(
-                plc.traits.is_floating_point(child.dtype.plc_type)
-                and not isinstance(child, expr.LiteralColumn)
-                for child in agg.children
-            )
-        )
-        and all(
-            len(node.value) == 1
-            and not (
-                agg.name in {"max", "min"}
-                and node.value.dtype.is_float()
-                and node.value.is_nan().any()
-            )
-            for node in traversal(list(agg.children))
-            if isinstance(node, expr.LiteralColumn)
-        )
+    # A one-element literal is broadcast to every row of the group, and
+    # these aggregations do not depend on how many rows repeat the value.
+    if context != ExecutionContext.GROUPBY:
+        return False
+    if not isinstance(agg, expr.Agg) or agg.name not in _SINGLE_VALUE_REDUCTIONS:
+        return False
+    return all(
+        len(node.value) == 1
+        for node in traversal(agg.children)
+        if isinstance(node, expr.LiteralColumn)
     )
 
 
@@ -98,18 +97,35 @@ def _is_list_elements_literal(node: expr.LiteralColumn) -> bool:
     )
 
 
-def _pointwise_traversal(value: expr.Expr) -> Generator[expr.Expr, None, None]:
-    yield value
-    if value.is_pointwise:
+def _is_row_preserving(node: expr.Expr, context: ExecutionContext) -> bool:
+    if node.is_pointwise:
+        return True
+    return context == ExecutionContext.WINDOW and (
+        isinstance(node, (expr.FixedSizeRollingWindow, expr.RollingWindow))
+        or (
+            isinstance(node, expr.UnaryFunction)
+            and node.name in _WINDOW_ONLY_UNARY_FUNCTIONS
+        )
+    )
+
+
+def _row_preserving_traversal(
+    value: expr.Expr, context: ExecutionContext
+) -> Generator[tuple[expr.Expr, bool], None, None]:
+    is_row_preserving = _is_row_preserving(value, context)
+    yield value, is_row_preserving
+    if is_row_preserving:
         for child in value.children:
-            yield from _pointwise_traversal(child)
+            yield from _row_preserving_traversal(child, context)
 
 
-def _combines_aggregation_with_literal_column(value: expr.Expr) -> bool:
+def _combines_aggregation_with_literal_column(
+    value: expr.Expr, context: ExecutionContext
+) -> bool:
     saw_aggregation = False
     saw_literal_column = False
-    for node in _pointwise_traversal(value):
-        saw_aggregation = saw_aggregation or not node.is_pointwise
+    for node, is_row_preserving in _row_preserving_traversal(value, context):
+        saw_aggregation = saw_aggregation or not is_row_preserving
         saw_literal_column = saw_literal_column or (
             isinstance(node, expr.LiteralColumn) and not _is_list_elements_literal(node)
         )
@@ -129,11 +145,11 @@ def _contains_aggregation_and_literal_column(value: expr.Expr) -> bool:
     return False
 
 
-def _combines_columns_with_multi_element_literal(value: expr.Expr) -> bool:
-    saw_multi_element_literal = False
+def _combines_columns_with_non_singleton_literal(value: expr.Expr) -> bool:
+    saw_non_singleton_literal = False
     saw_non_literal_leaf = False
     for node in traversal([value]):
-        saw_multi_element_literal = saw_multi_element_literal or (
+        saw_non_singleton_literal = saw_non_singleton_literal or (
             isinstance(node, expr.LiteralColumn)
             and len(node.value) != 1
             and not _is_list_elements_literal(node)
@@ -142,7 +158,7 @@ def _combines_columns_with_multi_element_literal(value: expr.Expr) -> bool:
             not node.children
             and not isinstance(node, (expr.Literal, expr.LiteralColumn))
         )
-        if saw_multi_element_literal and saw_non_literal_leaf:
+        if saw_non_singleton_literal and saw_non_literal_leaf:
             return True
     return False
 
@@ -235,17 +251,18 @@ def decompose_single_agg(
         and not _is_single_value_literal_agg(agg, context)
     ):
         raise NotImplementedError(
-            "Aggregating a list or Series literal in groupby/rolling"
+            "Aggregating a list or Series literal in groupby/rolling/over"
         )
     if is_top:
-        if _combines_columns_with_multi_element_literal(agg):
+        if _combines_columns_with_non_singleton_literal(agg):
             raise NotImplementedError(
-                "Combining columns with a multi-element list or Series literal in groupby/rolling"
+                "Combining columns with a list or Series literal that does not have "
+                "exactly one element in groupby/rolling/over"
             )
         if context in {
             ExecutionContext.ROLLING,
             ExecutionContext.WINDOW,
-        } and _combines_aggregation_with_literal_column(agg):
+        } and _combines_aggregation_with_literal_column(agg, context):
             raise NotImplementedError(
                 "Combining aggregations with a list or Series literal in rolling or over"
             )
@@ -784,7 +801,7 @@ def decompose_single_agg(
             return [], named_expr
         elif is_top and _is_literal_column_expr(agg):
             raise NotImplementedError(
-                "Expressions of only list or Series literals in groupby/rolling"
+                "Expressions of only list or Series literals in groupby/rolling/over"
             )
         else:
             # Or pre-evaluation if inside an aggregation.

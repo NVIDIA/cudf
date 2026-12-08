@@ -203,11 +203,12 @@ std::unique_ptr<column> format_list_column(lists_column_view const& input,
 
   // create stack memory for processing nested lists
   auto stack_buffer = cuda::device_buffer<stack_item>(
-    stream, cudf::get_current_device_resource_ref(), input.size() * depth, cuda::no_init);
+    stream, mr.get_temporary_mr(), input.size() * depth, cuda::no_init);
 
-  auto const d_input      = column_device_view::create(input.parent(), stream);
-  auto const d_separators = column_device_view::create(separators.parent(), stream);
-  auto const d_na_rep     = na_rep.value(stream);
+  auto const d_input = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto const d_separators =
+    column_device_view::create(separators.parent(), stream, mr.as_temporary());
+  auto const d_na_rep = na_rep.value(stream);
 
   auto [offsets_column, chars] = make_strings_children(
     format_lists_fn{*d_input, *d_separators, d_na_rep, stack_buffer.data(), depth},
@@ -217,7 +218,7 @@ std::unique_ptr<column> format_list_column(lists_column_view const& input,
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              0,
                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

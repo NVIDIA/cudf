@@ -57,6 +57,7 @@ public class NvtxCounter {
 
   /** Record the current integer value of this counter. */
   public void sample(long value) {
+    assert type == Type.INT64 : "sample(long) on a " + type + " counter";
     if (isEnabled) {
       sampleInt64(counterId, value);
     }
@@ -64,6 +65,7 @@ public class NvtxCounter {
 
   /** Record the current floating-point value of this counter. */
   public void sample(double value) {
+    assert type == Type.FLOAT64 : "sample(double) on a " + type + " counter";
     if (isEnabled) {
       sampleFloat64(counterId, value);
     }

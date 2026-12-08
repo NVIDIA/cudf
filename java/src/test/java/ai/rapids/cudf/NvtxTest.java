@@ -74,5 +74,7 @@ public class NvtxTest {
       ints.sample(i);
       doubles.sample(i / 2.0);
     }
+    assertThrows(AssertionError.class, () -> ints.sample(1.0));
+    assertThrows(AssertionError.class, () -> doubles.sample(1L));
   }
 }

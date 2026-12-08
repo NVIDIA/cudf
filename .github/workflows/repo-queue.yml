@@ -14,6 +14,13 @@ on:
           - refresh
           - dm
           - rehearsal
+      scope:
+        description: Explicit sources or all open cuDF PRs
+        type: choice
+        default: explicit
+        options:
+          - explicit
+          - all-open-prs
 
 concurrency:
   group: cudf-work-tracking
@@ -38,6 +45,7 @@ jobs:
           GH_TOKEN: ${{ secrets.ADD_TO_PROJECT_GITHUB_TOKEN }}
           SLACK_BOT_TOKEN: ${{ secrets.NV_SLACK_CUDF_WORK_TRACKING_BOT_TOKEN }}
           TRACKING_MODE: ${{ inputs.mode || 'dm' }}
+          TRACKING_SCOPE: ${{ inputs.scope || vars.CUDF_WORK_TRACKING_SCOPE || 'explicit' }}
         run: >-
-          python3 ci/repo_queue/scheduled.py --mode "$TRACKING_MODE"
+          python3 ci/repo_queue/scheduled.py --mode "$TRACKING_MODE" --scope "$TRACKING_SCOPE"
           --output-dir "$RUNNER_TEMP/cudf-work-tracking"

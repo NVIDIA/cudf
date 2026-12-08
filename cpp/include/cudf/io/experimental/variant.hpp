@@ -79,6 +79,10 @@ namespace io::parquet::experimental {
  * A null value is produced when the input row is null or the encoded type does not match
  * `desired_type`.
  *
+ * For an `INT8`/`INT16`/`INT32`/`INT64` `desired_type`, every encoded integer width is accepted and
+ * sign-extended; a value outside the range of `desired_type` produces a null row with
+ * `variant_operation_status::OVERFLOW`.
+ *
  * For a decimal `desired_type`, every encoded width is accepted and each value is rescaled from its
  * own encoded scale to `desired_type.scale()`, truncating toward zero; a value that no longer fits
  * produces a null row with `variant_operation_status::OVERFLOW`.

@@ -118,13 +118,14 @@ public class VariantUtils {
    * {@link DType#TIMESTAMP_MICROSECONDS}, {@link DType#TIMESTAMP_NANOSECONDS},
    * and decimal types created with {@link DType#create(DType.DTypeEnum, int)} using
    * {@link DType.DTypeEnum#DECIMAL32}, {@link DType.DTypeEnum#DECIMAL64}, or
-   * {@link DType.DTypeEnum#DECIMAL128}. Except for the timestamp encodings described below,
+   * {@link DType.DTypeEnum#DECIMAL128}. Any encoded integer width can be decoded to any supported
+   * integer width, sign-extended. Except for the timestamp encodings described below, other
    * non-decimal decoding requires the encoded physical type to exactly match {@code targetType};
    * no numeric conversions are performed. Any encoded decimal width can be decoded to any
    * supported decimal width. Decimal values are rescaled to the target scale, truncating toward
    * zero when fractional digits are discarded. Input nulls,
-   * encoded Variant nulls, physical-type mismatches, malformed values, and decimal overflows
-   * produce null output rows.
+   * encoded Variant nulls, physical-type mismatches, malformed values, and integer and decimal
+   * overflows produce null output rows.
    *
    * <p>The target decimal scale uses cuDF's base-10 exponent convention: scale {@code -2}
    * represents hundredths, while scale {@code 2} represents hundreds. Overflow is checked against
@@ -145,7 +146,7 @@ public class VariantUtils {
    * Decode raw Variant values and return a per-row operation status.
    *
    * <p>The status distinguishes successful decoding, SQL-null input, encoded Variant null,
-   * physical-type mismatch, malformed input, and decimal overflow
+   * physical-type mismatch, malformed input, and integer or decimal overflow
    * ({@link VariantOperationStatus#OVERFLOW}). The status column is initialized to
    * {@link VariantOperationStatus#SUCCESS} before the native cast.
    *
@@ -199,13 +200,14 @@ public class VariantUtils {
    * {@link DType#TIMESTAMP_NANOSECONDS}, plus decimal types created with
    * {@link DType#create(DType.DTypeEnum, int)} using {@link DType.DTypeEnum#DECIMAL32},
    * {@link DType.DTypeEnum#DECIMAL64}, or {@link DType.DTypeEnum#DECIMAL128}.
-   * Except for the timestamp encodings described below, non-decimal decoding requires the encoded
-   * physical type to exactly
+   * Any encoded integer width can be decoded to any supported integer width, sign-extended.
+   * Except for the timestamp encodings described below, other non-decimal decoding requires the
+   * encoded physical type to exactly
    * match {@code targetType}; no numeric conversions are performed. Any encoded decimal width can
    * be decoded to any supported decimal width.
    * Decimal values are rescaled to the target scale, truncating toward zero when fractional digits
    * are discarded. Missing fields, input nulls, encoded Variant nulls, physical-type mismatches,
-   * malformed values, and decimal overflows produce null output rows.
+   * malformed values, and integer and decimal overflows produce null output rows.
    *
    * <p>The target decimal scale uses cuDF's base-10 exponent convention: scale {@code -2}
    * represents hundredths, while scale {@code 2} represents hundreds. Overflow is checked against
@@ -240,7 +242,7 @@ public class VariantUtils {
    * <p>The value column has the same target type and row order as
    * {@link #extractVariantField(ColumnView, String, DType)}. Status values distinguish successful
    * extraction and decoding from SQL-null input, missing paths, encoded Variant null,
-   * physical-type mismatch, malformed input, and decimal overflow
+   * physical-type mismatch, malformed input, and integer or decimal overflow
    * ({@link VariantOperationStatus#OVERFLOW}).
    *
    * @param variantStruct Variant materialization

@@ -21,6 +21,7 @@ from cudf_polars.testing.asserts import (
 )
 from cudf_polars.testing.engine_utils import is_streaming_engine
 from cudf_polars.typing import Duration
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21
 
 if TYPE_CHECKING:
     from cudf_polars.typing import RankMethod
@@ -195,6 +196,28 @@ def test_rolling_sum_all_null_window_returns_null(engine: pl.GPUEngine):
         out=pl.col("null_windows").sum().rolling("orderby", period="2i", closed="both")
     )
     # Expected: [null, null, 5, 5, 5, 1]
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.skipif(
+    POLARS_VERSION_LT_21,
+    reason="Polars 2.0 range rolling min/max can propagate NaN",
+)
+@pytest.mark.parametrize("agg", ["min", "max"])
+@pytest.mark.parametrize("dtype", [pl.Float32, pl.Float64])
+def test_rolling_min_max_nan(engine: pl.GPUEngine, agg: str, dtype) -> None:
+    # Range-based rolling min/max skip NaN in a window that holds other values, unlike
+    # fixed-size rolling, which propagates NaN
+    nan = float("nan")
+    df = pl.LazyFrame(
+        {
+            "g": [1, 1, 1, 1, 2, 2, 2, 2],
+            "orderby": [1, 2, 3, 4, 5, 6, 7, 8],
+            "x": pl.Series([1.0, nan, 3.0, nan, 2.0, None, -1.0, nan], dtype=dtype),
+        }
+    )
+    rolling = getattr(pl.col("x"), agg)().rolling("orderby", period="2i")
+    q = df.select(rolling.alias("rolling"), rolling.over("g").alias("over"))
     assert_gpu_result_equal(q, engine=engine)
 
 
@@ -769,10 +792,76 @@ def test_fill_over(
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_fill_null_with_mean_over_unsupported(
-    in_memory_engine, df: pl.LazyFrame
+@pytest.mark.parametrize("dtype", [pl.Int64(), pl.Decimal(12, 2), pl.Float64()])
+@pytest.mark.parametrize("order_by", [None, "t"])
+@pytest.mark.parametrize(
+    "strategy,limit", [("forward", None), ("backward", None), ("forward", 0)]
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_fill_cum_max_over(
+    engine: pl.GPUEngine,
+    dtype: pl.DataType,
+    order_by: str | None,
+    strategy: Literal["forward", "backward"],
+    limit: int | None,
+    *,
+    reverse: bool,
 ) -> None:
-    q = df.select(pl.col("x").fill_null(strategy="mean").over("g"))
+    values: list[int | float | None] = [
+        1,
+        None,
+        None,
+        3,
+        5,
+        None,
+        2,
+        None,
+        2,
+        None,
+        None,
+    ]
+    if dtype == pl.Float64:
+        values[2] = values[8] = float("nan")
+    df = pl.LazyFrame(
+        {
+            "g": [2, 1, 1, 2, 1, 2, 1, None, 2, 1, None],
+            "t": [3, 3, 0, 0, 1, 1, 5, 0, 2, 4, 1],
+            "x": pl.Series(values, dtype=dtype),
+        }
+    )
+    q = df.select(
+        pl.col("x")
+        .cum_max(reverse=reverse)
+        .fill_null(strategy=strategy, limit=limit)
+        .over("g", order_by=order_by),
+        pl.lit(5)
+        .cum_max(reverse=reverse)
+        .fill_null(strategy=strategy, limit=limit)
+        .over("g", order_by=order_by),
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(pl.col("x").fill_null(strategy="mean"), id="mean"),
+        pytest.param(pl.col("x").cum_max().abs().forward_fill(), id="nested-cum-max"),
+        pytest.param(
+            pl.col("x").sort().cum_max().forward_fill(), id="non-pointwise-input"
+        ),
+        pytest.param(
+            pl.lit(pl.Series([1, None])).cum_max().forward_fill(), id="series-input"
+        ),
+        pytest.param(
+            pl.col("x").forward_fill().cum_max().forward_fill(), id="fill-in-input"
+        ),
+    ],
+)
+def test_fill_over_unsupported(
+    in_memory_engine: pl.GPUEngine, df: pl.LazyFrame, value: pl.Expr
+) -> None:
+    q = df.head(4).select(value.over("g"))
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
@@ -926,3 +1015,24 @@ def test_order_sensitive_over_scalar_aggs(
         assert_ir_translation_raises(q, engine, NotImplementedError)
     else:
         assert_gpu_result_equal(q, engine=engine)
+
+
+def test_cum_max_fill_without_order_by_needs_input_order() -> None:
+    from cudf_polars.dsl.ir import Select
+    from cudf_polars.dsl.translate import Translator
+    from cudf_polars.dsl.traversal import traversal
+    from cudf_polars.streaming.utils import (
+        _contains_input_order_window_without_order_by,
+    )
+
+    q = pl.LazyFrame({"g": [1, 1], "x": [3, None]}).select(
+        pl.col("x").cum_max().forward_fill().over("g")
+    )
+    ir = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
+    exprs = [
+        ne.value
+        for node in traversal([ir])
+        if isinstance(node, Select)
+        for ne in node.exprs
+    ]
+    assert _contains_input_order_window_without_order_by(exprs)

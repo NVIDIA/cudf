@@ -15,10 +15,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/stream>
@@ -122,7 +122,7 @@ void perform_contains(table_view const& haystack,
                       null_equality compare_nulls,
                       Comparator const& d_equal,
                       ProbingScheme const& probing_scheme,
-                      rmm::device_uvector<bool>& contained,
+                      cuda::device_buffer<bool>& contained,
                       cuda::stream_ref stream,
                       cudf::memory_resources mr)
 {
@@ -210,7 +210,7 @@ void dispatch_nan_comparator(table_view const& haystack,
                              cudf::detail::row::equality::self_comparator self_equal,
                              cudf::detail::row::equality::two_table_comparator two_table_equal,
                              Hasher const& d_hasher,
-                             rmm::device_uvector<bool>& contained,
+                             cuda::device_buffer<bool>& contained,
                              cuda::stream_ref stream,
                              cudf::memory_resources mr)
 {
@@ -223,9 +223,10 @@ void dispatch_nan_comparator(table_view const& haystack,
     }
   }();
 
+  // contains() already checked exact recursive types, so decimal scales cannot differ.
   if (compare_nans == nan_equality::ALL_EQUAL) {
     using nan_equal_comparator =
-      cudf::detail::row::equality::nan_equal_physical_equality_comparator;
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
     auto const d_self_equal = self_equal.equal_to<HasNested>(
       nullate::DYNAMIC{haystack_has_nulls}, compare_nulls, nan_equal_comparator{});
     auto const d_two_table_equal = two_table_equal.equal_to<HasNested>(
@@ -242,7 +243,7 @@ void dispatch_nan_comparator(table_view const& haystack,
                      stream,
                      mr);
   } else {
-    using nan_unequal_comparator = cudf::detail::row::equality::physical_equality_comparator;
+    using nan_unequal_comparator = cudf::detail::row::equality::physical_equality_comparator<true>;
     auto const d_self_equal      = self_equal.equal_to<HasNested>(
       nullate::DYNAMIC{haystack_has_nulls}, compare_nulls, nan_unequal_comparator{});
     auto const d_two_table_equal = two_table_equal.equal_to<HasNested>(

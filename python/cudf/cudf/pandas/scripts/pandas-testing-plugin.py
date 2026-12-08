@@ -16,6 +16,8 @@ import pytest
 
 _FILE_OWNERS = pytest.StashKey[dict[Path, int]]()
 _HEAVY_FILE_COUNT = 6
+# Importing the registrar registers decimal and decimal2. The consumer reads
+# that registry during collection and loses both cases on a different shard.
 _DECIMAL_REGISTRAR = "tests/arrays/test_array.py"
 _DECIMAL_CONSUMER = "tests/frame/indexing/test_setitem.py"
 
@@ -95,14 +97,13 @@ def plan_file_shards(root, num_shards, timings):
         if path.name.startswith("test_") or path.name.endswith("_test.py")
     )
     known = {path: weights[path] for path in files if weights.get(path, 0) > 0}
-    # The consumer parametrizes from dtypes registered when the registrar is imported.
     together = {_DECIMAL_REGISTRAR, _DECIMAL_CONSUMER}.intersection(files)
     measured = sorted(
         known.keys() - together, key=lambda path: (-known[path], path)
     )
     if len(measured) < _HEAVY_FILE_COUNT:
         raise pytest.UsageError(
-            "Hybrid sharding requires at least six timed files to split"
+            f"Hybrid sharding requires at least {_HEAVY_FILE_COUNT} timed files to split"
         )
     split = set(measured[:_HEAVY_FILE_COUNT])
     default = median(known.values())

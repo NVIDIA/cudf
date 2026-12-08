@@ -1065,6 +1065,8 @@ def test_groupby_scalar_literal_expression(engine: pl.GPUEngine):
         pl.lit(pl.Series([7, 8])).first(),
         pl.lit(pl.Series([float("nan")])).max(),
         pl.lit(pl.Series([float("nan")])).min(),
+        pl.lit(pl.Series([-1.0])).sqrt().max(),
+        (pl.lit(pl.Series([0.0])) / 0.0).min(),
         pl.when(pl.col("j") > 1)
         .then(pl.lit(pl.Series([7])))
         .otherwise(pl.col("j"))
@@ -1108,6 +1110,7 @@ def test_groupby_column_with_list_or_series_literal(
         pl.lit(pl.Series([5])).max(),
         pl.lit(pl.Series([None], dtype=pl.Int64)).min(),
         pl.lit(pl.Series([1.5])).max(),
+        (pl.lit(pl.Series([5])) + 1).min(),
     ],
 )
 def test_groupby_single_value_literal_agg(engine: pl.GPUEngine, expr: pl.Expr) -> None:

@@ -69,6 +69,14 @@ def _is_single_value_literal_agg(agg: expr.Expr, context: ExecutionContext) -> b
         context == ExecutionContext.GROUPBY
         and isinstance(agg, expr.Agg)
         and agg.name in {"first", "last", "max", "min"}
+        and not (
+            agg.name in {"max", "min"}
+            and any(
+                plc.traits.is_floating_point(child.dtype.plc_type)
+                and not isinstance(child, expr.LiteralColumn)
+                for child in agg.children
+            )
+        )
         and all(
             len(node.value) == 1
             and not (

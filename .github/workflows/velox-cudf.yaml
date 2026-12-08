@@ -17,7 +17,7 @@ on:
         description: 'Velox repository'
         type: string
         required: false
-        default: 'facebookincubator/velox'
+        default: 'velox-foundation/velox'
       velox_commit: &velox_commit
         description: 'Velox commit SHA or branch'
         type: string
@@ -35,7 +35,7 @@ jobs:
     continue-on-error: true
     runs-on: linux-amd64-cpu8
     container:
-      image: ghcr.io/facebookincubator/velox-dev:adapters
+      image: ghcr.io/velox-foundation/velox-dev:adapters
     permissions:
       contents: read
       id-token: write

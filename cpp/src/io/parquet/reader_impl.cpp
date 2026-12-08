@@ -967,9 +967,13 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
 
 void reader_impl::initialize_output_dict_column_mask(parquet_reader_options const& options)
 {
-  auto const& selected_columns      = options.get_dict32_encoded_columns();
-  auto const output_all_columns     = selected_columns.has_value() and selected_columns->empty();
-  auto const dict32_encoded_columns = selected_columns.value_or(std::vector<std::string>{});
+  auto const& selected_columns = options.get_dict32_encoded_columns();
+  if (not selected_columns.has_value()) {
+    _output_dict_column_mask.assign(_output_buffers.size(), false);
+    return;
+  }
+  auto const& dict32_encoded_columns = *selected_columns;
+  auto const output_all_columns      = dict32_encoded_columns.empty();
   auto dict32_encoded_column_names =
     make_column_path_set(_options.case_sensitive_names, dict32_encoded_columns.size());
   dict32_encoded_column_names.insert(dict32_encoded_columns.begin(), dict32_encoded_columns.end());

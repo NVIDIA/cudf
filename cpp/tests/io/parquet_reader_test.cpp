@@ -8790,13 +8790,14 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
       .metadata(std::move(metadata))
       .build());
 
-  auto const read_ns = [&](overflow_policy policy, std::vector<std::string> column_names = {}) {
-    return cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-        .column_names(std::move(column_names))
-        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS})
-        .timestamp_overflow_policy(policy)
-        .build());
+  // Read all columns unless column names are given
+  auto const read_ns = [&](overflow_policy policy,
+                           std::vector<std::string> const& column_names = {}) {
+    auto builder = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                     .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS})
+                     .timestamp_overflow_policy(policy);
+    if (not column_names.empty()) { builder.column_names(column_names); }
+    return cudf::io::read_parquet(builder.build());
   };
   auto const scale_to_ns = [&](overflow_policy policy, int64_t value) {
     if (std::abs(value) <= int64_max / ms_to_ns) { return value * ms_to_ns; }
@@ -8827,10 +8828,11 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
 {
   using cudf::io::overflow_policy;
   // INT64 ms that overflows as us: the wrapped max statistic is negative and would prune the row
-  // group. Overflowing statistics must never prune, whatever the policy
+  // group. Overflowing statistics must never prune, whatever the policy. The row filter then
+  // drops the overflowed row under WRAP (negative) and keeps it under SATURATE (int64 max)
   constexpr auto max_ms = std::numeric_limits<int64_t>::max() / 1000;
   auto const col =
-    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({max_ms + 1});
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({int64_t{1}, max_ms + 1});
   auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicyFilter.parquet");
   cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath},
                                                                     cudf::table_view{{col}})
@@ -8852,7 +8854,8 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
     if (policy == overflow_policy::THROW) {
       EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
     } else {
-      EXPECT_EQ(cudf::io::read_parquet(opts).tbl->num_rows(), 1);
+      auto const expected_rows = policy == overflow_policy::SATURATE ? 2 : 1;
+      EXPECT_EQ(cudf::io::read_parquet(opts).tbl->num_rows(), expected_rows);
     }
   }
 }

@@ -221,14 +221,9 @@ template <typename Duration>
   if (ts_scale <= 0 or policy == cudf::io::overflow_policy::WRAP) {
     return {apply_ts_scale(value, ts_scale), false};
   }
-  auto const [scaled, overflow] = cuda::mul_overflow(value, static_cast<int64_t>(ts_scale));
-  if (not overflow) { return {scaled, false}; }
-  if (policy == cudf::io::overflow_policy::SATURATE) {
-    return {value < 0 ? cuda::std::numeric_limits<int64_t>::min()
-                      : cuda::std::numeric_limits<int64_t>::max(),
-            false};
-  }
-  return {scaled, true};
+  auto const [scaled, overflow] =
+    cuda::saturating_mul_overflow(value, static_cast<int64_t>(ts_scale));
+  return {scaled, overflow and policy == cudf::io::overflow_policy::THROW};
 }
 
 }  // namespace cudf::io::parquet::detail

@@ -23,7 +23,11 @@ package ai.rapids.cudf;
  * provides no way to unregister them), so there is intentionally no close/lifecycle.
  *
  * <p>All NVTX Java functionality is gated by the {@code ai.rapids.cudf.nvtx.enabled}
- * system property; when disabled these operations are no-ops.
+ * system property. When it is disabled these operations do not call NVTX.
+ *
+ * <p>Call {@code sample(long)} on an {@link Type#INT64} counter and {@code sample(double)} on a
+ * {@link Type#FLOAT64} counter. A mismatch fails a Java assertion whether or not NVTX is enabled,
+ * so it is caught by tests, which run with NVTX disabled.
  */
 public class NvtxCounter {
   /** Value type of the counter. */

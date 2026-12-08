@@ -1184,7 +1184,7 @@ class DatetimeTZColumn(DatetimeColumn):
                 )
             else:
                 casted = self
-            return casted.tz_convert(str(dtype.tz))
+            return casted.tz_convert(dtype.tz)
         elif isinstance(dtype, pd.ArrowDtype):
             if dtype.pyarrow_dtype.unit != self.time_unit:
                 casted_plc = (
@@ -1252,15 +1252,19 @@ class DatetimeTZColumn(DatetimeColumn):
             "Use `tz_convert` to convert between time zones."
         )
 
-    def tz_convert(self, tz: str | None) -> DatetimeColumn | DatetimeTZColumn:
+    def tz_convert(
+        self, tz: str | datetime.tzinfo | None
+    ) -> DatetimeColumn | DatetimeTZColumn:
         if tz is None:
             return self._utc_time
-        elif tz == str(self.tz):
+        # Compare tz objects directly: ZoneInfo("UTC") and
+        # datetime.timezone.utc share the name "UTC" but are different dtypes.
+        elif tz == (str(self.tz) if isinstance(tz, str) else self.tz):
             return self.copy()
 
         if isinstance(self.dtype, pd.ArrowDtype):
             target_dtype: DtypeObj = pd.ArrowDtype(
-                pa.timestamp(self.time_unit, tz)  # type: ignore[call-overload]
+                pa.timestamp(self.time_unit, str(tz))  # type: ignore[call-overload]
             )
         else:
             target_dtype = get_compatible_timezone(

@@ -28,12 +28,10 @@ constexpr cudf::size_type num_cols = 64;
  */
 std::optional<double> null_probability_from_percent(int64_t null_percent);
 
-// Reads the file in `num_slices` row slices, each with `skip_rows`/`num_rows`
 void parquet_read_common(cudf::size_type num_rows_to_read,
                          cudf::size_type num_cols_to_read,
                          cuio_source_sink_pair& source_sink,
-                         nvbench::state& state,
-                         cudf::size_type num_slices = 1);
+                         nvbench::state& state);
 
 // Writes `table` as `num_row_groups` row groups of `pages_per_row_group` pages each. The layout
 // is exact only if the number of rows is a multiple of `num_row_groups * pages_per_row_group`.

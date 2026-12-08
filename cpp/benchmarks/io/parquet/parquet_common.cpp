@@ -13,8 +13,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 
-#include <cuda/cmath>
-
 #include <nvbench/nvbench.cuh>
 
 #include <cstddef>
@@ -32,14 +30,11 @@ std::optional<double> null_probability_from_percent(int64_t null_percent)
 void parquet_read_common(cudf::size_type num_rows_to_read,
                          cudf::size_type num_cols_to_read,
                          cuio_source_sink_pair& source_sink,
-                         nvbench::state& state,
-                         cudf::size_type num_slices)
+                         nvbench::state& state)
 {
   auto const data_size = static_cast<size_t>(state.get_int64("data_size"));
   cudf::io::parquet_reader_options read_opts =
     cudf::io::parquet_reader_options::builder(source_sink.make_source_info());
-
-  auto const slice_rows = cuda::ceil_div(num_rows_to_read, num_slices);
 
   auto mem_stats_logger = cudf::memory_stats_logger();
   state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
@@ -47,20 +42,12 @@ void parquet_read_common(cudf::size_type num_rows_to_read,
     nvbench::exec_tag::sync | nvbench::exec_tag::timer, [&](nvbench::launch& launch, auto& timer) {
       drop_page_cache_if_enabled(read_opts.get_source().filepaths());
 
-      cudf::size_type num_rows_read = 0;
       timer.start();
-      for (cudf::size_type slice = 0; slice < num_slices; ++slice) {
-        if (num_slices > 1) {
-          read_opts.set_skip_rows(static_cast<int64_t>(slice) * slice_rows);
-          read_opts.set_num_rows(slice_rows);
-        }
-        auto const result = cudf::io::read_parquet(read_opts);
-        CUDF_EXPECTS(result.tbl->num_columns() == num_cols_to_read, "Unexpected number of columns");
-        num_rows_read += result.tbl->num_rows();
-      }
+      auto const result = cudf::io::read_parquet(read_opts);
       timer.stop();
 
-      CUDF_EXPECTS(num_rows_read == num_rows_to_read, "Unexpected number of rows");
+      CUDF_EXPECTS(result.tbl->num_columns() == num_cols_to_read, "Unexpected number of columns");
+      CUDF_EXPECTS(result.tbl->num_rows() == num_rows_to_read, "Unexpected number of rows");
     });
 
   auto const time = state.get_summary("nv/cold/time/gpu/mean").get_float64("value");

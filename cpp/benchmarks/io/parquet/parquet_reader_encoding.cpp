@@ -236,11 +236,7 @@ void bench_read_large_pages(nvbench::state& state, std::vector<cudf::type_id> co
     encodings,
     is_dict ? cudf::io::dictionary_policy::ALWAYS : cudf::io::dictionary_policy::NEVER);
 
-  parquet_read_common(num_rows,
-                      n_cols,
-                      source_sink,
-                      state,
-                      static_cast<cudf::size_type>(state.get_int64("num_slices")));
+  parquet_read_common(num_rows, n_cols, source_sink, state);
 }
 
 }  // namespace
@@ -336,8 +332,7 @@ NVBENCH_BENCH_TYPES(BM_parquet_read_large_pages, NVBENCH_TYPE_AXES(d_type_list_l
   .add_float64_axis("null_probability", {0.1})
   .add_int64_axis("data_size", {128 << 20})
   .add_int64_axis("pages_per_row_group", {1})
-  .add_int64_axis("num_cols", {1})
-  .add_int64_axis("num_slices", {1});
+  .add_int64_axis("num_cols", {1});
 
 // STRING and INT32 columns: decoders of different kinds and costs run concurrently
 NVBENCH_BENCH(BM_parquet_read_large_pages_mixed)
@@ -350,5 +345,4 @@ NVBENCH_BENCH(BM_parquet_read_large_pages_mixed)
   .add_float64_axis("null_probability", {0.1})
   .add_int64_axis("data_size", {128 << 20})
   .add_int64_axis("pages_per_row_group", {1})
-  .add_int64_axis("num_cols", {2})
-  .add_int64_axis("num_slices", {1});
+  .add_int64_axis("num_cols", {2});

@@ -1447,7 +1447,8 @@ dependencies:
             packages:
               - numba-cuda-mlir[cu13]>=0.3.0
               # The CUDA 13.5 nvcc launcher can shadow the system compiler in downstream builds.
-              - nvidia-cuda-nvcc<13.5
+              # Cap the metapackage rather than nvidia-cuda-nvcc to avoid pip resolver backtracking.
+              - cuda-toolkit<13.5
           # fallback to numba-cuda-mlir with no extra CUDA packages if
           # 'cuda_suffixed' isn't true
           - matrix:

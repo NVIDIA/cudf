@@ -112,9 +112,9 @@ struct dictionary_byte_range {
  *   metadata.select(std::vector<std::size_t>{7, 2, 9}), options};
  * @endcode
  *
- * @note Hybrid scan readers may modify a shared metadata when setting up its page index. Therefore,
- * the caller must ensure thread safety across readers sharing the metadata while its page index is
- * being set up.
+ * @note A hybrid scan (multifile) reader may modify the shared metadata of its source(s) when
+ * setting up their page index(es). Therefore, the caller must ensure thread safety across readers
+ * sharing this metadata while any of them sets up its page index.
  */
 class hybrid_scan_metadata {
  public:

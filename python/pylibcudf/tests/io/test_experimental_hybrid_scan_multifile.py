@@ -224,6 +224,24 @@ def test_hybrid_scan_multifile_from_shared_metadata(
     assert all(r.size == 0 for r in reader.page_index_byte_ranges())
 
 
+def test_hybrid_scan_metadata_negative_indices(
+    parquet_bytes: list[bytes],
+) -> None:
+    """Test slicing and selecting shared metadata with negative indices."""
+    footers = [footer_bytes(source) for source in parquet_bytes]
+    metadata = HybridScanMetadata.from_footers(footers)
+    assert metadata.slice(-2, -1).num_sources() == 1
+    assert metadata.slice(0, -1).num_sources() == 1
+    assert metadata.select([-1, -2, 0]).num_sources() == 3
+
+    with pytest.raises(IndexError):
+        metadata.slice(-3, 2)
+    with pytest.raises(IndexError):
+        metadata.select([-3])
+    with pytest.raises(IndexError):
+        metadata.select([2])
+
+
 def test_hybrid_scan_multifile_construct_row_group_passes(
     hybrid_scan_multifile_reader: HybridScanMultiFile,
     parquet_options: plc.io.parquet.ParquetReaderOptions,

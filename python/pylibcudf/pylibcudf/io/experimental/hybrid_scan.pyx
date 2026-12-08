@@ -97,9 +97,10 @@ cdef class HybridScanMetadata:
     any subset of the sources, and validates and interprets their metadata with
     its own options.
 
-    Hybrid scan readers may modify a shared metadata when setting up its page
-    index. Therefore, the caller must ensure thread safety across readers
-    sharing the metadata while its page index is being set up.
+    A hybrid scan (multifile) reader may modify the shared metadata of its
+    source(s) when setting up their page index(es). Therefore, the caller must
+    ensure thread safety across readers sharing this metadata while any of them
+    sets up its page index.
 
     For details, see :cpp:class:`cudf::io::parquet::experimental::hybrid_scan_metadata`
 
@@ -210,13 +211,35 @@ cdef class HybridScanMetadata:
         """Get the number of sources (files)."""
         return self.c_obj.get()[0].num_sources()
 
-    def slice(self, size_t begin, size_t end) -> HybridScanMetadata:
+    def slice(self, Py_ssize_t begin, Py_ssize_t end) -> HybridScanMetadata:
         """Get the metadata of sources in the range ``[begin, end)``.
+
+        Negative indices count back from the end.
+
+        Parameters
+        ----------
+        begin : int
+            Index of the first source
+        end : int
+            Index past the last source
 
         Returns
         -------
         HybridScanMetadata
+
+        Raises
+        ------
+        IndexError
+            If ``begin`` or ``end`` is out of range, or ``begin`` is greater
+            than ``end``
         """
+        cdef Py_ssize_t num_sources = self.num_sources()
+        if begin < 0:
+            begin += num_sources
+        if end < 0:
+            end += num_sources
+        if begin < 0 or end < 0:
+            raise IndexError("Invalid source range")
         cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
         with nogil:
             result.c_obj = hybrid_scan_metadata_slice(self.c_obj.get()[0], begin, end)
@@ -225,12 +248,32 @@ cdef class HybridScanMetadata:
     def select(self, object source_indices: Sequence[int]) -> HybridScanMetadata:
         """Get the metadata of the specified sources, in order.
 
+        Negative indices count back from the end.
+
+        Parameters
+        ----------
+        source_indices : Sequence[int]
+            Indices of the sources to select
+
         Returns
         -------
         HybridScanMetadata
+
+        Raises
+        ------
+        IndexError
+            If any index is out of range
         """
+        cdef Py_ssize_t num_sources = self.num_sources()
+        cdef vector[size_t] indices
+        cdef Py_ssize_t index
+        for index in source_indices:
+            if index < 0:
+                index += num_sources
+            if index < 0:
+                raise IndexError("Invalid source index")
+            indices.push_back(index)
         cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
-        cdef vector[size_t] indices = source_indices
         with nogil:
             result.c_obj = hybrid_scan_metadata_select(self.c_obj.get()[0], indices)
         return result

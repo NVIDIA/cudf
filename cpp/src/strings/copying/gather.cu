@@ -17,15 +17,15 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/bit>
 #include <cuda/std/cstddef>
 #include <cuda/std/utility>
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 #include <utility>
 #include <vector>
@@ -85,16 +85,22 @@ __device__ inline void copy_group(gather_string_column col,
       col.output_chars[int64_t{output} + byte] = col.input_chars[int64_t{source} + byte];
     }
   }
-  while (long_rows) {
-    auto const leader = __ffs(long_rows) - 1;
-    auto const source = __shfl_sync(0xffff'ffffu, begin, leader);
-    auto const output = __shfl_sync(0xffff'ffffu, target, leader);
-    auto const count  = __shfl_sync(0xffff'ffffu, length, leader);
-    // output_chars is the base of an rmm::device_buffer allocation, which is at least
-    // 256-byte aligned. Its address modulo sizeof(uint4) is therefore zero.
-    copy_string_warp(
-      col.input_chars + source, col.output_chars, output, int64_t{output} + count, 0, warp_lane);
-    long_rows &= long_rows - 1;
+  if (long_rows) {
+    auto const alignment_offset =
+      cuda::std::bit_cast<std::uintptr_t>(col.output_chars) % sizeof(uint4);
+    while (long_rows) {
+      auto const leader = __ffs(long_rows) - 1;
+      auto const source = __shfl_sync(0xffff'ffffu, begin, leader);
+      auto const output = __shfl_sync(0xffff'ffffu, target, leader);
+      auto const count  = __shfl_sync(0xffff'ffffu, length, leader);
+      copy_string_warp(col.input_chars + source,
+                       col.output_chars,
+                       output,
+                       int64_t{output} + count,
+                       alignment_offset,
+                       warp_lane);
+      long_rows &= long_rows - 1;
+    }
   }
 }
 
@@ -243,7 +249,7 @@ std::unique_ptr<table> gather_non_null_permutation(table_view const& input,
       return input_offsets[row + 1] - input_offsets[row];
     };
   };
-  std::vector<rmm::device_buffer> chars;
+  std::vector<cuda::device_buffer<char>> chars;
   std::vector<gather_string_column> copy_columns;
   chars.reserve(columns);
   copy_columns.reserve(columns);
@@ -261,12 +267,11 @@ std::unique_ptr<table> gather_non_null_permutation(table_view const& input,
           return {column.input_chars + offset, column.input_offsets[source + 1] - offset};
         });
       chars.push_back(cudf::strings::detail::make_chars_buffer(
-                        offsets.back()->view(), char_sizes[i], pairs, rows, stream, mr)
-                        .release());
+        offsets.back()->view(), char_sizes[i], pairs, rows, stream, mr));
     } else {
-      chars.emplace_back(char_sizes[i], stream, output_mr);
+      chars.emplace_back(stream, output_mr, char_sizes[i], cuda::no_init);
       descriptors[i].output_offsets = offsets.back()->mutable_view().data<size_type>();
-      descriptors[i].output_chars   = static_cast<char*>(chars.back().data());
+      descriptors[i].output_chars   = chars.back().data();
       if (char_sizes[i] != 0) { copy_columns.push_back(descriptors[i]); }
     }
   }

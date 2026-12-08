@@ -31,6 +31,8 @@ from cudf_polars.streaming.filter_hint import (
 if TYPE_CHECKING:
     from collections.abc import Coroutine, Iterable, Sequence
 
+    from cudf_streaming.bloom_filter import BloomFilterChunk
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -145,9 +147,9 @@ class RuntimePrefilterStatistics:
 
 async def project_key_chunk(
     context: Context,
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     indices: Iterable[int],
-) -> TableChunk:
+) -> AvailableTableChunk:
     """Copy selected columns into an owning key chunk."""
     columns = tuple(chunk.table_view().columns()[index] for index in indices)
     bytes = sum(column.device_buffer_size() for column in columns)
@@ -176,8 +178,7 @@ async def buffer_and_project_keys(
     The key channel is produced in full before replay begins. Its consumer must
     therefore run concurrently with this coroutine.
     """
-    chunks = ChunkStore(context)
-    try:
+    with ChunkStore(context) as chunks:
         async with shutdown_channels_on_error(context, ch_in, ch_keys, ch_replay):
             metadata = await recv_metadata(ch_in, context)
             key_metadata = ChannelMetadata(
@@ -201,8 +202,6 @@ async def buffer_and_project_keys(
             for msg in chunks:
                 await ch_replay.send(context, msg)
             await ch_replay.drain(context)
-    finally:
-        chunks.clear()
 
 
 async def count_rows_passthrough(
@@ -323,7 +322,7 @@ def add_bloom_prefilter(
         LIBCUDF_DEFAULT_HASH_SEED,
         bloom_bytes,
     )
-    ch_filter = context.create_channel()
+    ch_filter: Channel[BloomFilterChunk] = context.create_channel()
     execution.add_channel(ch_filter)
     execution.add_task(
         bloom.build(

@@ -22,9 +22,9 @@
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
@@ -52,6 +52,10 @@ namespace {
 
 template <bool has_nulls>
 struct row_lexicographic_tagged_comparator {
+  // merge() requires identical recursive types before constructing the merge queue.
+  using physical_comparator =
+    cudf::detail::row::lexicographic::sorting_physical_element_comparator<true>;
+
   row_lexicographic_tagged_comparator(table_device_view const lhs,
                                       table_device_view const rhs,
                                       device_span<order const> const column_order,
@@ -70,11 +74,13 @@ struct row_lexicographic_tagged_comparator {
     table_device_view const* ptr_right_dview{r_side == side::LEFT ? &_lhs : &_rhs};
     auto const comparator = [&]() {
       if constexpr (has_nulls) {
-        return cudf::detail::row::lexicographic::device_row_comparator<false, bool>{
-          has_nulls, *ptr_left_dview, *ptr_right_dview, _column_order, _null_precedence};
+        return cudf::detail::row::lexicographic::
+          device_row_comparator<false, bool, physical_comparator>{
+            has_nulls, *ptr_left_dview, *ptr_right_dview, _column_order, _null_precedence};
       } else {
-        return cudf::detail::row::lexicographic::device_row_comparator<false, bool>{
-          has_nulls, *ptr_left_dview, *ptr_right_dview, _column_order};
+        return cudf::detail::row::lexicographic::
+          device_row_comparator<false, bool, physical_comparator>{
+            has_nulls, *ptr_left_dview, *ptr_right_dview, _column_order};
       }
     }();
 
@@ -335,7 +341,8 @@ index_vector generate_merged_indices_nested(table_view const& left_table,
 struct column_merger {
   explicit column_merger(index_vector const& row_order) : row_order_(row_order) {}
 
-  template <typename Element, CUDF_ENABLE_IF(not is_rep_layout_compatible<Element>())>
+  template <typename Element>
+    requires(not cudf::concepts::rep_layout_compatible<Element>)
   std::unique_ptr<column> operator()(column_view const&,
                                      column_view const&,
                                      cuda::stream_ref,
@@ -346,12 +353,11 @@ struct column_merger {
 
   // column merger operator;
   //
-  template <typename Element>
+  template <cudf::concepts::rep_layout_compatible Element>
   std::unique_ptr<column> operator()(column_view const& lcol,
                                      column_view const& rcol,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr) const
-    requires(is_rep_layout_compatible<Element>())
   {
     auto lsz         = lcol.size();
     auto merged_size = lsz + rcol.size();

@@ -15,6 +15,7 @@
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/search.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -49,12 +50,11 @@ __device__ auto inline get_scalar_value(ScalarDView d_scalar)
 }
 
 struct contains_scalar_dispatch {
-  // SFINAE with conditional return type because we need to support device lambda in this function.
-  // This is required due to a limitation of nvcc.
+  // The constraints must be mutually exclusive because we need to support device lambda in this
+  // function. This is required due to a limitation of nvcc.
   template <typename Element>
-  std::enable_if_t<!is_nested<Element>(), bool> operator()(column_view const& haystack,
-                                                           scalar const& needle,
-                                                           cuda::stream_ref stream) const
+    requires(not cudf::concepts::nested<Element>)
+  bool operator()(column_view const& haystack, scalar const& needle, cuda::stream_ref stream) const
   {
     CUDF_EXPECTS(cudf::have_same_types(haystack, needle),
                  "Scalar and column types must match",
@@ -83,10 +83,8 @@ struct contains_scalar_dispatch {
              mr.as_temporary()) > 0;
   }
 
-  template <typename Element>
-  std::enable_if_t<is_nested<Element>(), bool> operator()(column_view const& haystack,
-                                                          scalar const& needle,
-                                                          cuda::stream_ref stream) const
+  template <cudf::concepts::nested Element>
+  bool operator()(column_view const& haystack, scalar const& needle, cuda::stream_ref stream) const
   {
     CUDF_EXPECTS(cudf::have_same_types(haystack, needle),
                  "Scalar and column types must match",
@@ -113,7 +111,11 @@ struct contains_scalar_dispatch {
     auto const check_nulls      = haystack.has_nulls();
     auto const haystack_cdv_ptr = column_device_view::create(haystack, stream, temp_mr);
 
-    auto const d_comp = comparator.equal_to<true>(nullate::DYNAMIC{has_nulls});
+    // have_same_types() above includes the scales of nested decimal leaves.
+    using physical_comparator =
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
+    auto const d_comp = comparator.equal_to<true>(
+      nullate::DYNAMIC{has_nulls}, null_equality::EQUAL, physical_comparator{});
 
     // Using a temporary buffer for intermediate transform results from the lambda containing
     // the comparator speeds up compile-time significantly without much degradation in

@@ -8,6 +8,7 @@
 #include <cudf/detail/copy_if_else.cuh>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/operators/math.cuh>
 #include <cudf/detail/replace.hpp>
 #include <cudf/replace.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -19,7 +20,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
-#include <cuda/std/limits>
+#include <cuda/std/concepts>
 #include <cuda/stream>
 #include <thrust/transform.h>
 
@@ -28,13 +29,12 @@ namespace detail {
 namespace {
 
 struct replace_nans_functor {
-  template <typename T, typename Replacement>
+  template <cuda::std::floating_point T, typename Replacement>
   std::unique_ptr<column> operator()(column_view const& input,
                                      Replacement const& replacement,
                                      bool replacement_nullable,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
-    requires(std::is_floating_point_v<T>)
   {
     CUDF_EXPECTS(input.type() == replacement.type(),
                  "Input and replacement must be of the same type");
@@ -45,7 +45,7 @@ struct replace_nans_functor {
     size_type size         = input.size();
 
     auto predicate = [dinput = *input_device_view] __device__(auto i) {
-      return dinput.is_null(i) or !std::isnan(dinput.element<T>(i));
+      return dinput.is_null(i) or cudf::detail::ops::is_not_nan(dinput.element<T>(i));
     };
 
     auto input_iterator =
@@ -64,7 +64,7 @@ struct replace_nans_functor {
 
   template <typename T, typename... Args>
   std::unique_ptr<column> operator()(Args&&...)
-    requires(!std::is_floating_point_v<T>)
+    requires(not cuda::std::floating_point<T>)
   {
     CUDF_FAIL("NAN is not supported in a Non-floating point type column");
   }
@@ -127,10 +127,7 @@ struct normalize_nans_and_zeros_lambda {
   cudf::column_device_view in;
   T __device__ operator()(cudf::size_type i)
   {
-    auto e = in.element<T>(i);
-    if (isnan(e)) { return cuda::std::numeric_limits<T>::quiet_NaN(); }
-    if (T{0.0} == e) { return T{0.0}; }
-    return e;
+    return cudf::detail::ops::normalize_nans_and_zeros(in.element<T>(i));
   }
 };
 
@@ -140,11 +137,10 @@ struct normalize_nans_and_zeros_lambda {
  */
 struct normalize_nans_and_zeros_kernel_forwarder {
   // floats and doubles. what we really care about.
-  template <typename T>
+  template <cuda::std::floating_point T>
   void operator()(cudf::column_device_view in,
                   cudf::mutable_column_device_view out,
                   cuda::stream_ref stream)
-    requires(std::is_floating_point_v<T>)
   {
     thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                       cuda::counting_iterator<cudf::size_type>{0},
@@ -156,7 +152,7 @@ struct normalize_nans_and_zeros_kernel_forwarder {
   // if we get in here for anything but a float or double, that's a problem.
   template <typename T, typename... Args>
   void operator()(Args&&...)
-    requires(not std::is_floating_point_v<T>)
+    requires(not cuda::std::floating_point<T>)
   {
     CUDF_FAIL("Unexpected non floating-point type.");
   }

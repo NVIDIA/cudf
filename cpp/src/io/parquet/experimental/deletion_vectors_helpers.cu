@@ -8,12 +8,12 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
@@ -70,11 +70,12 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   auto const num_row_groups = static_cast<size_type>(row_group_num_rows.size());
 
   if (row_group_offsets.empty()) {
-    auto row_indices = rmm::device_buffer(num_rows * sizeof(size_t), stream, mr.get_output_mr());
-    auto row_indices_iter = static_cast<size_t*>(row_indices.data());
+    auto row_indices =
+      cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
+    auto row_indices_iter = row_indices.begin();
     thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                      row_indices_iter,
-                     row_indices_iter + num_rows,
+                     row_indices.end(),
                      start_row.value_or(size_t{0}));
     return std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::UINT64},
@@ -94,11 +95,12 @@ std::unique_ptr<cudf::column> compute_row_index_column(
                "Encountered a mismatch in the number of rows in the row index column and the "
                "number of rows in the row group(s)");
 
-  auto row_indices      = rmm::device_buffer(num_rows * sizeof(size_t), stream, mr.get_output_mr());
-  auto row_indices_iter = static_cast<size_t*>(row_indices.data());
+  auto row_indices =
+    cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
+  auto row_indices_iter = row_indices.begin();
   thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                row_indices_iter,
-               row_indices_iter + num_rows,
+               row_indices.end(),
                1);
 
   auto row_group_keys = cuda::device_buffer<size_type>(
@@ -274,18 +276,15 @@ size_t compute_deleted_row_count(
   cudf::column_view const& row_index_column,
   cudf::host_span<std::reference_wrapper<cudf::roaring_bitmap const> const> deletion_vector_refs,
   cudf::host_span<size_type const> deletion_vector_row_counts,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
-  auto row_mask_column = compute_row_mask_column(row_index_column,
-                                                 deletion_vector_refs,
-                                                 deletion_vector_row_counts,
-                                                 stream,
-                                                 cudf::get_current_device_resource_ref());
-  return static_cast<size_t>(
-    thrust::count(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                  row_mask_column->view().begin<bool>(),
-                  row_mask_column->view().end<bool>(),
-                  true));
+  auto row_mask_column = compute_row_mask_column(
+    row_index_column, deletion_vector_refs, deletion_vector_row_counts, stream, mr.as_temporary());
+  return static_cast<size_t>(thrust::count(cudf::detail::exec_policy_nosync(stream, mr),
+                                           row_mask_column->view().begin<bool>(),
+                                           row_mask_column->view().end<bool>(),
+                                           true));
 }
 
 namespace {
@@ -370,11 +369,12 @@ std::unique_ptr<cudf::column> compute_partial_row_mask_column(
 size_t compute_partial_deleted_row_count(cudf::column_view const& row_index_column,
                                          std::queue<cudf::roaring_bitmap>& deletion_vectors,
                                          std::queue<size_type>& deletion_vector_row_counts,
-                                         cuda::stream_ref stream)
+                                         cuda::stream_ref stream,
+                                         cudf::memory_resources mr)
 {
   auto [_, dv_refs, dv_row_counts] =
     consume_deletion_vectors(row_index_column.size(), deletion_vectors, deletion_vector_row_counts);
-  return compute_deleted_row_count(row_index_column, dv_refs, dv_row_counts, stream);
+  return compute_deleted_row_count(row_index_column, dv_refs, dv_row_counts, stream, mr);
 }
 
 }  // namespace cudf::io::parquet::experimental

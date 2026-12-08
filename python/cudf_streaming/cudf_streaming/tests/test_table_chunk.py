@@ -16,7 +16,7 @@ from cudf_streaming.table_chunk import (
     TableChunk,
     make_table_chunks_available_or_wait,
 )
-from cudf_streaming.testing import assert_eq
+from cudf_streaming.testing import assert_eq, record_reservation_events
 from rapidsmpf.cuda_stream import is_equal_streams
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.content_description import ContentDescription
@@ -378,13 +378,12 @@ def test_make_available_and_spill_reservation_context(
     reservation_context = ReservationContextCreator().create()
     expect, host_chunk = _host_chunk(context, stream)
 
-    br.start_reservation_event_recording()
-    result = host_chunk.make_available_and_spill(
-        br,
-        allow_overbooking=True,
-        reservation_context=reservation_context if with_context else None,
-    )
-    events = br.stop_reservation_event_recording().events
+    with record_reservation_events(br) as events:
+        result = host_chunk.make_available_and_spill(
+            br,
+            allow_overbooking=True,
+            reservation_context=reservation_context if with_context else None,
+        )
 
     assert_eq(expect, result.table_view())
     assert events
@@ -420,9 +419,8 @@ def test_make_available_or_wait_reservation_context(
         )
         result_holder.append(result)
 
-    br.start_reservation_event_recording()
-    run_actor_network(context, actors=[test_actor(context)])
-    events = br.stop_reservation_event_recording().events
+    with record_reservation_events(br) as events:
+        run_actor_network(context, actors=[test_actor(context)])
 
     assert_eq(expect, result_holder[0].table_view())
     assert events

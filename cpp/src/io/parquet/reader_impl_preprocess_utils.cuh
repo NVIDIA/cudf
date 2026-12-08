@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <future>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace cudf::io::parquet::detail {
@@ -51,7 +52,6 @@ void generate_depth_remappings(
  * @brief Reads compressed page data to device memory.
  *
  * @param sources Dataset sources
- * @param page_data Buffers to hold compressed page data for each chunk
  * @param chunks List of column chunk descriptors
  * @param begin_chunk Index of first column chunk to read
  * @param end_chunk Index after the last column chunk to read
@@ -60,18 +60,17 @@ void generate_depth_remappings(
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned device buffers
  *
- * @return A future object for reading synchronization
+ * @return The buffers that own the compressed page data and a future for read completion
  */
-[[nodiscard]] std::future<void> read_column_chunks_async(
-  std::vector<std::unique_ptr<datasource>> const& sources,
-  cudf::host_span<rmm::device_buffer> page_data,
-  cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
-  size_t begin_chunk,
-  size_t end_chunk,
-  std::vector<size_t> const& column_chunk_offsets,
-  std::vector<size_type> const& chunk_source_map,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr);
+[[nodiscard]] std::pair<std::vector<cuda::device_buffer<uint8_t>>, std::future<void>>
+read_column_chunks_async(std::vector<std::unique_ptr<datasource>> const& sources,
+                         cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
+                         size_t begin_chunk,
+                         size_t end_chunk,
+                         std::vector<size_t> const& column_chunk_offsets,
+                         std::vector<size_type> const& chunk_source_map,
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr);
 
 /**
  * @brief Count the total number of pages using page index information.

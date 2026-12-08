@@ -474,7 +474,7 @@ auto compute_ranks(column_view const& input,
                             column_null_order,
                             false /*percentage*/,
                             stream,
-                            mr.get_output_mr());
+                            mr);
 }
 
 /**

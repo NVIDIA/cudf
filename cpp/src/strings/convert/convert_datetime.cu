@@ -31,6 +31,7 @@
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.min.h>
+#include <cuda/std/cstdlib>
 #include <cuda/std/optional>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -114,7 +115,7 @@ struct format_compiler {
   format_compiler(std::string_view fmt,
                   cuda::stream_ref stream,
                   specifier_map extra_specifiers = {})
-    : format(fmt), d_items(stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init)
+    : format(fmt), d_items(stream, cudf::get_current_device_resource_ref())
   {
     specifiers.insert(extra_specifiers.begin(), extra_specifiers.end());
     auto items  = cudf::detail::make_empty_host_vector<format_item>(format.length(), stream);
@@ -872,6 +873,19 @@ struct datetime_formatter_fn {
             bytes += d_format_names.element<cudf::string_view>(month_idx).size_bytes();
           break;
         }
+        case 'Y':    // year
+        case 'G': {  // ISO year
+          bytes += item.length;
+          // only compute the year when the timestamp is before the epoch
+          if (tstamp.time_since_epoch().count() < 0) {
+            if (!days.has_value()) { days = days_from_timestamp(); }
+            auto const ymd = cuda::std::chrono::year_month_day(days.value());
+            auto const year =
+              item.value == 'G' ? get_iso_week_year(ymd).second : static_cast<int32_t>(ymd.year());
+            bytes += static_cast<size_type>(is_negative_year(tstamp, year));  // for the '-' sign
+          }
+          break;
+        }
         case 'p':  // AM/PM
         {
           auto const times = get_time_components(tstamp.time_since_epoch().count());
@@ -947,6 +961,20 @@ struct datetime_formatter_fn {
                  .count();
   }
 
+  /**
+   * @brief Returns true if a '-' sign should be written for the given year.
+   *
+   * A year within the range of `cuda::std::chrono::year` is negative only for timestamps
+   * before the epoch. Years beyond that range (about ±32767) wrap to the opposite sign:
+   * a large positive timestamp can produce a negative year and a large negative timestamp
+   * a positive one. Checking the timestamp keeps the output size consistent in those cases.
+   * The same check must be used by both the size computation and the writer.
+   */
+  __device__ bool is_negative_year(T const tstamp, int32_t const year) const
+  {
+    return (tstamp.time_since_epoch().count() < 0) && (year < 0);
+  }
+
   __device__ int32_t get_day_of_year(cuda::std::chrono::year_month_day const& ymd) const
   {
     auto const month               = static_cast<uint32_t>(ymd.month());
@@ -979,13 +1007,18 @@ struct datetime_formatter_fn {
       // special logic for each specifier
       switch (item.value) {
         case 'Y':  // 4-digit year
-          copy_value = static_cast<int32_t>(ymd.year());
+        {
+          auto const year = static_cast<int32_t>(ymd.year());
+          if (is_negative_year(tstamp, year)) { *ptr++ = '-'; }
+          copy_value = cuda::std::abs(year);
           break;
+        }
         case 'y':  // 2-digit year
         {
-          auto year = static_cast<int32_t>(ymd.year());
-          // remove hundredths digits and above
-          copy_value = year - ((year / 100) * 100);
+          // last 2 digits of the year using floor-modulo for negative years (-1970 -> 30)
+          // to match strftime and polars
+          auto const year = static_cast<int32_t>(ymd.year());
+          copy_value      = ((year % 100) + 100) % 100;
           break;
         }
         case 'm':  // month
@@ -1068,7 +1101,8 @@ struct datetime_formatter_fn {
         case 'V':    // ISO week number
         case 'G': {  // ISO year number
           auto const [week, year] = get_iso_week_year(ymd);
-          copy_value              = item.value == 'G' ? year : week;
+          if (item.value == 'G' && is_negative_year(tstamp, year)) { *ptr++ = '-'; }
+          copy_value = item.value == 'G' ? cuda::std::abs(year) : week;
           break;
         }
         case 'a':    // abbreviated day of the week
@@ -1112,7 +1146,7 @@ struct datetime_formatter_fn {
 };
 
 //
-using strings_children = std::pair<std::unique_ptr<cudf::column>, rmm::device_uvector<char>>;
+using strings_children = std::pair<std::unique_ptr<cudf::column>, cuda::device_buffer<char>>;
 struct dispatch_from_timestamps_fn {
   template <cudf::concepts::timestamp T>
   strings_children operator()(column_device_view const& d_timestamps,
@@ -1173,7 +1207,7 @@ std::unique_ptr<column> from_timestamps(column_view const& timestamps,
 
   return make_strings_column(timestamps.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              timestamps.null_count(),
                              cudf::detail::copy_bitmask(timestamps, stream, mr));
 }

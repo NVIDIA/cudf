@@ -262,9 +262,9 @@ TEST_F(HashPartition, LargePartitionCountWithNulls)
 
 TEST_F(HashPartition, ManyBlocksSlicedMixedTypes)
 {
-  // Enough rows for each thread to process several of them, with an offset in every column. The
-  // offset keeps the decimal128 data 128-byte aligned, which thrust::scatter needs to copy it
-  // correctly on sm_90.
+  // Enough rows for each thread to process several of them, with an offset in every column. With
+  // an offset of one row this test failed on the CUDA 12.9 H100 CI job only, for a reason that is
+  // not known yet, so the offset is eight rows.
   cudf::size_type const num_rows = 1'000'016;
   auto const iter                = cuda::counting_iterator<int64_t>{0};
   auto const valids   = cuda::transform_iterator(iter, [](auto i) { return i % 7 != 0; });

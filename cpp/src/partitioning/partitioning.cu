@@ -346,6 +346,10 @@ template <typename Kernel>
 /**
  * @brief Allows `kernel` to use all of the shared memory of a thread block.
  *
+ * The attribute is process-wide and stays raised after this call. It is never lowered, because a
+ * concurrent launch of `kernel` may still need it. Launches that request less shared memory are
+ * unaffected, since this only raises the launch limit.
+ *
  * @param kernel The kernel
  * @param device The device running `kernel`
  */

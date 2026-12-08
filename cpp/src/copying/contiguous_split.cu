@@ -1310,72 +1310,6 @@ CUDF_KERNEL void copy_partitions_fused_for(IndexToDstBuf index_to_buffer,
 }
 
 /**
- * @brief Returns whether a descriptor width is one of the supported scalar widths.
- */
-__device__ bool is_supported_width(std::size_t width)
-{
-  return width == sizeof(std::uint8_t) || width == sizeof(std::uint16_t) ||
-         width == sizeof(std::uint32_t) || width == sizeof(std::uint64_t);
-}
-
-/**
- * @brief Returns the encoded byte count described by one segment.
- */
-__device__ std::size_t segment_wire_size(detail::fused_for_segment const& segment)
-{
-  auto const count = static_cast<std::size_t>(segment.element_count);
-  auto const width = static_cast<std::size_t>(segment.wire_width);
-  return segment.is_bitpacked() ? cudf::detail::div_rounding_up_safe(count * width, bits_per_byte)
-                                : count * width;
-}
-
-/**
- * @brief Validates the canonical shape and buffer bounds of one device descriptor.
- */
-__device__ bool is_valid_segment(detail::fused_for_segment const& segment,
-                                 std::size_t wire_size,
-                                 std::size_t logical_size)
-{
-  auto const logical_width = static_cast<std::size_t>(segment.logical_width);
-  auto const wire_width    = static_cast<std::size_t>(segment.wire_width);
-  auto const in_bounds     = [&](std::size_t logical_bytes, std::size_t wire_bytes) {
-    return segment.logical_offset <= logical_size &&
-           logical_bytes <= logical_size - segment.logical_offset &&
-           segment.wire_offset <= wire_size && wire_bytes <= wire_size - segment.wire_offset;
-  };
-  auto const count = static_cast<std::size_t>(segment.element_count);
-
-  if (segment.layout == detail::fused_for_layout::lanes) {
-    // The lane widths live in the wire header, which `decode_lanes_segment` checks.
-    auto const lanes = static_cast<std::size_t>(segment.lane_count);
-    return cuda::std::has_single_bit(lanes) && lanes <= static_cast<std::size_t>(max_lanes) &&
-           segment.logical_width == lane_bytes && wire_width == 0 && segment.reference == 0 &&
-           segment.logical_offset % sizeof(std::uint64_t) == 0 &&
-           segment.wire_offset % sizeof(std::uint64_t) == 0 &&
-           in_bounds(count * lanes * sizeof(std::uint64_t), lane_header_bytes(lanes));
-  }
-  if (segment.lane_count != 0 || !is_supported_width(logical_width)) { return false; }
-  if (segment.layout == detail::fused_for_layout::linear) {
-    return logical_width > sizeof(std::uint8_t) && wire_width == 0 &&
-           segment.wire_offset % sizeof(std::uint64_t) == 0 &&
-           in_bounds(count * logical_width, sizeof(std::uint64_t));
-  }
-  if (segment.layout != detail::fused_for_layout::byte_aligned && !segment.is_bitpacked()) {
-    return false;
-  }
-
-  if (segment.is_bitpacked()) {
-    if (logical_width == sizeof(std::uint8_t) || wire_width >= logical_width * bits_per_byte) {
-      return false;
-    }
-  } else if (!is_supported_width(wire_width) || wire_width > logical_width) {
-    return false;
-  }
-
-  return in_bounds(count * logical_width, segment_wire_size(segment));
-}
-
-/**
  * @brief Reconstructs byte-aligned offsets into logical-width values.
  */
 template <typename Logical, typename Offset>
@@ -1451,37 +1385,30 @@ __device__ void decode_encoded_segment(std::uint8_t const* wire,
 }
 
 /**
- * @brief Reconstructs the rows of a validated lanes segment, each row written whole.
+ * @brief Reconstructs the rows of a lanes segment, each row written whole.
  *
- * Checks the lane widths in the segment's wire header and that the streams they describe fit the
- * wire buffer. Every thread of the block must call this.
+ * Every thread of the block must call this.
  */
 __device__ void decode_lanes_segment(std::uint8_t const* wire,
                                      std::uint8_t* logical,
-                                     detail::fused_for_segment const& segment,
-                                     std::size_t wire_size)
+                                     detail::fused_for_segment const& segment)
 {
   __shared__ std::uint64_t references[max_lanes];
   __shared__ std::uint8_t lane_bits[max_lanes];
   __shared__ std::size_t stream_offsets[max_lanes];
-  __shared__ bool valid;
   auto const lanes  = static_cast<int>(segment.lane_count);
   auto const rows   = static_cast<std::size_t>(segment.element_count);
   auto const* input = wire + segment.wire_offset;
   if (threadIdx.x == 0) {
     auto offset = lane_header_bytes(lanes);
-    valid       = true;
     for (int lane = 0; lane < lanes; ++lane) {
       references[lane]     = reinterpret_cast<std::uint64_t const*>(input)[lane];
       lane_bits[lane]      = input[lanes * sizeof(std::uint64_t) + lane];
       stream_offsets[lane] = offset;
-      valid                = valid && lane_bits[lane] <= raw_lane_bits;
       offset += lane_stream_bytes(rows, lane_bits[lane]);
     }
-    valid = valid && offset <= wire_size - segment.wire_offset;
   }
   __syncthreads();
-  if (!valid) { CUDF_UNREACHABLE("Invalid fused FOR lanes segment"); }
 
   // As in the encoder, each thread handles one lane, and the writes are contiguous across the warp.
   auto* const values       = reinterpret_cast<std::uint64_t*>(logical + segment.logical_offset);
@@ -1505,7 +1432,7 @@ __device__ void decode_lanes_segment(std::uint8_t const* wire,
 }
 
 /**
- * @brief Reconstructs a validated linear segment: value `i` is `reference + i * step`.
+ * @brief Reconstructs a linear segment: value `i` is `reference + i * step`.
  */
 template <typename Logical>
 __device__ void decode_linear_segment(std::uint8_t const* wire,
@@ -1522,15 +1449,14 @@ __device__ void decode_linear_segment(std::uint8_t const* wire,
 }
 
 /**
- * @brief Reconstructs one validated raw or encoded segment.
+ * @brief Reconstructs one raw or encoded segment.
  */
 __device__ void decode_segment(std::uint8_t const* wire,
                                std::uint8_t* logical,
-                               detail::fused_for_segment const& segment,
-                               std::size_t wire_size)
+                               detail::fused_for_segment const& segment)
 {
   if (segment.layout == detail::fused_for_layout::lanes) {
-    decode_lanes_segment(wire, logical, segment, wire_size);
+    decode_lanes_segment(wire, logical, segment);
     return;
   }
   if (segment.layout == detail::fused_for_layout::linear) {
@@ -1572,20 +1498,17 @@ constexpr int decode_blocks_per_sm()
 }
 
 /**
- * @brief Validates and reconstructs each fused-FOR segment independently.
+ * @brief Reconstructs each fused-FOR segment independently.
+ *
+ * As `cudf::unpack` trusts packed data, the decode trusts the descriptors of the payload it is
+ * given.
  */
 CUDF_KERNEL void __launch_bounds__(threads_per_block, decode_blocks_per_sm())
   decode_segments(std::uint8_t const* wire,
                   std::uint8_t* logical,
-                  detail::fused_for_segment const* segments,
-                  std::size_t wire_size,
-                  std::size_t logical_size)
+                  detail::fused_for_segment const* segments)
 {
-  auto const& segment = segments[blockIdx.x];
-  if (!is_valid_segment(segment, wire_size, logical_size)) {
-    CUDF_UNREACHABLE("Invalid fused FOR segment descriptor");
-  }
-  decode_segment(wire, logical, segment, wire_size);
+  decode_segment(wire, logical, segments[blockIdx.x]);
 }
 
 }  // namespace fused_for_impl
@@ -4588,9 +4511,7 @@ packed_columns decode_fused_for(fused_for_packed_columns&& input,
       decode_segments<<<input.segment_count, fused_for_impl::threads_per_block, 0, stream.get()>>>(
         wire,
         static_cast<std::uint8_t*>(output->data()),
-        reinterpret_cast<fused_for_segment const*>(wire),
-        wire_size,
-        input.logical_data_size);
+        reinterpret_cast<fused_for_segment const*>(wire));
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 

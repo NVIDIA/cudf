@@ -94,9 +94,7 @@ if TYPE_CHECKING:
         ActorBoundQuentIRExecutionState,
         UnboundQuentIRExecutionState,
     )
-    from cudf_polars.quent._reservation_sites import (
-        ReservationSite,  # TODO: confirm this import is safe
-    )
+    from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.streaming.rank_aware_source import RankAwareSource
     from cudf_polars.typing import CSECache, ClosedInterval, Schema, Slice as Zlice

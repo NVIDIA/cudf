@@ -1544,8 +1544,8 @@ __device__ void finish_page_encode(state_buf* s,
     uint8_t const* const base = s->page.page_data + s->page.max_hdr_size;
     auto actual_data_size     = static_cast<uint32_t>(end_ptr - base);
     if (actual_data_size > s->page.max_data_size) {
-      // Clamp to the buffer so the compression and gather steps stay in bounds until the host
-      // reports the error
+      // Clamp so compression and gather stay in bounds. The encoder already wrote past the buffer,
+      // so the host must fail the write.
       set_error(static_cast<kernel_error::value_type>(encode_error::PAGE_DATA_OVERRUN), error_code);
       end_ptr          = base + s->page.max_data_size;
       actual_data_size = s->page.max_data_size;

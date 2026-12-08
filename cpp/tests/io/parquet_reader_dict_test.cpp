@@ -134,7 +134,7 @@ void write_parquet(cudf::table_view const& input,
 cudf::io::table_with_metadata read_parquet_as_dict(std::string const& filepath)
 {
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .output_dict_columns(true)
+                           .dict32_encoded_columns({})
                            .build();
   return cudf::io::read_parquet(read_opts);
 }
@@ -183,7 +183,7 @@ void write_parquet_adaptive(cudf::table_view const& input,
 
 // Build a  flat, low-cardinality string column in which one entire row group is all-null while
 // every other row group is normal low-cardinality data. The column is returned as a DICTIONARY32
-// column when `output_dict_columns` is enabled.
+// column when `dict32_encoded_columns` selects all columns.
 cudf::test::strings_column_wrapper make_strings_with_null_row_group()
 {
   std::mt19937 engine(seed);
@@ -204,7 +204,7 @@ cudf::test::strings_column_wrapper make_strings_with_null_row_group()
 struct ParquetReaderDictTest : public cudf::test::BaseFixture {};
 
 // A flat string column that is fully dictionary-encoded in every row group should be returned
-// as a DICTIONARY32 column when `output_dict_columns` is enabled, and the decoded keys
+// as a DICTIONARY32 column when `dict32_encoded_columns` selects all columns, and the decoded keys
 // should match the original input.
 TEST_F(ParquetReaderDictTest, FlatStringDictTranscode)
 {
@@ -231,7 +231,8 @@ TEST_F(ParquetReaderDictTest, FlatStringDictTranscode)
 
   auto const read_col = read_table->view().column(0);
   ASSERT_EQ(read_col.type().id(), cudf::type_id::DICTIONARY32)
-    << "Expected the reader to produce a DICTIONARY32 column when output_dict_columns is on";
+    << "Expected the reader to produce a DICTIONARY32 column when dict32_encoded_columns selects "
+       "all columns";
 
   cudf::dictionary_column_view dict_read_view(read_col);
   auto const decoded_read = cudf::dictionary::decode(dict_read_view);
@@ -261,7 +262,8 @@ TEST_F(ParquetReaderDictTest, FlatStringNoTranscodeByDefault)
 }
 
 // List<string> is not eligible for Parquet-dictionary → DICTIONARY32 transcode (flat string columns
-// only). With `output_dict_columns` enabled, the reader still round-trips as LIST<STRING>.
+// only). With `dict32_encoded_columns` selecting all columns, the reader still round-trips as
+// LIST<STRING>.
 TEST_F(ParquetReaderDictTest, ListOfStringsDictEncodedWithTryOutputDictOption)
 {
   auto list_col = make_low_cardinality_lists_of_strings();
@@ -277,7 +279,8 @@ TEST_F(ParquetReaderDictTest, ListOfStringsDictEncodedWithTryOutputDictOption)
 
   auto const read_col = read_table->view().column(0);
   ASSERT_EQ(read_col.type().id(), cudf::type_id::LIST)
-    << "List<string> must remain LIST when output_dict_columns is on (transcode is flat-only)";
+    << "List<string> must remain LIST when dict32_encoded_columns selects all columns (transcode "
+       "is flat-only)";
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(list_col->view(), read_col);
 }
 
@@ -393,8 +396,8 @@ void expect_fast_path_keys(cudf::column_view const& expected, cudf::column_view 
 
 }  // namespace
 
-// A filter combined with `output_dict_columns`. The filter references only the key column, so the
-// string column still takes the direct transcode fast path and the filter is applied to its
+// A filter combined with `dict32_encoded_columns`. The filter references only the key column, so
+// the string column still takes the direct transcode fast path and the filter is applied to its
 // DICTIONARY32 column. The key column is projected through unchanged.
 TEST_F(ParquetReaderDictTest, FilterWithOutputDictColumns)
 {
@@ -416,7 +419,7 @@ TEST_F(ParquetReaderDictTest, FilterWithOutputDictColumns)
   ASSERT_LT(expected->num_rows(), num_rows) << "filter must remove some rows to be meaningful";
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .output_dict_columns(true)
+                           .dict32_encoded_columns({})
                            .filter(filter_expr)
                            .build();
   auto const read_table = cudf::io::read_parquet(read_opts).tbl;
@@ -456,7 +459,7 @@ TEST_F(ParquetReaderDictTest, FilterOnStringColumnWithOutputDictColumns)
   ASSERT_LT(expected->num_rows(), num_rows) << "filter must remove some rows to be meaningful";
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .output_dict_columns(true)
+                           .dict32_encoded_columns({})
                            .filter(filter_expr)
                            .build();
   auto const read_table = cudf::io::read_parquet(read_opts).tbl;
@@ -472,7 +475,7 @@ TEST_F(ParquetReaderDictTest, FilterOnStringColumnWithOutputDictColumns)
 // Non-happy test (Fast path ineligible): a column whose chunks mix dictionary and PLAIN data pages.
 // cuDF decides dictionary use per column-chunk, so a small dictionary budget over mixed-cardinality
 // data yields some dictionary-encoded row groups and some PLAIN-encoded ones. The PLAIN pages
-// disqualify the column from the fast path; `output_dict_columns` still produces a correct
+// disqualify the column from the fast path; `dict32_encoded_columns` still produces a correct
 // DICTIONARY32 via the fallback encode.
 TEST_F(ParquetReaderDictTest, MixedDictAndPlainPagesFallback)
 {
@@ -488,7 +491,7 @@ TEST_F(ParquetReaderDictTest, MixedDictAndPlainPagesFallback)
 
   auto const read_col = read_table->view().column(0);
   ASSERT_EQ(read_col.type().id(), cudf::type_id::DICTIONARY32)
-    << "output_dict_columns must still yield DICTIONARY32 via the fallback encode";
+    << "dict32_encoded_columns must still yield DICTIONARY32 via the fallback encode";
   auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view(read_col));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(input_col, decoded->view());
 }
@@ -508,7 +511,7 @@ TEST_F(ParquetReaderDictTest, SkipRowsNumRowsDictTranscode)
   cudf::size_type const rows = 2 * row_group_size + 40;
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .output_dict_columns(true)
+                           .dict32_encoded_columns({})
                            .skip_rows(skip)
                            .num_rows(rows)
                            .build();
@@ -537,7 +540,7 @@ TEST_F(ParquetReaderDictTest, ChunkedReadDictTranscode)
   write_parquet(input_tbl, filepath);
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .output_dict_columns(true)
+                           .dict32_encoded_columns({})
                            .build();
   // Small byte limit so the read is split across multiple output chunks.
   auto reader = cudf::io::chunked_parquet_reader(/*chunk_read_limit=*/16 * 1024, read_opts);
@@ -595,7 +598,8 @@ TEST_F(ParquetReaderDictTest, MultiColumnMixedEligibility)
   // List<string> column: not eligible, remains LIST<STRING>.
   auto const read_list = read_table->view().column(1);
   ASSERT_EQ(read_list.type().id(), cudf::type_id::LIST)
-    << "List<string> must remain LIST when output_dict_columns is on (transcode is flat-only)";
+    << "List<string> must remain LIST when dict32_encoded_columns selects all columns (transcode "
+       "is flat-only)";
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(list_col->view(), read_list);
 
   // Non-string column: unchanged INT32.
@@ -885,30 +889,29 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsChunkedRead)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_b, cudf::concatenate(b_views)->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsAndOutputDictColumnsAreExclusive)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsDefaultIsNone)
 {
-  auto options = cudf::io::parquet_reader_options::builder().build();
+  auto const options = cudf::io::parquet_reader_options::builder().build();
+  EXPECT_FALSE(options.get_dict32_encoded_columns().has_value());
+}
 
-  options.enable_output_dict_columns(true);
-  EXPECT_THROW(options.set_dict32_encoded_columns({"a"}), cudf::logic_error);
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsEmptySelectsAllStringColumns)
+{
+  auto key_col = make_int_key_column();
+  auto col_a   = make_low_cardinality_strings();
+  auto col_b   = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
+
+  auto const input_tbl = cudf::table_view{{key_col, col_a, col_b}};
+  auto const filepath =
+    temp_env->get_temp_filepath("Dict32EncodedColumnsEmptySelectsAllStringColumns.parquet");
+  write_parquet(input_tbl, filepath, {"key", "a", "b"});
+
+  auto options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}).build();
   options.set_dict32_encoded_columns({});
+  auto const read_table = cudf::io::read_parquet(options).tbl;
+  ASSERT_EQ(read_table->num_columns(), 3);
 
-  options.enable_output_dict_columns(false);
-  options.set_dict32_encoded_columns({"a"});
-  EXPECT_THROW(options.enable_output_dict_columns(true), cudf::logic_error);
-  options.enable_output_dict_columns(false);
-  EXPECT_EQ(options.get_dict32_encoded_columns(), std::vector<std::string>{"a"});
-
-  options.set_dict32_encoded_columns({});
-  options.enable_output_dict_columns(true);
-  EXPECT_TRUE(options.is_enabled_output_dict_columns());
-
-  EXPECT_THROW(
-    cudf::io::parquet_reader_options::builder().output_dict_columns(true).dict32_encoded_columns(
-      {"a"}),
-    cudf::logic_error);
-  EXPECT_THROW(
-    cudf::io::parquet_reader_options::builder().dict32_encoded_columns({"a"}).output_dict_columns(
-      true),
-    cudf::logic_error);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(key_col, read_table->view().column(0));
+  expect_dictionary_of(col_a, read_table->view().column(1));
+  expect_dictionary_of(col_b, read_table->view().column(2));
 }

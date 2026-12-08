@@ -1963,7 +1963,9 @@ def test_read_parquet_prepend_source_index_column_with_filter(
 
 
 @pytest.mark.parametrize("use_builder", [True, False])
-def test_read_parquet_output_dict_columns(tmp_path, use_builder):
+def test_read_parquet_dict32_encoded_columns_empty_selects_all(
+    tmp_path, use_builder
+):
     path = tmp_path / "strings.parquet"
     pq.write_table(
         pa.table({"a": ["x", None, "y", "x"], "b": [1, 2, 3, 4]}), path
@@ -1972,14 +1974,14 @@ def test_read_parquet_output_dict_columns(tmp_path, use_builder):
         plc.io.SourceInfo([str(path)])
     )
     if use_builder:
-        options = builder.output_dict_columns(True).build()
+        options = builder.dict32_encoded_columns([]).build()
     else:
         options = builder.build()
-        options.enable_output_dict_columns(True)
+        options.set_dict32_encoded_columns([])
 
     result = plc.io.parquet.read_parquet(options)
 
-    assert options.is_enabled_output_dict_columns()
+    assert options.get_dict32_encoded_columns() == []
     strings, ints = result.tbl.columns()
     assert strings.type().id() == plc.TypeId.DICTIONARY32
     assert ints.type().id() == plc.TypeId.INT64
@@ -2014,8 +2016,7 @@ def test_read_parquet_dict32_encoded_columns_default(
         plc.io.SourceInfo([dictionary32_source])
     ).build()
 
-    assert options.is_enabled_output_dict_columns() is False
-    assert options.get_dict32_encoded_columns() == []
+    assert options.get_dict32_encoded_columns() is None
 
 
 @pytest.mark.parametrize("use_builder", [False, True])
@@ -2042,38 +2043,6 @@ def test_read_parquet_dict32_encoded_columns(
         plc.io.parquet.read_parquet(options),
         check_field_nullability=False,
     )
-
-
-@pytest.mark.parametrize("output_dict_columns_first", [True, False])
-def test_read_parquet_dict32_encoded_columns_and_output_dict_columns_exclusive(
-    dictionary32_source, output_dict_columns_first
-) -> None:
-    options = plc.io.parquet.ParquetReaderOptions.builder(
-        plc.io.SourceInfo([dictionary32_source])
-    ).build()
-    if output_dict_columns_first:
-        options.enable_output_dict_columns(True)
-        with pytest.raises(RuntimeError, match="DICTIONARY32"):
-            options.set_dict32_encoded_columns(["a"])
-    else:
-        options.set_dict32_encoded_columns(["a"])
-        with pytest.raises(RuntimeError, match="DICTIONARY32"):
-            options.enable_output_dict_columns(True)
-
-
-@pytest.mark.parametrize("output_dict_columns_first", [True, False])
-def test_read_parquet_builder_dict32_encoded_columns_and_output_dict_columns_exclusive(
-    dictionary32_source, output_dict_columns_first
-) -> None:
-    builder = plc.io.parquet.ParquetReaderOptions.builder(
-        plc.io.SourceInfo([dictionary32_source])
-    )
-    if output_dict_columns_first:
-        with pytest.raises(RuntimeError, match="DICTIONARY32"):
-            builder.output_dict_columns(True).dict32_encoded_columns(["a"])
-    else:
-        with pytest.raises(RuntimeError, match="DICTIONARY32"):
-            builder.dict32_encoded_columns(["a"]).output_dict_columns(True)
 
 
 def test_read_parquet_dict32_encoded_columns_missing_raises(

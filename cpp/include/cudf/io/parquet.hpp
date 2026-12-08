@@ -113,10 +113,8 @@ class parquet_reader_options {
   type_id _decimal_width{type_id::EMPTY};
   // Whether to use JIT compilation for filtering
   bool _use_jit_filter = false;
-  // Whether to output flat string columns as DICT32 encoded columns
-  bool _output_dict_columns = false;
-  // Names of top-level string columns to output as DICT32 encoded columns
-  std::vector<std::string> _dict32_encoded_columns;
+  // Top-level string columns to output as DICT32 encoded columns: nullopt = none, empty = all
+  std::optional<std::vector<std::string>> _dict32_encoded_columns;
   // Whether column name matching is case sensitive. In case of multiple
   // case-insensitive matches, the first matched column is selected
   bool _case_sensitive_names = true;
@@ -348,10 +346,9 @@ class parquet_reader_options {
   }
 
   /**
-   * @brief Returns whether the reader returns flat string columns as DICTIONARY32 encoded columns
+   * @brief Returns names of top-level string columns to output as DICTIONARY32 encoded columns.
    *
-   * When true, the reader outputs STRING columns as DICTIONARY32 encoded columns. A DICTIONARY32
-   * column consists of an INT32 indices child and a STRING keys child.
+   * A DICTIONARY32 column consists of an INT32 indices child and a STRING keys child.
    *
    * When AST/JIT filters are set, a string column the filter references is materialized as
    * STRING, operated on by the filter, and its filtered result is then encoded as a DICTIONARY32
@@ -360,16 +357,10 @@ class parquet_reader_options {
    * entries as keys, so some keys may be unused by the surviving rows; use
    * `cudf::dictionary::remove_unused_keys` to drop them.
    *
-   * @return `true` if the reader returns flat string columns as DICTIONARY32 encoded columns
+   * @return Names of top-level string columns to output as DICTIONARY32 encoded columns. An empty
+   * vector means all flat string columns, and `std::nullopt` means no columns.
    */
-  [[nodiscard]] bool is_enabled_output_dict_columns() const { return _output_dict_columns; }
-
-  /**
-   * @brief Returns names of top-level string columns to output as DICTIONARY32 encoded columns.
-   *
-   * @return Names of top-level string columns to output as DICTIONARY32 encoded columns
-   */
-  [[nodiscard]] std::vector<std::string> const& get_dict32_encoded_columns() const
+  [[nodiscard]] std::optional<std::vector<std::string>> const& get_dict32_encoded_columns() const
   {
     return _dict32_encoded_columns;
   }
@@ -698,22 +689,9 @@ class parquet_reader_options {
   void enable_prepend_row_index_column(bool val) { _prepend_row_index_column = val; }
 
   /**
-   * @brief Sets to enable/disable trying to output DICTIONARY32 columns for flat string columns.
-   *
-   * @throw cudf::logic_error if `val` is `true` and `set_dict32_encoded_columns` has been
-   * previously set with a non-empty list
-   *
-   * @param val Boolean indicating whether to output DICTIONARY32 columns for flat string columns
-   */
-  void enable_output_dict_columns(bool val)
-  {
-    CUDF_EXPECTS(not val or _dict32_encoded_columns.empty(),
-                 "Cannot output all and selected columns as DICTIONARY32 simultaneously");
-    _output_dict_columns = val;
-  }
-
-  /**
    * @brief Sets names of top-level string columns to output as DICTIONARY32 encoded columns.
+   *
+   * An empty `col_names` outputs all flat STRING columns as DICTIONARY32 encoded columns.
    *
    * Only flat STRING columns are affected. Names that match a non-string or nested column, or that
    * match a column not selected for output, are ignored. Names that do not exist in the input files
@@ -723,15 +701,11 @@ class parquet_reader_options {
    * When AST/JIT filters are set, the selected string columns are materialized, then operated on
    * by the filter. The filtered results are then encoded as DICTIONARY32 columns.
    *
-   * @throw cudf::logic_error if `col_names` is non-empty and `enable_output_dict_columns` has been
-   * previously set to `true`
-   *
-   * @param col_names Names of top-level string columns to output as DICTIONARY32 encoded columns
+   * @param col_names Names of top-level string columns to output as DICTIONARY32 encoded columns,
+   * or an empty vector for all flat string columns
    */
   void set_dict32_encoded_columns(std::vector<std::string> col_names)
   {
-    CUDF_EXPECTS(col_names.empty() or not _output_dict_columns,
-                 "Cannot output selected and all columns as DICTIONARY32 simultaneously");
     _dict32_encoded_columns = std::move(col_names);
   }
 };
@@ -1042,26 +1016,10 @@ class parquet_reader_options_builder {
   }
 
   /**
-   * @brief Sets options for enabling/disabling output of DICTIONARY32 columns for flat string
-   * columns.
-   *
-   * @param val Boolean value whether to output flat string columns as DICTIONARY32 encoded columns
-   *
-   * @note When enabled, the output columns will be of type DICTIONARY32. When disabled, the output
-   * columns will be of type STRING.
-   *
-   * @return this for chaining
-   */
-  parquet_reader_options_builder& output_dict_columns(bool val)
-  {
-    options.enable_output_dict_columns(val);
-    return *this;
-  }
-
-  /**
    * @brief Sets names of top-level string columns to output as DICTIONARY32 encoded columns.
    *
-   * @param col_names Names of top-level string columns to output as DICTIONARY32 encoded columns
+   * @param col_names Names of top-level string columns to output as DICTIONARY32 encoded columns,
+   * or an empty vector for all flat string columns
    *
    * @return this for chaining
    */

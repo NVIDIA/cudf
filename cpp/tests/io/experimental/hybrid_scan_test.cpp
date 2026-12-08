@@ -2209,8 +2209,8 @@ TEST_F(HybridScanTest, Dict32EncodedColumnsMaterializeAllColumns)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(input->view().column(1), selected->view().column(1));
   expect_dictionary32_column(selected->view().column(2), input->view().column(2));
 
-  auto const all =
-    read_all_columns(cudf::io::parquet_reader_options::builder().output_dict_columns(true).build());
+  auto const all = read_all_columns(
+    cudf::io::parquet_reader_options::builder().dict32_encoded_columns({}).build());
   ASSERT_EQ(all->num_columns(), 3);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(input->view().column(0), all->view().column(0));
   expect_dictionary32_column(all->view().column(1), input->view().column(1));

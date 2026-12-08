@@ -7,13 +7,11 @@ from __future__ import annotations
 
 import dataclasses
 import functools
-import logging
 from typing import TYPE_CHECKING, Concatenate, TypeVar
 
 import nvtx
 
 CUDF_POLARS_NVTX_DOMAIN = "cudf_polars"
-_logger = logging.getLogger(__name__)
 
 nvtx_annotate_cudf_polars = functools.partial(
     nvtx.annotate, domain=CUDF_POLARS_NVTX_DOMAIN

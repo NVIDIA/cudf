@@ -121,7 +121,9 @@ std::unique_ptr<cudf::column> minhash64(
  * This function uses MurmurHash3_x86_32 for the hash algorithm.
  *
  * The input row is first hashed using the given `seed` over a sliding window
- * of `ngrams` of strings. These hash values are then combined with the `a`
+ * of `ngrams` of strings. For example, with `ngrams=2` the row `[a, b, c]` hashes
+ * the strings `ab` and `bc`. A row with fewer than `ngrams` strings is hashed as
+ * a single ngram. These hash values are then combined with the `a`
  * and `b` parameter values using the following formula:
  * ```
  *   max_hash = max of uint32
@@ -168,7 +170,9 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * This function uses MurmurHash3_x64_128 for the hash algorithm.
  *
  * The input row is first hashed using the given `seed` over a sliding window
- * of `ngrams` of strings. These hash values are then combined with the `a`
+ * of `ngrams` of strings. For example, with `ngrams=2` the row `[a, b, c]` hashes
+ * the strings `ab` and `bc`. A row with fewer than `ngrams` strings is hashed as
+ * a single ngram. These hash values are then combined with the `a`
  * and `b` parameter values using the following formula:
  * ```
  *   max_hash = max of uint64

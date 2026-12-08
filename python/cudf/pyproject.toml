@@ -113,6 +113,8 @@ filterwarnings = [
     "ignore:FNV hashing is not implemented in Numba.*:UserWarning",
     # Allow running UDF tests on older architectures
     "ignore:.*NVRTC log messages whilst compiling.*:UserWarning",
+    # Fixed in Numba 0.67.0: https://github.com/numba/numba/commit/b63072ccd333408b694c963a384e95f11d503c35
+    "ignore:The 'generic' unit for NumPy timedelta is deprecated:DeprecationWarning:numba\\.np\\.npdatetime_helpers$",
 ]
 markers = [
     "spilling: mark benchmark a good candidate to run with `CUDF_SPILL=ON`",

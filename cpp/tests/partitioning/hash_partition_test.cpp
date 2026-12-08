@@ -284,9 +284,11 @@ TEST_F(HashPartition, ManyBlocksSlicedMixedTypes)
   cudf::test::fixed_point_column_wrapper<__int128_t> decimals(
     iter, iter + num_rows, numeric::scale_type{-2});
   strings_column_wrapper strings(str_iter, str_iter + num_rows, valids);
-  auto const input =
-    cudf::slice(cudf::table_view({row_ids, bytes, shorts, decimals, strings}), {8, num_rows - 8})
-      .front();
+  // The decimal128 column is repeated to make the rows wide enough for more than one copy batch
+  std::vector<cudf::column_view> columns{row_ids, bytes, shorts};
+  columns.insert(columns.end(), 16, decimals);
+  columns.push_back(strings);
+  auto const input = cudf::slice(cudf::table_view(columns), {8, num_rows - 8}).front();
 
   for (cudf::size_type const num_partitions :
        {13, 1024, 2049, partitions_exceeding_shared_memory()}) {

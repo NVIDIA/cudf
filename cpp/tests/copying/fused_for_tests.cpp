@@ -48,14 +48,8 @@ using cudf::detail::fused_for_packed_columns;
 using cudf::detail::fused_for_segment;
 
 constexpr std::size_t wire_alignment = 16;
-constexpr std::array layouts{fused_for_layout::byte_aligned, fused_for_layout::bitpacked};
 constexpr std::array tile_sizes{
   std::size_t{1024}, fused_for_options::default_tile_bytes, std::size_t{32 * 1024}};
-
-std::string layout_name(fused_for_layout layout)
-{
-  return layout == fused_for_layout::bitpacked ? "bitpacked" : "byte_aligned";
-}
 
 std::vector<fused_for_segment> descriptors_of(fused_for_packed_columns const& payload,
                                               cuda::stream_ref stream)
@@ -244,7 +238,7 @@ std::unique_ptr<cudf::column> strings_from(std::vector<std::int32_t> const& offs
       stream, cudf::get_current_device_resource_ref(), begin, begin + bytes),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
-  stream.sync();  // The characters are copied from host memory that the caller may release.
+  stream.sync();  // The characters are copied from host memory the caller may release.
   return column;
 }
 
@@ -400,69 +394,56 @@ TEST_F(FusedForTest, RoundTripsEveryKindOfBuffer)
   auto poisoned = poisoned_resource(cudf::get_current_device_resource_ref());
   for (auto const& test_case : payload_cases()) {
     auto const rows = test_case.view.num_rows();
-    for (auto const layout : layouts) {
-      for (auto const tile_bytes : tile_sizes) {
-        SCOPED_TRACE(test_case.name + "/" + layout_name(layout) + "/" + std::to_string(tile_bytes));
-        auto const options = fused_for_options{tile_bytes, layout};
-        auto packed = cudf::detail::pack_fused_for(test_case.view, stream(), poisoned, options);
-        expect_wire_layout(packed, stream());
-        // A split at the last row keeps every row in its first partition, which equals the pack.
-        std::vector<cudf::size_type> const all_rows{rows};
-        auto split = cudf::detail::contiguous_split_fused_for(
-          test_case.view, all_rows, stream(), poisoned, options);
-        expect_same_payload(packed, split.front(), stream());
-        expect_decodes_to(cudf::pack(test_case.view, stream()), std::move(packed), stream());
-        // Each partition's offsets start at zero, and the last partition is empty.
-        expect_split_round_trip(
-          test_case.view, {rows / 3, rows / 2, rows / 2}, options, poisoned, stream());
-      }
+    for (auto const tile_bytes : tile_sizes) {
+      SCOPED_TRACE(test_case.name + "/" + std::to_string(tile_bytes));
+      auto const options = fused_for_options{tile_bytes};
+      auto packed = cudf::detail::pack_fused_for(test_case.view, stream(), poisoned, options);
+      expect_wire_layout(packed, stream());
+      // A split at the last row keeps every row in its first partition, which equals the pack.
+      std::vector<cudf::size_type> const all_rows{rows};
+      auto split = cudf::detail::contiguous_split_fused_for(
+        test_case.view, all_rows, stream(), poisoned, options);
+      expect_same_payload(packed, split.front(), stream());
+      expect_decodes_to(cudf::pack(test_case.view, stream()), std::move(packed), stream());
+      // Each partition's offsets start at zero, and the last partition is empty.
+      expect_split_round_trip(
+        test_case.view, {rows / 3, rows / 2, rows / 2}, options, poisoned, stream());
     }
   }
 }
 
 TEST_F(FusedForTest, NarrowsEachTileToItsRange)
 {
-  // Each column alternates two values, so every tile needs `bits` bits, or `bytes` whole bytes.
-  struct width_case {
-    std::unique_ptr<cudf::column> column;
-    int bits;
-    int bytes;
-  };
-  std::vector<width_case> cases;
-  auto const add = [&](auto first, auto second, int bits, int bytes) {
+  // Each column alternates two values, so every tile needs `bits` bits, and is raw if that is all
+  // the bits of its type.
+  std::vector<std::pair<std::unique_ptr<cudf::column>, int>> cases;
+  auto const add = [&](auto first, auto second, int bits) {
     auto const values = cudf::detail::make_counting_transform_iterator(
       0, [=](cudf::size_type i) { return i % 2 == 0 ? first : second; });
-    cases.push_back(
-      {cudf::test::fixed_width_column_wrapper<decltype(first)>(values, values + 10'000).release(),
-       bits,
-       bytes});
+    cases.emplace_back(
+      cudf::test::fixed_width_column_wrapper<decltype(first)>(values, values + 10'000).release(),
+      bits);
   };
-  add(std::int16_t{-10}, std::int16_t{21}, 5, 1);
-  add(std::int16_t{-30'000}, std::int16_t{30'000}, 16, 2);
-  add(std::int32_t{-30'000}, std::int32_t{30'000}, 16, 2);
-  add(std::int32_t{-50'000}, std::int32_t{50'000}, 17, 4);
-  add(std::int64_t{-1'000'000'000}, std::int64_t{1'000'000'000}, 31, 4);
-  add(std::int64_t{-2'000'000'000'000}, std::int64_t{-900'488'372'225}, 40, 8);
-  add(std::int64_t{-8'000'000'000'000}, std::int64_t{-8'000'000'000'000}, 0, 1);
-  add(std::numeric_limits<std::int64_t>::lowest(), std::numeric_limits<std::int64_t>::max(), 64, 8);
+  add(std::int16_t{-10}, std::int16_t{21}, 5);
+  add(std::int16_t{-30'000}, std::int16_t{30'000}, 16);
+  add(std::int32_t{-50'000}, std::int32_t{50'000}, 17);
+  add(std::int64_t{-1'000'000'000}, std::int64_t{1'000'000'000}, 31);
+  add(std::int64_t{-2'000'000'000'000}, std::int64_t{-900'488'372'225}, 40);
+  add(std::int64_t{-8'000'000'000'000}, std::int64_t{-8'000'000'000'000}, 0);
+  add(std::numeric_limits<std::int64_t>::lowest(), std::numeric_limits<std::int64_t>::max(), 64);
 
-  for (auto const& test_case : cases) {
-    cudf::table_view const input{{test_case.column->view()}};
-    auto const value_bytes = static_cast<int>(cudf::size_of(test_case.column->type()));
-    for (auto const layout : layouts) {
-      SCOPED_TRACE(std::to_string(test_case.bits) + " bits/" + layout_name(layout));
-      auto packed = cudf::detail::pack_fused_for(
-        input, stream(), cudf::get_current_device_resource_ref(), {32 * 1024, layout});
-      auto const bitpacked =
-        layout == fused_for_layout::bitpacked && test_case.bits < value_bytes * CHAR_BIT;
-      for (auto const& segment : descriptors_of(packed, stream())) {
-        EXPECT_EQ(segment.logical_width, value_bytes);
-        EXPECT_EQ(segment.layout, bitpacked ? layout : fused_for_layout::byte_aligned);
-        auto const bytes = layout == fused_for_layout::bitpacked ? value_bytes : test_case.bytes;
-        EXPECT_EQ(segment.wire_width, bitpacked ? test_case.bits : bytes);
-      }
-      expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
+  for (auto& [column, bits] : cases) {
+    SCOPED_TRACE(bits);
+    cudf::table_view const input{{column->view()}};
+    auto const value_bytes = static_cast<int>(cudf::size_of(column->type()));
+    auto const raw         = bits == value_bytes * CHAR_BIT;
+    auto packed            = cudf::detail::pack_fused_for(input, stream(), mr(), {32 * 1024});
+    for (auto const& segment : descriptors_of(packed, stream())) {
+      EXPECT_EQ(segment.logical_width, value_bytes);
+      EXPECT_EQ(segment.layout, raw ? fused_for_layout::raw : fused_for_layout::bitpacked);
+      EXPECT_EQ(segment.wire_width, raw ? value_bytes : bits);
     }
+    expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
   }
 }
 
@@ -485,15 +466,11 @@ TYPED_TEST(FusedForTypedTest, NarrowsIntegerBackedTypes)
     cudf::size_of(type) >= 2 && cudf::size_of(type) <= 8 && !cudf::is_floating_point(type);
   auto const stream = cudf::test::get_default_stream();
   cudf::table_view const input{{column->view()}};
-  for (auto const layout : layouts) {
-    SCOPED_TRACE(layout_name(layout));
-    auto packed = cudf::detail::pack_fused_for(
-      input, stream, cudf::get_current_device_resource_ref(), {1024, layout});
-    auto const encoded =
-      count_segments(packed, stream, [](auto const& segment) { return segment.is_encoded(); });
-    EXPECT_EQ(encoded, narrowed ? packed.segment_count : 0);
-    expect_decodes_to(cudf::pack(input, stream), std::move(packed), stream);
-  }
+  auto packed = cudf::detail::pack_fused_for(input, stream, this->mr(), {1024});
+  auto const encoded =
+    count_segments(packed, stream, [](auto const& segment) { return segment.is_encoded(); });
+  EXPECT_EQ(encoded, narrowed ? packed.segment_count : 0);
+  expect_decodes_to(cudf::pack(input, stream), std::move(packed), stream);
 }
 
 TEST_F(FusedForTest, PackingTheSameInputGivesIdenticalWireBytes)
@@ -505,7 +482,7 @@ TEST_F(FusedForTest, PackingTheSameInputGivesIdenticalWireBytes)
   cudf::test::fixed_width_column_wrapper<std::int64_t> const encoded(values, values + rows);
   auto const raw = sequence_column<float, std::int32_t>(rows, 0, rows);
   cudf::table_view const input{{encoded, raw->view()}};
-  auto const options = fused_for_options{1024, fused_for_layout::bitpacked};
+  auto const options = fused_for_options{1024};
   auto const mr      = cudf::get_current_device_resource_ref();
   std::vector<cudf::size_type> const splits{rows / 4, rows / 2};
 
@@ -593,9 +570,6 @@ TEST_F(FusedForTest, RejectsInvalidOptions)
     EXPECT_THROW(cudf::detail::pack_fused_for(input, stream(), mr(), {tile_bytes}),
                  cudf::logic_error);
   }
-  auto options   = fused_for_options{};
-  options.layout = static_cast<fused_for_layout>(std::numeric_limits<std::uint8_t>::max());
-  EXPECT_THROW(cudf::detail::pack_fused_for(input, stream(), mr(), options), cudf::logic_error);
 }
 
 TEST_F(FusedForTest, RejectsMalformedEnvelope)
@@ -622,35 +596,18 @@ TEST_F(FusedForTest, NarrowsStringsColumns)
   constexpr cudf::size_type rows = 20'000;
   auto const one_width           = lanes_strings_column(average_states(rows), 4);
   auto const varying             = strings_column(rows, 9);
-  std::size_t byte_aligned_wire  = 0;
-  for (auto const layout : layouts) {
-    SCOPED_TRACE(layout_name(layout));
-    auto const options = fused_for_options{32 * 1024, layout};
-    // Rows of one width are stored as lanes, and their offsets, which grow by that width, as a
-    // step.
-    auto packed =
-      cudf::detail::pack_fused_for(cudf::table_view{{one_width->view()}}, stream(), mr(), options);
-    EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::lanes, 4)), 0);
-    EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::linear)), 0);
-    // The count, overflow, and sign lanes need at most 5, 0, and 1 bits, and the sum at most 20.
-    EXPECT_LT(packed.wire_data->size() * 4, packed.logical_data_size);
-    if (layout == fused_for_layout::byte_aligned) {
-      byte_aligned_wire = packed.wire_data->size();
-    } else {
-      EXPECT_LT(packed.wire_data->size(), byte_aligned_wire);
-    }
-    // The offsets of rows of 0 to 12 bytes need far fewer than 32 bits within a tile.
-    packed =
-      cudf::detail::pack_fused_for(cudf::table_view{{varying->view()}}, stream(), mr(), options);
-    EXPECT_GT(count_segments(packed,
-                             stream(),
-                             [](auto const& segment) {
-                               return segment.logical_width == sizeof(std::int32_t) &&
-                                      segment.is_encoded() &&
-                                      segment.layout != fused_for_layout::linear;
-                             }),
-              0);
-  }
+  auto const options             = fused_for_options{32 * 1024};
+  // Rows of one width are stored as lanes, and their offsets, which grow by one step, as the step.
+  auto packed =
+    cudf::detail::pack_fused_for(cudf::table_view{{one_width->view()}}, stream(), mr(), options);
+  EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::lanes, 4)), 0);
+  EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::linear)), 0);
+  // The count, overflow, and sign lanes need at most 5, 0, and 1 bits, and the sum at most 20.
+  EXPECT_LT(packed.wire_data->size() * 4, packed.logical_data_size);
+  // The offsets of rows of 0 to 12 bytes need far fewer than 32 bits within a tile.
+  packed =
+    cudf::detail::pack_fused_for(cudf::table_view{{varying->view()}}, stream(), mr(), options);
+  EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::bitpacked)), 0);
 }
 
 TEST_F(FusedForTest, LaneCountsAndRawLanesRoundTrip)
@@ -670,14 +627,12 @@ TEST_F(FusedForTest, LaneCountsAndRawLanesRoundTrip)
     }
     auto const column = lanes_strings_column(values, lanes);
     cudf::table_view const input{{column->view()}};
-    for (auto const layout : layouts) {
-      SCOPED_TRACE(std::to_string(lanes) + " lanes/" + layout_name(layout));
-      auto packed = cudf::detail::pack_fused_for(input, stream(), mr(), {1024, layout});
-      auto const lanes_segments =
-        count_segments(packed, stream(), has_layout(fused_for_layout::lanes, lanes));
-      EXPECT_EQ(lanes_segments > 0, lanes == 2 || lanes == 4 || lanes == 8);
-      expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
-    }
+    SCOPED_TRACE(lanes);
+    auto packed = cudf::detail::pack_fused_for(input, stream(), mr(), {1024});
+    auto const lanes_segments =
+      count_segments(packed, stream(), has_layout(fused_for_layout::lanes, lanes));
+    EXPECT_EQ(lanes_segments > 0, lanes == 2 || lanes == 4 || lanes == 8);
+    expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
   }
 }
 
@@ -697,7 +652,7 @@ TEST_F(FusedForTest, LanesAreCheckedForEveryTile)
   }
   auto const column = strings_from(offsets, chars.data(), chars.size());
   cudf::table_view const input{{column->view()}};
-  auto const options = fused_for_options{1024, fused_for_layout::bitpacked};
+  auto const options = fused_for_options{1024};
   auto packed        = cudf::detail::pack_fused_for(input, stream(), mr(), options);
   // 1024-byte tiles hold 32 rows, so the rows before the long one fill 62 lanes tiles.
   EXPECT_EQ(count_segments(packed, stream(), has_layout(fused_for_layout::lanes, 4)),

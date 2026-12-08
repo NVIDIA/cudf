@@ -24,24 +24,23 @@
 namespace cudf::detail {
 
 /**
- * @brief Physical representation of frame-of-reference offsets.
+ * @brief Physical representation of a segment's values.
  */
 enum class fused_for_layout : std::uint8_t {
-  byte_aligned,  ///< Store each offset in the smallest supported whole-byte width
-  bitpacked,     ///< Store each offset in its exact unsigned bit width
-  lanes,         ///< Rows of 64-bit lanes, each lane with its own reference and bit width
-  linear         ///< Values that grow by one constant step, stored as that step
+  raw,        ///< Values stored unchanged
+  bitpacked,  ///< Offsets from a reference, each in the same exact bit width
+  lanes,      ///< Rows of 64-bit lanes, each lane with its own reference and bit width
+  linear      ///< Values that grow by one constant step, stored as that step
 };
 
 /**
  * @brief Describes one independently encoded segment of a fused
  * frame-of-reference payload.
  *
- * Byte-aligned segments store `wire_width` bytes per unsigned offset.
- * Bitpacked segments store `wire_width` bits per unsigned offset. Each logical
- * value is reconstructed as `reference + offset`, modulo the logical width.
- * Raw segments use equal logical and wire byte widths, a zero reference, and
- * `fused_for_layout::byte_aligned`.
+ * A raw segment stores `element_count` values of `wire_width` bytes, equal to
+ * `logical_width`. A bitpacked segment stores `wire_width` bits per unsigned
+ * offset, and each logical value is reconstructed as `reference + offset`,
+ * modulo the logical width.
  *
  * A `fused_for_layout::lanes` segment holds `element_count` rows of
  * `lane_count` 64-bit lanes, such as the characters of a strings column whose
@@ -63,17 +62,13 @@ struct alignas(8) fused_for_segment {
   std::uint64_t reference;       ///< Frame-of-reference base, stored as unsigned bits
   std::uint32_t element_count;   ///< Number of logical values in the segment
   std::uint8_t logical_width;    ///< Width in bytes of one reconstructed value
-  std::uint8_t wire_width;       ///< Width in bytes, or bits when `is_bitpacked()` is true
-  fused_for_layout layout;       ///< Physical representation of the offsets
+  std::uint8_t wire_width;       ///< Width in bytes when raw, in bits when bitpacked, else 0
+  fused_for_layout layout;       ///< Physical representation of the values
   std::uint8_t lane_count{};     ///< Lanes per row of a `fused_for_layout::lanes` segment, or 0
 
-  [[nodiscard]] CUDF_HOST_DEVICE constexpr bool is_bitpacked() const noexcept
-  {
-    return layout == fused_for_layout::bitpacked;
-  }
   [[nodiscard]] CUDF_HOST_DEVICE constexpr bool is_encoded() const noexcept
   {
-    return layout != fused_for_layout::byte_aligned || wire_width < logical_width;
+    return layout != fused_for_layout::raw;
   }
 };
 
@@ -96,16 +91,13 @@ struct fused_for_packed_columns {
 };
 
 /**
- * @brief Controls the physical representation produced by fused FOR packing.
+ * @brief Controls fused FOR packing.
  */
 struct fused_for_options {
   /// Default logical bytes considered per tile.
   static constexpr std::size_t default_tile_bytes = 8 * 1024;
 
   std::size_t tile_bytes{default_tile_bytes};  ///< Logical bytes considered per tile
-  /// Offset representation: `byte_aligned` or `bitpacked`. Lanes of strings characters use
-  /// whole-byte widths under `byte_aligned`.
-  fused_for_layout layout{fused_for_layout::byte_aligned};
 };
 
 /**
@@ -121,15 +113,14 @@ struct fused_for_options {
  * way, or stored as one step when the rows of a tile have one width. The
  * characters of a tile whose rows all have one width of 8, 16, 32, or 64 bytes
  * are narrowed as 64-bit lanes, each lane with its own reference and width.
- * Unsupported columns and tiles for which the selected layout does
- * not narrow the values are copied raw. Each tile is represented by
- * one `fused_for_segment` descriptor.
+ * Unsupported columns and tiles whose values cannot be narrowed are copied
+ * raw. Each tile is represented by one `fused_for_segment` descriptor.
  *
  * @param input Input table
  * @param splits Row indices at which to split `input`
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned packed allocations and temporaries
- * @param options Tile size and physical layout
+ * @param options Tile size
  * @return One compressed wire payload per partition
  */
 CUDF_EXPORT std::vector<fused_for_packed_columns> contiguous_split_fused_for(
@@ -145,7 +136,7 @@ CUDF_EXPORT std::vector<fused_for_packed_columns> contiguous_split_fused_for(
  * @param input Input table
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned packed allocation and temporaries
- * @param options Tile size and physical layout
+ * @param options Tile size
  * @return One compressed wire payload
  */
 CUDF_EXPORT fused_for_packed_columns pack_fused_for(table_view const& input,

@@ -463,19 +463,6 @@ struct source_info {
   size_type row_offsets_source{-1};  ///< Source buffer of the offsets of `string_chars`, or -1
 };
 
-/**
- * @brief Encoding selected for one numeric tile.
- */
-struct tile_encoding {
-  std::uint8_t width;               ///< Bytes per offset, or bits per offset when bitpacked
-  detail::fused_for_layout layout;  ///< Physical representation written to the descriptor
-
-  [[nodiscard]] __device__ bool is_bitpacked() const
-  {
-    return layout == detail::fused_for_layout::bitpacked;
-  }
-};
-
 /// Single-pass scan state that orders segments by tile, one entry per tile.
 using segment_placement_state = cub::ScanTileState<std::uint64_t>;
 
@@ -558,25 +545,6 @@ CUDF_KERNEL void initialize_segment_placement(segment_placement_state state, int
 }
 
 /**
- * @brief Returns the smallest supported whole-byte width for unsigned FOR offsets.
- */
-template <typename T>
-__device__ std::uint8_t byte_aligned_width(T minimum, T maximum)
-{
-  using unsigned_type = cuda::std::make_unsigned_t<T>;
-  auto const range    = static_cast<unsigned_type>(static_cast<unsigned_type>(maximum) -
-                                                static_cast<unsigned_type>(minimum));
-  if (range <= cuda::std::numeric_limits<std::uint8_t>::max()) { return sizeof(std::uint8_t); }
-  if constexpr (sizeof(T) > sizeof(std::uint16_t)) {
-    if (range <= cuda::std::numeric_limits<std::uint16_t>::max()) { return sizeof(std::uint16_t); }
-  }
-  if constexpr (sizeof(T) > sizeof(std::uint32_t)) {
-    if (range <= cuda::std::numeric_limits<std::uint32_t>::max()) { return sizeof(std::uint32_t); }
-  }
-  return sizeof(T);
-}
-
-/**
  * @brief Returns the exact number of bits needed for unsigned FOR offsets.
  */
 template <typename T>
@@ -615,36 +583,6 @@ __device__ cuda::std::pair<T, T> tile_bounds(T const* values, std::size_t count)
   __syncthreads();
   auto const maximum = block_reduce(max_storage).Reduce(thread_max, cuda::maximum{});
   return {minimum, maximum};
-}
-
-/**
- * @brief Selects the physical offset width for one tile.
- */
-template <typename T, bool bitpacked>
-__device__ tile_encoding select_tile_encoding(T minimum, T maximum)
-{
-  if constexpr (bitpacked) {
-    auto const bits       = bit_width(minimum, maximum);
-    auto const use_packed = bits < sizeof(T) * bits_per_byte;
-    return tile_encoding{
-      use_packed ? bits : static_cast<std::uint8_t>(sizeof(T)),
-      use_packed ? detail::fused_for_layout::bitpacked : detail::fused_for_layout::byte_aligned};
-  } else {
-    return tile_encoding{byte_aligned_width(minimum, maximum),
-                         detail::fused_for_layout::byte_aligned};
-  }
-}
-
-/**
- * @brief Returns the wire bytes required by one tile encoding.
- */
-__device__ std::size_t encoded_size(std::size_t count, tile_encoding encoding)
-{
-  if (encoding.is_bitpacked()) {
-    return cudf::detail::div_rounding_up_safe(count * static_cast<std::size_t>(encoding.width),
-                                              bits_per_byte);
-  }
-  return count * static_cast<std::size_t>(encoding.width);
 }
 
 /**
@@ -750,55 +688,6 @@ __device__ void write_bitpacked_offsets(std::uint8_t* destination,
 }
 
 /**
- * @brief Writes unsigned FOR offsets with one fixed whole-byte width.
- */
-template <typename T, typename Offset>
-__device__ void write_byte_aligned_offsets(std::uint8_t* destination,
-                                           T const* values,
-                                           std::size_t count,
-                                           T base)
-{
-  using unsigned_type = cuda::std::make_unsigned_t<T>;
-  auto* const output  = reinterpret_cast<Offset*>(destination);
-  for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
-    auto const offset = static_cast<unsigned_type>(values[i]) - static_cast<unsigned_type>(base);
-    output[i]         = static_cast<Offset>(offset);
-  }
-}
-
-/**
- * @brief Writes one raw or byte-aligned FOR tile.
- */
-template <typename T>
-__device__ void write_byte_aligned_tile(
-  std::uint8_t* destination, T const* values, std::size_t count, T base, std::uint8_t width)
-{
-  if (width == sizeof(T)) {
-    for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
-      reinterpret_cast<T*>(destination)[i] = values[i];
-    }
-    return;
-  }
-  if (width == sizeof(std::uint8_t)) {
-    write_byte_aligned_offsets<T, std::uint8_t>(destination, values, count, base);
-    return;
-  }
-  if constexpr (sizeof(T) > sizeof(std::uint16_t)) {
-    if (width == sizeof(std::uint16_t)) {
-      write_byte_aligned_offsets<T, std::uint16_t>(destination, values, count, base);
-      return;
-    }
-  }
-  if constexpr (sizeof(T) > sizeof(std::uint32_t)) {
-    if (width == sizeof(std::uint32_t)) {
-      write_byte_aligned_offsets<T, std::uint32_t>(destination, values, count, base);
-      return;
-    }
-  }
-  CUDF_UNREACHABLE("Unsupported byte-aligned fused FOR width");
-}
-
-/**
  * @brief Stores a tile of values that grow by one constant step as its first value and the step.
  *
  * The offsets of a strings column whose rows have one width grow by that width. Every thread of
@@ -861,8 +750,11 @@ __device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
 
 /**
  * @brief Copies, analyzes, describes, and encodes one numeric tile.
+ *
+ * The tile's offsets from its minimum are bitpacked, unless they need every bit of `T`, in which
+ * case the values are stored raw.
  */
-template <typename T, int block_size, bool bitpacked>
+template <typename T, int block_size>
 __device__ void encode_tile(std::uint8_t* wire_buffer,
                             segment_placement const& placement,
                             detail::fused_for_segment* segments,
@@ -887,104 +779,78 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
     return;
   }
 
+  using unsigned_type           = cuda::std::make_unsigned_t<T>;
   auto const [minimum, maximum] = tile_bounds<T, block_size>(values, count);
-  __shared__ T base;
-  __shared__ tile_encoding encoding;
+  __shared__ unsigned_type tile_reference;
+  __shared__ std::uint8_t tile_bits;
   if (threadIdx.x == 0) {
-    base     = minimum;
-    encoding = select_tile_encoding<T, bitpacked>(minimum, maximum);
+    tile_reference = static_cast<unsigned_type>(minimum);
+    tile_bits      = bit_width(minimum, maximum);
   }
   __syncthreads();
+  auto const reference = tile_reference;
+  auto const bits      = tile_bits;
 
-  auto const wire_offset = place_segment(
-    placement, destination.dst_buf_index, segment_index == 0, encoded_size(count, encoding));
+  auto const bitpacked = bits < sizeof(T) * bits_per_byte;
+  auto const bytes =
+    bitpacked ? cudf::detail::div_rounding_up_safe(count * bits, bits_per_byte) : count * sizeof(T);
+  auto const wire_offset =
+    place_segment(placement, destination.dst_buf_index, segment_index == 0, bytes);
   if (threadIdx.x == 0) {
-    using unsigned_type = cuda::std::make_unsigned_t<T>;
-    segments[segment_index] =
-      detail::fused_for_segment{wire_offset,
-                                destination.dst_offset,
-                                static_cast<std::uint64_t>(static_cast<unsigned_type>(minimum)),
-                                static_cast<std::uint32_t>(count),
-                                static_cast<std::uint8_t>(sizeof(T)),
-                                encoding.width,
-                                encoding.layout};
+    segments[segment_index] = detail::fused_for_segment{
+      wire_offset,
+      destination.dst_offset,
+      reference,
+      static_cast<std::uint32_t>(count),
+      static_cast<std::uint8_t>(sizeof(T)),
+      bitpacked ? bits : static_cast<std::uint8_t>(sizeof(T)),
+      bitpacked ? detail::fused_for_layout::bitpacked : detail::fused_for_layout::raw};
   }
-  __syncthreads();
 
   auto* const output = wire_buffer + wire_offset;
-  // Bitpacked offsets are stored in whole packing words, which leave no unwritten byte.
-  auto const written_bytes =
-    encoding.is_bitpacked()
-      ? cudf::detail::round_up_safe(encoded_size(count, encoding), sizeof(std::uint32_t))
-      : encoded_size(count, encoding);
-  zero_segment_padding(output, written_bytes);
-  if constexpr (bitpacked) {
-    if (encoding.is_bitpacked()) {
-      using unsigned_type  = cuda::std::make_unsigned_t<T>;
-      auto const reference = static_cast<unsigned_type>(base);
-      write_bitpacked_offsets(output, count, encoding.width, [values, reference](std::size_t i) {
-        return static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) - reference);
-      });
-      return;
+  if (!bitpacked) {
+    zero_segment_padding(output, bytes);
+    for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
+      reinterpret_cast<T*>(output)[i] = values[i];
     }
+    return;
   }
-  write_byte_aligned_tile(output, values, count, base, encoding.width);
+  // Bitpacked offsets are stored in whole packing words, which leave no unwritten byte.
+  zero_segment_padding(output, cudf::detail::round_up_safe(bytes, sizeof(std::uint32_t)));
+  write_bitpacked_offsets(output, count, bits, [values, reference](std::size_t i) {
+    return static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) - reference);
+  });
 }
 
 /**
- * @brief Invokes the typed encoder selected by normalized source storage.
+ * @brief Encodes one numeric tile as the integral type of its source buffer's storage.
  */
-template <typename T, int block_size, bool bitpacked>
-__device__ void encode_typed_tile(std::uint8_t* wire_buffer,
-                                  segment_placement const& placement,
-                                  detail::fused_for_segment* segments,
-                                  int segment_index,
-                                  std::uint8_t const* source,
-                                  dst_buf_info const& destination)
+template <int block_size>
+__device__ void encode_numeric_tile(storage_type storage,
+                                    std::uint8_t* wire_buffer,
+                                    segment_placement const& placement,
+                                    detail::fused_for_segment* segments,
+                                    int segment_index,
+                                    std::uint8_t const* source,
+                                    dst_buf_info const& destination)
 {
-  encode_tile<T, block_size, bitpacked>(wire_buffer,
-                                        placement,
-                                        segments,
-                                        segment_index,
-                                        reinterpret_cast<T const*>(source),
-                                        destination);
-}
-
-/**
- * @brief Exhaustively dispatches every supported fused-FOR storage type.
- */
-template <int block_size, bool bitpacked>
-__device__ void encode_supported_tile(storage_type storage,
-                                      std::uint8_t* wire_buffer,
-                                      segment_placement const& placement,
-                                      detail::fused_for_segment* segments,
-                                      int segment_index,
-                                      std::uint8_t const* source,
-                                      dst_buf_info const& destination)
-{
+  auto const encode = [&]<typename T>(T) {
+    encode_tile<T, block_size>(wire_buffer,
+                               placement,
+                               segments,
+                               segment_index,
+                               reinterpret_cast<T const*>(source),
+                               destination);
+  };
   switch (storage) {
-    case storage_type::int16:
-      return encode_typed_tile<std::int16_t, block_size, bitpacked>(
-        wire_buffer, placement, segments, segment_index, source, destination);
-    case storage_type::uint16:
-      return encode_typed_tile<std::uint16_t, block_size, bitpacked>(
-        wire_buffer, placement, segments, segment_index, source, destination);
-    case storage_type::int32:
-      return encode_typed_tile<std::int32_t, block_size, bitpacked>(
-        wire_buffer, placement, segments, segment_index, source, destination);
-    case storage_type::uint32:
-      return encode_typed_tile<std::uint32_t, block_size, bitpacked>(
-        wire_buffer, placement, segments, segment_index, source, destination);
-    case storage_type::int64:
-      return encode_typed_tile<std::int64_t, block_size, bitpacked>(
-        wire_buffer, placement, segments, segment_index, source, destination);
-    case storage_type::uint64:
-      return encode_typed_tile<std::uint64_t, block_size, bitpacked>(
-        wire_buffer, placement, segments, segment_index, source, destination);
-    case storage_type::raw:
-    case storage_type::string_chars: CUDF_UNREACHABLE("Raw source passed to fused FOR encoder");
+    case storage_type::int16: return encode(std::int16_t{});
+    case storage_type::uint16: return encode(std::uint16_t{});
+    case storage_type::int32: return encode(std::int32_t{});
+    case storage_type::uint32: return encode(std::uint32_t{});
+    case storage_type::int64: return encode(std::int64_t{});
+    case storage_type::uint64: return encode(std::uint64_t{});
+    default: CUDF_UNREACHABLE("Raw source passed to fused FOR encoder");
   }
-  CUDF_UNREACHABLE("Invalid fused FOR storage type");
 }
 
 /**
@@ -1010,7 +876,7 @@ __device__ void copy_raw_tile(std::uint8_t* wire_buffer,
                                                         static_cast<std::uint32_t>(bytes),
                                                         raw_width,
                                                         raw_width,
-                                                        detail::fused_for_layout::byte_aligned};
+                                                        detail::fused_for_layout::raw};
   }
   __syncthreads();
 
@@ -1049,18 +915,6 @@ CUDF_HOST_DEVICE constexpr std::size_t lane_stream_bytes(std::size_t rows, std::
 {
   return cudf::detail::round_up_safe(cudf::detail::div_rounding_up_safe(rows * bits, bits_per_byte),
                                      lane_alignment);
-}
-
-/**
- * @brief Rounds a lane's bit width up to a whole number of bytes: 8, 16, 32, or 64.
- */
-__device__ std::uint8_t whole_byte_bits(std::uint8_t bits)
-{
-  if (bits == constant_bit_width) { return bits; }
-  for (std::uint8_t width = bits_per_byte; width < raw_lane_bits; width *= 2) {
-    if (bits <= width) { return width; }
-  }
-  return raw_lane_bits;
 }
 
 /**
@@ -1124,16 +978,14 @@ __device__ int lanes_of_tile(dst_buf_info const& tile,
  * @brief Encodes one tile of fixed-width rows as 64-bit lanes when that makes it smaller.
  *
  * Each lane has its own frame of reference: the smallest of its values read as signed integers,
- * and the bit width of its offsets from it, rounded up to whole bytes under the byte-aligned
- * layout. A lane whose offsets need 64 bits is stored raw. Every thread of the block must call
- * this.
+ * and the bit width of its offsets from it. A lane whose offsets need 64 bits is stored raw. Every
+ * thread of the block must call this.
  *
  * @param source The source characters buffer
  * @param tile The tile, whose bytes are `rows` rows of `lanes` lanes
  * @param lanes Lanes per row, from `lanes_of_tile`
  * @return Whether the tile was stored. If not, nothing was written or placed.
  */
-template <bool bitpacked>
 __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
                                   segment_placement const& placement,
                                   detail::fused_for_segment* segments,
@@ -1199,9 +1051,8 @@ __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
   if (threadIdx.x == 0) {
     auto offset = lane_header_bytes(lanes);
     for (int lane = 0; lane < lanes; ++lane) {
-      auto bits = bit_width(static_cast<std::int64_t>(lane_min[lane]),
-                            static_cast<std::int64_t>(lane_max[lane]));
-      if constexpr (!bitpacked) { bits = whole_byte_bits(bits); }
+      auto const bits      = bit_width(static_cast<std::int64_t>(lane_min[lane]),
+                                  static_cast<std::int64_t>(lane_max[lane]));
       lane_bits[lane]      = bits;
       stream_offsets[lane] = offset;
       offset += lane_stream_bytes(rows, bits);
@@ -1261,7 +1112,7 @@ __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
 /**
  * @brief Fused contiguous-split kernel that either encodes or copies each tile.
  */
-template <int block_size, bool bitpacked, typename IndexToDstBuf>
+template <int block_size, typename IndexToDstBuf>
 CUDF_KERNEL void copy_partitions_fused_for(IndexToDstBuf index_to_buffer,
                                            std::uint8_t const** src_bufs,
                                            source_info const* source_infos,
@@ -1285,103 +1136,28 @@ CUDF_KERNEL void copy_partitions_fused_for(IndexToDstBuf index_to_buffer,
     auto const& offsets_buffer =
       buffers[destination->dst_buf_index * num_src_bufs + offsets_source];
     auto const lanes = lanes_of_tile(*destination, offsets_buffer, src_bufs[offsets_source]);
-    if (lanes > 0 && encode_lanes_tile<bitpacked>(wire_buffer,
-                                                  placement,
-                                                  segments,
-                                                  segment_index,
-                                                  src_bufs[source_index],
-                                                  *destination,
-                                                  lanes)) {
+    if (lanes > 0 && encode_lanes_tile(wire_buffer,
+                                       placement,
+                                       segments,
+                                       segment_index,
+                                       src_bufs[source_index],
+                                       *destination,
+                                       lanes)) {
       return;
     }
   } else if (source_info.storage != storage_type::raw && destination->num_elements > 0) {
-    encode_supported_tile<block_size, bitpacked>(source_info.storage,
-                                                 wire_buffer,
-                                                 placement,
-                                                 segments,
-                                                 segment_index,
-                                                 src_bufs[source_index],
-                                                 *destination);
+    encode_numeric_tile<block_size>(source_info.storage,
+                                    wire_buffer,
+                                    placement,
+                                    segments,
+                                    segment_index,
+                                    src_bufs[source_index],
+                                    *destination);
     return;
   }
 
   copy_raw_tile<block_size>(
     wire_buffer, placement, segments, segment_index, src_bufs[source_index], destination);
-}
-
-/**
- * @brief Reconstructs byte-aligned offsets into logical-width values.
- */
-template <typename Logical, typename Offset>
-__device__ void decode_byte_aligned_values(std::uint8_t const* wire,
-                                           std::uint8_t* logical,
-                                           detail::fused_for_segment const& segment)
-{
-  auto const* offsets = reinterpret_cast<Offset const*>(wire + segment.wire_offset);
-  auto* values        = reinterpret_cast<Logical*>(logical + segment.logical_offset);
-  auto const base     = static_cast<Logical>(segment.reference);
-  for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
-    values[i] = base + static_cast<Logical>(offsets[i]);
-  }
-}
-
-/**
- * @brief Reconstructs bitpacked offsets into logical-width values.
- */
-template <typename Logical>
-__device__ void decode_bitpacked_values(std::uint8_t const* wire,
-                                        std::uint8_t* logical,
-                                        detail::fused_for_segment const& segment)
-{
-  auto const* words = reinterpret_cast<std::uint32_t const*>(wire + segment.wire_offset);
-  auto* values      = reinterpret_cast<Logical*>(logical + segment.logical_offset);
-  auto const base   = static_cast<Logical>(segment.reference);
-  auto const bits   = static_cast<std::size_t>(segment.wire_width);
-
-  for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
-    auto const offset =
-      bits == constant_bit_width ? std::uint64_t{0} : read_bitpacked_offset(words, i * bits, bits);
-    values[i] = base + static_cast<Logical>(offset);
-  }
-}
-
-/**
- * @brief Dispatches the encoded offset width for one logical scalar type.
- */
-template <typename Logical>
-__device__ void decode_typed_segment(std::uint8_t const* wire,
-                                     std::uint8_t* logical,
-                                     detail::fused_for_segment const& segment)
-{
-  if (segment.is_bitpacked()) {
-    decode_bitpacked_values<Logical>(wire, logical, segment);
-    return;
-  }
-
-  switch (segment.wire_width) {
-    case sizeof(std::uint8_t):
-      return decode_byte_aligned_values<Logical, std::uint8_t>(wire, logical, segment);
-    case sizeof(std::uint16_t):
-      return decode_byte_aligned_values<Logical, std::uint16_t>(wire, logical, segment);
-    case sizeof(std::uint32_t):
-      return decode_byte_aligned_values<Logical, std::uint32_t>(wire, logical, segment);
-  }
-  CUDF_UNREACHABLE("Invalid byte-aligned fused FOR width");
-}
-
-/**
- * @brief Dispatches an encoded segment by its logical scalar width.
- */
-__device__ void decode_encoded_segment(std::uint8_t const* wire,
-                                       std::uint8_t* logical,
-                                       detail::fused_for_segment const& segment)
-{
-  switch (segment.logical_width) {
-    case sizeof(std::uint16_t): return decode_typed_segment<std::uint16_t>(wire, logical, segment);
-    case sizeof(std::uint32_t): return decode_typed_segment<std::uint32_t>(wire, logical, segment);
-    case sizeof(std::uint64_t): return decode_typed_segment<std::uint64_t>(wire, logical, segment);
-  }
-  CUDF_UNREACHABLE("Invalid logical width for encoded fused FOR segment");
 }
 
 /**
@@ -1432,24 +1208,37 @@ __device__ void decode_lanes_segment(std::uint8_t const* wire,
 }
 
 /**
- * @brief Reconstructs a linear segment: value `i` is `reference + i * step`.
+ * @brief Reconstructs the values of a bitpacked or linear segment.
+ *
+ * Value `i` is `reference + offset_i` for a bitpacked segment and `reference + i * step` for a
+ * linear one, modulo the logical width.
  */
 template <typename Logical>
-__device__ void decode_linear_segment(std::uint8_t const* wire,
-                                      std::uint8_t* logical,
-                                      detail::fused_for_segment const& segment)
+__device__ void decode_values(std::uint8_t const* wire,
+                              std::uint8_t* logical,
+                              detail::fused_for_segment const& segment)
 {
-  auto const step =
-    static_cast<Logical>(*reinterpret_cast<std::uint64_t const*>(wire + segment.wire_offset));
-  auto const base = static_cast<Logical>(segment.reference);
-  auto* values    = reinterpret_cast<Logical*>(logical + segment.logical_offset);
+  auto const* const input = wire + segment.wire_offset;
+  auto* const values      = reinterpret_cast<Logical*>(logical + segment.logical_offset);
+  if (segment.layout == detail::fused_for_layout::linear) {
+    auto const step = *reinterpret_cast<std::uint64_t const*>(input);
+    for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
+      values[i] = static_cast<Logical>(segment.reference + i * step);
+    }
+    return;
+  }
+  auto const bits = static_cast<std::size_t>(segment.wire_width);
   for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
-    values[i] = static_cast<Logical>(base + static_cast<Logical>(i) * step);
+    auto const offset =
+      bits == constant_bit_width
+        ? std::uint64_t{0}
+        : read_bitpacked_offset(reinterpret_cast<std::uint32_t const*>(input), i * bits, bits);
+    values[i] = static_cast<Logical>(segment.reference + offset);
   }
 }
 
 /**
- * @brief Reconstructs one raw or encoded segment.
+ * @brief Reconstructs one segment.
  */
 __device__ void decode_segment(std::uint8_t const* wire,
                                std::uint8_t* logical,
@@ -1457,28 +1246,18 @@ __device__ void decode_segment(std::uint8_t const* wire,
 {
   if (segment.layout == detail::fused_for_layout::lanes) {
     decode_lanes_segment(wire, logical, segment);
-    return;
-  }
-  if (segment.layout == detail::fused_for_layout::linear) {
-    switch (segment.logical_width) {
-      case sizeof(std::uint16_t):
-        return decode_linear_segment<std::uint16_t>(wire, logical, segment);
-      case sizeof(std::uint32_t):
-        return decode_linear_segment<std::uint32_t>(wire, logical, segment);
-      case sizeof(std::uint64_t):
-        return decode_linear_segment<std::uint64_t>(wire, logical, segment);
-    }
-    CUDF_UNREACHABLE("Invalid logical width for linear fused FOR segment");
-  }
-  auto const logical_bytes =
-    static_cast<std::size_t>(segment.element_count) * segment.logical_width;
-  if (!segment.is_encoded()) {
-    for (std::size_t i = threadIdx.x; i < logical_bytes; i += blockDim.x) {
+  } else if (segment.layout == detail::fused_for_layout::raw) {
+    auto const bytes = static_cast<std::size_t>(segment.element_count) * segment.logical_width;
+    for (std::size_t i = threadIdx.x; i < bytes; i += blockDim.x) {
       logical[segment.logical_offset + i] = wire[segment.wire_offset + i];
     }
-    return;
+  } else if (segment.logical_width == sizeof(std::uint16_t)) {
+    decode_values<std::uint16_t>(wire, logical, segment);
+  } else if (segment.logical_width == sizeof(std::uint32_t)) {
+    decode_values<std::uint32_t>(wire, logical, segment);
+  } else {
+    decode_values<std::uint64_t>(wire, logical, segment);
   }
-  decode_encoded_segment(wire, logical, segment);
 }
 
 /**
@@ -3952,17 +3731,16 @@ struct pack_arguments {
 };
 
 /**
- * @brief Launches the fused copy kernel for one physical layout.
+ * @brief Launches the fused copy kernel and checks the launch.
  */
-template <bool bitpacked>
-void launch_pack_kernel(size_type num_tiles,
-                        std::size_t tile_bytes,
-                        pack_arguments const& arguments,
-                        cuda::stream_ref stream)
+void launch_pack(size_type num_tiles,
+                 std::size_t tile_bytes,
+                 pack_arguments const& arguments,
+                 cuda::stream_ref stream)
 {
   auto index_to_buffer = [destinations = arguments.dst_bufs, infos = arguments.tiles] __device__(
                            unsigned int index) { return destinations[infos[index].dst_buf_index]; };
-  fused_for_impl::copy_partitions_fused_for<fused_for_impl::threads_per_block, bitpacked>
+  fused_for_impl::copy_partitions_fused_for<fused_for_impl::threads_per_block>
     <<<num_tiles, fused_for_impl::threads_per_block, tile_bytes, stream.get()>>>(
       index_to_buffer,
       arguments.src_bufs,
@@ -3972,26 +3750,6 @@ void launch_pack_kernel(size_type num_tiles,
       arguments.batch_offsets,
       arguments.num_source_buffers,
       arguments.placement);
-}
-
-/**
- * @brief Dispatches the requested physical layout and checks the kernel launch.
- */
-void launch_pack(fused_for_layout layout,
-                 size_type num_tiles,
-                 std::size_t tile_bytes,
-                 pack_arguments const& arguments,
-                 cuda::stream_ref stream)
-{
-  switch (layout) {
-    case fused_for_layout::byte_aligned:
-      launch_pack_kernel<false>(num_tiles, tile_bytes, arguments, stream);
-      break;
-    case fused_for_layout::bitpacked:
-      launch_pack_kernel<true>(num_tiles, tile_bytes, arguments, stream);
-      break;
-    default: CUDF_FAIL("Unsupported fused FOR physical layout");
-  }
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 
@@ -4326,7 +4084,7 @@ class single_partition_plan {
  * @param input The table to pack, with at least one row and one column
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned wire buffer and temporaries
- * @param options Tile size and physical layout
+ * @param options Tile size
  * @return The payload
  */
 fused_for_packed_columns pack_single_partition(table_view const& input,
@@ -4366,11 +4124,7 @@ fused_for_packed_columns pack_single_partition(table_view const& input,
                                     storage.initial_offsets.front(),
                                     stream,
                                     temp_mr);
-  launch_pack(options.layout,
-              static_cast<size_type>(num_tiles),
-              options.tile_bytes,
-              plan.arguments(),
-              stream);
+  launch_pack(static_cast<size_type>(num_tiles), options.tile_bytes, plan.arguments(), stream);
 
   // Null counts are resolved while the kernel runs. Only children of sliced parents are recounted
   // on the device.
@@ -4444,8 +4198,7 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
   auto placement    = fused_for::make_segment_placement(
     num_batches, storage.initial_offsets, wire_offsets, stream, temp_mr);
 
-  fused_for::launch_pack(options.layout,
-                         num_batches,
+  fused_for::launch_pack(num_batches,
                          options.tile_bytes,
                          fused_for::pack_arguments{pointers->d_src_bufs,
                                                    pointers->d_dst_bufs,

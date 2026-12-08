@@ -89,7 +89,7 @@ cdef vector[std_span_const_uint8_t] _byte_spans(list buffers) except *:
 
 
 cdef class HybridScanMetadata:
-    """Pre-parsed Parquet metadatas, shareable by hybrid scan readers.
+    """Pre-parsed Parquet metadata, shareable by hybrid scan readers.
 
     Parses each Parquet source's metadata once, without any post-processing or
     validation, so that multiple hybrid scan readers can share them without
@@ -163,7 +163,7 @@ cdef class HybridScanMetadata:
 
     @staticmethod
     def from_footers(object footer_bytes: Sequence[Buffer]):
-        """Parse Parquet metadatas from footer bytes.
+        """Parse Parquet metadata from footer bytes.
 
         Parameters
         ----------
@@ -187,12 +187,12 @@ cdef class HybridScanMetadata:
 
     @staticmethod
     def combine(object metadatas: Sequence[HybridScanMetadata]):
-        """Combine several metadatas, in order, without copying.
+        """Combine several ``HybridScanMetadata``, in order, without copying.
 
         Parameters
         ----------
         metadatas : Sequence[HybridScanMetadata]
-            Metadatas to combine
+            Metadata to combine
 
         Returns
         -------

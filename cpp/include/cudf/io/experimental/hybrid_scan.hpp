@@ -95,7 +95,7 @@ struct dictionary_byte_range {
 [[nodiscard]] std::optional<int64_t> dictionary_page_length(std::span<uint8_t const> page_bytes);
 
 /**
- * @brief Pre-parsed Parquet metadatas, shareable by hybrid scan readers
+ * @brief Pre-parsed Parquet metadata, shareable by hybrid scan readers
  *
  * Parses each Parquet source's metadata once, without any post-processing or validation, so that
  * multiple hybrid scan readers can share them without re-parsing or deep copying. Each hybrid scan
@@ -103,7 +103,7 @@ struct dictionary_byte_range {
  * metadata with its own options.
  *
  * @code{.cpp}
- * // Parse metadatas of all Parquet sources once
+ * // Parse metadata of all Parquet sources once
  * auto const metadata = parquet::experimental::hybrid_scan_metadata{footer_spans};
  *
  * // Readers over subsets of the sources share the same pre-parsed metadata
@@ -126,7 +126,7 @@ class hybrid_scan_metadata {
   explicit hybrid_scan_metadata(std::span<uint8_t const> footer_bytes);
 
   /**
-   * @brief Parse Parquet metadatas from footer bytes
+   * @brief Parse Parquet metadata from footer bytes
    *
    * @param footer_bytes Span of Parquet file footer byte spans, one per source
    */
@@ -141,7 +141,7 @@ class hybrid_scan_metadata {
   explicit hybrid_scan_metadata(FileMetaData&& parquet_metadata);
 
   /**
-   * @brief Take ownership of pre-populated Parquet metadatas
+   * @brief Take ownership of pre-populated Parquet metadata
    *
    * @param parquet_metadatas Pre-populated Parquet file metadata, one per source, as returned by
    *        `read_parquet_footers()` or a reader (i.e. already parsed and sanitized)
@@ -149,9 +149,9 @@ class hybrid_scan_metadata {
   explicit hybrid_scan_metadata(std::vector<FileMetaData>&& parquet_metadatas);
 
   /**
-   * @brief Combine several metadatas, in order, without copying
+   * @brief Combine several `hybrid_scan_metadata`, in order, without copying
    *
-   * @param metadatas Metadatas to combine
+   * @param metadatas Metadata to combine
    */
   explicit hybrid_scan_metadata(std::span<hybrid_scan_metadata const> metadatas);
 

@@ -11,10 +11,12 @@ import json
 import re
 import subprocess
 import sys
-from datetime import datetime, timezone
+from concurrent.futures import ThreadPoolExecutor
+from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from urllib.parse import urlencode
 
+from report import parse_time
 from storage import save_json
 
 
@@ -104,19 +106,102 @@ def sample(github, repository, size, triage_label, label=None):
     return list(selected), queries
 
 
-def collect_item(github, repository, number):
-    root = f"repos/{repository}"
-    issue = github.get(f"{root}/issues/{number}")
-    item = {
-        "issue": issue,
-        "timeline": github.get(
-            f"{root}/issues/{number}/timeline?per_page=100", paginate=True
-        ),
-        "warnings": [],
+def open_pull_requests(github, repository):
+    return github.get(
+        f"repos/{repository}/pulls?state=open&per_page=100",
+        paginate=True,
+    )
+
+
+def pr_revision(pr):
+    return (
+        pr["node_id"],
+        pr["updated_at"],
+        pr["head"]["sha"],
+        pr["base"]["ref"],
+        pr["draft"],
+        pr["title"],
+        tuple(sorted(label["name"] for label in pr["labels"])),
+        tuple(sorted(user["login"] for user in pr["requested_reviewers"])),
+        tuple(sorted(team["slug"] for team in pr["requested_teams"])),
+    )
+
+
+def can_reuse_pr(item, listed_pr, now):
+    if not item or not listed_pr or listed_pr["draft"] or item.get("warnings"):
+        return False
+    observed = parse_time(item["observed_at"])
+    # Base commits and CI can change without updating the PR. Bound the reuse
+    # window and keep rechecking known or unresolved conflicts every run.
+    return (
+        timedelta(0) <= now - observed < timedelta(hours=24)
+        and item["pull_request"]["state"] == "open"
+        and item["pull_request"].get("mergeable") is True
+        and pr_revision(listed_pr)
+        == pr_revision(item["issue"])
+        == pr_revision(item["pull_request"])
+    )
+
+
+def collect_pr_trial(
+    github, repository, previously_tracked, *, previous=None, now=None
+):
+    inventory = {
+        pr["number"]: pr for pr in open_pull_requests(github, repository)
     }
+    numbers = sorted(inventory.keys() | set(previously_tracked))
+
+    now = now or datetime.now(timezone.utc)
+    previous = previous or {}
+
+    def collect(number):
+        old = previous.get(number)
+        listed_pr = inventory.get(number)
+        if can_reuse_pr(old, listed_pr, now):
+            return old
+        return collect_item(
+            github,
+            repository,
+            number,
+            listed_pr=listed_pr,
+            skip_inactive=True,
+        )
+
+    # Bound request concurrency when there is no reusable evidence.
+    with ThreadPoolExecutor(max_workers=4) as pool:
+        return list(pool.map(collect, numbers))
+
+
+def collect_item(
+    github, repository, number, *, listed_pr=None, skip_inactive=False
+):
+    root = f"repos/{repository}"
+    issue = (
+        {**listed_pr, "pull_request": {}}
+        if listed_pr is not None
+        else github.get(f"{root}/issues/{number}")
+    )
+    item = {"issue": issue, "timeline": [], "warnings": []}
+    if skip_inactive and issue["state"] == "closed":
+        return {**item, "observed_at": timestamp()}
+
+    pr = None
     if "pull_request" in issue:
-        pr = github.get(f"{root}/pulls/{number}")
+        pr = (
+            listed_pr
+            if skip_inactive and listed_pr and listed_pr["draft"]
+            else github.get(f"{root}/pulls/{number}")
+        )
         item["pull_request"] = pr
+        if skip_inactive and (pr["draft"] or pr["state"] == "closed"):
+            # This PR needs inventory membership/closeout, not reminder evidence.
+            issue["state"] = pr["state"]
+            return {**item, "reviews": [], "observed_at": timestamp()}
+
+    item["timeline"] = github.get(
+        f"{root}/issues/{number}/timeline?per_page=100", paginate=True
+    )
+    if pr:
         item["reviews"] = github.get(
             f"{root}/pulls/{number}/reviews?per_page=100", paginate=True
         )

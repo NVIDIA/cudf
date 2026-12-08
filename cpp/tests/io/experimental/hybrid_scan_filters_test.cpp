@@ -8,10 +8,13 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
+#include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/ast/expressions.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
@@ -46,6 +49,7 @@
 #include <memory>
 #include <optional>
 #include <string>
+#include <tuple>
 #include <utility>
 #include <vector>
 
@@ -88,7 +92,7 @@ TEST_F(HybridScanFiltersTest, Metadata)
     options);
 
   // Get Parquet file metadata from the reader
-  auto parquet_metadata = reader->parquet_metadata();
+  auto parquet_metadata = *reader->parquet_metadata();
 
   // Check that the offset and column indices are not present
   EXPECT_FALSE(parquet_metadata.row_groups[0].columns[0].offset_index.has_value());
@@ -106,7 +110,7 @@ TEST_F(HybridScanFiltersTest, Metadata)
     static_cast<uint8_t const*>(page_index_buffer->data()), page_index_buffer->size()});
 
   // Get Parquet file metadata from the reader again
-  parquet_metadata = reader->parquet_metadata();
+  parquet_metadata = *reader->parquet_metadata();
 
   // Check that the offset and column indices are now present
   EXPECT_TRUE(parquet_metadata.row_groups[0].columns[0].offset_index.has_value());
@@ -221,7 +225,7 @@ TEST_F(HybridScanFiltersTest, ExternalMetadata)
     reader->setup_page_index(cudf::host_span<uint8_t const>{
       static_cast<uint8_t const*>(page_index_buffer->data()), page_index_buffer->size()});
 
-    return reader->parquet_metadata();
+    return *reader->parquet_metadata();
   }();
 
   // Filtering AST - 100 > table[0]
@@ -242,7 +246,7 @@ TEST_F(HybridScanFiltersTest, ExternalMetadata)
     parquet_metadata, options);
 
   // Get Parquet file metadata from the reader
-  parquet_metadata = reader->parquet_metadata();
+  parquet_metadata = *reader->parquet_metadata();
 
   // Check that the offset and column indices are present
   EXPECT_TRUE(parquet_metadata.row_groups[0].columns[0].offset_index.has_value());
@@ -891,6 +895,75 @@ TYPED_TEST(PageFilteringWithPageIndexStats, FilterPages)
   }
 }
 
+TEST_F(HybridScanFiltersTest, FilterNestedNulls)
+{
+  using cudf::ast::ast_operator;
+  using cudf::ast::column_name_reference;
+  using cudf::ast::operation;
+  using cudf::test::fixed_width_column_wrapper;
+
+  auto child = fixed_width_column_wrapper<int32_t>{{1, 2, 3, 4}, {true, false, true, true}};
+  auto const validity  = std::array{false, true, false, true};
+  auto const structure = cudf::test::structs_column_wrapper{{child}, validity.begin()};
+  auto const list  = cudf::test::lists_column_wrapper<int32_t>{{{}, {}, {}, {4}}, validity.begin()};
+  auto const input = cudf::table_view{{structure, list}};
+  auto metadata    = cudf::io::table_input_metadata{input};
+  metadata.column_metadata[0].set_name("structure");
+  metadata.column_metadata[1].set_name("list");
+
+  std::vector<char> buffer;
+  auto const writer_options =
+    cudf::io::chunked_parquet_writer_options::builder(cudf::io::sink_info{&buffer})
+      .metadata(std::move(metadata))
+      .stats_level(cudf::io::statistics_freq::STATISTICS_PAGE)
+      .build();
+  cudf::io::chunked_parquet_writer writer(writer_options);
+  for (auto const& row_group : cudf::slice(input, {0, 2, 2, 4})) {
+    writer.write(row_group);
+  }
+  writer.close();
+  auto const datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()});
+  auto const footer     = cudf::io::parquet::fetch_footer_to_host(*datasource);
+  auto const stream     = cudf::get_default_stream();
+  auto const mr         = cudf::get_current_device_resource_ref();
+
+  auto const all_rows      = fixed_width_column_wrapper<bool>{true, true, true, true};
+  auto const expected_null = fixed_width_column_wrapper<bool>{true, false, true, false};
+  for (auto const* name : {"structure", "list"}) {
+    SCOPED_TRACE(name);
+    auto const ref        = column_name_reference{name};
+    auto const filter     = operation{ast_operator::IS_NULL, ref};
+    auto const options    = cudf::io::parquet_reader_options::builder().filter(filter).build();
+    auto reader           = cudf::io::parquet::experimental::hybrid_scan_reader{*footer, options};
+    auto const all_groups = reader.all_row_groups(options);
+    auto const row_groups = reader.filter_row_groups_with_stats(all_groups, options, stream);
+    ASSERT_EQ(row_groups, all_groups);
+
+    auto const page_index =
+      cudf::io::parquet::fetch_page_index_to_host(*datasource, reader.page_index_byte_range());
+    reader.setup_page_index(*page_index);
+    auto row_mask = reader.build_row_mask_with_page_index_stats(row_groups, options, stream, mr);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(all_rows, row_mask->view());
+
+    auto const byte_ranges = reader.filter_column_chunks_byte_ranges(row_groups, options);
+    auto [buffers, column_data, read_tasks] = cudf::io::parquet::fetch_byte_ranges_to_device_async(
+      *datasource, byte_ranges, cudf::io::parquet::io_submission_policy::SERIALIZE, stream, mr);
+    read_tasks.get();
+    auto row_mask_view = row_mask->mutable_view();
+    auto const result =
+      reader.materialize_filter_columns(row_groups,
+                                        column_data,
+                                        row_mask_view,
+                                        cudf::io::parquet::experimental::use_data_page_mask::YES,
+                                        options,
+                                        stream,
+                                        mr);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_null, row_mask_view);
+    EXPECT_EQ(result.tbl->num_rows(), 2);
+  }
+}
+
 TEST_F(HybridScanFiltersTest, IncompletePageStats)
 {
   auto const input = cudf::test::fixed_width_column_wrapper<double>{
@@ -977,6 +1050,70 @@ TEST_F(HybridScanFiltersTest, IncompletePageStats)
   CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::table_view{{expected_payload}}, payload_result.tbl->view());
 }
 
+TEST_F(HybridScanFiltersTest, FilteringWithTruncatedStats)
+{
+  // Long strings with two rows per page and four per row group. The second row group's last page
+  // max ("\x7f"s) cannot be truncated to a valid upper bound, so the column index keeps it in full
+  // if it fits `statistics_truncate_length`, else is omitted for the chunk.
+  auto strings = std::vector<std::string>{};
+  for (auto const c : {'a', 'b', 'c', 'd', 'e', 'f', '\x7f', '\x7f'}) {
+    strings.emplace_back(100, c);
+  }
+  auto const input = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+  auto const table = cudf::table_view{{input}};
+
+  auto literal_value = cudf::string_scalar(strings[2]);
+  auto literal       = cudf::ast::literal(literal_value);
+  auto column_ref    = cudf::ast::column_name_reference{"col"};
+  auto filter        = cudf::ast::operation{cudf::ast::ast_operator::EQUAL, column_ref, literal};
+  auto options       = cudf::io::parquet_reader_options::builder().filter(filter).build();
+  auto const stream  = cudf::get_default_stream();
+
+  for (auto const stats_length : {64, 0}) {
+    SCOPED_TRACE("stats_length=" + std::to_string(stats_length));
+    auto buffer   = std::vector<char>{};
+    auto metadata = cudf::io::table_input_metadata{table};
+    metadata.column_metadata[0].set_name("col");
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, table)
+        .metadata(std::move(metadata))
+        .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+        .statistics_truncate_length(stats_length)
+        .row_group_size_rows(4)
+        .max_page_size_rows(2)
+        .max_page_fragment_size(2)
+        .build());
+
+    auto datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()});
+    auto footer     = cudf::io::parquet::fetch_footer_to_host(*datasource);
+    auto reader     = cudf::io::parquet::experimental::hybrid_scan_reader{*footer, options};
+    auto page_index =
+      cudf::io::parquet::fetch_page_index_to_host(*datasource, reader.page_index_byte_range());
+    reader.setup_page_index(*page_index);
+    auto const all_row_groups = reader.all_row_groups(options);
+
+    // Only the first row group survives filtering with the chunk statistics
+    EXPECT_EQ(reader.filter_row_groups_with_stats(all_row_groups, options, stream),
+              std::vector<cudf::size_type>{0});
+
+    // Starting from all row groups, the first page ("a", "b") is pruned, and the second row
+    // group's pages only if it has a column index
+    auto const row_mask = reader.build_row_mask_with_page_index_stats(
+      all_row_groups, options, stream, cudf::get_current_device_resource_ref());
+    auto const has_column_index = stats_length == 0;
+    auto const expected         = cudf::test::fixed_width_column_wrapper<bool>{false,
+                                                                               false,
+                                                                               true,
+                                                                               true,
+                                                                               not has_column_index,
+                                                                               not has_column_index,
+                                                                               not has_column_index,
+                                                                               not has_column_index};
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, row_mask->view());
+  }
+}
+
 TEST_F(HybridScanFiltersTest, OffsetIndexOnlyDataPageMask)
 {
   using T                                  = uint32_t;
@@ -993,7 +1130,7 @@ TEST_F(HybridScanFiltersTest, OffsetIndexOnlyDataPageMask)
     cudf::io::parquet::fetch_page_index_to_host(*datasource, reader.page_index_byte_range());
   reader.setup_page_index(*page_index_buffer);
 
-  auto metadata = reader.parquet_metadata();
+  auto metadata = *reader.parquet_metadata();
   for (auto& row_group : metadata.row_groups) {
     for (auto& column : row_group.columns) {
       column.column_index.reset();
@@ -2387,7 +2524,7 @@ struct DecimalFiltering : public HybridScanFiltersTest {
   static bool is_dictionary_encoded(
     cudf::io::parquet::experimental::hybrid_scan_reader const& reader)
   {
-    return std::ranges::all_of(reader.parquet_metadata().row_groups, [](auto const& row_group) {
+    return std::ranges::all_of(reader.parquet_metadata()->row_groups, [](auto const& row_group) {
       return std::ranges::all_of(row_group.columns, [](auto const& column) {
         return std::ranges::any_of(column.meta_data.encodings, [](auto const encoding) {
           return encoding == cudf::io::parquet::Encoding::PLAIN_DICTIONARY or
@@ -2796,7 +2933,7 @@ TEST_F(HybridScanFiltersTest, DictionaryByteRangesIncludeUnbounded)
   auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
   auto const footer_reader = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(
     *footer_buffer, cudf::io::parquet_reader_options::builder().build());
-  auto const footer_metadata = footer_reader->parquet_metadata();
+  auto const footer_metadata = *footer_reader->parquet_metadata();
 
   for (auto const drop_stats : {false, true}) {
     for (auto const hide_offsets : {false, true}) {
@@ -2873,4 +3010,56 @@ TEST_F(HybridScanFiltersTest, DictionaryByteRangesIncludeUnbounded)
         (std::vector<cudf::size_type>{1}));
     }
   }
+}
+
+TEST_F(HybridScanFiltersTest, FilterRowGroupsWithBloomFiltersValidatesBitsets)
+{
+  srand(0xb10f);
+  using T = uint32_t;
+
+  // 4 row groups. cuDF's Parquet writer does not emit bloom filters, but the bitsets passed to
+  // `filter_row_groups_with_bloom_filters` are validated regardless
+  auto const& file_buffer = std::get<1>(create_parquet_with_stats<T, 1>());
+
+  auto const stream  = cudf::get_default_stream();
+  auto literal_value = cudf::numeric_scalar<T>(T{42}, true, stream);
+  auto literal       = cudf::ast::literal(literal_value);
+  auto col_ref       = cudf::ast::column_name_reference("col0");
+  auto filter        = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
+  auto options       = cudf::io::parquet_reader_options::builder().filter(filter).build();
+
+  auto const datasource    = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(file_buffer.data()), file_buffer.size()));
+  auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
+  auto const reader        = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(
+    cudf::host_span<uint8_t const>{static_cast<uint8_t const*>(footer_buffer->data()),
+                                          footer_buffer->size()},
+    options);
+  auto const row_groups = reader->all_row_groups(options);
+  ASSERT_EQ(row_groups.size(), 4);
+
+  // One bitset span per row group for the single equality predicate column
+  auto const buffer = cudf::detail::make_zeroed_device_buffer<uint8_t>(
+    256, stream, cudf::get_current_device_resource_ref());
+  auto const* base = buffer.data();
+  auto const spans = [&](std::size_t offset, std::size_t size) {
+    return std::vector<cudf::device_span<uint8_t const>>(
+      row_groups.size(), cudf::device_span<uint8_t const>{base + offset, size});
+  };
+
+  // Empty spans mean "no bloom filter" and keep every row group
+  EXPECT_EQ(reader->filter_row_groups_with_bloom_filters(spans(0, 0), row_groups, options, stream),
+            row_groups);
+  // An all-zero bitset holds no values, so every row group is pruned
+  EXPECT_TRUE(
+    reader->filter_row_groups_with_bloom_filters(spans(0, 64), row_groups, options, stream)
+      .empty());
+  // Sizes that are not a multiple of 32 bytes are rejected (e.g. most header-included ranges)
+  EXPECT_THROW(std::ignore = reader->filter_row_groups_with_bloom_filters(
+                 spans(0, 47), row_groups, options, stream),
+               std::invalid_argument);
+  // Bitsets must be 32-byte aligned
+  EXPECT_THROW(std::ignore = reader->filter_row_groups_with_bloom_filters(
+                 spans(15, 32), row_groups, options, stream),
+               std::invalid_argument);
 }

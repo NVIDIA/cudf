@@ -1236,9 +1236,8 @@ void count_valid_rows(device_span<bitmask_type* const> d_null_masks,
  *
  * Writes the decoded value to `d_output[row]` for non-null rows whose blob is a variant primitive
  * whose physical type id matches `T` exactly (e.g. a float32 value does not decode into a float64
- * output; there is no widening). Rows
- * that are null, or whose value is not an exact-width match for `T`, are marked null in
- * `d_null_mask` with an output of 0.
+ * output; there is no widening). Rows that are null, or whose value is not an exact-width match for
+ * `T`, are marked null in `d_null_mask` with an output of 0.
  */
 // `d_status`, when present, is an in-out buffer: it is read as incoming status from a prior
 // `get_variant_field` call (rows already marked non-success are propagated without decoding), then

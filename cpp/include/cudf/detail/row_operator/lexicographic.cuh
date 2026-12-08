@@ -208,16 +208,22 @@ class device_row_comparator {
     {
     }
 
+    /**
+     * @brief Compares two dictionary keys
+     *
+     * @param lhs_key_index Index into the keys of the `lhs` dictionary column
+     * @param rhs_key_index Index into the keys of the `rhs` dictionary column
+     * @return Indicates the relationship between the keys, along with the depth at which a null
+     * value was encountered
+     */
     template <cuda::std::totally_ordered KeyType>
     __device__ cuda::std::pair<cudf::detail::weak_ordering, int> operator()(
-      size_type lhs_element_index, size_type rhs_element_index) const noexcept
+      size_type lhs_key_index, size_type rhs_key_index) const noexcept
     {
-      auto const lidx = _lhs.element<cudf::dictionary32>(lhs_element_index).value();
-      auto const ridx = _rhs.element<cudf::dictionary32>(rhs_element_index).value();
       auto const lhs =
-        _lhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(lidx);
+        _lhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(lhs_key_index);
       auto const rhs =
-        _rhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(ridx);
+        _rhs.child(cudf::dictionary_column_view::keys_column_index).element<KeyType>(rhs_key_index);
       return cuda::std::pair(_comparator(lhs, rhs), cuda::std::numeric_limits<int>::max());
     }
 
@@ -318,12 +324,13 @@ class device_row_comparator {
         }
       }
 
-      auto keys = _lhs.child(cudf::dictionary_column_view::keys_column_index);
+      // Read the dictionary indices before dispatching on the keys type: inside the dispatch they
+      // would be re-read (each with its own index-type dispatch) in every key-type case.
+      auto const lhs_key_index = _lhs.element<cudf::dictionary32>(lhs_element_index).value();
+      auto const rhs_key_index = _rhs.element<cudf::dictionary32>(rhs_element_index).value();
+      auto keys                = _lhs.child(cudf::dictionary_column_view::keys_column_index);
       return cudf::type_dispatcher<dispatch_void_if_nested>(
-        keys.type(),
-        dictionary_comparator{_lhs, _rhs, _comparator},
-        lhs_element_index,
-        rhs_element_index);
+        keys.type(), dictionary_comparator{_lhs, _rhs, _comparator}, lhs_key_index, rhs_key_index);
     }
 
     /**

@@ -1264,7 +1264,7 @@ class DatetimeTZColumn(DatetimeColumn):
 
         if isinstance(self.dtype, pd.ArrowDtype):
             target_dtype: DtypeObj = pd.ArrowDtype(
-                pa.timestamp(self.time_unit, str(tz))  # type: ignore[call-overload]
+                pa.timestamp(self.time_unit, tz)  # type: ignore[call-overload]
             )
         else:
             target_dtype = get_compatible_timezone(

@@ -1078,19 +1078,16 @@ public class JCudfSerialization {
    * offset adjustment or output buffer is written, so an oversized
    * concatenation fails without writing or allocating anything.
    *
-   * @param dtype the column's data type, named in the error message
    * @param size the summed character-data bytes across all providers of the column
-   * @param units describes what {@code size} counts, for the error message
    * @param columnDescriptor identifies the concatenated column in the error message
    * @throws IllegalArgumentException if {@code size} does not fit in 32-bit offsets
    */
-  private static void checkConcatOffsetsFit(DType dtype, long size, String units,
-                                            String columnDescriptor) {
+  private static void checkConcatOffsetsFit(long size, String columnDescriptor) {
     // Serialized offsets are 32-bit, so the summed quantity must stay within int range
     final long maxConcatOffsets = Integer.MAX_VALUE;
     if (size > maxConcatOffsets) {
-      throw new IllegalArgumentException("Concatenated " + dtype + " " + columnDescriptor
-          + " offsets are too large to serialize: " + size + units
+      throw new IllegalArgumentException("Concatenated STRING " + columnDescriptor
+          + " offsets are too large to serialize: " + size + " bytes"
           + ", maximum supported is " + maxConcatOffsets);
     }
   }
@@ -1099,8 +1096,7 @@ public class JCudfSerialization {
    * Calculate a column header describing all of the columns concatenated together
    * @param outHeaders list that will be appended with the new column header
    * @param providers columns to be concatenated
-   * @param columnDescriptor identifies this column in the error message of a failed
-   *                        overflow check; child recursions append the child index
+   * @param columnDescriptor identifies this column in the error message; includes child path
    * @return total bytes needed to store the data for the result column and its children
    */
   private static long calcConcatColumnHeaderAndSize(ArrayList<SerializedColumnHeader> outHeaders,
@@ -1141,7 +1137,7 @@ public class JCudfSerialization {
           for (ColumnBufferProvider provider : providers) {
             stringDataLen += getRawStringDataLength(provider, 0, provider.getRowCount());
           }
-          checkConcatOffsetsFit(dtype, stringDataLen, " bytes", columnDescriptor);
+          checkConcatOffsetsFit(stringDataLen, columnDescriptor);
           totalSize += padFor64byteAlignment(stringDataLen);
         }
       }

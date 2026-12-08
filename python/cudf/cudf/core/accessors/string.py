@@ -179,7 +179,7 @@ class StringMethods(BaseAccessor):
             new_col = new_col.astype(np.dtype("int64"))
         return self._return_or_inplace(new_col)
 
-    def _pandas_arrow_strings(self) -> bool:
+    def _uses_pandas_arrow_strings(self) -> bool:
         dtype = self._column.dtype
         return (
             isinstance(dtype, pd.StringDtype)
@@ -190,7 +190,7 @@ class StringMethods(BaseAccessor):
     def _check_pandas_end_anchor(self, pat: str) -> None:
         if (
             "$" in pat
-            and self._pandas_arrow_strings()
+            and self._uses_pandas_arrow_strings()
             and any(
                 match[1]
                 for match in re.finditer(
@@ -1832,7 +1832,7 @@ class StringMethods(BaseAccessor):
         """
         if (
             _ARROW_HAS_UNICODE_DIGIT
-            and self._pandas_arrow_strings()
+            and self._uses_pandas_arrow_strings()
             and self._column.contains_re(r"[^\x00-\x7f]", 0).any()
         ):
             return self._return_boolean(

@@ -235,6 +235,7 @@ CUDF_KERNEL void __launch_bounds__(BLOCK_SIZE)
                         size_type const* __restrict__ block_partition_offsets)
 {
   extern __shared__ __align__(alignof(uint4)) cuda::std::byte shared_memory[];
+  auto const t                 = threadIdx.x;
   auto const rows_per_block    = BLOCK_SIZE * rows_per_thread;
   auto row_slots               = reinterpret_cast<size_type*>(shared_memory);
   auto partition_offset_shared = row_slots + rows_per_block;
@@ -249,7 +250,7 @@ CUDF_KERNEL void __launch_bounds__(BLOCK_SIZE)
   auto const num_offsets = static_cast<thread_index_type>(num_partitions) * gridDim.x;
   auto prefix_op         = cub::BlockScanRunningPrefixOp<size_type, cuda::std::plus<>>{0, {}};
   for (size_type tile = 0; tile < num_partitions; tile += BLOCK_SIZE) {
-    auto const ipartition = tile + static_cast<size_type>(threadIdx.x);
+    auto const ipartition = tile + static_cast<size_type>(t);
     size_type partition_size{0};
     if (ipartition < num_partitions) {
       auto const index = static_cast<thread_index_type>(ipartition) * gridDim.x + blockIdx.x;
@@ -263,18 +264,17 @@ CUDF_KERNEL void __launch_bounds__(BLOCK_SIZE)
     if (ipartition < num_partitions) { partition_offset_shared[ipartition] = partition_offset; }
     __syncthreads();
   }
-  if (threadIdx.x == 0) { partition_offset_shared[num_partitions] = prefix_op.running_total; }
+  if (t == 0) { partition_offset_shared[num_partitions] = prefix_op.running_total; }
 
   __syncthreads();
 
   // Calculate the shared memory slot of each row in this thread block
   auto const block_start = static_cast<thread_index_type>(blockIdx.x) * rows_per_block;
   for (size_type i = 0; i < rows_per_thread; ++i) {
-    auto const row = block_start + i * BLOCK_SIZE + threadIdx.x;
+    auto const row = block_start + i * BLOCK_SIZE + t;
     if (row >= num_rows) { break; }
-    auto const location = row_locations[row];
-    row_slots[i * BLOCK_SIZE + threadIdx.x] =
-      partition_offset_shared[location.partition] + location.offset;
+    auto const location           = row_locations[row];
+    row_slots[i * BLOCK_SIZE + t] = partition_offset_shared[location.partition] + location.offset;
   }
 
   __syncthreads();
@@ -284,21 +284,20 @@ CUDF_KERNEL void __launch_bounds__(BLOCK_SIZE)
 
     // Fetch the input data to shared memory
     for (size_type i = 0; i < rows_per_thread; ++i) {
-      auto const row = block_start + i * BLOCK_SIZE + threadIdx.x;
+      auto const row = block_start + i * BLOCK_SIZE + t;
       if (row >= num_rows) { break; }
-      block_values[row_slots[i * BLOCK_SIZE + threadIdx.x]] = input_iter[row];
+      block_values[row_slots[i * BLOCK_SIZE + t]] = input_iter[row];
     }
 
     __syncthreads();
 
     // Copy data from shared memory to output using 32 threads for each partition
-    for (size_type ipartition = threadIdx.x / cudf::detail::warp_size; ipartition < num_partitions;
+    for (size_type ipartition = t / cudf::detail::warp_size; ipartition < num_partitions;
          ipartition += BLOCK_SIZE / cudf::detail::warp_size) {
       size_type const nelements_partition =
         partition_offset_shared[ipartition + 1] - partition_offset_shared[ipartition];
 
-      for (size_type row_offset = threadIdx.x % cudf::detail::warp_size;
-           row_offset < nelements_partition;
+      for (size_type row_offset = t % cudf::detail::warp_size; row_offset < nelements_partition;
            row_offset += cudf::detail::warp_size) {
         output_buf[partition_offset_global[ipartition] + row_offset] =
           block_values[partition_offset_shared[ipartition] + row_offset];

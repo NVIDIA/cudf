@@ -16,13 +16,16 @@
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/string_view.hpp>
 #include <cudf/table/table_device_view.cuh>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/bit>
+#include <cuda/std/concepts>
 #include <cuda/std/limits>
 #include <cuda/stream>
 #include <thrust/execution_policy.h>
@@ -231,16 +234,15 @@ struct HasherDispatcher {
   {
   }
 
-  template <typename Element,
-            CUDF_ENABLE_IF(is_fixed_width<Element>() and not is_floating_point<Element>() and
-                           not is_chrono<Element>())>
+  template <cudf::concepts::fixed_width Element>
+    requires(not cuda::std::floating_point<Element> and not cudf::concepts::chrono<Element>)
   __device__ inline void operator()(size_type row_index)
   {
     Element const& key = input_col.element<Element>(row_index);
     hasher->process_fixed_width(key);
   }
 
-  template <typename Element, CUDF_ENABLE_IF(is_floating_point<Element>())>
+  template <cuda::std::floating_point Element>
   __device__ inline void operator()(size_type row_index)
   {
     Element const& key = input_col.element<Element>(row_index);
@@ -254,7 +256,7 @@ struct HasherDispatcher {
     }
   }
 
-  template <typename Element, CUDF_ENABLE_IF(std::is_same_v<Element, string_view>)>
+  template <cudf::concepts::string_view Element>
   __device__ inline void operator()(size_type row_index)
   {
     string_view key     = input_col.element<string_view>(row_index);
@@ -263,9 +265,7 @@ struct HasherDispatcher {
     hasher->process(data, len);
   }
 
-  template <typename Element,
-            CUDF_ENABLE_IF((not is_fixed_width<Element>() or is_chrono<Element>()) and
-                           not std::is_same_v<Element, string_view>)>
+  template <typename Element>
   __device__ inline void operator()(size_type row_index)
   {
     (void)row_index;
@@ -493,7 +493,7 @@ bool inline sha_leaf_type_check(data_type dt)
 template <typename Hasher>
 std::unique_ptr<column> sha_hash(table_view const& input,
                                  cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cudf::memory_resources mr)
 {
   if (input.num_rows() == 0) { return cudf::make_empty_column(cudf::type_id::STRING); }
 
@@ -510,7 +510,7 @@ std::unique_ptr<column> sha_hash(table_view const& input,
   auto [offsets_column, bytes] =
     cudf::strings::detail::make_offsets_child_column(begin, begin + input.num_rows(), stream, mr);
 
-  auto chars   = rmm::device_uvector<char>(bytes, stream, mr);
+  auto chars   = cuda::device_buffer<char>(stream, mr.get_output_mr(), bytes, cuda::no_init);
   auto d_chars = chars.data();
 
   auto const device_input = table_device_view::create(input, stream);
@@ -533,7 +533,7 @@ std::unique_ptr<column> sha_hash(table_view const& input,
 
   return make_strings_column(input.num_rows(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              0,
                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }

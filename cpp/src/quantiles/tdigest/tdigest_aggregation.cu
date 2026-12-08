@@ -18,6 +18,7 @@
 #include <cudf/detail/tdigest/tdigest.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/fixed_point/conv.hpp>
 #include <cudf/lists/lists_column_view.hpp>
@@ -26,8 +27,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cub/device/device_reduce.cuh>
@@ -35,6 +34,7 @@
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/span>
 #include <cuda/std/tuple>
 #include <cuda/stream>
@@ -360,13 +360,14 @@ struct cluster_info {
   // separately, instead of using traditional offsets.
 
   // cluster weight limits
-  cuda::device_buffer<double> cluster_wl{
-    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), 0, cuda::no_init};
+  cuda::device_buffer<double> cluster_wl{cudf::get_default_stream(),
+                                         cudf::get_current_device_resource_ref()};
   // start index of weight limits, per group
-  rmm::device_uvector<int32_t> cluster_start{0, cudf::get_default_stream()};
+  cuda::device_buffer<int32_t> cluster_start{cudf::get_default_stream(),
+                                             cudf::get_current_device_resource_ref()};
   // number of weight limits, per group
-  cuda::device_buffer<size_type> num_clusters{
-    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), 0, cuda::no_init};
+  cuda::device_buffer<size_type> num_clusters{cudf::get_default_stream(),
+                                              cudf::get_current_device_resource_ref()};
   bool requires_rescan =
     true;  // in the case of our worst-case memory optimization, this flag
            // is set to true to indicate that cluster_start needs to be rescanned
@@ -390,7 +391,7 @@ CUDF_HOST_DEVICE constexpr inline double scale_func_k1(double quantile,
 // convert a single-row tdigest column to a scalar.
 std::unique_ptr<scalar> to_tdigest_scalar(std::unique_ptr<column>&& tdigest,
                                           cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cudf::memory_resources mr)
 {
   CUDF_EXPECTS(tdigest->size() == 1,
                "Encountered invalid tdigest column when converting to scalar");
@@ -733,7 +734,7 @@ cluster_info generate_group_cluster_info(int delta,
                                          CumulativeWeight cumulative_weight,
                                          bool has_nulls,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -783,7 +784,8 @@ cluster_info generate_group_cluster_info(int delta,
   // generate group cluster start positions (where the clusters for a given group start. however
   // these are not traditional offsets because in the simple case, we will be over-allocating a
   // worse case estimate)
-  cinfo.cluster_start = rmm::device_uvector<size_type>(num_groups + 1, stream, temp_mr);
+  cinfo.cluster_start =
+    cuda::device_buffer<size_type>(stream, temp_mr, num_groups + 1, cuda::no_init);
   compute_cluster_starts(cinfo, stream, cudf::get_current_device_resource_ref());
 
   // because of the simple path, the number of allocated clusters may not end up being the same as
@@ -791,7 +793,12 @@ cluster_info generate_group_cluster_info(int delta,
   size_t const allocated_clusters = [&]() -> size_t {
     // if we can't go down the fast path, get the count from the result of the scan
     if (simple_mem_usage > max_simple_cluster_usage) {
-      return cinfo.cluster_start.element(num_groups, stream);
+      size_type count{};
+      cudf::detail::cuda_memcpy(
+        cudf::host_span<size_type>{&count, 1},
+        cudf::device_span<size_type const>{cinfo.cluster_start.data() + num_groups, 1},
+        stream);
+      return count;
     }
     // otherwise the simple count we've computed earlier is sufficient
     return simple_cluster_count;
@@ -830,7 +837,8 @@ cluster_info generate_group_cluster_info(int delta,
     auto p_cluster_start = std::move(cinfo.cluster_start);
     // cluster_start is returned as part of the output, so make sure to use the user supplied mr
     // instead of the current resource.
-    cinfo.cluster_start = rmm::device_uvector(p_cluster_start, stream, mr);
+    cinfo.cluster_start =
+      cuda::device_buffer<size_type>(stream, mr.get_output_mr(), p_cluster_start);
     cudf::detail::sync_stream(stream);
   }
 
@@ -857,7 +865,7 @@ std::unique_ptr<column> build_output_column(size_type num_rows,
                                             std::unique_ptr<column>&& max_col,
                                             bool has_nulls,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   // whether or not this weight is a stub
   auto is_stub_weight = [weights = weights->view().begin<double>()] __device__(size_type i) {
@@ -1014,7 +1022,7 @@ std::unique_ptr<column> compute_tdigests(int delta,
                                          cluster_info& cinfo,
                                          bool has_nulls,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   // the output for each group is a column of data that represents the tdigest. since we want 1 row
   // per group, each row will be a list the length of the tdigest for that group. so our output
@@ -1143,7 +1151,7 @@ struct typed_group_tdigest {
                                      size_type num_groups,
                                      int delta,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
     requires(cudf::concepts::arithmetic<T> or cudf::concepts::fixed_point<T>)
   {
     // first, generate cluster weight information for each input group
@@ -1229,7 +1237,7 @@ struct typed_reduce_tdigest {
   std::unique_ptr<scalar> operator()(column_view const& col,
                                      int delta,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
     requires(cudf::concepts::arithmetic<T> or cudf::concepts::fixed_point<T>)
   {
     CUDF_FUNC_RANGE();
@@ -1461,7 +1469,7 @@ std::unique_ptr<column> merge_tdigests(tdigest_column_view const& tdv,
                                        size_type num_groups,
                                        int max_centroids,
                                        cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cudf::memory_resources mr)
 {
   // generate min and max values
   auto merged_min_col = cudf::make_numeric_column(
@@ -1645,7 +1653,7 @@ std::unique_ptr<column> merge_tdigests(tdigest_column_view const& tdv,
 std::unique_ptr<scalar> reduce_tdigest(column_view const& col,
                                        int max_centroids,
                                        cuda::stream_ref stream,
-                                       rmm::device_async_resource_ref mr)
+                                       cudf::memory_resources mr)
 {
   if (col.size() == 0) { return cudf::tdigest::detail::make_empty_tdigest_scalar(stream, mr); }
 
@@ -1668,7 +1676,7 @@ struct group_offsets_fn {
 std::unique_ptr<scalar> reduce_merge_tdigest(column_view const& input,
                                              int max_centroids,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             cudf::memory_resources mr)
 {
   tdigest_column_view tdv(input);
 
@@ -1690,7 +1698,7 @@ std::unique_ptr<column> group_tdigest(column_view const& col,
                                       size_type num_groups,
                                       int max_centroids,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   if (col.size() == 0) { return cudf::tdigest::detail::make_empty_tdigests_column(1, stream, mr); }
 
@@ -1713,7 +1721,7 @@ std::unique_ptr<column> group_merge_tdigest(column_view const& input,
                                             size_type num_groups,
                                             int max_centroids,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   tdigest_column_view tdv(input);
 

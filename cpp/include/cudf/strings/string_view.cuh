@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -19,8 +19,7 @@
 #include <thrust/execution_policy.h>
 #endif
 
-#include <cuda/std/functional>
-#include <cuda/std/utility>
+#include <cuda/std/algorithm.max.h>
 
 // This file should only include device code logic.
 // Host-only or host/device code should be defined in the string_view.hpp header file.
@@ -54,6 +53,14 @@ __device__ inline size_type characters_in_string(char const* str, size_type byte
 }
 
 /**
+ * @brief Byte offset reached while locating a UTF-8 character position and the remaining count.
+ */
+struct character_position_result {
+  size_type byte_offset          = 0;  ///< Byte offset reached in the string.
+  size_type remaining_characters = 0;  ///< Characters still needed to reach the requested position.
+};
+
+/**
  * @brief Count the bytes to a specified character position
  *
  * Returns the number of bytes and any left over position value.
@@ -64,8 +71,8 @@ __device__ inline size_type characters_in_string(char const* str, size_type byte
  * @param pos Character position to count to
  * @return The number of bytes and the left over non-counted position value
  */
-__device__ inline cuda::std::pair<size_type, size_type> bytes_to_character_position(
-  string_view d_str, size_type pos)
+__device__ inline character_position_result bytes_to_character_position(string_view d_str,
+                                                                        size_type pos)
 {
   size_type bytes    = 0;
   auto ptr           = d_str.data();
@@ -295,7 +302,7 @@ __device__ inline char_utf8 string_view::operator[](size_type pos) const
 __device__ inline size_type string_view::byte_offset(size_type pos) const
 {
   if (length() == size_bytes()) return pos;
-  return cuda::std::get<0>(strings::detail::bytes_to_character_position(*this, pos));
+  return strings::detail::bytes_to_character_position(*this, pos).byte_offset;
 }
 
 __device__ inline int string_view::compare(string_view const& in) const
@@ -365,7 +372,9 @@ __device__ inline size_type string_view::find_impl(char const* str,
                                                    size_type pos,
                                                    size_type count) const
 {
-  if (!str || pos < 0) { return npos; }
+  // An empty target may have a null data pointer, for example when it comes from
+  // a strings column with no character data; it is still found at pos.
+  if ((!str && bytes > 0) || pos < 0) { return npos; }
   if (pos > 0 && pos > length()) { return npos; }
 
   // use iterator to help reduce character/byte counting

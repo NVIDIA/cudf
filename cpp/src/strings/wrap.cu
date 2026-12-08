@@ -85,7 +85,7 @@ template <typename device_execute_functor>
 std::unique_ptr<column> wrap(strings_column_view const& strings,
                              size_type width,
                              cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             cudf::memory_resources mr)
 {
   CUDF_EXPECTS(width > 0, "Positive wrap width required");
 
@@ -105,11 +105,13 @@ std::unique_ptr<column> wrap(strings_column_view const& strings,
   auto d_new_offsets =
     cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
 
-  auto chars_buffer = rmm::device_buffer{strings.chars_begin(stream),
-                                         static_cast<std::size_t>(strings.chars_size(stream)),
-                                         stream,
-                                         mr};  // makes a copy
-  auto d_chars      = static_cast<char*>(chars_buffer.data());
+  auto chars_buffer = cuda::device_buffer<char>{
+    stream,
+    mr.get_output_mr(),
+    strings.chars_begin(stream),
+    strings.chars_begin(stream) +
+      (static_cast<std::size_t>(strings.chars_size(stream)))};  // makes a copy
+  auto d_chars = chars_buffer.data();
 
   device_execute_functor d_execute_fctr{d_column, d_new_offsets, d_chars, width};
 
@@ -130,7 +132,7 @@ std::unique_ptr<column> wrap(strings_column_view const& strings,
 std::unique_ptr<column> wrap(strings_column_view const& strings,
                              size_type width,
                              cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::wrap<detail::execute_wrap>(strings, width, stream, mr);

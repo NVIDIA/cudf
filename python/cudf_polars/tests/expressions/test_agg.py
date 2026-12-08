@@ -425,6 +425,23 @@ def test_arg_max_min(engine: pl.GPUEngine, agg: str) -> None:
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("agg", ["arg_max", "arg_min"])
+@pytest.mark.parametrize(
+    "data",
+    [
+        [1.0, float("nan"), 3.0, None],
+        [None, float("nan"), float("nan")],
+        [float("nan"), float("inf")],
+        [float("nan"), float("-inf")],
+    ],
+)
+def test_arg_max_min_nan(engine: pl.GPUEngine, agg: str, data: list) -> None:
+    # NaN is ignored unless every non-null value is NaN
+    df = pl.LazyFrame({"a": pl.Series(data, dtype=pl.Float64)})
+    q = df.select(getattr(pl.col("a"), agg)())
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize(
     "data",
     [
@@ -747,6 +764,42 @@ def test_temporal_quantile_median_not_supported(engine: pl.GPUEngine, expr):
     df = pl.LazyFrame({"a": [date(2025, 1, 1), date(2025, 1, 2), date(2025, 1, 3)]})
     q = df.select(expr)
     assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+@pytest.mark.parametrize("set_sorted", [False, True])
+@pytest.mark.parametrize("drop_nulls", [False, True])
+@pytest.mark.parametrize("nulls_last", [False, True])
+@pytest.mark.parametrize("descending", [False, True])
+@pytest.mark.parametrize(
+    "data,dtype",
+    [
+        ([3, 1, 2, 1, None, 3, None, 2, 2], pl.Int64),
+        ([1.0, float("nan"), 2.0, float("nan"), None, 1.0, -0.0, 0.0], pl.Float64),
+        (["b", "a", None, "b", "c"], pl.String),
+        ([None, None], pl.Int64),
+        ([7], pl.Int64),
+        ([], pl.Int64),
+    ],
+)
+def test_n_unique_sorted(
+    engine: pl.GPUEngine,
+    data,
+    dtype,
+    descending: bool,  # noqa: FBT001
+    nulls_last: bool,  # noqa: FBT001
+    drop_nulls: bool,  # noqa: FBT001
+    set_sorted: bool,  # noqa: FBT001
+) -> None:
+    values = pl.Series(data, dtype=dtype).sort(
+        descending=descending, nulls_last=nulls_last
+    )
+    col = pl.col("a")
+    if set_sorted:
+        col = col.set_sorted(descending=descending)
+    if drop_nulls:
+        col = col.drop_nulls()
+    q = pl.LazyFrame({"a": values}).select(col.n_unique())
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_n_unique_null_dtype_unsupported(engine: pl.GPUEngine) -> None:

@@ -50,8 +50,8 @@ struct regex_program;
 std::unique_ptr<column> contains_re(
   strings_column_view const& input,
   regex_program const& prog,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a boolean column identifying rows which
@@ -78,8 +78,8 @@ std::unique_ptr<column> contains_re(
 std::unique_ptr<column> matches_re(
   strings_column_view const& input,
   regex_program const& prog,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns the number of times the given regex_program's pattern
@@ -106,8 +106,8 @@ std::unique_ptr<column> matches_re(
 std::unique_ptr<column> count_re(
   strings_column_view const& input,
   regex_program const& prog,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a boolean column identifying rows which
@@ -128,7 +128,9 @@ std::unique_ptr<column> count_re(
  *
  * Specify an escape character to include either `%` or `_` in the search.
  * The `escape_character` is expected to be either 0 or 1 characters and
- * is expected to be an ASCII character.
+ * is expected to be an ASCII character. A NUL escape character is not
+ * supported and the results are undefined.
+ * Patterns containing a NUL byte are not supported.
  *
  * @code{.pseudo}
  * Example:
@@ -142,7 +144,7 @@ std::unique_ptr<column> count_re(
  * The `pattern` and `escape_character` parameter must be valid until a
  * synchronize is performed on the given `stream` parameter.
  *
- * @throw std::invalid_argument if `escape_character` contains more than on byte
+ * @throw std::invalid_argument if `escape_character` contains more than one byte
  *
  * @param input Strings instance for this operation
  * @param pattern Like pattern to match within each string
@@ -152,12 +154,11 @@ std::unique_ptr<column> count_re(
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return New boolean column
  */
-std::unique_ptr<column> like(
-  strings_column_view const& input,
-  std::string_view const& pattern,
-  std::string_view const& escape_character = "",
-  cuda::stream_ref stream                  = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr        = cudf::get_current_device_resource_ref());
+std::unique_ptr<column> like(strings_column_view const& input,
+                             std::string_view const& pattern,
+                             std::string_view const& escape_character = "",
+                             cuda::stream_ref stream                  = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Returns a boolean column identifying rows which
@@ -177,7 +178,9 @@ std::unique_ptr<column> like(
  *
  * Specify an escape character to include either `%` or `_` in the search.
  * The `escape_character` is expected to be either 0 or 1 characters and
- * is expected to be an ASCII character.
+ * is expected to be an ASCII character. A NUL escape character is not
+ * supported and the results are undefined.
+ * Patterns containing a NUL byte are not supported.
  *
  * Any null string entries return corresponding null output column entries.
  *
@@ -192,12 +195,11 @@ std::unique_ptr<column> like(
  * @param mr Device memory resource used to allocate the returned column's device memory
  * @return New boolean column
  */
-std::unique_ptr<column> like(
-  strings_column_view const& input,
-  strings_column_view const& patterns,
-  string_scalar const& escape_character = string_scalar(""),
-  cuda::stream_ref stream               = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr     = cudf::get_current_device_resource_ref());
+std::unique_ptr<column> like(strings_column_view const& input,
+                             strings_column_view const& patterns,
+                             string_scalar const& escape_character = string_scalar(""),
+                             cuda::stream_ref stream               = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of doxygen group
 }  // namespace strings

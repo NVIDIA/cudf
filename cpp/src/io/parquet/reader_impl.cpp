@@ -35,6 +35,7 @@
 
 #include <algorithm>
 #include <bitset>
+#include <format>
 #include <functional>
 #include <iterator>
 #include <limits>

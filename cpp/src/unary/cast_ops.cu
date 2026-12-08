@@ -137,7 +137,7 @@ std::unique_ptr<column> rescale(column_view input,
   auto output_view       = output->mutable_view();
   auto const input_scale = scale_type{input.type().scale()};
 
-  thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     input.begin<RepType>(),
                     input.end<RepType>(),
                     output_view.template begin<RepType>(),

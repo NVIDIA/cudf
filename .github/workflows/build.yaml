@@ -397,8 +397,9 @@ jobs:
       pure-wheel: true
       matrix_type: nightly
   wheel-python-build-benchmarks:
-    # The benchmark wheels are published nightly only.
-    if: inputs.build_type == 'nightly'
+    # Built for every build type except pull-request (branch test runs download the benchmark
+    # wheel), but published nightly only.
+    if: inputs.build_type != 'pull-request'
     needs: ["build-details"]
     permissions:
       actions: read

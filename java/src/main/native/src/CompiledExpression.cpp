@@ -360,7 +360,10 @@ struct make_literal {
         std::string val = jni_ast.read<std::string>();
         return std::make_unique<cudf::string_scalar>(val, is_valid);
       } else {
-        return std::make_unique<cudf::string_scalar>(rmm::device_buffer{}, is_valid);
+        return std::make_unique<cudf::string_scalar>(
+          cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                         cudf::get_current_device_resource_ref()},
+          is_valid);
       }
     }();
 
@@ -579,14 +582,6 @@ jlongArray execute_jit_expressions(JNIEnv* env, jlongArray j_asts, cudf::table_v
   return cudf::jni::convert_table_for_return(env, cudf::compute_table_jit(table, expressions));
 }
 
-cudf::table_view table_view_over(JNIEnv* env, jlongArray j_column_views)
-{
-  cudf::jni::native_jpointerArray<cudf::column_view> column_views(env, j_column_views);
-  auto table = cudf::table_view(column_views.get_dereferenced());
-  column_views.cancel();
-  return table;
-}
-
 jlong compile_serialized_expression(JNIEnv* env,
                                     jbyteArray jni_data,
                                     cudf::jni::ast::compilation_mode mode)
@@ -605,6 +600,18 @@ jlong compile_serialized_expression(JNIEnv* env,
 }
 
 }  // anonymous namespace
+
+namespace cudf::jni {
+
+cudf::table_view table_view_over(JNIEnv* env, jlongArray j_column_views)
+{
+  native_jpointerArray<cudf::column_view> column_views(env, j_column_views);
+  auto table = cudf::table_view(column_views.get_dereferenced());
+  column_views.cancel();
+  return table;
+}
+
+}  // namespace cudf::jni
 
 extern "C" {
 
@@ -645,7 +652,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_computeColumn
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    return execute_compiled_expression(j_ast, table_view_over(env, j_column_views));
+    return execute_compiled_expression(j_ast, cudf::jni::table_view_over(env, j_column_views));
   }
   JNI_CATCH(env, 0);
 }
@@ -672,7 +679,7 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_ast_CompiledExpression_computeT
   JNI_TRY
   {
     cudf::jni::auto_set_device(env);
-    return execute_jit_expressions(env, j_asts, table_view_over(env, j_column_views));
+    return execute_jit_expressions(env, j_asts, cudf::jni::table_view_over(env, j_column_views));
   }
   JNI_CATCH(env, nullptr);
 }

@@ -13,14 +13,20 @@
         }
       },
       "ConfigureTest": {
-        "flags": ["TEST_NAME", "TEST_SRC"],
+        "flags": [
+          "TEST_NAME",
+          "TEST_SRC"
+        ],
         "kwargs": {
           "GPUS": 1,
           "PERCENT": 1
         }
       },
       "ConfigureBench": {
-        "flags": ["BENCH_NAME", "BENCH_SRC"]
+        "flags": [
+          "BENCH_NAME",
+          "BENCH_SRC"
+        ]
       }
     }
   },
@@ -33,7 +39,9 @@
     "dangle_parens": true
   },
   "lint": {
-    "disabled_codes": ["C0301"],
+    "disabled_codes": [
+      "C0301"
+    ],
     "function_pattern": "[0-9A-z_]+",
     "macro_pattern": "[0-9A-z_]+",
     "global_var_pattern": "[A-z][0-9A-z_]+",

@@ -809,19 +809,22 @@ def _plan_offset_by(dtype: DataType, by: str) -> int:
 
     Returns
     -------
-    The ticks of the column's time unit to add, which is negative for a
-    negative duration. A duration finer than the time unit is rounded toward
-    zero, as polars does.
+    The signed tick count in the column's time unit, or in microseconds for
+    Dates. Durations finer than the time unit are rounded toward zero, as in
+    Polars.
 
     Raises
     ------
     NotImplementedError
-        If the offset is not a fixed length on this dtype: calendar units,
-        ``Date`` columns, and days or weeks on a time zone aware column, where
-        polars adds calendar days.
+        If the dtype or offset is unsupported, including calendar months,
+        quarters, and years, or days and weeks on a time zone aware column.
     """
     polars_type = dtype.polars_type
-    if not isinstance(polars_type, pl.Datetime):
+    if isinstance(polars_type, pl.Date):
+        time_unit, time_zone = "us", None
+    elif isinstance(polars_type, pl.Datetime):
+        time_unit, time_zone = polars_type.time_unit, polars_type.time_zone
+    else:
         raise NotImplementedError(f"dt.offset_by on {polars_type}")
     negative = by.startswith("-")
     parsed = _parse_duration_string(by.removeprefix("-"))
@@ -830,7 +833,7 @@ def _plan_offset_by(dtype: DataType, by: str) -> int:
     months, weeks, days, nanoseconds = parsed
     if months > 0:
         raise NotImplementedError(f"dt.offset_by with calendar units: {by!r}")
-    if polars_type.time_zone is not None and (weeks > 0 or days > 0):
+    if time_zone is not None and (weeks > 0 or days > 0):
         raise NotImplementedError(
             f"dt.offset_by with days or weeks on a time zone aware column: {by!r}"
         )
@@ -839,7 +842,7 @@ def _plan_offset_by(dtype: DataType, by: str) -> int:
     # before it is converted to the column's time unit.
     if total_nanoseconds >= 2**63:
         raise NotImplementedError(f"Offset too large to evaluate: {by!r}")
-    ticks = total_nanoseconds // _NANOSECONDS_PER_UNIT[polars_type.time_unit]
+    ticks = total_nanoseconds // _NANOSECONDS_PER_UNIT[time_unit]
     return -ticks if negative else ticks
 
 
@@ -1589,17 +1592,23 @@ class TemporalFunction(Expr):
             )
         elif self.name is TemporalFunction.Name.OffsetBy:
             (column, _) = columns
+            stream = df.stream
+            values = column.astype(_INT64_DTYPE, stream=stream).obj
+            on_date = self.dtype.id() == plc.TypeId.TIMESTAMP_DAYS
+            if on_date:
+                # Polars widens Date to Datetime("us") and nulls on overflow.
+                values = _scale_ticks(
+                    values, _NANOSECONDS_PER_DAY // _NANOSECONDS_PER_UNIT["us"], stream
+                )
             # polars adds the ticks with INT64 arithmetic, wrapping on overflow.
             (ticks,) = self.options
-            shifted = _wrapping(
-                plc.binaryop.BinaryOperator.ADD,
-                column.astype(_INT64_DTYPE, stream=df.stream).obj,
-                ticks,
-                df.stream,
-            )
-            return Column(shifted, dtype=_INT64_DTYPE).astype(
-                self.dtype, stream=df.stream
-            )
+            shifted = _wrapping(plc.binaryop.BinaryOperator.ADD, values, ticks, stream)
+            shifted_column = Column(shifted, dtype=_INT64_DTYPE)
+            if on_date:
+                shifted_column = shifted_column.astype(
+                    DataType(pl.Datetime("us")), stream=stream
+                )
+            return shifted_column.astype(self.dtype, stream=stream)
         elif self.name is TemporalFunction.Name.Truncate:
             (column, _) = columns
             return Column(

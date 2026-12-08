@@ -307,31 +307,36 @@ def test_fused_arithmetic(engine: pl.GPUEngine, expr: pl.Expr) -> None:
 
 
 @pytest.mark.parametrize(
-    "left_dtype,right_dtype,fallback",
-    [
-        # Both fit in Decimal(38, 4) after rescaling.
-        (pl.Decimal(10, 2), pl.Decimal(38, 4), False),
-        # No Decimal(38, s) holds both operands; polars 2.1 compares exactly,
-        # libcudf would wrap when rescaling.
-        (pl.Decimal(38, 2), pl.Decimal(38, 12), True),
-        (pl.Decimal(38, 12), pl.Decimal(38, 2), True),
-    ],
+    "coarse_dtype,fine_dtype",
+    [(pl.Decimal(10, 2), pl.Decimal(38, 4)), (pl.Decimal(38, 2), pl.Decimal(38, 12))],
 )
 def test_decimal_comparison_mixed_scale_overflow(
-    engine: pl.GPUEngine, left_dtype, right_dtype, fallback
+    engine: pl.GPUEngine, coarse_dtype, fine_dtype
 ):
-    big = "9" * (left_dtype.precision - left_dtype.scale) + "." + "9" * left_dtype.scale
-    left = pl.DataFrame({"a": ["-2.5", "1", big, None]}).cast(left_dtype)
-    right = pl.DataFrame({"b": ["1", "-1.5", "0.5", "3"]}).cast(right_dtype)
-    q = (
-        pl.concat([left, right], how="horizontal")
-        .lazy()
-        .select(gt=pl.col("a") > pl.col("b"), eq=pl.col("a") == pl.col("b"))
+    big = "9" * (coarse_dtype.precision - coarse_dtype.scale) + ".99"
+    df = pl.DataFrame(
+        [
+            ("1.25", "1.25"),
+            ("1.25", "1.251"),
+            ("1.25", "1.249"),
+            ("-1.25", "-1.251"),
+            ("-1.25", "-1.249"),
+            ("0", "0.001"),
+            ("0", "-0.001"),
+            (big, "0.5"),
+            (f"-{big}", "-0.5"),
+            (None, "3"),
+            ("0", None),
+        ],
+        schema=["a", "b"],
+        orient="row",
+    ).cast({"a": coarse_dtype, "b": fine_dtype})
+    q = df.lazy().select(
+        op(pl.col(lhs), pl.col(rhs)).alias(f"{lhs}_{op.__name__}")
+        for lhs, rhs in [("a", "b"), ("b", "a")]
+        for op in [pl.Expr.lt, pl.Expr.le, pl.Expr.gt, pl.Expr.ge]
     )
-    if fallback:
-        assert_ir_translation_raises(q, engine, NotImplementedError)
-    else:
-        assert_gpu_result_equal(q, engine=engine)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize("dtype", [pl.Decimal(15, 2), pl.Decimal(38, 2)])
@@ -368,7 +373,29 @@ def test_decimal_comparison_with_literal_that_may_overflow(engine: pl.GPUEngine)
     # to the literal's scale needs 36 + 3 digits.
     df = pl.DataFrame({"a": ["1.00", "2.00"]}).cast(pl.Decimal(38, 2)).lazy()
     q = df.select(gt=pl.col("a") > pl.lit(Decimal("1.005")))
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_decimal_equality_with_literal_that_may_overflow(
+    in_memory_engine: pl.GPUEngine,
+):
+    df = pl.DataFrame({"a": ["1.00", "2.00"]}).cast(pl.Decimal(38, 2)).lazy()
+    q = df.select(eq=pl.col("a") == pl.lit(Decimal("1.005")))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_sql_decimal_sum_comparison(engine: pl.GPUEngine):
+    lf = pl.LazyFrame({"k": [1, 1, 2, 2, 3], "v": [10, 20, 30, -40, 50]}).with_columns(
+        pl.col("v").cast(pl.Decimal(15, 2))
+    )
+    q = pl.SQLContext(t=lf).execute(
+        """
+        SELECT k, SUM(v) AS total FROM t GROUP BY k
+        HAVING SUM(v) > (SELECT SUM(v) * 0.0001 FROM t)
+        ORDER BY k
+        """
+    )
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_decimal_comparison_with_literal_of_maximum_precision(engine: pl.GPUEngine):

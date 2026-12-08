@@ -761,13 +761,19 @@ std::unique_ptr<cudf::column> lanes_strings_column(std::vector<std::int64_t> con
   for (cudf::size_type i = 0; i <= rows; ++i) {
     offsets[i] = i * lanes * static_cast<std::int32_t>(sizeof(std::int64_t));
   }
-  auto const stream = cudf::get_default_stream();
-  return cudf::make_strings_column(
+  auto const stream       = cudf::get_default_stream();
+  auto const* const chars = reinterpret_cast<char const*>(lane_values.data());
+  auto column             = cudf::make_strings_column(
     rows,
     cudf::test::fixed_width_column_wrapper<std::int32_t>(offsets.begin(), offsets.end()).release(),
-    rmm::device_buffer(lane_values.data(), lane_values.size() * sizeof(std::int64_t), stream),
+    cuda::device_buffer<char>(stream,
+                              cudf::get_current_device_resource_ref(),
+                              chars,
+                              chars + lane_values.size() * sizeof(std::int64_t)),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  stream.sync();
+  return column;
 }
 
 /**
@@ -1113,7 +1119,10 @@ TEST_F(FusedForSplitTest, LanesAreCheckedForEveryTile)
   auto const column = cudf::make_strings_column(
     rows,
     cudf::test::fixed_width_column_wrapper<std::int32_t>(offsets.begin(), offsets.end()).release(),
-    rmm::device_buffer(chars.data(), chars.size(), stream),
+    cuda::device_buffer<char>(stream,
+                              mr,
+                              reinterpret_cast<char const*>(chars.data()),
+                              reinterpret_cast<char const*>(chars.data()) + chars.size()),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   cudf::table_view const input{{column->view()}};

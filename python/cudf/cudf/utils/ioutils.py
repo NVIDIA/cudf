@@ -370,6 +370,9 @@ store_schema : bool, default False
     This cannot be used with ``int96_timestamps`` enabled as int96 timestamps
     are deprecated in arrow. Also, all decimal32 and decimal64 columns will be
     converted to decimal128 as arrow only supports decimal128 and decimal256 types.
+file_columns : set, optional, default None
+    If a struct column name is present in the set, that column will be
+    output with the Parquet ``FILE`` logical type.
 **kwargs
     Additional parameters will be passed to execution engines other
     than ``cudf``.

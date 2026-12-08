@@ -20,7 +20,9 @@ from slack_dm_test import slack_token
 ROOT = Path(__file__).parent
 
 
-def command(selection, mode, output_dir, *, scope="explicit"):
+def command(
+    selection, mode, output_dir, *, scope="explicit", reuse_evidence=False
+):
     if not isinstance(selection, dict):
         raise ValueError("scheduled selection must be an object")
     if scope == "explicit":
@@ -33,6 +35,12 @@ def command(selection, mode, output_dir, *, scope="explicit"):
         raise ValueError("unknown tracking scope")
     if mode not in {"preview", "refresh", "dm", "rehearsal"}:
         raise ValueError("unknown tracking mode")
+    if reuse_evidence and (
+        scope != "all-open-prs" or mode not in {"preview", "refresh"}
+    ):
+        raise ValueError(
+            "evidence reuse requires all-open-prs preview or refresh"
+        )
     if mode == "rehearsal":
         return [
             sys.executable,
@@ -48,6 +56,8 @@ def command(selection, mode, output_dir, *, scope="explicit"):
         "--output-dir",
         str(output_dir),
     ]
+    if reuse_evidence:
+        result.append("--reuse-evidence")
     if mode in {"refresh", "dm"}:
         result.append("--apply")
     if mode == "dm":
@@ -69,6 +79,7 @@ def main():
         "--scope", choices=["explicit", "all-open-prs"], default="explicit"
     )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--reuse-evidence", action="store_true")
     args = parser.parse_args()
     try:
         selected = command(
@@ -76,6 +87,7 @@ def main():
             args.mode,
             args.output_dir,
             scope=args.scope,
+            reuse_evidence=args.reuse_evidence,
         )
     except ValueError:
         parser.error("Invalid tracking selection configuration")

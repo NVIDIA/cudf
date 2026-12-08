@@ -1138,8 +1138,12 @@ class StringMethods(BaseAccessor):
         if not isinstance(repl, str):
             raise TypeError(f"repl must be a str, not {type(repl).__name__}.")
 
-        # Pandas forces non-regex replace when pat is a single-character
-        if regex is True and len(pat) > 0:
+        # An empty pattern is the same as a regex or a literal and the
+        # literal replace does not support an empty target
+        if regex is True or pat == "":
+            # pandas replaces every empty match for n=0 with regex=True
+            if regex is True and pat == "" and n == 0:
+                n = -1
             result = self._column.replace_re(
                 pat,  # type: ignore[arg-type]
                 repl,
@@ -2899,6 +2903,7 @@ class StringMethods(BaseAccessor):
 
         if pat is None:
             pat = ""
+            regex = False
 
         if regex and isinstance(pat, re.Pattern):
             pat = pat.pattern

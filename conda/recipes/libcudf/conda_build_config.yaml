@@ -28,5 +28,11 @@ flatbuffers_version:
 nvcomp_version:
   - "=6.0.0.12"
 
+xxhash_version:
+  - "=0.8.3"
+
+zstd_version:
+  - "=1.5.7"
+
 zlib_version:
   - ">=1.2.13"

@@ -9,6 +9,7 @@
 
 #include <jit/output_columns.hpp>
 
+#include <cstddef>
 #include <memory>
 #include <span>
 #include <string>
@@ -119,6 +120,7 @@ std::vector<transform_output_spec> make_output_specs(
  * @param inputs The input type specifications.
  * @param outputs The output type specifications.
  * @param use_physical_types Whether to use physical types in the signature.
+ * @param num_row_indices Number of `cudf::size_type` row indices following the user data.
  *
  * @return A string representing the UDF function signature.
  */
@@ -126,7 +128,8 @@ std::string reflect_udf_signature(bool is_null_aware,
                                   bool has_user_data,
                                   std::span<transform_input_spec const> inputs,
                                   std::span<transform_output_spec const> outputs,
-                                  bool use_physical_types);
+                                  bool use_physical_types,
+                                  std::size_t num_row_indices = 1);
 
 /** @brief Reflects the UDF function signature from column storage.
  *

@@ -1304,7 +1304,6 @@ std::vector<StripeInformation> gather_stripes(size_t num_index_streams,
   }
 
   strm_desc->host_to_device_async(stream);
-  // TODO: use cub::DeviceMemcpy::Batched
   compact_orc_data_streams(*strm_desc, enc_data->streams, stream);
   strm_desc->device_to_host_async(stream);
   enc_data->streams.device_to_host(stream);

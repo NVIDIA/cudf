@@ -254,7 +254,6 @@ __inline__ __device__ typed_statistics_chunk<T, include_aggregate> block_reduce(
   // `__syncthreads_or` below is also the barrier before `storage` is reused
   output_chunk.has_minmax = __syncthreads_or(output_chunk.has_minmax);
 
-  // FIXME : Is another syncthreads needed here?
   if constexpr (include_aggregate) {
     output_chunk.has_sum = __syncthreads_and(output_chunk.has_sum);
     auto const has_nan   = __syncthreads_or(chunk.nan_count > 0);

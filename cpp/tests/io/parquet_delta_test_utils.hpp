@@ -204,7 +204,8 @@ inline std::vector<uint8_t> encode_delta_binary_header(uint64_t block_size,
 // single-page file assembly
 
 // V1 data page + footer around `body` for a single REQUIRED flat column "a", optionally preceded
-// by a PLAIN dictionary page holding `dict_num_values` entries in `dict_body`
+// by a PLAIN dictionary page holding `dict_num_values` entries in `dict_body`. `type_length` is
+// the byte width of a FIXED_LEN_BYTE_ARRAY column.
 inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const& body,
                                                      int num_values,
                                                      cudf::io::parquet::Type physical_type,
@@ -212,7 +213,8 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
                                                      bool utf8,
                                                      std::vector<uint8_t> const& dict_body  = {},
                                                      int dict_num_values                    = 0,
-                                                     std::optional<int64_t> unencoded_bytes = {})
+                                                     std::optional<int64_t> unencoded_bytes = {},
+                                                     int type_length                        = 0)
 {
   namespace pq = cudf::io::parquet;
 
@@ -252,6 +254,7 @@ inline std::vector<uint8_t> wrap_single_page_parquet(std::vector<uint8_t> const&
   col.repetition_type  = pq::FieldRepetitionType::REQUIRED;
   col.name             = "a";
   if (utf8) { col.converted_type = pq::ConvertedType::UTF8; }
+  if (type_length > 0) { col.type_length = type_length; }
 
   auto& row_group              = file_metadata.row_groups.emplace_back();
   row_group.total_byte_size    = chunk_size;

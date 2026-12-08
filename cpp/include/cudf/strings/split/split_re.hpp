@@ -39,8 +39,9 @@ struct regex_program;
  * The `pattern` is used to identify the delimiters within a string
  * and splitting stops when either `maxsplit` or the end of the string is reached.
  *
- * An empty input string will produce a corresponding empty string in the
- * corresponding row of the first column.
+ * An empty input string will produce an empty string in the corresponding row
+ * of the first column, and also of the second column if the pattern matches
+ * an empty string.
  * A null row will produce corresponding null rows in the output table.
  *
  * The regex_program's regex_flags are ignored.
@@ -60,8 +61,6 @@ struct regex_program;
  *     [ ["a", "a", "", "ab"],
  *       ["bc def_g", "_bc", "ab cd", "cd "] ]
  * @endcode
- *
- * @throw cudf::logic_error if `pattern` is empty.
  *
  * @param input A column of string elements to be split
  * @param prog Regex program instance
@@ -95,8 +94,9 @@ std::unique_ptr<table> split_re(
  * and splitting stops when either `maxsplit` or the beginning of the string
  * is reached.
  *
- * An empty input string will produce a corresponding empty string in the
- * corresponding row of the first column.
+ * An empty input string will produce an empty string in the corresponding row
+ * of the first column, and also of the second column if the pattern matches
+ * an empty string.
  * A null row will produce corresponding null rows in the output table.
  *
  * The regex_program's regex_flags are ignored.
@@ -116,8 +116,6 @@ std::unique_ptr<table> split_re(
  *     [ ["a_bc def", "a_", "_ab", "ab"],
  *       ["g", "bc", "cd", "cd "] ]
  * @endcode
- *
- * @throw cudf::logic_error if `pattern` is empty.
  *
  * @param input A column of string elements to be split
  * @param prog Regex program instance
@@ -150,7 +148,8 @@ std::unique_ptr<table> rsplit_re(
  * The `pattern` is used to identify the delimiters within a string
  * and splitting stops when either `maxsplit` or the end of the string is reached.
  *
- * An empty input string will produce a corresponding empty list item output row.
+ * An empty input string will produce an output row with one empty string,
+ * or two if the pattern matches an empty string.
  * A null row will produce a corresponding null output row.
  *
  * The regex_program's regex_flags are ignored.
@@ -172,8 +171,6 @@ std::unique_ptr<table> rsplit_re(
  *       ["", "ab cd"],
  *       ["ab", "cd "] ]
  * @endcode
- *
- * @throw cudf::logic_error if `pattern` is empty.
  *
  * See the @ref md_regex "Regex Features" page for details on patterns supported by this API.
  *
@@ -210,7 +207,8 @@ std::unique_ptr<column> split_record_re(
  * and splitting stops when either `maxsplit` or the beginning of the string
  * is reached.
  *
- * An empty input string will produce a corresponding empty list item output row.
+ * An empty input string will produce an output row with one empty string,
+ * or two if the pattern matches an empty string.
  * A null row will produce a corresponding null output row.
  *
  * The regex_program's regex_flags are ignored.
@@ -234,8 +232,6 @@ std::unique_ptr<column> split_record_re(
  * @endcode
  *
  * See the @ref md_regex "Regex Features" page for details on patterns supported by this API.
- *
- * @throw cudf::logic_error if `pattern` is empty.
  *
  * @param input A column of string elements to be split
  * @param prog Regex program instance

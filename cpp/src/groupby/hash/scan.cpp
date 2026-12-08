@@ -155,7 +155,7 @@ void scan_result_functor::operator()<aggregation::RANK>(aggregation const& agg)
                           helper.group_labels(stream, mr),
                           helper.group_offsets(stream, mr),
                           stream,
-                          mr.get_temporary_mr());
+                          mr.as_temporary());
   if (rank_agg._percentage != rank_percentage::NONE) {
     aggregation_request request;
     request.values = values;

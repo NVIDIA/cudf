@@ -77,7 +77,7 @@ struct m2_functor {
                 CountType const* count,
                 size_type size,
                 cuda::stream_ref stream,
-                cudf::memory_resources mr) const noexcept
+                cudf::memory_resources mr) const
   {
     thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
                      target,
@@ -99,7 +99,7 @@ struct m2_functor {
                   column_view const& sum,
                   column_view const& count,
                   cuda::stream_ref stream,
-                  cudf::memory_resources mr) const noexcept  //
+                  cudf::memory_resources mr) const  //
     requires(is_m2_supported<Source>())
   {
     using Target     = cudf::detail::target_type_t<Source, aggregation::M2>;

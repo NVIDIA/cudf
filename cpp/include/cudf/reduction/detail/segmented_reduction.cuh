@@ -73,7 +73,7 @@ void segmented_reduce(InputIterator d_in,
                                        d_offset_begin + 1,
                                        binary_op,
                                        initial_value,
-                                       cudf::detail::make_env(stream, mr.get_temporary_mr())));
+                                       cudf::detail::make_env(stream, mr.as_temporary())));
 }
 
 template <typename InputIterator,
@@ -141,13 +141,13 @@ void segmented_reduce(InputIterator d_in,
     if constexpr (std::is_same_v<Op, op::variance> || std::is_same_v<Op, op::standard_deviation>) {
       return cudf::detail::make_env(
         stream,
-        mr.get_temporary_mr(),
+        mr.as_temporary(),
         cuda::execution::tune(
           variance_segmented_reduce_policy<IntermediateType,
                                            cuda::std::iter_value_t<OffsetIterator>,
                                            std::remove_cv_t<decltype(binary_op)>>{}));
     } else {
-      return cudf::detail::make_env(stream, mr.get_temporary_mr());
+      return cudf::detail::make_env(stream, mr.as_temporary());
     }
   }();
   CUDF_CUDA_TRY(cub::DeviceSegmentedReduce::Reduce(d_in,

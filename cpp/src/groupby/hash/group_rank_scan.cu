@@ -11,12 +11,11 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/utilities/device_operators.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/functional>
@@ -96,9 +95,9 @@ std::unique_ptr<column> rank_generator(column_view const& grouped_values,
                                        cudf::memory_resources mr)
 {
   auto const grouped_values_view = table_view{{grouped_values}};
-  auto const temp_mr             = mr.get_temporary_mr();
-  auto const comparator =
-    cudf::detail::row::equality::self_comparator{grouped_values_view, stream, temp_mr};
+  auto const comparator          = cudf::detail::row::equality::self_comparator{
+    cudf::detail::row::equality::preprocessed_table::create(
+      grouped_values_view, stream, mr.as_temporary())};
 
   auto ranks = make_fixed_width_column(
     data_type{type_to_id<size_type>()}, grouped_values.size(), mask_state::UNALLOCATED, stream, mr);
@@ -108,7 +107,7 @@ std::unique_ptr<column> rank_generator(column_view const& grouped_values,
     auto const permuted_equal =
       permuted_row_equality_comparator(d_equal, value_order.begin<size_type>());
 
-    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>(0),
                       cuda::counting_iterator<size_type>(grouped_values.size()),
                       mutable_ranks.begin<size_type>(),
@@ -134,7 +133,7 @@ std::unique_ptr<column> rank_generator(column_view const& grouped_values,
                              cuda::std::reverse_iterator(mutable_ranks.end<size_type>())};
     }
   }();
-  thrust::inclusive_scan_by_key(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::inclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
                                 group_labels_begin,
                                 group_labels_begin + group_labels.size(),
                                 mutable_rank_begin,

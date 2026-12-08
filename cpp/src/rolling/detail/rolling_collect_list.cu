@@ -88,7 +88,7 @@ size_type count_child_nulls(column_view const& input,
                             cuda::stream_ref stream,
                             cudf::memory_resources mr)
 {
-  auto input_device_view = column_device_view::create(input, stream);
+  auto input_device_view = column_device_view::create(input, stream, mr.as_temporary());
 
   auto input_row_is_null = [d_input = *input_device_view] __device__(auto i) {
     return d_input.is_null_nocheck(i);
@@ -112,8 +112,7 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> purge_null_entries(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  cudf::memory_resources mrs{mr};
-  auto input_device_view = column_device_view::create(input, stream);
+  auto input_device_view = column_device_view::create(input, stream, mr.as_temporary());
 
   auto input_row_not_null = [d_input = *input_device_view] __device__(auto i) -> bool {
     return d_input.is_valid_nocheck(i);
@@ -124,20 +123,20 @@ std::pair<std::unique_ptr<column>, std::unique_ptr<column>> purge_null_entries(
                                                 gather_map.size() - num_child_nulls,
                                                 mask_state::UNALLOCATED,
                                                 stream,
-                                                mr);
+                                                mr.as_temporary());
   cudf::detail::copy_if_async(gather_map.template begin<size_type>(),
                               gather_map.template end<size_type>(),
                               new_gather_map->mutable_view().template begin<size_type>(),
                               input_row_not_null,
                               stream,
-                              mrs.as_temporary());
+                              mr.as_temporary());
 
   // Recalculate offsets after null entries are purged.
   auto new_sizes = make_fixed_width_column(data_type{type_to_id<size_type>()},
                                            input.size(),
                                            mask_state::UNALLOCATED,
                                            stream,
-                                           mrs.as_temporary());
+                                           mr.as_temporary());
 
   thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
                    new_sizes->mutable_view().template begin<size_type>(),

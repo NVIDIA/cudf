@@ -46,14 +46,14 @@ struct alignas(8) relist {
   };
 
   __device__ __forceinline__
-  relist(int16_t insts, int32_t num_threads, u_char* gp_ptr, int32_t index)
+  relist(int32_t insts, int32_t num_threads, u_char* gp_ptr, int32_t index)
     : masksize(cuda::ceil_div(insts, 8)), stride(num_threads)
   {
     auto const rdata_size = sizeof(ranges[0]);
     auto const idata_size = sizeof(inst_ids[0]);
     ranges                = reinterpret_cast<decltype(ranges)>(gp_ptr + (index * rdata_size));
     inst_ids =
-      reinterpret_cast<int16_t*>(gp_ptr + (rdata_size * stride * insts) + (index * idata_size));
+      reinterpret_cast<int32_t*>(gp_ptr + (rdata_size * stride * insts) + (index * idata_size));
     mask = gp_ptr + ((rdata_size + idata_size) * stride * insts) + (index * masksize);
   }
 
@@ -68,14 +68,14 @@ struct alignas(8) relist {
   {
     if (readMask(id)) { return false; }
     writeMask(id);
-    inst_ids[size * stride] = static_cast<int16_t>(id);
+    inst_ids[size * stride] = id;
     if constexpr (P == positional::BEGIN_END) { ranges[size * stride] = int2{begin, end}; }
     ++size;
     return true;
   }
 
   template <positional P = positional::BEGIN_END>
-  [[nodiscard]] __device__ __forceinline__ restate get_state(int16_t idx) const
+  [[nodiscard]] __device__ __forceinline__ restate get_state(int32_t idx) const
   {
     if constexpr (P == positional::BEGIN_END) {
       return restate{ranges[idx * stride], inst_ids[idx * stride]};
@@ -83,14 +83,14 @@ struct alignas(8) relist {
     return restate{{-1, -1}, inst_ids[idx * stride]};
   }
 
-  [[nodiscard]] __device__ __forceinline__ int16_t get_size() const { return size; }
+  [[nodiscard]] __device__ __forceinline__ int32_t get_size() const { return size; }
 
  private:
-  int16_t size{};
-  int16_t const masksize;
-  int32_t const stride;
+  int32_t size{};
+  std::size_t const masksize;
+  std::size_t const stride;
   int2* __restrict__ ranges;       // pair per instruction
-  int16_t* __restrict__ inst_ids;  // one per instruction
+  int32_t* __restrict__ inst_ids;  // one per instruction
   u_char* __restrict__ mask;       // bit per instruction
 
   __device__ __forceinline__ void writeMask(int32_t pos) const
@@ -257,7 +257,7 @@ __device__ __forceinline__ match_result reprog_device::regexec(string_view const
       jnk.list2->reset();
       expanded = false;
 
-      for (int16_t i = 0; i < jnk.list1->get_size(); i++) {
+      for (int32_t i = 0; i < jnk.list1->get_size(); i++) {
         auto state          = jnk.list1->template get_state<P>(i);
         auto range          = state.range;
         auto const inst     = get_inst(state.inst_id);
@@ -359,7 +359,7 @@ __device__ __forceinline__ match_result reprog_device::regexec(string_view const
     // execute instructions
     bool continue_execute = true;
     jnk.list2->reset();
-    for (int16_t i = 0; continue_execute && i < jnk.list1->get_size(); i++) {
+    for (int32_t i = 0; continue_execute && i < jnk.list1->get_size(); i++) {
       auto const state    = jnk.list1->template get_state<P>(i);
       auto const range    = state.range;
       auto const inst     = get_inst(state.inst_id);
@@ -435,10 +435,10 @@ reprog_device::call_regexec(int32_t const thread_idx,
                             cudf::size_type const group_id) const
 {
   auto gp_ptr = reinterpret_cast<u_char*>(_buffer);
-  relist list1(static_cast<int16_t>(_max_insts), _thread_count, gp_ptr, thread_idx);
+  relist list1(_max_insts, _thread_count, gp_ptr, thread_idx);
 
   gp_ptr += relist::alloc_size(_max_insts, _thread_count);
-  relist list2(static_cast<int16_t>(_max_insts), _thread_count, gp_ptr, thread_idx);
+  relist list2(_max_insts, _thread_count, gp_ptr, thread_idx);
 
   reljunk<P> jnk(&list1, &list2, get_inst(_startinst_id));
   return regexec<P>(dstr, jnk, begin, end, group_id);

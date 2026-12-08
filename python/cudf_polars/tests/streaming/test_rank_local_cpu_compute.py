@@ -6,7 +6,11 @@ from __future__ import annotations
 
 import collections
 import datetime
+import decimal
+import threading
+from typing import TYPE_CHECKING
 
+import numpy as np
 import pytest
 
 import polars as pl
@@ -15,19 +19,31 @@ from polars.testing import assert_frame_equal
 import pylibcudf as plc
 
 import cudf_polars.dsl.cpu_evaluate as cpu_evaluate_module
+import cudf_polars.streaming.actor_graph.utils as actor_utils
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr
 from cudf_polars.dsl.cpu_evaluate import (
     BINARY_OPS,
+    evaluate_ir,
     is_cpu_capable,
 )
 from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.expressions.binaryop import BinOp
-from cudf_polars.dsl.ir import IRExecutionContext, Select, Slice
+from cudf_polars.dsl.ir import Filter, IRExecutionContext, Select, Slice
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import SPMDEngine
 from cudf_polars.testing.asserts import assert_gpu_result_equal
+from cudf_polars.utils.config import MemoryResourceConfig, RankLocalCPUComputeMode
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+
+if TYPE_CHECKING:
+    from collections.abc import Callable
+
+    from cudf_polars.containers import DataFrame
+    from cudf_polars.dsl.ir import IR
+    from cudf_polars.engine.core import StreamingEngine
 
 # The tests count CPU evaluations in this process, so use the in-process
 # engines only.
@@ -47,12 +63,42 @@ def engine(streaming_engine_factory):
 
 
 @pytest.fixture
+def on_oom_engine(streaming_engine_factory):
+    return streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=4,
+            raise_on_fail=True,
+            fallback_mode="silent",
+            rank_local_cpu_compute="on_oom",
+        )
+    )
+
+
+@pytest.fixture
+def filter_oom(monkeypatch):
+    """Make every ``Filter.do_evaluate`` raise ``MemoryError``, and count the calls."""
+    calls = collections.Counter()
+    lock = threading.Lock()
+
+    def raise_oom(cls, *args, **kwargs):
+        with lock:
+            calls["Filter"] += 1
+        raise MemoryError("std::bad_alloc: out_of_memory")
+
+    monkeypatch.setattr(Filter, "do_evaluate", classmethod(raise_oom))
+    return calls
+
+
+@pytest.fixture
 def cpu_calls(monkeypatch):
     calls: collections.Counter[str] = collections.Counter()
+    lock = threading.Lock()
     original = cpu_evaluate_module.cpu_evaluate
 
     def counting(node, *dfs, context):
-        calls[type(node).__name__] += 1
+        # Actors evaluate in worker threads.
+        with lock:
+            calls[type(node).__name__] += 1
         return original(node, *dfs, context=context)
 
     monkeypatch.setattr(cpu_evaluate_module, "cpu_evaluate", counting)
@@ -124,6 +170,202 @@ def test_filter_hstack_select(left, engine, cpu_calls):
     assert cpu_calls["HStack"] > 0
 
 
+@pytest.mark.parametrize("mode", ["always", "on_oom"])
+def test_statistics(left, streaming_engine_factory, cpu_calls, filter_oom, mode):
+    # filter_oom only matters for "on_oom". With "always", Filter runs on the
+    # CPU without calling do_evaluate.
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=4,
+            raise_on_fail=True,
+            fallback_mode="silent",
+            rank_local_cpu_compute=mode,
+            statistics=True,
+        )
+    )
+    q = left.filter(pl.col("a") > 1).with_columns(d=pl.col("a") * 2 + 1)
+    assert_gpu_result_equal(q, engine=engine)
+    stats = engine.global_statistics()
+    seconds = stats.get_stat("rank-local-cpu-compute-time")
+    nbytes = stats.get_stat("rank-local-cpu-compute-bytes")
+    assert seconds["count"] == nbytes["count"] == sum(cpu_calls.values()) > 0
+    assert seconds["value"] > 0
+    assert nbytes["value"] > 0
+    report = stats.report()
+    assert "rank-local-cpu-compute-time" in report
+    assert "rank-local-cpu-compute-bytes" in report
+
+
+@pytest.mark.parametrize(
+    "how,coalesce",
+    [
+        ("inner", None),
+        ("left", None),
+        ("right", None),
+        ("full", None),
+        ("full", True),
+        ("semi", None),
+        ("anti", None),
+    ],
+)
+def test_join(left, right, engine, cpu_calls, how, coalesce):
+    q = left.join(right, on="a", how=how, coalesce=coalesce)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["Join"] > 0
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+@pytest.mark.parametrize("on", [["a"], ["a", "b"]])
+def test_join_mixed_key_dtypes(engine, cpu_calls, how, on):
+    # Polars casts the Int32 and Int64 keys to Int64 and coalesces them.
+    left = pl.LazyFrame({"a": pl.Series([1, 2, 3], dtype=pl.Int32), "b": [1, 2, 3]})
+    right = pl.LazyFrame(
+        {"a": pl.Series([1, 4, 3, 7], dtype=pl.Int64), "b": [1, 4, 3, 7]}
+    )
+    q = left.join(right, on=on, how=how, coalesce=True)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["Join"] > 0
+
+
+@pytest.mark.parametrize("how", ["inner", "left", "right", "full"])
+@pytest.mark.parametrize("coalesce", [False, True])
+def test_join_expression_keys(left, right, engine, cpu_calls, how, coalesce):
+    q = left.join(
+        right.with_columns(b=pl.col("c") / 10),
+        left_on=[pl.col("a"), pl.col("a") * 10],
+        right_on=["a", "c"],
+        how=how,
+        coalesce=coalesce,
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["Join"] > 0
+
+
+def test_cross_join(left, right, engine, cpu_calls):
+    q = left.join(right, how="cross")
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["Join"] > 0
+
+
+@pytest.fixture(scope="module")
+def nonequi_left():
+    return pl.LazyFrame(
+        {
+            "a": [1, 2, 3, 1, None],
+            "b": [1, 2, 3, 4, 5],
+            "x": [1.0, float("nan"), None, -2.5, 3.0],
+        }
+    )
+
+
+@pytest.fixture(scope="module")
+def nonequi_right():
+    return pl.LazyFrame(
+        {
+            "a": [1, 4, 3, 7, None, None, 1],
+            "c": [2, 3, 4, 5, 6, 7, 8],
+            "y": [0.5, float("nan"), 2.0, None, -3.0, 4.0, 1.0],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "options",
+    [{"nulls_equal": True}, {"suffix": "_r", "coalesce": False}],
+)
+def test_join_options(nonequi_left, nonequi_right, engine, cpu_calls, options):
+    q = nonequi_left.join(nonequi_right, on="a", **options)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["Join"] > 0
+
+
+@pytest.mark.skipif(
+    POLARS_VERSION_LT_21,
+    reason=(
+        "The query needs a join with a fused predicate, which Polars exposes to "
+        "cudf-polars from 2.1. On Polars 2.0 it always runs on the Polars CPU engine."
+    ),
+)
+def test_join_with_predicate(nonequi_left, nonequi_right, engine, cpu_calls):
+    # Polars plans this as an equi join on a == c with the inequality as its
+    # predicate, which drops one of the two matching rows.
+    q = nonequi_left.join_where(
+        nonequi_right,
+        pl.col("b") * 2 > pl.col("a_right") + 2,
+        pl.col("a") == pl.col("c"),
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["Join"] > 0
+
+
+@pytest.mark.parametrize(
+    "conditions",
+    [
+        [pl.col("a") < pl.col("a_right")],
+        [pl.col("b") * 2 <= pl.col("c"), pl.col("a") < pl.col("a_right")],
+    ],
+)
+@pytest.mark.parametrize("zlice", [None, (1, 3)])
+def test_conditional_join(
+    nonequi_left, nonequi_right, engine, cpu_calls, conditions, zlice
+):
+    q = nonequi_left.join_where(nonequi_right, *conditions)
+    if zlice is None:
+        assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    else:
+        # The row order is not defined, so only the length is compared.
+        assert_gpu_result_equal(q.slice(*zlice).select(pl.len()), engine=engine)
+    assert cpu_calls["ConditionalJoin"] > 0
+
+
+def test_conditional_join_decimal_float(engine, cpu_calls):
+    # As in do_evaluate, the decimal column is cast to Float64 to be compared
+    # with the float column.
+    left = pl.LazyFrame(
+        {
+            "d": pl.Series(
+                [decimal.Decimal(v) for v in ("1.50", "2.25", "3.00", "0.10")],
+                dtype=pl.Decimal(10, 2),
+            )
+        }
+    )
+    right = pl.LazyFrame({"y": [1.0, 2.5, 2.999, 0.05]})
+    q = left.join_where(right, pl.col("d") > pl.col("y"))
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert cpu_calls["ConditionalJoin"] > 0
+
+
+# Polars plans a "!=" condition as a cross join followed by a filter.
+@pytest.mark.parametrize(
+    "op,node",
+    [
+        ("lt", "ConditionalJoin"),
+        pytest.param(
+            "ne",
+            "Filter",
+            marks=pytest.mark.skipif(
+                POLARS_VERSION_LT_21,
+                reason=(
+                    "The query needs a nested loop join, which Polars exposes to "
+                    "cudf-polars from 2.1. On Polars 2.0 it always runs on the "
+                    "Polars CPU engine."
+                ),
+            ),
+        ),
+    ],
+)
+def test_conditional_join_nan(
+    nonequi_left, nonequi_right, streaming_engine_factory, cpu_calls, op, node
+):
+    # The result is compared with the GPU. A null operand never matches, even
+    # against NaN.
+    q = nonequi_left.join_where(
+        nonequi_right, getattr(pl.col("x"), op)(pl.col("y"))
+    ).sort(pl.all())
+
+    _compare_backends(q, streaming_engine_factory, cpu_calls, node)
+
+
 def test_groupby_mean_all_null_group(left, right, engine, cpu_calls):
     # The streaming planner computes the mean as a grouped sum over a grouped
     # count. The sum of an all-null group must be null, as in libcudf. Without
@@ -167,11 +409,11 @@ def test_projection_without_columns(left, right, engine, cpu_calls):
     assert cpu_calls["Projection"] > 0
 
 
-def test_not_cpu_capable(in_memory_engine):
-    # A Select using an expression without a Polars conversion.
+def _not_cpu_capable_select(engine: pl.GPUEngine) -> Select:
+    """A Select using an expression without a Polars conversion."""
     dtype = DataType(pl.Int64())
     df = pl.LazyFrame({"a": [1, 2]})
-    child = Translator(df._ldf.visit(), in_memory_engine).translate_ir()
+    child = Translator(df._ldf.visit(), engine).translate_ir()
     agg = expr.Agg(dtype, "sum", None, ExecutionContext.ROLLING, expr.Col(dtype, "a"))
     node = Select(
         {"a": dtype},
@@ -180,8 +422,13 @@ def test_not_cpu_capable(in_memory_engine):
         child,
     )
     assert not is_cpu_capable(node)
+    return node
+
+
+def test_not_cpu_capable(in_memory_engine):
+    node = _not_cpu_capable_select(in_memory_engine)
     context = IRExecutionContext()
-    df = child.evaluate(cache={}, context=context)
+    df = node.children[0].evaluate(cache={}, context=context)
     with pytest.raises(ValueError, match="not CPU capable"):
         cpu_evaluate_module.cpu_evaluate(node, df, context=context)
 
@@ -487,3 +734,159 @@ def test_binary_ops_cover_gpu():
     }
     special = {plc.binaryop.BinaryOperator.DIV}
     assert translated - special <= set(BINARY_OPS)
+
+
+def test_on_oom_replays_on_cpu(left, on_oom_engine, cpu_calls, filter_oom):
+    q = left.filter(pl.col("a") > 2).with_columns(c=pl.col("a") * 2)
+    assert_gpu_result_equal(q, engine=on_oom_engine)
+    assert filter_oom["Filter"] > 0
+    assert cpu_calls["Filter"] == filter_oom["Filter"]
+    # Nodes that do not run out of memory stay on the GPU.
+    assert cpu_calls.keys() == {"Filter"}
+
+
+@pytest.fixture
+def overbooking_engine(
+    streaming_engine_factory: Callable[[StreamingOptions], StreamingEngine],
+) -> StreamingEngine:
+    # A one byte device limit makes every reservation overbook.
+    return streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=4,
+            raise_on_fail=True,
+            fallback_mode="silent",
+            rank_local_cpu_compute="on_oom",
+            spill_device_limit="1",
+            memory_reserve_timeout="1ms",
+        )
+    )
+
+
+@pytest.fixture
+def evaluate_ir_modes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> collections.defaultdict[str, set[RankLocalCPUComputeMode]]:
+    """Record the ``rank_local_cpu_compute`` mode of each IR node type evaluated."""
+    modes: collections.defaultdict[str, set[RankLocalCPUComputeMode]] = (
+        collections.defaultdict(set)
+    )
+    lock = threading.Lock()
+    original = actor_utils.evaluate_ir
+
+    def recording(node: IR, *dfs: DataFrame, context: IRExecutionContext) -> DataFrame:
+        with lock:
+            modes[type(node).__name__].add(context.rank_local_cpu_compute)
+        return original(node, *dfs, context=context)
+
+    monkeypatch.setattr(actor_utils, "evaluate_ir", recording)
+    return modes
+
+
+def test_on_oom_overbooking_evaluates_on_cpu(
+    left, overbooking_engine, cpu_calls, evaluate_ir_modes
+):
+    q = left.filter(pl.col("a") > 2).with_columns(c=pl.col("a") * 2)
+    assert_gpu_result_equal(q, engine=overbooking_engine)
+    # The reservation overbooks, so the Filter runs on the CPU without a GPU
+    # attempt first.
+    assert evaluate_ir_modes["Filter"] == {RankLocalCPUComputeMode.ALWAYS}
+    assert cpu_calls["Filter"] > 0
+
+
+def test_on_oom_overbooking_already_available(overbooking_engine, evaluate_ir_modes):
+    # Rolling reserves memory for an input that is already available, which
+    # takes the already_available branch of evaluate_chunk.
+    df = pl.LazyFrame(
+        {"orderby": [1, 4, 8, 10, 12, 13, 14, 22], "values": [1, 2, 3, 4, 5, 6, 7, 8]}
+    )
+    q = df.rolling("orderby", period="4i").agg(pl.col("values").sum())
+    assert_gpu_result_equal(q, engine=overbooking_engine)
+    # The overbooked reservation switches the evaluation to "always".
+    assert evaluate_ir_modes["Rolling"] == {RankLocalCPUComputeMode.ALWAYS}
+
+
+def test_on_oom_without_oom_stays_on_gpu(left, on_oom_engine, cpu_calls):
+    q = left.filter(pl.col("a") > 2).with_columns(c=pl.col("a") * 2)
+    assert_gpu_result_equal(q, engine=on_oom_engine)
+    assert not cpu_calls
+
+
+def test_on_oom_not_capable_reraises(in_memory_engine, monkeypatch):
+    node = _not_cpu_capable_select(in_memory_engine)
+    context = IRExecutionContext(rank_local_cpu_compute=RankLocalCPUComputeMode.ON_OOM)
+    df = node.children[0].evaluate(cache={}, context=context)
+
+    def raise_oom(cls, *args, **kwargs):
+        raise MemoryError("std::bad_alloc: out_of_memory")
+
+    monkeypatch.setattr(Select, "do_evaluate", classmethod(raise_oom))
+    with pytest.raises(MemoryError):
+        evaluate_ir(node, df, context=context)
+
+
+@pytest.mark.parametrize("mode", ["always", "on_oom"])
+def test_cpu_error_notes_device_oom(in_memory_engine, monkeypatch, mode):
+    q = pl.LazyFrame({"a": [1, 2]}).select(pl.col("a") + 1)
+    node = Translator(q._ldf.visit(), in_memory_engine).translate_ir()
+    assert isinstance(node, Select)
+    assert is_cpu_capable(node)
+    context = IRExecutionContext(rank_local_cpu_compute=RankLocalCPUComputeMode(mode))
+    df = node.children[0].evaluate(cache={}, context=context)
+
+    def raise_oom(cls, *args, **kwargs):
+        raise MemoryError("std::bad_alloc: out_of_memory")
+
+    def raise_error(node, *dfs, context):
+        raise RuntimeError("CPU failure")
+
+    monkeypatch.setattr(Select, "do_evaluate", classmethod(raise_oom))
+    monkeypatch.setattr(cpu_evaluate_module, "cpu_evaluate", raise_error)
+    with pytest.raises(RuntimeError, match="CPU failure") as excinfo:
+        evaluate_ir(node, df, context=context)
+    # Only a CPU evaluation after a device OOM gets the note.
+    note = (
+        "Raised while evaluating Select on the CPU after the GPU ran out of "
+        "memory: std::bad_alloc: out_of_memory"
+    )
+    expected = [note] if mode == "on_oom" else []
+    assert getattr(excinfo.value, "__notes__", []) == expected
+
+
+@pytest.mark.parametrize("mode", ["never", "on_oom"])
+def test_device_oom(cpu_calls, mode):
+    # The engine reads its memory resource from ``memory_resource_config`` at
+    # construction, so build one with a 39 MiB device memory limit. Sorting
+    # 2**20 rows of two int64 columns (16 MiB) then runs out of device memory
+    # on the GPU, and fits on the CPU.
+    n = 1 << 20
+    data = pl.DataFrame(
+        {"a": np.random.default_rng(42).permutation(n), "b": np.arange(n)}
+    )
+    q = data.lazy().sort("a")
+    options = StreamingOptions(
+        max_rows_per_partition=n,
+        raise_on_fail=True,
+        fallback_mode="silent",
+        rank_local_cpu_compute=mode,
+        memory_resource_config=MemoryResourceConfig(
+            qualname="rmm.mr.LimitingResourceAdaptor",
+            options={
+                "upstream_mr": {"qualname": "rmm.mr.CudaMemoryResource"},
+                "allocation_limit": 39 << 20,
+            },
+        ),
+    )
+    with SPMDEngine(
+        rapidsmpf_options=options.to_rapidsmpf_options(),
+        executor_options=options.to_executor_options(),
+        engine_options=options.to_engine_options(),
+    ) as engine:
+        if mode == "never":
+            with pytest.raises(MemoryError):
+                q.collect(engine=engine)
+            assert not cpu_calls
+        else:
+            assert_frame_equal(q.collect(engine=engine), q.collect())
+            # Fails if the limit no longer makes the sort run out of device
+            # memory on the GPU.
+            assert cpu_calls["Sort"] > 0

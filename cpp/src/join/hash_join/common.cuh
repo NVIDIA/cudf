@@ -25,6 +25,4 @@ using hash_join_hasher = cudf::hashing::detail::MurmurHash3_x86_32<cudf::hash_va
 
 bool is_trivial_join(table_view const& left, table_view const& right, join_kind join_type);
 
-void validate_hash_join_probe(table_view const& right, table_view const& left, bool has_nulls);
-
 }  // namespace cudf::detail

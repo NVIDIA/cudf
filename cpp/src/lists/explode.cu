@@ -16,8 +16,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
@@ -48,7 +46,7 @@ std::unique_ptr<table> build_table(
   column_view const& sliced_child,
   cudf::device_span<size_type const> gather_map,
   cuda::std::optional<cudf::device_span<size_type const>> explode_col_gather_map,
-  cuda::std::optional<rmm::device_uvector<size_type>> position_array,
+  cuda::std::optional<cuda::device_buffer<size_type>> position_array,
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
@@ -94,7 +92,7 @@ std::unique_ptr<table> build_table(
     columns.insert(columns.begin() + explode_column_idx,
                    std::make_unique<column>(data_type(type_to_id<size_type>()),
                                             position_size,
-                                            position_array->release(),
+                                            std::move(*position_array),
                                             std::move(nullmask.first),
                                             nullmask.second));
   }
@@ -161,7 +159,8 @@ std::unique_ptr<table> explode_position(table_view const& input_table,
     }));
   auto counting_iter = cuda::counting_iterator<cudf::size_type>{0};
 
-  rmm::device_uvector<size_type> pos(sliced_child.size(), stream, mr.get_output_mr());
+  cuda::device_buffer<size_type> pos(
+    stream, mr.get_output_mr(), sliced_child.size(), cuda::no_init);
 
   // This looks like an off-by-one bug, but what is going on here is that we need to reduce each
   // result from `lower_bound` by 1 to build the correct gather map. This can be accomplished by
@@ -241,8 +240,8 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
     stream, mr.get_temporary_mr(), gather_map_size, cuda::no_init);
   cuda::device_buffer<size_type> explode_col_gather_map(
     stream, mr.get_temporary_mr(), gather_map_size, cuda::no_init);
-  rmm::device_uvector<size_type> pos(
-    include_position ? gather_map_size : 0, stream, mr.get_output_mr());
+  cuda::device_buffer<size_type> pos(
+    stream, mr.get_output_mr(), include_position ? gather_map_size : 0, cuda::no_init);
 
   // offsets + 1 here to skip the 0th offset, which removes a - 1 operation later.
   auto offsets_minus_one = cuda::transform_iterator(
@@ -299,7 +298,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
     sliced_child,
     gather_map,
     explode_col_gather_map,
-    include_position ? std::move(pos) : cuda::std::optional<rmm::device_uvector<size_type>>{},
+    include_position ? std::move(pos) : cuda::std::optional<cuda::device_buffer<size_type>>{},
     stream,
     mr);
 }

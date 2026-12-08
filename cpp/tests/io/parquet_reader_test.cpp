@@ -509,17 +509,22 @@ struct nz_map_rep<T> {
 /**
  * @brief Returns row `i`'s value in `[lo, hi]` for the nz map type tests.
  *
- * Rows alternate between `lo`, `hi`, values spread over the whole range and runs of nearby values,
- * so the delta blocks cover both the widest and the narrowest bit widths.
+ * Even pages hold `lo` and `hi` in two of every 11 rows (rows 1 and 2 among them, which are never
+ * null) and values spread over the whole range in the others, so their delta blocks use the widest
+ * bit widths. Odd pages hold values within 127 of the middle of the range, with the spread changing
+ * every 128 rows, so their delta blocks use bit widths from 0 to 8.
  */
 template <typename R>
 R nz_map_test_value(cudf::size_type i, R lo, R hi)
 {
-  if (i % 11 == 1) { return lo; }
-  if (i % 11 == 2) { return hi; }
-  if ((i / 300) % 2 == 1) { return static_cast<R>(lo / 2 + hi / 2 + static_cast<R>(i % 100)); }
   auto h = static_cast<uint64_t>(i) * 0x9E37'79B9'7F4A'7C15ULL;
   h ^= h >> 29;
+  if ((i / nz_map_types_page_rows) % 2 == 1) {
+    auto const bits = (i % nz_map_types_page_rows) / 128 % 8;
+    return static_cast<R>(lo / 2 + hi / 2 + static_cast<R>((h >> 32) % (uint64_t{1} << bits)));
+  }
+  if (i % 11 == 1) { return lo; }
+  if (i % 11 == 2) { return hi; }
   // The span wraps modulo 2^64, which is the exact span for signed types too.
   auto const span   = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
   auto const offset = span == std::numeric_limits<uint64_t>::max() ? h : h % (span + 1);
@@ -694,11 +699,10 @@ TEST_F(ParquetReaderTest, NzMapDecimalTypes)
   // decimal32 and decimal64 are stored as INT32 and INT64. Reads them at their own width and at
   // each other width the reader can cast to, which changes the store width without changing the
   // physical type.
-  auto const make_decimal = [](auto rep, bool nullable, numeric::scale_type scale) {
-    using R           = decltype(rep);
-    auto const values = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
-      return nz_map_test_value<R>(i, std::numeric_limits<R>::min(), std::numeric_limits<R>::max());
-    });
+  auto const make_decimal = [](auto lo, decltype(lo) hi, bool nullable, numeric::scale_type scale) {
+    using R           = decltype(lo);
+    auto const values = cudf::detail::make_counting_transform_iterator(
+      0, [lo, hi](auto i) { return nz_map_test_value<R>(i, lo, hi); });
     auto const valids =
       cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 7 != 0; });
     auto const end = values + nz_map_types_num_rows;
@@ -706,10 +710,6 @@ TEST_F(ParquetReaderTest, NzMapDecimalTypes)
              ? cudf::test::fixed_point_column_wrapper<R>(values, end, valids, scale).release()
              : cudf::test::fixed_point_column_wrapper<R>(values, end, scale).release();
   };
-  auto const dec32          = make_decimal(int32_t{}, true, numeric::scale_type{-2});
-  auto const dec32_required = make_decimal(int32_t{}, false, numeric::scale_type{3});
-  auto const dec64          = make_decimal(int64_t{}, true, numeric::scale_type{-5});
-  auto const dec64_required = make_decimal(int64_t{}, false, numeric::scale_type{0});
 
   auto const cast_all = [](cudf::table_view const& t, cudf::type_id id) {
     std::vector<std::unique_ptr<cudf::column>> cols;
@@ -719,33 +719,61 @@ TEST_F(ParquetReaderTest, NzMapDecimalTypes)
     return std::make_unique<cudf::table>(std::move(cols));
   };
 
-  {
-    SCOPED_TRACE("decimal32");
-    auto const input  = cudf::table_view{{dec32->view(), dec32_required->view()}};
-    auto const buffer = write_nz_map_delta_binary(input);
-    expect_nz_map_reads_match(buffer, input);
-    for (auto const id :
-         {cudf::type_id::DECIMAL32, cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
-      SCOPED_TRACE("decimal width " + std::to_string(static_cast<int>(id)));
-      expect_nz_map_reads_match(buffer, cast_all(input, id)->view(), id);
+  auto const check = [&](cudf::column_view dec32,
+                         cudf::column_view dec32_required,
+                         cudf::column_view dec64,
+                         cudf::column_view dec64_required) {
+    {
+      SCOPED_TRACE("decimal32");
+      auto const input  = cudf::table_view{{dec32, dec32_required}};
+      auto const buffer = write_nz_map_delta_binary(input);
+      expect_nz_map_reads_match(buffer, input);
+      for (auto const id :
+           {cudf::type_id::DECIMAL32, cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
+        SCOPED_TRACE("decimal width " + std::to_string(static_cast<int>(id)));
+        expect_nz_map_reads_match(buffer, cast_all(input, id)->view(), id);
+      }
     }
+    {
+      SCOPED_TRACE("decimal64");
+      auto const input  = cudf::table_view{{dec64, dec64_required}};
+      auto const buffer = write_nz_map_delta_binary(input);
+      expect_nz_map_reads_match(buffer, input);
+      for (auto const id : {cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
+        SCOPED_TRACE("decimal width " + std::to_string(static_cast<int>(id)));
+        expect_nz_map_reads_match(buffer, cast_all(input, id)->view(), id);
+      }
+    }
+    {
+      // decimal32 values widened to decimal64 on write, so reading them as decimal32 is lossless.
+      SCOPED_TRACE("decimal64 read as decimal32");
+      auto const input  = cast_all(cudf::table_view{{dec32}}, cudf::type_id::DECIMAL64);
+      auto const buffer = write_nz_map_delta_binary(input->view());
+      expect_nz_map_reads_match(buffer, cudf::table_view{{dec32}}, cudf::type_id::DECIMAL32);
+    }
+  };
+
+  {
+    // The writer declares precision 9 for decimal32 and 18 for decimal64. These coefficients fit
+    // it and the scales are valid Parquet scales.
+    SCOPED_TRACE("within precision");
+    auto constexpr max32 = int32_t{999'999'999};
+    auto constexpr max64 = int64_t{999'999'999'999'999'999};
+    check(make_decimal(-max32, max32, true, numeric::scale_type{-2})->view(),
+          make_decimal(-max32, max32, false, numeric::scale_type{-9})->view(),
+          make_decimal(-max64, max64, true, numeric::scale_type{-5})->view(),
+          make_decimal(-max64, max64, false, numeric::scale_type{0})->view());
   }
   {
-    SCOPED_TRACE("decimal64");
-    auto const input  = cudf::table_view{{dec64->view(), dec64_required->view()}};
-    auto const buffer = write_nz_map_delta_binary(input);
-    expect_nz_map_reads_match(buffer, input);
-    for (auto const id : {cudf::type_id::DECIMAL64, cudf::type_id::DECIMAL128}) {
-      SCOPED_TRACE("decimal width " + std::to_string(static_cast<int>(id)));
-      expect_nz_map_reads_match(buffer, cast_all(input, id)->view(), id);
-    }
-  }
-  {
-    // decimal32 values widened to decimal64 on write, so reading them as decimal32 is lossless.
-    SCOPED_TRACE("decimal64 read as decimal32");
-    auto const input  = cast_all(cudf::table_view{{dec32->view()}}, cudf::type_id::DECIMAL64);
-    auto const buffer = write_nz_map_delta_binary(input->view());
-    expect_nz_map_reads_match(buffer, cudf::table_view{{dec32->view()}}, cudf::type_id::DECIMAL32);
+    // Stresses the raw storage instead: coefficients over the whole INT32 and INT64 range, which
+    // exceed the declared precision, and a positive scale, which Parquet does not allow.
+    SCOPED_TRACE("whole range");
+    using i32 = std::numeric_limits<int32_t>;
+    using i64 = std::numeric_limits<int64_t>;
+    check(make_decimal(i32::min(), i32::max(), true, numeric::scale_type{-2})->view(),
+          make_decimal(i32::min(), i32::max(), false, numeric::scale_type{3})->view(),
+          make_decimal(i64::min(), i64::max(), true, numeric::scale_type{-5})->view(),
+          make_decimal(i64::min(), i64::max(), false, numeric::scale_type{0})->view());
   }
 }
 

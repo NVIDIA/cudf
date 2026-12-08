@@ -34,6 +34,7 @@
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/execution_policy.h>
+#include <thrust/logical.h>
 
 #include <optional>
 #include <ranges>

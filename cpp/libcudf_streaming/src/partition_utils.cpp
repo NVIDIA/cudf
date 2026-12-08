@@ -112,7 +112,8 @@ std::pair<std::vector<cudf::table_view>, std::unique_ptr<cudf::table>> partition
   std::uint32_t seed,
   cuda::stream_ref stream,
   rapidsmpf::BufferResource* br,
-  rapidsmpf::AllowOverbooking allow_overbooking)
+  rapidsmpf::AllowOverbooking allow_overbooking,
+  rapidsmpf::ReservationContext reservation_context)
 {
   RAPIDSMPF_MEMORY_PROFILE(br->statistics(), br->device_mr());
   if (table.num_rows() == 0) {
@@ -125,8 +126,8 @@ std::pair<std::vector<cudf::table_view>, std::unique_ptr<cudf::table>> partition
 
   // hash_partition does a deep-copy. Therefore, we need to reserve memory for
   // at least the size of the table.
-  auto reservation =
-    br->reserve_device_memory_and_spill(estimated_memory_usage(table, stream), allow_overbooking);
+  auto reservation = br->reserve_device_memory_and_spill(
+    estimated_memory_usage(table, stream), allow_overbooking, reservation_context);
   auto [partition_table, offsets] = cudf::hash_partition(
     table, columns_to_hash, num_partitions, hash_function, seed, stream, br->device_mr());
   reservation.clear();

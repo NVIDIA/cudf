@@ -51,10 +51,15 @@ def _contains_window_only_unary(value: expr.Expr) -> bool:
 
 
 def _is_literal_column_expr(value: expr.Expr) -> bool:
-    leaves = tuple(node for node in traversal([value]) if not node.children)
-    return all(
-        isinstance(node, (expr.Literal, expr.LiteralColumn)) for node in leaves
-    ) and any(isinstance(node, expr.LiteralColumn) for node in leaves)
+    saw_literal_column = False
+    for node in traversal([value]):
+        if node.children:
+            continue
+        if isinstance(node, expr.LiteralColumn):
+            saw_literal_column = True
+        elif not isinstance(node, expr.Literal):
+            return False
+    return saw_literal_column
 
 
 def _is_single_value_literal_agg(agg: expr.Expr, context: ExecutionContext) -> bool:

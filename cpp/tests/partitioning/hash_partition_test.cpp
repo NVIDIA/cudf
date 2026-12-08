@@ -265,7 +265,8 @@ TEST_F(HashPartition, ManyBlocksSlicedMixedTypes)
   // Enough rows for each thread to process several of them, with an offset in every column.
   // TODO: The offset is eight rows so that the decimal128 data starts on a 128-byte boundary, which
   // works around a `cub::DeviceTransform` bug on Hopper. Any offset works once cudf uses a CCCL
-  // version with https://github.com/NVIDIA/cccl/pull/13029.
+  // version with https://github.com/NVIDIA/cccl/pull/13029, see
+  // https://github.com/NVIDIA/cudf/issues/25771.
   cudf::size_type const num_rows = 1'000'016;
   auto const iter                = cuda::counting_iterator<int64_t>{0};
   auto const valids   = cuda::transform_iterator(iter, [](auto i) { return i % 7 != 0; });

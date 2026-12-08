@@ -52,8 +52,7 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
 
   // compute the unique identifiers within each segment
   auto const identifiers = [&] {
-    cudf::memory_resources mrs(mr);
-    auto const temp_mr = mrs.get_temporary_mr();
+    auto const temp_mr = mr.get_temporary_mr();
     auto const d_col   = column_device_view::create(col, stream, temp_mr);
     auto const comparator =
       cudf::detail::row::equality::self_comparator{table_view({col}), stream, temp_mr};
@@ -62,7 +61,7 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
 
     auto labels = cuda::device_buffer<size_type>(stream, temp_mr, col.size(), cuda::no_init);
     cudf::detail::label_segments(
-      offsets.begin(), offsets.end(), labels.begin(), labels.end(), stream, mrs.as_temporary());
+      offsets.begin(), offsets.end(), labels.begin(), labels.end(), stream, mr.as_temporary());
     auto fn = is_unique_fn{*d_col, row_equal, null_handling, offsets.begin(), labels.begin()};
 
     auto identifiers = cuda::device_buffer<size_type>(stream, temp_mr, col.size(), cuda::no_init);
@@ -81,15 +80,13 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
                                           mr);
 
   // Sum the unique identifiers within each segment
-  auto add_op = op::sum{};
-  cudf::reduction::detail::segmented_reduce(identifiers.begin(),
-                                            offsets.begin(),
-                                            offsets.end(),
-                                            result->mutable_view().data<size_type>(),
-                                            add_op.get_binary_op(),
-                                            0,
-                                            stream,
-                                            mr);
+  segmented_reduce_states(identifiers.begin(),
+                          offsets.begin(),
+                          offsets.end(),
+                          algebra::sum<size_type, size_type>{},
+                          size_type{0},
+                          result->mutable_view().data<size_type>(),
+                          stream);
 
   // Compute the output null mask
   // - only empty segments are tagged as null

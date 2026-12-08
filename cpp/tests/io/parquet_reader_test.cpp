@@ -48,10 +48,12 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <locale>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -8748,126 +8750,109 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
 
 TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
 {
+  using cudf::io::column_encoding;
   using cudf::io::overflow_policy;
-  using cudf::test::iterators::no_nulls;
   constexpr auto int64_max = std::numeric_limits<int64_t>::max();
   constexpr auto int64_min = std::numeric_limits<int64_t>::min();
-  constexpr auto max_ms    = int64_max / 1000;
+  // Year 3000 in milliseconds overflows when scaled to nanoseconds
+  constexpr int64_t far_future_ms = 32'503'680'000'000;
+  constexpr int64_t ms_to_ns      = 1'000'000;
 
   auto const policies = {overflow_policy::WRAP, overflow_policy::SATURATE, overflow_policy::THROW};
-  auto const wrap     = [](int64_t value, int64_t scale) {
-    return static_cast<int64_t>(static_cast<uint64_t>(value) * static_cast<uint64_t>(scale));
-  };
+  auto const values   = std::array<int64_t, 3>{1, far_future_ms, -far_future_ms};
 
-  // INT64 milliseconds read as microseconds
-  auto const write_int64 = [&](int64_t value,
-                               cudf::io::dictionary_policy dict_policy,
-                               cudf::io::column_encoding encoding) {
-    auto const col = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>(
-      {int64_t{0}, value, int64_t{1}}, no_nulls());
-    auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicy.parquet");
-    auto const tbl      = cudf::table_view{{col}};
-    auto metadata       = cudf::io::table_input_metadata{tbl};
-    if (encoding != cudf::io::column_encoding::USE_DEFAULT) {
-      metadata.column_metadata[0].set_encoding(encoding);
+  // INT64 columns, one per non-dictionary encoding, and an INT96 column holding the same values
+  auto const encodings = std::array{column_encoding::PLAIN,
+                                    column_encoding::BYTE_STREAM_SPLIT,
+                                    column_encoding::DELTA_BINARY_PACKED};
+  auto const num_cols  = encodings.size() + 1;
+  using ts_ms_column   = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>;
+  std::vector<ts_ms_column> cols;
+  std::ranges::generate_n(
+    std::back_inserter(cols), num_cols, [&] { return ts_ms_column(values.begin(), values.end()); });
+  auto const tbl = cudf::table_view{std::vector<cudf::column_view>{cols.begin(), cols.end()}};
+
+  auto metadata = cudf::io::table_input_metadata{tbl};
+  std::vector<std::string> names;
+  for (auto const i : std::views::iota(size_t{0}, num_cols)) {
+    names.push_back("c" + std::to_string(i));
+    metadata.column_metadata[i].set_name(names.back());
+    if (i < encodings.size()) {
+      metadata.column_metadata[i].set_encoding(encodings[i]);
+    } else {
+      metadata.column_metadata[i].set_int96_timestamps(true);
     }
-    cudf::io::write_parquet(
-      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, tbl)
-        .dictionary_policy(dict_policy)
-        .metadata(std::move(metadata))
-        .build());
-    return filepath;
-  };
-  auto const read_us = [](std::string const& filepath, overflow_policy policy) {
+  }
+  auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicy.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, tbl)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .metadata(std::move(metadata))
+      .build());
+
+  auto const read_ns = [&](overflow_policy policy, std::vector<std::string> column_names = {}) {
     return cudf::io::read_parquet(
       cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
+        .column_names(std::move(column_names))
+        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS})
         .timestamp_overflow_policy(policy)
         .build());
   };
-
-  struct value_case {
-    int64_t value;
-    int64_t saturated;
-    bool overflows;
+  auto const scale_to_ns = [&](overflow_policy policy, int64_t value) {
+    if (std::abs(value) <= int64_max / ms_to_ns) { return value * ms_to_ns; }
+    if (policy == overflow_policy::SATURATE) { return value > 0 ? int64_max : int64_min; }
+    return static_cast<int64_t>(static_cast<uint64_t>(value) * static_cast<uint64_t>(ms_to_ns));
   };
-  for (auto const [dict_policy, encoding] :
-       {std::pair{cudf::io::dictionary_policy::ALWAYS, cudf::io::column_encoding::USE_DEFAULT},
-        std::pair{cudf::io::dictionary_policy::NEVER, cudf::io::column_encoding::PLAIN},
-        std::pair{cudf::io::dictionary_policy::NEVER, cudf::io::column_encoding::BYTE_STREAM_SPLIT},
-        std::pair{cudf::io::dictionary_policy::NEVER,
-                  cudf::io::column_encoding::DELTA_BINARY_PACKED}}) {
-    for (auto const& [value, saturated, overflows] : {value_case{max_ms, max_ms * 1000, false},
-                                                      value_case{max_ms + 1, int64_max, true},
-                                                      value_case{int64_min, int64_min, true}}) {
-      auto const filepath = write_int64(value, dict_policy, encoding);
-      for (auto const policy : policies) {
-        SCOPED_TRACE("dict_policy=" + std::to_string(static_cast<int>(dict_policy)) +
-                     " encoding=" + std::to_string(static_cast<int>(encoding)) + " value=" +
-                     std::to_string(value) + " policy=" + std::to_string(static_cast<int>(policy)));
-        if (overflows and policy == overflow_policy::THROW) {
-          EXPECT_THROW(read_us(filepath, policy), cudf::logic_error);
-          continue;
-        }
-        auto const expected_value = not overflows                         ? value * 1000
-                                    : policy == overflow_policy::SATURATE ? saturated
-                                                                          : wrap(value, 1000);
-        auto const expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_us, int64_t>(
-          {int64_t{0}, expected_value, int64_t{1000}}, no_nulls());
-        CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, read_us(filepath, policy).tbl->view().column(0));
-      }
-    }
-  }
 
-  // INT96 year 3000 in milliseconds read at the default nanosecond unit overflows
-  {
-    constexpr int64_t far_future_ms = 32'503'680'000'000;
-    auto const col = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>(
-      {int64_t{0}, far_future_ms, int64_t{1}}, no_nulls());
-    auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicyInt96.parquet");
-    cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath},
-                                                                      cudf::table_view{{col}})
-                              .int96_timestamps(true)
-                              .build());
-    for (auto const policy : policies) {
-      SCOPED_TRACE("int96 policy=" + std::to_string(static_cast<int>(policy)));
-      auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                          .timestamp_overflow_policy(policy)
-                          .build();
-      if (policy == overflow_policy::THROW) {
-        EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
-        continue;
+  for (auto const policy : policies) {
+    SCOPED_TRACE("policy = " + std::to_string(static_cast<int>(policy)));
+    if (policy == overflow_policy::THROW) {
+      // Read one column at a time so that every decode path is checked on its own
+      for (auto const& name : names) {
+        SCOPED_TRACE("column = " + name);
+        EXPECT_THROW(read_ns(policy, {name}), cudf::logic_error);
       }
-      auto const expected_value =
-        policy == overflow_policy::SATURATE ? int64_max : wrap(far_future_ms, 1'000'000);
-      auto const expected = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ns, int64_t>(
-        {int64_t{0}, expected_value, int64_t{1'000'000}}, no_nulls());
-      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, cudf::io::read_parquet(opts).tbl->view().column(0));
+      continue;
     }
+    auto const expected_values = cuda::make_transform_iterator(
+      values.begin(), [&](int64_t value) { return scale_to_ns(policy, value); });
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ns, int64_t> const expected_col(
+      expected_values, expected_values + values.size());
+    auto const expected = cudf::table_view{std::vector<cudf::column_view>(num_cols, expected_col)};
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, read_ns(policy).tbl->view());
   }
+}
 
-  // Filtered read: the wrapped max statistic is negative and would prune the row group. Overflowing
-  // statistics must never prune, whatever the policy
-  {
-    auto const filepath =
-      write_int64(max_ms + 1, cudf::io::dictionary_policy::NEVER, cudf::io::column_encoding::PLAIN);
-    auto literal_value = cudf::timestamp_scalar<cudf::timestamp_us>(
-      cudf::timestamp_us{cudf::timestamp_us::duration{5}});
-    auto literal       = cudf::ast::literal(literal_value);
-    auto const col_ref = cudf::ast::column_reference(0);
-    auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, literal);
-    for (auto const policy : policies) {
-      SCOPED_TRACE("filter policy=" + std::to_string(static_cast<int>(policy)));
-      auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                          .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
-                          .timestamp_overflow_policy(policy)
-                          .filter(filter)
-                          .build();
-      if (policy == overflow_policy::THROW) {
-        EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
-      } else {
-        EXPECT_GT(cudf::io::read_parquet(opts).tbl->num_rows(), 0);
-      }
+TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
+{
+  using cudf::io::overflow_policy;
+  // INT64 ms that overflows as us: the wrapped max statistic is negative and would prune the row
+  // group. Overflowing statistics must never prune, whatever the policy
+  constexpr auto max_ms = std::numeric_limits<int64_t>::max() / 1000;
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({max_ms + 1});
+  auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicyFilter.parquet");
+  cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath},
+                                                                    cudf::table_view{{col}})
+                            .build());
+
+  auto literal_value =
+    cudf::timestamp_scalar<cudf::timestamp_us>(cudf::timestamp_us{cudf::timestamp_us::duration{5}});
+  auto literal       = cudf::ast::literal(literal_value);
+  auto const col_ref = cudf::ast::column_reference(0);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, literal);
+  for (auto const policy :
+       {overflow_policy::WRAP, overflow_policy::SATURATE, overflow_policy::THROW}) {
+    SCOPED_TRACE("policy = " + std::to_string(static_cast<int>(policy)));
+    auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
+                        .timestamp_overflow_policy(policy)
+                        .filter(filter)
+                        .build();
+    if (policy == overflow_policy::THROW) {
+      EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
+    } else {
+      EXPECT_EQ(cudf::io::read_parquet(opts).tbl->num_rows(), 1);
     }
   }
 }

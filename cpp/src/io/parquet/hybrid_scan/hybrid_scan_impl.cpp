@@ -730,7 +730,7 @@ void hybrid_scan_reader_impl::prepare_materialization(
   reset_internal_state();
   initialize_options(options, row_group_indices.size(), stream, mr);
   select_columns(columns_mode, options);
-  initialize_output_dict_column_mask(options);
+  initialize_output_dict_column_indices(options);
   reset_output_buffers();
 
   _input_pass_read_limit   = pass_read_limit;
@@ -983,7 +983,7 @@ void hybrid_scan_reader_impl::reset_internal_state()
   _options.case_sensitive_names        = true;
   _options.prepend_source_index_column = false;
   _options.prepend_row_index_column    = false;
-  _output_dict_column_mask.clear();
+  _output_dict_column_indices.clear();
 
   _num_sources             = 0;
   _input_pass_read_limit   = 0;

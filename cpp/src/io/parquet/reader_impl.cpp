@@ -661,7 +661,7 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
       return cudf::io::detail::inline_column_buffer::empty_like(buff);
     });
 
-  initialize_output_dict_column_mask(options);
+  initialize_output_dict_column_indices(options);
 
   // The direct parquet-dict → DICTIONARY32 transcode fast path only supports single-pass,
   // non-chunked reads.
@@ -965,13 +965,11 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
   return std::nullopt;
 }
 
-void reader_impl::initialize_output_dict_column_mask(parquet_reader_options const& options)
+void reader_impl::initialize_output_dict_column_indices(parquet_reader_options const& options)
 {
+  _output_dict_column_indices.clear();
   auto const& selected_columns = options.get_dict32_encoded_columns();
-  if (not selected_columns.has_value()) {
-    _output_dict_column_mask.assign(_output_buffers.size(), false);
-    return;
-  }
+  if (not selected_columns.has_value()) { return; }
   auto const& dict32_encoded_columns = *selected_columns;
   auto const output_all_columns      = dict32_encoded_columns.empty();
   auto dict32_encoded_column_names =
@@ -996,10 +994,11 @@ void reader_impl::initialize_output_dict_column_mask(parquet_reader_options cons
     }
   }
 
-  auto const mask = _output_buffers | std::views::transform([&](auto const& buff) {
-                      return output_all_columns or dict32_encoded_column_names.contains(buff.name);
-                    });
-  _output_dict_column_mask.assign(mask.begin(), mask.end());
+  for (std::size_t i = 0; i < _output_buffers.size(); ++i) {
+    if (output_all_columns or dict32_encoded_column_names.contains(_output_buffers[i].name)) {
+      _output_dict_column_indices.insert(i);
+    }
+  }
 }
 
 std::unique_ptr<table> reader_impl::encode_output_dict_columns(
@@ -1007,10 +1006,9 @@ std::unique_ptr<table> reader_impl::encode_output_dict_columns(
 {
   if (not has_output_dict_columns()) { return tbl; }
   auto columns = tbl->release();
-  for (auto i = num_prepended_columns; i < columns.size(); ++i) {
-    auto& col = columns[i];
-    if (col and col->type().id() == type_id::STRING and
-        _output_dict_column_mask[i - num_prepended_columns]) {
+  for (auto const index : _output_dict_column_indices) {
+    auto& col = columns[index + num_prepended_columns];
+    if (col and col->type().id() == type_id::STRING) {
       col = cudf::dictionary::detail::encode(col->view(), data_type{type_id::INT32}, _stream, _mr);
     }
   }
@@ -1030,7 +1028,7 @@ bool reader_impl::is_intermediate_column(cudf::io::detail::inline_column_buffer 
   // Check if we need to encode strings as dictionaries
   auto const will_dict_encode_strings = is_string and not is_binary and
                                         top_level_index.has_value() and
-                                        _output_dict_column_mask[*top_level_index];
+                                        _output_dict_column_indices.contains(*top_level_index);
   return will_dict_encode_strings;
 }
 
@@ -1149,7 +1147,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
   // Check if a column, indexed after any prepended columns, is to be dictionary encoded
   auto const is_dict_encoded = [&](column_view const& col, std::size_t index) {
     return col.type().id() == type_id::STRING and index >= num_prepended_columns and
-           _output_dict_column_mask[index - num_prepended_columns];
+           _output_dict_column_indices.contains(index - num_prepended_columns);
   };
 
   if (!_output_metadata) {

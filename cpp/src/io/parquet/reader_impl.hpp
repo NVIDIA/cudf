@@ -25,10 +25,9 @@
 
 #include <cuda/stream>
 
-#include <algorithm>
-#include <functional>
 #include <memory>
 #include <optional>
+#include <unordered_set>
 #include <vector>
 
 namespace cudf::io::parquet::detail {
@@ -219,13 +218,13 @@ class reader_impl {
    */
   [[nodiscard]] bool has_output_dict_columns() const
   {
-    return std::ranges::any_of(_output_dict_column_mask, std::identity{});
+    return not _output_dict_column_indices.empty();
   }
 
   /**
    * @brief Sets which output buffers should be output as DICTIONARY32 columns.
    */
-  void initialize_output_dict_column_mask(parquet_reader_options const& options);
+  void initialize_output_dict_column_indices(parquet_reader_options const& options);
 
   /**
    * @brief Encodes the selected flat STRING columns of a table as DICTIONARY32 columns.
@@ -644,8 +643,8 @@ class reader_impl {
   // Parquet-dict → DICTIONARY32 transcode.
   std::vector<bool> _dict_transcode_eligible;
 
-  // Per-output-buffer flag indicating whether that column should be output as DICTIONARY32.
-  std::vector<bool> _output_dict_column_mask;
+  // Indices of the output buffers to be output as DICTIONARY32 columns.
+  std::unordered_set<std::size_t> _output_dict_column_indices;
 
   // LIBCUDF_PARQUET_NZ_MAP selector is fixed for the reader lifetime so
   // every pass and output chunk agrees on which nz map consumer kinds may

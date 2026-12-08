@@ -303,7 +303,8 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
                  _dict_transcode_eligible.begin(),
                  [&](column_eligibility const& e, input_column_info const& input) {
                    auto const top_level_index = static_cast<size_t>(input.nesting[0]);
-                   return e.is_eligible() and _output_dict_column_mask[top_level_index] and
+                   return e.is_eligible() and
+                          _output_dict_column_indices.contains(top_level_index) and
                           not filter_columns[top_level_index];
                  });
 

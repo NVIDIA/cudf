@@ -655,7 +655,7 @@ class parquet_reader_options {
    *
    * Defaults to `overflow_policy::WRAP`. Row group, page and dictionary filtering never
    * prunes on statistics or values that overflow, regardless of the policy. With
-   * `overflow_policy::THROW`, reading an overflowing value throws `std::overflow_error`.
+   * `overflow_policy::THROW`, reading an overflowing value throws.
    *
    * Applies to INT64 timestamps upscaled to a finer unit and INT96 timestamps converted to the
    * output unit (nanoseconds by default).

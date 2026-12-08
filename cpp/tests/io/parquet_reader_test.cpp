@@ -8806,7 +8806,7 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
                      " encoding=" + std::to_string(static_cast<int>(encoding)) + " value=" +
                      std::to_string(value) + " policy=" + std::to_string(static_cast<int>(policy)));
         if (overflows and policy == overflow_policy::THROW) {
-          EXPECT_THROW(read_us(filepath, policy), std::overflow_error);
+          EXPECT_THROW(read_us(filepath, policy), cudf::logic_error);
           continue;
         }
         auto const expected_value = not overflows                         ? value * 1000
@@ -8835,7 +8835,7 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
                           .timestamp_overflow_policy(policy)
                           .build();
       if (policy == overflow_policy::THROW) {
-        EXPECT_THROW(cudf::io::read_parquet(opts), std::overflow_error);
+        EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
         continue;
       }
       auto const expected_value =
@@ -8864,7 +8864,7 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
                           .filter(filter)
                           .build();
       if (policy == overflow_policy::THROW) {
-        EXPECT_THROW(cudf::io::read_parquet(opts), std::overflow_error);
+        EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
       } else {
         EXPECT_GT(cudf::io::read_parquet(opts).tbl->num_rows(), 0);
       }

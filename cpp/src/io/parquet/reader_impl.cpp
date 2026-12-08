@@ -477,10 +477,6 @@ void reader_impl::decode_page_data(read_mode mode, size_t skip_rows, size_t num_
   auto h_initial_str_offsets = cudf::detail::make_pinned_vector_async(initial_str_offsets, _stream);
 
   if (auto const error = error_code.value_sync(_stream); error != 0) {
-    CUDF_EXPECTS(
-      (error & static_cast<kernel_error::value_type>(decode_error::TIMESTAMP_OVERFLOW)) == 0,
-      "Parquet timestamp overflows the output timestamp type",
-      std::overflow_error);
     CUDF_FAIL("Parquet data decode failed with code(s) " + kernel_error::to_string(error));
   }
 

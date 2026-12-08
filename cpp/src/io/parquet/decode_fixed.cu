@@ -1293,6 +1293,10 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size_t, 8)
       }
     }
 
+    // A timestamp overflow under THROW is reported per thread from decode_values. Make every thread
+    // agree on setup.error before the loop test. The branch is uniform across the block
+    if (s->setup.col.ts_overflow_policy == overflow_policy::THROW) { block.sync(); }
+
     valid_count = next_valid_count;
   }
 

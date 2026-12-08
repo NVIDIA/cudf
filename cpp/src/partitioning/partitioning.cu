@@ -327,22 +327,34 @@ CUDF_KERNEL void __launch_bounds__(BLOCK_SIZE)
 }
 
 /**
+ * @brief Returns the dynamic shared memory size available to `kernel` when it uses all of the
+ * shared memory of a thread block.
+ *
+ * @param kernel The kernel
+ * @param device The device running `kernel`
+ * @return The dynamic shared memory size in bytes
+ */
+template <typename Kernel>
+[[nodiscard]] std::size_t max_dynamic_shared_memory(Kernel kernel, cuda::device_ref device)
+{
+  cudaFuncAttributes attributes;
+  CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
+  return cuda::device_attributes::max_shared_memory_per_block_optin(device) -
+         attributes.sharedSizeBytes;
+}
+
+/**
  * @brief Allows `kernel` to use all of the shared memory of a thread block.
  *
  * @param kernel The kernel
  * @param device The device running `kernel`
- * @return The dynamic shared memory size available to `kernel` in bytes
  */
 template <typename Kernel>
-std::size_t enable_max_dynamic_shared_memory(Kernel kernel, cuda::device_ref device)
+void enable_max_dynamic_shared_memory(Kernel kernel, cuda::device_ref device)
 {
-  cudaFuncAttributes attributes;
-  CUDF_CUDA_TRY(cudaFuncGetAttributes(&attributes, kernel));
-  auto const size =
-    cuda::device_attributes::max_shared_memory_per_block_optin(device) - attributes.sharedSizeBytes;
-  CUDF_CUDA_TRY(cudaFuncSetAttribute(
-    kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, static_cast<int>(size)));
-  return size;
+  CUDF_CUDA_TRY(cudaFuncSetAttribute(kernel,
+                                     cudaFuncAttributeMaxDynamicSharedMemorySize,
+                                     static_cast<int>(max_dynamic_shared_memory(kernel, device))));
 }
 
 /**
@@ -460,6 +472,7 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_s
 
     auto const shared_memory_size =
       staged_values_offset(num_partitions, rows_per_block) + rows_per_block * element_size;
+    enable_max_dynamic_shared_memory(copy_block_partitions, device);
     auto const launch_copy = [&](device_span<column_copy_descriptor const> columns,
                                  device_span<size_type> map) {
       copy_block_partitions<<<grid_size, BLOCK_SIZE, shared_memory_size, stream.get()>>>(
@@ -659,7 +672,7 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table(
     shared_memory_rows_per_thread(num_rows,
                                   num_partitions,
                                   element_size,
-                                  enable_max_dynamic_shared_memory(copy_block_partitions, device),
+                                  max_dynamic_shared_memory(copy_block_partitions, device),
                                   device);
   if (rows_per_thread == 0) {
     return hash_partition_table_global_memory(input, num_rows, num_partitions, hasher, stream, mr);

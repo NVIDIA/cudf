@@ -161,7 +161,9 @@ CUDF_KERNEL void __launch_bounds__(BLOCK_SIZE)
 
     size_type const partition_number = the_partitioner(row_hash_value);
 
-    auto const row_offset = atomicAdd(&(shared_partition_sizes[partition_number]), size_type(1));
+    cuda::atomic_ref<size_type, cuda::thread_scope_block> partition_size{
+      shared_partition_sizes[partition_number]};
+    auto const row_offset     = partition_size.fetch_add(1, cuda::memory_order_relaxed);
     row_locations[row_number] = {static_cast<cuda::std::uint16_t>(partition_number),
                                  static_cast<cuda::std::uint16_t>(row_offset)};
   }

@@ -8826,8 +8826,9 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
 
 TEST_F(ParquetReaderTest, TimestampOverflowPolicyLargeColumn)
 {
-  // The overflowing value is in the second warp of the decode block, not the first
-  constexpr int num_rows           = 64;
+  // The overflowing value is in the second warp of the decode block, not the first, and more values
+  // remain after the first batch so that the loop guard is evaluated again
+  constexpr int num_rows           = 1024;
   constexpr int overflow_row       = 32;
   constexpr int64_t overflowing_ms = std::numeric_limits<int64_t>::max() / 1000 + 1;
   auto const values                = cudf::detail::make_counting_transform_iterator(

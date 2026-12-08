@@ -116,7 +116,8 @@ class stats_caster_base {
    *
    * For INT96, this is the case if either bound is missing, has nanoseconds outside of a day so
    * that it no longer orders like the converted values, or overflows `T` so that its rows would
-   * wrap around. For INT64, it is the case if either bound overflows when upscaled by `ts_scale`.
+   * wrap around. For INT64 upscaled by `ts_scale`, it is the case if either bound is missing or
+   * overflows, as a single bound does not show that the other values fit.
    */
   template <typename T>
   [[nodiscard]] static bool timestamp_minmax_unusable(
@@ -128,12 +129,12 @@ class stats_caster_base {
     if constexpr (cudf::is_timestamp<T>()) {
       if (type == Type::INT64) {
         return std::ranges::any_of(std::array{&min, &max}, [ts_scale](auto const* value) {
-          return value->has_value() and
-                 scale_timestamp(
+          if (not value->has_value()) { return ts_scale > 0; }
+          return scale_timestamp(
                    decode_fixed_width_value<int64_t>(value->value().data(), value->value().size()),
                    ts_scale,
                    cudf::io::overflow_policy::THROW)
-                   .overflow;
+            .overflow;
         });
       }
       if (type != Type::INT96) { return false; }

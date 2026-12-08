@@ -2085,9 +2085,7 @@ TEST_F(HybridScanTest, MisusePassesThrows)
 TEST_F(HybridScanTest, MaterializeDeltaEncodedColumns)
 {
   // DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY columns, nullable and
-  // required, in 1000-row pages, read with the nz map off and on. One filter keeps every row and
-  // the other prunes a row group and the pages outside its range, and cuts its first and last kept
-  // pages mid-page.
+  // required, read through each hybrid-scan composition with the nz map off and on.
   // TODO: Drop the nz map toggle once the map is on by default.
   constexpr cudf::size_type num_rows      = 40'000;
   constexpr cudf::size_type rows_per_rg   = 10'000;
@@ -2104,10 +2102,10 @@ TEST_F(HybridScanTest, MaterializeDeltaEncodedColumns)
   auto const int32s = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return static_cast<int32_t>((i * 7919) % 100'003) - 50'000; });
 
-  std::vector<std::string> lengths_strings(num_rows);
+  std::vector<std::string> varied_length_strings(num_rows);
   std::vector<std::string> prefixed_strings(num_rows);
   for (cudf::size_type i = 0; i < num_rows; ++i) {
-    lengths_strings[i] = "value_" + std::to_string(i) + std::string(i % 23, 'q');
+    varied_length_strings[i] = "value_" + std::to_string(i) + std::string(i % 23, 'q');
     // Neighbors share a long prefix that changes every 50 rows.
     prefixed_strings[i] = "shared_prefix_" + std::to_string(i / 50) + "_" +
                           std::to_string(100'000 + i) + std::string(i % 5, 'z');
@@ -2117,9 +2115,10 @@ TEST_F(HybridScanTest, MaterializeDeltaEncodedColumns)
   cudf::test::fixed_width_column_wrapper<int32_t> int32_nullable(int32s, int32s + num_rows, valids);
   cudf::test::fixed_width_column_wrapper<int64_t> int64_required(int64s, int64s + num_rows);
   cudf::test::fixed_width_column_wrapper<int64_t> int64_nullable(int64s, int64s + num_rows, valids);
-  cudf::test::strings_column_wrapper dlba_required(lengths_strings.begin(), lengths_strings.end());
+  cudf::test::strings_column_wrapper dlba_required(varied_length_strings.begin(),
+                                                   varied_length_strings.end());
   cudf::test::strings_column_wrapper dlba_nullable(
-    lengths_strings.begin(), lengths_strings.end(), valids);
+    varied_length_strings.begin(), varied_length_strings.end(), valids);
   cudf::test::strings_column_wrapper dba_required(prefixed_strings.begin(), prefixed_strings.end());
   cudf::test::strings_column_wrapper dba_nullable(
     prefixed_strings.begin(), prefixed_strings.end(), valids);
@@ -2202,7 +2201,8 @@ TEST_F(HybridScanTest, MaterializeDeltaEncodedColumns)
           cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal));
   }
   {
-    // Keeps rows [3500, 23700): prunes the last row group and the pages outside the range.
+    // Keeps rows [3500, 23700): the stats prune the last row group, the page index prunes the
+    // pages outside the range, and the row mask drops the rest of the first and last kept pages.
     SCOPED_TRACE("rows 3500 to 23700");
     auto lo_value = cudf::numeric_scalar<int32_t>(3'500, true, stream);
     auto hi_value = cudf::numeric_scalar<int32_t>(23'700, true, stream);

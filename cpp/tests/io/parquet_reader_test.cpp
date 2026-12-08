@@ -704,8 +704,8 @@ TYPED_TEST(ParquetReaderNzMapTypesTest, NzMapTypes)
   // TIME_MILLIS with deltas that wrap at 32 bits, and the DELTA_BINARY_PACKED decoder sums them in
   // 64 bits and stores the sum to the 8-byte output without narrowing it to 32 bits, so a wrapped
   // delta reads back wrong, with or without the nz map.
-  // TODO: Narrow INT32 DELTA_BINARY_PACKED values read into 8-byte types to 32 bits in
-  // `store_delta_binary_value`, as the PLAIN decoder does, then test the whole INT32 range here.
+  // TODO: Test the whole INT32 range here once https://github.com/NVIDIA/cudf/issues/25797 is
+  // fixed.
   using T                     = TypeParam;
   using R                     = typename nz_map_rep<T>::type;
   constexpr bool narrow_range = std::is_same_v<T, cudf::duration_ms>;

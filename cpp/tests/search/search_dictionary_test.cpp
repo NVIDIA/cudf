@@ -1,13 +1,17 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/default_stream.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/search.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 struct DictionarySearchTest : public cudf::test::BaseFixture {};
 
@@ -82,6 +86,22 @@ TEST_F(DictionarySearchTest, contains_dictionary)
   fixed_width_column_wrapper<bool> expect{1, 1, 1, 0};
   auto result = cudf::contains(column, needles);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expect);
+}
+
+TEST_F(DictionarySearchTest, ContainsScalarExplicitMemoryResources)
+{
+  auto const haystack = cudf::test::dictionary_column_wrapper<std::string>{"ant", "bee", "cat"};
+  auto const needle   = string_scalar{"bee"};
+  auto harness        = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::contains(haystack, needle, cudf::test::get_default_stream(), mr);
+    },
+    [](auto) { return 0; },
+    [](auto result) { EXPECT_TRUE(result); },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME});
 }
 
 TEST_F(DictionarySearchTest, contains_nullable_dictionary)

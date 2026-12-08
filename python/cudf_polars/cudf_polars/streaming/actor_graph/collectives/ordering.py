@@ -44,7 +44,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     concat_batch,
     empty_table_chunk,
     recv_metadata,
-    reservation_context,
     send_metadata,
     shutdown_channels_on_error,
 )
@@ -296,9 +295,8 @@ async def extract_orderscheme_partitioning(
             TableChunk.from_message(msg, br=context.br()),
             reserve_extra=0,
             net_memory_delta=0,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.ENDPOINTS_LOCAL,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.ENDPOINTS_LOCAL
             ),
         )
         tbl = chunk.table_view()
@@ -344,9 +342,8 @@ async def extract_orderscheme_partitioning(
             context,
             comm,
             collective_id,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.ENDPOINTS_ALLGATHER,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.ENDPOINTS_ALLGATHER
             ),
         ) as allgather:
             with allgather.inserting() as inserter:
@@ -994,9 +991,8 @@ async def _adjust_ordering_impl(
         input_ordering,
         output_ordering,
         input_rows_ordered=input_rows_ordered,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.PARTITION_OUTPUT,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.PARTITION_OUTPUT
         ),
     )
     first_blocked_pid = next(
@@ -1074,9 +1070,8 @@ async def _adjust_ordering_impl(
                         context,
                         packed,
                         stream,
-                        reservation_context=reservation_context(
-                            ir_context.actor_bound_quent_ir_execution_state,
-                            ReservationSite.PARTITION_REMOTE,
+                        reservation_context=ir_context.maybe_reservation_context(
+                            ReservationSite.PARTITION_REMOTE
                         ),
                     )
                     if chunk.table_view().num_rows() > 0:

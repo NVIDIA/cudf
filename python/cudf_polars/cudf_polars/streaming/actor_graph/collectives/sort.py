@@ -70,7 +70,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     process_children,
     recv_metadata,
     replay_buffered_channel,
-    reservation_context,
     send_metadata,
 )
 from cudf_polars.streaming.repartition import Repartition
@@ -146,9 +145,8 @@ async def _simple_top_or_bottom_k(
             context,
             comm,
             collective_ids.pop(),
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.TOPK_ALLGATHER,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.TOPK_ALLGATHER
             ),
         ) as allgather:
             with allgather.inserting() as inserter:
@@ -325,9 +323,8 @@ async def _insert_chunks_into_shuffle(
                 TableChunk.from_message(msg, br=context.br()),
                 reserve_extra=0,
                 net_memory_delta=0,
-                reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
-                    ReservationSite.SHUFFLE_INPUT,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.SHUFFLE_INPUT
                 ),
             )
             tbl = available_chunk.table_view()
@@ -478,9 +475,8 @@ async def _global_sort(
         num_partitions,
         collective_ids.pop(),
         partition_assignment=PartitionAssignment.CONTIGUOUS,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.SHUFFLE_DATA,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SHUFFLE_DATA
         ),
     ) as shuffle:
         post_sort_ir = await _insert_chunks_into_shuffle(
@@ -599,9 +595,8 @@ async def sort_actor(
             metadata_in,
             executor,
             collective_ids,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.SAMPLE_STATISTICS,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.SAMPLE_STATISTICS
             ),
         )
 

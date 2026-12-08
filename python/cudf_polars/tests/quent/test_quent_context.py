@@ -14,25 +14,32 @@ from __future__ import annotations
 import dataclasses
 import re
 import uuid
+from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 import pytest
 
-from rapidsmpf.memory.reservation_events import ReservationContext
+from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.buffer_resource import (
+    MemoryEventBatch,
+    ReservationEvent,
+)
 
 import cudf_polars.quent._runtime as quent_runtime
+from cudf_polars.dsl.ir import IRExecutionContext
 from cudf_polars.engine.spmd import synchronize_quent_reset_contexts
 from cudf_polars.quent._context import (
     ActorBoundQuentIRExecutionState,
     QuentConfig,
     QuentQueryConfig,
+    QuentQueryWorkerState,
     UnboundQuentIRExecutionState,
 )
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
 from cudf_polars.quent._reservation_sites import ReservationSite
-from cudf_polars.streaming.actor_graph.utils import (
-    reservation_context,
-)
+
+if TYPE_CHECKING:
+    from rapidsmpf.memory.reservation_events import ReservationContext
 
 
 def test_context_serialization_roundtrip(tmp_path) -> None:
@@ -93,12 +100,10 @@ def test_synchronize_quent_reset_contexts(
 
 def test_ir_execution_state_bind_actor() -> None:
     actor_id = uuid.uuid4()
-    ingestor = ReservationDeltaIngestor(
-        MagicMock(), uuid.UUID(int=1), {"device": uuid.UUID(int=2)}
-    )
-    runtime = MagicMock(reservation_ingestor=ingestor)
     state = UnboundQuentIRExecutionState(
-        query_worker_state=MagicMock(runtime=runtime),
+        query_worker_state=QuentQueryWorkerState(
+            runtime=MagicMock(), query_id=uuid.uuid4()
+        ),
         operator_id=uuid.uuid4(),
     )
 
@@ -109,18 +114,84 @@ def test_ir_execution_state_bind_actor() -> None:
     assert actor_state.query_worker_state is state.query_worker_state
     assert actor_state.operator_id == state.operator_id
 
-    token = actor_state.reservation_context(ReservationSite.EVALUATE_MAIN)
-    assert actor_state.reservation_context(ReservationSite.EVALUATE_MAIN) == token
-    other_token = actor_state.reservation_context(ReservationSite.DATA_FORWARD)
+    ir_context = IRExecutionContext(actor_bound_quent_ir_execution_state=actor_state)
+    token = ir_context.maybe_reservation_context(ReservationSite.EVALUATE_MAIN)
+    assert token is not None
+    assert ir_context.maybe_reservation_context(ReservationSite.EVALUATE_MAIN) == token
+    other_token = ir_context.maybe_reservation_context(ReservationSite.DATA_FORWARD)
 
     assert other_token != token
-    assert ingestor.resolve(token) == (actor_id, "evaluate.main")
-    assert actor_state.reservation_context_tokens == (token, other_token)
+    assert state.query_worker_state.resolve_reservation_context(token) == (
+        actor_id,
+        "evaluate.main",
+    )
+    assert actor_state.query_worker_state.reservation_context_tokens == (
+        token,
+        other_token,
+    )
+
+
+def test_drain_preserves_attribution_until_query_exit(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    quent = pytest.importorskip("cudf_polars_quent")
+    monkeypatch.setattr(quent, "timestamp", lambda: 120)
+    context = MagicMock()
+    worker_id = uuid.uuid4()
+    buffer_resource = MagicMock()
+    runtime = quent_runtime.QuentWorkerRuntime(
+        config=MagicMock(),
+        session=MagicMock(),
+        worker_resources=MagicMock(worker_id=worker_id),
+        worker_handle=None,
+        buffer_resource=buffer_resource,
+        reservation_ingestor=ReservationDeltaIngestor(
+            context, worker_id, {"device": uuid.uuid4()}
+        ),
+    )
+    occupancy_observer = context.reservation_occupancy_observer.return_value
+    occupancy = occupancy_observer.handle.return_value.into_dynamic.return_value
+
+    def batch(
+        token: ReservationContext, timestamp: int, delta: int
+    ) -> MemoryEventBatch:
+        return MemoryEventBatch(
+            reservation_events=[
+                ReservationEvent(
+                    timestamp_ns=timestamp,
+                    reservation_context=token,
+                    memory_type=MemoryType.DEVICE,
+                    byte_delta=delta,
+                )
+            ],
+        )
+
+    with runtime.query(uuid.uuid4()) as state:
+        actor_id = uuid.uuid4()
+        token = state.create_reservation_context(
+            actor_id, ReservationSite.EVALUATE_MAIN
+        )
+        buffer_resource.drain_memory_events.return_value = batch(token, 100, 8)
+        runtime.drain_memory_events()
+
+        occupancy.created_at.assert_called_once_with(
+            100, worker=worker_id, actor=actor_id, site="evaluate.main"
+        )
+        occupancy.released_at.assert_not_called()
+        buffer_resource.drain_memory_events.return_value = batch(token, 110, -3)
+
+    assert occupancy.held_at.call_args.kwargs["memory"]["data"]["bytes"] == 5
+    occupancy.released_at.assert_called_once_with(120)
+
+    buffer_resource.drain_memory_events.return_value = batch(token, 130, 8)
+    runtime.drain_memory_events()
+    occupancy_observer.handle.assert_called_once()
 
 
 def test_unattributed_reservation_context() -> None:
     assert (
-        reservation_context(None, ReservationSite.EVALUATE_MAIN) == ReservationContext()
+        IRExecutionContext().maybe_reservation_context(ReservationSite.EVALUATE_MAIN)
+        is None
     )
 
 

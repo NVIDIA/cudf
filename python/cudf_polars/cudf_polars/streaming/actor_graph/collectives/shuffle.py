@@ -47,7 +47,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     _is_already_partitioned,
     recv_metadata,
-    reservation_context,
     send_metadata,
 )
 from cudf_polars.streaming.shuffle import Shuffle
@@ -703,9 +702,8 @@ async def _global_shuffle(
         comm,
         num_partitions,
         collective_id,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.GLOBAL_SHUFFLE,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.GLOBAL_SHUFFLE
         ),
     ) as shuffle:
         async with shuffle.inserting() as inserter:
@@ -716,9 +714,8 @@ async def _global_shuffle(
                         TableChunk.from_message(msg, br=context.br()),
                         reserve_extra=0,
                         net_memory_delta=0,
-                        reservation_context=reservation_context(
-                            ir_context.actor_bound_quent_ir_execution_state,
-                            ReservationSite.GLOBAL_SHUFFLE_INPUT,
+                        reservation_context=ir_context.maybe_reservation_context(
+                            ReservationSite.GLOBAL_SHUFFLE_INPUT
                         ),
                     )
                     if columns_to_hash is None:

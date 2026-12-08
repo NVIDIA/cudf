@@ -35,7 +35,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     evaluate_chunk,
     process_children,
     recv_metadata,
-    reservation_context,
     send_metadata,
     shutdown_on_error,
 )
@@ -163,9 +162,8 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         self.context,
                         size=concat_bytes,
                         net_memory_delta=0,
-                        reservation_context=reservation_context(
-                            self.ir_context.actor_bound_quent_ir_execution_state,
-                            ReservationSite.CONCATENATE_INPUTS,
+                        reservation_context=self.ir_context.maybe_reservation_context(
+                            ReservationSite.CONCATENATE_INPUTS
                         ),
                     )
                 ),
@@ -203,9 +201,8 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                 self.context,
                 size=result.data_alloc_size(),
                 net_memory_delta=0,
-                reservation_context=reservation_context(
-                    self.ir_context.actor_bound_quent_ir_execution_state,
-                    ReservationSite.EVALUATE_TRIM_COPY,
+                reservation_context=self.ir_context.maybe_reservation_context(
+                    ReservationSite.EVALUATE_TRIM_COPY
                 ),
             )
         ):
@@ -326,9 +323,8 @@ async def rolling_actor(
             policy: OverlapPolicy[BufferedChunkT],
         ) -> None:
             """Prepare input and execute one concrete overlap policy."""
-            policy.reservation_context = reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.OVERLAP_RESERVE,
+            policy.reservation_context = ir_context.maybe_reservation_context(
+                ReservationSite.OVERLAP_RESERVE
             )
             with RollingManager(context, ir, ir_context, policy) as manager:
                 async with OverlapInput(

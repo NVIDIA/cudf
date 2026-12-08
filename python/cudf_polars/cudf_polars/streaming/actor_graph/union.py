@@ -32,7 +32,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     gather_in_task_group,
     process_children,
     recv_metadata,
-    reservation_context,
     send_metadata,
 )
 from cudf_polars.streaming.utils import partition_owner, partition_range
@@ -243,9 +242,8 @@ async def _passthrough_union(
                     TableChunk.from_message(msg, br=context.br()),
                     reserve_extra=0,
                     net_memory_delta=0,
-                    reservation_context=reservation_context(
-                        ir_context.actor_bound_quent_ir_execution_state,
-                        ReservationSite.DATA_FORWARD,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.DATA_FORWARD
                     ),
                 )
             await ch_out.send(context, Message(sequence_number, out_chunk))
@@ -326,11 +324,10 @@ async def _ordered_union(
     a collective before consuming all of its input (e.g. dynamic-planning
     sampling) could stall this rank's exchange and deadlock other ranks.
     """
-    quent_state = ir_context.actor_bound_quent_ir_execution_state
-    exchange_attributes = reservation_context(
-        quent_state, ReservationSite.DATA_EXCHANGE
+    exchange_attributes = ir_context.maybe_reservation_context(
+        ReservationSite.DATA_EXCHANGE
     )
-    emit_attributes = reservation_context(quent_state, ReservationSite.DATA_EMIT)
+    emit_attributes = ir_context.maybe_reservation_context(ReservationSite.DATA_EMIT)
     nchildren = len(chs_in)
     if len(collective_ids) != nchildren:
         raise RuntimeError(
@@ -352,8 +349,8 @@ async def _ordered_union(
         comm,
         collective_ids[0],
         *local_values,
-        reservation_context=reservation_context(
-            quent_state, ReservationSite.DATA_ALLGATHER
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.DATA_ALLGATHER
         ),
     )
     plan = _OrderedUnionPlan(

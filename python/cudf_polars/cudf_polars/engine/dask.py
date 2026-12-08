@@ -190,25 +190,26 @@ def _worker_evaluate_persisted(
         raise RuntimeError(
             "_setup_worker must be called before _worker_evaluate_persisted"
         )
-    quent_query_worker_state = None
+    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
+        contextlib.nullcontext()
+    )
     if config_options.executor.quent_context is not None:
         assert mp_ctx.quent_worker_runtime is not None
-        quent_query_worker_state = mp_ctx.quent_worker_runtime.query_worker_state(
-            query_id
+        quent_query = mp_ctx.quent_worker_runtime.query(query_id)
+    with quent_query as quent_query_worker_state:
+        return persisted_result.evaluate_and_persist(
+            uid,
+            mp_ctx.ctx,
+            mp_ctx.comm,
+            mp_ctx.py_executor,
+            ir,
+            config_options,
+            query_id,
+            # Partitions are gathered to the client and concatenated, so a
+            # duplicated output is deduplicated to a single copy.
+            deduplicate_replicated=True,
+            quent_query_worker_state=quent_query_worker_state,
         )
-    return persisted_result.evaluate_and_persist(
-        uid,
-        mp_ctx.ctx,
-        mp_ctx.comm,
-        mp_ctx.py_executor,
-        ir,
-        config_options,
-        query_id,
-        # Partitions are gathered to the client and concatenated, so a duplicated
-        # output is deduplicated to a single copy.
-        deduplicate_replicated=True,
-        quent_query_worker_state=quent_query_worker_state,
-    )
 
 
 class DaskPersistedBackend(PersistedBackend):
@@ -807,12 +808,12 @@ def _worker_evaluate(
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
     if mp_ctx.ctx is None or mp_ctx.comm is None or mp_ctx.py_executor is None:
         raise RuntimeError("_setup_worker must be called before _worker_evaluate")
-    quent_query_worker_state: QuentQueryWorkerState | None = None
+    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
+        contextlib.nullcontext()
+    )
     if quent_context is not None:
         assert mp_ctx.quent_worker_runtime is not None
-        quent_query_worker_state = mp_ctx.quent_worker_runtime.query_worker_state(
-            query_id
-        )
+        quent_query = mp_ctx.quent_worker_runtime.query(query_id)
     # evaluate_on_rank always collects metadata internally so we can read
     # metadata[-1].duplicated to decide whether to suppress this rank's output.
     # The client concatenates each rank's result, so without this dedup an
@@ -820,15 +821,16 @@ def _worker_evaluate(
     # collect_metadata parameter still controls whether the collected list is
     # returned to the client (see the return statement), which is the cost we
     # care about saving when the caller doesn't need the metadata.
-    gpu_df, metadata = evaluate_on_rank(
-        mp_ctx.ctx,
-        mp_ctx.comm,
-        mp_ctx.py_executor,
-        ir,
-        config_options,
-        quent_query_worker_state=quent_query_worker_state,
-        query_id=query_id,
-    )
+    with quent_query as quent_query_worker_state:
+        gpu_df, metadata = evaluate_on_rank(
+            mp_ctx.ctx,
+            mp_ctx.comm,
+            mp_ctx.py_executor,
+            ir,
+            config_options,
+            quent_query_worker_state=quent_query_worker_state,
+            query_id=query_id,
+        )
     gpu_df = drop_if_replicated(gpu_df, mp_ctx.comm.rank, metadata)
     return mp_ctx.comm.rank, gpu_df.to_polars(), metadata if collect_metadata else None
 

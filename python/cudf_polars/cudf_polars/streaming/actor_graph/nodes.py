@@ -39,7 +39,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     make_spill_function,
     process_children,
     recv_metadata,
-    reservation_context,
     send_metadata,
     shutdown_on_error,
 )
@@ -235,9 +234,8 @@ async def default_node_multi(
                 chunks,
                 reserve_extra=sum(chunk.data_alloc_size() for chunk in chunks),
                 net_memory_delta=0,
-                reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
-                    ReservationSite.MULTI_EVALUATE,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.MULTI_EVALUATE
                 ),
             )
             ready_chunks[:] = available
@@ -307,6 +305,7 @@ async def fanout_node_bounded(
         chs_out=chs_out,
         ir_context=ir_context,
     ) as actor_scope:
+        ir_context = actor_scope.require_ir_context()
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -321,9 +320,8 @@ async def fanout_node_bounded(
                 TableChunk.from_message(msg, br=context.br()),
                 reserve_extra=0,
                 net_memory_delta=0,
-                reservation_context=reservation_context(
-                    actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
-                    ReservationSite.FANOUT_BOUNDED,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.FANOUT_BOUNDED
                 ),
             )
             seq_num = msg.sequence_number
@@ -385,6 +383,7 @@ async def fanout_node_unbounded(
         chs_out=chs_out,
         ir_context=ir_context,
     ) as actor_scope:
+        ir_context = actor_scope.require_ir_context()
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -395,9 +394,8 @@ async def fanout_node_unbounded(
         output_buffers: list[SpillableMessages] = [
             SpillableMessages(
                 context.br(),
-                reservation_context=reservation_context(
-                    actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
-                    ReservationSite.FANOUT_UNBOUNDED_BUFFER,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.FANOUT_UNBOUNDED_BUFFER
                 ),
             )
             for _ in chs_out
@@ -520,9 +518,8 @@ async def fanout_node_unbounded(
                                 memory_reservation = context.br().reserve_or_fail(
                                     total_copy_cost,
                                     mem_types,
-                                    reservation_context=reservation_context(
-                                        actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
-                                        ReservationSite.FANOUT_UNBOUNDED_COPY,
+                                    reservation_context=ir_context.maybe_reservation_context(
+                                        ReservationSite.FANOUT_UNBOUNDED_COPY
                                     ),
                                 )
                             except RuntimeError:
@@ -531,9 +528,8 @@ async def fanout_node_unbounded(
                                     MemoryType.HOST,
                                     total_copy_cost,
                                     allow_overbooking=True,
-                                    reservation_context=reservation_context(
-                                        actor_scope.require_ir_context().actor_bound_quent_ir_execution_state,
-                                        ReservationSite.FANOUT_UNBOUNDED_COPY,
+                                    reservation_context=ir_context.maybe_reservation_context(
+                                        ReservationSite.FANOUT_UNBOUNDED_COPY
                                     ),
                                 )
 

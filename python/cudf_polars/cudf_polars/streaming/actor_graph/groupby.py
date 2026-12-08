@@ -58,7 +58,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     gather_in_task_group,
     process_children,
     recv_metadata,
-    reservation_context,
     send_metadata,
     shutdown_channels_on_error,
     shutdown_on_error,
@@ -427,9 +426,8 @@ async def _shuffle_reduce(
         shuffle_comm,
         modulus,
         collective_id,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.SHUFFLE_DATA,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SHUFFLE_DATA
         ),
     ) as shuffle:
         async with shuffle.inserting() as inserter:
@@ -512,10 +510,7 @@ async def _split_key_run(
     """Split off the first or last run of equal ordering keys."""
     if not (nrows := chunk.shape[0]):
         return None, None
-    token = reservation_context(
-        ir_context.actor_bound_quent_ir_execution_state,
-        ReservationSite.ORDERED_GROUPBY_SPLIT,
-    )
+    token = ir_context.maybe_reservation_context(ReservationSite.ORDERED_GROUPBY_SPLIT)
     chunk, extra = await make_table_chunks_available_or_wait(
         context,
         chunk,
@@ -570,9 +565,8 @@ async def _rank_ordering(
         ordering.get_boundaries(context.br()),
         reserve_extra=0,
         net_memory_delta=0,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.ORDERED_GROUPBY_BOUNDARIES,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.ORDERED_GROUPBY_BOUNDARIES
         ),
     )
     with opaque_memory_usage(extra):
@@ -920,9 +914,8 @@ class _OrderedGroupBy:
             initial,
             reserve_extra=0,
             net_memory_delta=0,
-            reservation_context=reservation_context(
-                self.ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.ORDERED_GROUPBY_FIRST_KEYS,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_FIRST_KEYS
             ),
         )
         with opaque_memory_usage(extra):
@@ -951,9 +944,8 @@ class _OrderedGroupBy:
             self.context,
             self.comm,
             self.first_key_id,
-            reservation_context=reservation_context(
-                self.ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.ORDERED_GROUPBY_FIRST_KEYS,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_FIRST_KEYS
             ),
         ) as gather:
             with gather.inserting() as inserter:
@@ -979,9 +971,8 @@ class _OrderedGroupBy:
             self.inter_rank_ordering.get_boundaries(self.context.br()),
             reserve_extra=0,
             net_memory_delta=0,
-            reservation_context=reservation_context(
-                self.ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.ORDERED_GROUPBY_BOUNDARIES,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_BOUNDARIES
             ),
         )
         with opaque_memory_usage(extra):
@@ -1082,9 +1073,8 @@ class _OrderedGroupBy:
             self.exchange_id,
             sources=sources,
             destinations=destinations,
-            reservation_context=reservation_context(
-                self.ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.ORDERED_GROUPBY_EXCHANGE,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_EXCHANGE
             ),
         ) as exchange:
             if not cursor.send_first:
@@ -1462,10 +1452,7 @@ async def groupby_actor(
             skip_global_comm,
             maintain_order and ordered_keys is None,
             tracer,
-            reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.SHUFFLE_STATISTICS,
-            ),
+            ir_context.maybe_reservation_context(ReservationSite.SHUFFLE_STATISTICS),
         )
 
         # RapidsMPF permits ID reuse after the AllGather is closed.

@@ -3,28 +3,25 @@
 
 from __future__ import annotations
 
-import logging
 import uuid
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.buffer_resource import ReservationEvent, ReservationEventBatch
+from rapidsmpf.memory.buffer_resource import MemoryEventBatch, ReservationEvent
+from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
-from cudf_polars.quent._reservation_sites import ReservationSite
 
 if TYPE_CHECKING:
-    import pytest
-
     from rapidsmpf.memory.reservation_events import ReservationContext
 
 
 def _batch(
     *deltas: tuple[int, ReservationContext, int], dropped_event_count: int = 0
-) -> ReservationEventBatch:
-    return ReservationEventBatch(
-        events=[
+) -> MemoryEventBatch:
+    return MemoryEventBatch(
+        reservation_events=[
             ReservationEvent(
                 timestamp_ns=timestamp_ns,
                 reservation_context=reservation_context,
@@ -33,7 +30,7 @@ def _batch(
             )
             for timestamp_ns, reservation_context, byte_delta in deltas
         ],
-        dropped_event_count=dropped_event_count,
+        dropped_reservation_event_count=dropped_event_count,
     )
 
 
@@ -52,9 +49,12 @@ def _ingestor() -> tuple[ReservationDeltaIngestor, MagicMock, MagicMock]:
 def test_ingests_checked_aggregate_balances_including_zero() -> None:
     ingestor, handle, _ = _ingestor()
     actor = uuid.uuid4()
-    token = ingestor.token(actor, ReservationSite.EVALUATE_MAIN)
+    token = ReservationContextCreator().create()
 
-    ingestor.ingest(_batch((100, token, 64), (101, token, -16), (102, token, -48)))
+    ingestor.ingest(
+        _batch((100, token, 64), (101, token, -16), (102, token, -48)),
+        {token: (actor, "evaluate.main")}.get,
+    )
 
     handle.created_at.assert_called_once_with(
         100, worker=uuid.UUID(int=1), actor=actor, site="evaluate.main"
@@ -69,16 +69,16 @@ def test_ingests_checked_aggregate_balances_including_zero() -> None:
 def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
     ingestor, handle, context = _ingestor()
     actor = uuid.uuid4()
-    token = ingestor.token(actor, ReservationSite.EVALUATE_MAIN)
-    ingestor.ingest(_batch((100, token, 8), (101, token, -8)))
+    token = ReservationContextCreator().create()
+    resolve = {token: (actor, "evaluate.main")}.get
+    ingestor.ingest(_batch((100, token, 8), (101, token, -8)), resolve)
 
     handle.released_at.assert_called_once_with(101)
-    assert ingestor.resolve(token) == (actor, "evaluate.main")
 
     second_handle = MagicMock()
     initial = context.reservation_occupancy_observer.return_value.handle.return_value
     initial.into_dynamic.return_value = second_handle
-    ingestor.ingest(_batch((102, token, 4), (103, token, -4)))
+    ingestor.ingest(_batch((102, token, 4), (103, token, -4)), resolve)
 
     second_handle.released_at.assert_called_once_with(103)
     identifiers = [
@@ -89,21 +89,22 @@ def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
     assert identifiers[0] != identifiers[1]
 
 
-def test_retire_force_releases_and_ignores_late_release(
-    caplog: pytest.LogCaptureFixture,
-) -> None:
-    ingestor, handle, context = _ingestor()
-    actor = uuid.uuid4()
-    token = ingestor.token(actor, ReservationSite.EVALUATE_MAIN)
-    ingestor.ingest(_batch((100, token, 8)))
+def test_retire_query_releases_only_its_remaining_occupancies() -> None:
+    ingestor, finished_handle, context = _ingestor()
+    live_handle = MagicMock()
+    initial = context.reservation_occupancy_observer.return_value.handle.return_value
+    initial.into_dynamic.side_effect = [finished_handle, live_handle]
+    creator = ReservationContextCreator()
+    finished, live = creator.create(), creator.create()
+    resolve = {
+        finished: (uuid.uuid4(), "evaluate.main"),
+        live: (uuid.uuid4(), "channel.send"),
+    }.get
+    ingestor.ingest(_batch((100, finished, 8), (101, live, 16)), resolve)
 
-    ingestor.retire((token,), 101)
+    ingestor.retire_query((finished,), 102)
 
-    handle.released_at.assert_called_once_with(101)
-    assert ingestor.resolve(token) is None
-
-    with caplog.at_level(logging.WARNING):
-        ingestor.ingest(_batch((102, token, -8)))
-
-    assert "Unknown reservation context token" in caplog.text
-    context.reservation_occupancy_observer.return_value.handle.assert_called_once()
+    finished_handle.released_at.assert_called_once_with(102)
+    live_handle.released_at.assert_not_called()
+    ingestor.ingest(_batch((103, live, -16)), resolve)
+    live_handle.released_at.assert_called_once_with(103)

@@ -28,7 +28,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     process_children,
     recv_metadata,
     replay_buffered_channel,
-    reservation_context,
     sample_inputs,
     shutdown_on_error,
 )
@@ -101,9 +100,8 @@ async def pushdown_filter_actor(
                     ),
                 ),
                 collective_id,
-                reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
-                    ReservationSite.PREFILTER_SAMPLE_INPUTS,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.PREFILTER_SAMPLE_INPUTS
                 ),
             )
             if len(collected_samples) != 2:

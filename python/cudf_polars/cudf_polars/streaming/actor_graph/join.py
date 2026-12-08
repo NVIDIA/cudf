@@ -76,7 +76,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     process_children,
     recv_metadata,
     replay_buffered_channel,
-    reservation_context,
     sample_inputs,
     send_metadata,
     shutdown_on_error,
@@ -296,9 +295,8 @@ async def _collect_small_side_for_broadcast(
             context,
             comm,
             collective_id,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.BROADCAST_ALLGATHER,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BROADCAST_ALLGATHER
             ),
         ) as allgather:
             with allgather.inserting() as inserter:
@@ -337,9 +335,8 @@ async def _collect_small_side_for_broadcast(
                 chunks,
                 reserve_extra=0 if len(chunks) == 1 else size,
                 net_memory_delta=0,
-                reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
-                    ReservationSite.BROADCAST_COLLECT,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.BROADCAST_COLLECT
                 ),
             )
             with opaque_memory_usage(extra):
@@ -372,9 +369,8 @@ async def _collect_small_side_for_broadcast(
                     group,
                     reserve_extra=0 if len(group) == 1 else group_size,
                     net_memory_delta=0,
-                    reservation_context=reservation_context(
-                        ir_context.actor_bound_quent_ir_execution_state,
-                        ReservationSite.BROADCAST_COLLECT,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.BROADCAST_COLLECT
                     ),
                 )
                 with opaque_memory_usage(extra):
@@ -417,9 +413,8 @@ async def _broadcast_join_large_chunk(
             context,
             size=input_bytes,
             net_memory_delta=0,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.BROADCAST_EVALUATE,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BROADCAST_EVALUATE
             ),
         )
     ):
@@ -525,9 +520,8 @@ async def broadcast_join(
             TableChunk.from_message(msg, br=context.br()),
             reserve_extra=0,
             net_memory_delta=missing_net_memory_delta,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.BROADCAST_LARGE,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BROADCAST_LARGE
             ),
         )
         input_rows += large_chunk.shape[0]
@@ -585,9 +579,8 @@ def add_prefilter(
             ch_filtered,
             collective_id,
             prefilter_statistics,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.PREFILTER_BLOOM,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.PREFILTER_BLOOM
             ),
         )
     elif decision.method == "broadcast_semi_join":
@@ -637,9 +630,8 @@ def make_prefilter_execution(
         context,
         ch_left,
         ch_right,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.PREFILTER_PROJECT_KEYS,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.PREFILTER_PROJECT_KEYS
         ),
     )
 
@@ -868,9 +860,8 @@ async def _join_chunks(
             ],
             reserve_extra=0,
             net_memory_delta=missing_net_memory_delta,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.CHUNK_COLLECTION,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.CHUNK_COLLECTION
             ),
         )
 
@@ -886,9 +877,8 @@ async def _join_chunks(
                 context,
                 size=input_bytes,
                 net_memory_delta=0,
-                reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
-                    ReservationSite.EVALUATE_MAIN,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.EVALUATE_MAIN
                 ),
             )
         ):
@@ -1957,9 +1947,8 @@ async def join_actor(
             executor,
             collective_ids,
             tracer=tracer,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.PLANNING_COLLECTIVE,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.PLANNING_COLLECTIVE
             ),
         )
         for candidate in join_state.candidates:

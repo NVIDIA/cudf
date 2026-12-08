@@ -13,6 +13,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 from cudf_polars import __version__
 from cudf_polars.utils.config import (
@@ -21,6 +22,7 @@ from cudf_polars.utils.config import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Self
 
     from rapidsmpf.memory.buffer_resource import BufferResource
@@ -28,6 +30,11 @@ if TYPE_CHECKING:
 
     from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.quent._runtime import QuentSession, QuentWorkerRuntime
+
+type ReservationAttribution = tuple[uuid.UUID | None, str | None]
+type ReservationContextResolver = Callable[
+    [ReservationContext], ReservationAttribution | None
+]
 
 __all__ = [
     "ActorBoundQuentIRExecutionState",
@@ -231,10 +238,53 @@ class WorkerResources:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class QuentQueryWorkerState:
-    """State for one query executing on one worker."""
+    """
+    State for one query executing on one worker.
+
+    Created by :meth:`QuentWorkerRuntime.query`, which discards the attribution
+    of the query's reservation contexts when the query ends.
+    """
 
     runtime: QuentWorkerRuntime
     query_id: uuid.UUID
+    _reservation_context_creator: ReservationContextCreator = dataclasses.field(
+        default_factory=ReservationContextCreator, compare=False, repr=False
+    )
+    _reservation_contexts: dict[
+        tuple[uuid.UUID, ReservationSite], ReservationContext
+    ] = dataclasses.field(default_factory=dict, compare=False, repr=False)
+    _reservation_attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = (
+        dataclasses.field(default_factory=dict, compare=False, repr=False)
+    )
+    # Actor lookups and worker-wide drains can run on different threads.
+    _reservation_contexts_lock: threading.Lock = dataclasses.field(
+        default_factory=threading.Lock, compare=False, repr=False
+    )
+
+    def create_reservation_context(
+        self, actor_id: uuid.UUID, site: ReservationSite
+    ) -> ReservationContext:
+        """Return the query's stable reservation context for this actor and site."""
+        with self._reservation_contexts_lock:
+            key = (actor_id, site)
+            if (token := self._reservation_contexts.get(key)) is None:
+                token = self._reservation_context_creator.create()
+                self._reservation_contexts[key] = token
+                self._reservation_attribution[token] = (actor_id, site.value)
+            return token
+
+    def resolve_reservation_context(
+        self, token: ReservationContext
+    ) -> tuple[uuid.UUID, str] | None:
+        """Resolve a token owned by this query, including after its actor exits."""
+        with self._reservation_contexts_lock:
+            return self._reservation_attribution.get(token)
+
+    @property
+    def reservation_context_tokens(self) -> tuple[ReservationContext, ...]:
+        """Return the tokens to retire when this query exits."""
+        with self._reservation_contexts_lock:
+            return tuple(self._reservation_attribution)
 
     def get_or_declare_processor(self, thread_ident: int) -> uuid.UUID:
         resources = self.runtime.worker_resources
@@ -315,23 +365,3 @@ class ActorBoundQuentIRExecutionState:
     scan_task_node_id: str | None = None
     scan_task_node_type: str | None = None
     io_bytes: int | None = None
-    _reservation_contexts: dict[ReservationSite, ReservationContext] = (
-        dataclasses.field(default_factory=dict, compare=False, repr=False)
-    )
-
-    def reservation_context(self, site: ReservationSite) -> ReservationContext:
-        """Return this Actor's cached reservation context for a site."""
-        if (
-            token := self._reservation_contexts.get(site)
-        ) is not None:  # pragma: no cover
-            return token
-        token = self.query_worker_state.runtime.reservation_ingestor.token(
-            self.actor_id, site
-        )
-        self._reservation_contexts[site] = token
-        return token
-
-    @property
-    def reservation_context_tokens(self) -> tuple[ReservationContext, ...]:
-        """Return the reservation contexts owned by this Actor."""
-        return tuple(self._reservation_contexts.values())

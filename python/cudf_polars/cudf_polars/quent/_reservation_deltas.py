@@ -7,24 +7,25 @@ from __future__ import annotations
 
 import dataclasses
 import logging
-import threading
 import uuid
 from typing import TYPE_CHECKING
 
 from rapidsmpf.memory.buffer import MemoryType
-from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 if TYPE_CHECKING:
     from collections.abc import Iterable, Mapping
 
     import cudf_polars_quent as quent_bindings
 
-    from rapidsmpf.memory.buffer_resource import ReservationEventBatch
+    from rapidsmpf.memory.buffer_resource import MemoryEventBatch
     from rapidsmpf.memory.reservation_events import ReservationContext
 
-    from cudf_polars.quent._reservation_sites import ReservationSite
+    from cudf_polars.quent._context import (
+        ReservationAttribution,
+        ReservationContextResolver,
+    )
 
-_MEMORY_TYPES = {int(member): member.name.lower() for member in MemoryType}
+_MEMORY_TYPES = {member: member.name.lower() for member in MemoryType}
 _U64_MAX = 2**64 - 1
 
 logger = logging.getLogger(__name__)
@@ -41,13 +42,13 @@ class ReservationTotal:
     """
 
     token: ReservationContext
-    attribution: tuple[uuid.UUID | None, str | None]
+    attribution: ReservationAttribution
     memory_id: uuid.UUID
-    memory_type: int
+    memory_type: MemoryType
     total: int
 
     @property
-    def key(self) -> tuple[ReservationContext, int]:
+    def key(self) -> tuple[ReservationContext, MemoryType]:
         return (self.token, self.memory_type)
 
     @property
@@ -76,6 +77,9 @@ class ReservationDeltaIngestor:
     reservations are created and, eventually, released. This class
     aggregates these deltas into totals (grouped by reservation context and memory
     type) that can be forwarded to Quent for analysis.
+
+    Attribution is supplied by the worker runtime at ingest time. An
+    occupancy ends when its balance reaches zero or when its query exits.
     """
 
     def __init__(
@@ -87,48 +91,29 @@ class ReservationDeltaIngestor:
         self.context = context
         self.worker_id = worker_id
         self._memory_ids = {
-            value: reservable_memory_ids[name]
-            for value, name in _MEMORY_TYPES.items()
+            memory_type: reservable_memory_ids[name]
+            for memory_type, name in _MEMORY_TYPES.items()
             if name in reservable_memory_ids
         }
-        self._creator = ReservationContextCreator()
-        self._attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = {}
-        # Thread safety: this ReservationDeltaIngestor is shared by all
-        # actors on this worker. Because actors run concurrently, and because
-        # the events buffered in rapidsmpf are Context-global, we need to
-        # lock operations around the attribution dictionary.
-        self._attribution_lock = threading.Lock()
-        self._balances: dict[tuple[ReservationContext, int], int] = {}
+        self._balances: dict[tuple[ReservationContext, MemoryType], int] = {}
         self._handles: dict[
-            tuple[ReservationContext, int],
+            tuple[ReservationContext, MemoryType],
             quent_bindings.ReservationOccupancyDynamicFsmHandle,
         ] = {}
         self._dropped_event_count = 0
 
-    def token(self, actor_id: uuid.UUID, site: ReservationSite) -> ReservationContext:
-        """Create an attributed reservation token."""
-        token = self._creator.create()
-        with self._attribution_lock:
-            self._attribution[token] = (actor_id, site.value)
-        return token
-
-    def resolve(
-        self, token: ReservationContext
-    ) -> tuple[uuid.UUID | None, str | None] | None:
-        """Resolve a token; the default context is deliberately unattributed."""
-        if not token.is_attributed:
-            return None, None
-        with self._attribution_lock:
-            return self._attribution.get(token)
-
-    def ingest(self, batch: ReservationEventBatch) -> None:
-        """Ingest a batch; malformed telemetry remains non-fatal."""
-        self._dropped_event_count += batch.dropped_event_count
-        for index, event in enumerate(batch.events):
+    def ingest(
+        self, batch: MemoryEventBatch, resolve: ReservationContextResolver
+    ) -> None:
+        """Ingest a batch's reservation events; malformed telemetry is non-fatal."""
+        self._dropped_event_count += batch.dropped_reservation_event_count
+        for index, event in enumerate(batch.reservation_events):
             try:
+                token = event.reservation_context
                 self._ingest_one(
                     event.timestamp_ns,
-                    event.reservation_context,
+                    token,
+                    resolve(token),
                     event.memory_type,
                     event.byte_delta,
                 )
@@ -136,15 +121,18 @@ class ReservationDeltaIngestor:
                 logger.exception("Error ingesting reservation delta %d", index)
 
     def _validate(
-        self, token: ReservationContext, memory_type: int, delta: int
+        self,
+        token: ReservationContext,
+        attribution: ReservationAttribution | None,
+        memory_type: MemoryType,
+        delta: int,
     ) -> ReservationTotal | None:
-        attribution = self.resolve(token)
         if attribution is None:  # pragma: no cover
             logger.warning("Unknown reservation context token %s", token)
             return None
         memory_id = self._memory_ids.get(memory_type)
         if memory_id is None:  # pragma: no cover
-            logger.warning("Unknown reservation memory type %d", memory_type)
+            logger.warning("Unknown reservation memory type %s", memory_type.name)
             return None
         key = (token, memory_type)
         previous = self._balances.get(key, 0)
@@ -153,18 +141,18 @@ class ReservationDeltaIngestor:
             # Preserve the last valid balance; applying a malformed delta would
             # make every subsequent aggregate transition unreliable.
             logger.warning(
-                "Reservation occupancy underflow. token=%s, memory_type=%d, previous=%d delta=%d",
+                "Reservation occupancy underflow. token=%s, memory_type=%s, previous=%d delta=%d",
                 token,
-                memory_type,
+                memory_type.name,
                 previous,
                 delta,
             )
             return None
         if total > _U64_MAX:  # pragma: no cover
             logger.warning(
-                "Reservation occupancy overflow. token=%s, memory_type=%d, previous=%d delta=%d",
+                "Reservation occupancy overflow. token=%s, memory_type=%s, previous=%d delta=%d",
                 token,
-                memory_type,
+                memory_type.name,
                 previous,
                 delta,
             )
@@ -176,10 +164,11 @@ class ReservationDeltaIngestor:
         self,
         timestamp: int,
         token: ReservationContext,
-        memory_type: int,
+        attribution: ReservationAttribution | None,
+        memory_type: MemoryType,
         delta: int,
     ) -> None:
-        reservation_total = self._validate(token, memory_type, delta)
+        reservation_total = self._validate(token, attribution, memory_type, delta)
         if reservation_total is None:  # pragma: no cover
             return
 
@@ -211,7 +200,9 @@ class ReservationDeltaIngestor:
         """Return the cumulative number of dropped reservation events."""
         return self._dropped_event_count
 
-    def _release(self, key: tuple[ReservationContext, int], timestamp: int) -> None:
+    def _release(
+        self, key: tuple[ReservationContext, MemoryType], timestamp: int
+    ) -> None:
         handle = self._handles.pop(key)
         self._balances.pop(key, None)
         try:
@@ -219,15 +210,14 @@ class ReservationDeltaIngestor:
         except Exception:  # pragma: no cover
             logger.exception("Failed to release reservation occupancy %s", key)
 
-    def retire(self, tokens: Iterable[ReservationContext], timestamp: int) -> None:
-        """End occupancies and discard all attribution for Actor-owned tokens."""
+    def retire_query(
+        self, tokens: Iterable[ReservationContext], timestamp: int
+    ) -> None:
+        """Close any remaining occupancies for a finished query's tokens."""
         tokens = frozenset(tokens)
         keys = [key for key in self._handles if key[0] in tokens]
         for key in keys:
             self._release(key, timestamp)
-        with self._attribution_lock:
-            for token in tokens:
-                self._attribution.pop(token, None)
 
     def close(self) -> None:
         """End all aggregate occupancy traces at worker-runtime shutdown."""

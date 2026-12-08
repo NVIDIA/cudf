@@ -33,7 +33,6 @@ from cudf_streaming.table_chunk import (
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.memory.packed_data import PackedData
-from rapidsmpf.memory.reservation_events import ReservationContext
 from rapidsmpf.streaming.coll.allgather import AllGather
 from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 from rapidsmpf.streaming.core.message import Message
@@ -68,13 +67,13 @@ if TYPE_CHECKING:
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
     from rmm.pylibrmm.stream import Stream
 
     from cudf_polars.dsl.ir import IR, IRExecutionContext
-    from cudf_polars.quent._context import ActorBoundQuentIRExecutionState
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.typing import Schema
 
@@ -86,16 +85,6 @@ CUDF_ROW_LIMIT = 2**31 - 1
 # Stay well below the cuDF row limit when forming a single table/partition.
 MAX_ROWS_PER_PARTITION = CUDF_ROW_LIMIT // 4
 _logger = logging.getLogger(__name__)
-
-
-def reservation_context(
-    quent_state: ActorBoundQuentIRExecutionState | None,
-    site: ReservationSite,
-) -> ReservationContext:
-    """Return the stable worker-session reservation attribution token."""
-    if quent_state is None:
-        return ReservationContext()
-    return quent_state.reservation_context(site)
 
 
 class ChunkStore:
@@ -331,13 +320,10 @@ async def shutdown_on_error(
                     values=prefilter,
                 )
             try:
-                await ir_context.to_thread(
-                    runtime.drain_and_retire_reservation_contexts,
-                    quent_ir_execution_state.reservation_context_tokens,
-                )
+                await ir_context.to_thread(runtime.drain_memory_events)
             except Exception:  # pragma: no cover
                 _logger.warning(
-                    "Quent actor reservation finalization failed",
+                    "Quent actor memory event drain failed",
                     exc_info=True,
                 )
             if actor_error is None:
@@ -583,9 +569,8 @@ async def evaluate_chunk(
             context,
             size=available.data_alloc_size(),
             net_memory_delta=0,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.EVALUATE_CHUNK,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.EVALUATE_CHUNK
             ),
         )
     else:
@@ -594,9 +579,8 @@ async def evaluate_chunk(
             chunk,
             reserve_extra=chunk.data_alloc_size(),
             net_memory_delta=0,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.EVALUATE_CHUNK,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.EVALUATE_CHUNK
             ),
         )
     if overbooked > 0:
@@ -655,9 +639,8 @@ async def allgather_and_reduce(
         context,
         comm,
         collective_id,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.ALLGATHER_REDUCE,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.ALLGATHER_REDUCE
         ),
     ) as allgather:
         with allgather.inserting() as inserter:
@@ -709,9 +692,8 @@ async def concat_batch(
         batch,
         reserve_extra=sum(c.data_alloc_size() for c in batch),
         net_memory_delta=0,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.CONCATENATE_BATCH,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.CONCATENATE_BATCH
         ),
     )
     with opaque_memory_usage(extra):

@@ -623,12 +623,12 @@ class RankActor:
         # object store (pickle / Arrow IPC). The DataFrame is already on CPU at
         # this point (to_polars() copies the result off-GPU), so no GPU memory
         # crosses process boundaries.
-        quent_query_worker_state: QuentQueryWorkerState | None = None
+        quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
+            contextlib.nullcontext()
+        )
         if quent_context is not None:
             assert self._quent_worker_runtime is not None
-            quent_query_worker_state = self._quent_worker_runtime.query_worker_state(
-                query_id
-            )
+            quent_query = self._quent_worker_runtime.query(query_id)
         # evaluate_on_rank always collects metadata internally so we can read
         # metadata[-1].duplicated to decide whether to suppress this rank's
         # output. The client concatenates each rank's result, so without this
@@ -637,15 +637,16 @@ class RankActor:
         # collected list is returned to the client (see the return statement),
         # which is the cost we care about saving when the caller doesn't need
         # the metadata.
-        gpu_df, metadata = evaluate_on_rank(
-            self._ctx,
-            self._comm,
-            self._py_executor,
-            ir,
-            config_options,
-            quent_query_worker_state=quent_query_worker_state,
-            query_id=query_id,
-        )
+        with quent_query as quent_query_worker_state:
+            gpu_df, metadata = evaluate_on_rank(
+                self._ctx,
+                self._comm,
+                self._py_executor,
+                ir,
+                config_options,
+                quent_query_worker_state=quent_query_worker_state,
+                query_id=query_id,
+            )
         gpu_df = drop_if_replicated(gpu_df, self._comm.rank, metadata)
         return (
             self._comm.rank,
@@ -686,25 +687,26 @@ class RankActor:
         """
         if self._ctx is None or self._comm is None:
             raise RuntimeError("setup_worker must be called before execute_persisted")
-        quent_query_worker_state = None
+        quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
+            contextlib.nullcontext()
+        )
         if config_options.executor.quent_context is not None:
             assert self._quent_worker_runtime is not None
-            quent_query_worker_state = self._quent_worker_runtime.query_worker_state(
-                query_id
+            quent_query = self._quent_worker_runtime.query(query_id)
+        with quent_query as quent_query_worker_state:
+            return persisted_result.evaluate_and_persist(
+                uid,
+                self._ctx,
+                self._comm,
+                self._py_executor,
+                ir,
+                config_options,
+                query_id,
+                # Partitions are gathered to the client and concatenated, so a
+                # duplicated output is deduplicated to a single copy.
+                deduplicate_replicated=True,
+                quent_query_worker_state=quent_query_worker_state,
             )
-        return persisted_result.evaluate_and_persist(
-            uid,
-            self._ctx,
-            self._comm,
-            self._py_executor,
-            ir,
-            config_options,
-            query_id,
-            # Partitions are gathered to the client and concatenated, so a
-            # duplicated output is deduplicated to a single copy.
-            deduplicate_replicated=True,
-            quent_query_worker_state=quent_query_worker_state,
-        )
 
     def drop_persisted(self, uid: str, query_id: uuid.UUID) -> None:
         """Drop this query's partitions from this engine's store (idempotent)."""

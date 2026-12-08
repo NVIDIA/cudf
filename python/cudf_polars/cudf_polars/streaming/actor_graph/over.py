@@ -91,7 +91,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     process_children,
     recv_metadata,
     replay_buffered_channel,
-    reservation_context,
     send_metadata,
     shutdown_on_error,
 )
@@ -218,9 +217,8 @@ async def _evaluate_broadcast_chunk(
         chunk,
         reserve_extra=global_agg_per_row_size * chunk.shape[0],
         net_memory_delta=0,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.BROADCAST_EVALUATE,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.BROADCAST_EVALUATE
         ),
     )
     with opaque_memory_usage(extra):
@@ -402,9 +400,8 @@ async def _allgather_and_broadcast(
             chunk,
             reserve_extra=chunk.data_alloc_size(),
             net_memory_delta=0,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.ALLGATHER_AGGREGATE,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.ALLGATHER_AGGREGATE
             ),
         )
         with opaque_memory_usage(extra):
@@ -546,9 +543,8 @@ async def _distribute_by_group(
                 chunk,
                 reserve_extra=stamp_bytes,
                 net_memory_delta=stamp_bytes,
-                reservation_context=reservation_context(
-                    ir_context.actor_bound_quent_ir_execution_state,
-                    ReservationSite.SHUFFLE_PREPARE,
+                reservation_context=ir_context.maybe_reservation_context(
+                    ReservationSite.SHUFFLE_PREPARE
                 ),
             )
             with opaque_memory_usage(extra):
@@ -734,9 +730,8 @@ async def _shuffle_and_reassemble(
         size_collective_id,
         target_partition_size,
         sample_byte_count,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.SAMPLE_STATISTICS,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SAMPLE_STATISTICS
         ),
     )
 
@@ -750,9 +745,8 @@ async def _shuffle_and_reassemble(
         comm.nranks,
         return_shuffle_collective_id,
         partition_assignment=PartitionAssignment.CONTIGUOUS,
-        reservation_context=reservation_context(
-            ir_context.actor_bound_quent_ir_execution_state,
-            ReservationSite.SHUFFLE_RETURN,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SHUFFLE_RETURN
         ),
     ) as return_shuffle:
         async with ShuffleManager(
@@ -760,9 +754,8 @@ async def _shuffle_and_reassemble(
             comm,
             forward_modulus,
             forward_shuffle_collective_id,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.SHUFFLE_FORWARD,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.SHUFFLE_FORWARD
             ),
         ) as forward_shuffle:
             sequence_numbers, _ = await gather_in_task_group(

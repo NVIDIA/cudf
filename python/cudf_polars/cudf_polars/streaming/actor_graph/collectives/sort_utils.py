@@ -22,7 +22,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     chunk_to_frame,
     concat_batch,
     empty_table_chunk,
-    reservation_context,
 )
 
 if TYPE_CHECKING:
@@ -362,9 +361,8 @@ async def compute_sort_boundaries(
             context,
             comm,
             allgather_id,
-            reservation_context=reservation_context(
-                ir_context.actor_bound_quent_ir_execution_state,
-                ReservationSite.BOUNDARIES_ALLGATHER,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.BOUNDARIES_ALLGATHER
             ),
         ) as allgather:
             with allgather.inserting() as inserter:

@@ -82,6 +82,7 @@ if TYPE_CHECKING:
 
     from polars import _plr as polars
 
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.statistics import Statistics
     from rmm.pylibrmm.stream import Stream
 
@@ -92,6 +93,9 @@ if TYPE_CHECKING:
     from cudf_polars.quent._context import (
         ActorBoundQuentIRExecutionState,
         UnboundQuentIRExecutionState,
+    )
+    from cudf_polars.quent._reservation_sites import (
+        ReservationSite,  # TODO: confirm this import is safe
     )
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.streaming.rank_aware_source import RankAwareSource
@@ -234,6 +238,16 @@ class IRExecutionContext:
             self.get_cuda_stream, upstreams=[df.stream for df in dfs]
         ) as result_stream:
             yield result_stream
+
+    def maybe_reservation_context(
+        self, site: ReservationSite
+    ) -> ReservationContext | None:
+        """Retern a new ReservationContext for the given actor-site, when Quent is enabled."""
+        if (actor_state := self.actor_bound_quent_ir_execution_state) is not None:
+            return actor_state.query_worker_state.create_reservation_context(
+                actor_state.actor_id, site
+            )
+        return None
 
 
 @dataclass(frozen=True)

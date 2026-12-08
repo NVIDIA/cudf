@@ -27,7 +27,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     empty_table_chunk,
     recv_metadata,
-    reservation_context,
     send_metadata,
     shutdown_channels_on_error,
 )
@@ -115,9 +114,8 @@ async def concatenate_node(
                     context,
                     comm,
                     collective_id,
-                    reservation_context=reservation_context(
-                        ir_context.actor_bound_quent_ir_execution_state,
-                        ReservationSite.ALLGATHER_PARTITIONS,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.ALLGATHER_PARTITIONS
                     ),
                 ) as allgather,
                 shutdown_channels_on_error(context, ch_in, ch_out),
@@ -166,9 +164,8 @@ async def concatenate_node(
                         chunks,
                         reserve_extra=sum(chunk.data_alloc_size() for chunk in chunks),
                         net_memory_delta=0,
-                        reservation_context=reservation_context(
-                            ir_context.actor_bound_quent_ir_execution_state,
-                            ReservationSite.CONCATENATE_INPUTS,
+                        reservation_context=ir_context.maybe_reservation_context(
+                            ReservationSite.CONCATENATE_INPUTS
                         ),
                     )
                     with opaque_memory_usage(extra):

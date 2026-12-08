@@ -174,7 +174,11 @@ void bench_read_encoding(nvbench::state& state,
                              ? cudf::io::dictionary_policy::ALWAYS
                              : cudf::io::dictionary_policy::NEVER)
         .write_v2_headers(true);
-    if (use_nullable_page_size_matrix) { write_opts.set_max_page_size_rows(page_rows); }
+    if (use_nullable_page_size_matrix) {
+      // Pages end at fragment boundaries, so the fragments must be no larger than the pages.
+      write_opts.set_max_page_size_rows(page_rows);
+      write_opts.set_max_page_fragment_size(page_rows);
+    }
     cudf::io::write_parquet(write_opts);
     return view.num_rows();
   }();

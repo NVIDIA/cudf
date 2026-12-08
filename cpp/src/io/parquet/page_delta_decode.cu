@@ -996,7 +996,7 @@ struct rank_map_output;
  * `nz_count`; ordinal 0 is the page's first value, and the remaining ordinals arrive in tiles of
  * `tile_size` starting at ordinal 1. `output` places them in the output column.
  *
- * @tparam Width Output width in bytes, or 0 to switch on `dtype_len` at run time
+ * @tparam Width Output width in bytes, or 0 to store with `store_delta_binary_value` at run time
  *
  * @param warp The decoding warp
  * @param data Start of the DELTA_BINARY_PACKED stream
@@ -1116,22 +1116,6 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
 }
 
 /**
- * @brief Stores the low `Width` bytes of `value` at `dst`; a `Width` of 0 takes the width from
- * `dtype_len` at run time.
- */
-template <uint32_t Width>
-__device__ __forceinline__ void store_value(uint8_t* dst, uint32_t dtype_len, uint64_t value)
-{
-  switch (Width != 0 ? Width : dtype_len) {
-    case 1: *reinterpret_cast<int8_t*>(dst) = static_cast<int8_t>(value); break;
-    case 2: *reinterpret_cast<int16_t*>(dst) = static_cast<int16_t>(value); break;
-    case 4: *reinterpret_cast<int32_t*>(dst) = static_cast<int32_t>(value); break;
-    case 8: *reinterpret_cast<int64_t*>(dst) = static_cast<int64_t>(value); break;
-    default: break;
-  }
-}
-
-/**
  * @brief Places the ordinals `decode_page` decodes through the nz map's rank map and, when
  * `fill_nulls` is set, zero-fills the null rows between them.
  *
@@ -1144,7 +1128,7 @@ __device__ __forceinline__ void store_value(uint8_t* dst, uint32_t dtype_len, ui
  * packed input is loaded, `next_tile` to make it the tile to place, and `place`, whose
  * `values[item]` holds ordinal `tile_start + item * 32 + lane`, valid below `value_limit`.
  *
- * @tparam Width Output width in bytes, or 0 to switch on `dtype_len` at run time
+ * @tparam Width Output width in bytes, or 0 to store with `store_delta_binary_value` at run time
  */
 template <uint32_t Width>
 struct rank_map_output {
@@ -1152,6 +1136,8 @@ struct rank_map_output {
   uint8_t* data_out;       ///< Output of row `first_row`
   uint32_t const* nz_idx;  ///< Rank map, or null when each ordinal is its own row
   uint32_t dtype_len;
+  int32_t dtype_len_in;
+  bool is_decimal;
   int32_t first_row;  ///< First row the page outputs
   int32_t row_end;    ///< One past the last row the page outputs
   bool fill_nulls;
@@ -1167,10 +1153,16 @@ struct rank_map_output {
 
   __device__ __forceinline__ void store(int32_t row, uint64_t value) const
   {
-    store_value<Width>(
-      data_out + static_cast<int64_t>(row - first_row) * (Width != 0 ? Width : dtype_len),
-      dtype_len,
-      value);
+    auto* const dst =
+      data_out + static_cast<int64_t>(row - first_row) * (Width != 0 ? Width : dtype_len);
+    if constexpr (Width == sizeof(int64_t)) {
+      *reinterpret_cast<int64_t*>(dst) = static_cast<int64_t>(value);
+    } else if constexpr (Width == sizeof(int32_t)) {
+      *reinterpret_cast<int32_t*>(dst) = static_cast<int32_t>(value);
+    } else {
+      store_delta_binary_value(
+        dst, static_cast<zigzag128_t>(value), dtype_len, dtype_len_in, is_decimal);
+    }
   }
 
   /**
@@ -1312,7 +1304,10 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
 
   if (s->setup.error != 0) { return static_cast<kernel_error::value_type>(s->setup.error); }
 
-  auto const dtype_len = static_cast<uint32_t>(s->output_cvt.dtype_len);
+  auto const dtype_len    = static_cast<uint32_t>(s->output_cvt.dtype_len);
+  auto const dtype_len_in = s->output_cvt.dtype_len_in;
+  auto const is_decimal   = s->setup.col.logical_type.has_value() and
+                          s->setup.col.logical_type->type == LogicalType::DECIMAL;
   auto const first_row = s->setup.first_row;
   // Pages with nulls zero the null slots as the values are placed. Writing every row of the range
   // turns the partial-sector stores of a sparse rank map into full-sector ones.
@@ -1322,6 +1317,8 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
                                                      ni.data_out,
                                                      process_nulls ? nz_idx : nullptr,
                                                      dtype_len,
+                                                     dtype_len_in,
+                                                     is_decimal,
                                                      first_row,
                                                      first_row + s->setup.num_rows,
                                                      process_nulls};
@@ -1335,7 +1332,8 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
     if (error == 0) { output.fill_tail(static_cast<uint32_t>(nz_count)); }
     return error;
   };
-  switch (dtype_len) {
+  // A decimal read at a width other than its physical type's is converted as it is stored.
+  switch (is_decimal and dtype_len != static_cast<uint32_t>(dtype_len_in) ? 0 : dtype_len) {
     case 8: return decode.template operator()<8>();
     case 4: return decode.template operator()<4>();
     default: return decode.template operator()<0>();

@@ -8213,11 +8213,15 @@ TYPED_TEST(ParquetReaderDecimalWidthTest, ReadValues)
       EXPECT_NE(std::ranges::find(encodings, parquet_encoding), encodings.end());
     }
 
-    auto const result = cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-        .decimal_width(cudf::type_to_id<TypeParam>())
-        .build());
-    CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+    for (auto const* const nz_map : {"0", "1"}) {
+      SCOPED_TRACE(std::string{"nz map "} + nz_map);
+      tmp_env_var const env{nz_map_env_var, nz_map};
+      auto const result = cudf::io::read_parquet(
+        cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+          .decimal_width(cudf::type_to_id<TypeParam>())
+          .build());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+    }
   }
 }
 

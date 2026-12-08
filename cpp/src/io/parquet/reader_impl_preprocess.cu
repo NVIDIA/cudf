@@ -316,10 +316,10 @@ void reader_impl::allocate_level_decode_space()
   // Size the level buffers and the nz map scratch in one walk over the pages, and hand them out in
   // a second. `PageInfo` is large, so each walk over the pages is a measurable cost on reads with
   // many small pages.
-  auto const page_mask     = subpass_page_mask_span();
-  size_t total_memory_size = 0;
-  size_t num_mapped        = 0;
-  size_t total_rank_map    = 0;
+  auto const page_mask       = subpass_page_mask_span();
+  size_t total_memory_size   = 0;
+  size_t num_mapped          = 0;
+  size_t total_rank_map_size = 0;
   for (size_t idx = 0; idx < num_pages; idx++) {
     auto& page = pages[idx];
     // Clear any selection left over from a previous subpass, on every page, including masked-out
@@ -354,10 +354,11 @@ void reader_impl::allocate_level_decode_space()
     total_memory_size += def_level_sizes[idx] + rep_level_sizes[idx];
 
     if (page.map_kind == nz_map_kind::DELTA_FLAT) {
-      // `compute_nz_map_sizes` charges the same size to the pass read limit. A page outside the
-      // row range gets no map; the producer sees `def == nullptr` there and reports a zero count.
+      // `compute_nz_map_sizes` includes this size in the pass read limit. A page outside the row
+      // range gets no map; `precompute_flat_nz_map` sees `def == nullptr` there and reports a zero
+      // count.
       rank_map_sizes[idx] = compute_page_rank_map_size(page, chunk, pass.skip_rows, pass.num_rows);
-      total_rank_map += rank_map_sizes[idx];
+      total_rank_map_size += rank_map_sizes[idx];
     }
     if (page.map_kind != nz_map_kind::NONE) { ++num_mapped; }
   }
@@ -371,7 +372,7 @@ void reader_impl::allocate_level_decode_space()
     subpass.nz_map_buf =
       cudf::detail::hostdevice_vector<page_nz_map>(num_mapped, _stream, _mr.as_temporary());
     subpass.flat_nz_map_data = cuda::device_buffer<std::byte>{
-      _stream, _mr.get_temporary_mr(), total_rank_map, cuda::no_init};
+      _stream, _mr.get_temporary_mr(), total_rank_map_size, cuda::no_init};
   }
 
   // Set buffer pointers and decoded count for each page using running offsets
@@ -386,7 +387,8 @@ void reader_impl::allocate_level_decode_space()
       auto& state    = *subpass.nz_map_buf.host_ptr(nz_map_slot);
       page.nz_map    = subpass.nz_map_buf.device_ptr(nz_map_slot);
       state.nz_count = page_nz_map::not_yet_produced;
-      // A required page has no map; the consumer treats a null `nz_idx` as the identity.
+      // A page with an empty map (required, or outside the row range) gets a null `nz_idx`, which
+      // the DELTA decode kernels treat as the identity.
       state.nz_idx = nullptr;
       if (page.map_kind == nz_map_kind::DELTA_FLAT and rank_map_sizes[idx] != 0) {
         state.nz_idx = reinterpret_cast<uint32_t*>(rank_map_ptr);
@@ -396,16 +398,16 @@ void reader_impl::allocate_level_decode_space()
     }
 
     if (def_level_sizes[idx] == 0) {
-      pages[idx].lvl_decode_buf[level_type::DEFINITION] = nullptr;
+      page.lvl_decode_buf[level_type::DEFINITION] = nullptr;
     } else {
-      pages[idx].lvl_decode_buf[level_type::DEFINITION] = current_ptr;
+      page.lvl_decode_buf[level_type::DEFINITION] = current_ptr;
       current_ptr += def_level_sizes[idx];
     }
 
     if (rep_level_sizes[idx] == 0) {
-      pages[idx].lvl_decode_buf[level_type::REPETITION] = nullptr;
+      page.lvl_decode_buf[level_type::REPETITION] = nullptr;
     } else {
-      pages[idx].lvl_decode_buf[level_type::REPETITION] = current_ptr;
+      page.lvl_decode_buf[level_type::REPETITION] = current_ptr;
       current_ptr += rep_level_sizes[idx];
     }
 

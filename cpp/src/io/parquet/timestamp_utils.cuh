@@ -78,10 +78,8 @@ template <typename Duration>
 template <typename Duration>
 [[nodiscard]] CUDF_HOST_DEVICE inline bool int96_fits_duration(int64_t nanos, int32_t julian_days)
 {
-  using rep        = typename Duration::rep;
   auto const ticks = int96_to_ticks<Duration>(nanos, julian_days);
-  return ticks >= cuda::std::numeric_limits<rep>::min() and
-         ticks <= cuda::std::numeric_limits<rep>::max();
+  return not cuda::saturating_overflow_cast<typename Duration::rep>(ticks).overflow;
 }
 
 /**
@@ -118,20 +116,13 @@ template <typename Duration>
 [[nodiscard]] CUDF_HOST_DEVICE inline cuda::overflow_result<int64_t> int96_to_duration(
   int64_t nanos, int32_t julian_days, cudf::io::overflow_policy policy)
 {
-  using rep        = typename Duration::rep;
-  auto const value = int96_to_duration<Duration>(nanos, julian_days);
   // WRAP does no range check
-  if (policy == cudf::io::overflow_policy::WRAP or
-      int96_fits_duration<Duration>(nanos, julian_days)) {
-    return {value, false};
+  if (policy == cudf::io::overflow_policy::WRAP) {
+    return {int96_to_duration<Duration>(nanos, julian_days), false};
   }
-  if (policy == cudf::io::overflow_policy::SATURATE) {
-    return {int96_to_ticks<Duration>(nanos, julian_days) < 0
-              ? cuda::std::numeric_limits<rep>::min()
-              : cuda::std::numeric_limits<rep>::max(),
-            false};
-  }
-  return {value, true};  // THROW
+  auto const ticks                 = int96_to_ticks<Duration>(nanos, julian_days);
+  auto const [saturated, overflow] = cuda::saturating_overflow_cast<typename Duration::rep>(ticks);
+  return {saturated, overflow and policy == cudf::io::overflow_policy::THROW};
 }
 
 /**

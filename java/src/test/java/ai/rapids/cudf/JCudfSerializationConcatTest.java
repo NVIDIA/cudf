@@ -159,21 +159,21 @@ public class JCudfSerializationConcatTest extends CudfTestBase {
     }
   }
 
-  /** STRING tables whose combined character-data bytes sit just under the limit concatenate. */
+  /** STRING tables whose combined character-data bytes reach exactly the limit concatenate. */
   @Test
   public void testConcatStringDataLengthBoundarySucceeds() {
-    // The sum of string character-data bytes just under the limit is the
-    // largest total the guard must still accept; the providers claim offsets
-    // without backing allocations, so the full combined size is reachable
-    // without the JVM ever allocating multi-gigabyte buffers.
-    long bigLen = MAX_CONCAT_OFFSETS - 1;
+    // The sum of string character-data bytes at exactly the limit is the
+    // largest total the guard must still accept (the check is strictly
+    // greater-than); the providers claim offsets without backing
+    // allocations, so the full combined size is reachable without the JVM
+    // ever allocating multi-gigabyte buffers.
+    long bigLen = MAX_CONCAT_OFFSETS;
     JCudfSerialization.SerializedTableHeader[] headers = {
         singleColumnTableHeader(1), singleColumnTableHeader(1)};
     try (FakeOffsetsProvider first = new FakeOffsetsProvider(DType.STRING, 1, bigLen / 2);
          FakeOffsetsProvider second =
              new FakeOffsetsProvider(DType.STRING, 1, bigLen - bigLen / 2)) {
       JCudfSerialization.ColumnBufferProvider[][] providersPerColumn = {{first, second}};
-      assertTrue(bigLen == MAX_CONCAT_OFFSETS - 1);
       JCudfSerialization.SerializedTableHeader result =
           JCudfSerialization.calcConcatHeader(headers, providersPerColumn);
       assertEquals(1, result.getNumColumns());
@@ -194,7 +194,7 @@ public class JCudfSerializationConcatTest extends CudfTestBase {
         singleColumnTableHeader(0), singleColumnTableHeader(1)};
     try (FakeOffsetsProvider zeroRow = new FakeOffsetsProvider(DType.LIST, 0, 0);
          FakeOffsetsProvider nearLimit =
-             new FakeOffsetsProvider(DType.LIST, 1, bigLen)) {
+             new FakeOffsetsProvider(DType.LIST, 1, bigLen, bigLen)) {
       JCudfSerialization.ColumnBufferProvider[][] providersPerColumn = {{zeroRow, nearLimit}};
       assertTrue(bigLen < MAX_CONCAT_OFFSETS);
       JCudfSerialization.SerializedTableHeader result =

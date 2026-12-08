@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import importlib
 import json
 import sys
 import traceback
@@ -165,6 +166,10 @@ def trace_calls(frame, event, arg):
 
 
 def pytest_sessionstart(session):
+    # pandas' TestApi.test_api expects internals in dir(pandas.api), but the
+    # pandas test file that imports it may be collected by a different shard.
+    # https://github.com/pandas-dev/pandas/blob/v3.0.6/pandas/tests/internals/test_api.py#L15
+    importlib.import_module("pandas.api.internals")
     # Set the profile function to trace calls
     sys.setprofile(trace_calls)
 

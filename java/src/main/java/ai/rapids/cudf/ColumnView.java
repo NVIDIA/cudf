@@ -1700,9 +1700,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param mr device memory resources for the returned column and for temporary allocations
    */
   public final ColumnVector log2(Cuda.Stream stream, MemoryResources mr) {
-    try (Scalar base = Scalar.fromInt(2)) {
-      return binaryOp(BinaryOp.LOG_BASE, base, getType(), stream, mr);
-    }
+    return logBase(2, stream, mr);
   }
 
   /**
@@ -1720,8 +1718,21 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param mr device memory resources for the returned column and for temporary allocations
    */
   public final ColumnVector log10(Cuda.Stream stream, MemoryResources mr) {
-    try (Scalar base = Scalar.fromInt(10)) {
-      return binaryOp(BinaryOp.LOG_BASE, base, getType(), stream, mr);
+    return logBase(10, stream, mr);
+  }
+
+  private ColumnVector logBase(int base, Cuda.Stream stream, MemoryResources mr) {
+    // The base scalar is written and freed on the default stream, so order it with stream.
+    try (Scalar baseScalar = Scalar.fromInt(base);
+         Cuda.Event event = new Cuda.Event()) {
+      event.record(Cuda.DEFAULT_STREAM);
+      stream.waitOn(event);
+      try {
+        return binaryOp(BinaryOp.LOG_BASE, baseScalar, getType(), stream, mr);
+      } finally {
+        event.record(stream);
+        Cuda.DEFAULT_STREAM.waitOn(event);
+      }
     }
   }
 

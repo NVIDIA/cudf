@@ -80,4 +80,22 @@ TEST_F(PartitionTest, HashPartitionMixedTypes)
   }
 }
 
+TEST_F(PartitionTest, HashPartitionIndices)
+{
+  fixed_width_column_wrapper<int32_t> ints({1, 2, 3, 4, 5, 6, 7, 8});
+  strings_column_wrapper strings({"a", "bb", "ccc", "d", "ee", "fff", "gg", "h"});
+  auto const keys = cudf::table_view({ints, strings});
+
+  for (auto const num_partitions : {8, 70000}) {
+    for (auto const order : {cudf::partition_order::STABLE, cudf::partition_order::UNSTABLE}) {
+      auto [gather_map, offsets] = cudf::hash_partition_indices(keys,
+                                                                num_partitions,
+                                                                order,
+                                                                cudf::hash_id::HASH_MURMUR3,
+                                                                cudf::DEFAULT_HASH_SEED,
+                                                                cudf::test::get_default_stream());
+    }
+  }
+}
+
 CUDF_TEST_PROGRAM_MAIN()

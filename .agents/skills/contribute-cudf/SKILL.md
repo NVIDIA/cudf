@@ -62,6 +62,7 @@ Read `git diff $BASE` hunk by hunk, leaving code it only moves as it was.
 - Run `/review-cudf` on the diff and fix the findings you can confirm. Leave its `.agents/reviews/` output out of the commit.
 - Commit, then run `pre-commit run --from-ref $BASE --to-ref HEAD`, which checks committed files only, and commit its fixes.
 - Build and run the tests that exercise the changed functions, not only the suite you edited (see the `build-test-cudf` skill). For a widely included header, cover its nearest users and leave the rest to CI.
+- When the diff changes device code, run the tests (C++ and/or Python) that exercise it again under `compute-sanitizer` with `memcheck`, `racecheck`, and `synccheck` with variables and flags from `ci/run_compute_sanitizer_test.sh`. Look for and only report new hazards introduced by the current changes vs the base commit. Some tests skip themselves under a sanitizer run (`LIBCUDF_RACECHECK_ENABLED`), and the script excludes some kernels by name (such as `_no_racecheck`): tell the user about any changed code left unchecked.
 
 ## 6. Write the PR
 

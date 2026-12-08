@@ -347,6 +347,22 @@ __device__ void copy_buffer(uint8_t* __restrict__ dst,
 }
 
 /**
+ * @brief Copies one destination buffer with `copy_buffer`, dispatching on the width of its offsets.
+ */
+template <int block_size>
+__device__ void copy_one_buffer(uint8_t* dst, uint8_t const* src, dst_buf_info& info)
+{
+  if (!info.is_offsets) {
+    copy_buffer<block_size, false>(dst, src, threadIdx.x, info, blockDim.x);
+  } else if (info.element_size == 4) {
+    copy_buffer<block_size, true, int32_t>(dst, src, threadIdx.x, info, blockDim.x);
+  } else {
+    // wide offsets (for long strings)
+    copy_buffer<block_size, true, int64_t>(dst, src, threadIdx.x, info, blockDim.x);
+  }
+}
+
+/**
  * @brief Kernel which copies data from multiple source buffers to multiple
  * destination buffers.
  *
@@ -374,19 +390,7 @@ CUDF_KERNEL void copy_partitions(IndexToDstBuf index_to_buffer,
   // copy, shifting offsets and validity bits as needed
   auto& dst            = buf_info[buf_index];
   auto* const dst_data = index_to_buffer(buf_index) + (dst.dst_offset - dst_offset_base);
-  if (dst.is_offsets) {
-    if (dst.element_size == 4) {
-      copy_buffer<block_size, true, int32_t>(
-        dst_data, src_bufs[src_buf_index], threadIdx.x, dst, blockDim.x);
-    }
-    // wide offsets (for long strings)
-    else {
-      copy_buffer<block_size, true, int64_t>(
-        dst_data, src_bufs[src_buf_index], threadIdx.x, dst, blockDim.x);
-    }
-  } else {
-    copy_buffer<block_size, false>(dst_data, src_bufs[src_buf_index], threadIdx.x, dst, blockDim.x);
-  }
+  copy_one_buffer<block_size>(dst_data, src_bufs[src_buf_index], dst);
 }
 
 namespace fused_for_impl {
@@ -543,29 +547,22 @@ template <typename T>
 __device__ std::uint8_t bit_width(T minimum, T maximum)
 {
   using unsigned_type = cuda::std::make_unsigned_t<T>;
-  auto const range    = static_cast<unsigned_type>(static_cast<unsigned_type>(maximum) -
-                                                static_cast<unsigned_type>(minimum));
-  if (range == 0) { return constant_bit_width; }
-  if constexpr (sizeof(T) <= sizeof(unsigned int)) {
-    return static_cast<std::uint8_t>(cuda::std::numeric_limits<unsigned int>::digits -
-                                     __clz(static_cast<unsigned int>(range)));
-  } else {
-    return static_cast<std::uint8_t>(cuda::std::numeric_limits<unsigned long long>::digits -
-                                     __clzll(static_cast<unsigned long long>(range)));
-  }
+  return static_cast<std::uint8_t>(cuda::std::bit_width(static_cast<unsigned_type>(
+    static_cast<unsigned_type>(maximum) - static_cast<unsigned_type>(minimum))));
 }
 
 /**
- * @brief Computes the minimum and maximum value in one shared-memory tile.
+ * @brief Computes the minimum and maximum of `value_at(i)` for `i` in `[first, count)` across the
+ * block. Only thread 0 receives them.
  */
-template <typename T, int block_size>
-__device__ cuda::std::pair<T, T> tile_bounds(T const* values, std::size_t count)
+template <typename T, int block_size, typename ValueAt>
+__device__ cuda::std::pair<T, T> tile_bounds(std::size_t first, std::size_t count, ValueAt value_at)
 {
   T thread_min = cuda::std::numeric_limits<T>::max();
   T thread_max = cuda::std::numeric_limits<T>::lowest();
-  for (std::size_t i = threadIdx.x; i < count; i += blockDim.x) {
-    thread_min = cuda::std::min(thread_min, values[i]);
-    thread_max = cuda::std::max(thread_max, values[i]);
+  for (std::size_t i = first + threadIdx.x; i < count; i += blockDim.x) {
+    thread_min = cuda::std::min(thread_min, value_at(i));
+    thread_max = cuda::std::max(thread_max, value_at(i));
   }
 
   using block_reduce = cub::BlockReduce<T, block_size>;
@@ -700,22 +697,13 @@ __device__ bool encode_linear_tile(std::uint8_t* wire_buffer,
   auto const count    = destination.num_elements;
   if (count < 2) { return false; }
 
-  unsigned_type thread_min = cuda::std::numeric_limits<unsigned_type>::max();
-  unsigned_type thread_max = 0;
-  for (std::size_t i = threadIdx.x + 1; i < count; i += blockDim.x) {
-    auto const step = static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) -
-                                                 static_cast<unsigned_type>(values[i - 1]));
-    thread_min      = cuda::std::min(thread_min, step);
-    thread_max      = cuda::std::max(thread_max, step);
-  }
-  using block_reduce = cub::BlockReduce<unsigned_type, block_size>;
-  __shared__ typename block_reduce::TempStorage min_storage;
-  __shared__ typename block_reduce::TempStorage max_storage;
+  auto const [minimum, maximum] =
+    tile_bounds<unsigned_type, block_size>(1, count, [values](std::size_t i) {
+      return static_cast<unsigned_type>(static_cast<unsigned_type>(values[i]) -
+                                        static_cast<unsigned_type>(values[i - 1]));
+    });
   __shared__ bool is_linear;
   __shared__ unsigned_type step;
-  auto const minimum = block_reduce(min_storage).Reduce(thread_min, cuda::minimum{});
-  __syncthreads();
-  auto const maximum = block_reduce(max_storage).Reduce(thread_max, cuda::maximum{});
   if (threadIdx.x == 0) {
     is_linear = minimum == maximum;
     step      = minimum;
@@ -771,8 +759,9 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
     return;
   }
 
-  using unsigned_type           = cuda::std::make_unsigned_t<T>;
-  auto const [minimum, maximum] = tile_bounds<T, block_size>(values, count);
+  using unsigned_type = cuda::std::make_unsigned_t<T>;
+  auto const [minimum, maximum] =
+    tile_bounds<T, block_size>(0, count, [values](std::size_t i) { return values[i]; });
   __shared__ unsigned_type tile_reference;
   __shared__ std::uint8_t tile_bits;
   if (threadIdx.x == 0) {
@@ -874,20 +863,7 @@ __device__ void copy_raw_tile(std::uint8_t* wire_buffer,
 
   zero_segment_padding(wire_buffer + wire_offset, bytes);
   auto copy = *destination;
-  if (copy.is_offsets) {
-    if (copy.element_size == sizeof(std::int32_t)) {
-      copy_buffer<block_size, true, std::int32_t>(
-        wire_buffer + wire_offset, source, threadIdx.x, copy, blockDim.x);
-    } else if (copy.element_size == sizeof(std::int64_t)) {
-      copy_buffer<block_size, true, std::int64_t>(
-        wire_buffer + wire_offset, source, threadIdx.x, copy, blockDim.x);
-    } else {
-      CUDF_UNREACHABLE("Unsupported offset width in fused FOR raw copy");
-    }
-  } else {
-    copy_buffer<block_size, false>(
-      wire_buffer + wire_offset, source, threadIdx.x, copy, blockDim.x);
-  }
+  copy_one_buffer<block_size>(wire_buffer + wire_offset, source, copy);
   __syncthreads();
   if (threadIdx.x == 0) { destination->valid_count = copy.valid_count; }
 }
@@ -931,13 +907,13 @@ __device__ int lanes_of_tile(dst_buf_info const& tile,
   __shared__ std::int64_t first_row;
   __shared__ std::int64_t tile_rows;
   __shared__ std::int64_t row_width;
+  auto const offsets_iterator = cudf::detail::input_offsetalator(
+    offsets,
+    data_type{offsets_buffer.element_size == sizeof(std::int32_t) ? type_id::INT32
+                                                                  : type_id::INT64});
   // The offset where row `row` of the partition starts, counted from the partition's first byte.
-  auto const row_start = [&offsets_buffer, offsets](std::int64_t row) -> std::int64_t {
-    auto const index = offsets_buffer.src_element_index + row;
-    auto const value = offsets_buffer.element_size == sizeof(std::int32_t)
-                         ? std::int64_t{reinterpret_cast<std::int32_t const*>(offsets)[index]}
-                         : reinterpret_cast<std::int64_t const*>(offsets)[index];
-    return value - offsets_buffer.value_shift;
+  auto const row_start = [&](std::int64_t row) {
+    return offsets_iterator[offsets_buffer.src_element_index + row] - offsets_buffer.value_shift;
   };
 
   if (threadIdx.x == 0) {

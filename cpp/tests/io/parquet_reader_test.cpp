@@ -8830,9 +8830,8 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicyLargeColumn)
   constexpr int num_rows           = 64;
   constexpr int overflow_row       = 32;
   constexpr int64_t overflowing_ms = std::numeric_limits<int64_t>::max() / 1000 + 1;
-  auto const values =
-    cuda::make_transform_iterator(cuda::counting_iterator<int64_t>{0},
-                                  [](int64_t i) { return i == overflow_row ? overflowing_ms : i; });
+  auto const values                = cudf::detail::make_counting_transform_iterator(
+    0, [](int i) { return i == overflow_row ? overflowing_ms : int64_t{i}; });
 
   auto const col =
     cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>(values, values + num_rows);

@@ -33,6 +33,7 @@ struct regex_program {
    * @brief Create a program from a pattern
    *
    * @throw cudf::logic_error If pattern is invalid or contains unsupported features
+   * @throw cudf::logic_error If pattern compiles to more than 32,767 instructions
    *
    * @param pattern Regex pattern
    * @param flags Regex flags for interpreting special characters in the pattern

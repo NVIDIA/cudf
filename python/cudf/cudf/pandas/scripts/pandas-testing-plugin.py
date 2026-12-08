@@ -14,6 +14,11 @@ from statistics import median
 
 import pytest
 
+from cudf.pandas.fast_slow_proxy import (
+    _fast_function_call,
+    _slow_function_call,
+)
+
 _FILE_OWNERS = pytest.StashKey[dict[Path, int]]()
 _HEAVY_FILE_COUNT = 6
 # Importing the registrar registers decimal and decimal2. The consumer reads
@@ -243,16 +248,11 @@ def pytest_sessionstart(session):
     ):
         return
 
-    from cudf.pandas.fast_slow_proxy import (
-        _fast_function_call,
-        _slow_function_call,
-    )
-
-    monitoring = sys.monitoring
-    event = monitoring.events.PY_START
+    event = sys.monitoring.events.PY_START
     # Use the unreserved IDs so debuggers, coverage, and profilers can coexist.
     tool_id = next(
-        (slot for slot in (3, 4) if monitoring.get_tool(slot) is None), None
+        (slot for slot in (3, 4) if sys.monitoring.get_tool(slot) is None),
+        None,
     )
     if tool_id is None:
         raise pytest.UsageError(
@@ -271,16 +271,16 @@ def pytest_sessionstart(session):
 
     def stop_counting():
         for code in codes:
-            monitoring.set_local_events(tool_id, code, 0)
-        monitoring.register_callback(tool_id, event, None)
-        monitoring.free_tool_id(tool_id)
+            sys.monitoring.set_local_events(tool_id, code, 0)
+        sys.monitoring.register_callback(tool_id, event, None)
+        sys.monitoring.free_tool_id(tool_id)
 
-    monitoring.use_tool_id(tool_id, "pandas dispatch counts")
+    sys.monitoring.use_tool_id(tool_id, "pandas dispatch counts")
     config.add_cleanup(stop_counting)
     # Local events avoid tracing unrelated calls and survive sys.setprofile resets.
-    monitoring.register_callback(tool_id, event, count_dispatch)
+    sys.monitoring.register_callback(tool_id, event, count_dispatch)
     for code in codes:
-        monitoring.set_local_events(tool_id, code, event)
+        sys.monitoring.set_local_events(tool_id, code, event)
 
 
 @pytest.hookimpl(trylast=True)

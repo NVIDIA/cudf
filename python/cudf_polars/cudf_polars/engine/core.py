@@ -43,7 +43,7 @@ from cudf_polars.streaming.actor_graph.collectives import (
 )
 from cudf_polars.streaming.actor_graph.collectives.common import reserve_op_id
 from cudf_polars.streaming.actor_graph.core import generate_network
-from cudf_polars.streaming.actor_graph.utils import empty_table_chunk
+from cudf_polars.streaming.actor_graph.utils import chunk_to_frame, empty_table_chunk
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph_with_node_map
 from cudf_polars.streaming.statistics import collect_statistics
@@ -733,25 +733,12 @@ def execute_ir_on_rank(
         for msg in messages
     ]
     if chunks:
-        dfs = [
-            DataFrame.from_table(
-                chunk.table_view(),
-                list(ir.schema.keys()),
-                list(ir.schema.values()),
-                chunk.stream,
-            )
-            for chunk in chunks
-        ]
+        dfs = [chunk_to_frame(chunk, ir) for chunk in chunks]
         df = _concat(*dfs, context=ir_context)
     else:
         stream = ir_context.get_cuda_stream()
         chunk = empty_table_chunk(ir, ctx, stream)
-        df = DataFrame.from_table(
-            chunk.table_view(),
-            list(ir.schema.keys()),
-            list(ir.schema.values()),
-            stream,
-        )
+        df = chunk_to_frame(chunk, ir)
     return df, metadata_collector
 
 

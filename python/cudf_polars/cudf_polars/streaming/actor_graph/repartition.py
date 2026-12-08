@@ -175,7 +175,6 @@ def _(
     collective_id = rec.state["collective_id_map"][ir][0]
     ir_context = ir_context_for_node(rec, ir)
 
-    # Add python node
     nodes[ir] = [
         concatenate_actor(
             rec.state["context"],

@@ -297,16 +297,12 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
     referenced_columns_collector{_expr_conv.get_converted_expr(), _output_buffers.size()}.columns();
 
   auto const elig = compute_dict_transcode_eligibility(pass, _input_columns, _output_buffers);
-  std::transform(elig.begin(),
-                 elig.end(),
-                 _input_columns.begin(),
-                 _dict_transcode_eligible.begin(),
-                 [&](column_eligibility const& e, input_column_info const& input) {
-                   auto const top_level_index = static_cast<size_t>(input.nesting[0]);
-                   return e.is_eligible() and
-                          _output_dict_column_indices.contains(top_level_index) and
-                          not filter_columns[top_level_index];
-                 });
+  for (std::size_t i = 0; i < elig.size(); ++i) {
+    auto const top_level_index  = static_cast<std::size_t>(_input_columns[i].nesting[0]);
+    _dict_transcode_eligible[i] = elig[i].is_eligible() and
+                                  _output_dict_column_indices.contains(top_level_index) and
+                                  not filter_columns[top_level_index];
+  }
 
   auto const num_eligible =
     std::count(_dict_transcode_eligible.begin(), _dict_transcode_eligible.end(), true);

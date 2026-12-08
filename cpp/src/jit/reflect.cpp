@@ -342,7 +342,8 @@ std::string reflect_udf_signature(bool is_null_aware,
                                   bool has_user_data,
                                   std::span<transform_input_spec const> inputs,
                                   std::span<transform_output_spec const> outputs,
-                                  bool use_physical_types)
+                                  bool use_physical_types,
+                                  std::size_t num_row_indices)
 {
   std::vector<std::string> in_types;
 
@@ -362,7 +363,7 @@ std::string reflect_udf_signature(bool is_null_aware,
   std::vector<std::string> params;
   if (has_user_data) {
     params.emplace_back("void*");
-    params.emplace_back("cudf::size_type");
+    params.insert(params.end(), num_row_indices, "cudf::size_type");
   }
   params.insert(params.end(), out_types.begin(), out_types.end());
   params.insert(params.end(), in_types.begin(), in_types.end());

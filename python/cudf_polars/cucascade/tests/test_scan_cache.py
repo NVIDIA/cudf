@@ -9,8 +9,9 @@ LAYOUT = {
     "table": "s3://bucket/t",
     "columns": ["a", "b"],
     "column_of_chunk": [0, 1],
-    "offsets": [0, 4000],
-    "sizes": [4000, 4000],
+    # Column chunks smaller than the advise threshold (256 KiB) are not registered.
+    "offsets": [0, 1 << 20],
+    "sizes": [1 << 20, 1 << 20],
 }
 
 
@@ -52,8 +53,8 @@ def test_register_layout_stats(scan_cache):
     scan_cache.register_layout("s3://bucket/t/f1.parquet", **LAYOUT)
     stats = {(s.table, s.column): s for s in scan_cache.column_stats()}
     assert all(isinstance(s, ColumnStats) for s in stats.values())
-    assert stats["s3://bucket/t", "a"].registered == 4000
-    assert stats["s3://bucket/t", "b"].registered == 4000
+    assert stats["s3://bucket/t", "a"].registered == 1 << 20
+    assert stats["s3://bucket/t", "b"].registered == 1 << 20
     assert stats["s3://bucket/t", "a"].requested == 0
 
 
@@ -63,8 +64,8 @@ def test_register_layout_idempotent(scan_cache):
     scan_cache.register_layout("s3://bucket/u/f1.parquet", **layout)
     scan_cache.register_layout("s3://bucket/u/f2.parquet", **layout)
     stats = {(s.table, s.column): s for s in scan_cache.column_stats()}
-    # Two files, 4000 bytes of column a in each.
-    assert stats["s3://bucket/u", "a"].registered == 8000
+    # Two files, 1 MiB of column a in each.
+    assert stats["s3://bucket/u", "a"].registered == 2 << 20
 
 
 @pytest.mark.parametrize(

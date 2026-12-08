@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from libc.stdint cimport uint8_t
 from libc.stddef cimport size_t
@@ -9,7 +9,7 @@ from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type
 from pylibcudf.libcudf.utilities.span cimport device_span
-from rmm.librmm.device_buffer cimport device_buffer
+from pylibcudf.libcudf.utilities.device_buffer cimport device_buffer
 from cuda.bindings.cyruntime cimport cudaStream_t
 from rmm.librmm.memory_resource cimport device_async_resource_ref
 
@@ -17,7 +17,7 @@ from rmm.librmm.memory_resource cimport device_async_resource_ref
 cdef extern from "cudf/contiguous_split.hpp" namespace "cudf" nogil:
     cdef cppclass packed_columns:
         unique_ptr[vector[uint8_t]] metadata
-        unique_ptr[device_buffer] gpu_data
+        unique_ptr[device_buffer[uint8_t]] gpu_data
 
     cdef cppclass chunked_pack:
         bool has_next()
@@ -36,13 +36,13 @@ cdef extern from "cudf/contiguous_split.hpp" namespace "cudf" nogil:
             device_async_resource_ref temp_mr,
         ) except +libcudf_exception_handler
 
-    cdef struct contiguous_split_result:
+    cdef struct packed_table:
         table_view table
-        vector[device_buffer] all_data
+        packed_columns data
 
-    cdef vector[contiguous_split_result] contiguous_split (
-        table_view input_table,
-        vector[size_type] splits,
+    cdef vector[packed_table] contiguous_split (
+        const table_view& input_table,
+        const vector[size_type]& splits,
         cudaStream_t stream,
         device_async_resource_ref mr
     ) except +libcudf_exception_handler

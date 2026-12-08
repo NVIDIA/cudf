@@ -5,6 +5,7 @@
 
 #include <cudf/column/column.hpp>
 #include <cudf/contiguous_split.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/io/csv.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/table/equality.hpp>
@@ -15,15 +16,14 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 
 #include <cuda/buffer>
+#include <cuda/std/execution>
 
 #include <cstddef>
 #include <cstdint>
-#include <cstring>
 #include <format>
 #include <iostream>
 #include <limits>
@@ -129,20 +129,22 @@ void host_pack_copy_unpack(cudf::table_view input)
   auto stream = cudf::get_default_stream();
   rmm::mr::pinned_host_memory_resource phmr;
 
-  cudf::packed_columns packed = cudf::pack(input, stream, phmr);
-  // pack's device->pinned copy is stream-ordered, so the CPU must wait for the stream
-  // before reading the packed buffer via std::memcpy below.
-  stream.sync();
-
+  auto const packed    = cudf::pack(input, stream, phmr);
   auto copied_metadata = std::make_unique<std::vector<uint8_t>>(*packed.metadata);
-  std::vector<uint8_t> copied_data(packed.gpu_data->size());
-  std::memcpy(copied_data.data(), packed.gpu_data->data(), packed.gpu_data->size());
+  cuda::buffer<uint8_t, cuda::mr::host_accessible, cuda::mr::device_accessible> copied_buffer(
+    stream,
+    phmr,
+    packed.gpu_data->size(),
+    cuda::no_init,
+    cuda::std::execution::prop{cuda::allocation_alignment, packed.gpu_data->alignment()});
+  if (!copied_buffer.empty()) {
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+      copied_buffer.data(), packed.gpu_data->data(), copied_buffer.size(), stream));
+  }
 
-  auto copied_buffer =
-    std::make_unique<rmm::device_buffer>(copied_data.data(), copied_data.size(), stream, phmr);
-  // Ensure the async H2H copy out of `copied_data` completes before it goes out of scope.
-  stream.sync();
-  cudf::packed_columns copied_packed(std::move(copied_metadata), std::move(copied_buffer));
+  cudf::packed_columns copied_packed(
+    std::move(copied_metadata),
+    std::make_unique<cuda::device_buffer<uint8_t>>(std::move(copied_buffer)));
 
   auto const unpacked = cudf::unpack(copied_packed);
   print_table("Host Copied Unpacked Table", unpacked);

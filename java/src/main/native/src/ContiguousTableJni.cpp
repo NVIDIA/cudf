@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -85,17 +85,17 @@ jobject contig_split_group_by_result_from(JNIEnv* env,
 
 jobject contiguous_table_from(JNIEnv* env, cudf::packed_columns& split, long row_count)
 {
-  jlong metadata_address   = reinterpret_cast<jlong>(split.metadata.get());
-  jlong data_address       = reinterpret_cast<jlong>(split.gpu_data->data());
-  jlong data_size          = static_cast<jlong>(split.gpu_data->size());
-  jlong rmm_buffer_address = reinterpret_cast<jlong>(split.gpu_data.get());
+  jlong metadata_address = reinterpret_cast<jlong>(split.metadata.get());
+  jlong data_address     = reinterpret_cast<jlong>(split.gpu_data->data());
+  jlong data_size        = static_cast<jlong>(split.gpu_data->size());
+  jlong buffer_handle    = reinterpret_cast<jlong>(split.gpu_data.get());
 
   jobject contig_table_obj = env->CallStaticObjectMethod(Contiguous_table_jclass,
                                                          From_packed_table_method,
                                                          metadata_address,
                                                          data_address,
                                                          data_size,
-                                                         rmm_buffer_address,
+                                                         buffer_handle,
                                                          row_count);
 
   if (contig_table_obj != nullptr) {
@@ -116,6 +116,18 @@ native_jobjectArray<jobject> contiguous_table_array(JNIEnv* env, jsize length)
 }  // namespace cudf
 
 extern "C" {
+
+JNIEXPORT void JNICALL Java_ai_rapids_cudf_DeviceMemoryBuffer_freePackedBuffer(JNIEnv* env,
+                                                                               jclass,
+                                                                               jlong handle)
+{
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::jni::safe_delete<cuda::device_buffer<uint8_t>>(handle);
+  }
+  JNI_CATCH(env, );
+}
 
 JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_ContiguousTable_createPackedMetadata(
   JNIEnv* env, jclass, jlong j_table, jlong j_buffer_addr, jlong j_buffer_length)

@@ -9,7 +9,6 @@ from libcpp.vector cimport vector
 from pylibcudf.libcudf.contiguous_split cimport packed_columns, chunked_pack
 from pylibcudf.libcudf.types cimport bitmask_type
 from pylibcudf.libcudf.utilities.span cimport device_span
-from rmm.pylibrmm.device_buffer cimport DeviceBuffer
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 

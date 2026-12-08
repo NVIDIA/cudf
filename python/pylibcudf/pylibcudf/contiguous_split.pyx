@@ -29,11 +29,10 @@ from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.utilities.span cimport device_span
 
-from rmm.pylibrmm.device_buffer cimport DeviceBuffer
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 
-from .gpumemoryview cimport gpumemoryview
+from .gpumemoryview cimport _from_cuda_byte_buffer, gpumemoryview
 from .table cimport Table
 from .span import Span, is_span
 from .utils cimport _get_stream, _get_memory_resource
@@ -131,7 +130,7 @@ cdef class PackedColumns:
         -------
         memoryview (of a HostBuffer)
             The serialized metadata as contiguous host memory.
-        gpumemoryview (of a rmm.DeviceBuffer)
+        gpumemoryview
             The serialized gpu data as contiguous device memory.
         """
         if not (dereference(self.c_obj).metadata and dereference(self.c_obj).gpu_data):
@@ -141,12 +140,10 @@ cdef class PackedColumns:
             memoryview(
                 HostBuffer.from_unique_ptr(move(dereference(self.c_obj).metadata))
             ),
-            gpumemoryview(
-                DeviceBuffer.c_from_unique_ptr(
-                    move(dereference(self.c_obj).gpu_data),
-                    self.stream,
-                    self.mr
-                )
+            _from_cuda_byte_buffer(
+                move(dereference(self.c_obj).gpu_data),
+                self.stream,
+                self.mr,
             )
         )
 

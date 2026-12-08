@@ -21,6 +21,7 @@
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda/stream>
@@ -241,8 +242,7 @@ struct PackUnpackTest : public cudf::test::BaseFixture {
     EXPECT_EQ(cudf::packed_size(t), packed.gpu_data->size());
 
     // verify pack_metadata itself works
-    auto metadata = cudf::pack_metadata(
-      unpacked, reinterpret_cast<uint8_t const*>(packed.gpu_data->data()), packed.gpu_data->size());
+    auto metadata = cudf::pack_metadata(unpacked, packed.gpu_data->data(), packed.gpu_data->size());
     EXPECT_EQ(metadata.size(), packed.metadata->size());
     EXPECT_EQ(
       std::equal(metadata.data(), metadata.data() + metadata.size(), packed.metadata->data()),
@@ -567,9 +567,10 @@ TEST_F(ExperimentalPackUnpackTest, ExistingPackedColumnsRequireMatchingLayout)
   constexpr cudf::size_type num_rows = 64;
   constexpr std::size_t column_bytes = num_rows * sizeof(int32_t);
   auto const stream                  = cudf::get_default_stream();
-  auto data = std::make_unique<rmm::device_buffer>(2 * column_bytes, stream);
+  auto data                          = std::make_unique<cuda::device_buffer<uint8_t>>(
+    stream, cudf::get_current_device_resource_ref(), 2 * column_bytes, cuda::no_init);
   CUDF_CUDA_TRY(cudaMemsetAsync(data->data(), 0, data->size(), stream.get()));
-  auto const* const base = static_cast<uint8_t const*>(data->data());
+  auto const* const base = data->data();
   auto const type        = cudf::data_type{cudf::type_id::INT32};
   auto const input =
     cudf::table_view{{cudf::column_view{type, num_rows, base + column_bytes, nullptr, 0},
@@ -583,10 +584,11 @@ TEST_F(ExperimentalPackUnpackTest, ExistingPackedColumnsRequireMatchingLayout)
   // A quarter of the allocation ends before the second of the two padded string buffers, which
   // planning would read.
   cudf::test::strings_column_wrapper strings({"metadata", "past", "the", "allocation"});
-  auto const full = cudf::pack(cudf::table_view{{strings}});
+  auto full = cudf::pack(cudf::table_view{{strings}});
   cudf::packed_columns const truncated{
-    std::make_unique<std::vector<uint8_t>>(*full.metadata),
-    std::make_unique<rmm::device_buffer>(full.gpu_data->data(), full.gpu_data->size() / 4, stream)};
+    std::move(full.metadata),
+    std::make_unique<cuda::device_buffer<uint8_t>>(
+      stream, cudf::get_current_device_resource_ref(), full.gpu_data->size() / 4, cuda::no_init)};
   EXPECT_THROW(cx::make_pack_plan_builder(truncated, make_options(cx::pack_compression::cascaded)),
                std::invalid_argument);
 }
@@ -1676,8 +1678,7 @@ TEST_F(PackUnpackTest, UnpackMetadataSpan)
 {
   auto const unpack_and_test = [](cudf::table_view const& input,
                                   cudf::packed_columns const packed) {
-    auto unpacked =
-      cudf::unpack(*packed.metadata, reinterpret_cast<uint8_t const*>(packed.gpu_data->data()));
+    auto unpacked = cudf::unpack(*packed.metadata, packed.gpu_data->data());
     CUDF_TEST_EXPECT_TABLES_EQUAL(input, unpacked);
   };
 
@@ -1699,9 +1700,7 @@ TEST_F(PackUnpackTest, UnpackMetadataSpanRejectsTruncatedBuffer)
   auto packed = cudf::pack(cudf::table_view({column}));
   auto truncated_column =
     std::span<uint8_t const>{packed.metadata->data(), packed.metadata->size() - 1};
-  EXPECT_THROW(
-    cudf::unpack(truncated_column, reinterpret_cast<uint8_t const*>(packed.gpu_data->data())),
-    cudf::logic_error);
+  EXPECT_THROW(cudf::unpack(truncated_column, packed.gpu_data->data()), cudf::logic_error);
 }
 
 TEST_F(PackUnpackTest, SlicedEmpty)
@@ -1834,9 +1833,7 @@ TEST_F(PackUnpackTest, MetadataRejectsInvalidColumnCount)
     std::memcpy(corrupted.data() + num_columns_offset, &num_columns, sizeof(num_columns));
 
     EXPECT_THROW(cudf::packed_metadata_view{corrupted}, cudf::logic_error);
-    EXPECT_THROW(
-      cudf::unpack(corrupted.data(), reinterpret_cast<uint8_t const*>(packed.gpu_data->data())),
-      cudf::logic_error);
+    EXPECT_THROW(cudf::unpack(corrupted.data(), packed.gpu_data->data()), cudf::logic_error);
   }
 }
 
@@ -1853,9 +1850,7 @@ TEST_F(PackUnpackTest, MetadataRejectsNegativeRowCount)
   std::memcpy(corrupted.data() + num_rows_offset, &negative, sizeof(negative));
 
   EXPECT_THROW(cudf::packed_metadata_view{corrupted}, cudf::logic_error);
-  EXPECT_THROW(
-    cudf::unpack(corrupted.data(), reinterpret_cast<uint8_t const*>(packed.gpu_data->data())),
-    cudf::logic_error);
+  EXPECT_THROW(cudf::unpack(corrupted.data(), packed.gpu_data->data()), cudf::logic_error);
 }
 
 TEST_F(PackUnpackTest, MetadataRejectsRowCountInconsistentWithColumns)
@@ -1869,9 +1864,7 @@ TEST_F(PackUnpackTest, MetadataRejectsRowCountInconsistentWithColumns)
   std::memcpy(corrupted.data() + num_rows_offset, &wrong, sizeof(wrong));
 
   EXPECT_THROW(cudf::packed_metadata_view{corrupted}, cudf::logic_error);
-  EXPECT_THROW(
-    cudf::unpack(corrupted.data(), reinterpret_cast<uint8_t const*>(packed.gpu_data->data())),
-    cudf::logic_error);
+  EXPECT_THROW(cudf::unpack(corrupted.data(), packed.gpu_data->data()), cudf::logic_error);
 }
 
 TEST_F(PackUnpackTest, MetadataRejectsRowCountInconsistentAcrossColumns)
@@ -1890,9 +1883,7 @@ TEST_F(PackUnpackTest, MetadataRejectsRowCountInconsistentAcrossColumns)
   std::memcpy(corrupted.data() + col1_size_offset, &wrong, sizeof(wrong));
 
   EXPECT_THROW(cudf::packed_metadata_view{corrupted}, cudf::logic_error);
-  EXPECT_THROW(
-    cudf::unpack(corrupted.data(), reinterpret_cast<uint8_t const*>(packed.gpu_data->data())),
-    cudf::logic_error);
+  EXPECT_THROW(cudf::unpack(corrupted.data(), packed.gpu_data->data()), cudf::logic_error);
 }
 
 TEST_F(PackUnpackTest, MetadataRejectsUnsupportedVersion)
@@ -1906,9 +1897,7 @@ TEST_F(PackUnpackTest, MetadataRejectsUnsupportedVersion)
   std::memcpy(corrupted.data(), &unknown_version, sizeof(unknown_version));
 
   EXPECT_THROW(cudf::packed_metadata_view{corrupted}, cudf::logic_error);
-  EXPECT_THROW(
-    cudf::unpack(corrupted.data(), reinterpret_cast<uint8_t const*>(packed.gpu_data->data())),
-    cudf::logic_error);
+  EXPECT_THROW(cudf::unpack(corrupted.data(), packed.gpu_data->data()), cudf::logic_error);
 }
 
 TEST_F(PackUnpackTest, MetadataRejectsNegativeChildCount)
@@ -1925,9 +1914,7 @@ TEST_F(PackUnpackTest, MetadataRejectsNegativeChildCount)
   std::memcpy(corrupted.data() + num_children_offset, &negative, sizeof(negative));
 
   EXPECT_THROW(cudf::packed_metadata_view{corrupted}, cudf::logic_error);
-  EXPECT_THROW(
-    cudf::unpack(corrupted.data(), reinterpret_cast<uint8_t const*>(packed.gpu_data->data())),
-    cudf::logic_error);
+  EXPECT_THROW(cudf::unpack(corrupted.data(), packed.gpu_data->data()), cudf::logic_error);
 }
 
 TEST_F(PackUnpackTest, MetadataViewColumnIndexOutOfRange)

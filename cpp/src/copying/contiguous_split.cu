@@ -74,7 +74,7 @@ namespace {
 
 // Align all column size allocations to this boundary so that all output column buffers
 // start at that alignment.
-static constexpr std::size_t split_align = 64;
+static constexpr std::size_t split_align = cudf::detail::packed_buffer_alignment;
 
 // The size that contiguous split uses internally as the GPU unit of work.
 // The number of `desired_batch_size` batches equals the number of CUDA blocks
@@ -1384,7 +1384,7 @@ std::unique_ptr<packed_src_and_dst_pointers> setup_src_and_dst_pointers(
   cudf::table_view const& input,
   std::size_t num_partitions,
   cudf::size_type num_src_bufs,
-  std::vector<rmm::device_buffer>& out_buffers,
+  std::vector<std::unique_ptr<cuda::device_buffer<uint8_t>>> const& out_buffers,
   cuda::stream_ref stream,
   rmm::device_async_resource_ref temp_mr)
 {
@@ -1392,8 +1392,8 @@ std::unique_ptr<packed_src_and_dst_pointers> setup_src_and_dst_pointers(
     input, num_partitions, num_src_bufs, stream, temp_mr);
 
   std::transform(
-    out_buffers.begin(), out_buffers.end(), src_and_dst_pointers->h_dst_bufs, [](auto& buf) {
-      return static_cast<uint8_t*>(buf.data());
+    out_buffers.begin(), out_buffers.end(), src_and_dst_pointers->h_dst_bufs, [](auto const& buf) {
+      return buf->data();
     });
 
   // copy the struct to device memory to access from the kernel
@@ -2331,8 +2331,14 @@ struct contiguous_split_state {
       std::transform(h_buf_sizes,
                      h_buf_sizes + num_partitions,
                      std::back_inserter(out_buffers),
-                     [stream = stream, mr = mr.value_or(cudf::get_current_device_resource_ref())](
-                       std::size_t bytes) { return rmm::device_buffer{bytes, stream, mr}; });
+                     [stream = stream, mr = *mr](std::size_t bytes) {
+                       return std::make_unique<cuda::device_buffer<uint8_t>>(
+                         stream,
+                         mr,
+                         bytes,
+                         cuda::no_init,
+                         cuda::std::execution::prop{cuda::allocation_alignment, split_align});
+                     });
     }
 
     src_and_dst_pointers = std::move(setup_src_and_dst_pointers(
@@ -2356,10 +2362,11 @@ struct contiguous_split_state {
         [stream = stream,
          mr     = mr.value_or(cudf::get_current_device_resource_ref())](size_type partition_rows) {
           auto partition = cudf::table_view{std::vector<column_view>{}, partition_rows};
-          return packed_table{partition,
-                              packed_columns{std::make_unique<std::vector<uint8_t>>(
-                                               cudf::pack_metadata(partition, nullptr, 0)),
-                                             std::make_unique<rmm::device_buffer>(0, stream, mr)}};
+          return packed_table{
+            partition,
+            packed_columns{
+              std::make_unique<std::vector<uint8_t>>(cudf::pack_metadata(partition, nullptr, 0)),
+              std::make_unique<cuda::device_buffer<uint8_t>>(stream, mr)}};
         });
       return result;
     }
@@ -2385,10 +2392,10 @@ struct contiguous_split_state {
                                               mb);
 
       // pack the columns
-      result.emplace_back(packed_table{
-        cudf::table_view{cols},
-        packed_columns{std::make_unique<std::vector<uint8_t>>(mb.build()),
-                       std::make_unique<rmm::device_buffer>(std::move(out_buffers[idx]))}});
+      result.emplace_back(
+        packed_table{cudf::table_view{cols},
+                     packed_columns{std::make_unique<std::vector<uint8_t>>(mb.build()),
+                                    std::move(out_buffers[idx])}});
 
       cols.clear();
       mb.clear();
@@ -2419,10 +2426,11 @@ struct contiguous_split_state {
       std::back_inserter(result),
       [&empty_inputs, stream = stream, mr = mr.value_or(cudf::get_current_device_resource_ref())](
         int partition_index) {
-        return packed_table{empty_inputs,
-                            packed_columns{std::make_unique<std::vector<uint8_t>>(
-                                             pack_metadata(empty_inputs, nullptr, 0)),
-                                           std::make_unique<rmm::device_buffer>(0, stream, mr)}};
+        return packed_table{
+          empty_inputs,
+          packed_columns{
+            std::make_unique<std::vector<uint8_t>>(pack_metadata(empty_inputs, nullptr, 0)),
+            std::make_unique<cuda::device_buffer<uint8_t>>(stream, mr)}};
       });
 
     return result;
@@ -2475,7 +2483,7 @@ struct contiguous_split_state {
   //    `contiguous_split` will allocate a buffer per partition and will place contiguous results in
   //    each buffer.
   //
-  std::vector<rmm::device_buffer>
+  std::vector<std::unique_ptr<cuda::device_buffer<uint8_t>>>
     out_buffers;  ///< Buffers allocated for a regular `contiguous_split`
 };
 
@@ -3179,12 +3187,16 @@ class byte_range_loader {
   {
     if (_ranges.empty()) { return; }
     auto [merged, staged_bytes] = merged_ranges();
-    _staged                     = rmm::device_buffer(staged_bytes, stream, mr.get_temporary_mr());
+    _staged.emplace(stream,
+                    mr.get_temporary_mr(),
+                    staged_bytes,
+                    cuda::no_init,
+                    cuda::std::execution::prop{cuda::allocation_alignment, split_align});
     std::vector<void*> destinations;
     std::vector<void const*> sources;
     std::vector<std::size_t> sizes;
     for (auto const& item : merged) {
-      destinations.push_back(static_cast<uint8_t*>(_staged.data()) + item.staged_offset);
+      destinations.push_back(_staged->data() + item.staged_offset);
       sources.push_back(_payload.data() + item.begin);
       sizes.push_back(item.end - item.begin);
     }
@@ -3209,8 +3221,7 @@ class byte_range_loader {
     if (!is_pageable()) { return data; }
     auto const offset = static_cast<std::size_t>(data - _payload.data());
     auto const item   = std::prev(std::ranges::upper_bound(_ranges, offset, {}, &range::begin));
-    return static_cast<uint8_t const*>(_staged.data()) + item->staged_offset +
-           (offset - item->begin);
+    return _staged->data() + item->staged_offset + (offset - item->begin);
   }
 
  private:
@@ -3246,7 +3257,7 @@ class byte_range_loader {
   std::span<uint8_t const> _payload;
   cudaMemoryType _memory_type;
   std::vector<range> _ranges;
-  rmm::device_buffer _staged;
+  std::optional<cuda::device_buffer<uint8_t>> _staged;
 };
 
 /// Materializes the selected top-level columns, or every column when `selection` is empty.
@@ -3378,10 +3389,9 @@ struct plan_input {
       buffers_fit_in_payload(packed_metadata_view{*input.metadata}, input.gpu_data->size()),
       "Packed metadata does not describe the layout of the device allocation",
       std::invalid_argument);
-    auto const table =
-      cudf::detail::unpack(*input.metadata, static_cast<uint8_t const*>(input.gpu_data->data()));
-    state        = make_split_state(table, options, stream, mr);
-    auto planned = state->build_packed_column_metadata();
+    auto const table = cudf::detail::unpack(*input.metadata, input.gpu_data->data());
+    state            = make_split_state(table, options, stream, mr);
+    auto planned     = state->build_packed_column_metadata();
     // Like cudf::pack, a table without rows packs no buffers. This drops the dictionary keys that
     // contiguous_split copies into an empty partition.
     if (table.num_rows() == 0 && input.gpu_data->size() > 0) {
@@ -3396,7 +3406,7 @@ struct plan_input {
       "Packed metadata does not describe the layout of the device allocation",
       std::invalid_argument);
     metadata      = *input.metadata;
-    packed_source = {static_cast<uint8_t const*>(input.gpu_data->data()), input.gpu_data->size()};
+    packed_source = {input.gpu_data->data(), input.gpu_data->size()};
   }
 
   std::unique_ptr<detail::contiguous_split_state> state;
@@ -3652,11 +3662,11 @@ class pack_plan::impl {
           copy_bytes[i]            = bytes;
           payload_bytes += bytes;
         }
-        auto const d_sources = cudf::detail::make_device_uvector_async(
+        auto const d_sources = cudf::detail::make_device_buffer_async(
           host_span<uint8_t const* const>{sources}.subspan(0, window_blocks), stream, temp_mr);
-        auto const d_targets = cudf::detail::make_device_uvector_async(
+        auto const d_targets = cudf::detail::make_device_buffer_async(
           host_span<uint8_t* const>{targets}.subspan(0, window_blocks), stream, temp_mr);
-        auto const d_copy_bytes = cudf::detail::make_device_uvector_async(
+        auto const d_copy_bytes = cudf::detail::make_device_buffer_async(
           host_span<std::size_t const>{copy_bytes}.subspan(0, window_blocks), stream, temp_mr);
         cudf::detail::batched_memcpy_async(
           d_sources.begin(), d_targets.begin(), d_copy_bytes.begin(), window_blocks, stream, mr);
@@ -4266,8 +4276,8 @@ std::unique_ptr<table> materialize_selection(packed_data_view input,
       block = {loader.device_pointer(block.data()), block.size()};
     }
     auto const temp_mr   = mr.get_temporary_mr();
-    auto const d_inputs  = cudf::detail::make_device_uvector_async(inputs, stream, temp_mr);
-    auto const d_outputs = cudf::detail::make_device_uvector_async(outputs, stream, temp_mr);
+    auto const d_inputs  = cudf::detail::make_device_buffer_async(inputs, stream, temp_mr);
+    auto const d_outputs = cudf::detail::make_device_buffer_async(outputs, stream, temp_mr);
     cuda::device_buffer<codec_exec_result> results(stream, temp_mr, inputs.size(), cuda::no_init);
     thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
                  results.begin(),

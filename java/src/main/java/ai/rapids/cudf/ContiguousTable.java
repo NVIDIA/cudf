@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -24,9 +24,9 @@ public final class ContiguousTable implements AutoCloseable {
   static ContiguousTable fromPackedTable(long metadataHandle,
                                          long dataAddress,
                                          long dataLength,
-                                         long rmmBufferAddress,
+                                         long bufferHandle,
                                          long rowCount) {
-    DeviceMemoryBuffer buffer = DeviceMemoryBuffer.fromRmm(dataAddress, dataLength, rmmBufferAddress);
+    DeviceMemoryBuffer buffer = DeviceMemoryBuffer.fromPackedBuffer(dataAddress, dataLength, bufferHandle);
     return new ContiguousTable(metadataHandle, buffer, rowCount);
   }
 

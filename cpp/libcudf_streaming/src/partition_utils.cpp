@@ -12,8 +12,6 @@
 #include <cudf_streaming/partition_utils.hpp>
 #include <cudf_streaming/utils.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/stream>
 
 #include <rapidsmpf/cuda_stream.hpp>

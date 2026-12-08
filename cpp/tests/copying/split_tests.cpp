@@ -26,8 +26,6 @@
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/buffer>
 #include <cuda/iterator>
 
@@ -1386,13 +1384,13 @@ std::vector<cudf::packed_table> do_chunked_pack(cudf::table_view const& input)
     cudf::chunked_pack::create(input, bounce_buff_span.size(), cudf::get_default_stream(), mr);
 
   // right size the final buffer
-  rmm::device_buffer final_buff(
-    chunked_pack->get_total_contiguous_size(), cudf::get_default_stream(), mr);
+  auto final_buff = std::make_unique<cuda::device_buffer<uint8_t>>(
+    cudf::get_default_stream(), mr, chunked_pack->get_total_contiguous_size(), cuda::no_init);
 
   std::size_t final_buff_offset = 0;
   while (chunked_pack->has_next()) {
     auto bytes_copied = chunked_pack->next(bounce_buff_span);
-    cudaMemcpyAsync((uint8_t*)final_buff.data() + final_buff_offset,
+    cudaMemcpyAsync(final_buff->data() + final_buff_offset,
                     bounce_buff.data(),
                     bytes_copied,
                     cudaMemcpyDefault,
@@ -1406,8 +1404,7 @@ std::vector<cudf::packed_table> do_chunked_pack(cudf::table_view const& input)
   std::vector<cudf::packed_table> result;
   if (packed_column_metas) {
     result  = std::vector<cudf::packed_table>(1);
-    auto pc = cudf::packed_columns(std::move(packed_column_metas),
-                                   std::make_unique<rmm::device_buffer>(std::move(final_buff)));
+    auto pc = cudf::packed_columns(std::move(packed_column_metas), std::move(final_buff));
 
     auto unpacked = cudf::unpack(pc);
     cudf::packed_table pt{std::move(unpacked), std::move(pc)};

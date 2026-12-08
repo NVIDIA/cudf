@@ -14,8 +14,8 @@ from pylibcudf.contiguous_split cimport PackedColumns
 from pylibcudf.libcudf.table.table cimport table as cpp_table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport size_type
+from pylibcudf.libcudf.utilities.device_buffer cimport device_buffer
 from pylibcudf.table cimport Table
-from rmm.librmm.device_buffer cimport device_buffer
 from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
@@ -501,11 +501,11 @@ cdef extern from *:
     #include <rapidsmpf/error.hpp>
     #include <rapidsmpf/memory/packed_data.hpp>
     #include <rapidsmpf/memory/buffer_resource.hpp>
-    #include <rmm/device_buffer.hpp>
+    #include <cuda/buffer>
 
     std::unique_ptr<rapidsmpf::PackedData> cpp_packed_data_from_buffers(
         std::unique_ptr<std::vector<std::uint8_t>> metadata,
-        std::unique_ptr<rmm::device_buffer> gpu_data,
+        std::unique_ptr<cuda::device_buffer<uint8_t>> gpu_data,
         cuda::stream_ref stream,
         rapidsmpf::BufferResource* br
     ) {
@@ -516,7 +516,7 @@ cdef extern from *:
     """
     unique_ptr[cpp_PackedData] cpp_packed_data_from_buffers(
         unique_ptr[vector[uint8_t]] metadata,
-        unique_ptr[device_buffer] gpu_data,
+        unique_ptr[device_buffer[uint8_t]] gpu_data,
         stream_ref stream,
         cpp_BufferResource* br,
     ) except +ex_handler nogil

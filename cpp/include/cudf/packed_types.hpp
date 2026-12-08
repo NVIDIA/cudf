@@ -7,9 +7,11 @@
 
 #include <cudf/table/table.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/export.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
+#include <cuda/buffer>
 
 #include <memory>
 #include <vector>
@@ -36,7 +38,8 @@ struct packed_columns {
   /// @brief Construct empty packed columns
   packed_columns()
     : metadata(std::make_unique<std::vector<uint8_t>>()),
-      gpu_data(std::make_unique<rmm::device_buffer>())
+      gpu_data(std::make_unique<cuda::device_buffer<uint8_t>>(
+        cudf::get_default_stream(), cudf::get_current_device_resource_ref()))
   {
   }
 
@@ -47,13 +50,13 @@ struct packed_columns {
    * @param gd Device-side data buffer
    */
   packed_columns(std::unique_ptr<std::vector<uint8_t>>&& md,
-                 std::unique_ptr<rmm::device_buffer>&& gd)
+                 std::unique_ptr<cuda::device_buffer<uint8_t>>&& gd)
     : metadata(std::move(md)), gpu_data(std::move(gd))
   {
   }
 
-  std::unique_ptr<std::vector<uint8_t>> metadata;  ///< Host-side metadata buffer
-  std::unique_ptr<rmm::device_buffer> gpu_data;    ///< Device-side data buffer
+  std::unique_ptr<std::vector<uint8_t>> metadata;          ///< Host-side metadata buffer
+  std::unique_ptr<cuda::device_buffer<uint8_t>> gpu_data;  ///< Device-side data buffer
 };
 
 /**

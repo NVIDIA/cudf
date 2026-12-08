@@ -34,8 +34,9 @@ namespace CUDF_EXPORT cudf {
  * @brief Performs a deep-copy split of a `table_view` into a vector of `packed_table` where each
  * `packed_table` is using a single contiguous block of memory for all of the split's column data.
  *
- * The memory for the output views is allocated in a single contiguous `rmm::device_buffer` returned
- * in the `packed_table`. There is no top-level owning table.
+ * The memory for the output views is allocated in a single contiguous
+ * `cuda::device_buffer<uint8_t>` returned in the `packed_table`. There is no top-level owning
+ * table.
  *
  * The returned views of `input` are constructed from a span of indices, that indicate
  * where each split should occur. The `i`th returned `table_view` is sliced as

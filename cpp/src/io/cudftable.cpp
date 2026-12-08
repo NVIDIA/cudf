@@ -14,8 +14,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 namespace cudf::io::experimental {
@@ -80,10 +79,8 @@ void write_cudftable(data_sink* sink, table_view const& input, cuda::stream_ref 
   if (sink->is_device_write_preferred(header.data_length)) {
     sink->device_write(packed.gpu_data->data(), header.data_length, stream);
   } else {
-    auto host_buffer = cudf::detail::make_host_vector(
-      cudf::device_span<uint8_t const>{static_cast<uint8_t const*>(packed.gpu_data->data()),
-                                       header.data_length},
-      stream);
+    auto host_buffer =
+      cudf::detail::make_host_vector(cudf::device_span<uint8_t const>{*packed.gpu_data}, stream);
     sink->host_write(host_buffer.data(), header.data_length);
   }
 
@@ -109,15 +106,20 @@ packed_table read_cudftable(datasource* source, cuda::stream_ref stream, cudf::m
   CUDF_EXPECTS(source->size() == data_offset + header.data_length,
                "File too small for the specified metadata and data sizes");
 
-  auto packed = packed_columns{};
-  packed.metadata->resize(header.metadata_length);
-  source->host_read(metadata_offset, header.metadata_length, packed.metadata->data());
+  auto metadata = std::make_unique<std::vector<uint8_t>>(header.metadata_length);
+  source->host_read(metadata_offset, header.metadata_length, metadata->data());
 
-  packed.gpu_data =
-    std::make_unique<rmm::device_buffer>(header.data_length, stream, mr.get_output_mr());
+  auto packed =
+    packed_columns{std::move(metadata),
+                   std::make_unique<cuda::device_buffer<uint8_t>>(
+                     stream,
+                     mr.get_output_mr(),
+                     header.data_length,
+                     cuda::no_init,
+                     cuda::std::execution::prop{cuda::allocation_alignment,
+                                                cudf::detail::packed_buffer_alignment})};
   if (source->is_device_read_preferred(header.data_length)) {
-    source->device_read(
-      data_offset, header.data_length, static_cast<uint8_t*>(packed.gpu_data->data()), stream);
+    source->device_read(data_offset, header.data_length, packed.gpu_data->data(), stream);
   } else {
     auto host_buffer = source->host_read(data_offset, header.data_length);
     CUDF_CUDA_TRY(cudf::detail::memcpy_async(

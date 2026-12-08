@@ -12,12 +12,16 @@
 
 #include <cuda/stream>
 
+#include <cstddef>
 #include <cstdint>
 #include <optional>
 #include <span>
 
 namespace cudf {
 namespace detail {
+
+/// Alignment of the packed payload base and the columns stored at aligned offsets within it.
+constexpr std::size_t packed_buffer_alignment = 64;
 
 /**
  * @copydoc cudf::contiguous_split

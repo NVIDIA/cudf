@@ -133,8 +133,8 @@ CUDF_KERNEL void __launch_bounds__(BLOCK_SIZE)
                                 size_type const num_partitions,
                                 size_type const rows_per_thread,
                                 partitioner_type const the_partitioner,
-                                row_location* __restrict__ row_locations,
-                                size_type* __restrict__ block_partition_sizes)
+                                row_location* row_locations,
+                                size_type* block_partition_sizes)
 {
   // Accumulate histogram of the size of each partition in shared memory
   extern __shared__ size_type shared_partition_sizes[];

@@ -428,8 +428,10 @@ std::unique_ptr<cudf::column> tokenize_with_vocabulary(cudf::strings_column_view
 
   auto d_tmp_offsets =
     cuda::device_buffer<int64_t>(stream, temp_mr, total_count + 1, cuda::no_init);
-  thrust::fill_n(
-    rmm::exec_policy_nosync(stream, temp_mr), d_tmp_offsets.begin() + total_count, 1, chars_size);
+  thrust::fill_n(cudf::detail::exec_policy_nosync(stream, mr),
+                 d_tmp_offsets.begin() + total_count,
+                 1,
+                 chars_size);
   cudf::detail::copy_if_async(
     cuda::counting_iterator<int64_t>{0},
     cuda::counting_iterator<int64_t>{chars_size},

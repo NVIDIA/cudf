@@ -9,6 +9,7 @@
 
 #include <cudf/contiguous_split.hpp>
 #include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -23,6 +24,18 @@ static_assert(static_cast<int32_t>(cudf::join_kind::INNER_JOIN) == 0 &&
                 static_cast<int32_t>(cudf::join_kind::LEFT_JOIN) == 1 &&
                 static_cast<int32_t>(cudf::join_kind::FULL_JOIN) == 2,
               "cudf::join_kind values must match ai.rapids.cudf.JoinKind");
+
+/**
+ * @brief Build a table view over the column views whose handles are in a Java array.
+ *
+ * Releases the array before returning. The table view copies the column views but not their
+ * data: the columns' device memory must stay valid while the table view is in use.
+ *
+ * @param env The JNI environment
+ * @param j_column_views Java array of `cudf::column_view` handles
+ * @return a table view whose column `i` is the column view at index `i` of the array
+ */
+cudf::table_view table_view_over(JNIEnv* env, jlongArray j_column_views);
 
 /**
  * @brief Detach all columns from the specified table, and pointers to them as an array.
@@ -45,6 +58,32 @@ jlongArray convert_table_for_return(
  *                                   std::vector<std::unique_ptr<cudf::column>>&&)
  */
 jlongArray convert_table_for_return(
+  JNIEnv* env,
+  std::unique_ptr<cudf::table>&& table_result,
+  std::vector<std::unique_ptr<cudf::column>>&& extra_columns = {});
+
+/**
+ * @brief Detach all columns from the specified table, and return the table's row count followed
+ * by pointers to the columns as an array.
+ *
+ * Like convert_table_for_return, but the row count in the first element lets the caller rebuild
+ * a table that has no columns.
+ *
+ * @param env The JNI environment
+ * @param table_result the table to convert for return
+ * @param extra_columns columns not in the table that will be appended to the result. They must
+ * have the same number of rows as the table.
+ */
+jlongArray convert_table_with_row_count_for_return(
+  JNIEnv* env,
+  std::unique_ptr<cudf::table>& table_result,
+  std::vector<std::unique_ptr<cudf::column>>&& extra_columns = {});
+
+/**
+ * @copydoc convert_table_with_row_count_for_return(JNIEnv*, std::unique_ptr<cudf::table>&,
+ *                                                  std::vector<std::unique_ptr<cudf::column>>&&)
+ */
+jlongArray convert_table_with_row_count_for_return(
   JNIEnv* env,
   std::unique_ptr<cudf::table>&& table_result,
   std::vector<std::unique_ptr<cudf::column>>&& extra_columns = {});

@@ -98,6 +98,7 @@ from cudf_polars.streaming.utils import _contains_input_order_window_without_ord
 from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.streaming.core.channel import Channel
@@ -167,12 +168,12 @@ def _broadcast_gw_sync(
 
 
 def _evaluate_ir_broadcast_sync(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     ir: Over,
     global_agg_df: DataFrame,
     key_names: tuple[str, ...],
     br: BufferResource,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """Map the per-group aggregate onto a chunk's rows to produce its Over output."""
     chunk_df = chunk_to_frame(chunk, ir.children[0])
     # global_agg_df and chunk_df may live on different streams. Since we do
@@ -265,12 +266,12 @@ _ORIGIN_STAMP_BYTES_PER_ROW = 3 * 4
 
 
 def _append_origin_stamps(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     chunk_index: int,
     origin_rank: int,
     stream: Stream,
     br: Any,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """Append (chunk_index, position, rank) stamp columns to *chunk*."""
     table = chunk.table_view()
     n_rows = table.num_rows()
@@ -296,7 +297,7 @@ def _append_origin_stamps(
 
 
 def _evaluate_window_with_stamps(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     ir: Over,
     ir_context: IRExecutionContext,
     stamps: OriginStamps,
@@ -342,7 +343,7 @@ def _evaluate_window_with_stamps(
 def _split_off_origin_rank(
     result: DataFrame,
     br: Any,
-) -> tuple[TableChunk, TableChunk] | None:
+) -> tuple[AvailableTableChunk, AvailableTableChunk] | None:
     """
     Split the origin-rank stamp off the evaluated result.
 
@@ -355,12 +356,14 @@ def _split_off_origin_rank(
 
     stream = result.stream
     columns = result.table.columns()
+    # Pass-through and stamp columns can be views of the evaluated partition,
+    # so the chunks do not own their data exclusively.
     return (
         TableChunk.from_pylibcudf_table(
-            plc.Table(columns[:-1]), stream, exclusive_view=True, br=br
+            plc.Table(columns[:-1]), stream, exclusive_view=False, br=br
         ),
         TableChunk.from_pylibcudf_table(
-            plc.Table([columns[-1]]), stream, exclusive_view=True, br=br
+            plc.Table([columns[-1]]), stream, exclusive_view=False, br=br
         ),
     )
 
@@ -382,77 +385,79 @@ async def _allgather_and_broadcast(
     reduction_ir = plan.reduction_ir
     agg_select_ir = plan.agg_select_ir
 
-    buffer = ChunkStore(context)
-    partial_aggs: list[TableChunk] = []
+    with ChunkStore(context) as buffer:
+        partial_aggs: list[TableChunk] = []
 
-    while (msg := await ch_in.recv(context)) is not None:
-        chunk = TableChunk.from_message(msg, br=context.br())
-        chunk, extra = await make_table_chunks_available_or_wait(
-            context,
-            chunk,
-            reserve_extra=chunk.data_alloc_size(),
-            net_memory_delta=0,
-        )
-        with opaque_memory_usage(extra):
-            partial = await ir_context.to_thread(
-                _evaluate_chunk_sync,
+        while (msg := await ch_in.recv(context)) is not None:
+            chunk = TableChunk.from_message(msg, br=context.br())
+            chunk, extra = await make_table_chunks_available_or_wait(
+                context,
                 chunk,
-                piecewise_ir,
-                ir_context,
-                context.br(),
+                reserve_extra=chunk.data_alloc_size(),
+                net_memory_delta=0,
             )
-        partial_aggs.append(partial)
-        buffer.insert(Message(msg.sequence_number, chunk))
+            with opaque_memory_usage(extra):
+                partial = await ir_context.to_thread(
+                    _evaluate_chunk_sync,
+                    chunk,
+                    piecewise_ir,
+                    ir_context,
+                    context.br(),
+                )
+            partial_aggs.append(partial)
+            buffer.insert(Message(msg.sequence_number, chunk))
 
-    if partial_aggs:
-        local_agg = await evaluate_batch(
-            partial_aggs, context, reduction_ir, ir_context=ir_context
+        if partial_aggs:
+            local_agg = await evaluate_batch(
+                partial_aggs, context, reduction_ir, ir_context=ir_context
+            )
+        else:
+            local_agg = empty_table_chunk(
+                reduction_ir, context, ir_context.get_cuda_stream()
+            )
+
+        # AllGather the locally-reduced partials (pre post-aggregation) so a
+        # single global reduction combines them; the post-aggregation step
+        # runs once after.
+        if comm.nranks > 1 and not metadata_in.duplicated:
+            global_agg = await allgather_and_reduce(
+                context, comm, collective_id, local_agg, reduction_ir, ir_context
+            )
+        else:
+            global_agg = local_agg
+
+        global_agg = await evaluate_chunk(
+            context, global_agg, agg_select_ir, ir_context=ir_context
         )
-    else:
-        local_agg = empty_table_chunk(
-            reduction_ir, context, ir_context.get_cuda_stream()
+        global_agg_df = chunk_to_frame(global_agg, agg_select_ir)
+        global_agg_per_row_size = global_agg.data_alloc_size() // max(
+            1, global_agg_df.num_rows
         )
 
-    # AllGather the locally-reduced partials (pre post-aggregation) so a
-    # single global reduction combines them; the post-aggregation step
-    # runs once after.
-    if comm.nranks > 1 and not metadata_in.duplicated:
-        global_agg = await allgather_and_reduce(
-            context, comm, collective_id, local_agg, reduction_ir, ir_context
+        metadata_out = ChannelMetadata(
+            local_count=metadata_in.local_count,
+            partitioning=maybe_remap_partitioning(
+                ir, metadata_in.partitioning, context=context
+            ),
+            duplicated=metadata_in.duplicated,
         )
-    else:
-        global_agg = local_agg
+        await send_metadata(ch_out, context, metadata_out)
 
-    global_agg = await evaluate_chunk(
-        context, global_agg, agg_select_ir, ir_context=ir_context
-    )
-    global_agg_df = chunk_to_frame(global_agg, agg_select_ir)
-    global_agg_per_row_size = global_agg.data_alloc_size() // max(
-        1, global_agg_df.num_rows
-    )
+        for msg in buffer:
+            result = await _evaluate_broadcast_chunk(
+                context,
+                TableChunk.from_message(msg, br=context.br()),
+                ir,
+                global_agg_df,
+                plan.key_names,
+                ir_context,
+                global_agg_per_row_size,
+            )
+            await send_chunk(
+                context, ch_out, result, msg.sequence_number, tracer=tracer
+            )
 
-    metadata_out = ChannelMetadata(
-        local_count=metadata_in.local_count,
-        partitioning=maybe_remap_partitioning(
-            ir, metadata_in.partitioning, context=context
-        ),
-        duplicated=metadata_in.duplicated,
-    )
-    await send_metadata(ch_out, context, metadata_out)
-
-    for msg in buffer:
-        result = await _evaluate_broadcast_chunk(
-            context,
-            TableChunk.from_message(msg, br=context.br()),
-            ir,
-            global_agg_df,
-            plan.key_names,
-            ir_context,
-            global_agg_per_row_size,
-        )
-        await send_chunk(context, ch_out, result, msg.sequence_number, tracer=tracer)
-
-    await ch_out.drain(context)
+        await ch_out.drain(context)
 
 
 async def _choose_modulus(
@@ -504,13 +509,18 @@ async def _distribute_by_group(
     await ch_in.shutdown_metadata(context)
 
     sequence_numbers: list[int] = []
-    chunk_index = 0
     async with forward_shuffle.inserting() as inserter:
         while (msg := await ch_in.recv(context)) is not None:
+            chunk_index = len(sequence_numbers)
+            sequence_numbers.append(msg.sequence_number)
+            if skip_insert:
+                # Insert duplicated input only once so each logical row
+                # participates once in its window group. The return shuffle
+                # restores the result to all ranks owning the input rows.
+                del msg
+                continue
             chunk = TableChunk.from_message(msg, br=context.br())
-            stamp_bytes = (
-                0 if skip_insert else _ORIGIN_STAMP_BYTES_PER_ROW * chunk.shape[0]
-            )
+            stamp_bytes = _ORIGIN_STAMP_BYTES_PER_ROW * chunk.shape[0]
             # The chunk's data moves into shuffler-owned packed buffers, so the
             # stamp columns _append_origin_stamps allocates below are both the
             # extra we need and the only lasting addition.
@@ -520,24 +530,20 @@ async def _distribute_by_group(
                 reserve_extra=stamp_bytes,
                 net_memory_delta=stamp_bytes,
             )
-            sequence_numbers.append(msg.sequence_number)
-            if not skip_insert:
-                # Insert duplicated input only once so each logical row
-                # participates once in its window group. The return shuffle
-                # restores the result to all ranks owning the input rows.
-                with opaque_memory_usage(extra):
-                    stamped = await ir_context.to_thread(
-                        _append_origin_stamps,
-                        chunk,
-                        chunk_index,
-                        comm.rank,
-                        chunk.stream,
-                        context.br(),
-                    )
-                await inserter.insert_hash(stamped, key_indices)
-                del stamped
+            with opaque_memory_usage(extra):
+                stamped = await ir_context.to_thread(
+                    _append_origin_stamps,
+                    chunk,
+                    chunk_index,
+                    comm.rank,
+                    chunk.stream,
+                    context.br(),
+                )
+            # Drop our reference so the chunk is freed when insert_hash
+            # releases the stamped chunk that views it.
             del chunk
-            chunk_index += 1
+            await inserter.insert_hash(stamped, key_indices)
+            del stamped
     return sequence_numbers
 
 
@@ -600,7 +606,7 @@ async def _evaluate_and_route_to_origin(
                         )
                     del payload
                 else:
-                    await inserter.insert_index(*routed)
+                    await inserter.insert_index(*routed, ir_context=ir_context)
             del routed
 
 
@@ -621,50 +627,53 @@ async def _reassemble_input_chunks(
     n_exprs = len(ir.exprs)
     chunk_index_column = n_exprs
 
-    # TODO: thread ir_context through repartition_by_index so each
-    # PackedData piece moves on its own pool stream rather than sharing one.
-    local = LocalRepartitioner(return_shuffle, local_count=n_chunks)
-    await local.repartition_by_index(
-        partition_col=chunk_index_column, stream=ir_context.get_cuda_stream()
-    )
+    # TODO: unpack each PackedData piece in repartition_by_index on its own
+    # pool stream rather than sharing one.
+    async with LocalRepartitioner(return_shuffle, local_count=n_chunks) as local:
+        await local.repartition_by_index(
+            partition_col=chunk_index_column,
+            stream=ir_context.get_cuda_stream(),
+            ir_context=ir_context,
+        )
 
-    for chunk_index, sequence_number in zip(
-        local.local_partitions(), sequence_numbers, strict=True
-    ):
-        # Distinct stream per chunk so downstream work on different
-        # chunks can overlap on the GPU.
-        stream = ir_context.get_cuda_stream()
-        tbl = await local.extract_chunk(chunk_index, stream)
-        if tbl.num_rows() == 0:
-            chunk = empty_table_chunk(ir, context, stream)
-        else:
-            # The sorted copy replaces the unsorted input. The sort also
-            # builds a row index column of int32 (cudf::size_type), which
-            # is 4 bytes per row.
-            with opaque_memory_usage(
-                await reserve_memory(
-                    context,
-                    size=sum(col.device_buffer_size() for col in tbl.columns())
-                    + tbl.num_rows() * 4,
-                    net_memory_delta=0,
+        for chunk_index, sequence_number in zip(
+            local.local_partitions(), sequence_numbers, strict=True
+        ):
+            # Distinct stream per chunk so downstream work on different
+            # chunks can overlap on the GPU.
+            stream = ir_context.get_cuda_stream()
+            tbl = await local.extract_chunk(chunk_index, stream)
+            if tbl.num_rows() == 0:
+                chunk = empty_table_chunk(ir, context, stream)
+            else:
+                # The sorted copy replaces the unsorted input. The sort also
+                # builds a row index column of int32 (cudf::size_type), which
+                # is 4 bytes per row.
+                with opaque_memory_usage(
+                    await reserve_memory(
+                        context,
+                        size=sum(col.device_buffer_size() for col in tbl.columns())
+                        + tbl.num_rows() * 4,
+                        net_memory_delta=0,
+                    )
+                ):
+                    sorted_tbl = await ir_context.to_thread(
+                        plc.sorting.stable_sort_by_key,
+                        tbl,
+                        plc.Table([tbl.columns()[n_exprs]]),
+                        [plc.types.Order.ASCENDING],
+                        [plc.types.NullOrder.AFTER],
+                        stream=stream,
+                    )
+                chunk = TableChunk.from_pylibcudf_table(
+                    plc.Table(sorted_tbl.columns()[:n_exprs]),
+                    stream,
+                    exclusive_view=True,
+                    br=context.br(),
                 )
-            ):
-                sorted_tbl = plc.sorting.stable_sort_by_key(
-                    tbl,
-                    plc.Table([tbl.columns()[n_exprs]]),
-                    [plc.types.Order.ASCENDING],
-                    [plc.types.NullOrder.AFTER],
-                    stream=stream,
-                )
-            chunk = TableChunk.from_pylibcudf_table(
-                plc.Table(sorted_tbl.columns()[:n_exprs]),
-                stream,
-                exclusive_view=True,
-                br=context.br(),
-            )
-            del sorted_tbl
-        del tbl
-        await send_chunk(context, ch_out, chunk, sequence_number, tracer=tracer)
+                del sorted_tbl
+            del tbl
+            await send_chunk(context, ch_out, chunk, sequence_number, tracer=tracer)
 
 
 async def _shuffle_and_reassemble(
@@ -706,58 +715,56 @@ async def _shuffle_and_reassemble(
         sample_byte_count,
     )
 
-    forward_shuffle = ShuffleManager(
-        context,
-        comm,
-        forward_modulus,
-        forward_shuffle_collective_id,
+    ch_replay: Channel[TableChunk] = context.create_channel()
+    sort_by_input_order = _contains_input_order_window_without_order_by(
+        [ne.value for ne in ir.exprs]
     )
-    return_shuffle = ShuffleManager(
+    async with ShuffleManager(
         context,
         comm,
         comm.nranks,
         return_shuffle_collective_id,
         partition_assignment=PartitionAssignment.CONTIGUOUS,
-    )
-
-    ch_replay = context.create_channel()
-    sort_by_input_order = _contains_input_order_window_without_order_by(
-        [ne.value for ne in ir.exprs]
-    )
-    sequence_numbers, _ = await gather_in_task_group(
-        _distribute_by_group(
+    ) as return_shuffle:
+        async with ShuffleManager(
             context,
             comm,
-            forward_shuffle,
-            ch_replay,
-            ir.key_indices,
-            ir_context,
-            skip_insert,
-        ),
-        replay_buffered_channel(
-            context,
-            ch_replay,
-            ch_in,
-            sample.local_sample.chunks,
-            metadata_in,
-            trace_ir=ir,
-        ),
-    )
+            forward_modulus,
+            forward_shuffle_collective_id,
+        ) as forward_shuffle:
+            sequence_numbers, _ = await gather_in_task_group(
+                _distribute_by_group(
+                    context,
+                    comm,
+                    forward_shuffle,
+                    ch_replay,
+                    ir.key_indices,
+                    ir_context,
+                    skip_insert,
+                ),
+                replay_buffered_channel(
+                    context,
+                    ch_replay,
+                    ch_in,
+                    sample.local_sample.chunks,
+                    metadata_in,
+                ),
+            )
 
-    await _evaluate_and_route_to_origin(
-        context,
-        comm,
-        ir,
-        ir_context,
-        forward_shuffle,
-        return_shuffle,
-        stamps,
-        sort_by_input_order=sort_by_input_order,
-        duplicated_origin=metadata_in.duplicated,
-    )
-    await _reassemble_input_chunks(
-        context, ch_out, ir_context, return_shuffle, sequence_numbers, ir, tracer
-    )
+            await _evaluate_and_route_to_origin(
+                context,
+                comm,
+                ir,
+                ir_context,
+                forward_shuffle,
+                return_shuffle,
+                stamps,
+                sort_by_input_order=sort_by_input_order,
+                duplicated_origin=metadata_in.duplicated,
+            )
+        await _reassemble_input_chunks(
+            context, ch_out, ir_context, return_shuffle, sequence_numbers, ir, tracer
+        )
 
     await ch_out.drain(context)
 
@@ -811,7 +818,6 @@ async def over_actor(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -889,17 +895,7 @@ def _(
     actors, channels = process_children(ir, rec)
     channels[ir] = ChannelManager(rec.state["context"])
     collective_ids = list(rec.state["collective_id_map"].get(ir, []))
-    if not ir.is_scalar and executor.dynamic_planning is None:
-        raise ValueError(
-            "Non-scalar over() requires dynamic planning to size the forward "
-            "shuffle. Enable it via StreamingExecutor(dynamic_planning=...) "
-            "or the --dynamic-planning CLI flag."
-        )
-    sample_byte_count = (
-        executor.dynamic_planning.sample_byte_count
-        if executor.dynamic_planning is not None
-        else 0
-    )
+    sample_byte_count = executor.dynamic_planning.sample_byte_count
     scalar_plan = _build_scalar_over_plan(ir) if ir.is_scalar else None
     ir_context = ir_context_for_node(rec, ir)
     actors[ir] = [

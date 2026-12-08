@@ -6,10 +6,12 @@
 #pragma once
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/interop.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
 #include <nanoarrow/nanoarrow.h>
+#include <nanoarrow/nanoarrow.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -157,6 +159,16 @@ int initialize_array(ArrowArray* arr, ArrowType storage_type, cudf::column_view 
  * @return `num_rows` as a `size_type`
  */
 size_type checked_row_count(int64_t num_rows, bool requires_offsets_child = false);
+
+/**
+ * @brief Finish building an Arrow host array and move it into an `ArrowDeviceArray`
+ *
+ * @throw cudf::logic_error if nanoarrow fails to finish building the array
+ *
+ * @param out The array to finish and move
+ * @return ArrowDeviceArray with a device type of CPU that owns the array
+ */
+unique_device_array_t create_device_array(nanoarrow::UniqueArray&& out);
 
 /**
  * @brief Copy the offsets of a string or list Arrow array, rebased to start at zero

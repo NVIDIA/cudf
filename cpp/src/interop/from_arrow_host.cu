@@ -22,13 +22,12 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/cuda_device.hpp>
-#include <rmm/device_buffer.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
@@ -154,13 +153,15 @@ struct dispatch_copy_from_arrow_host {
   cuda::stream_ref stream;
   cudf::memory_resources mr;
 
-  template <typename T, CUDF_ENABLE_IF(not is_rep_layout_compatible<T>() && !is_fixed_point<T>())>
+  template <typename T>
+    requires(not cudf::concepts::rep_layout_compatible<T> and not cudf::concepts::fixed_point<T>)
   std::unique_ptr<column> operator()(ArrowSchemaView const*, ArrowArray const*, data_type, bool)
   {
     CUDF_FAIL("Unsupported type in copy_from_arrow_host.");
   }
 
-  template <typename T, CUDF_ENABLE_IF(is_rep_layout_compatible<T>() || is_fixed_point<T>())>
+  template <typename T>
+    requires(cudf::concepts::rep_layout_compatible<T> or cudf::concepts::fixed_point<T>)
   std::unique_ptr<column> operator()(ArrowSchemaView const*,
                                      ArrowArray const* input,
                                      data_type type,
@@ -389,7 +390,7 @@ std::unique_ptr<column> get_column_copy(ArrowSchemaView const* schema,
   if (type.id() == type_id::EMPTY) {
     return std::make_unique<column>(data_type(type_id::EMPTY),
                                     input->length,
-                                    rmm::device_buffer{},
+                                    cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                     input->length);
   }

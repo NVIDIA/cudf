@@ -1041,7 +1041,7 @@ std::unique_ptr<column> reader_impl::compute_row_filter(table_view input) const
       .get_converted_expr();
 
   auto const evaluate = [this](table_view const& filter_input, ast::expression const& filter) {
-    auto const mr      = _mr.get_temporary_mr();
+    auto const mr      = _mr.as_temporary();
     auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
     return use_jit ? cudf::compute_column_jit(filter_input, filter, {}, _stream, mr)
                    : cudf::detail::compute_column(filter_input, filter, _stream, mr);

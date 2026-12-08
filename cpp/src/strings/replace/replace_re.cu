@@ -19,6 +19,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
 
 namespace cudf {
@@ -56,7 +57,7 @@ struct replace_regex_fn {
     auto last_pos = itr;
 
     // copy input to output replacing strings as we go
-    while (mxn-- > 0 && itr.position() <= nchars && !prog.is_empty()) {
+    while (mxn-- > 0 && itr.position() <= nchars) {
       auto const match = prog.find(prog_idx, d_str, itr);
       if (!match) { break; }  // no more matches
 
@@ -127,7 +128,7 @@ std::unique_ptr<column> replace_re(strings_column_view const& input,
 
   return make_strings_column(input.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

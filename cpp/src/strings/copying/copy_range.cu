@@ -14,6 +14,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/for_each.h>
@@ -87,8 +88,9 @@ std::unique_ptr<column> copy_range(strings_column_view const& source,
   auto d_offsets = cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
 
   // create chars
-  auto chars_data = rmm::device_uvector<char>(chars_bytes, stream, mr.get_output_mr());
-  auto d_chars    = chars_data.data();
+  auto chars_data =
+    cuda::device_buffer<char>(stream, mr.get_output_mr(), chars_bytes, cuda::no_init);
+  auto d_chars = chars_data.data();
   thrust::for_each(
     cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<cudf::size_type>{0},
@@ -105,7 +107,7 @@ std::unique_ptr<column> copy_range(strings_column_view const& source,
 
   return make_strings_column(target.size(),
                              std::move(offsets_column),
-                             chars_data.release(),
+                             std::move(chars_data),
                              null_count,
                              std::move(null_mask));
 }

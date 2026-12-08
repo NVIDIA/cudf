@@ -18,6 +18,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/concepts>
 #include <cuda/stream>
@@ -401,7 +402,7 @@ struct dispatch_from_floats_fn {
 
     return make_strings_column(strings_count,
                                std::move(offsets),
-                               chars.release(),
+                               std::move(chars),
                                floats.null_count(),
                                std::move(null_mask));
   }

@@ -115,6 +115,14 @@ class writer::impl {
 
  private:
   /**
+   * @brief Writes the footer of each output file, unless the writer is closed or the last write
+   * failed.
+   *
+   * @return Whether the footers were written
+   */
+  bool write_file_footers();
+
+  /**
    * @brief Write the intermediate Parquet data into the data sink.
    *
    * The intermediate data is generated from processing (compressing/encoding) a cuDF input table
@@ -156,6 +164,7 @@ class writer::impl {
   bool const _write_arrow_schema;
   std::optional<std::vector<sorting_column>> _sorting_columns;
   int32_t const _column_index_truncate_length;
+  int32_t const _statistics_truncate_length;
   std::vector<std::map<std::string, std::string>> const _kv_meta;  // Optional user metadata.
   cudf::io::detail::single_write_mode const
     _single_write_mode;  // Special parameter only used by `write()` to

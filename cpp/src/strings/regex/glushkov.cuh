@@ -74,8 +74,6 @@ struct gkprog_device {
    */
   void destroy();
 
-  [[nodiscard]] __device__ inline bool is_empty() const { return false; }
-
   [[nodiscard]] CUDF_HOST_DEVICE bool is_empty_match_possible() const { return false; }
 
   /**

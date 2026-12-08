@@ -56,7 +56,8 @@ struct extract_fn {
 
     auto itr = d_str.begin();
 
-    while (itr.position() < nchars) {
+    // this loop must find the same matches as count_fn in count_matches.cu
+    while (itr.position() <= nchars) {
       // first, match the regex
       auto const match = d_prog.find(prog_idx, d_str, itr);
       if (!match) { break; }
@@ -70,13 +71,14 @@ struct extract_fn {
           auto const d_result = string_from_match(*extracted, d_str, last_pos);
           d_output[group_idx + output_idx] =
             string_index_pair{d_result.data(), d_result.size_bytes()};
+          last_pos += (extracted->second - last_pos.position());
         } else {
           d_output[group_idx + output_idx] = string_index_pair{nullptr, 0};
         }
-        last_pos += (extracted->second - last_pos.position());
       }
       // point to the end of this match to start the next match
-      itr += (match->second - itr.position());
+      // +1 if the match was empty so the search always advances
+      itr += (match->second - itr.position()) + (match->first == match->second);
       output_idx += groups;
     }
   }
@@ -95,7 +97,10 @@ std::unique_ptr<column> extract_all_record(strings_column_view const& input,
                                            cudf::memory_resources mr)
 {
   auto const strings_count = input.size();
-  auto const d_strings     = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  if (strings_count == 0) {
+    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
+  }
+  auto const d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
   // create device object from regex_program
   auto d_prog = regex_device_builder::create_prog_device(prog, stream, mr.as_temporary());
@@ -114,9 +119,10 @@ std::unique_ptr<column> extract_all_record(strings_column_view const& input,
   auto [null_mask, null_count] = cudf::detail::valid_if(
     d_counts, d_counts + strings_count, [] __device__(auto v) { return v > 0; }, stream, mr);
 
-  // Return an empty lists column if there are no valid rows
-  if (strings_count == null_count) {
-    return cudf::lists::detail::make_empty_lists_column(data_type{type_id::STRING});
+  // Return all null rows if there are no matches
+  if (null_count == strings_count) {
+    return cudf::lists::detail::make_all_nulls_lists_column(
+      strings_count, data_type{type_id::STRING}, stream, mr);
   }
 
   // Convert counts into offsets.

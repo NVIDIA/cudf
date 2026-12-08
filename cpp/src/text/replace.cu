@@ -279,7 +279,7 @@ std::unique_ptr<cudf::column> replace_helper(ReplacerFn replacer,
     // return new strings column
     return cudf::make_strings_column(input.size(),
                                      std::move(offsets_column),
-                                     chars.release(),
+                                     std::move(chars),
                                      input.null_count(),
                                      cudf::detail::copy_bitmask(input.parent(), stream, mr));
   }
@@ -355,7 +355,7 @@ std::unique_ptr<cudf::column> replace_helper(ReplacerFn replacer,
     std::get<0>(cudf::strings::detail::make_offsets_child_column(d_sizes, stream, mr));
   return cudf::make_strings_column(input.size(),
                                    std::move(offsets_column),
-                                   chars.release(),
+                                   std::move(chars),
                                    input.null_count(),
                                    cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

@@ -704,9 +704,12 @@ std::unique_ptr<column> fixed_result(strings_column_view const& input,
     execution_spec_accessor::executor(prog) == regex_ir::executor_kind::PACKED_UTF8_LITERAL;
   // Only literal contains has a separate warp kernel. The scalar launch
   // uses a bounded block size when we have no input-length information.
-  auto const average_bytes = execution_spec_accessor::has_warp_literal(prog)
-                               ? input_bytes(input, stream) / non_null_rows
-                               : 0;
+  constexpr auto min_warp_rows = size_type{1024};
+  // Keep small batches asynchronous by skipping the offset read used for warp tuning.
+  auto const average_bytes =
+    non_null_rows >= min_warp_rows && execution_spec_accessor::has_warp_literal(prog)
+      ? input_bytes(input, stream) / non_null_rows
+      : 0;
   auto const power_of_two_stride =
     average_bytes >= 128 && (average_bytes & (average_bytes - 1)) == 0;
   // Power-of-two row strides give the warp literal reader naturally coalesced candidate rounds.
@@ -1851,6 +1854,9 @@ std::unique_ptr<column> execute_column(strings_column_view const& original,
       spec.op == operation::FIND_BYTES) {
     return detail::fixed_result(original, spec, data_type{type_id::INT32}, stream, mr);
   }
+  if (spec.op == operation::SPLIT_RECORD || spec.op == operation::RSPLIT_RECORD) {
+    return detail::split_record_impl(original, spec, stream, mr);
+  }
 
   auto storage     = materialize_missing_offsets(original, stream, mr);
   auto const input = storage ? strings_column_view{*storage} : original;
@@ -1870,8 +1876,6 @@ std::unique_ptr<column> execute_column(strings_column_view const& original,
       CUDF_EXPECTS(!spec._impl->validation_error, spec._impl->validation_error.value_or(""));
       [[fallthrough]];
     case operation::REPLACE: return detail::replace_impl(input, spec, stream, mr);
-    case operation::SPLIT_RECORD:
-    case operation::RSPLIT_RECORD: return detail::split_record_impl(input, spec, stream, mr);
     default: CUDF_FAIL("Regex operation requires a table result");
   }
 }

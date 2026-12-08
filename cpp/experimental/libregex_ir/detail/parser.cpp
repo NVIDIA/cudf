@@ -300,7 +300,6 @@ class parser {
   }
 
   std::uint32_t capture_count = 0;
-  bool has_lookaround         = false;
   void apply_root_flags(compile_options& options) const
   {
     options.case_insensitive = root_flags_.case_insensitive;
@@ -424,10 +423,10 @@ class parser {
   {
     auto lhs = parse_concatenation();
     while (consume('|')) {
-      auto separator = position_ - 1;
-      auto rhs       = parse_concatenation();
+      auto rhs = parse_concatenation();
       if (lhs->kind == node_kind::EMPTY && rhs->kind == node_kind::EMPTY) {
-        fail({separator, 1}, "empty alternation");
+        lhs->source.length = position_ - lhs->source.offset;
+        continue;
       }
       if (lhs->kind != node_kind::ALTERNATE) {
         auto alternate = make(node_kind::ALTERNATE, lhs->source.offset);
@@ -523,6 +522,7 @@ class parser {
     }
 
     if (!quantified) { return atom; }
+    skip_ignored();
     auto greedy = !consume('?');
     if (peek() == '*' || peek() == '+' || peek() == '?' || starts_counted_repeat(position_)) {
       fail({position_, 1}, "multiple repeat operators");
@@ -532,7 +532,8 @@ class parser {
       atom->source.length = position_ - start;
       return atom;
     }
-    if (!can_consume_character(*atom) && !contains_lookaround(*atom)) {
+    if (!can_consume_character(*atom) && !contains_lookaround(*atom) &&
+        !(maximum != unbounded_repeat && is_unconditional_empty(*atom))) {
       fail({start, position_ - start}, "zero-width assertions cannot be repeated");
     }
     auto result = make(node_kind::REPEAT, start);
@@ -879,7 +880,6 @@ class parser {
         if (!consume(')')) { fail({start, position_ - start}, "unterminated group"); }
         flags_ = saved_flags;
         --depth_;
-        has_lookaround  = has_lookaround || lookaround;
         auto group      = make(lookaround ? node_kind::LOOKAROUND : node_kind::GROUP, start);
         group->reverse  = reverse;
         group->negative = negative;
@@ -962,7 +962,6 @@ struct fragment {
 struct construction_budget {
   std::size_t states      = 0;
   std::size_t transitions = 0;
-  bool lookaround         = false;
 };
 
 class thompson_builder {
@@ -1205,7 +1204,7 @@ class thompson_builder {
     auto exit_priority   = greedy ? 1U : 0U;
     add_edge(branch, inner.start, repeat_priority);
     std::vector<patch_reference> exits{add_open_edge(branch, exit_priority)};
-    if (budget_.lookaround && can_match_empty(expression)) {
+    if (can_match_empty(expression)) {
       auto empty = separate_empty_exits(inner, first, last);
       patch(inner.outs, branch);
       exits.insert(exits.end(), empty.begin(), empty.end());
@@ -1218,11 +1217,6 @@ class thompson_builder {
   fragment make_repeat(node const& expression)
   {
     auto& repeated = *expression.children.front();
-    if (expression.maximum == unbounded_repeat && can_match_empty(repeated) &&
-        !budget_.lookaround) {
-      throw compile_failure{expression.source,
-                            "unbounded repetition of a nullable expression is not supported"};
-    }
     std::optional<fragment> result;
     auto append = [&](fragment next) {
       if (result) {
@@ -1366,7 +1360,6 @@ automata_ir compile_automata(std::string_view pattern, compile_options const& op
   auto expression = parse_pattern.parse();
 
   construction_budget budget;
-  budget.lookaround = parse_pattern.has_lookaround;
   thompson_builder builder(std::make_shared<std::string const>(pattern), options, budget);
   parse_pattern.apply_root_flags(builder.ir.options);
   auto fragment = builder.build(*expression);

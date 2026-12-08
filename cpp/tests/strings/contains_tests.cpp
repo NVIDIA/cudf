@@ -437,13 +437,15 @@ TEST_P(StringsContainsTests, EmbeddedNullCharacter)
 
 TEST_P(StringsContainsTests, Errors)
 {
-  EXPECT_THROW(cudf::strings::regex_program::create("(3?)+", GetParam()), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("(?:3?)+", GetParam()), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("(3|)+", GetParam()), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("(?:|3)*", GetParam()), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("(^a?)*", GetParam()), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("(?:\\ba?)+", GetParam()), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("(a|$)*", GetParam()), cudf::logic_error);
+  // The JIT tracks progress through nullable repetitions. The interpreter rejects them.
+  for (auto pattern : {"(3?)+", "(?:3?)+", "(3|)+", "(?:|3)*", "(^a?)*", "(?:\\ba?)+", "(a|$)*"}) {
+    SCOPED_TRACE(pattern);
+    if (GetParam() == cudf::strings::regex_backend::EXPERIMENTAL_JIT) {
+      EXPECT_NO_THROW(cudf::strings::regex_program::create(pattern, GetParam()));
+    } else {
+      EXPECT_THROW(cudf::strings::regex_program::create(pattern, GetParam()), cudf::logic_error);
+    }
+  }
   EXPECT_THROW(cudf::strings::regex_program::create("3?+", GetParam()), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("{3}a", GetParam()), cudf::logic_error);
 

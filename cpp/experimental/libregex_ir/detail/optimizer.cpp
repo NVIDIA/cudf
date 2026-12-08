@@ -59,25 +59,45 @@ void strip_captures(instruction_ir& ir)
   }
 }
 
-block_id resolve_empty(instruction_ir const& ir, block_id start)
-{
-  // stop at cycles because nullable repetition can produce an all-empty component
-  std::unordered_set<block_id> visited;
-  auto current = start;
-  while (current < ir.blocks.size() && visited.insert(current).second) {
-    auto& block = ir.blocks[current];
-    if (!block.instructions.empty() || block.successors.size() != 1) { break; }
-    current = block.successors.front().target;
-  }
-  return current;
-}
-
 void fold_empty_jumps(instruction_ir& ir)
 {
-  ir.entry = resolve_empty(ir, ir.entry);
+  std::vector<block_id> destinations(ir.blocks.size(), invalid_block);
+  std::vector<bool> visiting(ir.blocks.size());
+  std::vector<block_id> path;
+  for (auto const& block : ir.blocks) {
+    auto current = block.id;
+    while (destinations[current] == invalid_block && !visiting[current]) {
+      auto const& next = ir.blocks[current];
+      if (!next.instructions.empty() || next.successors.size() != 1) {
+        destinations[current] = current;
+        break;
+      }
+      path.push_back(current);
+      visiting[current] = true;
+      current           = next.successors.front().target;
+    }
+    auto destination = destinations[current];
+    if (visiting[current]) {
+      // Resolve paths up to their first cycle node. Preserve the cycle's edges.
+      destination = current;
+      while (path.back() != current) {
+        auto member          = path.back();
+        destinations[member] = member;
+        visiting[member]     = false;
+        path.pop_back();
+      }
+    }
+    for (auto member : path) {
+      destinations[member] = destination;
+      visiting[member]     = false;
+    }
+    path.clear();
+  }
+
+  ir.entry = destinations[ir.entry];
   for (auto& block : ir.blocks) {
     for (auto& edge : block.successors) {
-      edge.target = resolve_empty(ir, edge.target);
+      edge.target = destinations[edge.target];
     }
   }
 }

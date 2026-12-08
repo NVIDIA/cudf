@@ -99,15 +99,13 @@ CUDF_EXPORT execution_handle get_spec(std::string_view pattern,
                                       regex_flags flags                = regex_flags::DEFAULT,
                                       capture_groups captures          = capture_groups::EXTRACT);
 
-CUDF_EXPORT std::unique_ptr<column> execute_column(
-  strings_column_view const& input,
-  execution_spec const& spec,
-  cuda::stream_ref stream   = cudf::get_default_stream(),
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+CUDF_EXPORT std::unique_ptr<column> execute_column(strings_column_view const& input,
+                                                   execution_spec const& spec,
+                                                   cuda::stream_ref stream,
+                                                   cudf::memory_resources mr);
 
-CUDF_EXPORT std::unique_ptr<table> execute_table(
-  strings_column_view const& input,
-  execution_spec const& spec,
-  cuda::stream_ref stream   = cudf::get_default_stream(),
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+CUDF_EXPORT std::unique_ptr<table> execute_table(strings_column_view const& input,
+                                                 execution_spec const& spec,
+                                                 cuda::stream_ref stream,
+                                                 cudf::memory_resources mr);
 }  // namespace cudf::strings::detail::regex_jit

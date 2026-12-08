@@ -80,17 +80,20 @@ struct regex_program {
   static std::unique_ptr<regex_program> create(std::string_view pattern,
                                                regex_backend backend,
                                                regex_flags flags,
-                                               capture_groups capture = capture_groups::EXTRACT);
+                                               capture_groups capture);
 
   /**
-   * @brief Create a program with an execution backend and default flags and capture policy.
+   * @brief Create a program with an execution backend and the default capture policy
    * @param pattern Regex pattern
    * @param backend Execution backend
+   * @param flags Regex flags
    * @return Instance of this object
    */
-  static std::unique_ptr<regex_program> create(std::string_view pattern, backend_argument backend)
+  static std::unique_ptr<regex_program> create(std::string_view pattern,
+                                               backend_argument backend,
+                                               regex_flags flags = regex_flags::DEFAULT)
   {
-    return create(pattern, backend.value, regex_flags::DEFAULT);
+    return create(pattern, backend.value, flags, capture_groups::EXTRACT);
   }
 
   /** @brief Return the selected execution backend. @return Execution backend */

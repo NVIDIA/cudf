@@ -22,6 +22,7 @@
 #include <span>
 #include <string>
 #include <string_view>
+#include <unordered_map>
 #include <utility>
 #include <variant>
 #include <vector>
@@ -150,20 +151,25 @@ struct character_predicate {
 [[nodiscard]] inline std::size_t literal_anchor(std::string_view literal)
 {
   if (literal.size() < 2U) { return 0U; }
-  auto best       = std::size_t{0};
+  auto pair_at = [literal](std::size_t position) {
+    return static_cast<std::uint16_t>((static_cast<std::uint8_t>(literal[position]) << 8U) |
+                                      static_cast<std::uint8_t>(literal[position + 1U]));
+  };
+  std::unordered_map<std::uint16_t, std::size_t> frequencies;
+  for (std::size_t position = 0; position + 1U < literal.size(); ++position) {
+    ++frequencies[pair_at(position)];
+  }
+  auto best       = std::size_t{1};
   auto best_count = literal.size();
   for (std::size_t candidate = 0; candidate + 1U < literal.size(); ++candidate) {
-    auto count = std::size_t{0};
-    for (std::size_t position = 0; position + 1U < literal.size(); ++position) {
-      count += literal[position] == literal[candidate] &&
-               literal[position + 1U] == literal[candidate + 1U];
-    }
+    auto count = frequencies.at(pair_at(candidate));
+    if (count == 1) { return candidate + 1U; }
     if (count < best_count) {
-      best       = candidate;
+      best       = candidate + 1U;
       best_count = count;
     }
   }
-  return best + 1U;
+  return best;
 }
 
 /**

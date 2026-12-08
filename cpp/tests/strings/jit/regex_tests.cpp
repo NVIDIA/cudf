@@ -67,7 +67,10 @@ TEST_F(RegexJitProgramTest, BackreferencesRejectReplacementLimit)
     "(a)", cudf::strings::detail::regex_jit::operation::REPLACE, options);
   cudf::test::strings_column_wrapper input({"aa"});
   auto result =
-    cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *program);
+    cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input},
+                                                     *program,
+                                                     cudf::get_default_stream(),
+                                                     cudf::get_current_device_resource_ref());
   cudf::test::strings_column_wrapper expected({"Xa"});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expected);
 }
@@ -87,10 +90,14 @@ TEST_F(RegexJitProgramTest, FixedWidthAlternativesMaterialization)
   using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
   LCW matches{{"abc", "abc"}, {"abc"}, {}};
   LCW fields{{"", "", ""}, {"", "a"}, {""}};
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::detail::regex_jit::execute_column(view, *findall),
-                                 matches);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::strings::detail::regex_jit::execute_column(view, *split),
-                                 fields);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::strings::detail::regex_jit::execute_column(
+      view, *findall, cudf::get_default_stream(), cudf::get_current_device_resource_ref()),
+    matches);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *cudf::strings::detail::regex_jit::execute_column(
+      view, *split, cudf::get_default_stream(), cudf::get_current_device_resource_ref()),
+    fields);
 }
 
 TEST_F(RegexJitProgramTest, ScopedFlags)
@@ -195,7 +202,10 @@ TEST_F(RegexJitProgramTest, ImmediateRequestMetadata)
 
   auto input = cudf::test::strings_column_wrapper({"a"});
   auto result =
-    cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *program);
+    cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input},
+                                                     *program,
+                                                     cudf::get_default_stream(),
+                                                     cudf::get_current_device_resource_ref());
   cudf::test::fixed_width_column_wrapper<cudf::size_type> expected({1});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*result, expected);
 }
@@ -206,7 +216,10 @@ TEST_F(RegexJitProgramTest, NullableAlternationDoesNotJoinSuccessiveBranches)
   auto prog  = cudf::strings::detail::regex_jit::get_spec(
     "a(bc|de|fg|)h", cudf::strings::detail::regex_jit::operation::CONTAINS);
   auto results =
-    cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *prog);
+    cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input},
+                                                     *prog,
+                                                     cudf::get_default_stream(),
+                                                     cudf::get_current_device_resource_ref());
   cudf::test::fixed_width_column_wrapper<bool> expected({false});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, expected);
 }
@@ -255,7 +268,10 @@ TEST_F(RegexJitProgramTest, PrioritySensitivePatternsPreserveMatchSpan)
       flags,
       cudf::strings::capture_groups::NON_CAPTURE);
     auto matches =
-      cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input}, *prog);
+      cudf::strings::detail::regex_jit::execute_column(cudf::strings_column_view{input},
+                                                       *prog,
+                                                       cudf::get_default_stream(),
+                                                       cudf::get_current_device_resource_ref());
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(matches->view(), expected);
   };
 
@@ -280,7 +296,8 @@ TEST_F(RegexJitProgramTest, IgnoreCaseCharacterClassRanges)
       cudf::strings::detail::regex_jit::operation::CONTAINS,
       {},
       cudf::strings::regex_flags::IGNORECASE);
-    auto results = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    auto results = cudf::strings::detail::regex_jit::execute_column(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     cudf::test::fixed_width_column_wrapper<bool> expected(expected_values.begin(),
                                                           expected_values.end());
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
@@ -367,7 +384,8 @@ TEST_F(RegexJitProgramTest, LookaroundMaterializationAndCaching)
       R"(a(?=b))",
       cudf::strings::detail::regex_jit::operation::FINDALL,
       {.span_cache_policy = cache});
-    auto actual = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    auto actual = cudf::strings::detail::regex_jit::execute_column(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     using LCW   = cudf::test::lists_column_wrapper<cudf::string_view>;
     LCW expected({{"a", "a"}, {}, {}});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, expected);
@@ -376,14 +394,16 @@ TEST_F(RegexJitProgramTest, LookaroundMaterializationAndCaching)
       R"(a(?=b))",
       cudf::strings::detail::regex_jit::operation::REPLACE,
       {.replacement = "x", .span_cache_policy = cache});
-    actual = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    actual = cudf::strings::detail::regex_jit::execute_column(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     cudf::test::strings_column_wrapper replaced({"xb xb", "ac", ""});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, replaced);
     program = cudf::strings::detail::regex_jit::get_spec(
       R"((?=(ab))a)",
       cudf::strings::detail::regex_jit::operation::REPLACE_WITH_BACKREFS,
       {.replacement = R"(\1)", .span_cache_policy = cache});
-    actual = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    actual = cudf::strings::detail::regex_jit::execute_column(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     cudf::test::strings_column_wrapper captured_replacement({"abb abb", "ac", ""});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, captured_replacement);
 
@@ -391,7 +411,8 @@ TEST_F(RegexJitProgramTest, LookaroundMaterializationAndCaching)
       R"((?<=a)b)",
       cudf::strings::detail::regex_jit::operation::SPLIT_RECORD,
       {.span_cache_policy = cache});
-    actual = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    actual = cudf::strings::detail::regex_jit::execute_column(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     LCW fields({{"a", " a", ""}, {"ac"}, {""}});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, fields);
   }
@@ -406,7 +427,10 @@ TEST_F(RegexJitProgramTest, NullableLookaroundRepeatCaptures)
     auto program = cudf::strings::detail::regex_jit::get_spec(
       pattern, cudf::strings::detail::regex_jit::operation::EXTRACT);
     auto actual =
-      cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+      cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input},
+                                                      *program,
+                                                      cudf::get_default_stream(),
+                                                      cudf::get_current_device_resource_ref());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(actual->view().column(0), expected);
   }
 }
@@ -417,7 +441,10 @@ TEST_F(RegexJitProgramTest, LookbehindNullableRepeatCaptures)
   auto program = cudf::strings::detail::regex_jit::get_spec(
     R"((?<=((?=a)a?)*)b)", cudf::strings::detail::regex_jit::operation::EXTRACT);
   auto actual =
-    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input},
+                                                    *program,
+                                                    cudf::get_default_stream(),
+                                                    cudf::get_current_device_resource_ref());
   cudf::test::strings_column_wrapper expected({"", "", "", "", ""},
                                               {true, true, true, false, true});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(actual->view().column(0), expected);
@@ -430,7 +457,10 @@ TEST_F(RegexJitProgramTest, LookbehindExternalWorkspace)
   auto program = cudf::strings::detail::regex_jit::get_spec(
     R"((?<=((a|aa){200}))b)", cudf::strings::detail::regex_jit::operation::EXTRACT);
   auto actual =
-    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input},
+                                                    *program,
+                                                    cudf::get_default_stream(),
+                                                    cudf::get_current_device_resource_ref());
   std::vector<std::string> captured{std::string(200, 'a'), "", ""};
   cudf::test::strings_column_wrapper first(
     captured.begin(), captured.end(), cudf::test::iterators::nulls_at({1, 2}));
@@ -450,7 +480,8 @@ TEST_F(RegexJitProgramTest, LookaroundEmptyMatches)
                    LCW const& expected) {
     auto program = cudf::strings::detail::regex_jit::get_spec(
       pattern, cudf::strings::detail::regex_jit::operation::COUNT);
-    auto actual = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    auto actual = cudf::strings::detail::regex_jit::execute_column(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     cudf::test::fixed_width_column_wrapper<cudf::size_type> expected_counts(counts.begin(),
                                                                             counts.end());
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, expected_counts);
@@ -459,7 +490,8 @@ TEST_F(RegexJitProgramTest, LookaroundEmptyMatches)
         pattern,
         cudf::strings::detail::regex_jit::operation::FINDALL,
         {.span_cache_policy = cache});
-      actual = cudf::strings::detail::regex_jit::execute_column(view, *program);
+      actual = cudf::strings::detail::regex_jit::execute_column(
+        view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
       CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, expected);
     }
   };
@@ -489,7 +521,10 @@ TEST_F(RegexJitProgramTest, LookbehindMalformedUtf8)
   auto program = cudf::strings::detail::regex_jit::get_spec(
     R"((?<=(.))a)", cudf::strings::detail::regex_jit::operation::EXTRACT);
   auto actual =
-    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input}, *program);
+    cudf::strings::detail::regex_jit::execute_table(cudf::strings_column_view{input},
+                                                    *program,
+                                                    cudf::get_default_stream(),
+                                                    cudf::get_current_device_resource_ref());
   cudf::test::strings_column_wrapper expected({"\x80", "\x80", "\xc3", "\xc2\x80", "\x80", "\x80"});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(actual->view().column(0), expected);
 }
@@ -520,12 +555,14 @@ TEST_F(RegexJitProgramTest, UpstreamLookaroundCaptures)
     auto view    = cudf::strings_column_view{input};
     auto program = cudf::strings::detail::regex_jit::get_spec(
       test.pattern, cudf::strings::detail::regex_jit::operation::CONTAINS);
-    auto contains = cudf::strings::detail::regex_jit::execute_column(view, *program);
+    auto contains = cudf::strings::detail::regex_jit::execute_column(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     cudf::test::fixed_width_column_wrapper<bool> matched({test.matches});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*contains, matched);
     program = cudf::strings::detail::regex_jit::get_spec(
       test.pattern, cudf::strings::detail::regex_jit::operation::EXTRACT);
-    auto extracted = cudf::strings::detail::regex_jit::execute_table(view, *program);
+    auto extracted = cudf::strings::detail::regex_jit::execute_table(
+      view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
     ASSERT_EQ(extracted->num_columns(), test.captures.size());
     for (std::size_t group = 0; group < test.captures.size(); ++group) {
       auto const& [value, valid] = test.captures[group];
@@ -560,7 +597,8 @@ TEST_F(RegexJitProgramTest, FindallOffsetsAndSpanCache)
     pattern,
     cudf::strings::detail::regex_jit::operation::FINDALL,
     {.span_cache_policy = cudf::strings::detail::regex_jit::span_cache_policy::FORCE});
-  auto results = cudf::strings::detail::regex_jit::execute_column(sv, *prog);
+  auto results = cudf::strings::detail::regex_jit::execute_column(
+    sv, *prog, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
@@ -583,7 +621,8 @@ TEST_F(RegexJitProgramTest, FindallNoMatchesOffsetsAndSpanCache)
     pattern,
     cudf::strings::detail::regex_jit::operation::FINDALL,
     {.span_cache_policy = cudf::strings::detail::regex_jit::span_cache_policy::OFF});
-  auto results = cudf::strings::detail::regex_jit::execute_column(sv, *prog);
+  auto results = cudf::strings::detail::regex_jit::execute_column(
+    sv, *prog, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 

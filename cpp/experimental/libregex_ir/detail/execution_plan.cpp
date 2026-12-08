@@ -586,6 +586,10 @@ std::optional<std::vector<std::uint32_t>> make_deterministic_alphabet(
   std::ranges::sort(boundaries);
   boundaries.erase(std::ranges::unique(boundaries).begin(), boundaries.end());
 
+  // Each interval tests every node before DFA state and transition limits apply.
+  constexpr std::size_t max_predicate_checks = 4U * 1024U * 1024U;
+  if (nodes.size() > max_predicate_checks / (boundaries.size() - 1U)) { return std::nullopt; }
+
   std::map<std::vector<std::uint64_t>, std::uint16_t> class_ids;
   std::vector<std::uint32_t> representatives;
   std::vector<deterministic_interval> intervals;
@@ -1173,14 +1177,18 @@ std::optional<deterministic_machine> make_assertion_deterministic_machine(
   };
 
   constexpr std::size_t max_table_items = 4U * 1024U * 1024U;
+  auto const transitions_per_state      = context_masks.size() * representatives->size();
+  auto const max_states                 = std::ranges::min(
+    {static_cast<std::size_t>(machine.state_mask),
+                     ir.options.limits.max_states,
+                     std::ranges::min(max_table_items, ir.options.limits.max_transitions) / transitions_per_state});
+  if (max_states == 0) { return std::nullopt; }
+
   std::map<std::vector<std::size_t>, std::uint16_t> state_ids;
   std::vector<std::vector<std::size_t>> states{{graph.entry}};
   state_ids.emplace(states.front(), 0);
   machine.dead_state = std::numeric_limits<std::uint16_t>::max();
   for (std::size_t state_index = 0; state_index < states.size(); ++state_index) {
-    if (states.size() * context_masks.size() * representatives->size() > max_table_items) {
-      return std::nullopt;
-    }
     for (auto context : context_masks) {
       auto seeds = states[state_index];
       if (scan_input) {
@@ -1200,7 +1208,7 @@ std::optional<deterministic_machine> make_assertion_deterministic_machine(
         auto existing        = state_ids.find(next);
         std::uint16_t target = 0;
         if (existing == state_ids.end()) {
-          if (states.size() >= machine.state_mask) { return std::nullopt; }
+          if (states.size() >= max_states) { return std::nullopt; }
           target = static_cast<std::uint16_t>(states.size());
           state_ids.emplace(next, target);
           states.push_back(std::move(next));
@@ -1644,78 +1652,13 @@ std::optional<deterministic_machine> make_deterministic_machine(instruction_ir c
 
   auto start_state = closure({block_starts[ir.entry]});
 
-  constexpr std::uint32_t unicode_limit = 0x110000;
-  std::vector<std::uint32_t> boundaries{0, 256, unicode_limit};
-  for (auto& node : nodes) {
-    if (!node.consumes) { continue; }
-    if (node.predicate.recognized == predicate_class::ANY && !node.predicate.matches_newline) {
-      boundaries.insert(boundaries.end(), {10, 11});
-      if (node.predicate.extended_newline) {
-        boundaries.insert(boundaries.end(), {13, 14, 133, 134, 8232, 8234});
-      }
-    }
-    for (auto range : node.predicate.ranges) {
-      auto first = static_cast<std::uint32_t>(range.first);
-      auto last  = static_cast<std::uint32_t>(range.last);
-      if (first < unicode_limit) { boundaries.push_back(first); }
-      if (last < unicode_limit - 1) { boundaries.push_back(last + 1); }
-    }
-  }
-  std::ranges::sort(boundaries);
-  boundaries.erase(std::ranges::unique(boundaries).begin(), boundaries.end());
-
-  std::map<std::vector<std::uint64_t>, std::uint16_t> class_ids;
-  std::vector<std::uint32_t> representatives;
-  std::vector<deterministic_interval> intervals;
-  for (std::size_t index = 0; index + 1 < boundaries.size(); ++index) {
-    auto first = boundaries[index];
-    auto last  = boundaries[index + 1] - 1;
-    if (first > last || first >= unicode_limit) { continue; }
-    auto signature = empty_bits();
-    for (std::size_t node_index = 0; node_index < nodes.size(); ++node_index) {
-      if (nodes[node_index].consumes &&
-          nodes[node_index].predicate.matches(static_cast<char32_t>(first))) {
-        set_machine_bit(signature, node_index);
-      }
-    }
-    auto existing          = class_ids.find(signature);
-    std::uint16_t class_id = 0;
-    if (existing == class_ids.end()) {
-      if (class_ids.size() >= 32767) { return std::nullopt; }
-      class_id = static_cast<std::uint16_t>(class_ids.size());
-      class_ids.emplace(std::move(signature), class_id);
-      representatives.push_back(first);
-    } else {
-      class_id = existing->second;
-    }
-    intervals.push_back({first, last, class_id});
-  }
-  if (class_ids.empty()) { return std::nullopt; }
-
   deterministic_machine machine;
-  machine.class_count        = static_cast<std::uint16_t>(class_ids.size());
-  machine.scan_input         = scan_input && !begin_anchor.has_value();
-  machine.accept_at_end      = ir.control.require_end;
-  machine.accept_assertion   = end_assertion;
-  machine.state_mask         = preserve_priority ? 16383U : 32767U;
-  std::size_t interval_index = 0;
-  for (std::size_t value = 0; value < machine.byte_classes.size(); ++value) {
-    while (interval_index + 1 < intervals.size() && value > intervals[interval_index].last) {
-      ++interval_index;
-    }
-    machine.byte_classes[value] = intervals[interval_index].class_id;
-  }
-  for (auto interval : intervals) {
-    if (interval.last < 256) { continue; }
-    interval.first = std::ranges::max(interval.first, 256U);
-    if (!machine.unicode_intervals.empty() &&
-        machine.unicode_intervals.back().class_id == interval.class_id &&
-        machine.unicode_intervals.back().last + 1 == interval.first) {
-      machine.unicode_intervals.back().last = interval.last;
-    } else {
-      machine.unicode_intervals.push_back(interval);
-    }
-  }
+  machine.scan_input       = scan_input && !begin_anchor.has_value();
+  machine.accept_at_end    = ir.control.require_end;
+  machine.accept_assertion = end_assertion;
+  machine.state_mask       = preserve_priority ? 16383U : 32767U;
+  auto representatives     = make_deterministic_alphabet(nodes, machine);
+  if (!representatives) { return std::nullopt; }
 
   auto max_dfa_states                   = static_cast<std::size_t>(machine.state_mask);
   constexpr std::size_t max_table_items = 4 * 1024 * 1024;
@@ -1731,8 +1674,8 @@ std::optional<deterministic_machine> make_deterministic_machine(instruction_ir c
   auto strict_one_pass = !machine_bit(start_state.bits, accept_bit);
   auto terminal_accept = true;
   for (std::size_t state_index = 0; state_index < states.size(); ++state_index) {
-    if (states.size() * representatives.size() > max_table_items) { return std::nullopt; }
-    for (auto representative : representatives) {
+    if (states.size() * representatives->size() > max_table_items) { return std::nullopt; }
+    for (auto representative : *representatives) {
       std::vector<std::size_t> seeds;
       std::vector<deterministic_capture_action> transition_captures;
       std::vector<deterministic_capture_action> deferred_accept_captures;
@@ -2018,11 +1961,11 @@ std::optional<execution_plan::fixed_ascii_suffix> execution_plan::fixed_ascii_su
           if (!predicates.empty()) { return std::nullopt; }
           begins = true;
         } else if (assertion->kind == assertion_kind::END_INPUT) {
-          if (consumed.size() != 0U) { return std::nullopt; }
+          if (ends || !consumed.empty()) { return std::nullopt; }
           ends = true;
         } else if (assertion->kind == assertion_kind::END_LINE && !ir_.options.multiline &&
                    !ir_.options.extended_newline) {
-          if (consumed.size() != 0U) { return std::nullopt; }
+          if (ends || !consumed.empty()) { return std::nullopt; }
           ends     = true;
           line_end = true;
         } else {
@@ -2117,7 +2060,7 @@ std::optional<execution_plan::string_operation> execution_plan::string_operation
         } else if (assertion->kind == assertion_kind::END_INPUT ||
                    (assertion->kind == assertion_kind::END_LINE && !ir_.options.multiline &&
                     !ir_.options.extended_newline)) {
-          if (literal.empty()) { return std::nullopt; }
+          if (literal.empty() || explicit_end) { return std::nullopt; }
           ends              = true;
           line_end          = assertion->kind == assertion_kind::END_LINE;
           explicit_boundary = true;

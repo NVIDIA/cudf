@@ -143,16 +143,22 @@ instruction_ir lower(automata_ir const& automata, operation const& selected)
     case operation_kind::SPLIT: result.control = {true, false, result_shape::SPLIT_FIELDS}; break;
   }
   result.reverse = automata.reverse;
+  std::vector<bool> negative_assertions(automata.lookarounds.size());
+  if (!negative_assertions.empty()) {
+    for (auto const& state : automata.states) {
+      if (state.kind == automata_state_kind::ASSERTION &&
+          state.assertion == assertion_kind::LOOKAROUND && state.negative) {
+        negative_assertions[state.operand_index] = true;
+      }
+    }
+  }
+  result.lookarounds.reserve(automata.lookarounds.size());
   for (std::size_t index = 0; index < automata.lookarounds.size(); ++index) {
     // Captures inside a negative assertion cannot escape it. Its complete
     // subtree therefore needs only a Boolean result, even for EXTRACT/REPLACE.
-    auto negative = std::ranges::any_of(automata.states, [&](auto& state) {
-      return state.kind == automata_state_kind::ASSERTION &&
-             state.assertion == assertion_kind::LOOKAROUND && state.operand_index == index &&
-             state.negative;
-    });
-    auto program  = negative ? lower(automata.lookarounds[index], {operation_kind::MATCHES, {}})
-                             : lower(automata.lookarounds[index], selected);
+    auto program                = negative_assertions[index]
+                                    ? lower(automata.lookarounds[index], {operation_kind::MATCHES, {}})
+                                    : lower(automata.lookarounds[index], selected);
     program.assertion_program   = true;
     program.control.scan_input  = false;
     program.control.require_end = false;

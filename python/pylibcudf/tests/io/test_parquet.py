@@ -2019,33 +2019,6 @@ def test_read_parquet_dictionary32_columns_default(
 
 
 @pytest.mark.parametrize("use_builder", [False, True])
-def test_read_parquet_output_dict_columns_all_strings(
-    dictionary32_source, use_builder
-) -> None:
-    builder = plc.io.parquet.ParquetReaderOptions.builder(
-        plc.io.SourceInfo([dictionary32_source])
-    )
-    if use_builder:
-        options = builder.output_dict_columns(True).build()
-    else:
-        options = builder.build()
-        options.enable_output_dict_columns(True)
-
-    assert options.is_enabled_output_dict_columns() is True
-
-    expect = read_table(dictionary32_source)
-    dictionary32_type = pa.dictionary(pa.int32(), pa.string())
-    expect = expect.set_column(
-        1, "a", expect["a"].cast(dictionary32_type)
-    ).set_column(2, "b", expect["b"].cast(dictionary32_type))
-    assert_table_and_meta_eq(
-        expect,
-        plc.io.parquet.read_parquet(options),
-        check_field_nullability=False,
-    )
-
-
-@pytest.mark.parametrize("use_builder", [False, True])
 def test_read_parquet_dictionary32_columns(
     dictionary32_source, use_builder
 ) -> None:

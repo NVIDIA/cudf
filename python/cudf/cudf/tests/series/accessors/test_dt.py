@@ -924,6 +924,21 @@ def test_utc_pandas_compatible(op):
         assert_eq(expect, got)
 
 
+@pytest.mark.parametrize("target", ["UTC", datetime.timezone.utc])
+def test_tz_convert_utc_name_from_zoneinfo_utc_pandas_compatible(target):
+    naive = pd.Series(pd.to_datetime([1_700_000_000, None], unit="s"))
+    expect = naive.dt.tz_localize(zoneinfo.ZoneInfo("UTC")).dt.tz_convert(
+        target
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        localized = cudf.from_pandas(naive).dt.tz_localize(
+            zoneinfo.ZoneInfo("UTC")
+        )
+        got = localized.dt.tz_convert(target)
+        assert got.dtype.tz is expect.dtype.tz
+        assert_eq(expect, got)
+
+
 @pytest.mark.parametrize("method", ["round", "floor", "ceil"])
 @pytest.mark.parametrize(
     "tz", [zoneinfo.ZoneInfo("UTC"), datetime.timezone.utc]

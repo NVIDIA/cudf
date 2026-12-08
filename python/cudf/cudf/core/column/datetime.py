@@ -1257,19 +1257,21 @@ class DatetimeTZColumn(DatetimeColumn):
     ) -> DatetimeColumn | DatetimeTZColumn:
         if tz is None:
             return self._utc_time
-        # Compare tz objects directly: ZoneInfo("UTC") and
-        # datetime.timezone.utc share the name "UTC" but are different dtypes.
-        elif tz == (str(self.tz) if isinstance(tz, str) else self.tz):
-            return self.copy()
 
         if isinstance(self.dtype, pd.ArrowDtype):
+            if tz == (str(self.tz) if isinstance(tz, str) else self.tz):
+                return self.copy()
             target_dtype: DtypeObj = pd.ArrowDtype(
                 pa.timestamp(self.time_unit, tz)  # type: ignore[call-overload]
             )
         else:
+            # Resolve the target before the no-op check: in pandas 3 the
+            # name "UTC" means datetime.timezone.utc, not ZoneInfo("UTC").
             target_dtype = get_compatible_timezone(
                 pd.DatetimeTZDtype(self.time_unit, tz)
             )
+            if target_dtype.tz == self.tz:
+                return self.copy()
         return cast(
             "DatetimeTZColumn",
             ColumnBase.create(self.plc_column, target_dtype),

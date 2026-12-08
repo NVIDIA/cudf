@@ -52,7 +52,6 @@
 #include <limits>
 #include <locale>
 #include <memory>
-#include <numeric>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -8828,14 +8827,15 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
 TEST_F(ParquetReaderTest, TimestampOverflowPolicyLargeColumn)
 {
   // The overflowing value is in the second warp of the decode block, not the first
-  constexpr int num_rows     = 64;
-  constexpr int overflow_row = 32;
-  std::vector<int64_t> values(num_rows);
-  std::iota(values.begin(), values.end(), int64_t{0});
-  values[overflow_row] = std::numeric_limits<int64_t>::max() / 1000 + 1;
+  constexpr int num_rows           = 64;
+  constexpr int overflow_row       = 32;
+  constexpr int64_t overflowing_ms = std::numeric_limits<int64_t>::max() / 1000 + 1;
+  auto const values =
+    cuda::make_transform_iterator(cuda::counting_iterator<int64_t>{0},
+                                  [](int64_t i) { return i == overflow_row ? overflowing_ms : i; });
 
-  auto const col = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>(
-    values.begin(), values.end());
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>(values, values + num_rows);
   auto const tbl      = cudf::table_view{{col}};
   auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicyLargeColumn.parquet");
   auto metadata       = cudf::io::table_input_metadata{tbl};

@@ -105,11 +105,7 @@ from cudf.core.resample import DataFrameResampler
 from cudf.core.series import Series
 from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
-from cudf.options import (
-    _pandas_fallback_method,
-    _take_pandas_fallback,
-    get_option,
-)
+from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
@@ -3752,7 +3748,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         return df if not inplace else None
 
     @_performance_tracking
-    @_pandas_fallback_method
     def fillna(
         self,
         value,
@@ -3805,7 +3800,6 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         1  2  4
         2  3  5
         """
-        allow_pandas_fallback = _take_pandas_fallback()
         if isinstance(value, (pd.Series, pd.DataFrame)):
             value = from_pandas(value)
         if isinstance(value, Series):
@@ -3825,11 +3819,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 for key, value in value.items()
             }
         return super()._fillna(
-            value=value,
-            axis=axis,
-            inplace=inplace,
-            limit=limit,
-            allow_pandas_fallback=allow_pandas_fallback,
+            value=value, axis=axis, inplace=inplace, limit=limit
         )
 
     @_performance_tracking

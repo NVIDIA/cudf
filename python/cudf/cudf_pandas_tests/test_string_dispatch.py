@@ -1,40 +1,12 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import asyncio
-
 import pandas as xpd
 import pytest
 
-import cudf
 from cudf.pandas.fast_slow_proxy import _State
 
 pd = xpd._fsproxy_slow
-
-
-def test_pipe_does_not_enable_pandas_fallback_for_native_calls():
-    calls = []
-
-    def native_count(_):
-        calls.append(None)
-        return (
-            cudf.Series(["1"], dtype=object)
-            .str.count("1")
-            .to_arrow()
-            .to_pylist()
-        )
-
-    series = xpd.Series([1])
-    assert series.pipe(native_count) == [1]
-
-    async def count_later():
-        async def count():
-            return native_count(None)
-
-        return await series.pipe(lambda _: asyncio.create_task(count()))
-
-    assert asyncio.run(count_later()) == [1]
-    assert len(calls) == 2
 
 
 @pytest.mark.parametrize(
@@ -49,24 +21,13 @@ def test_non_null_inferred_strings_stay_on_gpu(method, args):
     pd.testing.assert_series_equal(result.as_cpu_object(), expected)
 
 
-def test_fillna_does_not_enable_pandas_fallback_in_mapping_callback():
-    native = cudf.Series(["1", None], dtype=object)
-
-    class FillValues(dict):
-        def items(self):
-            try:
-                native.str.count("1")
-                native.fillna(pd.NA)
-            except (NotImplementedError, cudf.errors.MixedTypeError):
-                return {"a": 42.0}.items()
-            return super().items()
-
-    frame = xpd.DataFrame({"a": [1.0, None]})
-    result = frame.fillna(FillValues(a=1.0))
-    assert result._fsproxy_state is _State.FAST
-    pd.testing.assert_frame_equal(
-        result.as_cpu_object(), pd.DataFrame({"a": [1.0, 1.0]})
-    )
+def test_object_string_fillna_preserves_pandas_na():
+    values = ["1", None]
+    result = xpd.Series(values, dtype=object).fillna(pd.NA)
+    expected = pd.Series(values, dtype=object).fillna(pd.NA)
+    assert result._fsproxy_state is _State.SLOW
+    assert result.as_cpu_object().iloc[1] is pd.NA
+    pd.testing.assert_series_equal(result.as_cpu_object(), expected)
 
 
 @pytest.mark.parametrize("brackets", [False, True])

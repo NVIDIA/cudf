@@ -69,3 +69,34 @@ def test_hconcat_fallback_assembles_shared_inputs(
     assert tracer.row_count == expected.height
     if expected.height:
         assert tracer.chunk_count == 1
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("ordinary_consumer", [False, True])
+def test_fallback_reuses_shared_input_assembly(
+    spmd_engine_factory, monkeypatch, ordinary_consumer
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="silent")
+    )
+    source = pl.LazyFrame({"a": [None, 1, None, 3]})
+    expressions = [
+        pl.col("a").forward_fill().alias("left"),
+        pl.col("a").backward_fill().alias("right"),
+    ]
+    if ordinary_consumer:
+        expressions.append(pl.col("a").alias("original"))
+    query = pl.concat([source.select(e) for e in expressions], how="horizontal")
+    concatenate = repartition_actors.concatenate_actor
+    assemblies = 0
+
+    async def count_assemblies(context, comm, ir, *args, **kwargs):
+        nonlocal assemblies
+        assemblies += tuple(ir.schema) == ("a",)
+        await concatenate(context, comm, ir, *args, **kwargs)
+
+    monkeypatch.setattr(repartition_actors, "concatenate_actor", count_assemblies)
+    expected = pl.concat([source] * engine.nranks).select(expressions).collect()
+    result = query.collect(engine=engine)
+    assert_frame_equal(result, expected)
+    assert assemblies == 1

@@ -415,9 +415,11 @@ def test_lazy_fallback_warning_timing(
         lowering = lower_ir_graph(
             ir, ConfigOptions.from_polars_engine(engine), StatsCollector()
         )
-        assert pickle.loads(pickle.dumps(lowering.lowered)) == lowering.lowered
-        assert not caught
-        assert_frame_equal(query.collect(engine=engine), expected)
+        lowering_warning_count = len(caught)
+        result = query.collect(engine=engine)
+    assert lowering_warning_count == 0
+    assert pickle.loads(pickle.dumps(lowering.lowered)) == lowering.lowered
+    assert_frame_equal(result, expected)
     assert len(caught) == (
         engine.comm.rank == 0 and (rows_per_partition == 2 or engine.nranks > 1)
     )
@@ -445,3 +447,28 @@ def test_lazy_fallback_duplicated_input(spmd_engine_factory):
         warnings.simplefilter("always")
         assert_frame_equal(query.collect(engine=engine), pl.DataFrame({"a": [4]}))
     assert not caught
+
+
+@pytest.mark.spmd
+def test_lazy_fallback_warning_error_on_all_ranks(spmd_engine_factory):
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn-lazy")
+    )
+    query = pl.LazyFrame({"a": [None, 1, None, 3]}).select(pl.col("a").forward_fill())
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", UserWarning)
+        error = None
+        try:
+            query.collect(engine=engine)
+        except Exception as exc:
+            error = exc
+    result = pl.LazyFrame({"a": [1]}).select(pl.col("a").sum()).collect(engine=engine)
+    assert_frame_equal(result, pl.DataFrame({"a": [engine.nranks]}))
+
+    assert error is not None
+    matcher = pytest.RaisesGroup(
+        pytest.RaisesExc(Exception, match="fill_null|lazy fallback warning"),
+        flatten_subgroups=True,
+        allow_unwrapped=True,
+    )
+    assert matcher.matches(error), matcher.fail_reason

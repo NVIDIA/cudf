@@ -40,12 +40,13 @@ from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     chunk_to_frame,
+    collective_error_scope,
     empty_table_chunk,
     gather_in_task_group,
     process_children,
     recv_metadata,
     send_metadata,
-    warn_if_fallback,
+    warn_on_rank_zero,
 )
 from cudf_polars.streaming.io import (
     StreamingScan,
@@ -947,16 +948,17 @@ async def callback_sink_actor(
                                 )
                                 await consumer.consume(chunk)
 
-        if consumer is not None:
-            await consumer.finish()
+        async with collective_error_scope(
+            context, comm, collective_id, "Callback finalization"
+        ):
+            if consumer is not None:
+                await consumer.finish()
 
-        empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
-        await ch_out.send(context, Message(0, empty_chunk))
-        await ch_out.drain(context)
-        if warning_message is not None:
-            await warn_if_fallback(
-                context, comm, collective_id, warning_message, (ch_in,), (metadata,)
-            )
+            empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
+            await ch_out.send(context, Message(0, empty_chunk))
+            await ch_out.drain(context)
+        if warning_message is not None and not metadata.duplicated:
+            await warn_on_rank_zero(context, comm, collective_id, warning_message)
 
 
 @generate_ir_sub_network.register(CallbackSink)

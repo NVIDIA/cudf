@@ -334,8 +334,9 @@ def test_callback_sink_empty_rank_zero(spmd_engine_factory, tmp_path):
 
 @pytest.mark.spmd
 @pytest.mark.parametrize("parallel_sink_batches", [False, True])
+@pytest.mark.parametrize("copies", [1, 2])
 def test_callback_sink_duplicated_input(
-    spmd_engine_factory, tmp_path, parallel_sink_batches
+    spmd_engine_factory, tmp_path, parallel_sink_batches, copies
 ):
     engine = spmd_engine_factory(
         StreamingOptions(
@@ -350,6 +351,7 @@ def test_callback_sink_duplicated_input(
             file.write(json.dumps(batch.to_dict(as_series=False)) + "\n")
 
     df = pl.LazyFrame({"x": [engine.comm.rank + 1]}).select(pl.col("x").sum())
+    df = pl.concat([df] * copies)
     df.sink_batches(
         write_batch,
         maintain_order=not parallel_sink_batches,
@@ -357,7 +359,7 @@ def test_callback_sink_duplicated_input(
     )
     if engine.comm.rank == 0:
         batches = [json.loads(line) for line in output.read_text().splitlines()]
-        assert batches == [{"x": [sum(range(1, engine.comm.nranks + 1))]}]
+        assert batches == [{"x": [sum(range(1, engine.comm.nranks + 1))]}] * copies
     else:
         assert not output.exists()
 
@@ -373,3 +375,29 @@ def test_callback_sink_pickle_metadata():
         CallbackSink.load_function(bytes((1, other_minor, 0)) + payload)
     with pytest.raises(ValueError, match="Invalid Polars callback serialization"):
         CallbackSink.load_function(b"\x02" + version + payload)
+
+
+@pytest.mark.spmd
+def test_callback_finalization_error_on_all_ranks(spmd_engine_factory):
+    engine = spmd_engine_factory(StreamingOptions(fallback_mode="warn-lazy"))
+
+    def fail(batch):
+        raise ValueError("callback failed")
+
+    query = pl.LazyFrame({"a": range(4)}).sink_batches(
+        fail, chunk_size=10 * engine.nranks, lazy=True
+    )
+    error = None
+    try:
+        query.collect(engine=engine)
+    except Exception as exc:
+        error = exc
+    result = pl.LazyFrame({"a": [1]}).select(pl.col("a").sum()).collect(engine=engine)
+    assert result["a"].to_list() == [engine.nranks]
+    assert error is not None
+    matcher = pytest.RaisesGroup(
+        pytest.RaisesExc(Exception, match="(?i)callback.*failed"),
+        flatten_subgroups=True,
+        allow_unwrapped=True,
+    )
+    assert matcher.matches(error), matcher.fail_reason

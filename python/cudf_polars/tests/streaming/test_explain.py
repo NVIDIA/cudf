@@ -530,6 +530,15 @@ def test_explain_conditional_join_shows_predicate():
     assert "c_val > avg_val" in plan
 
 
+def test_explain_fallback_shows_operation():
+    query = pl.LazyFrame({"k": [1, 1], "v": [2, 3]}).group_by("k").median()
+    engine = pl.GPUEngine(
+        executor="streaming", executor_options={"fallback_mode": "silent"}
+    )
+    plan = explain_query(query, engine, physical=True)
+    assert "FALLBACK GROUPBY ('k',)" in plan
+
+
 def test_explain_physical_plan(tmp_path, df):
     make_partitioned_source(df, tmp_path, fmt="parquet", n_files=5)
 

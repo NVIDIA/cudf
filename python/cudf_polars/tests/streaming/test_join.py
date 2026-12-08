@@ -6,7 +6,6 @@
 from __future__ import annotations
 
 import asyncio
-import warnings
 
 import pytest
 
@@ -473,7 +472,8 @@ def test_join_conditional(
 @pytest.mark.engine_params(["spmd", "spmd-small"])
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("empty", [False, True])
-def test_join_conditional_build_size(reverse, empty, streaming_engine_factory):
+@pytest.mark.parametrize("shared", [False, True])
+def test_join_conditional_build_size(reverse, empty, shared, streaming_engine_factory):
     engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
@@ -482,18 +482,26 @@ def test_join_conditional_build_size(reverse, empty, streaming_engine_factory):
             fallback_mode="warn-lazy",
         )
     )
-    # The wider input has fewer partitions but needs more memory to assemble.
+    # The separate wide input has fewer partitions but needs more memory to assemble.
     narrow = pl.LazyFrame({"x": range(8)})
     wide = pl.LazyFrame({"y": [4], "payload": ["a" * 10_000]})
+    if shared:
+        narrow = narrow.cache()
+        wide = narrow.select(
+            pl.col("x").alias("y"), pl.lit("a" * 10_000).alias("payload")
+        )
     if empty:
         wide = wide.filter(pl.col("y") < 0)
     left, right = (wide, narrow) if reverse else (narrow, wide)
     query = left.join_where(right, pl.col("x") < pl.col("y"))
-    with warnings.catch_warnings(record=True) as caught:
-        warnings.simplefilter("always")
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="ConditionalJoin not supported for multiple partitions.",
+        when=engine.comm.rank == 0 and (not empty or engine.nranks > 1),
+    ):
         result = query.collect(engine=engine)
-    assert len(caught) == (engine.comm.rank == 0 and (not empty or engine.nranks > 1))
-    result = allgather_polars_dataframe(engine=engine, local_df=result, op_id=0)
+        result = allgather_polars_dataframe(engine=engine, local_df=result, op_id=0)
     expected = (
         pl.concat([left] * engine.nranks)
         .join_where(pl.concat([right] * engine.nranks), pl.col("x") < pl.col("y"))
@@ -505,12 +513,13 @@ def test_join_conditional_build_size(reverse, empty, streaming_engine_factory):
 @pytest.mark.spmd
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("exceeds_limit", [False, True])
+@pytest.mark.parametrize("other_fits", [False, True])
 def test_join_conditional_build_row_limit(
-    reverse, exceeds_limit, spmd_engine_factory, monkeypatch
+    reverse, exceeds_limit, other_fits, spmd_engine_factory, monkeypatch
 ):
     engine = spmd_engine_factory(
         StreamingOptions(
-            max_rows_per_partition=2,
+            max_rows_per_partition=2 if other_fits else 6,
             dynamic_planning={"sample_byte_count": 1},
             fallback_mode="silent",
         )
@@ -521,10 +530,14 @@ def test_join_conditional_build_row_limit(
         "cudf_polars.streaming.actor_graph.join.CUDF_ROW_LIMIT", row_limit
     )
     narrow = pl.LazyFrame({"x": range(8)})
-    wide = pl.LazyFrame({"y": [-1], "payload": ["a" * 10_000]})
+    if not other_fits:
+        # Sampling the shorter first chunk underestimates the build's row count.
+        narrow = pl.concat([narrow.slice(0, 2), narrow.slice(2)])
+    wide_rows = 1 if other_fits else 8
+    wide = pl.LazyFrame({"y": [-1] * wide_rows, "payload": ["a" * 10_000] * wide_rows})
     left, right = (wide, narrow) if reverse else (narrow, wide)
     query = left.join_where(right, pl.col("x") < pl.col("y"))
-    if exceeds_limit:
+    if exceeds_limit and not other_fits:
         match = (
             f"ConditionalJoin single-partition GPU fallback cannot assemble the "
             f"selected build input has {row_count} rows, exceeding the cuDF table row "

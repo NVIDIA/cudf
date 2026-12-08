@@ -403,6 +403,47 @@ async def recv_metadata(ch: Channel[TableChunk], ctx: Context) -> ChannelMetadat
     return ChannelMetadata.from_message(msg)
 
 
+@asynccontextmanager
+async def collective_error_scope(
+    context: Context,
+    comm: Communicator,
+    collective_id: int,
+    operation: str,
+) -> AsyncIterator[None]:
+    """
+    Agree on rank-local failures after prior collectives have closed.
+
+    Every rank must enter this scope with the same collective ID. The body
+    must not run collectives that a local exception could skip.
+    """
+    error: Exception | None = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    (failed,) = await allgather_reduce(
+        context, comm, collective_id, int(error is not None)
+    )
+    if error is not None:
+        raise error
+    if failed:
+        raise RuntimeError(f"{operation} failed on another rank")
+
+
+async def warn_on_rank_zero(
+    context: Context,
+    comm: Communicator,
+    collective_id: int,
+    message: str,
+) -> None:
+    """Warn on rank 0 and report emission failures to every participating rank."""
+    async with collective_error_scope(
+        context, comm, collective_id, "Emitting a lazy fallback warning"
+    ):
+        if comm.rank == 0:
+            warnings.warn(message, stacklevel=2)
+
+
 async def warn_if_fallback(
     context: Context,
     comm: Communicator,
@@ -423,8 +464,8 @@ async def warn_if_fallback(
     (count,) = await allgather_reduce(
         context, comm, collective_id, int(needed_fallback)
     )
-    if count and comm.rank == 0:
-        warnings.warn(message, stacklevel=2)
+    if count:
+        await warn_on_rank_zero(context, comm, collective_id, message)
 
 
 def _make_hash_shuffle_metadata(
@@ -724,9 +765,9 @@ async def concat_batch(
             ],
             context=ir_context,
         )
-    return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
-    )
+        return TableChunk.from_pylibcudf_table(
+            df.table, df.stream, exclusive_view=True, br=context.br()
+        )
 
 
 async def evaluate_batch(

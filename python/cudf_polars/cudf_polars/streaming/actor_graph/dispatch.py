@@ -19,6 +19,7 @@ if TYPE_CHECKING:
 
     import cudf_polars.quent._context
     from cudf_polars.dsl.ir import IR, IRExecutionContext
+    from cudf_polars.streaming.actor_graph.repartition import FallbackInput
     from cudf_polars.streaming.actor_graph.utils import ChannelManager
     from cudf_polars.streaming.base import (
         PartitionInfo,
@@ -78,6 +79,8 @@ class GenState(TypedDict):
     config_options: ConfigOptions[StreamingExecutor]
     partition_info: MutableMapping[IR, PartitionInfo]
     fanout_nodes: dict[IR, FanoutInfo]
+    fallback_input_counts: dict[IR, int]
+    fallback_inputs: dict[IR, FallbackInput]
     ir_context: IRExecutionContext
     max_concurrent_io_tasks: MaxConcurrentIOTasks
     stats: StatsCollector

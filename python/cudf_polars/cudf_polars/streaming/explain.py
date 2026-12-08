@@ -32,6 +32,7 @@ from cudf_polars.dsl.ir import (
 from cudf_polars.dsl.translate import Translator
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.streaming.base import IOPartitionFlavor
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.filter_hint import JoinWithPrefilter, PushdownFilterHint
 from cudf_polars.streaming.io import StreamingScan, scan_partition_plan
 from cudf_polars.streaming.parallel import lower_ir_graph, optimize_with_stats
@@ -374,6 +375,11 @@ def _repr_header(offset: str, label: str, schema: tuple | dict | None) -> str:
 @functools.singledispatch
 def _repr_ir(ir: IR, *, offset: str = "") -> str:
     return _repr_header(offset, type(ir).__name__.upper(), ir.schema)
+
+
+@_repr_ir.register
+def _(ir: Fallback, *, offset: str = "") -> str:
+    return f"{offset}FALLBACK {_repr_ir(ir.operation)}"
 
 
 @_repr_ir.register

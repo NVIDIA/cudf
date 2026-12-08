@@ -884,12 +884,9 @@ def test_over_in_filter_unsupported(
             max_rows_per_partition=rows_per_partition, fallback_mode="warn"
         ),
     )
-    q = pl.concat(
-        [
-            pl.LazyFrame({"k": ["x", "y"], "v": [3, 2]}),
-            pl.LazyFrame({"k": ["x", "y"], "v": [5, 7]}),
-        ]
-    ).filter(pl.len().over("k") == 2)
+    q = pl.LazyFrame({"k": ["x", "y", "x", "y"], "v": [3, 2, 5, 7]}).filter(
+        pl.len().over("k") == 2
+    )
     with warns_on_spmd(
         engine,
         UserWarning,

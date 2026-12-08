@@ -271,8 +271,13 @@ def generate_network(
     """
     # Count the number of IR dependencies
     ir_dep_count: defaultdict[IR, int] = defaultdict(int)
+    fallback_input_counts: defaultdict[IR, int] = defaultdict(int)
     for node in traversal([ir]):
         for child in node.children:
+            if isinstance(node, Fallback):
+                fallback_input_counts[child] += 1
+                if fallback_input_counts[child] > 1:
+                    continue
             ir_dep_count[child] += 1
 
     # Determine which nodes need fanout
@@ -290,6 +295,8 @@ def generate_network(
         "config_options": config_options,
         "partition_info": partition_info,
         "fanout_nodes": fanout_nodes,
+        "fallback_input_counts": dict(fallback_input_counts),
+        "fallback_inputs": {},
         "ir_context": ir_context,
         "max_concurrent_io_tasks": config_options.executor.max_concurrent_io_tasks,
         "stats": stats,

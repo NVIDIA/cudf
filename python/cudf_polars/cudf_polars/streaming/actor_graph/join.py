@@ -75,6 +75,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     process_children,
     recv_metadata,
     replay_buffered_channel,
+    run_with_reservation,
     sample_inputs,
     send_metadata,
     shutdown_on_error,
@@ -834,19 +835,17 @@ async def _join_chunks(
                 *right_chunk.table_view().columns(),
             )
         )
-        with opaque_memory_usage(
-            await reserve_memory(context, size=input_bytes, net_memory_delta=0)
-        ):
-            df = await ir_context.to_thread(
-                partial(
-                    evaluate_ir,
-                    ir,
-                    chunk_to_frame(left_chunk, left),
-                    chunk_to_frame(right_chunk, right),
-                    context=ir_context,
-                )
-            )
-            del left_chunk, right_chunk
+        df = await run_with_reservation(
+            context,
+            ir_context,
+            input_bytes,
+            evaluate_ir,
+            ir,
+            chunk_to_frame(left_chunk, left),
+            chunk_to_frame(right_chunk, right),
+            context=ir_context,
+        )
+        del left_chunk, right_chunk
 
         output_chunk = TableChunk.from_pylibcudf_table(
             df.table, df.stream, exclusive_view=True, br=context.br()

@@ -249,6 +249,19 @@ def test_fixed_size_rolling_mean(engine, center) -> None:
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize("center", [False, True], ids=["trailing", "centered"])
+def test_fixed_size_rolling_with_columns_long_overlap(
+    streaming_engine_factory, center
+) -> None:
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=1, fallback_mode="raise"),
+    )
+    df = pl.LazyFrame({"x": [float(i) for i in range(24)], "y": list(range(24))})
+    q = df.with_columns(m=pl.col("x").rolling_mean(window_size=19, center=center))
+
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize(
     "kind,offset,closed",
     [

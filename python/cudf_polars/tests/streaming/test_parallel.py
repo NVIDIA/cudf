@@ -14,12 +14,21 @@ from polars import GPUEngine
 from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
-from cudf_polars.dsl.ir import AsofJoin, Cache, Empty, HConcat, Join, Projection
+from cudf_polars.dsl.ir import (
+    AsofJoin,
+    Cache,
+    Empty,
+    HConcat,
+    Join,
+    Projection,
+    Rolling,
+)
 from cudf_polars.dsl.traversal import collect_refcount, traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import determine_fanout_nodes
 from cudf_polars.streaming.base import PartitionInfo, StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph, optimize_with_stats
+from cudf_polars.streaming.rolling import FixedSizeRolling
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.utils.config import ConfigOptions
@@ -109,6 +118,42 @@ def test_unbounded_fanout_reaches_previously_visited_descendant() -> None:
     refcounts: defaultdict[IR, int] = defaultdict(int, collect_refcount([root]))
     fanout = determine_fanout_nodes(root, partition_info, refcounts)
     assert fanout[shared].unbounded
+    assert fanout[source].unbounded
+
+
+@pytest.mark.parametrize("kind", ["fixed", "range"])
+def test_rolling_input_gets_unbounded_fanout(kind: str) -> None:
+    should_broadcast, strict, streaming_safe = False, True, True
+    rolling: IR
+    if kind == "range":
+        query = (
+            pl.LazyFrame({"t": [1, 2], "v": [10, 20]})
+            .rolling("t", period="2i")
+            .agg(pl.col("v").sum().alias("v_sum"))
+        )
+        ir = Translator(
+            query._ldf.visit(), GPUEngine(executor="streaming")
+        ).translate_ir()
+        rolling = next(node for node in traversal([ir]) if isinstance(node, Rolling))
+        source = rolling.children[0]
+        peer = Projection({"v": source.schema["v"]}, source)
+    else:
+        source = Empty({})
+        peer = Projection({}, source)
+        rolling = FixedSizeRolling({}, (), should_broadcast, 2, 0, source)
+    root: IR = HConcat(
+        {**peer.schema, **rolling.schema},
+        should_broadcast,
+        strict,
+        streaming_safe,
+        peer,
+        rolling,
+    )
+    partition_info: dict[IR, PartitionInfo] = {
+        node: PartitionInfo(2) for node in traversal([root])
+    }
+    refcounts: defaultdict[IR, int] = defaultdict(int, collect_refcount([root]))
+    fanout = determine_fanout_nodes(root, partition_info, refcounts)
     assert fanout[source].unbounded
 
 

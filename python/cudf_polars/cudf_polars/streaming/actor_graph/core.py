@@ -14,6 +14,7 @@ from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
 from cudf_polars.dsl.ir import (
     AsofJoin,
     Join,
+    Rolling,
     Union,
 )
 from cudf_polars.dsl.traversal import CachingVisitor, traversal
@@ -26,6 +27,7 @@ from cudf_polars.streaming.filter_hint import PushdownFilterHint
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.over import Over
 from cudf_polars.streaming.partitioning_requests import collect_partitioning_requests
+from cudf_polars.streaming.rolling import FixedSizeRolling
 from cudf_polars.utils.config import SPMDContext
 
 if TYPE_CHECKING:
@@ -172,13 +174,24 @@ def determine_fanout_nodes(
     unbounded_roots: list[IR] = []
     for node in traversal([ir]):
         if isinstance(
-            node, (Union, Join, AsofJoin, Over, HintSorted, PushdownFilterHint)
+            node,
+            (
+                Union,
+                Join,
+                AsofJoin,
+                Over,
+                Rolling,
+                FixedSizeRolling,
+                HintSorted,
+                PushdownFilterHint,
+            ),
         ):
             # Union processes children sequentially; joins may broadcast an
             # input; Over buffers (or samples-then-replays) its input before
-            # producing output; hints may buffer then replay. In every case
-            # the input source needs unbounded fanout so other consumers don't
-            # block it.
+            # producing output; rolling operators may buffer future chunks
+            # (or all local input on multi-rank); hints may buffer then
+            # replay. In every case the input source needs unbounded fanout
+            # so other consumers don't block it.
             unbounded_roots.extend(node.children)
         elif len(node.children) > 1:
             # Check if this node is doing any broadcasting.

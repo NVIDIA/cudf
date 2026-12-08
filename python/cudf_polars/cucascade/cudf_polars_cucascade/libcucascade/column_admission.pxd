@@ -10,7 +10,8 @@ from libcpp.string cimport string
 cdef extern from "cucascade/io/column_admission.hpp" namespace "cucascade::io" nogil:
 
     cdef cppclass column_stats:
-        string name
+        string table
+        string column
         uint64_t registered
         uint64_t requested
         uint64_t admitted

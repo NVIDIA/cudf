@@ -28,6 +28,13 @@ cdef extern from "cucascade/io/object_store_config.hpp" namespace "cucascade::io
         string session_token
 
 
+cdef extern from "cucascade/io/rest/config.hpp" nogil:
+
+    cdef cppclass rest_config "cucascade::io::rest::config":
+        size_t max_connections
+        long stall_time_s
+
+
 cdef extern from "cucascade/io/scan_cache.hpp" namespace "cucascade::io" nogil:
 
     cdef cppclass scan_cache_config:
@@ -39,8 +46,7 @@ cdef extern from "cucascade/io/scan_cache.hpp" namespace "cucascade::io" nogil:
         double admission_budget
         size_t min_advise_bytes
         size_t reactors
-        size_t connections
-        long stall_seconds
+        rest_config rest
         size_t pinning_threads
         size_t footer_cache_bytes
         optional[int] numa_node

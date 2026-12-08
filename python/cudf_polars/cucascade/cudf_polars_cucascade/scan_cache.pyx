@@ -106,9 +106,9 @@ cdef class ScanCacheConfig:
         if reactors is not None:
             self.c_obj.reactors = reactors
         if connections is not None:
-            self.c_obj.connections = connections
+            self.c_obj.rest.max_connections = connections
         if stall_seconds is not None:
-            self.c_obj.stall_seconds = stall_seconds
+            self.c_obj.rest.stall_time_s = stall_seconds
         if pinning_threads is not None:
             self.c_obj.pinning_threads = pinning_threads
         if footer_cache_bytes is not None:

@@ -50,11 +50,11 @@ def test_scan_cache_requires_config():
 
 def test_register_layout_stats(scan_cache):
     scan_cache.register_layout("s3://bucket/t/f1.parquet", **LAYOUT)
-    stats = {s.name: s for s in scan_cache.column_stats()}
+    stats = {(s.table, s.column): s for s in scan_cache.column_stats()}
     assert all(isinstance(s, ColumnStats) for s in stats.values())
-    assert stats["s3://bucket/t/a"].registered == 4000
-    assert stats["s3://bucket/t/b"].registered == 4000
-    assert stats["s3://bucket/t/a"].requested == 0
+    assert stats["s3://bucket/t", "a"].registered == 4000
+    assert stats["s3://bucket/t", "b"].registered == 4000
+    assert stats["s3://bucket/t", "a"].requested == 0
 
 
 def test_register_layout_idempotent(scan_cache):
@@ -62,9 +62,9 @@ def test_register_layout_idempotent(scan_cache):
     scan_cache.register_layout("s3://bucket/u/f1.parquet", **layout)
     scan_cache.register_layout("s3://bucket/u/f1.parquet", **layout)
     scan_cache.register_layout("s3://bucket/u/f2.parquet", **layout)
-    stats = {s.name: s for s in scan_cache.column_stats()}
+    stats = {(s.table, s.column): s for s in scan_cache.column_stats()}
     # Two files, 4000 bytes of column a in each.
-    assert stats["s3://bucket/u/a"].registered == 8000
+    assert stats["s3://bucket/u", "a"].registered == 8000
 
 
 @pytest.mark.parametrize(

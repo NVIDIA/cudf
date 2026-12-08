@@ -30,9 +30,14 @@ cdef class ColumnStats:
         return result
 
     @property
-    def name(self):
-        """Name of the column, ``"<table>/<column>"``."""
-        return self.c_obj.name.decode()
+    def table(self):
+        """The table the column belongs to."""
+        return self.c_obj.table.decode()
+
+    @property
+    def column(self):
+        """Name of the column."""
+        return self.c_obj.column.decode()
 
     @property
     def registered(self):
@@ -66,7 +71,8 @@ cdef class ColumnStats:
 
     def __repr__(self):
         return (
-            f"ColumnStats(name={self.name!r}, registered={self.registered}, "
+            f"ColumnStats(table={self.table!r}, column={self.column!r}, "
+            f"registered={self.registered}, "
             f"requested={self.requested}, admitted={self.admitted}, "
             f"refused={self.refused})"
         )

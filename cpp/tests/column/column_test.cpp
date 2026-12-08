@@ -201,6 +201,26 @@ TYPED_TEST(TypedColumnTest, SetInvalidSizeNullMaskNonZeroNullCount)
     cudf::logic_error);
 }
 
+TYPED_TEST(TypedColumnTest, CopyNullMaskMemoryResources)
+{
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  auto const stream = cudf::get_default_stream();
+  cudf::column col{this->type(),
+                   this->num_elements(),
+                   std::move(this->data),
+                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                   0};
+  {
+    auto current_scope = harness.fail_on_current_device_resource_use();
+    col.set_null_mask(this->all_null_mask, this->num_elements(), stream, harness.resources());
+    harness.synchronize(stream);
+  }
+  harness.expect_resource_usage(
+    this->all_null_mask.size() * sizeof(cudf::bitmask_type), {}, stream);
+  EXPECT_NE(col.view().null_mask(), this->all_null_mask.data());
+  EXPECT_EQ(col.null_count(), this->num_elements());
+}
+
 TYPED_TEST(TypedColumnTest, NullCountRangeMemoryResources)
 {
   auto harness      = cudf::test::memory_resource_test_harness{};

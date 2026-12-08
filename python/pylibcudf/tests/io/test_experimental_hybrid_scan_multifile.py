@@ -242,6 +242,17 @@ def test_hybrid_scan_metadata_negative_indices(
         metadata.select([2])
 
 
+def test_hybrid_scan_metadata_combine_generator(
+    parquet_bytes: list[bytes],
+) -> None:
+    """Test combining shared metadata from a generator."""
+    metadata = HybridScanMetadata.combine(
+        HybridScanMetadata.from_footer_bytes(footer_bytes(source))
+        for source in parquet_bytes
+    )
+    assert metadata.num_sources() == len(parquet_bytes)
+
+
 def test_hybrid_scan_multifile_construct_row_group_passes(
     hybrid_scan_multifile_reader: HybridScanMultiFile,
     parquet_options: plc.io.parquet.ParquetReaderOptions,

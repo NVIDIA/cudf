@@ -201,6 +201,8 @@ cdef class HybridScanMetadata:
         cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
         cdef vector[const_hybrid_scan_metadata_ptr] handles
         cdef HybridScanMetadata metadata
+        # Keep every metadata alive until the combine call returns
+        metadatas = list(metadatas)
         for metadata in metadatas:
             handles.push_back(metadata.c_obj.get())
         with nogil:

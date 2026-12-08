@@ -658,9 +658,7 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table(
   for (auto const& col : input) {
     if (is_fixed_width(col.type())) { element_size = std::max(element_size, size_of(col.type())); }
   }
-  int dev;
-  CUDF_CUDA_TRY(cudaGetDevice(&dev));
-  auto const device = cuda::device_ref{dev};
+  auto const device = stream.device();
   auto const rows_per_thread =
     shared_memory_rows_per_thread(num_rows,
                                   num_partitions,

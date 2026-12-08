@@ -737,6 +737,7 @@ files:
     output: none
     matrix:
       cuda: ["12.9", "13.4"]
+      dependencies: ["oldest", "latest"]
       pandas_compat_version: ["3.0"]
     includes:
       - test_cudf_pandas_compat
@@ -1938,6 +1939,15 @@ dependencies:
           - narwhals==2.28.0
   test_cudf_pandas_compat:
     specific:
+      # https://github.com/NVIDIA/cudf/pull/25779
+      # Keep the latest-deps resolver from falling back to Numba 0.63.0b1 with NumPy 2.5.
+      - output_types: [requirements, constraints]
+        matrices:
+          - matrix: {dependencies: "latest"}
+            packages:
+              - numba>=0.64.0
+          - matrix:
+            packages:
       - output_types: [requirements, constraints]
         matrices:
           - matrix:

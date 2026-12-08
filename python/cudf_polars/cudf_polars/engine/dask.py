@@ -190,26 +190,19 @@ def _worker_evaluate_persisted(
         raise RuntimeError(
             "_setup_worker must be called before _worker_evaluate_persisted"
         )
-    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
-        contextlib.nullcontext()
+    return persisted_result.evaluate_and_persist(
+        uid,
+        mp_ctx.ctx,
+        mp_ctx.comm,
+        mp_ctx.py_executor,
+        ir,
+        config_options,
+        query_id,
+        # Partitions are gathered to the client and concatenated, so a
+        # duplicated output is deduplicated to a single copy.
+        deduplicate_replicated=True,
+        quent_worker_runtime=mp_ctx.quent_worker_runtime,
     )
-    if config_options.executor.quent_context is not None:
-        assert mp_ctx.quent_worker_runtime is not None
-        quent_query = mp_ctx.quent_worker_runtime.query(query_id)
-    with quent_query as quent_query_worker_state:
-        return persisted_result.evaluate_and_persist(
-            uid,
-            mp_ctx.ctx,
-            mp_ctx.comm,
-            mp_ctx.py_executor,
-            ir,
-            config_options,
-            query_id,
-            # Partitions are gathered to the client and concatenated, so a
-            # duplicated output is deduplicated to a single copy.
-            deduplicate_replicated=True,
-            quent_query_worker_state=quent_query_worker_state,
-        )
 
 
 class DaskPersistedBackend(PersistedBackend):

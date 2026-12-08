@@ -1403,27 +1403,20 @@ class SpmdPersistedBackend(PersistedBackend):
         query_id: uuid.UUID,
     ) -> list[int]:
         """Evaluate and store this rank's partition (see :class:`PersistedBackend`)."""
-        quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
-            contextlib.nullcontext()
+        rank = persisted_result.evaluate_and_persist(
+            self._uid,
+            self._ctx,
+            self._comm,
+            self._py_executor,
+            ir,
+            config_options,
+            query_id,
+            # SPMD collects rank-locally: each rank reads its own partition,
+            # so a duplicated output must stay whole on every rank (not
+            # deduplicated).
+            deduplicate_replicated=False,
+            quent_worker_runtime=self._quent_worker_runtime,
         )
-        if config_options.executor.quent_context is not None:
-            assert self._quent_worker_runtime is not None
-            quent_query = self._quent_worker_runtime.query(query_id)
-        with quent_query as quent_query_worker_state:
-            rank = persisted_result.evaluate_and_persist(
-                self._uid,
-                self._ctx,
-                self._comm,
-                self._py_executor,
-                ir,
-                config_options,
-                query_id,
-                # SPMD collects rank-locally: each rank reads its own partition,
-                # so a duplicated output must stay whole on every rank (not
-                # deduplicated).
-                deduplicate_replicated=False,
-                quent_query_worker_state=quent_query_worker_state,
-            )
         return [rank]
 
     def drop_persisted(self, query_id: uuid.UUID) -> None:

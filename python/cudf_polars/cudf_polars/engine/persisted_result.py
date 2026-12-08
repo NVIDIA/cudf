@@ -34,6 +34,7 @@ Release (GC finalizer / :meth:`~PersistedQueryResult.release` / context manager)
 from __future__ import annotations
 
 import abc
+import contextlib
 import dataclasses
 import uuid
 import weakref
@@ -66,6 +67,7 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.ir import IR
     from cudf_polars.engine.core import StreamingEngine
     from cudf_polars.quent._context import QuentQueryWorkerState
+    from cudf_polars.quent._runtime import QuentWorkerRuntime
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -83,7 +85,7 @@ def evaluate_and_persist(
     query_id: uuid.UUID,
     *,
     deduplicate_replicated: bool,
-    quent_query_worker_state: QuentQueryWorkerState | None = None,
+    quent_worker_runtime: QuentWorkerRuntime | None = None,
 ) -> int:
     """
     Evaluate ``ir`` on this rank and store the GPU-persisted result.
@@ -112,31 +114,39 @@ def evaluate_and_persist(
     deduplicate_replicated
         Whether to empty a duplicated output on non-root ranks so the partitions
         can be concatenated into a single copy on collect.
-    quent_query_worker_state
-        Worker-local Quent state for this query, or ``None`` when tracing is
-        disabled.
+    quent_worker_runtime
+        Worker-local Quent runtime, required when tracing is enabled in
+        ``config_options``.
 
     Returns
     -------
     This rank's index within the cluster (``comm.rank``).
     """
-    gpu_df, metadata = evaluate_on_rank(
-        ctx,
-        comm,
-        py_executor,
-        ir,
-        config_options,
-        quent_query_worker_state=quent_query_worker_state,
-        query_id=query_id,
+    quent_query: contextlib.AbstractContextManager[QuentQueryWorkerState | None] = (
+        contextlib.nullcontext()
     )
-    if deduplicate_replicated:
-        gpu_df = drop_if_replicated(gpu_df, comm.rank, metadata)
-    rank_local_store.open_store(uid).put(
-        query_id,
-        comm.rank,
-        gpu_df,
-        duplicated=is_duplicated_output(metadata) and not deduplicate_replicated,
-    )
+    if config_options.executor.quent_context is not None:
+        assert quent_worker_runtime is not None
+        quent_query = quent_worker_runtime.query(query_id)
+
+    with quent_query as quent_query_worker_state:
+        gpu_df, metadata = evaluate_on_rank(
+            ctx,
+            comm,
+            py_executor,
+            ir,
+            config_options,
+            quent_query_worker_state=quent_query_worker_state,
+            query_id=query_id,
+        )
+        if deduplicate_replicated:
+            gpu_df = drop_if_replicated(gpu_df, comm.rank, metadata)
+        rank_local_store.open_store(uid).put(
+            query_id,
+            comm.rank,
+            gpu_df,
+            duplicated=is_duplicated_output(metadata) and not deduplicate_replicated,
+        )
     return comm.rank
 
 

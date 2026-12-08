@@ -192,16 +192,7 @@ jobs:
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: nightly
   # Test the packaged cuDF Java JAR built by build.yaml java-build for every Maven classifier.
-  java-build-matrix:
-    permissions:
-      contents: read
-    uses: rapidsai/shared-workflows/.github/workflows/compute-matrix.yaml@main
-    with:
-      build_type: ${{ inputs.build_type }}
-      matrix_name: conda-cpp-build
-      matrix_filter: 'map(. + {CUDA_MAJOR: (.CUDA_VER | split(".") | .[0])})'
-  java-tests:
-    needs: [java-build-matrix]
+  java-test:
     permissions:
       actions: read
       contents: read
@@ -209,19 +200,14 @@ jobs:
       packages: read
       pull-requests: read
     secrets: inherit # zizmor: ignore[secrets-inherit]
-    uses: rapidsai/shared-workflows/.github/workflows/custom-job.yaml@main
-    strategy:
-      fail-fast: false
-      matrix: ${{ fromJSON(needs.java-build-matrix.outputs.matrix) }}
+    uses: $/.github/workflows/java-test.yaml
     with:
       build_type: ${{ inputs.build_type }}
       branch: ${{ inputs.branch }}
       date: ${{ inputs.date }}
       sha: ${{ inputs.sha }}
-      arch: ${{ matrix.ARCH }}
-      node_type: ${{ matrix.ARCH == 'amd64' && 'gpu-rtxpro6000-latest-1' || 'gpu-l4-latest-1' }}
-      container_image: "rapidsai/ci-wheel:27.02-cuda${{ matrix.CUDA_VER }}-${{ matrix.LINUX_VER }}-py${{ matrix.PY_VER }}"
       script: "ci/test_packaged_java.sh"
+      matrix_filter: 'map(.GPU = (if .ARCH == "amd64" then "rtxpro6000" else "l4" end))'
   conda-notebook-tests:
     permissions:
       actions: read
@@ -506,13 +492,28 @@ jobs:
     if: ${{ inputs.build_type == 'nightly' && !cancelled() && needs.cudf-polars-test-summary.result != 'skipped' }}
     permissions:
       actions: read
+      contents: read
     runs-on: ubuntu-latest
     steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ inputs.sha }}
+          persist-credentials: false
+          sparse-checkout: ci
       - name: Require current GPU test selections
         env:
           GH_TOKEN: ${{ github.token }}
-          AUDIT_ARTIFACT: cudf-polars-fallback-diagnostics-${{ github.run_attempt }}
+          SUMMARY_RESULT: ${{ needs.cudf-polars-test-summary.result }}
         run: |
+          if [[ "${SUMMARY_RESULT}" != success ]]; then
+            echo "The GPU test summary did not finish successfully" >&2
+            exit 1
+          fi
+          summary_attempt=$(gh api --paginate --slurp \
+            "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/jobs?filter=all&per_page=50" \
+            | jq -f ci/latest_job_executions.jq \
+            | jq -er '.[] | select(.name == "cudf-polars-test-summary / build") | .run_attempt')
+          AUDIT_ARTIFACT="cudf-polars-fallback-diagnostics-${summary_attempt}"
           gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" \
             --name "${AUDIT_ARTIFACT}" --dir audit
           # Newly GPU-executing tests only expand the candidate run list and do not

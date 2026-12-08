@@ -1966,6 +1966,15 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if not self.has_nulls(include_nan=True):
             return self.copy()
         elif method is None:
+            if (
+                fill_value is pd.NA
+                and self.dtype == np.dtype("object")
+                and cudf.get_option("mode.pandas_compatible")
+            ):
+                raise MixedTypeError(
+                    "cuDF cannot preserve an explicit pd.NA fill in object "
+                    "string columns in mode.pandas_compatible"
+                )
             if is_scalar(fill_value) and (
                 is_na_like(fill_value)
                 or (

@@ -1000,7 +1000,7 @@ class DatetimeColumn(TemporalBaseColumn):
 
     def tz_localize(
         self,
-        tz: str | None,
+        tz: str | datetime.tzinfo | None,
         ambiguous: Literal["NaT"] = "NaT",
         nonexistent: Literal["NaT"] = "NaT",
     ) -> DatetimeColumn | DatetimeTZColumn:
@@ -1071,7 +1071,7 @@ class DatetimeTZColumn(DatetimeColumn):
         rounded_local = cast(
             "DatetimeColumn", self._local_time._round_dt(round_func, freq)
         )
-        return rounded_local.tz_localize(str(self.tz))
+        return rounded_local.tz_localize(self.tz)
 
     def to_pandas(
         self,
@@ -1238,7 +1238,7 @@ class DatetimeTZColumn(DatetimeColumn):
 
     def tz_localize(
         self,
-        tz: str | None,
+        tz: str | datetime.tzinfo | None,
         ambiguous: Literal["NaT"] = "NaT",
         nonexistent: Literal["NaT"] = "NaT",
     ) -> DatetimeColumn:

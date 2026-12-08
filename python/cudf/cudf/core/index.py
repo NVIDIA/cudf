@@ -3586,7 +3586,7 @@ class DatetimeIndex(Index):
                     # interpreted as UTC epoch values)
                     data = data.astype(
                         np.dtype(f"datetime64[{dtype.unit}]")
-                    ).tz_localize(str(dtype.tz))
+                    ).tz_localize(dtype.tz)
                 else:
                     data = data.astype(dtype)
         elif data.dtype.kind != "M":

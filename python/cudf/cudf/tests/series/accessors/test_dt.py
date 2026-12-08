@@ -924,6 +924,22 @@ def test_utc_pandas_compatible(op):
         assert_eq(expect, got)
 
 
+@pytest.mark.parametrize("method", ["round", "floor", "ceil"])
+@pytest.mark.parametrize(
+    "tz", [zoneinfo.ZoneInfo("UTC"), datetime.timezone.utc]
+)
+def test_round_keeps_utc_tz_object_pandas_compatible(method, tz):
+    naive = pd.Series(
+        pd.to_datetime([1_700_000_123, None, 1_600_000_456], unit="s")
+    )
+    expect = getattr(naive.dt.tz_localize(tz).dt, method)("min")
+    with cudf.option_context("mode.pandas_compatible", True):
+        localized = cudf.from_pandas(naive).dt.tz_localize(tz)
+        got = getattr(localized.dt, method)("min")
+        assert got.dtype.tz is expect.dtype.tz
+        assert_eq(expect, got)
+
+
 @pytest.mark.parametrize("unit", ["us", "ns"])
 @pytest.mark.parametrize("to_tz", ["US/Eastern", "Europe/London", "UTC", None])
 def test_convert_arrow_dtype(unit, to_tz):

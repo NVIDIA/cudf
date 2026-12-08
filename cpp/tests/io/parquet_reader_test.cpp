@@ -16,6 +16,8 @@
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
+#include <cudf_test/type_list_utilities.hpp>
+#include <cudf_test/type_lists.hpp>
 
 #include <cudf/ast/expressions.hpp>
 #include <cudf/column/column.hpp>
@@ -33,6 +35,7 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/iterator>
@@ -73,6 +76,46 @@ auto page_boundary_slices(cudf::size_type const num_rows)
 {
   return std::array<std::pair<cudf::size_type, cudf::size_type>, 5>{
     {{0, num_rows}, {31, 3}, {32, 3}, {33, 3}, {255, 2}}};
+}
+
+/**
+ * @brief Returns options that read `num_rows` rows, or every row if empty, from row `skip_rows` of
+ * the Parquet file in `buffer`.
+ */
+cudf::io::parquet_reader_options buffer_reader_options(std::vector<char> const& buffer,
+                                                       cudf::size_type skip_rows,
+                                                       std::optional<cudf::size_type> num_rows)
+{
+  auto opts = cudf::io::parquet_reader_options::builder(
+                cudf::io::source_info{cudf::host_span<std::byte const>{
+                  reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
+                .skip_rows(skip_rows)
+                .build();
+  if (num_rows) { opts.set_num_rows(*num_rows); }
+  return opts;
+}
+
+/**
+ * @brief Reads `options` with a chunked reader and concatenates the output chunks.
+ *
+ * Fails the test if the read returns fewer than two chunks.
+ */
+std::unique_ptr<cudf::table> read_chunked(cudf::io::parquet_reader_options const& options,
+                                          std::size_t chunk_read_limit,
+                                          std::size_t pass_read_limit)
+{
+  auto reader = cudf::io::chunked_parquet_reader(chunk_read_limit, pass_read_limit, options);
+  std::vector<std::unique_ptr<cudf::table>> chunks;
+  while (reader.has_next()) {
+    chunks.push_back(reader.read_chunk().tbl);
+  }
+  EXPECT_GT(chunks.size(), 1);
+  std::vector<cudf::table_view> views;
+  views.reserve(chunks.size());
+  for (auto const& c : chunks) {
+    views.push_back(c->view());
+  }
+  return cudf::concatenate(views);
 }
 
 }  // namespace
@@ -426,37 +469,17 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
   // TODO: Compare every column once that is fixed (https://github.com/NVIDIA/cudf/issues/25707).
   {
     std::vector<cudf::size_type> const chunked_cols{0, 1, 2, 3, 4, 5};
-    auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
-      auto opts = cudf::io::parquet_reader_options::builder(
-                    cudf::io::source_info{cudf::host_span<std::byte const>{
-                      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
-                    .skip_rows(skip)
-                    .build();
-      if (rows) { opts.set_num_rows(*rows); }
-      auto reader = cudf::io::chunked_parquet_reader(1'024, 8'192, opts);
-      std::vector<std::unique_ptr<cudf::table>> chunks;
-      while (reader.has_next()) {
-        chunks.push_back(reader.read_chunk().tbl);
-      }
-      std::vector<cudf::table_view> views;
-      views.reserve(chunks.size());
-      for (auto const& c : chunks) {
-        views.push_back(c->view());
-      }
-      return std::pair{cudf::concatenate(views), std::move(chunks)};
-    };
     for (auto const* const nz_map : {"0", "1"}) {
       SCOPED_TRACE(std::string{"nz map "} + nz_map);
       tmp_env_var const env{nz_map_env_var, nz_map};
       {
-        auto const [joined, keep] = read_chunked(0, std::nullopt);
-        EXPECT_GT(keep.size(), 1);
+        auto const joined =
+          read_chunked(buffer_reader_options(buffer, 0, std::nullopt), 1'024, 8'192);
         CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected.select(chunked_cols),
                                            joined->view().select(chunked_cols));
       }
       {
-        auto const [joined, keep] = read_chunked(1500, 4321);
-        EXPECT_GT(keep.size(), 1);
+        auto const joined = read_chunked(buffer_reader_options(buffer, 1500, 4321), 1'024, 8'192);
         CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
           cudf::slice(expected, {1500, 1500 + 4321})[0].select(chunked_cols),
           joined->view().select(chunked_cols));
@@ -495,13 +518,21 @@ namespace {
 
 constexpr cudf::size_type nz_map_types_num_rows  = 20'000;
 constexpr cudf::size_type nz_map_types_page_rows = 1'000;
+// Values per DELTA_BINARY_PACKED block in the writer
+constexpr cudf::size_type nz_map_types_delta_block_size = 128;
+// Even pages hold the extrema in two of every `nz_map_types_extrema_stride` rows
+constexpr cudf::size_type nz_map_types_extrema_stride = 11;
+// Nullable columns are null in every `nz_map_types_null_stride`th row
+constexpr cudf::size_type nz_map_types_null_stride = 7;
 
+/**
+ * @brief The type of `T`'s values: `T` itself, or `T::rep` for chrono types.
+ */
 template <typename T>
 struct nz_map_rep {
   using type = T;
 };
-template <typename T>
-  requires(cudf::concepts::timestamp<T> or cudf::concepts::duration<T>)
+template <cudf::concepts::chrono T>
 struct nz_map_rep<T> {
   using type = typename T::rep;
 };
@@ -509,10 +540,11 @@ struct nz_map_rep<T> {
 /**
  * @brief Returns row `i`'s value in `[lo, hi]` for the nz map type tests.
  *
- * Even pages hold `lo` and `hi` in two of every 11 rows (rows 1 and 2 among them, which are never
- * null) and values spread over the whole range in the others, so their delta blocks use the widest
- * bit widths. Odd pages hold values within 127 of the middle of the range, with the spread changing
- * every 128 rows, so their delta blocks use bit widths from 0 to 8.
+ * Even pages hold `lo` and `hi` in two of every `nz_map_types_extrema_stride` rows (rows 1 and 2
+ * of the file among them, which are never null) and values spread over the whole range in the
+ * others, so their delta blocks use the widest bit widths. Odd pages hold values within 127 of the
+ * middle of the range, with the spread changing every `nz_map_types_delta_block_size` rows, so
+ * their delta blocks use bit widths from 0 to 8.
  */
 template <typename R>
 R nz_map_test_value(cudf::size_type i, R lo, R hi)
@@ -520,11 +552,13 @@ R nz_map_test_value(cudf::size_type i, R lo, R hi)
   auto h = static_cast<uint64_t>(i) * 0x9E37'79B9'7F4A'7C15ULL;
   h ^= h >> 29;
   if ((i / nz_map_types_page_rows) % 2 == 1) {
-    auto const bits = (i % nz_map_types_page_rows) / 128 % 8;
+    // `% 8` keeps the noise within 7 bits, so the middle plus the noise fits int8 and uint8 for
+    // any page size.
+    auto const bits = (i % nz_map_types_page_rows) / nz_map_types_delta_block_size % 8;
     return static_cast<R>(lo / 2 + hi / 2 + static_cast<R>((h >> 32) % (uint64_t{1} << bits)));
   }
-  if (i % 11 == 1) { return lo; }
-  if (i % 11 == 2) { return hi; }
+  if (i % nz_map_types_extrema_stride == 1) { return lo; }
+  if (i % nz_map_types_extrema_stride == 2) { return hi; }
   // The span wraps modulo 2^64, which is the exact span for signed types too.
   auto const span   = static_cast<uint64_t>(hi) - static_cast<uint64_t>(lo);
   auto const offset = span == std::numeric_limits<uint64_t>::max() ? h : h % (span + 1);
@@ -542,15 +576,17 @@ auto nz_map_test_values(R lo, R hi)
 }
 
 /**
- * @brief Returns a validity iterator that is null in every 7th row.
+ * @brief Returns a validity iterator that is null in every `nz_map_types_null_stride`th row.
  */
 auto nz_map_test_valids()
 {
-  return cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 7 != 0; });
+  return cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return i % nz_map_types_null_stride != 0; });
 }
 
 /**
- * @brief Makes a column of `nz_map_test_value`s, null in every 7th row if `nullable`.
+ * @brief Makes a column of `nz_map_test_value`s, with nulls from `nz_map_test_valids` if
+ * `nullable`.
  */
 template <typename T>
 std::unique_ptr<cudf::column> make_nz_map_test_column(
@@ -614,7 +650,7 @@ void expect_nz_map_reads_match(std::vector<char> const& buffer,
                                cudf::type_id decimal_width = cudf::type_id::EMPTY)
 {
   auto constexpr mid_page_range = std::pair<cudf::size_type, cudf::size_type>{1500, 4321};
-  // The file has 40 pages, so a sixteenth of its bytes is 2-3 pages.
+  // The file has 20 or 40 pages, so a sixteenth of its bytes is 1-3 pages.
   auto const pass_read_limit = buffer.size() / 16;
   std::size_t output_size    = 0;
   for (auto const& col : expected) {
@@ -622,30 +658,9 @@ void expect_nz_map_reads_match(std::vector<char> const& buffer,
   }
   auto const chunk_read_limit = output_size / 4;
   auto const options          = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
-    auto opts = cudf::io::parquet_reader_options::builder(
-                  cudf::io::source_info{cudf::host_span<std::byte const>{
-                    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}})
-                  .skip_rows(skip)
-                  .decimal_width(decimal_width)
-                  .build();
-    if (rows) { opts.set_num_rows(*rows); }
+    auto opts = buffer_reader_options(buffer, skip, rows);
+    opts.set_decimal_width(decimal_width);
     return opts;
-  };
-  auto const read_chunked = [&](cudf::size_type skip,
-                                std::optional<cudf::size_type> rows,
-                                std::size_t chunk_limit,
-                                std::size_t pass_limit) {
-    auto reader = cudf::io::chunked_parquet_reader(chunk_limit, pass_limit, options(skip, rows));
-    std::vector<std::unique_ptr<cudf::table>> chunks;
-    while (reader.has_next()) {
-      chunks.push_back(reader.read_chunk().tbl);
-    }
-    EXPECT_GT(chunks.size(), 1);
-    std::vector<cudf::table_view> views;
-    for (auto const& c : chunks) {
-      views.push_back(c->view());
-    }
-    return cudf::concatenate(views);
   };
 
   for (auto const* const nz_map : {"0", "1"}) {
@@ -662,38 +677,29 @@ void expect_nz_map_reads_match(std::vector<char> const& buffer,
     {
       SCOPED_TRACE("output chunks");
       CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
-        expected, read_chunked(0, std::nullopt, chunk_read_limit, 0)->view());
+        expected, read_chunked(options(0, std::nullopt), chunk_read_limit, 0)->view());
     }
     {
       SCOPED_TRACE("subpasses");
       auto const [skip, rows] = mid_page_range;
-      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::slice(expected, {skip, skip + rows})[0],
-                                         read_chunked(skip, rows, 0, pass_read_limit)->view());
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+        cudf::slice(expected, {skip, skip + rows})[0],
+        read_chunked(options(skip, rows), 0, pass_read_limit)->view());
     }
   }
 }
 
 }  // namespace
 
-// Every type the writer stores in an INT32 or INT64 column and reads back as itself
 template <typename T>
-struct ParquetReaderNzMapTypesTest : public cudf::test::BaseFixture {};
+struct ParquetReaderNzMapTypesTest : public ParquetReaderTest {};
 
-using NzMapDeltaBinaryTypes = cudf::test::Types<int8_t,
-                                                int16_t,
-                                                int32_t,
-                                                int64_t,
-                                                uint8_t,
-                                                uint16_t,
-                                                uint32_t,
-                                                uint64_t,
-                                                cudf::timestamp_D,
-                                                cudf::timestamp_ms,
-                                                cudf::timestamp_us,
-                                                cudf::timestamp_ns,
-                                                cudf::duration_ms,
-                                                cudf::duration_us,
-                                                cudf::duration_ns>;
+// Every type the writer stores in an INT32 or INT64 column and reads back as itself. The writer
+// stores timestamp_s, duration_s and duration_D as milliseconds, so they read back as
+// millisecond types.
+using NzMapDeltaBinaryTypes = cudf::test::RemoveIf<
+  cudf::test::ContainedIn<cudf::test::Types<cudf::timestamp_s, cudf::duration_s, cudf::duration_D>>,
+  cudf::test::Concat<cudf::test::IntegralTypesNotBool, cudf::test::ChronoTypes>>;
 TYPED_TEST_SUITE(ParquetReaderNzMapTypesTest, NzMapDeltaBinaryTypes);
 
 TYPED_TEST(ParquetReaderNzMapTypesTest, NzMapTypes)

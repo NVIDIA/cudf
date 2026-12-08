@@ -313,6 +313,12 @@ void aggregate_state::initialize_aggregates(table_view const& data,
                "Unsupported combination of value type and aggregation kind.",
                std::invalid_argument);
 
+  // A first call that failed below leaves these filled.
+  _aggregate_input_types.clear();
+  _aggregate_output_types.clear();
+  _value_col_indices.clear();
+  _request_first_agg_offset.clear();
+
   // Keep only type metadata, never a view or owner of the caller's value buffers.
   _aggregate_input_types.reserve(values_view.num_columns());
   for (auto const& values : values_view) {

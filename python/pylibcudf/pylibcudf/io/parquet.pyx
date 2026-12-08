@@ -114,7 +114,7 @@ cdef vector[cpp_FileMetaData*] _parquet_metadata_ptrs(
     return metadata_ptrs
 
 
-cdef vector[string] _encode_dictionary32_columns(list col_names) except *:
+cdef vector[string] _encode_dict32_encoded_columns(list col_names) except *:
     cdef vector[string] vec
     vec.reserve(len(col_names))
     for name in col_names:
@@ -396,7 +396,7 @@ cdef class ParquetReaderOptions:
         Raises
         ------
         RuntimeError
-            If ``val`` is ``True`` and ``set_dictionary32_columns`` was
+            If ``val`` is ``True`` and ``set_dict32_encoded_columns`` was
             previously called with a non-empty list.
 
         Returns
@@ -416,7 +416,7 @@ cdef class ParquetReaderOptions:
         """
         return self.c_obj.is_enabled_output_dict_columns()
 
-    cpdef void set_dictionary32_columns(self, list col_names: list[str]):
+    cpdef void set_dict32_encoded_columns(self, list col_names: list[str]):
         """
         Sets names of top-level string columns to read as DICTIONARY32 columns.
 
@@ -442,9 +442,9 @@ cdef class ParquetReaderOptions:
         -------
         None
         """
-        self.c_obj.set_dictionary32_columns(_encode_dictionary32_columns(col_names))
+        self.c_obj.set_dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
 
-    cpdef list get_dictionary32_columns(self):
+    cpdef list get_dict32_encoded_columns(self):
         """
         Returns configured names of columns to read as DICTIONARY32 columns.
 
@@ -456,7 +456,7 @@ cdef class ParquetReaderOptions:
         list[str]
             Configured names of columns to read as DICTIONARY32 columns
         """
-        cdef vector[string] names = self.c_obj.get_dictionary32_columns()
+        cdef vector[string] names = self.c_obj.get_dict32_encoded_columns()
         return [name.decode() for name in names]
 
 
@@ -704,7 +704,7 @@ cdef class ParquetReaderOptionsBuilder:
         Raises
         ------
         RuntimeError
-            If ``val`` is ``True`` and ``dictionary32_columns`` was
+            If ``val`` is ``True`` and ``dict32_encoded_columns`` was
             previously called with a non-empty list.
 
         Returns
@@ -714,7 +714,7 @@ cdef class ParquetReaderOptionsBuilder:
         self.c_obj.output_dict_columns(val)
         return self
 
-    cpdef ParquetReaderOptionsBuilder dictionary32_columns(
+    cpdef ParquetReaderOptionsBuilder dict32_encoded_columns(
         self, list col_names: list[str]
     ):
         """
@@ -742,7 +742,7 @@ cdef class ParquetReaderOptionsBuilder:
         -------
         ParquetReaderOptionsBuilder
         """
-        self.c_obj.dictionary32_columns(_encode_dictionary32_columns(col_names))
+        self.c_obj.dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
         return self
 
     cpdef ParquetReaderOptionsBuilder decimal_width(self, type_id width):

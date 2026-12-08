@@ -699,18 +699,18 @@ TEST_F(ParquetReaderDictTest, NullRowGroupDictTranscode)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(input_col, decoded->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dictionary32ColumnsSelectsSubset)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsSelectsSubset)
 {
   auto key_col = make_int_key_column();
   auto col_a   = make_low_cardinality_strings();
   auto col_b   = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
 
   auto const input_tbl = cudf::table_view{{key_col, col_a, col_b}};
-  auto const filepath  = temp_env->get_temp_filepath("Dictionary32ColumnsSelectsSubset.parquet");
+  auto const filepath  = temp_env->get_temp_filepath("Dict32EncodedColumnsSelectsSubset.parquet");
   write_parquet(input_tbl, filepath, {"key", "a", "b"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dictionary32_columns({"b"})
+                           .dict32_encoded_columns({"b"})
                            .build();
   auto const read_table = cudf::io::read_parquet(read_opts).tbl;
   ASSERT_EQ(read_table->num_columns(), 3);
@@ -727,7 +727,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsSelectsSubset)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_b, decoded_b->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dictionary32ColumnsIgnoresUnmatchedNames)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsIgnoresUnmatchedNames)
 {
   auto key_col  = make_int_key_column();
   auto list_col = make_low_cardinality_lists_of_strings();
@@ -735,11 +735,11 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsIgnoresUnmatchedNames)
 
   auto const input_tbl = cudf::table_view{{key_col, list_col->view(), str_col}};
   auto const filepath =
-    temp_env->get_temp_filepath("Dictionary32ColumnsIgnoresUnmatchedNames.parquet");
+    temp_env->get_temp_filepath("Dict32EncodedColumnsIgnoresUnmatchedNames.parquet");
   write_parquet(input_tbl, filepath, {"key", "list", "str"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dictionary32_columns({"missing", "key", "list", "list.element"})
+                           .dict32_encoded_columns({"missing", "key", "list", "list.element"})
                            .build();
   auto const read_table = cudf::io::read_parquet(read_opts).tbl;
   ASSERT_EQ(read_table->num_columns(), 3);
@@ -749,20 +749,21 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsIgnoresUnmatchedNames)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, read_table->view().column(2));
 }
 
-TEST_F(ParquetReaderDictTest, Dictionary32ColumnsMissingNamesThrowWithoutIgnoreMissingColumns)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsMissingNamesThrowWithoutIgnoreMissingColumns)
 {
   auto key_col  = make_int_key_column();
   auto list_col = make_low_cardinality_lists_of_strings();
   auto str_col  = make_low_cardinality_strings();
 
   auto const input_tbl = cudf::table_view{{key_col, list_col->view(), str_col}};
-  auto const filepath = temp_env->get_temp_filepath("Dictionary32ColumnsMissingNamesThrow.parquet");
+  auto const filepath =
+    temp_env->get_temp_filepath("Dict32EncodedColumnsMissingNamesThrow.parquet");
   write_parquet(input_tbl, filepath, {"key", "list", "str"});
 
   for (auto const& missing_name : {"missing", "list.element"}) {
     auto const read_opts =
       cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-        .dictionary32_columns({missing_name})
+        .dict32_encoded_columns({missing_name})
         .ignore_missing_columns(false)
         .build();
     EXPECT_THROW(std::ignore = cudf::io::read_parquet(read_opts), std::invalid_argument);
@@ -770,7 +771,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsMissingNamesThrowWithoutIgnoreM
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
                            .column_names({"str"})
-                           .dictionary32_columns({"key", "list", "str"})
+                           .dict32_encoded_columns({"key", "list", "str"})
                            .ignore_missing_columns(false)
                            .build();
   auto const read_table = cudf::io::read_parquet(read_opts).tbl;
@@ -781,24 +782,24 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsMissingNamesThrowWithoutIgnoreM
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, decoded->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dictionary32ColumnsCaseSensitivity)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseSensitivity)
 {
   auto str_col = make_low_cardinality_strings();
 
   auto const input_tbl = cudf::table_view{{str_col}};
-  auto const filepath  = temp_env->get_temp_filepath("Dictionary32ColumnsCaseSensitivity.parquet");
+  auto const filepath  = temp_env->get_temp_filepath("Dict32EncodedColumnsCaseSensitivity.parquet");
   write_parquet(input_tbl, filepath, {"Fruit"});
 
   auto const case_sensitive_opts =
     cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-      .dictionary32_columns({"fruit"})
+      .dict32_encoded_columns({"fruit"})
       .build();
   auto const case_sensitive_table = cudf::io::read_parquet(case_sensitive_opts).tbl;
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, case_sensitive_table->view().column(0));
 
   auto const case_insensitive_opts =
     cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-      .dictionary32_columns({"fruit"})
+      .dict32_encoded_columns({"fruit"})
       .case_sensitive_names(false)
       .build();
   auto const case_insensitive_table = cudf::io::read_parquet(case_insensitive_opts).tbl;
@@ -808,7 +809,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsCaseSensitivity)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, decoded->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dictionary32ColumnsWithFilterAndIndexColumns)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsWithFilterAndIndexColumns)
 {
   auto key_col = make_int_key_column();
   auto col_a   = make_low_cardinality_strings();
@@ -816,7 +817,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsWithFilterAndIndexColumns)
 
   auto const input_tbl = cudf::table_view{{key_col, col_a, col_b}};
   auto const filepath =
-    temp_env->get_temp_filepath("Dictionary32ColumnsWithFilterAndIndexColumns.parquet");
+    temp_env->get_temp_filepath("Dict32EncodedColumnsWithFilterAndIndexColumns.parquet");
   write_parquet(input_tbl, filepath, {"key", "a", "b"});
 
   auto literal_value = cudf::numeric_scalar<int32_t>(num_rows / 2);
@@ -828,7 +829,7 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsWithFilterAndIndexColumns)
   auto const expected  = cudf::apply_retention_mask(input_tbl, predicate->view());
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dictionary32_columns({"b"})
+                           .dict32_encoded_columns({"b"})
                            .filter(filter_expr)
                            .prepend_source_index_column(true)
                            .prepend_row_index_column(true)
@@ -846,17 +847,17 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsWithFilterAndIndexColumns)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(2), decoded_b->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dictionary32ColumnsChunkedRead)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsChunkedRead)
 {
   auto col_a = make_low_cardinality_strings();
   auto col_b = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
 
   auto const input_tbl = cudf::table_view{{col_a, col_b}};
-  auto const filepath  = temp_env->get_temp_filepath("Dictionary32ColumnsChunkedRead.parquet");
+  auto const filepath  = temp_env->get_temp_filepath("Dict32EncodedColumnsChunkedRead.parquet");
   write_parquet(input_tbl, filepath, {"a", "b"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dictionary32_columns({"a"})
+                           .dict32_encoded_columns({"a"})
                            .build();
   auto reader = cudf::io::chunked_parquet_reader(/*chunk_read_limit=*/16 * 1024, read_opts);
 
@@ -884,30 +885,30 @@ TEST_F(ParquetReaderDictTest, Dictionary32ColumnsChunkedRead)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_b, cudf::concatenate(b_views)->view());
 }
 
-TEST_F(ParquetReaderDictTest, Dictionary32ColumnsAndOutputDictColumnsAreExclusive)
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsAndOutputDictColumnsAreExclusive)
 {
   auto options = cudf::io::parquet_reader_options::builder().build();
 
   options.enable_output_dict_columns(true);
-  EXPECT_THROW(options.set_dictionary32_columns({"a"}), cudf::logic_error);
-  options.set_dictionary32_columns({});
+  EXPECT_THROW(options.set_dict32_encoded_columns({"a"}), cudf::logic_error);
+  options.set_dict32_encoded_columns({});
 
   options.enable_output_dict_columns(false);
-  options.set_dictionary32_columns({"a"});
+  options.set_dict32_encoded_columns({"a"});
   EXPECT_THROW(options.enable_output_dict_columns(true), cudf::logic_error);
   options.enable_output_dict_columns(false);
-  EXPECT_EQ(options.get_dictionary32_columns(), std::vector<std::string>{"a"});
+  EXPECT_EQ(options.get_dict32_encoded_columns(), std::vector<std::string>{"a"});
 
-  options.set_dictionary32_columns({});
+  options.set_dict32_encoded_columns({});
   options.enable_output_dict_columns(true);
   EXPECT_TRUE(options.is_enabled_output_dict_columns());
 
   EXPECT_THROW(
-    cudf::io::parquet_reader_options::builder().output_dict_columns(true).dictionary32_columns(
+    cudf::io::parquet_reader_options::builder().output_dict_columns(true).dict32_encoded_columns(
       {"a"}),
     cudf::logic_error);
   EXPECT_THROW(
-    cudf::io::parquet_reader_options::builder().dictionary32_columns({"a"}).output_dict_columns(
+    cudf::io::parquet_reader_options::builder().dict32_encoded_columns({"a"}).output_dict_columns(
       true),
     cudf::logic_error);
 }

@@ -116,7 +116,7 @@ class parquet_reader_options {
   // Whether to output flat string columns as DICT32 encoded columns
   bool _output_dict_columns = false;
   // Names of top-level string columns to output as DICT32 encoded columns
-  std::vector<std::string> _dictionary32_columns;
+  std::vector<std::string> _dict32_encoded_columns;
   // Whether column name matching is case sensitive. In case of multiple
   // case-insensitive matches, the first matched column is selected
   bool _case_sensitive_names = true;
@@ -369,9 +369,9 @@ class parquet_reader_options {
    *
    * @return Names of top-level string columns to output as DICTIONARY32 encoded columns
    */
-  [[nodiscard]] std::vector<std::string> const& get_dictionary32_columns() const
+  [[nodiscard]] std::vector<std::string> const& get_dict32_encoded_columns() const
   {
-    return _dictionary32_columns;
+    return _dict32_encoded_columns;
   }
 
   /**
@@ -700,14 +700,14 @@ class parquet_reader_options {
   /**
    * @brief Sets to enable/disable trying to output DICTIONARY32 columns for flat string columns.
    *
-   * @throw cudf::logic_error if `val` is `true` and `set_dictionary32_columns` has been previously
-   * set with a non-empty list
+   * @throw cudf::logic_error if `val` is `true` and `set_dict32_encoded_columns` has been
+   * previously set with a non-empty list
    *
    * @param val Boolean indicating whether to output DICTIONARY32 columns for flat string columns
    */
   void enable_output_dict_columns(bool val)
   {
-    CUDF_EXPECTS(not val or _dictionary32_columns.empty(),
+    CUDF_EXPECTS(not val or _dict32_encoded_columns.empty(),
                  "Cannot output all and selected columns as DICTIONARY32 simultaneously");
     _output_dict_columns = val;
   }
@@ -728,11 +728,11 @@ class parquet_reader_options {
    *
    * @param col_names Names of top-level string columns to output as DICTIONARY32 encoded columns
    */
-  void set_dictionary32_columns(std::vector<std::string> col_names)
+  void set_dict32_encoded_columns(std::vector<std::string> col_names)
   {
     CUDF_EXPECTS(col_names.empty() or not _output_dict_columns,
                  "Cannot output selected and all columns as DICTIONARY32 simultaneously");
-    _dictionary32_columns = std::move(col_names);
+    _dict32_encoded_columns = std::move(col_names);
   }
 };
 
@@ -1065,9 +1065,9 @@ class parquet_reader_options_builder {
    *
    * @return this for chaining
    */
-  parquet_reader_options_builder& dictionary32_columns(std::vector<std::string> col_names)
+  parquet_reader_options_builder& dict32_encoded_columns(std::vector<std::string> col_names)
   {
-    options.set_dictionary32_columns(std::move(col_names));
+    options.set_dict32_encoded_columns(std::move(col_names));
     return *this;
   }
 

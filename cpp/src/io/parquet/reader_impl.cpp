@@ -966,13 +966,13 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
 
 void reader_impl::initialize_output_dict_column_mask(parquet_reader_options const& options)
 {
-  auto const output_all_columns    = options.is_enabled_output_dict_columns();
-  auto const& dictionary32_columns = options.get_dictionary32_columns();
-  auto dictionary32_column_names =
-    make_column_path_set(_options.case_sensitive_names, dictionary32_columns.size());
-  dictionary32_column_names.insert(dictionary32_columns.begin(), dictionary32_columns.end());
+  auto const output_all_columns      = options.is_enabled_output_dict_columns();
+  auto const& dict32_encoded_columns = options.get_dict32_encoded_columns();
+  auto dict32_encoded_column_names =
+    make_column_path_set(_options.case_sensitive_names, dict32_encoded_columns.size());
+  dict32_encoded_column_names.insert(dict32_encoded_columns.begin(), dict32_encoded_columns.end());
 
-  if (not dictionary32_columns.empty() and not ignore_missing_columns_policy(options)) {
+  if (not dict32_encoded_columns.empty() and not ignore_missing_columns_policy(options)) {
     // Match against the source schemas, not `_output_buffers`, since the hybrid scan reader
     // materializes the filter and payload columns in separate passes.
     auto top_level_names = make_column_path_set(_options.case_sensitive_names);
@@ -982,7 +982,7 @@ void reader_impl::initialize_output_dict_column_mask(parquet_reader_options cons
         top_level_names.insert(_metadata->get_schema(child_idx, pfm_idx).name);
       }
     }
-    for (auto const& name : dictionary32_columns) {
+    for (auto const& name : dict32_encoded_columns) {
       CUDF_EXPECTS(
         top_level_names.contains(name),
         std::format("Encountered non-existent column '{}' in the DICTIONARY32 columns", name),
@@ -991,7 +991,7 @@ void reader_impl::initialize_output_dict_column_mask(parquet_reader_options cons
   }
 
   auto const mask = _output_buffers | std::views::transform([&](auto const& buff) {
-                      return output_all_columns or dictionary32_column_names.contains(buff.name);
+                      return output_all_columns or dict32_encoded_column_names.contains(buff.name);
                     });
   _output_dict_column_mask.assign(mask.begin(), mask.end());
 }

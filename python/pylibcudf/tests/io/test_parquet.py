@@ -2007,7 +2007,7 @@ def dictionary32_source(tmp_path) -> os.PathLike[str]:
     return path
 
 
-def test_read_parquet_dictionary32_columns_default(
+def test_read_parquet_dict32_encoded_columns_default(
     dictionary32_source,
 ) -> None:
     options = plc.io.parquet.ParquetReaderOptions.builder(
@@ -2015,23 +2015,23 @@ def test_read_parquet_dictionary32_columns_default(
     ).build()
 
     assert options.is_enabled_output_dict_columns() is False
-    assert options.get_dictionary32_columns() == []
+    assert options.get_dict32_encoded_columns() == []
 
 
 @pytest.mark.parametrize("use_builder", [False, True])
-def test_read_parquet_dictionary32_columns(
+def test_read_parquet_dict32_encoded_columns(
     dictionary32_source, use_builder
 ) -> None:
     builder = plc.io.parquet.ParquetReaderOptions.builder(
         plc.io.SourceInfo([dictionary32_source])
     )
     if use_builder:
-        options = builder.dictionary32_columns(["b", "missing"]).build()
+        options = builder.dict32_encoded_columns(["b", "missing"]).build()
     else:
         options = builder.build()
-        options.set_dictionary32_columns(["b", "missing"])
+        options.set_dict32_encoded_columns(["b", "missing"])
 
-    assert options.get_dictionary32_columns() == ["b", "missing"]
+    assert options.get_dict32_encoded_columns() == ["b", "missing"]
 
     expect = read_table(dictionary32_source)
     expect = expect.set_column(
@@ -2045,7 +2045,7 @@ def test_read_parquet_dictionary32_columns(
 
 
 @pytest.mark.parametrize("output_dict_columns_first", [True, False])
-def test_read_parquet_dictionary32_columns_and_output_dict_columns_exclusive(
+def test_read_parquet_dict32_encoded_columns_and_output_dict_columns_exclusive(
     dictionary32_source, output_dict_columns_first
 ) -> None:
     options = plc.io.parquet.ParquetReaderOptions.builder(
@@ -2054,15 +2054,15 @@ def test_read_parquet_dictionary32_columns_and_output_dict_columns_exclusive(
     if output_dict_columns_first:
         options.enable_output_dict_columns(True)
         with pytest.raises(RuntimeError, match="DICTIONARY32"):
-            options.set_dictionary32_columns(["a"])
+            options.set_dict32_encoded_columns(["a"])
     else:
-        options.set_dictionary32_columns(["a"])
+        options.set_dict32_encoded_columns(["a"])
         with pytest.raises(RuntimeError, match="DICTIONARY32"):
             options.enable_output_dict_columns(True)
 
 
 @pytest.mark.parametrize("output_dict_columns_first", [True, False])
-def test_read_parquet_builder_dictionary32_columns_and_output_dict_columns_exclusive(
+def test_read_parquet_builder_dict32_encoded_columns_and_output_dict_columns_exclusive(
     dictionary32_source, output_dict_columns_first
 ) -> None:
     builder = plc.io.parquet.ParquetReaderOptions.builder(
@@ -2070,20 +2070,20 @@ def test_read_parquet_builder_dictionary32_columns_and_output_dict_columns_exclu
     )
     if output_dict_columns_first:
         with pytest.raises(RuntimeError, match="DICTIONARY32"):
-            builder.output_dict_columns(True).dictionary32_columns(["a"])
+            builder.output_dict_columns(True).dict32_encoded_columns(["a"])
     else:
         with pytest.raises(RuntimeError, match="DICTIONARY32"):
-            builder.dictionary32_columns(["a"]).output_dict_columns(True)
+            builder.dict32_encoded_columns(["a"]).output_dict_columns(True)
 
 
-def test_read_parquet_dictionary32_columns_missing_raises(
+def test_read_parquet_dict32_encoded_columns_missing_raises(
     dictionary32_source,
 ) -> None:
     options = (
         plc.io.parquet.ParquetReaderOptions.builder(
             plc.io.SourceInfo([dictionary32_source])
         )
-        .dictionary32_columns(["b", "missing"])
+        .dict32_encoded_columns(["b", "missing"])
         .ignore_missing_columns(False)
         .build()
     )
@@ -2091,14 +2091,14 @@ def test_read_parquet_dictionary32_columns_missing_raises(
         plc.io.parquet.read_parquet(options)
 
 
-def test_read_parquet_dictionary32_columns_non_string_raises(
+def test_read_parquet_dict32_encoded_columns_non_string_raises(
     dictionary32_source,
 ) -> None:
     options = plc.io.parquet.ParquetReaderOptions.builder(
         plc.io.SourceInfo([dictionary32_source])
     ).build()
     with pytest.raises(TypeError, match="must be strings"):
-        options.set_dictionary32_columns([1])
+        options.set_dict32_encoded_columns([1])
 
 
 @pytest.mark.parametrize(

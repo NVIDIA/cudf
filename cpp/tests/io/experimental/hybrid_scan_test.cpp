@@ -2180,7 +2180,7 @@ TEST_F(HybridScanTest, MisusePassesThrows)
   EXPECT_THROW(std::ignore = reader->materialize_all_columns_chunk(), cudf::logic_error);
 }
 
-TEST_F(HybridScanTest, Dictionary32ColumnsMaterializeAllColumns)
+TEST_F(HybridScanTest, Dict32EncodedColumnsMaterializeAllColumns)
 {
   auto const input    = make_dictionary32_table([](auto) { return true; });
   auto const filepath = temp_env->get_temp_filepath("HybridScanDictionary32AllColumns.parquet");
@@ -2203,7 +2203,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMaterializeAllColumns)
   };
 
   auto const selected = read_all_columns(
-    cudf::io::parquet_reader_options::builder().dictionary32_columns({"b"}).build());
+    cudf::io::parquet_reader_options::builder().dict32_encoded_columns({"b"}).build());
   ASSERT_EQ(selected->num_columns(), 3);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(input->view().column(0), selected->view().column(0));
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(input->view().column(1), selected->view().column(1));
@@ -2217,7 +2217,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMaterializeAllColumns)
   expect_dictionary32_column(all->view().column(2), input->view().column(2));
 }
 
-TEST_F(HybridScanTest, Dictionary32ColumnsMaterializePayloadColumns)
+TEST_F(HybridScanTest, Dict32EncodedColumnsMaterializePayloadColumns)
 {
   auto const input    = make_dictionary32_table([](auto) { return true; });
   auto const filepath = temp_env->get_temp_filepath("HybridScanDictionary32Payload.parquet");
@@ -2231,7 +2231,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMaterializePayloadColumns)
     cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
   auto const options = cudf::io::parquet_reader_options::builder()
                          .filter(filter_expr)
-                         .dictionary32_columns({"b"})
+                         .dict32_encoded_columns({"b"})
                          .build();
 
   auto const [filter_result, payload_result] =
@@ -2248,7 +2248,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMaterializePayloadColumns)
   expect_dictionary32_column(payload_result.tbl->view().column(1), expected->view().column(2));
 }
 
-TEST_F(HybridScanTest, Dictionary32ColumnsMaterializeFilterColumns)
+TEST_F(HybridScanTest, Dict32EncodedColumnsMaterializeFilterColumns)
 {
   auto const input    = make_dictionary32_table([](auto) { return true; });
   auto const filepath = temp_env->get_temp_filepath("HybridScanDictionary32Filter.parquet");
@@ -2261,7 +2261,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMaterializeFilterColumns)
   auto const filter_expr = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, literal);
   auto const options     = cudf::io::parquet_reader_options::builder()
                          .filter(filter_expr)
-                         .dictionary32_columns({"a"})
+                         .dict32_encoded_columns({"a"})
                          .prepend_source_index_column(true)
                          .build();
 
@@ -2281,7 +2281,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMaterializeFilterColumns)
                                       payload_result.tbl->view().column(1));
 }
 
-TEST_F(HybridScanTest, Dictionary32ColumnsMissingNamesThrowWithoutIgnoreMissingColumns)
+TEST_F(HybridScanTest, Dict32EncodedColumnsMissingNamesThrowWithoutIgnoreMissingColumns)
 {
   auto const input    = make_dictionary32_table([](auto) { return true; });
   auto const filepath = temp_env->get_temp_filepath("HybridScanDictionary32MissingNames.parquet");
@@ -2296,7 +2296,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMissingNamesThrowWithoutIgnoreMissingC
 
   auto const missing_options = cudf::io::parquet_reader_options::builder()
                                  .filter(filter_expr)
-                                 .dictionary32_columns({"b", "missing"})
+                                 .dict32_encoded_columns({"b", "missing"})
                                  .ignore_missing_columns(false)
                                  .build();
   EXPECT_THROW(
@@ -2305,7 +2305,7 @@ TEST_F(HybridScanTest, Dictionary32ColumnsMissingNamesThrowWithoutIgnoreMissingC
 
   auto const options = cudf::io::parquet_reader_options::builder()
                          .filter(filter_expr)
-                         .dictionary32_columns({"b"})
+                         .dict32_encoded_columns({"b"})
                          .ignore_missing_columns(false)
                          .build();
   auto const [filter_result, payload_result] =

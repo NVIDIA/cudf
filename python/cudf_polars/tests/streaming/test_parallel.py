@@ -14,12 +14,13 @@ from polars import GPUEngine
 from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
-from cudf_polars.dsl.ir import AsofJoin, Cache, HConcat, Join, Projection
+from cudf_polars.dsl.ir import AsofJoin, Cache, Empty, HConcat, Join, Projection
 from cudf_polars.dsl.traversal import collect_refcount, traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import determine_fanout_nodes
 from cudf_polars.streaming.base import PartitionInfo, StatsCollector
-from cudf_polars.streaming.parallel import optimize_with_stats
+from cudf_polars.streaming.parallel import lower_ir_graph, optimize_with_stats
+from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.utils.config import ConfigOptions
 
@@ -129,6 +130,15 @@ def test_evaluate_streaming(streaming_engine):
     got_streaming = q.collect(engine=streaming_engine)
     assert_frame_equal(expected, got_gpu)
     assert_frame_equal(expected, got_streaming)
+
+
+def test_lowering_rejects_shuffle() -> None:
+    ir = Shuffle({}, (), Empty({}))
+    config = ConfigOptions.from_polars_engine(
+        GPUEngine(executor_options={"min_device_size": 8_000_000_000})
+    )
+    with pytest.raises(AssertionError, match="Shuffle nodes must not be lowered"):
+        lower_ir_graph(ir, config, StatsCollector())
 
 
 def test_optimize_removes_cache_nodes() -> None:

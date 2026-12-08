@@ -47,6 +47,7 @@
 #include <thrust/fill.h>
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstring>
 #include <format>
@@ -55,6 +56,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #ifndef CUDF_VERSION
@@ -202,6 +204,28 @@ struct aggregate_writer_metadata {
 };
 
 namespace {
+
+/**
+ * @brief Name and cudf type of a field allowed in a Parquet FILE logical type group
+ */
+struct file_field {
+  std::string_view name;
+  type_id type;
+};
+
+/**
+ * @brief Checks that a serialized footer fits in the 32-bit footer length of the file ender.
+ *
+ * @param footer_size Size of the serialized footer in bytes
+ * @return The footer length to store in the file ender
+ */
+uint32_t checked_footer_len(size_t footer_size)
+{
+  CUDF_EXPECTS(std::in_range<uint32_t>(footer_size),
+               "Parquet footer exceeds the maximum size of 4 GiB",
+               std::overflow_error);
+  return static_cast<uint32_t>(footer_size);
+}
 
 /**
  * @brief Convert a mask of encodings to a vector.
@@ -642,11 +666,15 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
       bool const col_nullable = is_output_column_nullable(col, col_meta, write_mode);
 
       auto set_field_id = [](schema_tree_node& s, column_in_metadata const& col_meta) {
-        // LIST element nodes still need their own field ids. Only the synthetic repeated "list"
-        // group should remain without one.
-        if (s.name != "list" and col_meta.is_parquet_field_id_set()) {
-          s.field_id = col_meta.get_parquet_field_id();
-        }
+        if (col_meta.is_parquet_field_id_set()) { s.field_id = col_meta.get_parquet_field_id(); }
+      };
+
+      // Children of the synthetic repeated `list` group are named `element`
+      auto const name_in_parent = [&schema, parent_idx](column_in_metadata const& col_meta) {
+        auto const& parent = schema[parent_idx];
+        return (parent.name == "list" and parent.repetition_type == FieldRepetitionType::REPEATED)
+                 ? std::string{"element"}
+                 : col_meta.get_name();
       };
 
       auto is_last_list_child = [](cudf::detail::LinkedColPtr col) {
@@ -661,7 +689,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
                                                 column_in_metadata const& col_meta) {
         s.requested_encoding = column_encoding::USE_DEFAULT;
 
-        if (s.name != "list" and col_meta.get_encoding() != column_encoding::USE_DEFAULT) {
+        if (col_meta.get_encoding() != column_encoding::USE_DEFAULT) {
           // do some validation
           switch (col_meta.get_encoding()) {
             case column_encoding::DELTA_BINARY_PACKED:
@@ -738,6 +766,9 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         }
       };
 
+      CUDF_EXPECTS(not col_meta.is_file() or col->type().id() == type_id::STRUCT,
+                   "Only struct columns can be encoded with the Parquet FILE logical type");
+
       // There is a special case for a list<int8> column with one byte column child. This column can
       // have a special flag that indicates we write this out as binary instead of a list. This is a
       // more efficient storage mechanism for a single-depth list of bytes, but is a departure from
@@ -764,7 +795,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         col_schema.stats_dtype    = statistics_dtype::dtype_byte_array;
         col_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        col_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        col_schema.name        = name_in_parent(col_meta);
         col_schema.parent_idx  = parent_idx;
         col_schema.leaf_column = col;
         set_field_id(col_schema, col_meta);
@@ -778,7 +809,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         struct_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
 
-        struct_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        struct_schema.name         = name_in_parent(col_meta);
         struct_schema.num_children = col->children.size();
         struct_schema.parent_idx   = parent_idx;
         set_field_id(struct_schema, col_meta);
@@ -790,6 +821,47 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         // }
         CUDF_EXPECTS(col->children.size() == static_cast<size_t>(col_meta.num_children()),
                      "Mismatch in number of child columns between input table and metadata");
+        if (col_meta.is_file()) {
+          // Fields allowed in a Parquet FILE logical type group. `inline` may also be a list<uint8>
+          constexpr std::array<file_field, 6> file_fields{{{"uri", type_id::STRING},
+                                                           {"offset", type_id::INT64},
+                                                           {"size", type_id::INT64},
+                                                           {"content_type", type_id::STRING},
+                                                           {"checksum", type_id::STRING},
+                                                           {"inline", type_id::STRING}}};
+
+          // FILE fields are matched by name and may be any subset in any order. All fields must
+          // be OPTIONAL and `inline` must be an unannotated BYTE_ARRAY
+          std::array<bool, file_fields.size()> is_field_seen{};
+          for (size_t i = 0; i < col->children.size(); ++i) {
+            auto const& child = col->children[i];
+            auto& child_meta  = col_meta.child(i);
+            auto const& name  = child_meta.get_name();
+            auto const field =
+              std::ranges::find(file_fields, std::string_view{name}, &file_field::name);
+            CUDF_EXPECTS(field != file_fields.end(), "Invalid FILE column field: " + name);
+            auto& is_seen = is_field_seen[std::ranges::distance(file_fields.begin(), field)];
+            CUDF_EXPECTS(not is_seen, "Duplicate FILE column field: " + name);
+            is_seen = true;
+
+            auto const is_inline = field->name == "inline";
+            CUDF_EXPECTS(
+              child->type().id() == field->type or (is_inline and is_last_list_child(child)),
+              "Invalid type for FILE column field: " + name);
+            if (is_inline) {
+              CUDF_EXPECTS(not child_meta.is_type_length_set(),
+                           "FILE column field `inline` cannot have a fixed type length");
+              child_meta.set_output_as_binary(true);
+            } else if (field->type == type_id::STRING) {
+              CUDF_EXPECTS(not child_meta.is_enabled_output_as_binary(),
+                           "FILE column field cannot be written as binary: " + name);
+            }
+            CUDF_EXPECTS(not child_meta.is_nullability_defined() or child_meta.nullable(),
+                         "FILE column field must be nullable: " + name);
+            child_meta.set_nullability(true);
+          }
+          schema[struct_node_index].logical_type = LogicalType{LogicalType::FILE};
+        }
         for (size_t i = 0; i < col->children.size(); ++i) {
           add_schema(col->children[i], col_meta.child(i), struct_node_index);
         }
@@ -803,7 +875,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         list_schema_1.converted_type = ConvertedType::LIST;
         list_schema_1.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        list_schema_1.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        list_schema_1.name         = name_in_parent(col_meta);
         list_schema_1.num_children = 1;
         list_schema_1.parent_idx   = parent_idx;
         set_field_id(list_schema_1, col_meta);
@@ -903,7 +975,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
 
         col_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        col_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        col_schema.name        = name_in_parent(col_meta);
         col_schema.parent_idx  = parent_idx;
         col_schema.leaf_column = col;
         set_field_id(col_schema, col_meta);
@@ -2565,7 +2637,7 @@ writer::impl::impl(std::vector<std::unique_ptr<data_sink>> sinks,
   init_state();
 }
 
-writer::impl::~impl() { close(); }
+writer::impl::~impl() { write_file_footers(); }
 
 void writer::impl::init_state()
 {
@@ -2778,12 +2850,11 @@ void writer::impl::write_parquet_data_to_sink(
   }
 }
 
-std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
-  std::vector<std::string> const& column_chunks_file_path)
+bool writer::impl::write_file_footers()
 {
-  if (_closed) { return nullptr; }
+  if (_closed) { return false; }
   _closed = true;
-  if (not _last_write_successful) { return nullptr; }
+  if (not _last_write_successful) { return false; }
   for (size_t p = 0; p < _out_sink.size(); p++) {
     std::vector<uint8_t> buffer;
     CompactProtocolWriter cpw(&buffer);
@@ -2836,12 +2907,19 @@ std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
       });
     }
     buffer.resize(0);
-    file_ender_s fendr{.footer_len = static_cast<uint32_t>(cpw.write(_agg_meta->get_metadata(p))),
+    file_ender_s fendr{.footer_len = checked_footer_len(cpw.write(_agg_meta->get_metadata(p))),
                        .magic      = parquet_magic};
     _out_sink[p]->host_write(buffer.data(), buffer.size());
     _out_sink[p]->host_write(&fendr, sizeof(fendr));
     _out_sink[p]->flush();
   }
+  return true;
+}
+
+std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
+  std::vector<std::string> const& column_chunks_file_path)
+{
+  if (not write_file_footers()) { return nullptr; }
 
   // Output raw file metadata
   std::vector<uint8_t> buffer;
@@ -2858,9 +2936,8 @@ std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
   if (column_chunks_file_path.size() > 0) { _agg_meta->set_file_paths(column_chunks_file_path); }
 
   CompactProtocolWriter cpw(&buffer);
-  file_ender_s fendr{
-    .footer_len = static_cast<uint32_t>(cpw.write(_agg_meta->get_merged_metadata())),
-    .magic      = parquet_magic};
+  file_ender_s fendr{.footer_len = checked_footer_len(cpw.write(_agg_meta->get_merged_metadata())),
+                     .magic      = parquet_magic};
   buffer.insert(buffer.end(),
                 reinterpret_cast<uint8_t const*>(&fendr),
                 reinterpret_cast<uint8_t const*>(&fendr) + sizeof(fendr));
@@ -2944,7 +3021,7 @@ std::unique_ptr<std::vector<uint8_t>> writer::merge_row_group_metadata(
   output.insert(output.end(),
                 reinterpret_cast<uint8_t const*>(&fhdr),
                 reinterpret_cast<uint8_t const*>(&fhdr) + sizeof(fhdr));
-  fendr.footer_len = static_cast<uint32_t>(cpw.write(md));
+  fendr.footer_len = checked_footer_len(cpw.write(md));
   fendr.magic      = parquet_magic;
   output.insert(output.end(),
                 reinterpret_cast<uint8_t const*>(&fendr),

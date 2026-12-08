@@ -69,12 +69,15 @@ TEST_F(PartitionTest, HashPartitionMixedTypes)
   strings_column_wrapper strings({"a", "bb", "ccc", "d", "ee", "fff", "gg", "h"});
   auto input = cudf::table_view({keys, payload, strings});
 
-  auto [output, offsets] = cudf::hash_partition(input,
-                                                std::vector<cudf::size_type>({0}),
-                                                4,
-                                                cudf::hash_id::HASH_MURMUR3,
-                                                cudf::DEFAULT_HASH_SEED,
-                                                cudf::test::get_default_stream());
+  // 2049 partitions take the global memory path
+  for (cudf::size_type const num_partitions : {4, 2049}) {
+    auto [output, offsets] = cudf::hash_partition(input,
+                                                  std::vector<cudf::size_type>({0}),
+                                                  num_partitions,
+                                                  cudf::hash_id::HASH_MURMUR3,
+                                                  cudf::DEFAULT_HASH_SEED,
+                                                  cudf::test::get_default_stream());
+  }
 }
 
 CUDF_TEST_PROGRAM_MAIN()

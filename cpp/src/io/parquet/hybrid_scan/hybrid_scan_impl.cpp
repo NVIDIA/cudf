@@ -318,6 +318,36 @@ void hybrid_scan_reader_impl::select_columns(read_columns_mode columns_mode,
   reset_output_buffers();
 }
 
+void hybrid_scan_reader_impl::initialize_output_dict_column_indices(
+  read_columns_mode columns_mode, parquet_reader_options const& options)
+{
+  if (columns_mode == read_columns_mode::ALL_COLUMNS) {
+    reader_impl::initialize_output_dict_column_indices(options);
+    return;
+  }
+
+  _output_dict_column_indices.clear();
+  auto const& column_names = options.get_dict32_encoded_columns();
+  if (not column_names.has_value()) { return; }
+
+  // Each pass outputs either the filter or the payload columns, so validate against both
+  if (not ignore_missing_columns_policy(options)) {
+    auto const column_projection = get_column_projection(options);
+    std::optional<std::vector<std::string>> filter_only_columns_names;
+    if (options.get_filter().has_value() and column_projection.has_value()) {
+      filter_only_columns_names = parquet::detail::get_column_names_in_expression(
+        options.get_filter(), *column_projection, options, _extended_metadata->get_schema_tree());
+    }
+    auto const filter_and_payload_buffers = std::get<1>(_extended_metadata->select_columns(
+      column_projection, filter_only_columns_names, make_column_selection_options(options)));
+    std::ignore =
+      resolve_output_dict_column_indices(*column_names, filter_and_payload_buffers, false);
+  }
+
+  _output_dict_column_indices =
+    resolve_output_dict_column_indices(*column_names, _output_buffers, true);
+}
+
 void hybrid_scan_reader_impl::reset_output_buffers()
 {
   _output_buffers          = make_empty_like_column_buffers(_original_output_buffers_template);
@@ -730,7 +760,7 @@ void hybrid_scan_reader_impl::prepare_materialization(
   reset_internal_state();
   initialize_options(options, row_group_indices.size(), stream, mr);
   select_columns(columns_mode, options);
-  initialize_output_dict_column_indices(options);
+  initialize_output_dict_column_indices(columns_mode, options);
   reset_output_buffers();
 
   _input_pass_read_limit   = pass_read_limit;

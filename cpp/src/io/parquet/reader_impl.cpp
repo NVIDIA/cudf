@@ -968,37 +968,43 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
 void reader_impl::initialize_output_dict_column_indices(parquet_reader_options const& options)
 {
   _output_dict_column_indices.clear();
-  auto const& selected_columns = options.get_dict32_encoded_columns();
-  if (not selected_columns.has_value()) { return; }
-  auto const& dict32_encoded_columns = *selected_columns;
-  auto const output_all_columns      = dict32_encoded_columns.empty();
-  auto dict32_encoded_column_names =
-    make_column_path_set(_options.case_sensitive_names, dict32_encoded_columns.size());
-  dict32_encoded_column_names.insert(dict32_encoded_columns.begin(), dict32_encoded_columns.end());
+  auto const& column_names = options.get_dict32_encoded_columns();
+  if (not column_names.has_value()) { return; }
+  auto const output_buffers =
+    std::span{_output_buffers}.first(_output_buffers.size() - _num_filter_only_columns);
+  _output_dict_column_indices = resolve_output_dict_column_indices(
+    *column_names, output_buffers, ignore_missing_columns_policy(options));
+}
 
-  if (not dict32_encoded_columns.empty() and not ignore_missing_columns_policy(options)) {
-    // Match against the source schemas, not `_output_buffers`, since the hybrid scan reader
-    // materializes the filter and payload columns in separate passes.
-    auto top_level_names = make_column_path_set(_options.case_sensitive_names);
-    for (std::size_t src_idx = 0; src_idx < _metadata->get_num_sources(); ++src_idx) {
-      auto const pfm_idx = static_cast<int>(src_idx);
-      for (auto const child_idx : _metadata->get_schema(0, pfm_idx).children_idx) {
-        top_level_names.insert(_metadata->get_schema(child_idx, pfm_idx).name);
-      }
-    }
-    for (auto const& name : dict32_encoded_columns) {
-      CUDF_EXPECTS(
-        top_level_names.contains(name),
-        std::format("Encountered non-existent column '{}' in the DICTIONARY32 columns", name),
-        std::invalid_argument);
-    }
+std::unordered_set<std::size_t> reader_impl::resolve_output_dict_column_indices(
+  std::vector<std::string> const& column_names,
+  std::span<cudf::io::detail::inline_column_buffer const> output_buffers,
+  bool ignore_missing_columns) const
+{
+  auto const output_all_columns = column_names.empty();
+  auto names = make_column_path_set(_options.case_sensitive_names, column_names.size());
+  names.insert(column_names.begin(), column_names.end());
+
+  std::unordered_set<std::size_t> indices;
+  for (std::size_t i = 0; i < output_buffers.size(); ++i) {
+    if (output_all_columns or names.contains(output_buffers[i].name)) { indices.insert(i); }
   }
 
-  for (std::size_t i = 0; i < _output_buffers.size(); ++i) {
-    if (output_all_columns or dict32_encoded_column_names.contains(_output_buffers[i].name)) {
-      _output_dict_column_indices.insert(i);
+  if (not ignore_missing_columns) {
+    auto output_names = make_column_path_set(_options.case_sensitive_names, output_buffers.size());
+    for (auto const& buffer : output_buffers) {
+      output_names.insert(buffer.name);
+    }
+    for (auto const& name : column_names) {
+      CUDF_EXPECTS(output_names.contains(name),
+                   std::format("Cannot output column '{}' as DICTIONARY32 because it is not a "
+                               "selected output column. Select the column for output or remove "
+                               "it from the DICTIONARY32 columns.",
+                               name),
+                   std::invalid_argument);
     }
   }
+  return indices;
 }
 
 std::unique_ptr<table> reader_impl::encode_output_dict_columns(

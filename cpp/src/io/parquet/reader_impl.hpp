@@ -27,6 +27,7 @@
 
 #include <memory>
 #include <optional>
+#include <span>
 #include <unordered_set>
 #include <vector>
 
@@ -225,6 +226,14 @@ class reader_impl {
    * @brief Sets which output buffers should be output as DICTIONARY32 columns.
    */
   void initialize_output_dict_column_indices(parquet_reader_options const& options);
+
+  /**
+   * @brief Resolves DICTIONARY32 column names to indices of the given output buffers.
+   */
+  [[nodiscard]] std::unordered_set<std::size_t> resolve_output_dict_column_indices(
+    std::vector<std::string> const& column_names,
+    std::span<cudf::io::detail::inline_column_buffer const> output_buffers,
+    bool ignore_missing_columns) const;
 
   /**
    * @brief Encodes the selected flat STRING columns of a table as DICTIONARY32 columns.

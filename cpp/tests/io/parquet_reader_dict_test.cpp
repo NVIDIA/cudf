@@ -772,18 +772,34 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsMissingNamesThrowWithoutIgnore
         .build();
     EXPECT_THROW(std::ignore = cudf::io::read_parquet(read_opts), std::invalid_argument);
   }
+}
 
-  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .column_names({"str"})
-                           .dict32_encoded_columns({"key", "list", "str"})
-                           .ignore_missing_columns(false)
-                           .build();
-  auto const read_table = cudf::io::read_parquet(read_opts).tbl;
-  ASSERT_EQ(read_table->num_columns(), 1);
-  auto const read_col = read_table->view().column(0);
-  ASSERT_EQ(read_col.type().id(), cudf::type_id::DICTIONARY32);
-  auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view(read_col));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(str_col, decoded->view());
+TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsUnselectedNamesThrowWithoutIgnoreMissingColumns)
+{
+  auto key_col   = make_int_key_column();
+  auto str_col   = make_low_cardinality_strings();
+  auto other_col = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
+
+  auto const input_tbl = cudf::table_view{{key_col, str_col, other_col}};
+  auto const filepath =
+    temp_env->get_temp_filepath("Dict32EncodedColumnsUnselectedNamesThrow.parquet");
+  write_parquet(input_tbl, filepath, {"key", "str", "other"});
+
+  auto literal_value = cudf::numeric_scalar<int32_t>(0);
+  auto literal       = cudf::ast::literal(literal_value);
+  auto key_ref       = cudf::ast::column_name_reference("key");
+  auto filter_expr = cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, key_ref, literal);
+
+  for (auto const& unselected_name : {"other", "key"}) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .column_names({"str"})
+        .filter(filter_expr)
+        .dict32_encoded_columns({unselected_name})
+        .ignore_missing_columns(false)
+        .build();
+    EXPECT_THROW(std::ignore = cudf::io::read_parquet(read_opts), std::invalid_argument);
+  }
 }
 
 TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseSensitivity)

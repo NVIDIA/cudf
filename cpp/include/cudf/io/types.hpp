@@ -71,9 +71,6 @@ enum class io_type : int32_t {
 
 /**
  * @brief Policy for values that overflow the range of their output type during a read
- *
- * For example, timestamps upscaled to a finer unit, or converted from a wider on-disk
- * representation, may not fit in the 64-bit output type.
  */
 enum class overflow_policy : int32_t {
   WRAP,      ///< Overflowing values wrap around (two's complement)

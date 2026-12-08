@@ -32,6 +32,8 @@
 #include <cuco/static_set.cuh>
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/bit>
+#include <cuda/std/utility>
 #include <cuda/stream>
 #include <thrust/execution_policy.h>
 
@@ -222,19 +224,15 @@ __device__ __forceinline__ int32_t get_int32_type_len(LogicalType const& logical
  *
  * @param int96_ptr Pointer to the INT96 value to decode
  * @param clock_rate Clock rate of the column
- * @param timestamp64 Pointer to the timestamp64 value to store the decoded value
- * @return Whether the value overflows a 64-bit timestamp at `clock_rate`
+ * @return Decoded timestamp and whether it overflows 64 bits at `clock_rate`
  */
-__device__ __forceinline__ bool decode_int96timestamp(uint8_t const* int96_ptr,
-                                                      int32_t clock_rate,
-                                                      int64_t* timestamp64)
+__device__ __forceinline__ cuda::overflow_result<int64_t> decode_int96timestamp(
+  uint8_t const* int96_ptr, int32_t clock_rate)
 {
   auto const nanos = cudf::io::unaligned_load<int64_t>(int96_ptr);
   auto const days  = cudf::io::unaligned_load<int32_t>(int96_ptr + sizeof(int64_t));
-  auto const [value, overflow] =
-    parquet::detail::int96_to_timestamp(nanos, days, clock_rate, cudf::io::overflow_policy::THROW);
-  *timestamp64 = value;
-  return overflow;
+  return parquet::detail::int96_to_timestamp(
+    nanos, days, clock_rate, cudf::io::overflow_policy::THROW);
 }
 
 /**
@@ -332,17 +330,16 @@ CUDF_KERNEL void query_dictionaries(cudf::device_span<T> decoded_data,
  * @param physical_type Parquet physical type of the column
  * @param byte_array_offset Offset of the next value in a BYTE_ARRAY page data buffer
  * @param error Pointer to the kernel error code
- * @param overflow Set to true if a timestamp overflows 64 bits, in which case the value is unusable
- * @return Decoded value
+ * @return Decoded value and whether a timestamp overflowed 64 bits, in which case the value is
+ * unusable
  */
 template <SupportedFixedWidthType T>
-__device__ T decode_fixed_width_value(PageInfo const& page,
-                                      ColumnChunkDesc const& chunk,
-                                      std::size_t value_idx,
-                                      parquet::Type physical_type,
-                                      int32_t& byte_array_offset,
-                                      kernel_error::pointer error,
-                                      bool& overflow)
+__device__ cuda::std::pair<T, bool> decode_fixed_width_value(PageInfo const& page,
+                                                             ColumnChunkDesc const& chunk,
+                                                             std::size_t value_idx,
+                                                             parquet::Type physical_type,
+                                                             int32_t& byte_array_offset,
+                                                             kernel_error::pointer error)
 {
   // Page data pointer
   auto const& page_data = page.page_data;
@@ -377,12 +374,10 @@ __device__ T decode_fixed_width_value(PageInfo const& page,
       // `int96_size` is used to index the page data.
       if constexpr (sizeof(T) == sizeof(int64_t) and
                     (cudf::is_timestamp<T>() or cuda::std::is_same_v<T, int64_t>)) {
-        if (decode_int96timestamp(page_data + (value_idx * int96_size),
-                                  chunk.ts_clock_rate,
-                                  reinterpret_cast<int64_t*>(&decoded_value))) {
-          overflow = true;
-          return {};
-        }
+        auto const [timestamp, overflow] =
+          decode_int96timestamp(page_data + (value_idx * int96_size), chunk.ts_clock_rate);
+        if (overflow) { return {T{}, true}; }
+        decoded_value = cuda::std::bit_cast<T>(timestamp);
       } else {
         set_error(error, decode_error::INVALID_DATA_TYPE);
         return {};
@@ -502,10 +497,7 @@ __device__ T decode_fixed_width_value(PageInfo const& page,
         if (timestamp_scale != 0) {
           auto const [scaled, ts_overflow] = parquet::detail::scale_timestamp(
             timestamp, timestamp_scale, cudf::io::overflow_policy::THROW);
-          if (ts_overflow) {
-            overflow = true;
-            return {};
-          }
+          if (ts_overflow) { return {T{}, true}; }
           decoded_value = T{typename T::duration(static_cast<typename T::rep>(scaled))};
         } else {
           decoded_value = T{typename T::duration(static_cast<typename T::rep>(timestamp))};
@@ -536,7 +528,7 @@ __device__ T decode_fixed_width_value(PageInfo const& page,
     }
   }
 
-  return decoded_value;
+  return {decoded_value, false};
 }
 
 /**
@@ -752,9 +744,9 @@ CUDF_KERNEL void __launch_bounds__(DECODE_BLOCK_SIZE)
     auto const insert_key = static_cast<key_type>(value_offset + value_idx);
 
     // Decode the value from the page data
-    auto overflow            = false;
-    decoded_data[insert_key] = decode_fixed_width_value<T>(
-      page, chunk, value_idx, physical_type, byte_array_offset, error, overflow);
+    auto const [decoded_value, overflow] =
+      decode_fixed_width_value<T>(page, chunk, value_idx, physical_type, byte_array_offset, error);
+    decoded_data[insert_key] = decoded_value;
 
     // Flag the dictionary as unusable for pruning if the value overflows. The value is still
     // inserted so that all threads of the block take the same path
@@ -950,9 +942,8 @@ CUDF_KERNEL void __launch_bounds__(DECODE_BLOCK_SIZE)
   for (auto value_idx = group.thread_rank(); value_idx < page.num_input_values;
        value_idx += is_byte_array ? 1 : group.num_threads()) {
     // Decode the value from the page data
-    auto overflow            = false;
-    auto const decoded_value = decode_fixed_width_value<T>(
-      page, chunk, value_idx, physical_type, byte_array_offset, error, overflow);
+    auto const [decoded_value, overflow] =
+      decode_fixed_width_value<T>(page, chunk, value_idx, physical_type, byte_array_offset, error);
 
     // Return early if an error has been set
     if (is_error_set(error)) { return; }

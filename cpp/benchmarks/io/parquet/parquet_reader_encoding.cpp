@@ -175,7 +175,8 @@ void bench_read_encoding(nvbench::state& state,
                              : cudf::io::dictionary_policy::NEVER)
         .write_v2_headers(true);
     if (use_nullable_page_size_matrix) {
-      // Pages end at fragment boundaries, so the fragments must be no larger than the pages.
+      // Cap the fragment size too: the writer ends pages only at fragment boundaries (5000 rows by
+      // default).
       write_opts.set_max_page_size_rows(page_rows);
       write_opts.set_max_page_fragment_size(page_rows);
     }

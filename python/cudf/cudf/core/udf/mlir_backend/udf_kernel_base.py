@@ -105,9 +105,8 @@ class ApplyKernelBase(ABC):
         """Build and return the kernel function to JIT.
 
         Returns a plain Python function (a closure capturing the device UDF and
-        the column names). It is metaprogrammed with ``consteval`` loop unrolling
-        and star-splat (no string templates / ``exec``), and compiled with
-        ``experimental_ast_transforms=True``.
+        the column names), metaprogrammed with ``consteval`` loop unrolling and
+        star-splat, and compiled with ``experimental_ast_transforms=True``.
         """
 
     def _construct_signature(self, return_type):

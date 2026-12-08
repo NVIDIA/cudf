@@ -229,8 +229,7 @@ class GroupByApplyKernel(ApplyKernelBase):
 
         ``consteval(range(num_columns))`` unrolls the per-column loop and
         ``consteval(column_names[c])`` folds each column name to a literal
-        Record key; ``*consteval(extra)`` splats the UDF's extra arguments. No
-        string templates or ``exec``.
+        Record key; ``*consteval(extra)`` splats the UDF's extra arguments.
         """
         dataframe_group_type = self._get_frame_type()
         register_group_slot(dataframe_group_type)

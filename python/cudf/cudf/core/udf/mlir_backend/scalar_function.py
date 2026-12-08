@@ -39,7 +39,7 @@ class SeriesApplyKernel(ApplyKernelBase):
         """Build the Series.apply kernel by metaprogramming (``consteval``).
 
         The single input column is ``columns[0]`` and ``*consteval(extra)``
-        splats the UDF's extra arguments. No string templates or ``exec``.
+        splats the UDF's extra arguments.
         """
         device_func = self.device_func
 

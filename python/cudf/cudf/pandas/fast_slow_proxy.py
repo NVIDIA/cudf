@@ -20,27 +20,14 @@ from rmm import RMMError
 
 import cudf
 
-from ..options import _PANDAS_FALLBACK_STATE, _env_get_bool
+from ..options import _env_get_bool
 from ..testing import assert_eq
 from .annotation import nvtx
 from .proxy_base import ProxyNDarrayBase
 
 
 def call_operator(fn, args, kwargs):
-    enabled = getattr(_PANDAS_FALLBACK_STATE, "enabled", False)
-    fallback_method = isinstance(
-        fn, (types.FunctionType, types.MethodType)
-    ) and getattr(fn, "_cudf_pandas_fallback", False)
-    if not (enabled or fallback_method):
-        return fn(*args, **kwargs)
-
-    # Permission belongs to this synchronous method, not to other proxy calls
-    # or to tasks created while it runs.
-    _PANDAS_FALLBACK_STATE.enabled = fallback_method
-    try:
-        return fn(*args, **kwargs)
-    finally:
-        _PANDAS_FALLBACK_STATE.enabled = enabled
+    return fn(*args, **kwargs)
 
 
 _CUDF_PANDAS_NVTX_COLORS = {

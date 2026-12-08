@@ -1957,8 +1957,6 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         self,
         fill_value: ScalarLike | ColumnLike,
         method: plc.replace.ReplacePolicy | None = None,
-        *,
-        allow_pandas_fallback: bool = False,
     ) -> Self:
         """
         Fill null values with ``value``. Supports .fillna, .bfill, .ffill.
@@ -1971,7 +1969,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             if (
                 fill_value is pd.NA
                 and self.dtype == np.dtype("object")
-                and allow_pandas_fallback
+                and cudf.get_option("mode.pandas_compatible")
             ):
                 raise MixedTypeError(
                     "Object strings cannot represent an explicit pd.NA fill"

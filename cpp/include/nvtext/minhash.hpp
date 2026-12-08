@@ -140,6 +140,8 @@ std::unique_ptr<cudf::column> minhash64(
  * ```
  *
  * Any null row entries result in corresponding null output rows.
+ * Null entries within a row (nulls in the child strings column) are not
+ * supported and result in undefined behavior.
  *
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
@@ -189,6 +191,8 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * ```
  *
  * Any null row entries result in corresponding null output rows.
+ * Null entries within a row (nulls in the child strings column) are not
+ * supported and result in undefined behavior.
  *
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty

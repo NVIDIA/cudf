@@ -4,15 +4,13 @@
 
 from libc.stddef cimport size_t
 from libc.stdint cimport uint8_t, uintptr_t
-from libcpp.memory cimport make_unique, unique_ptr
+from libcpp.memory cimport unique_ptr
 from libcpp.pair cimport pair
 from libcpp.span cimport span as std_span
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
 from cython.operator cimport dereference
 
-from rmm.librmm.device_buffer cimport device_buffer
-from rmm.pylibrmm.device_buffer cimport DeviceBuffer
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 from rmm.pylibrmm.stream cimport Stream
 
@@ -167,9 +165,8 @@ cpdef list fetch_byte_ranges_to_device(
     Returns
     -------
     list[gpumemoryview]
-        One view per byte range. Each view holds a reference to the
-        :class:`~rmm.DeviceBuffer` that owns its memory, keeping the
-        allocation alive for as long as the view is referenced.
+        One view per byte range. Each view keeps the allocation that owns its
+        memory alive.
 
     Raises
     ------
@@ -194,7 +191,9 @@ cpdef list fetch_byte_ranges_to_device(
             raise TypeError("byte_ranges must not contain None")
         ranges_vec.push_back(bri.c_obj)
 
-    cdef pair[vector[device_buffer], vector[device_span[const_uint8_t]]] fetched
+    cdef pair[
+        unique_ptr[cuda_device_buffer[uint8_t]], vector[device_span[const_uint8_t]]
+    ] fetched
     with nogil:
         fetched = cpp_fetch_byte_ranges_to_device(
             dereference(sources[0]),
@@ -204,16 +203,9 @@ cpdef list fetch_byte_ranges_to_device(
             _mr.get_mr(),
         )
 
-    if fetched.first.size() != 1:
-        raise RuntimeError(
-            f"Expected exactly one device buffer, got {fetched.first.size()}"
-        )
-    cdef DeviceBuffer owner = DeviceBuffer.c_from_unique_ptr(
-        make_unique[device_buffer](move(fetched.first[0])),
-        _stream,
-        _mr,
+    cdef gpumemoryview owner_gv = _from_cuda_byte_buffer(
+        move(fetched.first), _stream, _mr
     )
-    cdef gpumemoryview owner_gv = gpumemoryview(owner)
     cdef uintptr_t base = owner_gv.ptr
     cdef uintptr_t ptr
     cdef size_t n

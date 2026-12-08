@@ -66,7 +66,7 @@ if TYPE_CHECKING:
     from cudf_streaming import CardinalityEstimator
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.buffer_resource import BufferResource, SpillRecorder
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
@@ -1430,7 +1430,7 @@ def _is_already_partitioned(
 def make_spill_function(
     spillable_messages_list: list[SpillableMessages],
     context: Context,
-) -> Callable[[int], int]:
+) -> Callable[[int, SpillRecorder | None], int]:
     """
     Create a spill function for a list of SpillableMessages containers.
 
@@ -1452,8 +1452,9 @@ def make_spill_function(
 
     Returns
     -------
-    A spill function that takes an amount (in bytes) and returns the
-    actual amount spilled (in bytes).
+    A spill function that takes an amount (in bytes) and the recorder of the
+    spill request, and returns the actual amount spilled (in bytes). The
+    recorder is optional, since older rapidsmpf versions only pass the amount.
 
     Notes
     -----
@@ -1463,7 +1464,7 @@ def make_spill_function(
     data can remain in slower memory before it's needed.
     """
 
-    def spill_func(amount: int) -> int:
+    def spill_func(amount: int, recorder: SpillRecorder | None = None) -> int:
         """Spill messages from the buffers to free device/host memory."""
         spilled = 0
 
@@ -1490,7 +1491,10 @@ def make_spill_function(
             if spilled >= amount:
                 break
             # Try to spill this message
-            spilled += sm.spill(mid=message_id, br=context.br())
+            if recorder is None:
+                spilled += sm.spill(mid=message_id, br=context.br())
+            else:
+                spilled += sm.spill(mid=message_id, br=context.br(), recorder=recorder)
 
         return spilled
 

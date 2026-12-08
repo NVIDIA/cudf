@@ -565,12 +565,13 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_s
 /**
  * @brief Hash-partition using global memory when the shared memory hash partition does not apply.
  */
-template <typename Hasher>
+template <typename Hasher, typename Partitioner>
 std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_global_memory(
   table_view const& input,
   size_type num_rows,
   size_type num_partitions,
   Hasher hasher,
+  Partitioner partitioner,
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
@@ -581,25 +582,13 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table_g
   cuda::device_buffer<size_type> row_partition_numbers(stream, temp_mr, num_rows, cuda::no_init);
 
   // Compute partition number for each row
-  if (is_power_two(num_partitions)) {
-    auto const partitioner = bitwise_partitioner<hash_value_type>(num_partitions);
-    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
-                      cuda::counting_iterator<size_type>(0),
-                      cuda::counting_iterator<size_type>(num_rows),
-                      row_partition_numbers.begin(),
-                      [hasher, partitioner] __device__(size_type row) -> size_type {
-                        return partitioner(hasher(row));
-                      });
-  } else {
-    auto const partitioner = modulo_partitioner<hash_value_type>(num_partitions);
-    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
-                      cuda::counting_iterator<size_type>(0),
-                      cuda::counting_iterator<size_type>(num_rows),
-                      row_partition_numbers.begin(),
-                      [hasher, partitioner] __device__(size_type row) -> size_type {
-                        return partitioner(hasher(row));
-                      });
-  }
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                    cuda::counting_iterator<size_type>(0),
+                    cuda::counting_iterator<size_type>(num_rows),
+                    row_partition_numbers.begin(),
+                    [hasher, partitioner] __device__(size_type row) -> size_type {
+                      return partitioner(hasher(row));
+                    });
 
   // Build histogram via cub::DeviceHistogram::HistogramEven.
   // HistogramEven writes num_partitions bins; the extra element is used by the exclusive scan
@@ -678,11 +667,11 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table(
                                   element_size,
                                   max_dynamic_shared_memory(copy_block_partitions, device),
                                   device);
-  if (rows_per_thread == 0) {
-    return hash_partition_table_global_memory(input, num_rows, num_partitions, hasher, stream, mr);
-  }
-
   auto const partition = [&](auto partitioner) {
+    if (rows_per_thread == 0) {
+      return hash_partition_table_global_memory(
+        input, num_rows, num_partitions, hasher, partitioner, stream, mr);
+    }
     return hash_partition_table_shared_memory(input,
                                               num_partitions,
                                               hasher,

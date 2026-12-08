@@ -1440,7 +1440,7 @@ def test_read_parquet_timestamp_overflow_policy(tmp_path, policy):
     )
     assert options.get_timestamp_overflow_policy() == policy
     if policy == plc.io.types.OverflowPolicy.THROW:
-        with pytest.raises(OverflowError):
+        with pytest.raises(ValueError, match="0x4000"):
             plc.io.parquet.read_parquet(options)
         return
     result = plc.io.parquet.read_parquet(options).tbl.to_arrow()

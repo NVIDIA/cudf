@@ -394,13 +394,36 @@ void expect_fast_path_keys(cudf::column_view const& expected, cudf::column_view 
     << "Expected the Parquet dictionary entries of dropped rows among the keys";
 }
 
+void expect_dictionary_if(bool is_dictionary,
+                          cudf::column_view const& expected,
+                          cudf::column_view const& read)
+{
+  if (is_dictionary) {
+    expect_dictionary_of(expected, read);
+  } else {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, read);
+  }
+}
+
 }  // namespace
 
-// A filter combined with `dict32_encoded_columns`. The filter references only the key column, so
-// the string column still takes the direct transcode fast path and the filter is applied to its
-// DICTIONARY32 column. The key column is projected through unchanged.
-TEST_F(ParquetReaderDictTest, FilterWithOutputDictColumns)
+// Parametrized over selecting all string columns (`true`) or only the first one (`false`).
+struct ParquetReaderDictSelectionTest : public ParquetReaderDictTest,
+                                        public ::testing::WithParamInterface<bool> {};
+
+INSTANTIATE_TEST_SUITE_P(AllOrSubset,
+                         ParquetReaderDictSelectionTest,
+                         ::testing::Bool(),
+                         [](auto const& info) { return info.param ? "AllColumns" : "Subset"; });
+
+// A filter combined with `dict32_encoded_columns` and prepended index columns. The filter
+// references only the key column, so the string column still takes the direct transcode fast path
+// and the filter is applied to its DICTIONARY32 column. The key column is projected through
+// unchanged.
+TEST_P(ParquetReaderDictSelectionTest, FilterWithOutputDictColumns)
 {
+  auto const select_all = GetParam();
+
   // Filter: key column (col 0) >= num_rows / 2.
   auto literal_value = cudf::numeric_scalar<int32_t>(num_rows / 2);
   auto literal       = cudf::ast::literal(literal_value);
@@ -410,29 +433,35 @@ TEST_F(ParquetReaderDictTest, FilterWithOutputDictColumns)
   auto key_col         = make_int_key_column();
   auto const predicate = cudf::compute_column(cudf::table_view{{key_col}}, filter_expr);
   auto str_col         = make_carried_strings(predicate->view());
+  auto other_col       = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
 
-  auto const input_tbl = cudf::table_view{{key_col, str_col}};
+  auto const input_tbl = cudf::table_view{{key_col, str_col, other_col}};
   auto const filepath  = temp_env->get_temp_filepath("FilterWithOutputDictColumns.parquet");
-  write_parquet(input_tbl, filepath);
+  write_parquet(input_tbl, filepath, {"key", "str", "other"});
 
   auto const expected = cudf::apply_retention_mask(input_tbl, predicate->view());
   ASSERT_LT(expected->num_rows(), num_rows) << "filter must remove some rows to be meaningful";
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dict32_encoded_columns({})
+                           .dict32_encoded_columns(select_all ? std::vector<std::string>{}
+                                                              : std::vector<std::string>{"str"})
                            .filter(filter_expr)
+                           .prepend_source_index_column(true)
+                           .prepend_row_index_column(true)
                            .build();
   auto const read_table = cudf::io::read_parquet(read_opts).tbl;
-  ASSERT_EQ(read_table->num_columns(), 2);
+  ASSERT_EQ(read_table->num_columns(), 5);
   ASSERT_EQ(read_table->num_rows(), expected->num_rows());
 
   // Key column: unchanged INT32.
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(0), read_table->view().column(0));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(0), read_table->view().column(2));
 
   // String column: DICTIONARY32 via the direct transcode fast path; decodes to the surviving rows.
-  auto const read_str = read_table->view().column(1);
+  auto const read_str = read_table->view().column(3);
   expect_dictionary_of(expected->view().column(1), read_str);
   expect_fast_path_keys(expected->view().column(1), read_str);
+
+  expect_dictionary_if(select_all, expected->view().column(2), read_table->view().column(4));
 }
 
 // A filter on one string column: that column is materialized as STRING for the filter and encoded
@@ -531,43 +560,45 @@ TEST_F(ParquetReaderDictTest, SkipRowsNumRowsDictTranscode)
 // Non-happy test (Fast path ineligible): `chunked_parquet_reader`. A chunked read sets an
 // output-chunk byte limit, which disables the fast path. Each chunk must come back as DICTIONARY32
 // via the fallback; reassembling the decoded chunks must reproduce the original column.
-TEST_F(ParquetReaderDictTest, ChunkedReadDictTranscode)
+TEST_P(ParquetReaderDictSelectionTest, ChunkedReadDictTranscode)
 {
-  auto input_col = make_low_cardinality_strings();
+  auto const select_all = GetParam();
 
-  auto const input_tbl = cudf::table_view{{input_col}};
+  auto col_a = make_low_cardinality_strings();
+  auto col_b = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
+
+  auto const input_tbl = cudf::table_view{{col_a, col_b}};
   auto const filepath  = temp_env->get_temp_filepath("ChunkedReadDictTranscode.parquet");
-  write_parquet(input_tbl, filepath);
+  write_parquet(input_tbl, filepath, {"a", "b"});
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dict32_encoded_columns({})
+                           .dict32_encoded_columns(select_all ? std::vector<std::string>{}
+                                                              : std::vector<std::string>{"a"})
                            .build();
   // Small byte limit so the read is split across multiple output chunks.
   auto reader = cudf::io::chunked_parquet_reader(/*chunk_read_limit=*/16 * 1024, read_opts);
 
-  std::vector<std::unique_ptr<cudf::column>> decoded_chunks;
-  cudf::size_type total_rows = 0;
-  int num_chunks             = 0;
+  std::vector<std::unique_ptr<cudf::column>> decoded_a_chunks;
+  std::vector<cudf::io::table_with_metadata> chunks;
   while (reader.has_next()) {
     auto chunk = reader.read_chunk();
-    ASSERT_EQ(chunk.tbl->num_columns(), 1);
-    auto const read_col = chunk.tbl->view().column(0);
-    if (read_col.size() == 0) { continue; }
-    ASSERT_EQ(read_col.type().id(), cudf::type_id::DICTIONARY32);
-    decoded_chunks.push_back(cudf::dictionary::decode(cudf::dictionary_column_view(read_col)));
-    total_rows += read_col.size();
-    ++num_chunks;
+    ASSERT_EQ(chunk.tbl->num_columns(), 2);
+    if (chunk.tbl->num_rows() == 0) { continue; }
+    auto const read_a = chunk.tbl->view().column(0);
+    ASSERT_EQ(read_a.type().id(), cudf::type_id::DICTIONARY32);
+    decoded_a_chunks.push_back(cudf::dictionary::decode(cudf::dictionary_column_view(read_a)));
+    chunks.push_back(std::move(chunk));
   }
-  ASSERT_EQ(total_rows, num_rows);
-  EXPECT_GT(num_chunks, 1) << "byte limit should split the read into multiple chunks";
+  EXPECT_GT(chunks.size(), 1) << "byte limit should split the read into multiple chunks";
 
-  std::vector<cudf::column_view> views;
-  views.reserve(decoded_chunks.size());
-  for (auto const& c : decoded_chunks) {
-    views.push_back(c->view());
+  std::vector<cudf::column_view> a_views;
+  std::vector<cudf::column_view> b_views;
+  for (std::size_t i = 0; i < chunks.size(); ++i) {
+    a_views.push_back(decoded_a_chunks[i]->view());
+    b_views.push_back(chunks[i].tbl->view().column(1));
   }
-  auto const combined = cudf::concatenate(views);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(input_col, combined->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_a, cudf::concatenate(a_views)->view());
+  expect_dictionary_if(select_all, col_b, cudf::concatenate(b_views)->view());
 }
 
 // Non-happy test (Fast path ineligible): a multi-column table mixing eligible and ineligible
@@ -865,82 +896,6 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseInsensitiveUsesFirstMatch)
 
   expect_dictionary_of(first_col, read_table->view().column(0));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(second_col, read_table->view().column(1));
-}
-
-TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsWithFilterAndIndexColumns)
-{
-  auto key_col = make_int_key_column();
-  auto col_a   = make_low_cardinality_strings();
-  auto col_b   = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
-
-  auto const input_tbl = cudf::table_view{{key_col, col_a, col_b}};
-  auto const filepath =
-    temp_env->get_temp_filepath("Dict32EncodedColumnsWithFilterAndIndexColumns.parquet");
-  write_parquet(input_tbl, filepath, {"key", "a", "b"});
-
-  auto literal_value = cudf::numeric_scalar<int32_t>(num_rows / 2);
-  auto literal       = cudf::ast::literal(literal_value);
-  auto col_ref       = cudf::ast::column_reference(0);
-  auto filter_expr = cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
-
-  auto const predicate = cudf::compute_column(input_tbl, filter_expr);
-  auto const expected  = cudf::apply_retention_mask(input_tbl, predicate->view());
-
-  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dict32_encoded_columns({"b"})
-                           .filter(filter_expr)
-                           .prepend_source_index_column(true)
-                           .prepend_row_index_column(true)
-                           .build();
-  auto const read_table = cudf::io::read_parquet(read_opts).tbl;
-  ASSERT_EQ(read_table->num_columns(), 5);
-  ASSERT_EQ(read_table->num_rows(), expected->num_rows());
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(0), read_table->view().column(2));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(1), read_table->view().column(3));
-
-  auto const read_b = read_table->view().column(4);
-  ASSERT_EQ(read_b.type().id(), cudf::type_id::DICTIONARY32);
-  auto const decoded_b = cudf::dictionary::decode(cudf::dictionary_column_view(read_b));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(2), decoded_b->view());
-}
-
-TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsChunkedRead)
-{
-  auto col_a = make_low_cardinality_strings();
-  auto col_b = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
-
-  auto const input_tbl = cudf::table_view{{col_a, col_b}};
-  auto const filepath  = temp_env->get_temp_filepath("Dict32EncodedColumnsChunkedRead.parquet");
-  write_parquet(input_tbl, filepath, {"a", "b"});
-
-  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                           .dict32_encoded_columns({"a"})
-                           .build();
-  auto reader = cudf::io::chunked_parquet_reader(/*chunk_read_limit=*/16 * 1024, read_opts);
-
-  std::vector<std::unique_ptr<cudf::column>> decoded_a_chunks;
-  std::vector<cudf::io::table_with_metadata> chunks;
-  while (reader.has_next()) {
-    auto chunk = reader.read_chunk();
-    ASSERT_EQ(chunk.tbl->num_columns(), 2);
-    if (chunk.tbl->num_rows() == 0) { continue; }
-    auto const read_a = chunk.tbl->view().column(0);
-    ASSERT_EQ(read_a.type().id(), cudf::type_id::DICTIONARY32);
-    ASSERT_EQ(chunk.tbl->view().column(1).type().id(), cudf::type_id::STRING);
-    decoded_a_chunks.push_back(cudf::dictionary::decode(cudf::dictionary_column_view(read_a)));
-    chunks.push_back(std::move(chunk));
-  }
-  EXPECT_GT(chunks.size(), 1);
-
-  std::vector<cudf::column_view> a_views;
-  std::vector<cudf::column_view> b_views;
-  for (std::size_t i = 0; i < chunks.size(); ++i) {
-    a_views.push_back(decoded_a_chunks[i]->view());
-    b_views.push_back(chunks[i].tbl->view().column(1));
-  }
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_a, cudf::concatenate(a_views)->view());
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_b, cudf::concatenate(b_views)->view());
 }
 
 TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsDefaultIsNone)

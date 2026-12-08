@@ -111,17 +111,21 @@ def _combines_aggregation_with_literal_column(value: expr.Expr) -> bool:
 
 
 def _combines_columns_with_multi_element_literal(value: expr.Expr) -> bool:
-    nodes = tuple(traversal([value]))
-    has_multi_element_literal = any(
-        isinstance(node, expr.LiteralColumn)
-        and len(node.value) != 1
-        and not _is_list_elements_literal(node)
-        for node in nodes
-    )
-    return has_multi_element_literal and any(
-        not node.children and not isinstance(node, (expr.Literal, expr.LiteralColumn))
-        for node in nodes
-    )
+    saw_multi_element_literal = False
+    saw_non_literal_leaf = False
+    for node in traversal([value]):
+        saw_multi_element_literal = saw_multi_element_literal or (
+            isinstance(node, expr.LiteralColumn)
+            and len(node.value) != 1
+            and not _is_list_elements_literal(node)
+        )
+        saw_non_literal_leaf = saw_non_literal_leaf or (
+            not node.children
+            and not isinstance(node, (expr.Literal, expr.LiteralColumn))
+        )
+        if saw_multi_element_literal and saw_non_literal_leaf:
+            return True
+    return False
 
 
 def _has_literal_column_ternary_branch(value: expr.Expr) -> bool:

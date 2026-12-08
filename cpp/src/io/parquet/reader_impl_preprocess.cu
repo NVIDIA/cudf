@@ -314,8 +314,7 @@ void reader_impl::allocate_level_decode_space()
   std::vector<size_t> rank_map_sizes(_nz_map_enabled ? num_pages : 0);
 
   // Size the level buffers and the nz map scratch in one walk over the pages, and hand them out in
-  // a second. `PageInfo` is large, so each walk over the pages is a measurable cost on reads with
-  // many small pages.
+  // a second.
   auto const page_mask       = subpass_page_mask_span();
   size_t total_memory_size   = 0;
   size_t num_mapped          = 0;

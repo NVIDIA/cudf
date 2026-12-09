@@ -49,12 +49,12 @@ inner_join(table_view const& left_input,
   // build the hash map from the smaller table.
   if (right.num_rows() > left.num_rows()) {
     cudf::hash_join hj_obj(
-      left, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.get_temporary_mr());
+      left, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
     auto [right_result, left_result] = hj_obj.inner_join(right, std::nullopt, stream, mr);
     return std::pair(std::move(left_result), std::move(right_result));
   } else {
     cudf::hash_join hj_obj(
-      right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.get_temporary_mr());
+      right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
     return hj_obj.inner_join(left, std::nullopt, stream, mr);
   }
 }
@@ -79,7 +79,7 @@ left_join(table_view const& left_input,
                              : cudf::nullable_join::NO;
 
   cudf::hash_join hj_obj(
-    right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.get_temporary_mr());
+    right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
   return hj_obj.left_join(left, std::nullopt, stream, mr);
 }
 
@@ -103,7 +103,7 @@ full_join(table_view const& left_input,
                              : cudf::nullable_join::NO;
 
   cudf::hash_join hj_obj(
-    right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.get_temporary_mr());
+    right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
   return hj_obj.full_join(left, std::nullopt, stream, mr);
 }
 

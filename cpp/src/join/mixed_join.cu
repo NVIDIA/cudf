@@ -110,7 +110,7 @@ mixed_join(table_view const& left_equality,
   }
 
   auto const hash_joiner =
-    cudf::hash_join{right_equality, compare_nulls, stream, mr.get_temporary_mr()};
+    cudf::hash_join{right_equality, compare_nulls, stream, mr.as_temporary()};
   auto const [left_indices, right_indices] =
     equality_join_indices(hash_joiner, left_equality, join_type, stream, mr.as_temporary());
 
@@ -165,7 +165,7 @@ compute_mixed_join_output_size(table_view const& left_equality,
   }
 
   auto const hash_joiner =
-    cudf::hash_join{right_equality, compare_nulls, stream, mr.get_temporary_mr()};
+    cudf::hash_join{right_equality, compare_nulls, stream, mr.as_temporary()};
   auto const [left_indices, right_indices] =
     equality_join_indices(hash_joiner, left_equality, join_type, stream, mr.as_temporary());
 

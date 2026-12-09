@@ -13,6 +13,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/contiguous_split.hpp>
 #include <cudf/detail/fused_for.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -32,11 +33,13 @@
 #include <array>
 #include <climits>
 #include <cstdint>
+#include <cstring>
 #include <functional>
 #include <limits>
 #include <memory>
 #include <span>
 #include <string>
+#include <tuple>
 #include <type_traits>
 #include <vector>
 
@@ -44,30 +47,34 @@ namespace {
 
 using cudf::detail::fused_for_layout;
 using cudf::detail::fused_for_options;
-using cudf::detail::fused_for_packed_columns;
 using cudf::detail::fused_for_segment;
 
 constexpr std::size_t wire_alignment = 16;
 constexpr std::array tile_sizes{std::size_t{1024}, std::size_t{8 * 1024}, std::size_t{32 * 1024}};
 
-std::vector<fused_for_segment> descriptors_of(fused_for_packed_columns const& payload,
+std::size_t segment_count(cudf::packed_columns const& payload)
+{
+  return cudf::detail::get_fused_for_info(*payload.metadata).segment_count;
+}
+
+std::vector<fused_for_segment> descriptors_of(cudf::packed_columns const& payload,
                                               cuda::stream_ref stream)
 {
   return cudf::detail::make_std_vector(
     cudf::device_span<fused_for_segment const>{
-      static_cast<fused_for_segment const*>(payload.wire_data->data()), payload.segment_count},
+      static_cast<fused_for_segment const*>(payload.gpu_data->data()), segment_count(payload)},
     stream);
 }
 
-std::vector<std::uint8_t> wire_of(fused_for_packed_columns const& payload, cuda::stream_ref stream)
+std::vector<std::uint8_t> wire_of(cudf::packed_columns const& payload, cuda::stream_ref stream)
 {
   return cudf::detail::make_std_vector(
     cudf::device_span<std::uint8_t const>{
-      static_cast<std::uint8_t const*>(payload.wire_data->data()), payload.wire_data->size()},
+      static_cast<std::uint8_t const*>(payload.gpu_data->data()), payload.gpu_data->size()},
     stream);
 }
 
-std::size_t count_segments(fused_for_packed_columns const& payload,
+std::size_t count_segments(cudf::packed_columns const& payload,
                            cuda::stream_ref stream,
                            std::function<bool(fused_for_segment const&)> predicate)
 {
@@ -83,23 +90,21 @@ auto has_layout(fused_for_layout layout, int lanes = 0)
 }
 
 // Segments are placed in tile order, so equal payloads are equal byte for byte.
-void expect_same_payload(fused_for_packed_columns const& actual,
-                         fused_for_packed_columns const& expected,
+void expect_same_payload(cudf::packed_columns const& actual,
+                         cudf::packed_columns const& expected,
                          cuda::stream_ref stream)
 {
-  EXPECT_EQ(actual.segment_count, expected.segment_count);
-  EXPECT_EQ(actual.logical_data_size, expected.logical_data_size);
   EXPECT_EQ(*actual.metadata, *expected.metadata);
   EXPECT_TRUE(wire_of(actual, stream) == wire_of(expected, stream));
 }
 
 // Expects the segments to follow the descriptors in tile order, each at the wire alignment, and
 // every wire byte that holds neither a descriptor nor a segment's values to be zero.
-void expect_wire_layout(fused_for_packed_columns const& payload, cuda::stream_ref stream)
+void expect_wire_layout(cudf::packed_columns const& payload, cuda::stream_ref stream)
 {
   auto const wire = wire_of(payload, stream);
   std::vector<bool> holds_data(wire.size(), false);
-  auto next = payload.segment_count * sizeof(fused_for_segment);
+  auto next = segment_count(payload) * sizeof(fused_for_segment);
   std::fill_n(holds_data.begin(), next, true);
   next = cudf::detail::round_up_safe(next, wire_alignment);
   for (auto const& segment : descriptors_of(payload, stream)) {
@@ -142,7 +147,7 @@ void expect_wire_layout(fused_for_packed_columns const& payload, cuda::stream_re
 }
 
 void expect_decodes_to(cudf::packed_columns const& expected,
-                       fused_for_packed_columns&& payload,
+                       cudf::packed_columns&& payload,
                        cuda::stream_ref stream)
 {
   auto const decoded = cudf::detail::decode_fused_for(
@@ -469,7 +474,7 @@ TYPED_TEST(FusedForTypedTest, NarrowsIntegerBackedTypes)
   auto packed        = cudf::detail::pack_fused_for(input, {1024}, stream, this->mr());
   auto const encoded = count_segments(
     packed, stream, [](auto const& segment) { return segment.layout != fused_for_layout::raw; });
-  EXPECT_EQ(encoded, narrowed ? packed.segment_count : 0);
+  EXPECT_EQ(encoded, narrowed ? segment_count(packed) : 0);
   expect_decodes_to(cudf::pack(input, stream), std::move(packed), stream);
 }
 
@@ -513,7 +518,7 @@ TEST_F(FusedForTest, DecodeReleasesTheWireBufferOnItsStream)
   auto packed = cudf::detail::pack_fused_for(input, {}, producer_ref, resources());
   producer.synchronize();
   EXPECT_EQ(static_cast<std::size_t>(harness().output_mr().get_bytes_counter().value),
-            packed.wire_data->capacity());
+            packed.gpu_data->capacity());
 
   // The decode takes the payload, so its wire buffer is released after the decode on the decode's
   // stream instead of staying with the caller.
@@ -547,7 +552,7 @@ TEST_F(FusedForTest, UsesTheGivenResources)
     cudf::detail::contiguous_split_fused_for(input, splits, {}, stream(), resources());
   std::size_t wire_capacity = 0;
   for (auto const& part : parts) {
-    wire_capacity += part.wire_data->capacity();
+    wire_capacity += part.gpu_data->capacity();
   }
   harness().expect_resource_usage(wire_capacity,
                                   {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
@@ -557,10 +562,15 @@ TEST_F(FusedForTest, UsesTheGivenResources)
 
 TEST_F(FusedForTest, PacksATableWithoutColumnsOrRows)
 {
-  auto const packed = cudf::detail::pack_fused_for(cudf::table_view{}, {}, stream(), mr());
-  EXPECT_EQ(packed.segment_count, 0);
-  EXPECT_EQ(packed.logical_data_size, 0);
-  EXPECT_EQ(packed.wire_data->size(), 0);
+  auto packed     = cudf::detail::pack_fused_for(cudf::table_view{}, {}, stream(), mr());
+  auto const info = cudf::detail::get_fused_for_info(*packed.metadata);
+  EXPECT_EQ(info.segment_count, 0);
+  EXPECT_EQ(info.decoded_size, 0);
+  EXPECT_EQ(packed.gpu_data->size(), 0);
+  // As `cudf::pack` does, the decode represents the table with empty metadata.
+  auto const decoded = cudf::detail::decode_fused_for(std::move(packed), stream(), mr());
+  EXPECT_TRUE(decoded.metadata->empty());
+  EXPECT_EQ(decoded.gpu_data->size(), 0);
 }
 
 TEST_F(FusedForTest, RejectsInvalidOptions)
@@ -577,19 +587,71 @@ TEST_F(FusedForTest, RejectsMalformedPayload)
 {
   cudf::test::fixed_width_column_wrapper<std::int64_t> column({1, 2, 3, 4, 5});
   cudf::table_view const input{{column}};
-  std::vector<std::function<void(fused_for_packed_columns&)>> const corruptions{
+  std::vector<std::function<void(cudf::packed_columns&)>> const corruptions{
+    // The metadata leads with its format version.
     [](auto& payload) {
-      payload.segment_count = payload.wire_data->size() / sizeof(fused_for_segment) + 1;
+      std::memcpy(payload.metadata->data(),
+                  &cudf::detail::packed_metadata_version,
+                  sizeof(cudf::detail::packed_metadata_version));
     },
-    [](auto& payload) { payload.segment_count = 0; },
+    // The version without the rest of the header, and no metadata at all.
+    [](auto& payload) { payload.metadata->resize(sizeof(std::int32_t)); },
+    [](auto& payload) { payload.metadata->clear(); },
+    // Descriptors that do not fit in the device buffer.
+    [this](auto& payload) { payload.gpu_data->resize(sizeof(fused_for_segment) - 1, stream()); },
+    // A header without segments for a device buffer that holds some.
+    [this](auto& payload) {
+      payload.metadata =
+        std::move(cudf::detail::pack_fused_for(cudf::table_view{}, {}, stream(), mr()).metadata);
+    },
     [](auto& payload) { payload.metadata.reset(); },
-    [](auto& payload) { payload.wire_data.reset(); }};
+    [](auto& payload) { payload.gpu_data.reset(); }};
   for (auto const& corrupt : corruptions) {
     auto packed = cudf::detail::pack_fused_for(input, {}, stream(), mr());
     corrupt(packed);
     EXPECT_THROW(cudf::detail::decode_fused_for(std::move(packed), stream(), mr()),
                  cudf::logic_error);
   }
+}
+
+TEST_F(FusedForTest, IdentifiesFusedMetadata)
+{
+  auto const column = sequence_column<std::int64_t>(65'536, -9'000'000, 1'000);
+  cudf::table_view const input{{column->view()}};
+  auto const fused = cudf::detail::pack_fused_for(input, {}, stream(), mr());
+  EXPECT_TRUE(cudf::detail::is_fused_for(*fused.metadata));
+  EXPECT_TRUE(cudf::detail::is_fused_for(
+    *cudf::detail::pack_fused_for(cudf::table_view{}, {}, stream(), mr()).metadata));
+
+  EXPECT_FALSE(cudf::detail::is_fused_for(*cudf::pack(input, stream()).metadata));
+  auto const plan = cudf::experimental::prepare_pack(
+    input, {cudf::experimental::pack_compression::cascaded}, stream(), mr());
+  rmm::device_buffer payload(plan.sizes().payload_bytes, stream(), mr());
+  auto const compressed = cudf::experimental::pack_into(
+    plan, {static_cast<std::uint8_t*>(payload.data()), payload.size()}, mr());
+  EXPECT_FALSE(cudf::detail::is_fused_for(compressed.metadata));
+
+  // Empty, shorter than the version, and the version and segment count without the decoded size.
+  std::span<std::uint8_t const> const metadata{*fused.metadata};
+  for (std::size_t const size : {0, 3, 8}) {
+    EXPECT_FALSE(cudf::detail::is_fused_for(metadata.first(size))) << size;
+  }
+}
+
+TEST_F(FusedForTest, ReadersOfPackedMetadataRejectFusedPayloads)
+{
+  // Fused metadata describes the decoded table, so reading it with the encoded buffer would
+  // misread every encoded value.
+  auto const column = sequence_column<std::int64_t>(4'096, -9'000'000, 1'000);
+  auto const packed =
+    cudf::detail::pack_fused_for(cudf::table_view{{column->view()}}, {}, stream(), mr());
+  cudf::experimental::packed_data_view const view{
+    *packed.metadata,
+    {static_cast<std::uint8_t const*>(packed.gpu_data->data()), packed.gpu_data->size()}};
+  EXPECT_THROW(std::ignore = cudf::unpack(packed), cudf::logic_error);
+  EXPECT_THROW(std::ignore = cudf::experimental::unpack_view(view), cudf::logic_error);
+  EXPECT_THROW(std::ignore = cudf::experimental::materialize(view, stream(), mr()),
+               cudf::logic_error);
 }
 
 TEST_F(FusedForTest, NarrowsStringsColumns)
@@ -604,7 +666,8 @@ TEST_F(FusedForTest, NarrowsStringsColumns)
   EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::lanes, 4)), 0);
   EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::linear)), 0);
   // The count, overflow, and sign lanes need at most 5, 0, and 1 bits, and the sum at most 20.
-  EXPECT_LT(packed.wire_data->size() * 4, packed.logical_data_size);
+  EXPECT_LT(packed.gpu_data->size() * 4,
+            cudf::detail::get_fused_for_info(*packed.metadata).decoded_size);
   // The offsets of rows of 0 to 12 bytes need far fewer than 32 bits within a tile.
   packed =
     cudf::detail::pack_fused_for(cudf::table_view{{varying->view()}}, options, stream(), mr());

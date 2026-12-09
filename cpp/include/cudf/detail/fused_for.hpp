@@ -11,13 +11,10 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
-
 #include <cuda/stream>
 
 #include <cstddef>
 #include <cstdint>
-#include <memory>
 #include <span>
 #include <vector>
 
@@ -57,7 +54,7 @@ enum class fused_for_layout : std::uint8_t {
  * Every other segment has a zero `lane_count`. All offsets are byte offsets.
  */
 struct alignas(8) fused_for_segment {
-  std::uint64_t wire_offset;     ///< Byte offset of the segment in the wire buffer
+  std::uint64_t wire_offset;     ///< Byte offset of the segment in the device buffer
   std::uint64_t logical_offset;  ///< Byte offset of the segment in the reconstructed buffer
   std::uint64_t reference;       ///< Frame-of-reference base, stored as unsigned bits
   std::uint32_t element_count;   ///< Number of logical values in the segment
@@ -68,21 +65,11 @@ struct alignas(8) fused_for_segment {
 };
 
 /**
- * @brief A wire payload whose eligible numeric segments were narrowed while
- * the input table was being packed.
- *
- * `metadata` describes the fully reconstructed logical packed table.
- * `wire_data` begins with `segment_count` device-resident segment descriptors,
- * followed by the encoded bytes. Keeping descriptors in the transmitted
- * device buffer avoids a host readback per encoded tile.
- * `logical_data_size` is the output allocation size needed by
- * `decode_fused_for`.
+ * @brief Sizes recorded in the metadata of a fused frame-of-reference payload.
  */
-struct fused_for_packed_columns {
-  std::unique_ptr<std::vector<std::uint8_t>> metadata;  ///< Packed-table metadata
-  std::unique_ptr<rmm::device_buffer> wire_data;        ///< Descriptors and encoded segments
-  std::size_t segment_count;                            ///< Number of device descriptors
-  std::size_t logical_data_size;  ///< Reconstructed packed-table allocation size
+struct fused_for_info {
+  std::size_t segment_count;  ///< Segment descriptors at the start of the device buffer
+  std::size_t decoded_size;   ///< Size of the device buffer `decode_fused_for` returns
 };
 
 /**
@@ -105,14 +92,21 @@ struct fused_for_options {
  * Unsupported columns and tiles whose values cannot be narrowed are copied
  * raw. Each tile is represented by one `fused_for_segment` descriptor.
  *
+ * Each partition's device buffer begins with its segment descriptors, followed
+ * by the encoded segments, so decoding needs no host copy of the descriptors.
+ * Its metadata records the segment count and the decoded size, followed by the
+ * packed metadata of the decoded table, under a format version that readers of
+ * packed metadata such as `cudf::unpack` reject. Fused payloads are valid only
+ * for the cuDF build that produced them.
+ *
  * @param input Input table
  * @param splits Row indices at which to split `input`
  * @param options Tile size
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned packed allocations and temporaries
- * @return One compressed wire payload per partition
+ * @return One fused payload per partition
  */
-CUDF_EXPORT std::vector<fused_for_packed_columns> contiguous_split_fused_for(
+CUDF_EXPORT std::vector<packed_columns> contiguous_split_fused_for(
   table_view const& input,
   std::span<size_type const> splits,
   fused_for_options const& options,
@@ -126,28 +120,49 @@ CUDF_EXPORT std::vector<fused_for_packed_columns> contiguous_split_fused_for(
  * @param options Tile size
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned packed allocation and temporaries
- * @return One compressed wire payload
+ * @return One fused payload
  */
-CUDF_EXPORT fused_for_packed_columns pack_fused_for(table_view const& input,
-                                                    fused_for_options const& options,
-                                                    cuda::stream_ref stream,
-                                                    cudf::memory_resources mr);
+CUDF_EXPORT packed_columns pack_fused_for(table_view const& input,
+                                          fused_for_options const& options,
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr);
+
+/**
+ * @brief Returns whether `metadata` is the metadata of a fused frame-of-reference payload.
+ *
+ * @param metadata Packed metadata of any format
+ * @return Whether `metadata` holds a complete fused FOR header
+ */
+CUDF_EXPORT bool is_fused_for(std::span<std::uint8_t const> metadata);
+
+/**
+ * @brief Returns the sizes recorded in the metadata of a fused frame-of-reference payload.
+ *
+ * @throw cudf::logic_error if `metadata` is not fused FOR metadata or is truncated
+ *
+ * @param metadata Metadata of a payload produced by `contiguous_split_fused_for` or
+ * `pack_fused_for`
+ * @return The segment count and the decoded size
+ */
+CUDF_EXPORT fused_for_info get_fused_for_info(std::span<std::uint8_t const> metadata);
 
 /**
  * @brief Reconstruct ordinary packed columns from a fused
- * frame-of-reference wire payload.
+ * frame-of-reference payload.
  *
  * Each segment is reconstructed once, directly into its final location in the
  * packed layout.
  *
+ * @throw cudf::logic_error if `input` is not a well-formed fused FOR payload
+ *
  * @param input Payload produced by `contiguous_split_fused_for` or
- * `pack_fused_for`, whose wire buffer must be ready on `stream`. The payload
- * is consumed and its wire buffer is released on `stream` after the decode.
+ * `pack_fused_for`, whose device buffer must be ready on `stream`. The payload
+ * is consumed and its device buffer is released on `stream` after the decode.
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the reconstructed packed allocation
  * @return Ordinary packed columns containing the reconstructed values
  */
-CUDF_EXPORT packed_columns decode_fused_for(fused_for_packed_columns&& input,
+CUDF_EXPORT packed_columns decode_fused_for(packed_columns&& input,
                                             cuda::stream_ref stream,
                                             cudf::memory_resources mr);
 

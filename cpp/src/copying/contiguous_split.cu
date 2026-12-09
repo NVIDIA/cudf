@@ -459,6 +459,20 @@ static_assert(threads_per_block % max_lanes == 0 && cudf::detail::warp_size % ma
 
 static_assert(sizeof(detail::fused_for_segment) == segment_descriptor_bytes);
 
+/// Leads fused FOR metadata, before the packed metadata of the decoded table.
+struct metadata_header {
+  std::int32_t version;
+  std::uint32_t segment_count;
+  std::uint64_t decoded_size;
+};
+
+// Written with memcpy, so padding would copy uninitialized bytes into the metadata.
+static_assert(std::has_unique_object_representations_v<metadata_header>);
+
+// Shares the version sequence of packed metadata, so that readers of packed metadata reject it.
+constexpr std::int32_t metadata_version = 4;
+static_assert(metadata_version != cudf::detail::packed_metadata_version);
+
 /**
  * @brief Integral type as which a source buffer is encoded, or `raw` if it is not.
  */
@@ -3475,22 +3489,33 @@ std::vector<storage_type> make_storages(table_view const& input, size_type num_s
 }
 
 /**
- * @brief Converts metadata-only ordinary packed tables to fused payload wrappers.
+ * @brief Returns fused FOR metadata: the header, then the packed metadata of the decoded table.
  */
-std::vector<fused_for_packed_columns> make_unencoded_results(
-  std::vector<packed_table>&& packed_tables)
+std::unique_ptr<std::vector<std::uint8_t>> make_metadata(std::size_t segment_count,
+                                                         std::size_t decoded_size,
+                                                         std::span<std::uint8_t const> packed)
 {
-  std::vector<fused_for_packed_columns> result;
+  // The tile count, which bounds the segment count, is checked against `size_type`.
+  fused_for_impl::metadata_header const header{
+    fused_for_impl::metadata_version, static_cast<std::uint32_t>(segment_count), decoded_size};
+  auto metadata = std::make_unique<std::vector<std::uint8_t>>();
+  metadata->reserve(sizeof(header) + packed.size());
+  append_bytes(*metadata, std::span{&header, 1});
+  append_bytes(*metadata, packed);
+  return metadata;
+}
+
+/**
+ * @brief Converts packed tables without data to fused payloads without segments.
+ */
+std::vector<packed_columns> make_unencoded_results(std::vector<packed_table>&& packed_tables)
+{
+  std::vector<packed_columns> result;
   result.reserve(packed_tables.size());
-  std::transform(
-    std::make_move_iterator(packed_tables.begin()),
-    std::make_move_iterator(packed_tables.end()),
-    std::back_inserter(result),
-    [](packed_table&& table) {
-      auto const logical_size = table.data.gpu_data->size();
-      return fused_for_packed_columns{
-        std::move(table.data.metadata), std::move(table.data.gpu_data), 0, logical_size};
-    });
+  for (auto& table : packed_tables) {
+    result.emplace_back(make_metadata(0, table.data.gpu_data->size(), *table.data.metadata),
+                        std::move(table.data.gpu_data));
+  }
   return result;
 }
 
@@ -3756,11 +3781,11 @@ class fused_for_plan {
 
 }  // namespace fused_for
 
-std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view const& input,
-                                                                 std::span<size_type const> splits,
-                                                                 fused_for_options const& options,
-                                                                 cuda::stream_ref stream,
-                                                                 cudf::memory_resources mr)
+std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
+                                                       std::span<size_type const> splits,
+                                                       fused_for_options const& options,
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -3836,7 +3861,7 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
   auto const wire_sizes =
     plan.read_back(splits.empty() ? std::span<dst_buf_info>{} : std::span{buffers}, stream);
 
-  std::vector<fused_for_packed_columns> result;
+  std::vector<packed_columns> result;
   for (std::size_t partition = 0; partition < num_partitions; ++partition) {
     detail::metadata_builder builder{input.num_columns(), std::nullopt};
     populate_metadata(
@@ -3845,65 +3870,75 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
     CUDF_EXPECTS(wire_sizes[partition] <= wire_buffer.size(),
                  "fused FOR wire output exceeded its allocation");
     wire_buffer.resize(wire_sizes[partition], stream);
-    result.push_back({std::make_unique<std::vector<std::uint8_t>>(builder.build()),
-                      std::make_unique<rmm::device_buffer>(std::move(wire_buffer)),
-                      segment_counts[partition],
-                      logical_sizes[partition]});
+    result.emplace_back(fused_for::make_metadata(
+                          segment_counts[partition], logical_sizes[partition], builder.build()),
+                        std::make_unique<rmm::device_buffer>(std::move(wire_buffer)));
   }
   return result;
 }
 
-fused_for_packed_columns pack_fused_for(table_view const& input,
-                                        fused_for_options const& options,
-                                        cuda::stream_ref stream,
-                                        cudf::memory_resources mr)
+packed_columns pack_fused_for(table_view const& input,
+                              fused_for_options const& options,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
 {
   auto result = contiguous_split_fused_for(input, {}, options, stream, mr);
   if (result.empty()) {
-    return fused_for_packed_columns{
-      std::make_unique<std::vector<std::uint8_t>>(),
-      std::make_unique<rmm::device_buffer>(0, stream, mr.get_output_mr()),
-      {},
-      0};
+    return packed_columns{fused_for::make_metadata(0, 0, {}),
+                          std::make_unique<rmm::device_buffer>(0, stream, mr.get_output_mr())};
   }
   return std::move(result.front());
 }
 
-packed_columns decode_fused_for(fused_for_packed_columns&& input,
+bool is_fused_for(std::span<std::uint8_t const> metadata)
+{
+  return metadata.size() >= sizeof(fused_for_impl::metadata_header) &&
+         read_bytes<std::int32_t>(metadata, 0) == fused_for_impl::metadata_version;
+}
+
+fused_for_info get_fused_for_info(std::span<std::uint8_t const> metadata)
+{
+  auto const header = read_bytes<fused_for_impl::metadata_header>(metadata, 0);
+  CUDF_EXPECTS(header.version == fused_for_impl::metadata_version,
+               "Packed metadata is not fused FOR metadata");
+  return {header.segment_count, header.decoded_size};
+}
+
+packed_columns decode_fused_for(packed_columns&& input,
                                 cuda::stream_ref stream,
                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(input.metadata != nullptr, "fused FOR metadata is null");
-  CUDF_EXPECTS(input.wire_data != nullptr, "fused FOR wire buffer is null");
+  CUDF_EXPECTS(input.gpu_data != nullptr, "fused FOR device buffer is null");
 
-  auto const wire_size = input.wire_data->size();
-  CUDF_EXPECTS(
-    input.segment_count <= std::numeric_limits<std::size_t>::max() / sizeof(fused_for_segment),
-    "fused FOR descriptor size overflow");
+  auto const info            = get_fused_for_info(*input.metadata);
+  auto const wire_size       = input.gpu_data->size();
   auto const descriptor_size = cudf::detail::round_up_safe(
-    input.segment_count * sizeof(fused_for_segment), fused_for_impl::wire_alignment);
-  CUDF_EXPECTS(descriptor_size <= wire_size, "fused FOR descriptors exceed the wire buffer");
-  CUDF_EXPECTS(input.segment_count != 0 || (input.logical_data_size == 0 && wire_size == 0),
-               "non-empty fused FOR output has no segments");
+    info.segment_count * sizeof(fused_for_segment), fused_for_impl::wire_alignment);
+  CUDF_EXPECTS(descriptor_size <= wire_size, "fused FOR descriptors exceed the device buffer");
+  CUDF_EXPECTS(info.segment_count != 0 || (info.decoded_size == 0 && wire_size == 0),
+               "non-empty fused FOR payload has no segments");
 
-  auto output =
-    std::make_unique<rmm::device_buffer>(input.logical_data_size, stream, mr.get_output_mr());
+  auto output = std::make_unique<rmm::device_buffer>(info.decoded_size, stream, mr.get_output_mr());
 
-  // Release the wire buffer on `stream` after the decode, not whenever the caller drops `input`.
-  auto const wire_data = std::move(input.wire_data);
+  // Release the encoded buffer on `stream` after the decode, not whenever the caller drops `input`.
+  auto const wire_data = std::move(input.gpu_data);
   wire_data->set_stream(stream);
 
-  if (input.segment_count != 0) {
+  if (info.segment_count != 0) {
     auto const* wire = static_cast<std::uint8_t const*>(wire_data->data());
     fused_for_impl::
-      decode_segments<<<input.segment_count, fused_for_impl::threads_per_block, 0, stream.get()>>>(
+      decode_segments<<<info.segment_count, fused_for_impl::threads_per_block, 0, stream.get()>>>(
         wire,
         static_cast<std::uint8_t*>(output->data()),
         reinterpret_cast<fused_for_segment const*>(wire));
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 
+  // The packed metadata of the decoded table follows the header.
+  input.metadata->erase(input.metadata->begin(),
+                        input.metadata->begin() + sizeof(fused_for_impl::metadata_header));
   return packed_columns{std::move(input.metadata), std::move(output)};
 }
 
@@ -4278,6 +4313,7 @@ static_assert(std::has_unique_object_representations_v<compression_metadata_entr
 // Shares the version sequence of legacy packed metadata and must not collide with it.
 constexpr int32_t compression_metadata_version = 3;
 static_assert(compression_metadata_version > cudf::detail::packed_metadata_version);
+static_assert(compression_metadata_version != fused_for_impl::metadata_version);
 
 struct prepared_compression_region {
   compression_region_layout layout;

@@ -16,6 +16,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <limits>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -939,6 +940,34 @@ TEST_F(SegmentedReductionTestUntyped, NUnique)
 
   result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
+}
+
+TEST_F(SegmentedReductionTestUntyped, NUniqueNonzeroOffsets)
+{
+  std::vector<int32_t> const values{1, 2, 3, 3, 4, 4, 5};
+  cudf::test::fixed_width_column_wrapper<int32_t> input(values.begin(), values.end());
+  auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
+  auto const output_type = cudf::data_type{cudf::type_id::INT32};
+  for (auto const& offsets : std::vector<std::vector<cudf::size_type>>{
+         {2, 5}, {2, 2, 5}, {2, 3, 3, 5}, {2, 2}, {7, 7}, {2}, {0, 0, 3, 5, 5}}) {
+    auto const d_offsets = cudf::detail::make_device_buffer_async(
+      offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+    std::vector<int32_t> counts;
+    std::vector<bool> valid;
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+      auto const begin         = values.begin() + offsets[i - 1];
+      auto const end           = values.begin() + offsets[i];
+      auto const unique_values = std::set<int32_t>(begin, end);
+      counts.push_back(static_cast<int32_t>(unique_values.size()));
+      valid.push_back(begin != end);
+    }
+    cudf::test::fixed_width_column_wrapper<int32_t> expected(
+      counts.begin(), counts.end(), valid.begin());
+    for (auto const policy : {cudf::null_policy::INCLUDE, cudf::null_policy::EXCLUDE}) {
+      auto const result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, policy);
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+    }
+  }
 }
 
 TEST_F(SegmentedReductionTestUntyped, NUniqueNulls)

@@ -30,7 +30,6 @@ from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.expr import Col, NamedExpr
 from cudf_polars.dsl.ir import Sort
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
-from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
 from cudf_polars.streaming.actor_graph.collectives.sort_utils import (
     build_order_scheme,
@@ -59,6 +58,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     ChunkStore,
     _sample_chunks,
+    allgather_and_reduce,
     allgather_reduce,
     chunk_to_frame,
     chunkwise_evaluate,
@@ -138,23 +138,14 @@ async def _simple_top_or_bottom_k(
     chunks.clear()
 
     if comm.nranks > 1 and not metadata_in.duplicated:
-        stream = ir_context.get_cuda_stream()
-        async with AllGatherManager(context, comm, collective_ids.pop()) as allgather:
-            with allgather.inserting() as inserter:
-                await inserter.insert(comm.rank, chunk)
-            gathered = await allgather.extract_concatenated(
-                stream, ordered=True, ir_context=ir_context
-            )
-        chunk = await evaluate_chunk(
+        chunk = await allgather_and_reduce(
             context,
-            TableChunk.from_pylibcudf_table(
-                gathered,
-                stream,
-                exclusive_view=True,
-                br=context.br(),
-            ),
+            comm,
+            collective_ids.pop(),
+            chunk,
             ir,
-            ir_context=ir_context,
+            ir_context,
+            sequence_number=comm.rank,
         )
 
     await send_chunk(context, ch_out, chunk, comm.rank, tracer=tracer)

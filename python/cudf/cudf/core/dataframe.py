@@ -51,8 +51,10 @@ from cudf.api.types import (
     is_integer,
     is_list_like,
     is_scalar,
+    pandas_dtype,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -111,6 +113,7 @@ from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
     can_convert_to_column,
+    cudf_dtype_to_pa_type,
     dtype_from_pylibcudf_column,
     find_common_type,
     get_dtype_of_same_kind,
@@ -7751,6 +7754,83 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         5  False  2.0
         """
 
+        if PANDAS_GE_31:
+            if is_list_like(include):
+                include = tuple(include)
+            if is_list_like(exclude):
+                exclude = tuple(exclude)
+            specs = [
+                spec
+                for selection in (include, exclude)
+                for spec in (
+                    selection
+                    if isinstance(selection, (list, tuple))
+                    else (selection,)
+                )
+                if spec is not None
+            ]
+            if not any(
+                spec is Decimal32Dtype
+                or spec is Decimal64Dtype
+                or spec is Decimal128Dtype
+                or is_decimal32_dtype(spec)
+                or is_decimal64_dtype(spec)
+                or is_decimal128_dtype(spec)
+                for spec in specs
+            ):
+
+                def pandas_spec(spec):
+                    if spec is CategoricalDtype:
+                        return pd.CategoricalDtype
+                    if spec is IntervalDtype:
+                        return pd.IntervalDtype
+                    if isinstance(spec, (CategoricalDtype, IntervalDtype)):
+                        return spec.to_pandas()
+                    return spec
+
+                include = (
+                    tuple(pandas_spec(spec) for spec in include)
+                    if isinstance(include, tuple)
+                    else pandas_spec(include)
+                )
+                exclude = (
+                    tuple(pandas_spec(spec) for spec in exclude)
+                    if isinstance(exclude, tuple)
+                    else pandas_spec(exclude)
+                )
+                # pandas 3.1 matches dtype instances exactly. Use its public
+                # matcher on empty columns containing only dtype metadata;
+                # the actual column values stay on the device.
+                metadata = {}
+                for position, (_, dtype) in enumerate(self._dtypes):
+                    if isinstance(dtype, (CategoricalDtype, IntervalDtype)):
+                        dtype = dtype.to_pandas()
+                    elif isinstance(
+                        dtype,
+                        (
+                            Decimal32Dtype,
+                            Decimal64Dtype,
+                            Decimal128Dtype,
+                            ListDtype,
+                            StructDtype,
+                        ),
+                    ):
+                        dtype = (
+                            np.dtype("object")
+                            if cudf.get_option("mode.pandas_compatible")
+                            else pd.ArrowDtype(cudf_dtype_to_pa_type(dtype))
+                        )
+                    metadata[position] = pd.Series([], dtype=dtype)
+                positions = (
+                    pd.DataFrame(metadata)
+                    .select_dtypes(include=include, exclude=exclude)
+                    .columns.tolist()
+                )
+                result = self.iloc[:, positions]
+                if not positions and self._data.rangeindex:
+                    result._data.rangeindex = True
+                return result
+
         # Mirrors pandas.DataFrame.select_dtypes:
         # https://github.com/pandas-dev/pandas/blob/main/pandas/core/frame.py
 
@@ -7772,11 +7852,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             """
             if _is_categorical_dtype(entry):
                 return (pd.core.dtypes.dtypes.CategoricalDtypeType,)
-            elif is_decimal32_dtype(entry):
+            elif entry is Decimal32Dtype or is_decimal32_dtype(entry):
                 return (Decimal32Dtype,)
-            elif is_decimal64_dtype(entry):
+            elif entry is Decimal64Dtype or is_decimal64_dtype(entry):
                 return (Decimal64Dtype,)
-            elif is_decimal128_dtype(entry):
+            elif entry is Decimal128Dtype or is_decimal128_dtype(entry):
                 return (Decimal128Dtype,)
             elif (isinstance(entry, str) and entry == "int") or entry is int:
                 # Numpy maps int to different types (int32, int64) on Windows
@@ -7787,7 +7867,26 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ) or entry is float:
                 # np.dtype("float") coerces to np.float64 from Numpy 1.20
                 return (np.float64, np.float32)
-            return (pd.core.dtypes.common.infer_dtype_from_object(entry),)
+            if isinstance(entry, str):
+                if entry in {"datetimetz", "datetime64tz"}:
+                    return (pd.DatetimeTZDtype.type,)
+                if entry in {"datetime", "timedelta"}:
+                    entry += "64"
+                entry = np.__dict__.get(entry, entry)
+            if isinstance(entry, type) and issubclass(entry, np.generic):
+                return (entry,)
+            dtype = pandas_dtype(entry)
+            if (
+                not PANDAS_GE_31
+                and isinstance(dtype, np.dtype)
+                and dtype.kind in "mM"
+                and np.datetime_data(dtype)[0] not in {"generic", "ns"}
+            ):
+                raise ValueError(
+                    f"{dtype.name!r} is too specific of a frequency, "
+                    f"try passing {dtype.type.__name__!r}"
+                )
+            return (getattr(dtype, "numpy_dtype", dtype).type,)
 
         include, exclude = (
             frozenset(

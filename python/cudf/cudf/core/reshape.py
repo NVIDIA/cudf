@@ -12,6 +12,7 @@ import pandas as pd
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column import (
     ColumnBase,
     as_column,
@@ -874,7 +875,10 @@ def get_dummies(
     dtype = cudf_dtype(dtype)
 
     if isinstance(data, cudf.DataFrame):
-        encode_fallback_dtypes = [DEFAULT_STRING_DTYPE, "category"]
+        encode_fallback_dtypes = [
+            pd.StringDtype if PANDAS_GE_31 else DEFAULT_STRING_DTYPE,
+            "category",
+        ]
 
         if columns is None or len(columns) == 0:
             columns = data.select_dtypes(

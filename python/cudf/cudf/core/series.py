@@ -27,6 +27,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -3924,8 +3925,34 @@ class Series(SingleColumnFrame, IndexedFrame):
                 f"cond must be the same length as self ({len(self)})"
             )
 
+        if PANDAS_GE_31:
+            if (
+                isinstance(other, (set, frozenset))
+                and is_pandas_nullable_extension_dtype(self.dtype)
+                and self.dtype.kind in "biuf"
+                and not cond.fillna(False).all()
+            ):
+                raise TypeError(
+                    "Unordered sets cannot be used as replacements"
+                )
+            if is_dtype_obj_string(self.dtype) and isinstance(
+                other, (tuple, Mapping)
+            ):
+                # pandas treats these as scalar objects for string columns.
+                # A result containing strings and tuples/dicts requires object
+                # storage, so defer instead of treating them positionally.
+                raise NotImplementedError(
+                    "Tuple or mapping replacements in string columns are not supported"
+                )
         if not is_scalar(other):
             other = as_column(other)
+            if PANDAS_GE_31:
+                if len(other) == 1 and len(self) != 1:
+                    other = other.element_indexing(0)
+                elif len(other) != len(self):
+                    raise ValueError(
+                        "other must have length 1 or the same length as self"
+                    )
 
         return self._mimic_inplace(
             self._from_column(

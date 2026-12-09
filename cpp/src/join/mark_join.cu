@@ -11,6 +11,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
@@ -407,12 +408,8 @@ cudf::size_type mark_join::mark_probe_without_prefilter(storage_ref_type storage
   cudf::detail::device_scalar<cudf::size_type> d_mark_counter(0, stream, mr.get_temporary_mr());
 
   if (num_right_rows > 0) {
-    int grid_size = 0;
-    CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &grid_size, mark_probe_kernel<mark_block_size, Comparator>, mark_block_size, 0));
-    int num_sms = 0;
-    CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-    grid_size *= num_sms;
+    auto const grid_size = static_cast<int>(cudf::detail::max_resident_blocks(
+      mark_probe_kernel<mark_block_size, Comparator>, mark_block_size));
 
     mark_probe_kernel<mark_block_size><<<grid_size, mark_block_size, 0, stream.get()>>>(
       storage_ref,
@@ -450,15 +447,9 @@ cudf::size_type mark_join::mark_probe_with_prefilter(storage_ref_type storage_re
   auto const prefilter_op =
     prefilter_operator_type{right_rows, filter_ref, num_right_rows, right_row_bitmask};
 
-  int filter_grid_size = 0;
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &filter_grid_size,
+  auto const filter_grid_size = static_cast<int>(cudf::detail::max_resident_blocks(
     compact_if_kernel<mark_block_size, right_key_type, right_key_type, prefilter_operator_type>,
-    mark_block_size,
-    0));
-  int num_sms = 0;
-  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-  filter_grid_size *= num_sms;
+    mark_block_size));
 
   compact_if_kernel<mark_block_size, right_key_type, right_key_type, prefilter_operator_type>
     <<<filter_grid_size, mark_block_size, 0, stream.get()>>>(
@@ -549,17 +540,12 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
   cudf::detail::device_scalar<cudf::size_type> d_scan_offset(0, stream, temp_mr);
 
   {
-    int grid_size = 0;
-    if (kind == join_kind::LEFT_SEMI_JOIN) {
-      CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &grid_size, mark_retrieve_kernel<mark_block_size, false>, mark_block_size, 0));
-    } else {
-      CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &grid_size, mark_retrieve_kernel<mark_block_size, true>, mark_block_size, 0));
-    }
-    int num_sms = 0;
-    CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-    grid_size *= num_sms;
+    auto const grid_size =
+      static_cast<int>(kind == join_kind::LEFT_SEMI_JOIN
+                         ? cudf::detail::max_resident_blocks(
+                             mark_retrieve_kernel<mark_block_size, false>, mark_block_size)
+                         : cudf::detail::max_resident_blocks(
+                             mark_retrieve_kernel<mark_block_size, true>, mark_block_size));
 
     if (kind == join_kind::LEFT_SEMI_JOIN) {
       mark_retrieve_kernel<mark_block_size, false><<<grid_size, mark_block_size, 0, stream.get()>>>(

@@ -597,7 +597,8 @@ def _translated_exprs(q, engine: pl.GPUEngine) -> list[expr.Expr]:
 
 # Expressions that no query reaches the CPU with: cudf-polars builds some unary
 # operations, such as "rint", itself, and the streaming planner takes unique
-# and the Slice expression out of the expression.
+# and the Slice expression out of the expression. set_sorted is here to check
+# the sortedness flags.
 _BUILT_EXPRS: dict[str, tuple[str, Callable[[expr.Expr], expr.Expr]]] = {
     **{
         name: (
@@ -608,6 +609,8 @@ _BUILT_EXPRS: dict[str, tuple[str, Callable[[expr.Expr], expr.Expr]]] = {
     },
     "unique": ("j", lambda col: _unary("unique", (True,), col)),
     "slice": ("j", lambda col: expr.Slice(col.dtype, 1, 3, col)),
+    "set_sorted": ("j", lambda col: _unary("set_sorted", (False, False), col)),
+    "set_sorted_desc": ("j", lambda col: _unary("set_sorted", (True, False), col)),
 }
 
 
@@ -632,6 +635,10 @@ def test_built_expr_matches_gpu(edge_cases, in_memory_engine, column, make_expr)
     expect = node.do_evaluate(*node._non_child_args, df, context=context)
     got = cpu_evaluate(node, df, context=context)
     assert_frame_equal(got.to_polars(), expect.to_polars())
+    # assert_frame_equal ignores the sortedness flags.
+    assert [(c.is_sorted, c.order, c.null_order) for c in got.columns] == [
+        (c.is_sorted, c.order, c.null_order) for c in expect.columns
+    ]
 
 
 @pytest.mark.parametrize("op", sorted(BINARY_OPS, key=str))

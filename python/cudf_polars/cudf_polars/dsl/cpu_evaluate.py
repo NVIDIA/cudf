@@ -429,8 +429,9 @@ def _unary_function(e: expr.UnaryFunction, children: list[pl.Expr]) -> pl.Expr:
     if name == "mask_nans":
         return children[0].fill_nan(None)
     if name == "set_sorted":
-        # Only a hint, the data is unchanged.
-        return children[0]
+        # options: descending, and a flag that do_evaluate ignores.
+        ((value,), (descending, _)) = children, e.options
+        return value.set_sorted(descending=descending)
     if name == "drop_nulls":
         return children[0].drop_nulls()
     if name == "fill_null":

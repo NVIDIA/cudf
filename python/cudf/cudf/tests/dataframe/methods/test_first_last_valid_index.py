@@ -20,6 +20,15 @@ import cudf
             index=["p", "q", "r"],
         ),
         pd.DataFrame({"a": [None, None], "b": [None, None]}, dtype="float64"),
+        pd.DataFrame(
+            {"a": [None, None, 2], "b": [1, 2, 3]},
+            dtype="Int64",
+            index=["x", "y", "z"],
+        ),
+        pd.DataFrame(
+            {"a": [None, None, None], "b": [None, 2, None]}, dtype="Int64"
+        ),
+        pd.DataFrame({"a": [np.nan, np.nan], "b": [None, None]}),
         pd.DataFrame({"a": [], "b": []}, dtype="float64"),
         pd.DataFrame(index=range(3)),
         pd.DataFrame(

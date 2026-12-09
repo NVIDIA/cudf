@@ -2268,15 +2268,27 @@ class IndexedFrame(Frame):
         if len(self) == 0 or self._num_columns == 0:
             return None
         # A row is valid if any of its values is not NA.
-        is_valid = self._columns[0].notnull()
-        for col in self._columns[1:]:
-            is_valid = is_valid | col.notnull()
+        is_valid = None
+        for col in self._columns:
+            if not col.has_nulls(include_nan=True):
+                # Every row of this column is valid, so every row of the
+                # frame is: the answer is the first or last label.
+                return self.index[0 if how == "first" else -1]
+            if col.null_count == len(col):
+                # An all-null column cannot make any row valid.
+                continue
+            mask = col.notnull()
+            is_valid = mask if is_valid is None else is_valid | mask
+        if is_valid is None:
+            return None
         values = is_valid.values
         if how == "last":
             # The first valid row in reverse order is the last valid row.
             values = values[::-1]
         idxpos = int(values.argmax())
         # argmax returns 0 for an all-False mask; no row is valid in that case.
+        # The null counts above cannot rule this out for float columns, where
+        # NaN is treated as missing but is not counted as null.
         # Reading the position and the validity flag synchronizes with the host.
         if not values[idxpos]:
             return None

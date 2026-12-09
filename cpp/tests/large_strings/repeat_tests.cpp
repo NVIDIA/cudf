@@ -35,3 +35,44 @@ TEST_F(RepeatTest, ScalarRepeatTimes)
             static_cast<int64_t>(num_rows) * repeat_times);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view(), result->view());
 }
+
+TEST_F(RepeatTest, ScalarRepeatTimesLargeRow)
+{
+  // A single 1GB output row where repeat_times is large enough that
+  // a 32-bit repetition index would overflow when stepping past the end of the row
+  constexpr cudf::size_type repeat_times = 1'073'741'825;
+
+  auto const str   = cudf::string_scalar("a");
+  auto const input = cudf::make_column_from_scalar(str, 1);
+
+  auto const result =
+    cudf::strings::repeat_strings(cudf::strings_column_view(input->view()), repeat_times);
+
+  // the string_scalar repeat API processes one byte per thread and is used as the reference
+  auto const expected =
+    cudf::make_column_from_scalar(*cudf::strings::repeat_string(str, repeat_times), 1);
+  auto const stream        = cudf::get_default_stream();
+  auto const result_sv     = cudf::strings_column_view(result->view());
+  auto const expected_sv   = cudf::strings_column_view(expected->view());
+  auto const result_size   = result_sv.chars_size(stream);
+  auto const expected_size = expected_sv.chars_size(stream);
+  EXPECT_EQ(expected_size, static_cast<int64_t>(repeat_times));
+  EXPECT_EQ(result_size, expected_size);
+  EXPECT_EQ(result->size(), 1);
+  EXPECT_EQ(result->null_count(), 0);
+
+  // Comparing a single large row as strings is done serially by one thread
+  // so compare the chars data as a fixed-width column instead.
+  auto const chars_type     = cudf::data_type{cudf::type_id::INT8};
+  auto const result_chars   = cudf::column_view(chars_type,
+                                              static_cast<cudf::size_type>(result_size),
+                                              result_sv.chars_begin(stream),
+                                              nullptr,
+                                              0);
+  auto const expected_chars = cudf::column_view(chars_type,
+                                                static_cast<cudf::size_type>(expected_size),
+                                                expected_sv.chars_begin(stream),
+                                                nullptr,
+                                                0);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_chars, result_chars);
+}

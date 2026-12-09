@@ -133,7 +133,7 @@ struct compute_size_and_repeat_fn {
       if (str_size > 0) {
         auto const input_ptr = d_str.data();
         auto const d_output  = d_chars + d_offsets[str_idx];
-        for (auto repeat_idx = thread_idx; repeat_idx < repeat_times;
+        for (int64_t repeat_idx = thread_idx; repeat_idx < repeat_times;
              repeat_idx += threads_per_row) {
           cuda::std::memcpy(d_output + repeat_idx * str_size, input_ptr, str_size);
         }

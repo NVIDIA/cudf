@@ -64,8 +64,12 @@ def test_series_scalar_range_index_stays_lazy():
     assert series[np.uint64(5)] == 3
     assert series.loc[7] is cudf.NA
     assert series.at[3] == 4
+    assert series.loc[7.0] is cudf.NA
+    assert series.at[np.float16(3)] == 4
     with pytest.raises(KeyError):
         series.loc[1]
+    with pytest.raises(KeyError):
+        series.loc[5.5]
     assert "_column" not in vars(series.index)
 
 

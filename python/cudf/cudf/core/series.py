@@ -23,6 +23,7 @@ from cudf.api.extensions import no_default
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_dict_like,
+    is_float,
     is_integer,
     is_scalar,
 )
@@ -289,7 +290,9 @@ class _SeriesLocIndexer(_FrameIndexer):
             key = indexing_utils.destructure_series_loc_indexer(
                 arg, self._frame
             )
-            if isinstance(self._frame.index, RangeIndex) and is_integer(key):
+            if isinstance(self._frame.index, RangeIndex) and (
+                is_integer(key) or is_float(key)
+            ):
                 # A RangeIndex already determines the position on the host.
                 position = self._frame.index.get_loc(key)
                 return self._frame._column.element_indexing(position)

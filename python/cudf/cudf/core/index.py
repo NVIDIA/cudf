@@ -23,6 +23,7 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    is_float,
     is_hashable,
     is_integer,
     is_list_like,
@@ -2962,9 +2963,7 @@ class RangeIndex(Index):
     def get_loc(self, key) -> int:
         if not is_scalar(key):
             raise TypeError("Should be a scalar-like")
-        if is_integer(key) or (
-            isinstance(key, (float, np.floating)) and key.is_integer()
-        ):
+        if is_integer(key) or (is_float(key) and key.is_integer()):
             try:
                 return self._range.index(int(key))
             except ValueError:

@@ -94,7 +94,7 @@ struct [[nodiscard]] transform_args {
  * @return Generated source, symbol, input/output metadata, scalar owners, and error context
  * @throws cudf::logic_error If expressions is empty
  */
-[[nodiscard]] transform_args lower_transform(
+transform_args lower_transform(
   target target,
   std::span<std::reference_wrapper<ast::expression const> const> expressions,
   cudf::lto_fragments fragments,
@@ -121,14 +121,14 @@ struct [[nodiscard]] transform_args {
  * @return Generated predicate source, symbol, input/output metadata, scalar owners, and error
  * context
  */
-[[nodiscard]] transform_args lower_filter(target target,
-                                          ast::expression const& expr,
-                                          cudf::lto_fragments fragments,
-                                          table_view const& left_table,
-                                          table_view const& right_table,
-                                          std::string_view function_name,
-                                          cuda::stream_ref stream,
-                                          cudf::memory_resources mr);
+transform_args lower_filter(target target,
+                            ast::expression const& expr,
+                            cudf::lto_fragments fragments,
+                            table_view const& left_table,
+                            table_view const& right_table,
+                            std::string_view function_name,
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr);
 
 }  // namespace row_ir
 }  // namespace detail

@@ -93,7 +93,7 @@ for version in "${versions[@]}"; do
         --config dependencies.yaml \
         --file-key test_cudf_pandas_compat \
         --output requirements \
-        --matrix "cuda=${RAPIDS_CUDA_VERSION};pandas_compat_version=${version}" \
+        --matrix "cuda=${RAPIDS_CUDA_VERSION};dependencies=${RAPIDS_DEPENDENCIES};pandas_compat_version=${version}" \
         > "${pandas_requirements_txt}"
 
     env_name="venv_pandas_${version}"

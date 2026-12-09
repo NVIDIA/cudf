@@ -8,8 +8,7 @@
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/text/byte_range_info.hpp>
 
-#include <rmm/device_buffer.hpp>
-
+#include <cuda/buffer>
 #include <cuda/memory_resource>
 #include <cuda/stream>
 
@@ -51,7 +50,7 @@ std::unique_ptr<cudf::io::datasource::buffer> fetch_page_index_bytes(
  * @return A tuple containing the device buffers, the device spans of the fetched data, and a future
  * to wait on the read tasks
  */
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<cudf::device_span<uint8_t const>>,
            std::future<void>>
 fetch_byte_ranges_async(cudf::io::datasource& datasource,

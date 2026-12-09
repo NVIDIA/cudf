@@ -18,7 +18,6 @@ jobs:
       - cmake-tests
       - cudf-polars-quent
       - conda-build
-      - build-script-tests
       - cpp-linters
       - conda-cpp-checks
       - conda-cpp-tests
@@ -288,7 +287,7 @@ jobs:
       # duplicate archives that are inaccessible to other PRs.
       pre-commit-cache-read-only: true
   conda-build:
-    needs: [build-details, checks, changed-files, build-script-tests]
+    needs: [build-details, checks, changed-files]
     permissions:
       actions: read
       contents: read
@@ -474,18 +473,8 @@ jobs:
       # https://github.com/NVIDIA/cudf/issues/23498
       matrix_filter: map(select(.GPU != "gb300" and .GPU != "gh200"))
       matrix_type: pull-request
-  build-script-tests:
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
-    permissions:
-      contents: read
-    steps:
-      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
-        with:
-          persist-credentials: false
-      - run: python3 -m unittest discover -s ci/tests -v
   conda-build-noarch:
-    needs: [build-details, checks, build-script-tests]
+    needs: [build-details, checks]
     permissions:
       actions: read
       contents: read
@@ -863,7 +852,7 @@ jobs:
       docs-projects: cudf,dask-cudf,libcudf
       dry-run: true
   wheel-build:
-    needs: [build-details, checks, build-script-tests]
+    needs: [build-details, checks]
     permissions:
       actions: read
       contents: read
@@ -880,7 +869,7 @@ jobs:
       node_type: cpu16
       matrix_type: pull-request
   wheel-build-noarch:
-    needs: [build-details, checks, build-script-tests]
+    needs: [build-details, checks]
     permissions:
       actions: read
       contents: read

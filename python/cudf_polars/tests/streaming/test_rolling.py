@@ -875,27 +875,20 @@ def test_over_already_partitioned(streaming_engine_factory, expr) -> None:
     )
 
 
-def test_over_in_filter_unsupported(request, streaming_engine_factory) -> None:
+@pytest.mark.parametrize("rows_per_partition", [1, 100])
+def test_over_in_filter_unsupported(
+    streaming_engine_factory, rows_per_partition
+) -> None:
     engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=1, fallback_mode="warn"),
+        StreamingOptions(
+            max_rows_per_partition=rows_per_partition, fallback_mode="warn"
+        ),
     )
-    q = pl.concat(
-        [
-            pl.LazyFrame({"k": ["x", "y"], "v": [3, 2]}),
-            pl.LazyFrame({"k": ["x", "y"], "v": [5, 7]}),
-        ]
-    ).filter(pl.len().over("k") == 2)
-    if not isinstance(engine, SPMDEngine):
-        # On Dask/Ray the fallback warning fires on worker processes and is
-        # invisible to ``pytest.warns``.
-        request.applymarker(
-            pytest.mark.xfail(
-                reason="https://github.com/NVIDIA/cudf/issues/22405",
-                strict=False,
-            )
-        )
-
-    with pytest.warns(
+    q = pl.LazyFrame({"k": ["x", "y", "x", "y"], "v": [3, 2, 5, 7]}).filter(
+        pl.len().over("k") == 2
+    )
+    with warns_on_spmd(
+        engine,
         UserWarning,
         match=r"over\(...\) inside filter is not supported for multiple partitions.*",
     ):

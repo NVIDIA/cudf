@@ -10,7 +10,9 @@ import itertools
 import math
 import operator
 import struct
+import warnings
 from collections import deque
+from collections.abc import Coroutine
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
 from functools import reduce
@@ -52,8 +54,8 @@ from cudf_polars.utils.dtypes import make_empty_column
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncIterator,
+        Awaitable,
         Callable,
-        Coroutine,
         Generator,
         Iterator,
         Sequence,
@@ -139,13 +141,13 @@ def set_memory_resource(mr: rmm.mr.DeviceMemoryResource) -> Iterator[None]:
         rmm.mr.set_current_device_resource(old)
 
 
-async def gather_in_task_group(*coroutines: Coroutine[Any, Any, Any]) -> list[Any]:
+async def gather_in_task_group(*awaitables: Awaitable[Any]) -> list[Any]:
     """
     asyncio.gather-like API for running tasks in a asyncio.TaskGroup.
 
     Parameters
     ----------
-    coroutines
+    awaitables
         Tasks to execute.
 
     Returns
@@ -153,8 +155,17 @@ async def gather_in_task_group(*coroutines: Coroutine[Any, Any, Any]) -> list[An
     list[Any]
         The results of the coroutines.
     """
+
+    async def await_one(awaitable: Awaitable[Any]) -> Any:
+        return await awaitable
+
     async with asyncio.TaskGroup() as tg:
-        tasks = [tg.create_task(coro) for coro in coroutines]
+        tasks = [
+            tg.create_task(
+                awaitable if isinstance(awaitable, Coroutine) else await_one(awaitable)
+            )
+            for awaitable in awaitables
+        ]
     return [task.result() for task in tasks]
 
 
@@ -390,6 +401,71 @@ async def recv_metadata(ch: Channel[TableChunk], ctx: Context) -> ChannelMetadat
     msg = await ch.recv_metadata(ctx)
     assert msg is not None, f"Expected ChannelMetadata message, got {msg}."
     return ChannelMetadata.from_message(msg)
+
+
+@asynccontextmanager
+async def collective_error_scope(
+    context: Context,
+    comm: Communicator,
+    collective_id: int,
+    operation: str,
+) -> AsyncIterator[None]:
+    """
+    Agree on rank-local failures after prior collectives have closed.
+
+    Every rank must enter this scope with the same collective ID. The body
+    must not run collectives that a local exception could skip.
+    """
+    error: Exception | None = None
+    try:
+        yield
+    except Exception as exc:
+        error = exc
+    (failed,) = await allgather_reduce(
+        context, comm, collective_id, int(error is not None)
+    )
+    if error is not None:
+        raise error
+    if failed:
+        raise RuntimeError(f"{operation} failed on another rank")
+
+
+async def warn_on_rank_zero(
+    context: Context,
+    comm: Communicator,
+    collective_id: int,
+    message: str,
+) -> None:
+    """Warn on rank 0 and report emission failures to every participating rank."""
+    async with collective_error_scope(
+        context, comm, collective_id, "Emitting a lazy fallback warning"
+    ):
+        if comm.rank == 0:
+            warnings.warn(message, stacklevel=2)
+
+
+async def warn_if_fallback(
+    context: Context,
+    comm: Communicator,
+    collective_id: int,
+    message: str,
+    channels: Sequence[Channel[TableChunk]],
+    input_metadatas: Sequence[ChannelMetadata],
+) -> None:
+    """
+    Deferred fallback warning.
+
+    Every rank must use the same message and ID after prior uses of the ID close.
+    """
+    needed_fallback = any(
+        (comm.nranks > 1 and not metadata.duplicated) or ch.metrics().message_count > 1
+        for ch, metadata in zip(channels, input_metadatas, strict=True)
+    )
+    (count,) = await allgather_reduce(
+        context, comm, collective_id, int(needed_fallback)
+    )
+    if count:
+        await warn_on_rank_zero(context, comm, collective_id, message)
 
 
 def _make_hash_shuffle_metadata(
@@ -689,9 +765,9 @@ async def concat_batch(
             ],
             context=ir_context,
         )
-    return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
-    )
+        return TableChunk.from_pylibcudf_table(
+            df.table, df.stream, exclusive_view=True, br=context.br()
+        )
 
 
 async def evaluate_batch(
@@ -1093,6 +1169,28 @@ async def _sample_chunks(
     ).sample()
 
 
+async def _forward_channel(
+    context: Context,
+    ch_out: Channel[TableChunk],
+    ch_in: Channel[TableChunk],
+) -> None:
+    while (msg := await ch_in.recv(context)) is not None:
+        await ch_out.send(context, msg)
+    await ch_out.drain(context)
+
+
+async def forward_channel_with_metadata(
+    context: Context,
+    ch_out: Channel[TableChunk],
+    ch_in: Channel[TableChunk],
+    metadata: ChannelMetadata,
+) -> None:
+    """Forward input messages unchanged after sending the supplied metadata."""
+    async with shutdown_on_error(context, chs_in=(ch_in,), chs_out=(ch_out,)):
+        await send_metadata(ch_out, context, metadata)
+        await _forward_channel(context, ch_out, ch_in)
+
+
 async def replay_buffered_channel(
     context: Context,
     ch_out: Channel[TableChunk],
@@ -1126,9 +1224,7 @@ async def replay_buffered_channel(
             await send_metadata(ch_out, context, metadata)
             for buffered in buffered_chunks:
                 await ch_out.send(context, buffered)
-            while (msg := await ch_in.recv(context)) is not None:
-                await ch_out.send(context, msg)
-            await ch_out.drain(context)
+            await _forward_channel(context, ch_out, ch_in)
 
 
 class ChannelManager:

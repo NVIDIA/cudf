@@ -14,6 +14,7 @@ from rapidsmpf.shuffler import Shuffler
 from cudf_polars.dsl.ir import (
     AsofJoin,
     CallbackSink,
+    ConditionalJoin,
     Distinct,
     GroupBy,
     Rolling,
@@ -21,6 +22,7 @@ from cudf_polars.dsl.ir import (
     Union,
 )
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.filter_hint import PushdownFilterHint
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import StreamingScan
@@ -133,8 +135,10 @@ class ReserveOpIDs:
         collective_types = (
             AsofJoin,
             CallbackSink,
+            ConditionalJoin,
             Distinct,
             FixedSizeRolling,
+            Fallback,
             GroupBy,
             HintSorted,
             Join,
@@ -174,7 +178,7 @@ class ReserveOpIDs:
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
                     ]
-                elif isinstance(node, Join):
+                elif isinstance(node, (Join, ConditionalJoin)):
                     # Join needs 3 IDs: allgather, left shuffle, right shuffle.
                     self.collective_id_map[node] = [
                         pool.acquire_unsafe(),
@@ -187,6 +191,10 @@ class ReserveOpIDs:
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
                         pool.acquire_unsafe(),
+                    ]
+                elif isinstance(node, Fallback):
+                    self.collective_id_map[node] = [
+                        pool.acquire_unsafe() for _ in node.children
                     ]
                 elif isinstance(node, Union):
                     # Union needs one ID per child. Only an order-preserving

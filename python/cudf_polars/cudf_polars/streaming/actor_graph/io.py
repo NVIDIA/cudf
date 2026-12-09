@@ -40,11 +40,13 @@ from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     chunk_to_frame,
+    collective_error_scope,
     empty_table_chunk,
     gather_in_task_group,
     process_children,
     recv_metadata,
     send_metadata,
+    warn_on_rank_zero,
 )
 from cudf_polars.streaming.io import (
     StreamingScan,
@@ -101,7 +103,9 @@ class Lineariser:
         self.context = context
         self.ch_out = ch_out
         self.num_producers = num_producers
-        self.input_channels = [context.create_channel() for _ in range(num_producers)]
+        self.input_channels: list[Channel[TableChunk]] = [
+            context.create_channel() for _ in range(num_producers)
+        ]
         self._producer_slots = [asyncio.Semaphore(1) for _ in range(num_producers)]
 
     async def acquire(self, producer_id: int) -> Channel[TableChunk]:
@@ -877,6 +881,7 @@ async def callback_sink_actor(
     ch_out: Channel[TableChunk],
     collective_id: int,
     parallel: bool,  # noqa: FBT001
+    warning_message: str | None = None,
 ) -> None:
     """Invoke a callback on input batches and emit an empty result."""
     async with shutdown_on_error(
@@ -943,12 +948,17 @@ async def callback_sink_actor(
                                 )
                                 await consumer.consume(chunk)
 
-        if consumer is not None:
-            await consumer.finish()
+        async with collective_error_scope(
+            context, comm, collective_id, "Callback finalization"
+        ):
+            if consumer is not None:
+                await consumer.finish()
 
-        empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
-        await ch_out.send(context, Message(0, empty_chunk))
-        await ch_out.drain(context)
+            empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
+            await ch_out.send(context, Message(0, empty_chunk))
+            await ch_out.drain(context)
+        if warning_message is not None and not metadata.duplicated:
+            await warn_on_rank_zero(context, comm, collective_id, warning_message)
 
 
 @generate_ir_sub_network.register(CallbackSink)
@@ -961,8 +971,9 @@ def _(
         rec.state["config_options"].executor.parallel_sink_batches
         and not ir.maintain_order
     )
+    warning_message = None
     if rec.state["comm"].nranks > 1 and not parallel:
-        _fallback_inform(
+        warning_message = _fallback_inform(
             "sink_batches callbacks are executed on rank 0 for multi-rank "
             "streaming unless parallel_sink_batches=True and "
             "maintain_order=False.",
@@ -978,6 +989,7 @@ def _(
             channels[ir].reserve_input_slot(),
             rec.state["collective_id_map"][ir][0],
             parallel,
+            warning_message,
         )
     ]
     return nodes, channels

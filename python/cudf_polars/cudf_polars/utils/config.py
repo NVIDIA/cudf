@@ -210,11 +210,18 @@ class StreamingFallbackMode(enum.StrEnum):
     Upon encountering an unsupported operation, the streaming executor will fall
     back to using a single partition, which might use a large amount of memory.
 
-    * ``StreamingFallbackMode.WARN`` : Emit a warning and fall back to a single partition.
+    ``WARN`` and ``RAISE`` conservatively report operations missing streaming
+    support during lowering, regardless of how much data reaches each operation.
+    Use ``WARN_LAZY`` to check whether missing streaming support affects execution
+    for your data.
+
+    * ``StreamingFallbackMode.WARN_LAZY``: Warn after execution when inputs needed consolidation.
+    * ``StreamingFallbackMode.WARN``: Warn during lowering.
     * ``StreamingFallbackMode.SILENT``: Silently fall back to a single partition.
-    * ``StreamingFallbackMode.RAISE`` : Raise an exception.
+    * ``StreamingFallbackMode.RAISE``: Raise during lowering.
     """
 
+    WARN_LAZY = "warn-lazy"
     WARN = "warn"
     RAISE = "raise"
     SILENT = "silent"
@@ -1088,8 +1095,8 @@ class StreamingExecutor:
         * ``Cluster.DASK``: Multi-GPU Dask execution
 
     fallback_mode
-        How to handle errors when the GPU engine fails to execute a query.
-        ``StreamingFallbackMode.WARN`` by default.
+        How to handle operations without streaming support.
+        ``StreamingFallbackMode.WARN_LAZY`` by default.
 
         This can be set using the ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``
         environment variable.
@@ -1117,7 +1124,8 @@ class StreamingExecutor:
         device size in the cluster. If pynvml cannot query the the device size(s),
         the default ``target_partition_size`` will be 1.5GB.
     broadcast_limit
-        The maximum number of bytes to broadcast in a single operation.
+        Byte threshold used when selecting broadcast strategies.
+        Does not limit required single-partition fallback.
         By default, cudf-polars uses the minimum of 16GB or 15% of the minimum
         device size in the cluster. If pynvml cannot query the the device size(s),
         the default ``broadcast_limit`` will be 16GB.
@@ -1260,7 +1268,7 @@ class StreamingExecutor:
         default_factory=_make_default_factory(
             f"{_env_prefix}__FALLBACK_MODE",
             StreamingFallbackMode.__call__,
-            default=StreamingFallbackMode.WARN,
+            default=StreamingFallbackMode.WARN_LAZY,
         )
     )
     rank_local_cpu_compute: RankLocalCPUComputeMode = dataclasses.field(

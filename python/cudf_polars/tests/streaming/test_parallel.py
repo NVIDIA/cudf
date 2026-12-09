@@ -19,6 +19,7 @@ from cudf_polars.dsl.traversal import collect_refcount, traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import determine_fanout_nodes
 from cudf_polars.streaming.base import PartitionInfo, StatsCollector
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.parallel import lower_ir_graph, optimize_with_stats
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.testing.asserts import assert_gpu_result_equal
@@ -79,7 +80,8 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
         assert_gpu_result_equal(q, engine=streaming_engine)
 
 
-def test_unbounded_fanout_reaches_previously_visited_descendant() -> None:
+@pytest.mark.parametrize("fallback", [False, True])
+def test_unbounded_fanout_reaches_previously_visited_descendant(fallback) -> None:
     left = pl.LazyFrame({"time": [1], "left": [1]})
     right = pl.LazyFrame({"time": [1], "right": [1]})
     query = left.join_asof(right, on="time")
@@ -99,6 +101,8 @@ def test_unbounded_fanout_reaches_previously_visited_descendant() -> None:
         asof.children[0],
         shared,
     )
+    if fallback:
+        asof = Fallback(asof.schema, asof, None, *asof.children)
     should_broadcast, strict, streaming_safe = False, True, True
     root: IR = HConcat(
         asof.schema, should_broadcast, strict, streaming_safe, shared, peer, asof

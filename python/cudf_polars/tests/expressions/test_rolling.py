@@ -143,7 +143,9 @@ def test_unsorted_raises(engine: pl.GPUEngine):
         q.collect(engine="in-memory")
     match = r"Index column.*in rolling is not sorted, please sort first"
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match=match)):
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(RuntimeError, match=match), flatten_subgroups=True
+        ):
             q.collect(engine=engine)
     else:
         with pytest.raises(RuntimeError, match=match):
@@ -157,7 +159,9 @@ def test_orderby_nulls_raises_computeerror(engine: pl.GPUEngine):
         q.collect(engine="in-memory")
     match = r"Index column.*in rolling may not contain nulls"
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(pytest.RaisesExc(RuntimeError, match=match)):
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(RuntimeError, match=match), flatten_subgroups=True
+        ):
             q.collect(engine=engine)
     else:
         with pytest.raises(RuntimeError, match=match):

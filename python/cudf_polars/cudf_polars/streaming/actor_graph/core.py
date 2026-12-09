@@ -13,6 +13,7 @@ from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
 
 from cudf_polars.dsl.ir import (
     AsofJoin,
+    ConditionalJoin,
     Join,
     Union,
 )
@@ -22,6 +23,7 @@ from cudf_polars.streaming.actor_graph.nodes import (
     generate_ir_sub_network_wrapper,
     metadata_drain_node,
 )
+from cudf_polars.streaming.fallback import Fallback
 from cudf_polars.streaming.filter_hint import PushdownFilterHint
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.over import Over
@@ -172,7 +174,17 @@ def determine_fanout_nodes(
     unbounded_roots: list[IR] = []
     for node in traversal([ir]):
         if isinstance(
-            node, (Union, Join, AsofJoin, Over, HintSorted, PushdownFilterHint)
+            node,
+            (
+                Union,
+                Join,
+                ConditionalJoin,
+                AsofJoin,
+                Over,
+                HintSorted,
+                PushdownFilterHint,
+                Fallback,
+            ),
         ):
             # Union processes children sequentially; joins may broadcast an
             # input; Over buffers (or samples-then-replays) its input before
@@ -259,8 +271,13 @@ def generate_network(
     """
     # Count the number of IR dependencies
     ir_dep_count: defaultdict[IR, int] = defaultdict(int)
+    fallback_input_counts: defaultdict[IR, int] = defaultdict(int)
     for node in traversal([ir]):
         for child in node.children:
+            if isinstance(node, Fallback):
+                fallback_input_counts[child] += 1
+                if fallback_input_counts[child] > 1:
+                    continue
             ir_dep_count[child] += 1
 
     # Determine which nodes need fanout
@@ -278,6 +295,8 @@ def generate_network(
         "config_options": config_options,
         "partition_info": partition_info,
         "fanout_nodes": fanout_nodes,
+        "fallback_input_counts": dict(fallback_input_counts),
+        "fallback_inputs": {},
         "ir_context": ir_context,
         "max_concurrent_io_tasks": config_options.executor.max_concurrent_io_tasks,
         "stats": stats,

@@ -10,6 +10,7 @@ import asyncio
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import (
@@ -29,6 +30,7 @@ from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import Join
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import SPMDEngine, allgather_polars_dataframe
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.actor_graph.join import (
     _forward_join_partitioning,
@@ -417,11 +419,13 @@ def test_ordered_join_strategy_rejects_ambiguous_output_key_metadata(spmd_engine
     assert _make_ordered_strategy(join_ir, partitioning, partitioning) is None
 
 
-def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory):
+def assert_conditional_join(
+    reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode="warn"
+):
     streaming_engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=max_rows_per_partition,
-            fallback_mode="warn",
+            fallback_mode=fallback_mode,
         ),
     )
     left = pl.LazyFrame({"x": range(15), "y": [1, 2, 3] * 5})
@@ -433,15 +437,120 @@ def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_fa
         streaming_engine,
         UserWarning,
         match="ConditionalJoin not supported for multiple partitions.",
+        when=fallback_mode == "warn"
+        or (
+            isinstance(streaming_engine, SPMDEngine)
+            and streaming_engine.comm.rank == 0
+            and (max_rows_per_partition < 9 or streaming_engine.nranks > 1)
+        ),
     ):
-        assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
+        result = q.collect(engine=streaming_engine)
+        if isinstance(streaming_engine, SPMDEngine) and streaming_engine.nranks > 1:
+            result = allgather_polars_dataframe(
+                engine=streaming_engine, local_df=result, op_id=0
+            )
+            left = pl.concat([left] * streaming_engine.nranks)
+            right = pl.concat([right] * streaming_engine.nranks)
+        expected = left.join_where(right, pl.col("y") < pl.col("yy")).collect()
+        assert_frame_equal(result, expected, check_row_order=False)
 
 
+@pytest.mark.spmd
 @pytest.mark.engine_params(["spmd", "spmd-small"])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("max_rows_per_partition", [3, 9])
-def test_join_conditional(reverse, max_rows_per_partition, streaming_engine_factory):
-    assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory)
+@pytest.mark.parametrize("fallback_mode", ["warn", "warn-lazy"])
+def test_join_conditional(
+    reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode
+):
+    assert_conditional_join(
+        reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode
+    )
+
+
+@pytest.mark.spmd
+@pytest.mark.engine_params(["spmd", "spmd-small"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("shared", [False, True])
+def test_join_conditional_build_size(reverse, empty, shared, streaming_engine_factory):
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            broadcast_limit=1,
+            dynamic_planning={"sample_byte_count": 1},
+            fallback_mode="warn-lazy",
+        )
+    )
+    # The separate wide input has fewer partitions but needs more memory to assemble.
+    narrow = pl.LazyFrame({"x": range(8)})
+    wide = pl.LazyFrame({"y": [4], "payload": ["a" * 10_000]})
+    if shared:
+        narrow = narrow.cache()
+        wide = narrow.select(
+            pl.col("x").alias("y"), pl.lit("a" * 10_000).alias("payload")
+        )
+    if empty:
+        wide = wide.filter(pl.col("y") < 0)
+    left, right = (wide, narrow) if reverse else (narrow, wide)
+    query = left.join_where(right, pl.col("x") < pl.col("y"))
+    with warns_on_spmd(
+        engine,
+        UserWarning,
+        match="ConditionalJoin not supported for multiple partitions.",
+        when=engine.comm.rank == 0 and (not empty or engine.nranks > 1),
+    ):
+        result = query.collect(engine=engine)
+        result = allgather_polars_dataframe(engine=engine, local_df=result, op_id=0)
+    expected = (
+        pl.concat([left] * engine.nranks)
+        .join_where(pl.concat([right] * engine.nranks), pl.col("x") < pl.col("y"))
+        .collect()
+    )
+    assert_frame_equal(result, expected, check_row_order=False)
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("exceeds_limit", [False, True])
+@pytest.mark.parametrize("other_fits", [False, True])
+def test_join_conditional_build_row_limit(
+    reverse, exceeds_limit, other_fits, spmd_engine_factory, monkeypatch
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2 if other_fits else 6,
+            dynamic_planning={"sample_byte_count": 1},
+            fallback_mode="silent",
+        )
+    )
+    row_count = 8 * engine.nranks
+    row_limit = row_count - int(exceeds_limit)
+    monkeypatch.setattr(
+        "cudf_polars.streaming.actor_graph.join.CUDF_ROW_LIMIT", row_limit
+    )
+    narrow = pl.LazyFrame({"x": range(8)})
+    if not other_fits:
+        # Sampling the shorter first chunk underestimates the build's row count.
+        narrow = pl.concat([narrow.slice(0, 2), narrow.slice(2)])
+    wide_rows = 1 if other_fits else 8
+    wide = pl.LazyFrame({"y": [-1] * wide_rows, "payload": ["a" * 10_000] * wide_rows})
+    left, right = (wide, narrow) if reverse else (narrow, wide)
+    query = left.join_where(right, pl.col("x") < pl.col("y"))
+    if exceeds_limit and not other_fits:
+        match = (
+            f"ConditionalJoin single-partition GPU fallback cannot assemble the "
+            f"selected build input has {row_count} rows, exceeding the cuDF table row "
+            f"limit of {row_limit}"
+        )
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(RuntimeError, match=match),
+            flatten_subgroups=True,
+            allow_unwrapped=True,
+        ):
+            query.collect(engine=engine)
+    else:
+        assert_gpu_result_equal(query, engine=engine)
 
 
 @pytest.mark.engine_params(["dask", "ray"])

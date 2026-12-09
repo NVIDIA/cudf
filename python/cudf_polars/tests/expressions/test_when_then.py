@@ -20,7 +20,7 @@ def test_when_then_mismatched_branch_lengths_raises(
     df = pl.LazyFrame({"x": range(5)})
     q = df.select(pl.when(True).then(pl.col("x").head(2)).otherwise(pl.col("x")))  # noqa: FBT003
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(ShapeError):
+        with pytest.RaisesGroup(ShapeError, flatten_subgroups=True):
             q.collect(engine=engine)
     else:
         with pytest.raises(ShapeError):

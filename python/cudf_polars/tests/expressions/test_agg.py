@@ -192,7 +192,7 @@ def test_max_min_by_mismatched_length_raises(
     df = pl.LazyFrame({"a": [1, 2, 3, 4], "b": [10, 20, 30, 40]})
     q = df.select(getattr(pl.col("a"), expr)(by))
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(pl.exceptions.ShapeError):
+        with pytest.RaisesGroup(pl.exceptions.ShapeError, flatten_subgroups=True):
             q.collect(engine=engine)
     else:
         with pytest.raises(pl.exceptions.ShapeError):

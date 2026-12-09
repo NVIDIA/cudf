@@ -318,7 +318,8 @@ def test_groupby_filtered_item_missing_cell_raise(engine):
     match = "aggregation 'item' expected a single value, got none"
     if is_streaming_engine(engine):
         with pytest.RaisesGroup(
-            pytest.RaisesExc(pl.exceptions.ComputeError, match=match)
+            pytest.RaisesExc(pl.exceptions.ComputeError, match=match),
+            flatten_subgroups=True,
         ):
             q.collect(engine=engine)
     else:
@@ -407,7 +408,8 @@ def test_groupby_filtered_item_duplicate_cells_raise(engine):
     match = "aggregation 'item' expected no or a single value"
     if is_streaming_engine(engine):
         with pytest.RaisesGroup(
-            pytest.RaisesExc(pl.exceptions.ComputeError, match=match)
+            pytest.RaisesExc(pl.exceptions.ComputeError, match=match),
+            flatten_subgroups=True,
         ):
             q.collect(engine=engine)
     else:
@@ -442,7 +444,8 @@ def test_select_item_raises(engine, values, match):
 
     if is_streaming_engine(engine):
         with pytest.RaisesGroup(
-            pytest.RaisesExc(pl.exceptions.ComputeError, match=match)
+            pytest.RaisesExc(pl.exceptions.ComputeError, match=match),
+            flatten_subgroups=True,
         ):
             q.collect(engine=engine)
     else:

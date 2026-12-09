@@ -290,9 +290,14 @@ class StreamingOptions:
         The environment variable accepts an int or a JSON dict.
         Category: executor.
     fallback_mode
-        Fallback behavior (``"warn"``, ``"raise"``, ``"silent"``).
+        Single-partition GPU fallback behavior. ``"warn"`` and ``"raise"``
+        conservatively report operations missing streaming support during
+        lowering, regardless of how much data reaches each operation. Use
+        ``"warn-lazy"`` to check whether missing streaming support affects
+        execution for your data. It warns on rank 0 after execution when input
+        chunks needed to be combined. ``"silent"`` suppresses diagnostics.
         Env: ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``.
-        Default: ``"warn"``.
+        Default: ``"warn-lazy"``.
         Category: executor.
     rank_local_cpu_compute
         When to evaluate operations on the CPU with Polars (``"never"``,
@@ -306,7 +311,8 @@ class StreamingOptions:
         Default: ``1_000_000``.
         Category: executor.
     broadcast_limit
-        Maximum byte size for broadcast joins.
+        Byte threshold used when selecting broadcast strategies.
+        Does not limit required single-partition fallback.
         Env: ``CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT``.
         Default: ``"auto"``.
         Category: executor.
@@ -864,10 +870,10 @@ class StreamingOptions:
             dest="fallback_mode",
             default=None,
             type=str,
-            choices=["warn", "raise", "silent"],
+            choices=["warn-lazy", "warn", "raise", "silent"],
             help=textwrap.dedent("""\
-                Behavior when a query node cannot run on the GPU.
-                Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn."""),
+                Behavior when an operation requires single-partition GPU execution.
+                Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn-lazy."""),
         )
         g.add_argument(
             "--rank-local-cpu-compute",
@@ -895,7 +901,8 @@ class StreamingOptions:
             default=None,
             type=int,
             help=textwrap.dedent("""\
-                Maximum byte size for broadcast joins. 0 = auto.
+                Byte threshold used when selecting broadcast strategies. 0 = auto.
+                Does not limit required single-partition fallback.
                 Env: CUDF_POLARS__EXECUTOR__BROADCAST_LIMIT."""),
         )
         g.add_argument(

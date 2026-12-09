@@ -112,15 +112,27 @@ Environment variables follow these patterns:
 | Field                    | Description                                                                                                                                         | Default     |
 |--------------------------|-----------------------------------------------------------------------------------------------------------------------------------------------------|-------------|
 | `num_py_executors`       | Workers for the internal Python `ThreadPoolExecutor`.                                                                                               | `8`         |
-| `fallback_mode`          | When an unsupported operation forces a fallback to CPU execution: `"warn"`, `"raise"`, `"silent"`.                                                  | `"warn"`    |
+| `fallback_mode`          | Single-partition GPU fallback diagnostics. See notes below. | `"warn-lazy"` |
 | `rank_local_cpu_compute` | When to evaluate operations on the CPU with Polars: `"never"`, `"on_oom"` to run an operation on the CPU when it runs out of device memory or its memory reservation overbooks (even with `allow_overbooking_by_default` off), or `"always"`. Unsupported operations always run on the GPU. | `"never"`   |
 | `max_rows_per_partition` | Maximum number of rows per partition. Only used for in-memory `DataFrame` sources, never for disk IO or dynamic planning.                           | `1_000_000` |
-| `broadcast_limit`        | Maximum number of bytes for broadcast joins.                                                                                                        | auto        |
+| `broadcast_limit`        | Byte threshold used when selecting broadcast strategies. Does not limit required single-partition fallback.                                                                                                        | auto        |
 | `target_partition_size`  | Target partition size in bytes. Used for IO and dynamic planning. `0` means auto.                                                                   | auto        |
 | `max_concurrent_io_tasks` | Number of concurrent IO producer tasks for each scan node. Tune with an integer or a `{"local": ..., "remote": ...}` dict. | auto        |
 | `dynamic_planning`       | Runtime planning configuration, dict or {class}`~cudf_polars.utils.config.DynamicPlanningOptions`.                                                     | auto        |
 | `join_filter_pushdown`   | Configuration for join filter pushdown plan rewrites, dict or {class}`~cudf_polars.utils.config.JoinFilterPushdownOptions`. `None` disables.        | disabled     |
 | `sink_to_directory`      | Whether `.sink_*()` writes its output as a directory. The `spmd`, `ray`, and `dask` engines always use `True`; passing `False` raises `ValueError`. | `True`      |
+
+#### Notes on `fallback_mode`
+
+- `warn` and `raise` conservatively flag missing streaming support during lowering,
+  regardless of data size.
+- `warn-lazy` (default) warns on rank 0 after input chunks are combined at runtime.
+- `silent` suppresses diagnostics.
+
+This policy is independent of `rank_local_cpu_compute`. Gathering nonduplicated
+inputs across ranks conservatively counts as fallback. Ray/Dask runtime warnings
+may appear in worker logs. Promoting lazy warnings to errors cannot undo completed
+work or sink callbacks. Use `raise` to reject unsupported plans before execution.
 
 ### Category: `engine`
 

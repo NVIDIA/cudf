@@ -31,7 +31,7 @@ from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
-from cudf_polars.dsl.ir import IR, Join, Projection
+from cudf_polars.dsl.ir import IR, ConditionalJoin, Join, Projection
 from cudf_polars.dsl.utils.naming import names_to_indices
 from cudf_polars.streaming.actor_graph.collectives.allgather import (
     AllGatherManager,
@@ -71,6 +71,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     allgather_reduce,
     chunk_to_frame,
     empty_table_chunk,
+    forward_channel_with_metadata,
     gather_in_task_group,
     process_children,
     recv_metadata,
@@ -78,12 +79,14 @@ from cudf_polars.streaming.actor_graph.utils import (
     sample_inputs,
     send_metadata,
     shutdown_on_error,
+    warn_if_fallback,
 )
 from cudf_polars.streaming.filter_hint import (
     ExternalDomain,
     JoinInputDomain,
     JoinWithPrefilter,
 )
+from cudf_polars.streaming.join import CONDITIONAL_JOIN_FALLBACK_MESSAGE
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import _concat, partition_range
 
@@ -136,12 +139,14 @@ def _preserved_join_side(ir: Join) -> Literal["left", "right"] | None:
 
 
 def _remap_join_partitioning(
-    ir: Join,
+    ir: Join | ConditionalJoin,
     metadata: ChannelMetadata,
     child_index: int,
     context: Context,
 ) -> Partitioning | None:
     """Remap one join input's metadata to the output schema."""
+    if isinstance(ir, ConditionalJoin):
+        return None
     side: Literal["left", "right"] = "left" if child_index == 0 else "right"
     return maybe_remap_partitioning(
         ir,
@@ -273,106 +278,126 @@ async def _collect_small_side_for_broadcast(
     collective_id: int,
     ir_context: IRExecutionContext,
     must_concatenate: bool,
+    is_conditional_join: bool,
 ) -> tuple[list[DataFrame], int]:
     """
     Drain small-side channel into chunks, then build DataFrame(s) for broadcast.
 
     Returns (list of DataFrames to join against, total byte size of small side).
     """
-    size = 0
-    chunks: list[TableChunk] = []
-    while (msg := await ch.recv(context)) is not None:
-        chunks.append(TableChunk.from_message(msg, br=context.br()))
-        size += chunks[-1].data_alloc_size()
-    row_count = sum(c.shape[0] for c in chunks)
-
-    dfs: list[DataFrame] = []
-    if need_allgather:
-        stream = ir_context.get_cuda_stream()
-        async with AllGatherManager(context, comm, collective_id) as allgather:
-            with allgather.inserting() as inserter:
-                for s_id in range(len(chunks)):
-                    await inserter.insert(s_id, chunks.pop(0))
-            # TODO: if we can't concatenate and we needn't then this spuriously fails.
-            gathered = await allgather.extract_concatenated(
-                stream, ir_context=ir_context
+    with ChunkStore(context) as buffered:
+        size = 0
+        row_count = 0
+        while (msg := await ch.recv(context)) is not None:
+            chunk = TableChunk.from_message(msg, br=context.br())
+            size += chunk.data_alloc_size()
+            row_count += chunk.shape[0]
+            buffered.insert(Message(msg.sequence_number, chunk))
+            del chunk, msg
+        if is_conditional_join and need_allgather:
+            # Finish counting before reusing this ID for the data allgather.
+            (row_count,) = await allgather_reduce(
+                context, comm, collective_id, row_count
             )
-        # When every rank inserted zero chunks, the AllGather has no schema
-        # to infer and returns a 0 column table. Substitute a properly typed
-        # empty table for the small side so downstream joins still match the
-        # expected schema.
-        table = (
-            empty_table_chunk(ir, context, stream).table_view()
-            if gathered.num_columns() == 0 and len(ir.schema) > 0
-            else gathered
-        )
-        dfs = [
-            DataFrame.from_table(
-                table,
-                list(ir.schema.keys()),
-                list(ir.schema.values()),
-                stream,
-            )
-        ]
-    elif chunks:
-        can_concatenate = row_count <= CUDF_ROW_LIMIT
-        if must_concatenate and not can_concatenate:
+        if is_conditional_join and row_count > CUDF_ROW_LIMIT:
             raise RuntimeError(
-                "Broadcast join selected but broadcast side cannot be constructed"
+                "ConditionalJoin single-partition GPU fallback cannot assemble the "
+                f"selected build input has {row_count} rows, exceeding the cuDF table row "
+                f"limit of {CUDF_ROW_LIMIT}"
             )
-        if can_concatenate:
-            available, extra = await make_table_chunks_available_or_wait(
-                context,
-                chunks,
-                reserve_extra=0 if len(chunks) == 1 else size,
-                net_memory_delta=0,
+
+        dfs: list[DataFrame] = []
+        if need_allgather:
+            stream = ir_context.get_cuda_stream()
+            async with AllGatherManager(context, comm, collective_id) as allgather:
+                with allgather.inserting() as inserter:
+                    for msg in buffered:
+                        await inserter.insert(
+                            msg.sequence_number,
+                            TableChunk.from_message(msg, br=context.br()),
+                        )
+                        del msg
+                # TODO: if we can't concatenate and we needn't then this spuriously fails.
+                gathered = await allgather.extract_concatenated(
+                    stream, ir_context=ir_context
+                )
+            # When every rank inserted zero chunks, the AllGather has no schema
+            # to infer and returns a 0 column table. Substitute a properly typed
+            # empty table for the small side so downstream joins still match the
+            # expected schema.
+            table = (
+                empty_table_chunk(ir, context, stream).table_view()
+                if gathered.num_columns() == 0 and len(ir.schema) > 0
+                else gathered
             )
-            with opaque_memory_usage(extra):
-                dfs = [
-                    _concat(
-                        *[chunk_to_frame(chunk, ir) for chunk in available],
-                        context=ir_context,
-                    )
-                ]
-        else:
-            # Group greedily ensuring that only single-chunk groups can be
-            # above MAX_ROWS_PER_PARTITION.
-            groups = []
-            group: list[TableChunk] = []
-            rows = 0
-            for chunk in chunks:
-                chunk_rows = chunk.shape[0]
-                if group and chunk_rows + rows > MAX_ROWS_PER_PARTITION:
-                    groups.append(group)
-                    rows = 0
-                    group = []
-                group.append(chunk)
-                rows += chunk_rows
-            if group:
-                groups.append(group)
-            for group in groups:
-                group_size = sum(chunk.data_alloc_size() for chunk in group)
+            dfs = [
+                DataFrame.from_table(
+                    table,
+                    list(ir.schema.keys()),
+                    list(ir.schema.values()),
+                    stream,
+                )
+            ]
+        elif buffered:
+            chunks = [TableChunk.from_message(msg, br=context.br()) for msg in buffered]
+            can_concatenate = row_count <= CUDF_ROW_LIMIT
+            if must_concatenate and not can_concatenate:
+                raise RuntimeError(
+                    "Broadcast join selected but broadcast side cannot be constructed"
+                )
+            if can_concatenate:
                 available, extra = await make_table_chunks_available_or_wait(
                     context,
-                    group,
-                    reserve_extra=0 if len(group) == 1 else group_size,
+                    chunks,
+                    reserve_extra=0 if len(chunks) == 1 else size,
                     net_memory_delta=0,
                 )
                 with opaque_memory_usage(extra):
-                    dfs.append(
+                    dfs = [
                         _concat(
                             *[chunk_to_frame(chunk, ir) for chunk in available],
                             context=ir_context,
                         )
+                    ]
+            else:
+                # Group greedily ensuring that only single-chunk groups can be
+                # above MAX_ROWS_PER_PARTITION.
+                groups = []
+                group: list[TableChunk] = []
+                rows = 0
+                for chunk in chunks:
+                    chunk_rows = chunk.shape[0]
+                    if group and chunk_rows + rows > MAX_ROWS_PER_PARTITION:
+                        groups.append(group)
+                        rows = 0
+                        group = []
+                    group.append(chunk)
+                    rows += chunk_rows
+                if group:
+                    groups.append(group)
+                for group in groups:
+                    group_size = sum(chunk.data_alloc_size() for chunk in group)
+                    available, extra = await make_table_chunks_available_or_wait(
+                        context,
+                        group,
+                        reserve_extra=0 if len(group) == 1 else group_size,
+                        net_memory_delta=0,
                     )
-                del group, available
+                    with opaque_memory_usage(extra):
+                        dfs.append(
+                            _concat(
+                                *[chunk_to_frame(chunk, ir) for chunk in available],
+                                context=ir_context,
+                            )
+                        )
+                    del group, available
 
-    return dfs, size
+        return dfs, sum(df._size_bytes for df in dfs)
 
 
 async def _broadcast_join_large_chunk(
     context: Context,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     ir_context: IRExecutionContext,
     small_dfs: list[DataFrame],
     small_child: IR,
@@ -417,7 +442,7 @@ async def _broadcast_join_large_chunk(
 async def broadcast_join(
     context: Context,
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     ch_left: Channel[TableChunk],
@@ -481,6 +506,7 @@ async def broadcast_join(
         collective_id=collective_id,
         ir_context=ir_context,
         must_concatenate=not can_join_build_chunks_separately,
+        is_conditional_join=isinstance(ir, ConditionalJoin),
     )
 
     # Publish output metadata only once the broadcast-side collective has
@@ -1010,13 +1036,7 @@ async def _adjust_ordered_join_side(
         duplicated=False,
     )
     if already_aligned:
-        await replay_buffered_channel(
-            context,
-            ch_out,
-            ch_in,
-            ChunkStore(context),
-            output_metadata,
-        )
+        await forward_channel_with_metadata(context, ch_out, ch_in, output_metadata)
         return
 
     await send_metadata(ch_out, context, output_metadata)
@@ -1189,12 +1209,17 @@ def _broadcast_input_fits(
 
 def _can_join_build_chunks_separately(
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     metadata: ChannelMetadata,
 ) -> bool:
     """Return whether broadcast execution may retain separate build chunks."""
     need_allgather = comm.nranks > 1 and not metadata.duplicated
-    return not need_allgather and ir.options[0] == "Inner" and ir.options[5] == "none"
+    return (
+        isinstance(ir, Join)
+        and not need_allgather
+        and ir.options[0] == "Inner"
+        and ir.options[5] == "none"
+    )
 
 
 def _allow_decomposed_broadcast(
@@ -1637,7 +1662,7 @@ async def _validate_broadcast_candidate(
 async def choose_strategy(
     context: Context,
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     join_state: JoinPlanningState,
     executor: StreamingExecutor,
     collective_ids: JoinCollectiveIds,
@@ -1645,6 +1670,30 @@ async def choose_strategy(
     tracer: ActorTracer | None,
 ) -> JoinStrategy:
     """Collect any required samples and choose broadcast vs shuffle."""
+    if isinstance(ir, ConditionalJoin):
+        inputs = (join_state.left, join_state.right)
+        await collect_samples(
+            context,
+            comm,
+            join_state,
+            inputs,
+            executor.dynamic_planning.sample_byte_count,
+            collective_ids.size_estimate,
+        )
+        build_costs = []
+        for input_ in inputs:
+            assert input_.sample is not None
+            duplicates = comm.nranks if input_.metadata.duplicated else 1
+            build_costs.append(
+                (
+                    input_.sample.total_rows // duplicates > CUDF_ROW_LIMIT,
+                    input_.sample.total_size // duplicates,
+                )
+            )
+        return BroadcastJoinStrategy(
+            "left" if build_costs[0] < build_costs[1] else "right"
+        )
+
     left, right = ir.children[:2]
     left_metadata = join_state.left.metadata
     right_metadata = join_state.right.metadata
@@ -1812,7 +1861,7 @@ async def choose_strategy(
 async def join_actor(
     context: Context,
     comm: Communicator,
-    ir: Join,
+    ir: Join | ConditionalJoin,
     ir_context: IRExecutionContext,
     ch_out: Channel[TableChunk],
     ch_left: Channel[TableChunk],
@@ -1958,6 +2007,7 @@ async def join_actor(
                     )
                 )
             elif isinstance(strategy, OrderedJoinStrategy):
+                assert isinstance(ir, Join)
                 actor_tasks.append(
                     _ordered_join(
                         context,
@@ -1973,6 +2023,7 @@ async def join_actor(
                     )
                 )
             elif isinstance(strategy, ShuffleJoinStrategy):
+                assert isinstance(ir, Join)
                 actor_tasks.append(
                     _shuffle_join(
                         context,
@@ -1991,6 +2042,18 @@ async def join_actor(
             else:
                 assert_never(strategy)
             await gather_in_task_group(*actor_tasks)
+
+        if isinstance(ir, ConditionalJoin) and executor.fallback_mode == "warn-lazy":
+            assert isinstance(strategy, BroadcastJoinStrategy)
+            build = join_state.left if strategy.side == "left" else join_state.right
+            await warn_if_fallback(
+                context,
+                comm,
+                collective_ids.size_estimate,
+                CONDITIONAL_JOIN_FALLBACK_MESSAGE,
+                (build.channel,),
+                (build.metadata,),
+            )
 
 
 def _use_pwise_join(ir: Join) -> bool:
@@ -2016,15 +2079,16 @@ def _forward_join_partitioning(
     )
 
 
+@generate_ir_sub_network.register(ConditionalJoin)
 @generate_ir_sub_network.register(Join)
 @generate_ir_sub_network.register(JoinWithPrefilter)
 def _(
-    ir: Join | JoinWithPrefilter, rec: SubNetGenerator
+    ir: Join | ConditionalJoin, rec: SubNetGenerator
 ) -> tuple[dict[IR, list[Any]], dict[IR, ChannelManager]]:
     # Join operation.
     left, right, *prefilter_domains = ir.children
     executor = rec.state["config_options"].executor
-    pwise_join = _use_pwise_join(ir)
+    pwise_join = isinstance(ir, Join) and _use_pwise_join(ir)
 
     if pwise_join and isinstance(ir, JoinWithPrefilter):
         raise AssertionError(
@@ -2039,6 +2103,7 @@ def _(
     ir_context = ir_context_for_node(rec, ir)
 
     if pwise_join:
+        assert isinstance(ir, Join)
         # Partition-wise join (use default_node_multi)
         actors[ir] = [
             default_node_multi(

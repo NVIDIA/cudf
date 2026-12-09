@@ -621,16 +621,28 @@ def test_groupby_std_var_ddof(df, engine, agg, ddof):
     )
 
 
-@pytest.mark.parametrize("fallback_mode", ["silent", "raise", "warn", "foo"])
-def test_groupby_fallback(df, fallback_mode, spmd_engine_factory):
+@pytest.mark.spmd
+@pytest.mark.parametrize(
+    "fallback_mode", ["silent", "raise", "warn", "warn-lazy", "foo"]
+)
+@pytest.mark.parametrize("rows_per_partition", [3, 300])
+def test_groupby_fallback(df, fallback_mode, spmd_engine_factory, rows_per_partition):
     streaming_engine = spmd_engine_factory(
-        StreamingOptions(fallback_mode=fallback_mode),
+        StreamingOptions(
+            fallback_mode=fallback_mode, max_rows_per_partition=rows_per_partition
+        ),
     )
     match = "Failed to decompose groupby aggs"
 
     q = df.group_by("y").median()
 
-    if fallback_mode == "silent":
+    if fallback_mode == "silent" or (
+        fallback_mode == "warn-lazy"
+        and (
+            streaming_engine.comm.rank != 0
+            or (rows_per_partition == 300 and streaming_engine.nranks == 1)
+        )
+    ):
         ctx = contextlib.nullcontext()
     elif fallback_mode == "raise":
         ctx = pytest.raises(
@@ -645,7 +657,9 @@ def test_groupby_fallback(df, fallback_mode, spmd_engine_factory):
     else:
         ctx = pytest.warns(UserWarning, match=match)
     with ctx:
-        assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
+        assert_frame_equal(
+            q.collect(engine=streaming_engine), q.collect(), check_row_order=False
+        )
 
 
 def test_groupby_agg_literal(df, streaming_engine):

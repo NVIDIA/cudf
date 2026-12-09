@@ -5,7 +5,6 @@
 
 from __future__ import annotations
 
-import contextlib
 import os
 import subprocess
 import warnings
@@ -21,7 +20,6 @@ from cudf_polars.streaming.benchmarks.utils import (
     check_input_data_type,
     run_polars_query,
 )
-from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
     from pytest_subtests import SubTests
@@ -36,19 +34,14 @@ CONDITIONAL_JOIN_NOT_SUPPORTED = (
 )
 SORT_NOT_SUPPORTED = "sort currently only supports column names as `by` keys."
 
-EXPECTED_WARNINGS: dict[int, str] = {
+# Runtime fallback warnings depend on the actual input chunks and rank metadata.
+OPTIONAL_WARNINGS: dict[int, str] = {
     14: CONDITIONAL_JOIN_NOT_SUPPORTED,
     23: CONDITIONAL_JOIN_NOT_SUPPORTED,
+    24: CONDITIONAL_JOIN_NOT_SUPPORTED,
     36: SORT_NOT_SUPPORTED,
     70: SORT_NOT_SUPPORTED,
     86: SORT_NOT_SUPPORTED,
-}
-
-# Whether these warn depends on how many partitions the inputs have, which
-# varies with the scale factor and hardware. Tolerate the warning but don't
-# require it.
-OPTIONAL_WARNINGS: dict[int, str] = {
-    24: CONDITIONAL_JOIN_NOT_SUPPORTED,
 }
 
 
@@ -131,23 +124,13 @@ def test_tpcds_query(
     if reason is not None:
         request.applymarker(pytest.mark.xfail(reason=reason, strict=False))
 
-    warning = EXPECTED_WARNINGS.get(q_id)
-    optional_warning = OPTIONAL_WARNINGS.get(q_id)
-    ctx: contextlib.AbstractContextManager[object]
-    if warning is not None:
-        ctx = warns_on_spmd(tpc_spmd_engine, UserWarning, match=warning)
-    elif optional_warning is not None:
-        ctx = warnings.catch_warnings()
-    else:
-        ctx = contextlib.nullcontext()
+    warning = OPTIONAL_WARNINGS.get(q_id)
 
     query_result = getattr(PDSDSPolarsQueries, f"q{q_id}")(tpcds_run_config)
 
-    with ctx:
-        if optional_warning is not None:
-            warnings.filterwarnings(
-                "ignore", message=optional_warning, category=UserWarning
-            )
+    with warnings.catch_warnings():
+        if warning is not None:
+            warnings.filterwarnings("ignore", message=warning, category=UserWarning)
         qr = run_polars_query(
             q_id=q_id,
             query_result=query_result,

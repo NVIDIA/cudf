@@ -5,8 +5,8 @@
 
 from __future__ import annotations
 
-import contextlib
 import subprocess
+import warnings
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -19,7 +19,6 @@ from cudf_polars.streaming.benchmarks.utils import (
     check_input_data_type,
     run_polars_query,
 )
-from cudf_polars.testing.engine_utils import warns_on_spmd
 
 if TYPE_CHECKING:
     from pytest_subtests import SubTests
@@ -29,7 +28,7 @@ if TYPE_CHECKING:
 
 TPCH_SUFFIX = "/*.parquet"
 
-EXPECTED_WARNINGS: dict[int, str] = {
+OPTIONAL_WARNINGS: dict[int, str] = {
     11: "ConditionalJoin not supported for multiple partitions.",
     22: "ConditionalJoin not supported for multiple partitions.",
 }
@@ -113,16 +112,13 @@ def test_tpch_query(
     if reason is not None:
         request.applymarker(pytest.mark.xfail(reason=reason))
 
-    warning = EXPECTED_WARNINGS.get(q_id)
-    ctx = (
-        warns_on_spmd(tpc_spmd_engine, UserWarning, match=warning)
-        if warning is not None
-        else contextlib.nullcontext()
-    )
+    warning = OPTIONAL_WARNINGS.get(q_id)
 
     query_result = getattr(PDSHQueries, f"q{q_id}")(tpch_run_config)
 
-    with ctx:
+    with warnings.catch_warnings():
+        if warning is not None:
+            warnings.filterwarnings("ignore", message=warning, category=UserWarning)
         qr = run_polars_query(
             q_id=q_id,
             query_result=query_result,

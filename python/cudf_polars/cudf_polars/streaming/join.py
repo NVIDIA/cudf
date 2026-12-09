@@ -179,6 +179,11 @@ def _(
     return lowered, partition_info
 
 
+CONDITIONAL_JOIN_FALLBACK_MESSAGE = (
+    "ConditionalJoin not supported for multiple partitions."
+)
+
+
 @lower_ir_node.register(ConditionalJoin)
 def _(
     ir: ConditionalJoin, rec: LowerIRTransformer
@@ -197,21 +202,8 @@ def _(
     left, pi_left = rec(left)
     right, pi_right = rec(right)
 
-    # Fallback to single partition on the smaller table whenever either
-    # side has more than one partition.
-    left_count = pi_left[left].count
-    right_count = pi_right[right].count
-    output_count = max(left_count, right_count)
-    if left_count < right_count:
-        left = Repartition(left.schema, left)
-        pi_left[left] = PartitionInfo(count=1)
-    else:
-        right = Repartition(right.schema, right)
-        pi_right[right] = PartitionInfo(count=1)
-    _fallback_inform(
-        "ConditionalJoin not supported for multiple partitions.",
-        config_options,
-    )
+    output_count = max(pi_left[left].count, pi_right[right].count)
+    _fallback_inform(CONDITIONAL_JOIN_FALLBACK_MESSAGE, config_options)
 
     # Reconstruct and return
     new_node = ir.reconstruct([left, right])

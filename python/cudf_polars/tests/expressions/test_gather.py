@@ -62,7 +62,9 @@ def test_gather_out_of_bounds(engine: pl.GPUEngine, negative):
 
     match = "gather indices are out of bounds"
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(pytest.RaisesExc(ValueError, match=match)):
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(ValueError, match=match), flatten_subgroups=True
+        ):
             query.collect(engine=engine)
     else:
         with pytest.raises(ValueError, match=match):
@@ -128,7 +130,9 @@ def test_repeat_by_negative_raises(engine: pl.GPUEngine) -> None:
     df = pl.LazyFrame({"a": [1, 2, 3], "n": [2, -1, 0]})
     q = df.select(pl.col("a").repeat_by("n"))
     if is_streaming_engine(engine):
-        with pytest.RaisesGroup(pl.exceptions.InvalidOperationError):
+        with pytest.RaisesGroup(
+            pl.exceptions.InvalidOperationError, flatten_subgroups=True
+        ):
             q.collect(engine=engine)
     else:
         with pytest.raises(

@@ -65,11 +65,6 @@ struct alignas(8) fused_for_segment {
   std::uint8_t wire_width;       ///< Width in bytes when raw, in bits when bitpacked, else 0
   fused_for_layout layout;       ///< Physical representation of the values
   std::uint8_t lane_count{};     ///< Lanes per row of a `fused_for_layout::lanes` segment, or 0
-
-  [[nodiscard]] CUDF_HOST_DEVICE constexpr bool is_encoded() const noexcept
-  {
-    return layout != fused_for_layout::raw;
-  }
 };
 
 /**

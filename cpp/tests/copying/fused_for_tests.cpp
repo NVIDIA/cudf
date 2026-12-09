@@ -465,9 +465,9 @@ TYPED_TEST(FusedForTypedTest, NarrowsIntegerBackedTypes)
     cudf::size_of(type) >= 2 && cudf::size_of(type) <= 8 && !cudf::is_floating_point(type);
   auto const stream = cudf::test::get_default_stream();
   cudf::table_view const input{{column->view()}};
-  auto packed = cudf::detail::pack_fused_for(input, {1024}, stream, this->mr());
-  auto const encoded =
-    count_segments(packed, stream, [](auto const& segment) { return segment.is_encoded(); });
+  auto packed        = cudf::detail::pack_fused_for(input, {1024}, stream, this->mr());
+  auto const encoded = count_segments(
+    packed, stream, [](auto const& segment) { return segment.layout != fused_for_layout::raw; });
   EXPECT_EQ(encoded, narrowed ? packed.segment_count : 0);
   expect_decodes_to(cudf::pack(input, stream), std::move(packed), stream);
 }

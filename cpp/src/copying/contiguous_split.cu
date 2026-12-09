@@ -39,7 +39,6 @@
 
 #include <cub/agent/single_pass_scan_operators.cuh>
 #include <cub/block/block_reduce.cuh>
-#include <cub/thread/thread_operators.cuh>
 #include <cuda/bit>
 #include <cuda/buffer>
 #include <cuda/cmath>

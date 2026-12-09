@@ -66,6 +66,22 @@ struct timestamp_components {
   int32_t tz_minutes;
 };
 
+/**
+ * @brief Check if the 2 characters are "AM" or "PM" in any case
+ *
+ * @param str Pointer to at least 2 characters
+ * @param is_pm Set to true if the characters are "PM"
+ * @return true if the characters are "AM" or "PM"
+ */
+__device__ inline bool parse_am_pm(char const* str, bool& is_pm)
+{
+  auto const first  = static_cast<char>(str[0] | 0x20);  // ASCII lower-case
+  auto const second = static_cast<char>(str[1] | 0x20);
+  if (second != 'm' || (first != 'a' && first != 'p')) { return false; }
+  is_pm = (first == 'p');
+  return true;
+}
+
 enum class format_char_type : int8_t {
   literal,   ///< literal char type passed through
   specifier  ///< timestamp format specifier
@@ -227,14 +243,22 @@ struct parse_datetime {
     return thrust::find_if(thrust::seq,
                            d_format_items.begin(),
                            d_format_items.end(),
-                           [specifier](auto const item) { return item.value == specifier; }) !=
-           d_format_items.end();
+                           [specifier](auto const item) {
+                             return item.item_type == format_char_type::specifier &&
+                                    item.value == specifier;
+                           }) != d_format_items.end();
   }
 
   // Walk the format_items to parse the string into date/time components
   [[nodiscard]] __device__ timestamp_components parse_into_parts(string_view const& d_string) const
   {
     timestamp_components timeparts = {1970, 1, 1, 0};  // init to epoch time
+
+    // The %p specifier is applied after all the specifiers are parsed.
+    // This makes it independent of the order of %I and %p in the format
+    // like POSIX strptime, std::chrono::parse, and Python strptime.
+    bool is_12_hour = false;  // true if the last hour specifier was %I
+    bool is_pm      = false;
 
     auto ptr    = d_string.data();
     auto length = d_string.size_bytes();
@@ -288,6 +312,7 @@ struct parse_datetime {
         case 'I': {
           auto const [hour, left] = parse_int(ptr, item.length);
           timeparts.hour          = static_cast<int8_t>(hour);
+          is_12_hour              = (item.value == 'I');
           bytes_read -= left;
           break;
         }
@@ -313,13 +338,7 @@ struct parse_datetime {
           break;
         }
         case 'p': {
-          string_view am_pm(ptr, 2);
-          auto hour = timeparts.hour;
-          if ((am_pm.compare("AM", 2) == 0) || (am_pm.compare("am", 2) == 0)) {
-            if (hour == 12) hour = 0;
-          } else if (hour < 12)
-            hour += 12;
-          timeparts.hour = hour;
+          if (item.length == 2) { parse_am_pm(ptr, is_pm); }
           break;
         }
         case 'U': [[fallthrough]];  // week of year: Sunday based
@@ -355,6 +374,11 @@ struct parse_datetime {
       ptr += bytes_read;
       length -= bytes_read;
     }
+    // 12-hour clock: 12AM is hour 0 and 12PM is hour 12.
+    // An %I hour without %p is treated as AM; %p has no effect on an %H hour.
+    if (is_12_hour) {
+      timeparts.hour = static_cast<int8_t>((timeparts.hour % 12) + (is_pm ? 12 : 0));
+    }
     return timeparts;
   }
 
@@ -362,6 +386,16 @@ struct parse_datetime {
   {
     // Reference: https://howardhinnant.github.io/date/date.html#Reference
     auto const days = [timeparts, this] {
+      // day of the year prioritizes over week/weekday and month/day
+      if (timeparts.day_of_year > 0) {
+        auto const jan1 = cuda::std::chrono::sys_days{
+          cuda::std::chrono::year_month_day{cuda::std::chrono::year{timeparts.year},
+                                            cuda::std::chrono::month{1},
+                                            cuda::std::chrono::day{1}}};
+        return (jan1 + cuda::std::chrono::days{timeparts.day_of_year - 1})
+          .time_since_epoch()
+          .count();
+      }
       // week and weekday prioritize over month/day
       if ((timeparts.week > 0) && (timeparts.weekday > 0)) {
         auto const y         = cuda::std::chrono::year{timeparts.year};
@@ -625,11 +659,8 @@ struct check_datetime_format {
           break;
         }
         case 'p': {
-          if (item.length == 2) {
-            string_view am_pm(ptr, 2);
-            result = (am_pm.compare("AM", 2) == 0) || (am_pm.compare("am", 2) == 0) ||
-                     (am_pm.compare("PM", 2) == 0) || (am_pm.compare("pm", 2) == 0);
-          }
+          bool is_pm = false;
+          result     = (item.length == 2) && parse_am_pm(ptr, is_pm);
           break;
         }
         case 'U': [[fallthrough]];

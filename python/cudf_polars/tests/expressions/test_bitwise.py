@@ -27,8 +27,9 @@ from cudf_polars.testing.asserts import (
         (pl.UInt64, 64),
     ],
 )
-def test_bitwise_count_ones(
-    engine: pl.GPUEngine, dtype: pl.DataType, bits: int
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_integer(
+    engine: pl.GPUEngine, dtype: pl.DataType, bits: int, operation: str
 ) -> None:
     if dtype.is_signed_integer():
         lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
@@ -43,100 +44,48 @@ def test_bitwise_count_ones(
     masked = tuple(pattern & ((1 << bits) - 1) for pattern in patterns)
     values = tuple(value - (1 << bits) if value > hi else value for value in masked)
     lf = pl.LazyFrame({"a": pl.Series([0, 1, 6, lo, hi, *values, None], dtype=dtype)})
-    q = lf.select(pl.col("a").bitwise_count_ones())
+    q = lf.select(getattr(pl.col("a"), operation)())
     assert_gpu_result_equal(q, engine=engine)
 
 
-@pytest.mark.parametrize(
-    "dtype,bits",
-    [
-        (pl.Int8, 8),
-        (pl.Int16, 16),
-        (pl.Int32, 32),
-        (pl.Int64, 64),
-        (pl.UInt8, 8),
-        (pl.UInt16, 16),
-        (pl.UInt32, 32),
-        (pl.UInt64, 64),
-    ],
-)
-def test_bitwise_count_zeros(
-    engine: pl.GPUEngine, dtype: pl.DataType, bits: int
-) -> None:
-    if dtype.is_signed_integer():
-        lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
-    else:
-        lo, hi = 0, (1 << bits) - 1
-    patterns = (
-        0xFCEF_0123,
-        0xFFFF_FFFF,
-        0xFFF0_FFE1_ABCD_EF01,
-        0xAAAA_AAAA_AAAA_AAAA,
-    )
-    masked = tuple(pattern & ((1 << bits) - 1) for pattern in patterns)
-    values = tuple(value - (1 << bits) if value > hi else value for value in masked)
-    lf = pl.LazyFrame({"a": pl.Series([0, 1, 6, lo, hi, *values, None], dtype=dtype)})
-    q = lf.select(pl.col("a").bitwise_count_zeros())
-    assert_gpu_result_equal(q, engine=engine)
-
-
-def test_bitwise_count_zeros_boolean(engine: pl.GPUEngine) -> None:
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_boolean(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": [True, False, None]})
-    q = lf.select(pl.col("a").bitwise_count_zeros())
+    q = lf.select(getattr(pl.col("a"), operation)())
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_bitwise_count_zeros_all_null(engine: pl.GPUEngine) -> None:
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_all_null(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": pl.Series([None, None], dtype=pl.UInt64)})
-    q = lf.select(pl.col("a").bitwise_count_zeros())
+    q = lf.select(getattr(pl.col("a"), operation)())
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_bitwise_count_zeros_literal(engine: pl.GPUEngine) -> None:
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_literal(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]})
-    q = lf.with_columns(pl.lit(-1, dtype=pl.Int16).bitwise_count_zeros().alias("b"))
+    q = lf.with_columns(getattr(pl.lit(-1, dtype=pl.Int16), operation)().alias("b"))
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_bitwise_count_zeros_all_scalar(engine: pl.GPUEngine) -> None:
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_all_scalar(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3]})
-    q = lf.select(pl.lit(-1, dtype=pl.Int8).bitwise_count_zeros())
+    q = lf.select(getattr(pl.lit(-1, dtype=pl.Int8), operation)())
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_bitwise_count_zeros_empty(engine: pl.GPUEngine) -> None:
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_empty(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.Int32)})
-    q = lf.select(pl.col("a").bitwise_count_zeros())
-    assert_gpu_result_equal(q, engine=engine)
-
-
-def test_bitwise_count_ones_boolean(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [True, False, None]})
-    q = lf.select(pl.col("a").bitwise_count_ones())
+    q = lf.select(getattr(pl.col("a"), operation)())
     assert_gpu_result_equal(q, engine=engine)
 
 
 def test_bitwise_count_ones_sql(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"x": [20, 32, 50, 88, 128], "y": [-128, 0, 10, -1, None]})
     q = lf.sql("SELECT BITCOUNT(x) AS x_bits_set, BIT_COUNT(y) AS y_bits_set FROM self")
-    assert_gpu_result_equal(q, engine=engine)
-
-
-def test_bitwise_count_ones_literal(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3]})
-    q = lf.with_columns(pl.lit(-1, dtype=pl.Int16).bitwise_count_ones().alias("b"))
-    assert_gpu_result_equal(q, engine=engine)
-
-
-def test_bitwise_count_ones_all_scalar(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3]})
-    q = lf.select(pl.lit(-1, dtype=pl.Int8).bitwise_count_ones())
-    assert_gpu_result_equal(q, engine=engine)
-
-
-def test_bitwise_count_ones_empty(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.Int32)})
-    q = lf.select(pl.col("a").bitwise_count_ones())
     assert_gpu_result_equal(q, engine=engine)
 
 

@@ -79,10 +79,9 @@ class BitwiseFunction(Expr):
         """Evaluate this expression given a dataframe for context."""
         (child,) = self.children
         column = child.evaluate(df, context=context)
-        count = plc.unary.unary_operation(
+        result = plc.unary.unary_operation(
             column.obj, plc.unary.UnaryOperator.BIT_COUNT, stream=df.stream
         )
-        result = Column(count, dtype=DataType(pl.Int32()))
         if self.name == self.Name.CountZeros:
             input_type = child.dtype.polars_type
             bit_width = (
@@ -90,16 +89,13 @@ class BitwiseFunction(Expr):
                 if isinstance(input_type, pl.Boolean)
                 else 8 * plc.types.size_of(child.dtype.plc_type)
             )
-            result = Column(
-                plc.binaryop.binary_operation(
-                    plc.Scalar.from_py(
-                        bit_width, plc.DataType(plc.TypeId.INT32), stream=df.stream
-                    ),
-                    result.obj,
-                    plc.binaryop.BinaryOperator.SUB,
-                    plc.DataType(plc.TypeId.INT32),
-                    stream=df.stream,
+            result = plc.binaryop.binary_operation(
+                plc.Scalar.from_py(
+                    bit_width, plc.DataType(plc.TypeId.INT32), stream=df.stream
                 ),
-                dtype=DataType(pl.Int32()),
+                result,
+                plc.binaryop.BinaryOperator.SUB,
+                plc.DataType(plc.TypeId.INT32),
+                stream=df.stream,
             )
-        return result.astype(self.dtype, df.stream)
+        return Column(result, dtype=DataType(pl.Int32())).astype(self.dtype, df.stream)

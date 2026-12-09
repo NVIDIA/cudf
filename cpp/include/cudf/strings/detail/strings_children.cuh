@@ -136,8 +136,6 @@ std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(InputItera
                                                                       cuda::stream_ref stream,
                                                                       cudf::memory_resources mr)
 {
-  auto const output_mr = mr.get_output_mr();
-
   auto constexpr size_type_max = static_cast<int64_t>(std::numeric_limits<size_type>::max());
   auto const lcount            = static_cast<int64_t>(std::distance(begin, end));
   // the offsets child requires lcount+1 elements which must also fit in size_type
@@ -145,7 +143,7 @@ std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(InputItera
     lcount < size_type_max, "Size of output exceeds the column size limit", std::overflow_error);
   auto const strings_count = static_cast<size_type>(lcount);
   auto offsets_column      = make_numeric_column(
-    data_type{type_id::INT32}, strings_count + 1, mask_state::UNALLOCATED, stream, output_mr);
+    data_type{type_id::INT32}, strings_count + 1, mask_state::UNALLOCATED, stream, mr);
   auto d_offsets = offsets_column->mutable_view().template data<int32_t>();
 
   // The number of offsets is strings_count+1 so to build the offsets from the sizes
@@ -166,7 +164,7 @@ std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(InputItera
     // recompute as int64 offsets when above the threshold;
     // the total is already known so a plain scan is sufficient here
     offsets_column = make_numeric_column(
-      data_type{type_id::INT64}, strings_count + 1, mask_state::UNALLOCATED, stream, output_mr);
+      data_type{type_id::INT64}, strings_count + 1, mask_state::UNALLOCATED, stream, mr);
     auto d_offsets64 = offsets_column->mutable_view().template data<int64_t>();
     // the int64 init value makes the scan accumulate in int64
     CUDF_CUDA_TRY(cub::DeviceScan::ExclusiveScan(input_itr,
@@ -178,6 +176,74 @@ std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(InputItera
   }
 
   return std::pair(std::move(offsets_column), total_bytes);
+}
+
+// The size function is stored directly, avoiding a second counting iterator in
+// lazily generated sizes such as gathered string lengths.
+template <typename SizeFunction, typename Offset>
+struct padded_string_sizes {
+  SizeFunction size_at;
+  size_type rows;
+
+  __device__ Offset operator()(size_type index) const
+  {
+    return index == rows ? Offset{0} : static_cast<Offset>(size_at(index));
+  }
+};
+
+/**
+ * @brief Create a strings offsets child when the sum of the input sizes is already known.
+ *
+ * Avoids reading the total back from the device, allowing callers to synchronize sizes
+ * for multiple columns together. The caller must provide non-negative sizes and their
+ * exact sum. The output offset width and column-size limit follow the same policy as
+ * the overload that computes the total.
+ *
+ * Keep lazily generated sizes as a callable instead of re-indexing a transform/counting
+ * iterator inside it, which retains an extra index base in the scan kernel. This overload
+ * constructs the scan iterator and supplies its final zero itself; `size_at` only needs
+ * to accept indices in `[0, rows)`.
+ *
+ * @tparam SizeFunction Type of `size_at`. A `SizeFunction const&` must be callable on the device
+ * with a row index.
+ * @param size_at Returns the byte size for row indices in `[0, rows)`
+ * @param rows Number of strings
+ * @param total_bytes Sum of the input sizes
+ * @param stream CUDA stream used for device operations
+ * @param mr Memory resources for temporary allocations and the returned column
+ * @return Offsets column
+ * @throw std::overflow_error if the output exceeds the column size limit
+ */
+template <typename SizeFunction>
+std::unique_ptr<column> make_offsets_child_column(SizeFunction size_at,
+                                                  size_type rows,
+                                                  int64_t total_bytes,
+                                                  cuda::stream_ref stream,
+                                                  cudf::memory_resources mr)
+{
+  CUDF_EXPECTS(rows >= 0 && rows < std::numeric_limits<size_type>::max(),
+               "Size of output exceeds the column size limit",
+               std::overflow_error);
+  CUDF_EXPECTS(total_bytes >= 0, "Total string size must be non-negative");
+  auto offsets      = create_offsets_child_column(total_bytes, rows + 1, stream, mr);
+  auto fill_offsets = [&]<typename Offset>(Offset* output) {
+    if (total_bytes == 0) {
+      CUDF_CUDA_TRY(cudaMemsetAsync(
+        output, 0, (static_cast<std::size_t>(rows) + 1) * sizeof(Offset), stream.get()));
+    } else {
+      auto const sizes = cudf::detail::make_counting_transform_iterator(
+        0, padded_string_sizes<SizeFunction, Offset>{size_at, rows});
+      CUDF_CUDA_TRY(
+        cub::DeviceScan::ExclusiveSum(sizes, output, rows + 1, cudf::detail::make_env(stream, mr)));
+    }
+  };
+  auto const view = offsets->mutable_view();
+  if (view.type().id() == type_id::INT64) {
+    fill_offsets(view.data<int64_t>());
+  } else {
+    fill_offsets(view.data<size_type>());
+  }
+  return offsets;
 }
 
 /**

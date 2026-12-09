@@ -22,8 +22,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/buffer>
 #include <cuda/stream>
 #include <thrust/transform.h>
@@ -55,7 +53,10 @@ struct contains_scalar_dispatch {
   // function. This is required due to a limitation of nvcc.
   template <typename Element>
     requires(not cudf::concepts::nested<Element>)
-  bool operator()(column_view const& haystack, scalar const& needle, cuda::stream_ref stream) const
+  bool operator()(column_view const& haystack,
+                  scalar const& needle,
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr) const
   {
     CUDF_EXPECTS(cudf::have_same_types(haystack, needle),
                  "Scalar and column types must match",
@@ -63,10 +64,9 @@ struct contains_scalar_dispatch {
     // Don't need to check for needle validity. If it is invalid, it should be handled by the caller
     // before dispatching to this function.
 
-    cudf::memory_resources mr = cudf::get_current_device_resource_ref();
-    using DType               = device_storage_type_t<Element>;
-    auto const d_haystack     = column_device_view::create(haystack, stream);
-    auto const d_needle       = get_scalar_device_view(
+    using DType           = device_storage_type_t<Element>;
+    auto const d_haystack = column_device_view::create(haystack, stream, mr.as_temporary());
+    auto const d_needle   = get_scalar_device_view(
       static_cast<cudf::scalar_type_t<Element>&>(const_cast<scalar&>(needle)));
 
     auto const begin =
@@ -85,7 +85,10 @@ struct contains_scalar_dispatch {
   }
 
   template <cudf::concepts::nested Element>
-  bool operator()(column_view const& haystack, scalar const& needle, cuda::stream_ref stream) const
+  bool operator()(column_view const& haystack,
+                  scalar const& needle,
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr) const
   {
     CUDF_EXPECTS(cudf::have_same_types(haystack, needle),
                  "Scalar and column types must match",
@@ -95,12 +98,11 @@ struct contains_scalar_dispatch {
     // In addition, haystack and needle structure compatibility will be checked later on by
     // constructor of the table comparator.
 
-    cudf::memory_resources mr = cudf::get_current_device_resource_ref();
-    auto const temp_mr        = mr.get_temporary_mr();
-    auto const haystack_tv    = table_view{{haystack}};
-    auto const needle_as_col  = make_column_from_scalar(needle, 1, stream, temp_mr);
-    auto const needle_tv      = table_view{{needle_as_col->view()}};
-    auto const has_nulls      = has_nested_nulls(haystack_tv) || has_nested_nulls(needle_tv);
+    auto const temp_mr       = mr.get_temporary_mr();
+    auto const haystack_tv   = table_view{{haystack}};
+    auto const needle_as_col = make_column_from_scalar(needle, 1, stream, mr.as_temporary());
+    auto const needle_tv     = table_view{{needle_as_col->view()}};
+    auto const has_nulls     = has_nested_nulls(haystack_tv) || has_nested_nulls(needle_tv);
 
     auto const comparator =
       cudf::detail::row::equality::two_table_comparator(haystack_tv, needle_tv, stream, temp_mr);
@@ -110,7 +112,7 @@ struct contains_scalar_dispatch {
     using cudf::detail::row::rhs_index_type;
 
     auto const check_nulls      = haystack.has_nulls();
-    auto const haystack_cdv_ptr = column_device_view::create(haystack, stream, temp_mr);
+    auto const haystack_cdv_ptr = column_device_view::create(haystack, stream, mr.as_temporary());
 
     // have_same_types() above includes the scales of nested decimal leaves.
     using physical_comparator =
@@ -144,37 +146,45 @@ struct contains_scalar_dispatch {
 template <>
 bool contains_scalar_dispatch::operator()<cudf::dictionary32>(column_view const& haystack,
                                                               scalar const& needle,
-                                                              cuda::stream_ref stream) const
+                                                              cuda::stream_ref stream,
+                                                              cudf::memory_resources mr) const
 {
   auto const dict_col = cudf::dictionary_column_view(haystack);
   // first, find the needle in the dictionary's key set
-  auto const index = cudf::dictionary::detail::get_index(
-    dict_col, needle, stream, cudf::get_current_device_resource_ref());
+  auto const index =
+    cudf::dictionary::detail::get_index(dict_col, needle, stream, mr.as_temporary());
   // if found, check the index is actually in the indices column
   return index->is_valid(stream) && cudf::type_dispatcher(dict_col.indices().type(),
                                                           contains_scalar_dispatch{},
                                                           dict_col.indices(),
                                                           *index,
-                                                          stream);
+                                                          stream,
+                                                          mr);
 }
 
 }  // namespace
 
-bool contains(column_view const& haystack, scalar const& needle, cuda::stream_ref stream)
+bool contains(column_view const& haystack,
+              scalar const& needle,
+              cuda::stream_ref stream,
+              cudf::memory_resources mr)
 {
   if (haystack.is_empty()) { return false; }
   if (not needle.is_valid(stream)) { return haystack.has_nulls(); }
 
   return cudf::type_dispatcher(
-    haystack.type(), contains_scalar_dispatch{}, haystack, needle, stream);
+    haystack.type(), contains_scalar_dispatch{}, haystack, needle, stream, mr);
 }
 
 }  // namespace detail
 
-bool contains(column_view const& haystack, scalar const& needle, cuda::stream_ref stream)
+bool contains(column_view const& haystack,
+              scalar const& needle,
+              cuda::stream_ref stream,
+              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::contains(haystack, needle, stream);
+  return detail::contains(haystack, needle, stream, mr);
 }
 
 }  // namespace cudf

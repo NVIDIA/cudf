@@ -386,7 +386,7 @@ TEST_F(RegexJitProgramTest, LookaroundMaterializationAndCaching)
       {.span_cache_policy = cache});
     auto actual = cudf::strings::detail::regex_jit::execute_column(
       view, *program, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
-    using LCW   = cudf::test::lists_column_wrapper<cudf::string_view>;
+    using LCW = cudf::test::lists_column_wrapper<cudf::string_view>;
     LCW expected({{"a", "a"}, {}, {}});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*actual, expected);
 

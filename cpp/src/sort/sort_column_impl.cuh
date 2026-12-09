@@ -51,7 +51,7 @@ namespace cudf {
 namespace detail {
 
 /**
- * @brief Extracts the first bytes of a string as an unsigned big-endian integer.
+ * @brief Extracts the bytes of a string from an offset as an unsigned big-endian integer.
  *
  * Zero padding is order preserving. It can create a prefix tie between a short string and a
  * longer string containing zero bytes; comparing the tied rows resolves that case.
@@ -62,14 +62,14 @@ struct string_prefix_extractor {
   static constexpr auto prefix_bytes  = static_cast<size_type>(sizeof(PrefixKey));
   static constexpr auto bits_per_byte = std::numeric_limits<uint8_t>::digits;
 
-  __device__ PrefixKey operator()(size_type row) const
+  __device__ PrefixKey operator()(size_type row, size_type offset) const
   {
     auto const string = d_column.element<string_view>(row);
     PrefixKey prefix  = 0;
     for (size_type byte = 0; byte < prefix_bytes; ++byte) {
       prefix <<= bits_per_byte;
-      if (byte < string.size_bytes()) {
-        prefix |= static_cast<PrefixKey>(static_cast<uint8_t>(string.data()[byte]));
+      if (byte < string.size_bytes() - offset) {
+        prefix |= static_cast<PrefixKey>(static_cast<uint8_t>(string.data()[offset + byte]));
       }
     }
     return prefix;
@@ -110,18 +110,30 @@ struct common_prefix_with_previous {
  * @brief Orders prefix-sorted positions whose prefixes tie.
  *
  * Positions with different prefixes are already in order. Positions with the same prefix belong
- * to one run, and their strings are compared after the bytes the whole run has in common.
+ * to one run and are compared after the bytes the whole run has in common: first by the cached
+ * key holding the next bytes, then by length when either string ends inside that key, since the
+ * zero-padded keys tie, then by the remaining bytes.
  */
 template <typename PrefixKey>
 struct tied_prefix_comparator {
+  static constexpr auto key_bytes = static_cast<size_type>(sizeof(PrefixKey));
+
   __device__ bool operator()(size_type lhs, size_type rhs) const
   {
     if (prefixes[lhs] != prefixes[rhs]) { return lhs < rhs; }
-    auto const skip         = common_prefixes[lhs];
-    auto const left         = d_column.element<string_view>(rows[lhs]);
-    auto const right        = d_column.element<string_view>(rows[rhs]);
-    auto const left_suffix  = string_view{left.data() + skip, left.size_bytes() - skip};
-    auto const right_suffix = string_view{right.data() + skip, right.size_bytes() - skip};
+    if (tied_keys[lhs] != tied_keys[rhs]) {
+      return ascending ? tied_keys[lhs] < tied_keys[rhs] : tied_keys[lhs] > tied_keys[rhs];
+    }
+    auto const skip       = common_prefixes[lhs];
+    auto const left       = d_column.element<string_view>(rows[lhs]);
+    auto const right      = d_column.element<string_view>(rows[rhs]);
+    auto const left_size  = left.size_bytes() - skip;
+    auto const right_size = right.size_bytes() - skip;
+    if (left_size <= key_bytes or right_size <= key_bytes) {
+      return ascending ? left_size < right_size : right_size < left_size;
+    }
+    auto const left_suffix  = string_view{left.data() + skip + key_bytes, left_size - key_bytes};
+    auto const right_suffix = string_view{right.data() + skip + key_bytes, right_size - key_bytes};
     return ascending ? left_suffix < right_suffix : right_suffix < left_suffix;
   }
 
@@ -129,6 +141,7 @@ struct tied_prefix_comparator {
   PrefixKey const* prefixes;
   size_type const* rows;
   size_type const* common_prefixes;
+  PrefixKey const* tied_keys;
   bool ascending;
 };
 
@@ -228,6 +241,7 @@ struct column_sorted_order_fn {
     thrust::transform(exec,
                       sorted.begin(),
                       sorted.end(),
+                      cuda::constant_iterator<size_type>{0},
                       prefixes.begin(),
                       string_prefix_extractor<PrefixKey>{*keys});
     auto prefix_buffers = cub::DoubleBuffer<PrefixKey>{prefixes.data(), prefixes_alt.data()};
@@ -271,12 +285,20 @@ struct column_sorted_order_fn {
     auto tied_sorted    = cuda::device_buffer<size_type>(stream, temp_mr, num_tied, cuda::no_init);
     thrust::remove_copy_if(
       exec, rows, rows + num_valid, common.begin(), tied.begin(), cuda::equal_to_value{no_tie});
+    // The radix sort's spare prefix buffer caches each tied row's key after the common prefix.
+    auto* const tied_keys = prefix_buffers.Alternate();
+    thrust::transform(exec,
+                      cuda::make_permutation_iterator(sorted_rows, tied.begin()),
+                      cuda::make_permutation_iterator(sorted_rows, tied.end()),
+                      cuda::make_permutation_iterator(common.begin(), tied.begin()),
+                      cuda::make_permutation_iterator(tied_keys, tied.begin()),
+                      string_prefix_extractor<PrefixKey>{*keys});
     CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeysCopy(
       tied.begin(),
       tied_sorted.begin(),
       num_tied,
       tied_prefix_comparator<PrefixKey>{
-        *keys, sorted_prefixes, sorted_rows, common.data(), ascending},
+        *keys, sorted_prefixes, sorted_rows, common.data(), tied_keys, ascending},
       env));
     thrust::scatter(exec,
                     cuda::make_permutation_iterator(sorted_rows, tied_sorted.begin()),

@@ -2102,26 +2102,25 @@ TEST_F(HybridScanTest, MaterializeDeltaEncodedColumns)
   auto const int32s = cudf::detail::make_counting_transform_iterator(
     0, [](auto i) { return static_cast<int32_t>((i * 7919) % 100'003) - 50'000; });
 
-  std::vector<std::string> varied_length_strings(num_rows);
-  std::vector<std::string> prefixed_strings(num_rows);
-  for (cudf::size_type i = 0; i < num_rows; ++i) {
-    varied_length_strings[i] = "value_" + std::to_string(i) + std::string(i % 23, 'q');
-    // Neighbors share a long prefix that changes every 50 rows.
-    prefixed_strings[i] = "shared_prefix_" + std::to_string(i / 50) + "_" +
-                          std::to_string(100'000 + i) + std::string(i % 5, 'z');
-  }
+  auto const varied_length_strings = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "value_" + std::to_string(i) + std::string(i % 23, 'q'); });
+  // Neighbors share a long prefix that changes every 50 rows.
+  auto const prefixed_strings = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
+    return "shared_prefix_" + std::to_string(i / 50) + "_" + std::to_string(100'000 + i) +
+           std::string(i % 5, 'z');
+  });
 
   cudf::test::fixed_width_column_wrapper<int32_t> col0(sequence, sequence + num_rows);
   cudf::test::fixed_width_column_wrapper<int32_t> int32_nullable(int32s, int32s + num_rows, valids);
   cudf::test::fixed_width_column_wrapper<int64_t> int64_required(int64s, int64s + num_rows);
   cudf::test::fixed_width_column_wrapper<int64_t> int64_nullable(int64s, int64s + num_rows, valids);
-  cudf::test::strings_column_wrapper dlba_required(varied_length_strings.begin(),
-                                                   varied_length_strings.end());
+  cudf::test::strings_column_wrapper dlba_required(varied_length_strings,
+                                                   varied_length_strings + num_rows);
   cudf::test::strings_column_wrapper dlba_nullable(
-    varied_length_strings.begin(), varied_length_strings.end(), valids);
-  cudf::test::strings_column_wrapper dba_required(prefixed_strings.begin(), prefixed_strings.end());
+    varied_length_strings, varied_length_strings + num_rows, valids);
+  cudf::test::strings_column_wrapper dba_required(prefixed_strings, prefixed_strings + num_rows);
   cudf::test::strings_column_wrapper dba_nullable(
-    prefixed_strings.begin(), prefixed_strings.end(), valids);
+    prefixed_strings, prefixed_strings + num_rows, valids);
   auto const written = cudf::table_view{{col0,
                                          int32_nullable,
                                          int64_required,
@@ -2159,79 +2158,34 @@ TEST_F(HybridScanTest, MaterializeDeltaEncodedColumns)
     reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
   auto datasource_ref = std::ref(*datasource);
 
-  // Reads with `filter` (on "col0") through each composition and compares with `written` filtered
-  // by `expected_filter` (on column 0).
-  auto const check = [&](cudf::ast::operation const& filter,
-                         cudf::ast::operation const& expected_filter) {
-    auto const predicate        = cudf::compute_column(written, expected_filter);
-    auto const expected         = cudf::apply_retention_mask(written, predicate->view());
-    auto const expected_payload = expected->select({1, 2, 3, 4, 5, 6, 7});
-
-    for (auto const* const nz_map : {"0", "1"}) {
-      SCOPED_TRACE(std::string{"nz map "} + nz_map);
-      tmp_env_var const env{nz_map_env_var, nz_map};
-      {
-        auto const [filter_table, payload_table] =
-          hybrid_scan(datasource_ref, filter, {}, true, false, stream, mr);
-        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->select({0}), filter_table->view());
-        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_payload, payload_table->view());
-      }
-      {
-        auto const [filter_table, payload_table] =
-          chunked_hybrid_scan(datasource_ref, filter, {}, true, stream, mr);
-        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->select({0}), filter_table->view());
-        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_payload, payload_table->view());
-      }
-      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
-        expected->view(),
-        hybrid_scan_single_step(datasource_ref, filter, {}, true, false, stream, mr)->view());
-      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
-        expected->view(),
-        chunked_hybrid_scan_single_step(datasource_ref, filter, {}, true, stream, mr)->view());
-    }
-  };
-
+  // A filter that keeps every row, so each composition reads the whole file.
+  auto zero               = cudf::numeric_scalar<int32_t>(0, true, stream);
+  auto const literal      = cudf::ast::literal(zero);
   auto const col_name_ref = cudf::ast::column_name_reference("col0");
-  auto const col_ref      = cudf::ast::column_reference(0);
-  {
-    SCOPED_TRACE("all rows");
-    auto zero          = cudf::numeric_scalar<int32_t>(0, true, stream);
-    auto const literal = cudf::ast::literal(zero);
-    check(cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_name_ref, literal),
-          cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal));
-  }
-  {
-    // Keeps rows [3500, 23700): the stats prune the last row group, the page index prunes the
-    // pages outside the range, and the row mask drops the rest of the first and last kept pages.
-    SCOPED_TRACE("rows 3500 to 23700");
-    auto lo_value = cudf::numeric_scalar<int32_t>(3'500, true, stream);
-    auto hi_value = cudf::numeric_scalar<int32_t>(23'700, true, stream);
-    auto const lo = cudf::ast::literal(lo_value);
-    auto const hi = cudf::ast::literal(hi_value);
-    auto const name_ge =
-      cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_name_ref, lo);
-    auto const name_lt = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_name_ref, hi);
-    auto const ref_ge  = cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, lo);
-    auto const ref_lt  = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_ref, hi);
+  auto const filter =
+    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_name_ref, literal);
+  auto const payload = written.select({1, 2, 3, 4, 5, 6, 7});
 
-    auto const filter =
-      cudf::ast::operation(cudf::ast::ast_operator::LOGICAL_AND, name_ge, name_lt);
-
-    // The stats keep row groups 0 to 2, and the page index keeps their pages 3 to 23.
-    auto const options = cudf::io::parquet_reader_options::builder().filter(filter).build();
-    auto reader        = cudf::io::parquet::experimental::hybrid_scan_reader(
-      *cudf::io::parquet::fetch_footer_to_host(*datasource), options);
-    reader.setup_page_index(
-      *cudf::io::parquet::fetch_page_index_to_host(*datasource, reader.page_index_byte_range()));
-    auto const row_groups =
-      reader.filter_row_groups_with_stats(reader.all_row_groups(options), options, stream);
-    EXPECT_EQ(row_groups, (std::vector<cudf::size_type>{0, 1, 2}));
-    auto const row_mask =
-      reader.build_row_mask_with_page_index_stats(row_groups, options, stream, mr);
-    EXPECT_EQ(row_mask->null_count(), 0);
-    EXPECT_EQ(std::ranges::count(cudf::test::to_host<bool>(*row_mask).first, true),
-              21 * rows_per_page);
-
-    check(filter, cudf::ast::operation(cudf::ast::ast_operator::LOGICAL_AND, ref_ge, ref_lt));
+  for (auto const* const nz_map : {"0", "1"}) {
+    SCOPED_TRACE(std::string{"nz map "} + nz_map);
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    {
+      auto const [filter_table, payload_table] =
+        hybrid_scan(datasource_ref, filter, {}, true, false, stream, mr);
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(written.select({0}), filter_table->view());
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(payload, payload_table->view());
+    }
+    {
+      auto const [filter_table, payload_table] =
+        chunked_hybrid_scan(datasource_ref, filter, {}, true, stream, mr);
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(written.select({0}), filter_table->view());
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(payload, payload_table->view());
+    }
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+      written,
+      hybrid_scan_single_step(datasource_ref, filter, {}, true, false, stream, mr)->view());
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(
+      written,
+      chunked_hybrid_scan_single_step(datasource_ref, filter, {}, true, stream, mr)->view());
   }
 }

@@ -1453,11 +1453,13 @@ def _translate_function(
             text = format_string.encode("utf-8")
             previous_offset = 0
             for offset, child in zip(offsets, input_exprs, strict=True):
-                segments.append(
-                    expr.Literal(
-                        string_dtype, text[previous_offset:offset].decode("utf-8")
+                literal = text[previous_offset:offset].decode("utf-8")
+                if literal:
+                    segments.append(expr.Literal(string_dtype, literal))
+                if plc.traits.is_floating_point(child.dtype.plc_type):
+                    raise NotImplementedError(
+                        "Formatting floating-point values is not supported"
                     )
-                )
                 formatted_child: expr.Expr
                 if child.dtype != string_dtype:
                     formatted_child = expr.Cast(string_dtype, strict=False, value=child)
@@ -1465,9 +1467,11 @@ def _translate_function(
                     formatted_child = child
                 segments.append(formatted_child)
                 previous_offset = offset
-            segments.append(
-                expr.Literal(string_dtype, text[previous_offset:].decode("utf-8"))
-            )
+            literal = text[previous_offset:].decode("utf-8")
+            if literal:
+                segments.append(expr.Literal(string_dtype, literal))
+            if not segments:
+                segments.append(expr.Literal(string_dtype, ""))
             return expr.StringFunction(
                 dtype,
                 expr.StringFunction.Name.ConcatHorizontal,

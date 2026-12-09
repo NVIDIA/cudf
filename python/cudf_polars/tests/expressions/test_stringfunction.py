@@ -1168,9 +1168,23 @@ def test_format_scalar_only_and_retained_format_plan(engine: pl.GPUEngine):
     ],
     ids=["null", "temporal", "nested", "categorical"],
 )
-def test_format_unsupported_input_conversion(engine: pl.GPUEngine, series):
+def test_format_unsupported_input_conversion(in_memory_engine: pl.GPUEngine, series):
     q = pl.LazyFrame({"a": series}).select(pl.format("{}", pl.col("a")))
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "series",
+    [
+        pl.Series("a", [1.1], dtype=pl.Float32),
+        pl.Series("a", [1e-8], dtype=pl.Float64),
+        pl.Series("a", [float("inf"), float("-inf")], dtype=pl.Float64),
+    ],
+    ids=["float32-precision", "float64-scientific", "infinities"],
+)
+def test_format_unsupported_float_conversion(in_memory_engine: pl.GPUEngine, series):
+    q = pl.LazyFrame({"a": series}).select(pl.format("value={}", pl.col("a")))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
 def test_split_regex_not_supported(engine: pl.GPUEngine):

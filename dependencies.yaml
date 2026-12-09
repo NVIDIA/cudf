@@ -793,8 +793,8 @@ dependencies:
     common:
       - output_types: conda
         packages:
-          # Align nvcomp version with rapids-cmake
-          - libnvcomp-dev==6.0.0.12
+          # Align nvcomp version with get_nvcomp.cmake
+          - libnvcomp-dev==6.1.0.15
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
@@ -805,16 +805,16 @@ dependencies:
               cuda: "12.*"
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp-cu12==6.0.0.12
+              - nvidia-libnvcomp-cu12==6.1.0.15
           - matrix:
               cuda: "13.*"
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp-cu13==6.0.0.12
+              - nvidia-libnvcomp-cu13==6.1.0.15
           - matrix:
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp==6.0.0.12
+              - nvidia-libnvcomp==6.1.0.15
   rapids_build_skbuild:
     common:
       - output_types: [conda, requirements, constraints, pyproject]

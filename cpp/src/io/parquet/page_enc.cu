@@ -449,13 +449,13 @@ CUDF_KERNEL void __launch_bounds__(block_size)
   if (t == 0) { frag[blockIdx.x] = s->frag; }
 }
 
-// blockDim {128,1,1}
-CUDF_KERNEL void __launch_bounds__(128)
+// blockDim {encode_block_size,1,1}
+CUDF_KERNEL void __launch_bounds__(encode_block_size)
   gpuInitFragmentStats(device_span<statistics_group> groups,
                        device_span<PageFragment const> fragments)
 {
   uint32_t const lane_id = threadIdx.x & WARP_MASK;
-  uint32_t const frag_id = blockIdx.x * 4 + (threadIdx.x / cudf::detail::warp_size);
+  uint32_t const frag_id = blockIdx.x * num_encode_warps + (threadIdx.x / cudf::detail::warp_size);
   if (frag_id < fragments.size()) {
     if (lane_id == 0) {
       statistics_group g;
@@ -556,8 +556,8 @@ __device__ size_t delta_data_len(Type physical_type,
   return header_size + num_blocks * num_dbp_blocks * block_size + char_data_len;
 }
 
-// blockDim {128,1,1}
-CUDF_KERNEL void __launch_bounds__(128)
+// blockDim {encode_block_size,1,1}
+CUDF_KERNEL void __launch_bounds__(encode_block_size)
   gpuInitPages(device_2dspan<EncColumnChunk> chunks,
                device_span<EncPage> pages,
                device_span<size_type> page_sizes,
@@ -1062,8 +1062,7 @@ inline __device__ void PackLiteralsRoundRobin(
 {
   // Scratch space to temporarily write to. Needed because we will use atomics to write 32 bit
   // words but the destination mem may not be a multiple of 4 bytes.
-  // TODO (dm): This assumes blockdim = 128. Reduce magic numbers.
-  constexpr uint32_t NUM_THREADS  = 128;  // this needs to match gpuEncodePages block_size parameter
+  constexpr uint32_t NUM_THREADS  = encode_block_size;
   constexpr uint32_t NUM_BYTES    = (NUM_THREADS * MAX_DICT_BITS) >> 3;
   constexpr uint32_t SCRATCH_SIZE = NUM_BYTES / sizeof(uint32_t);
   __shared__ uint32_t scratch[SCRATCH_SIZE];
@@ -1866,7 +1865,6 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
     return dtype_len_out;
   }();
 
-  // TODO assert dict_bits >= 0
   auto const dict_bits = (physical_type == Type::BOOLEAN) ? 1
                          : (s->ck.use_dictionary and s->page.page_type != PageType::DICTIONARY_PAGE)
                            ? s->page.dict_rle_bits  // Use `page.dict_rle_bits` for data pages

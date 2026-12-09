@@ -23,6 +23,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     concat_batch,
     empty_table_chunk,
 )
+from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
     from collections.abc import Sequence
@@ -175,16 +176,12 @@ def select_local_split_candidates(
             [
                 *df.columns,
                 Column(
-                    plc.column_factories.make_empty_column(
-                        part_id_dtype.plc_type, stream=df.stream
-                    ),
+                    make_empty_column(part_id_dtype, df.stream),
                     dtype=part_id_dtype,
                     name=next(name_gen),
                 ),
                 Column(
-                    plc.column_factories.make_empty_column(
-                        part_id_dtype.plc_type, stream=df.stream
-                    ),
+                    make_empty_column(part_id_dtype, df.stream),
                     dtype=part_id_dtype,
                     name=next(name_gen),
                 ),

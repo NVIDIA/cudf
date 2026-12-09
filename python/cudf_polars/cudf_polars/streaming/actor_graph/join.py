@@ -71,6 +71,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     TableSizeStats,
     allgather_reduce,
     chunk_to_frame,
+    concat_batch,
     empty_table_chunk,
     gather_in_task_group,
     process_children,
@@ -329,24 +330,8 @@ async def _collect_small_side_for_broadcast(
             raise RuntimeError(
                 "Broadcast join selected but broadcast side cannot be constructed"
             )
-        if can_concatenate:
-            available, extra = await make_table_chunks_available_or_wait(
-                context,
-                chunks,
-                reserve_extra=0 if len(chunks) == 1 else size,
-                net_memory_delta=0,
-                reservation_context=ir_context.maybe_reservation_context(
-                    ReservationSite.BROADCAST_COLLECT
-                ),
-            )
-            with opaque_memory_usage(extra):
-                dfs = [
-                    _concat(
-                        *[chunk_to_frame(chunk, ir) for chunk in available],
-                        context=ir_context,
-                    )
-                ]
-        else:
+        groups = [chunks]
+        if not can_concatenate:
             # Group greedily ensuring that only single-chunk groups can be
             # above MAX_ROWS_PER_PARTITION.
             groups = []
@@ -362,25 +347,19 @@ async def _collect_small_side_for_broadcast(
                 rows += chunk_rows
             if group:
                 groups.append(group)
-            for group in groups:
-                group_size = sum(chunk.data_alloc_size() for chunk in group)
-                available, extra = await make_table_chunks_available_or_wait(
-                    context,
+        dfs = [
+            chunk_to_frame(
+                await concat_batch(
                     group,
-                    reserve_extra=0 if len(group) == 1 else group_size,
-                    net_memory_delta=0,
-                    reservation_context=ir_context.maybe_reservation_context(
-                        ReservationSite.BROADCAST_COLLECT
-                    ),
-                )
-                with opaque_memory_usage(extra):
-                    dfs.append(
-                        _concat(
-                            *[chunk_to_frame(chunk, ir) for chunk in available],
-                            context=ir_context,
-                        )
-                    )
-                del group, available
+                    context,
+                    ir.schema,
+                    ir_context,
+                    site=ReservationSite.BROADCAST_COLLECT,
+                ),
+                ir,
+            )
+            for group in groups
+        ]
 
     return dfs, size
 

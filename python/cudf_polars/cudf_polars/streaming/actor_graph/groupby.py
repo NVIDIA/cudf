@@ -872,9 +872,8 @@ class _OrderedGroupBy:
             lower_column = plc.search.lower_bound(
                 first_keys, first_keys, orders, null_orders, stream=stream
             )
-            stream.synchronize()
-            ranks = gathered.columns()[0].to_pylist()
-            lower = lower_column.to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=stream)
+            lower = lower_column.to_pylist(stream=stream)
             return {
                 source: ranks[position - 1] if position else ranks[0]
                 for source, position in zip(ranks, lower, strict=True)
@@ -891,10 +890,9 @@ class _OrderedGroupBy:
             upper_column = plc.search.upper_bound(
                 boundary_table, first_keys, orders, null_orders, stream=search_stream
             )
-            search_stream.synchronize()
-            ranks = gathered.columns()[0].to_pylist()
-            lower = lower_column.to_pylist()
-            upper = upper_column.to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=search_stream)
+            lower = lower_column.to_pylist(stream=search_stream)
+            upper = upper_column.to_pylist(stream=search_stream)
         return {
             source: first_boundary
             if first_boundary <= source - 1 < after_last
@@ -1092,8 +1090,7 @@ class _OrderedGroupBy:
                 exchange.start_finish()
             await exchange.finish()
             for source in sources:
-                remote = exchange.extract(source)
-                try:
+                with exchange.extract(source) as remote:
                     for message in remote:
                         piece = TableChunk.from_message(message, br=self.context.br())
                         cursor.carry = (
@@ -1106,8 +1103,6 @@ class _OrderedGroupBy:
                             if cursor.carry is not None
                             else piece
                         )
-                finally:
-                    remote.clear()
             if cursor.carry is not None and sources:
                 cursor.carry = await self._sort(cursor.carry, sort_ir)
             await cursor.emit(self, cursor.carry)

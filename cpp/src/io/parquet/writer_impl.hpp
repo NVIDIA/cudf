@@ -115,6 +115,14 @@ class writer::impl {
 
  private:
   /**
+   * @brief Writes the footer of each output file, unless the writer is closed or the last write
+   * failed.
+   *
+   * @return Whether the footers were written
+   */
+  bool write_file_footers();
+
+  /**
    * @brief Write the intermediate Parquet data into the data sink.
    *
    * The intermediate data is generated from processing (compressing/encoding) a cuDF input table

@@ -66,7 +66,7 @@ if TYPE_CHECKING:
     from cudf_streaming import CardinalityEstimator
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.buffer_resource import BufferResource, SpillRecorder
     from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -93,6 +93,14 @@ class ChunkStore:
     def __init__(self, ctx: Context) -> None:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
+
+    def __enter__(self) -> ChunkStore:
+        """Return this store for scoped use."""
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        """Discard messages that were not consumed."""
+        self.clear()
 
     def __len__(self) -> int:
         """Return the number of messages in the store."""
@@ -611,6 +619,9 @@ async def allgather_and_reduce(
     local_chunk: TableChunk,
     reduce_ir: IR,
     ir_context: IRExecutionContext,
+    *,
+    sequence_number: int = 0,
+    site: ReservationSite = ReservationSite.ALLGATHER_REDUCE,
 ) -> AvailableTableChunk:
     """
     AllGather ``local_chunk`` across ranks and apply ``reduce_ir`` to the result.
@@ -629,6 +640,10 @@ async def allgather_and_reduce(
         IR node applied to the concatenated AllGather output.
     ir_context
         The IR execution context.
+    sequence_number
+        Sequence number of the local contribution.
+    site
+        Reservation attribution site for the AllGather.
 
     Returns
     -------
@@ -639,12 +654,10 @@ async def allgather_and_reduce(
         context,
         comm,
         collective_id,
-        reservation_context=ir_context.maybe_reservation_context(
-            ReservationSite.ALLGATHER_REDUCE
-        ),
+        reservation_context=ir_context.maybe_reservation_context(site),
     ) as allgather:
         with allgather.inserting() as inserter:
-            await inserter.insert(0, local_chunk)
+            await inserter.insert(sequence_number, local_chunk)
         concat_table = await allgather.extract_concatenated(
             stream, ir_context=ir_context
         )
@@ -662,6 +675,8 @@ async def concat_batch(
     context: Context,
     schema: Schema,
     ir_context: IRExecutionContext,
+    *,
+    site: ReservationSite = ReservationSite.CONCATENATE_BATCH,
 ) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks.
@@ -676,15 +691,22 @@ async def concat_batch(
         The schema of the table chunks.
     ir_context
         The IR execution context.
+    site
+        Reservation attribution site for materializing and concatenating the batch.
 
     Returns
     -------
     The table chunk after concatenation.
     """
+    reservation_context = ir_context.maybe_reservation_context(site)
     if len(batch) == 1:
         (chunk,) = batch
         available, _ = await make_table_chunks_available_or_wait(
-            context, chunk, reserve_extra=0, net_memory_delta=0
+            context,
+            chunk,
+            reserve_extra=0,
+            net_memory_delta=0,
+            reservation_context=reservation_context,
         )
         return available
     available_batch, extra = await make_table_chunks_available_or_wait(
@@ -692,9 +714,7 @@ async def concat_batch(
         batch,
         reserve_extra=sum(c.data_alloc_size() for c in batch),
         net_memory_delta=0,
-        reservation_context=ir_context.maybe_reservation_context(
-            ReservationSite.CONCATENATE_BATCH
-        ),
+        reservation_context=reservation_context,
     )
     with opaque_memory_usage(extra):
         df = await ir_context.to_thread(
@@ -710,9 +730,9 @@ async def concat_batch(
             ],
             context=ir_context,
         )
-    return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
-    )
+        return TableChunk.from_pylibcudf_table(
+            df.table, df.stream, exclusive_view=True, br=context.br()
+        )
 
 
 async def evaluate_batch(
@@ -720,6 +740,7 @@ async def evaluate_batch(
     context: Context,
     *irs: IR,
     ir_context: IRExecutionContext,
+    concat_site: ReservationSite = ReservationSite.CONCATENATE_BATCH,
 ) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks and evaluate the result.
@@ -735,6 +756,8 @@ async def evaluate_batch(
         in order within a single memory reservation.
     ir_context
         The IR execution context.
+    concat_site
+        Reservation attribution site for the batch concatenation.
 
     Returns
     -------
@@ -743,8 +766,12 @@ async def evaluate_batch(
     assert len(irs) > 0, "Expected at least one IR node"
     first_ir = irs[0]
     input_schema = first_ir.children[0].schema
-    chunk = await concat_batch(batch, context, input_schema, ir_context)
-    return await evaluate_chunk(context, chunk, *irs, ir_context=ir_context)
+    chunk = await concat_batch(
+        batch, context, input_schema, ir_context, site=concat_site
+    )
+    return await evaluate_chunk(
+        context, chunk, *irs, ir_context=ir_context, already_available=True
+    )
 
 
 async def chunkwise_evaluate(
@@ -1155,7 +1182,7 @@ async def replay_buffered_channel(
     metadata
         The metadata to send to the output channel.
     """
-    try:
+    with buffered_chunks:
         async with shutdown_on_error(
             context,
             chs_in=(ch_in,),
@@ -1167,8 +1194,6 @@ async def replay_buffered_channel(
             while (msg := await ch_in.recv(context)) is not None:
                 await ch_out.send(context, msg)
             await ch_out.drain(context)
-    finally:
-        buffered_chunks.clear()
 
 
 class ChannelManager:
@@ -1374,7 +1399,7 @@ def _is_already_partitioned(
 def make_spill_function(
     spillable_messages_list: list[SpillableMessages],
     context: Context,
-) -> Callable[[int], int]:
+) -> Callable[[int, SpillRecorder | None], int]:
     """
     Create a spill function for a list of SpillableMessages containers.
 
@@ -1396,8 +1421,9 @@ def make_spill_function(
 
     Returns
     -------
-    A spill function that takes an amount (in bytes) and returns the
-    actual amount spilled (in bytes).
+    A spill function that takes an amount (in bytes) and the recorder of the
+    spill request, and returns the actual amount spilled (in bytes). The
+    recorder is optional, since older rapidsmpf versions only pass the amount.
 
     Notes
     -----
@@ -1407,7 +1433,7 @@ def make_spill_function(
     data can remain in slower memory before it's needed.
     """
 
-    def spill_func(amount: int) -> int:
+    def spill_func(amount: int, recorder: SpillRecorder | None = None) -> int:
         """Spill messages from the buffers to free device/host memory."""
         spilled = 0
 
@@ -1434,7 +1460,10 @@ def make_spill_function(
             if spilled >= amount:
                 break
             # Try to spill this message
-            spilled += sm.spill(mid=message_id, br=context.br())
+            if recorder is None:
+                spilled += sm.spill(mid=message_id, br=context.br())
+            else:
+                spilled += sm.spill(mid=message_id, br=context.br(), recorder=recorder)
 
         return spilled
 

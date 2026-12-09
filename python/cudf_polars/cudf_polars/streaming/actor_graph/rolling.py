@@ -32,6 +32,7 @@ from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partition
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    evaluate_batch,
     evaluate_chunk,
     process_children,
     recv_metadata,
@@ -39,7 +40,6 @@ from cudf_polars.streaming.actor_graph.utils import (
     shutdown_on_error,
 )
 from cudf_polars.streaming.rolling import FixedSizeRolling
-from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
@@ -152,45 +152,13 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                     )
                 )
         assert pieces
-        if len(pieces) == 1:
-            evaluation_chunk = pieces[0]
-        else:
-            concat_bytes = sum(piece.data_alloc_size() for piece in pieces)
-            with (
-                opaque_memory_usage(
-                    await reserve_memory(
-                        self.context,
-                        size=concat_bytes,
-                        net_memory_delta=0,
-                        reservation_context=self.ir_context.maybe_reservation_context(
-                            ReservationSite.CONCATENATE_INPUTS
-                        ),
-                    )
-                ),
-                stream_ordered_after(
-                    self.ir_context.get_cuda_stream,
-                    [piece.stream for piece in pieces],
-                ) as stream,
-            ):
-                table = plc.concatenate.concatenate(
-                    [piece.table_view() for piece in pieces],
-                    stream=stream,
-                    mr=self.context.br().device_mr,
-                )
-                evaluation_chunk = TableChunk.from_pylibcudf_table(
-                    table,
-                    stream,
-                    exclusive_view=True,
-                    br=self.context.br(),
-                )
-        result = await evaluate_chunk(
+        result = await evaluate_batch(
+            pieces,
             self.context,
-            evaluation_chunk,
             self.ir,
             ir_context=self.ir_context,
-            already_available=True,
+            concat_site=ReservationSite.CONCATENATE_INPUTS,
         )
-        del evaluation_chunk
         (table,) = plc.copying.slice(
             result.table_view(),
             [cursor.row_start - start, cursor.row_stop - start],

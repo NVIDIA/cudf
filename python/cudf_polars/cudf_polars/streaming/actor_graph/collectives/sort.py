@@ -31,7 +31,6 @@ from cudf_polars.dsl.expr import Col, NamedExpr
 from cudf_polars.dsl.ir import Sort
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
 from cudf_polars.quent._reservation_sites import ReservationSite
-from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
 from cudf_polars.streaming.actor_graph.collectives.sort_utils import (
     build_order_scheme,
@@ -60,6 +59,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     ChunkStore,
     _sample_chunks,
+    allgather_and_reduce,
     allgather_reduce,
     chunk_to_frame,
     chunkwise_evaluate,
@@ -140,30 +140,15 @@ async def _simple_top_or_bottom_k(
     chunks.clear()
 
     if comm.nranks > 1 and not metadata_in.duplicated:
-        stream = ir_context.get_cuda_stream()
-        async with AllGatherManager(
+        chunk = await allgather_and_reduce(
             context,
             comm,
             collective_ids.pop(),
-            reservation_context=ir_context.maybe_reservation_context(
-                ReservationSite.TOPK_ALLGATHER
-            ),
-        ) as allgather:
-            with allgather.inserting() as inserter:
-                await inserter.insert(comm.rank, chunk)
-            gathered = await allgather.extract_concatenated(
-                stream, ordered=True, ir_context=ir_context
-            )
-        chunk = await evaluate_chunk(
-            context,
-            TableChunk.from_pylibcudf_table(
-                gathered,
-                stream,
-                exclusive_view=True,
-                br=context.br(),
-            ),
+            chunk,
             ir,
-            ir_context=ir_context,
+            ir_context,
+            sequence_number=comm.rank,
+            site=ReservationSite.TOPK_ALLGATHER,
         )
 
     await send_chunk(context, ch_out, chunk, comm.rank, tracer=tracer)
@@ -600,56 +585,56 @@ async def sort_actor(
             ),
         )
 
-        chunk_store = ChunkStore(context)
-        _, local_candidates_list = await gather_in_task_group(
-            replay_buffered_channel(
+        with ChunkStore(context) as chunk_store:
+            _, local_candidates_list = await gather_in_task_group(
+                replay_buffered_channel(
+                    context,
+                    ch_sample_replay,
+                    ch_in,
+                    sampled_chunks,
+                    metadata_in,
+                ),
+                _receive_and_buffer_chunks(
+                    context,
+                    ch_sample_replay,
+                    chunk_store,
+                    ir,
+                    by,
+                    num_partitions,
+                    comm,
+                    ir_context,
+                ),
+            )
+
+            need_allgather = comm.nranks > 1 and not metadata_in.duplicated
+            sort_boundaries_df = await compute_sort_boundaries(
                 context,
-                ch_sample_replay,
-                ch_in,
-                sampled_chunks,
-                metadata_in,
-            ),
-            _receive_and_buffer_chunks(
-                context,
-                ch_sample_replay,
-                chunk_store,
+                comm,
+                ir_context,
+                local_candidates_list,
                 ir,
                 by,
                 num_partitions,
-                comm,
-                ir_context,
-            ),
-        )
+                collective_ids.pop() if need_allgather else None,
+            )
 
-        need_allgather = comm.nranks > 1 and not metadata_in.duplicated
-        sort_boundaries_df = await compute_sort_boundaries(
-            context,
-            comm,
-            ir_context,
-            local_candidates_list,
-            ir,
-            by,
-            num_partitions,
-            collective_ids.pop() if need_allgather else None,
-        )
-
-        await gather_in_task_group(
-            _forward_from_chunk_store(context, ch_chunk_store, chunk_store),
-            _global_sort(
-                context,
-                comm,
-                ir,
-                ir_context,
-                ch_out,
-                ch_chunk_store,
-                metadata_in,
-                by,
-                num_partitions,
-                sort_boundaries_df,
-                collective_ids,
-                tracer=tracer,
-            ),
-        )
+            await gather_in_task_group(
+                _forward_from_chunk_store(context, ch_chunk_store, chunk_store),
+                _global_sort(
+                    context,
+                    comm,
+                    ir,
+                    ir_context,
+                    ch_out,
+                    ch_chunk_store,
+                    metadata_in,
+                    by,
+                    num_partitions,
+                    sort_boundaries_df,
+                    collective_ids,
+                    tracer=tracer,
+                ),
+            )
 
 
 @generate_ir_sub_network.register(Sort)

@@ -5,8 +5,10 @@
 
 #pragma once
 
+#include "segmented_string_sort.cuh"
 #include "sort.hpp"
 #include "sort_radix.hpp"
+#include "string_sort_config.hpp"
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/indexalator.cuh>
@@ -260,7 +262,17 @@ struct column_sorted_order_fn {
                     rmm::device_async_resource_ref temp_mr)
   {
     if constexpr (std::is_same_v<T, string_view>) {
-      prefix_sorted_order<uint64_t>(input, indices, ascending, null_precedence, stream, temp_mr);
+      if (configured_string_sort_algorithm() == string_sort_algorithm::PREFIX) {
+        prefix_sorted_order<uint64_t>(input, indices, ascending, null_precedence, stream, temp_mr);
+      } else {
+        segmented_string_sort::sorted_order(input,
+                                            indices,
+                                            ascending,
+                                            null_precedence,
+                                            configured_segmented_string_sort(),
+                                            stream,
+                                            temp_mr);
+      }
     } else {
       auto keys = column_device_view::create(input, stream, temp_mr);
       auto comp = simple_comparator<T>{*keys, input.has_nulls(), ascending, null_precedence};

@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "../../src/sort/string_sort_config.hpp"
+
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
@@ -12,17 +14,23 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <cstdint>
 #include <initializer_list>
+#include <limits>
 #include <numeric>
 #include <string>
 #include <utility>
@@ -368,4 +376,397 @@ TEST_F(StringPrefixSort, NonDefaultStreamAndCurrentMemoryResource)
   EXPECT_GT(output_mr.get_bytes_counter().total, 0);
   EXPECT_GT(temporary_mr.get_bytes_counter().total, 0);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(StringPrefixSort, AlgorithmSelectorParsing)
+{
+  using cudf::detail::parse_string_sort_algorithm;
+  using cudf::detail::string_sort_algorithm;
+
+  EXPECT_EQ(parse_string_sort_algorithm(""), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm("0"), string_sort_algorithm::PREFIX);
+  EXPECT_EQ(parse_string_sort_algorithm("1"), string_sort_algorithm::SEGMENTED);
+  EXPECT_EQ(parse_string_sort_algorithm("2"), string_sort_algorithm::SEGMENTED_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm("3"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm("4"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+  EXPECT_EQ(parse_string_sort_algorithm("invalid"), string_sort_algorithm::SEGMENTED_COMPACT_RLE);
+}
+
+TEST_F(StringPrefixSort, SegmentedConfigParsing)
+{
+  using cudf::detail::parse_segmented_string_sort_config;
+  using cudf::detail::string_sort_algorithm;
+
+  auto const average = parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED, "avg");
+  EXPECT_EQ(average.lexic_precision, 0);
+  EXPECT_FALSE(average.eliminate_exact_duplicates);
+  EXPECT_FALSE(average.rle_compact_finish);
+
+  auto const duplicates =
+    parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED_RLE, "8");
+  EXPECT_EQ(duplicates.lexic_precision, 8);
+  EXPECT_TRUE(duplicates.eliminate_exact_duplicates);
+  EXPECT_FALSE(duplicates.rle_compact_finish);
+
+  auto const compact =
+    parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED_COMPACT_RLE, "255");
+  EXPECT_EQ(compact.lexic_precision, 255);
+  EXPECT_FALSE(compact.eliminate_exact_duplicates);
+  EXPECT_TRUE(compact.rle_compact_finish);
+
+  for (auto const invalid : {"0", "256", "8x", ""}) {
+    EXPECT_EQ(
+      parse_segmented_string_sort_config(string_sort_algorithm::SEGMENTED, invalid).lexic_precision,
+      0);
+  }
+}
+
+TEST_F(StringPrefixSort, KnownPrefixRunsFinalizeAfterDifferentPasses)
+{
+  std::vector<std::string> strings;
+
+  // This run is small enough to finalize after its first six-byte key. Its first unknown byte
+  // determines the order, so skipping beyond the recorded prefix would fail the comparison.
+  for (int suffix = 3; suffix >= 0; --suffix) {
+    strings.push_back(std::string{"Aaaaa"} + static_cast<char>('a' + suffix));
+  }
+
+  // Each remaining family survives until the requested pass, then splits into pairs. The pair
+  // shares every radix byte processed so far and differs immediately afterward. Together these
+  // exercise known-prefix offsets of 12, 18, and 24 bytes.
+  for (int final_pass = 2; final_pass <= 4; ++final_pass) {
+    auto const family = static_cast<char>('A' + final_pass);
+    for (int subgroup = 16; subgroup >= 0; --subgroup) {
+      auto prefix = std::string(static_cast<std::size_t>((final_pass - 1) * 6), family);
+      prefix.append(5, static_cast<char>('k' + final_pass));
+      prefix.push_back(static_cast<char>('a' + subgroup));
+      strings.push_back(prefix + 'y');
+      strings.push_back(prefix + 'x');
+    }
+  }
+
+  auto expected_indices = std::vector<cudf::size_type>(strings.size());
+  std::iota(expected_indices.begin(), expected_indices.end(), cudf::size_type{0});
+  std::stable_sort(expected_indices.begin(), expected_indices.end(), [&](auto lhs, auto rhs) {
+    return bytewise_less(strings[lhs], strings[rhs]);
+  });
+
+  auto const input    = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+  auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    expected_indices.begin(), expected_indices.end());
+  auto const result = cudf::stable_sorted_order(cudf::table_view{{input}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(StringPrefixSort, RadixBoundariesAndZeroPaddedCollisions)
+{
+  std::vector<std::string> strings;
+  for (auto const length : {7, 8, 9, 15, 16, 17, 31, 32, 33}) {
+    for (int suffix = 3; suffix >= 0; --suffix) {
+      auto value   = std::string(static_cast<std::size_t>(length), 'a');
+      value.back() = static_cast<char>('a' + suffix);
+      strings.push_back(std::move(value));
+    }
+  }
+  strings.emplace_back("aaaaaaaa");
+  strings.emplace_back(std::string{"aaaaaaaa\0", 9});
+  strings.emplace_back(std::string{"aaaaaaaa\0x", 10});
+  strings.emplace_back("aaaaaaaa");
+
+  auto expected_indices = std::vector<cudf::size_type>(strings.size());
+  std::iota(expected_indices.begin(), expected_indices.end(), cudf::size_type{0});
+  std::stable_sort(expected_indices.begin(), expected_indices.end(), [&](auto lhs, auto rhs) {
+    return bytewise_less(strings[lhs], strings[rhs]);
+  });
+  auto const input    = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+  auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    expected_indices.begin(), expected_indices.end());
+  auto const ascending = cudf::stable_sorted_order(cudf::table_view{{input}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, ascending->view());
+
+  std::stable_sort(expected_indices.begin(), expected_indices.end(), [&](auto lhs, auto rhs) {
+    return bytewise_less(strings[rhs], strings[lhs]);
+  });
+  auto const expected_descending = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    expected_indices.begin(), expected_indices.end());
+  auto const descending =
+    cudf::stable_sorted_order(cudf::table_view{{input}}, {cudf::order::DESCENDING});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_descending, descending->view());
+}
+
+TEST_F(StringPrefixSort, NullableSlicedLaterPassCollision)
+{
+  constexpr cudf::size_type copies = 513;
+  auto const short_value           = std::string{"qqqqqqqqa"};
+  auto const long_value            = short_value + std::string(7, '\0');
+  std::vector<std::string> strings{"excluded-before"};
+  std::vector<bool> validity{true};
+  for (cudf::size_type row = 0; row < copies; ++row) {
+    // Interspersed nulls make dense radix positions differ from the byte-count sidecar's row IDs.
+    strings.insert(strings.end(), {long_value, short_value, "ignored-null"});
+    validity.insert(validity.end(), {true, true, false});
+  }
+  strings.emplace_back("excluded-after");
+  validity.push_back(true);
+  auto const input =
+    cudf::test::strings_column_wrapper(strings.begin(), strings.end(), validity.begin());
+  auto const slice = cudf::slice(input, {1, 1 + 3 * copies}).front();
+  for (auto direction : {cudf::order::ASCENDING, cudf::order::DESCENDING}) {
+    for (auto nulls : {cudf::null_order::BEFORE, cudf::null_order::AFTER}) {
+      auto const nulls_first =
+        (direction == cudf::order::ASCENDING) == (nulls == cudf::null_order::BEFORE);
+      std::vector<cudf::size_type> expected_rows(slice.size());
+      std::iota(expected_rows.begin(), expected_rows.end(), cudf::size_type{0});
+      std::stable_sort(expected_rows.begin(), expected_rows.end(), [&](auto lhs, auto rhs) {
+        auto const left_valid  = validity[lhs + 1];
+        auto const right_valid = validity[rhs + 1];
+        if (left_valid != right_valid) { return nulls_first ? !left_valid : left_valid; }
+        if (!left_valid) { return false; }
+        return direction == cudf::order::ASCENDING
+                 ? bytewise_less(strings[lhs + 1], strings[rhs + 1])
+                 : bytewise_less(strings[rhs + 1], strings[lhs + 1]);
+      });
+      auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+        expected_rows.begin(), expected_rows.end());
+      auto const stable =
+        cudf::stable_sorted_order(cudf::table_view{{slice}}, {direction}, {nulls});
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, stable->view());
+      auto const unstable = cudf::sorted_order(cudf::table_view{{slice}}, {direction}, {nulls});
+      auto const expected_values = cudf::gather(cudf::table_view{{slice}}, expected);
+      auto const actual_values   = cudf::gather(cudf::table_view{{slice}}, unstable->view());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected_values->view(), actual_values->view());
+    }
+  }
+}
+
+TEST_F(StringPrefixSort, LongExactDuplicateRun)
+{
+  constexpr cudf::size_type num_duplicates = 1025;
+  std::vector<std::string> strings;
+  strings.reserve(num_duplicates + 2);
+  strings.emplace_back("z");
+  for (cudf::size_type i = 0; i < num_duplicates; ++i) {
+    strings.emplace_back(256, 'm');
+  }
+  strings.emplace_back("a");
+  auto const input = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+
+  std::vector<cudf::size_type> ascending_data;
+  ascending_data.reserve(strings.size());
+  ascending_data.push_back(num_duplicates + 1);
+  for (cudf::size_type i = 0; i < num_duplicates; ++i) {
+    ascending_data.push_back(i + 1);
+  }
+  ascending_data.push_back(0);
+  auto const expected_ascending = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    ascending_data.begin(), ascending_data.end());
+  auto const ascending = cudf::stable_sorted_order(cudf::table_view{{input}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_ascending, ascending->view());
+
+  auto descending_data = ascending_data;
+  std::reverse(descending_data.begin(), descending_data.end());
+  // Reverse the value groups while preserving the duplicate run's input order.
+  std::reverse(descending_data.begin() + 1, descending_data.end() - 1);
+  auto const expected_descending = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    descending_data.begin(), descending_data.end());
+  auto const descending =
+    cudf::stable_sorted_order(cudf::table_view{{input}}, {cudf::order::DESCENDING});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_descending, descending->view());
+}
+
+TEST_F(StringPrefixSort, SegmentedFinishThreshold32And33)
+{
+  std::vector<std::string> strings;
+  strings.reserve(65);
+  for (int i = 0; i < 32; ++i) {
+    auto value = std::string{"aaaaaaaa"};
+    value.push_back(static_cast<char>(31 - i));
+    strings.push_back(std::move(value));
+  }
+  for (int i = 0; i < 33; ++i) {
+    auto value = std::string{"bbbbbbbb"};
+    value.push_back(static_cast<char>(32 - i));
+    strings.push_back(std::move(value));
+  }
+  auto const input = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+
+  std::vector<cudf::size_type> expected_data;
+  expected_data.reserve(strings.size());
+  for (cudf::size_type i = 32; i > 0; --i) {
+    expected_data.push_back(i - 1);
+  }
+  for (cudf::size_type i = 65; i > 32; --i) {
+    expected_data.push_back(i - 1);
+  }
+  auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    expected_data.begin(), expected_data.end());
+  auto const result = cudf::stable_sorted_order(cudf::table_view{{input}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(StringPrefixSort, SegmentedRadixRunCutoffBoundaries)
+{
+  std::vector<std::string> strings;
+  for (auto const run_size : {511, 512, 513}) {
+    auto const run_prefix = std::string(8, static_cast<char>('a' + run_size - 511));
+    for (auto suffix = run_size; suffix > 0; --suffix) {
+      auto value = run_prefix;
+      value.push_back(static_cast<char>((suffix >> 8) & 0xff));
+      value.push_back(static_cast<char>(suffix & 0xff));
+      strings.push_back(std::move(value));
+    }
+  }
+
+  auto expected_indices = std::vector<cudf::size_type>(strings.size());
+  std::iota(expected_indices.begin(), expected_indices.end(), cudf::size_type{0});
+  std::stable_sort(expected_indices.begin(), expected_indices.end(), [&](auto lhs, auto rhs) {
+    return bytewise_less(strings[lhs], strings[rhs]);
+  });
+  auto const input    = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+  auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    expected_indices.begin(), expected_indices.end());
+  auto const result = cudf::stable_sorted_order(cudf::table_view{{input}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(StringPrefixSort, MultipleLargeEqualPrefixSegments)
+{
+  std::vector<std::string> strings;
+  strings.reserve(70);
+  for (int i = 0; i < 35; ++i) {
+    auto a = std::string{"a-common-prefix-that-exceeds-24-bytes-"};
+    a.push_back(static_cast<char>(34 - i));
+    strings.push_back(std::move(a));
+    auto b = std::string{"b-common-prefix-that-exceeds-24-bytes-"};
+    b.push_back(static_cast<char>(34 - i));
+    strings.push_back(std::move(b));
+  }
+  auto const input = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+
+  std::vector<cudf::size_type> expected_data;
+  expected_data.reserve(strings.size());
+  for (cudf::size_type i = 35; i > 0; --i) {
+    expected_data.push_back(2 * (i - 1));
+  }
+  for (cudf::size_type i = 35; i > 0; --i) {
+    expected_data.push_back(2 * (i - 1) + 1);
+  }
+  auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    expected_data.begin(), expected_data.end());
+  auto const result = cudf::sorted_order(cudf::table_view{{input}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(StringPrefixSort, StableParallelMergeAcrossBlockBoundaries)
+{
+  constexpr cudf::size_type num_rows = 777;
+  std::vector<std::string> strings;
+  strings.reserve(num_rows);
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    auto value        = std::string(30, 'q');
+    auto const suffix = (num_rows - 1 - i) / 2;
+    value.push_back(static_cast<char>((suffix >> 8) & 0xff));
+    value.push_back(static_cast<char>(suffix & 0xff));
+    strings.push_back(std::move(value));
+  }
+  auto const input = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+
+  std::vector<cudf::size_type> expected_data;
+  expected_data.reserve(num_rows);
+  for (cudf::size_type suffix = 0; suffix < 388; ++suffix) {
+    expected_data.push_back(775 - 2 * suffix);
+    expected_data.push_back(776 - 2 * suffix);
+  }
+  expected_data.push_back(0);
+  auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+    expected_data.begin(), expected_data.end());
+  auto const result = cudf::stable_sorted_order(cudf::table_view{{input}});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result->view());
+}
+
+TEST_F(StringPrefixSort, ExactRadixTerminationAndChunkBoundaries)
+{
+  std::vector<std::string> strings;
+  for (auto const length : {7, 8, 9, 15, 16, 17, 31, 32, 33, 63, 64, 65}) {
+    auto const value = std::string(length, static_cast<char>('a' + length % 20));
+    for (int row = 0; row < 513; ++row) {
+      strings.push_back(value);
+    }
+    strings.push_back(value + std::string(8, '\0'));
+    strings.push_back(value + "z");
+  }
+  std::reverse(strings.begin(), strings.end());
+  auto const input = cudf::test::strings_column_wrapper(strings.begin(), strings.end());
+  for (auto const direction : {cudf::order::ASCENDING, cudf::order::DESCENDING}) {
+    std::vector<cudf::size_type> expected_rows(strings.size());
+    std::iota(expected_rows.begin(), expected_rows.end(), cudf::size_type{0});
+    std::stable_sort(expected_rows.begin(), expected_rows.end(), [&](auto lhs, auto rhs) {
+      return direction == cudf::order::ASCENDING ? bytewise_less(strings[lhs], strings[rhs])
+                                                 : bytewise_less(strings[rhs], strings[lhs]);
+    });
+    auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+      expected_rows.begin(), expected_rows.end());
+    auto const stable = cudf::stable_sorted_order(cudf::table_view{{input}}, {direction});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, stable->view());
+    auto const unstable        = cudf::sorted_order(cudf::table_view{{input}}, {direction});
+    auto const gathered        = cudf::gather(cudf::table_view{{input}}, unstable->view());
+    auto const stable_gathered = cudf::gather(cudf::table_view{{input}}, stable->view());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(stable_gathered->view(), gathered->view());
+  }
+}
+
+TEST_F(StringPrefixSort, SliceOffsetsBeyondInt32)
+{
+  auto const first_length = static_cast<std::int64_t>(std::numeric_limits<cudf::size_type>::max());
+  auto const slice_begin  = first_length + 18;
+  constexpr cudf::size_type rows = 513;
+  constexpr std::int64_t width   = 10;
+  auto values                    = std::string(1, '\0');
+  std::vector<std::int64_t> host_offsets{0, first_length, slice_begin};
+  for (cudf::size_type row = 0; row < rows; ++row) {
+    auto const suffix = rows - row - 1;
+    values += "abcdefgh";
+    values += static_cast<char>(suffix >> 8);
+    values += static_cast<char>(suffix & 0xff);
+    host_offsets.push_back(slice_begin + (row + 1) * width);
+  }
+  auto const chars_size = static_cast<std::size_t>(slice_begin) + values.size() - 1;
+  std::size_t free_bytes{}, total_bytes{};
+  CUDF_CUDA_TRY(cudaMemGetInfo(&free_bytes, &total_bytes));
+  if (free_bytes < chars_size + (std::size_t{512} << 20)) {
+    GTEST_SKIP() << "Requires enough device memory to exercise offsets beyond INT32_MAX";
+  }
+
+  // The two excluded rows make the slice's actual byte addresses exceed INT32_MAX.
+  // An INT64 offsets column containing only small numbers cannot expose narrowing mistakes.
+  // More than 512 equal eight-byte prefixes also force subsequent radix extraction when allowed.
+  auto offsets =
+    cudf::test::fixed_width_column_wrapper<std::int64_t>(host_offsets.begin(), host_offsets.end());
+  auto const stream = cudf::get_default_stream();
+  auto chars        = cuda::device_buffer<char>(
+    stream, cudf::get_current_device_resource_ref(), chars_size, cuda::no_init);
+  // Include the alignment byte before the slice so the aligned extractor never reads
+  // uninitialized padding, even though it must not use that byte in a prefix key.
+  CUDF_CUDA_TRY(cudf::detail::memcpy_async(
+    chars.data() + slice_begin - 1, values.data(), values.size(), stream));
+  auto const input =
+    cudf::make_strings_column(rows + 2,
+                              offsets.release(),
+                              std::move(chars),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream));
+  auto const slice = cudf::slice(input->view(), {2, rows + 2})[0];
+  for (auto const direction : {cudf::order::ASCENDING, cudf::order::DESCENDING}) {
+    std::vector<cudf::size_type> expected_rows(rows);
+    std::iota(expected_rows.begin(), expected_rows.end(), 0);
+    if (direction == cudf::order::ASCENDING) {
+      std::reverse(expected_rows.begin(), expected_rows.end());
+    }
+    auto const expected = cudf::test::fixed_width_column_wrapper<cudf::size_type>(
+      expected_rows.begin(), expected_rows.end());
+    auto const stable = cudf::stable_sorted_order(cudf::table_view{{slice}}, {direction});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, stable->view());
+    auto const unstable = cudf::sorted_order(cudf::table_view{{slice}}, {direction});
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, unstable->view());
+  }
 }

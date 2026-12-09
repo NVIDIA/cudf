@@ -6,7 +6,9 @@
 #include "parquet_common.hpp"
 
 #include <cudf_test/base_fixture.hpp>
+#include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/copying.hpp>
@@ -373,6 +375,42 @@ void test_read_parquet_and_apply_mask(
 
 // Base test fixture for API tests
 struct ParquetDeletionVectorsTest : public cudf::test::BaseFixture {};
+
+TEST_F(ParquetDeletionVectorsTest, ReadUsesMemoryResources)
+{
+  auto const stream = cudf::test::get_default_stream();
+  cudf::test::fixed_width_column_wrapper<int32_t> values{42, 43, 44};
+  auto const buffer  = write_parquet(cudf::table_view{{values}}, 3);
+  auto const options = cudf::io::parquet_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                         .build();
+
+  auto* bitmap = roaring::api::roaring64_bitmap_create();
+  roaring::api::roaring64_bitmap_add(bitmap, 1);
+  std::vector<cuda::std::byte> serialized(
+    roaring::api::roaring64_bitmap_portable_size_in_bytes(bitmap));
+  roaring::api::roaring64_bitmap_portable_serialize(bitmap,
+                                                    reinterpret_cast<char*>(serialized.data()));
+  roaring::api::roaring64_bitmap_free(bitmap);
+  auto const deletion_vector_info = cudf::io::parquet::experimental::deletion_vector_info{
+    .serialized_roaring_bitmaps = {serialized}, .deletion_vector_row_counts = {3}};
+
+  cudf::test::fixed_width_column_wrapper<uint64_t> expected_indices{0, 2};
+  cudf::test::fixed_width_column_wrapper<int32_t> expected_values{42, 44};
+  auto const expected = cudf::table_view{{expected_indices, expected_values}};
+  cudf::test::memory_resource_test_harness harness;
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](auto mr) {
+      return cudf::io::parquet::experimental::read_parquet(
+        options, deletion_vector_info, stream, mr);
+    },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) { CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view()); },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+}
 
 TEST_F(ParquetDeletionVectorsTest, NoRowIndexColumn)
 {

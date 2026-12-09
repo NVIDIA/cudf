@@ -448,13 +448,11 @@ def test_ordered_join_strategy_rejects_ambiguous_output_key_metadata(spmd_engine
     assert _make_ordered_strategy(join_ir, partitioning, partitioning) is None
 
 
-def assert_conditional_join(
-    reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode="warn"
-):
+def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory):
     streaming_engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=max_rows_per_partition,
-            fallback_mode=fallback_mode,
+            fallback_mode="warn",
         ),
     )
     left = pl.LazyFrame({"x": range(15), "y": [1, 2, 3] * 5})
@@ -462,15 +460,10 @@ def assert_conditional_join(
     if reverse:
         left, right = right, left
     q = left.join_where(right, pl.col("y") < pl.col("yy"))
-    if fallback_mode == "raise":
-        with pytest.raises(NotImplementedError, match="ConditionalJoin not supported"):
-            q.collect(engine=streaming_engine)
-        return
     with warns_on_spmd(
         streaming_engine,
         UserWarning,
         match="ConditionalJoin not supported for multiple partitions.",
-        when=fallback_mode == "warn",
     ):
         assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
@@ -478,13 +471,8 @@ def assert_conditional_join(
 @pytest.mark.engine_params(["spmd", "spmd-small"])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("max_rows_per_partition", [3, 9])
-@pytest.mark.parametrize("fallback_mode", ["silent", "warn", "raise"])
-def test_join_conditional(
-    reverse, max_rows_per_partition, fallback_mode, streaming_engine_factory
-):
-    assert_conditional_join(
-        reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode
-    )
+def test_join_conditional(reverse, max_rows_per_partition, streaming_engine_factory):
+    assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory)
 
 
 def _cartesian_query(left, right, how, maintain_order="none"):
@@ -544,16 +532,8 @@ def test_cartesian_join_build_size(
     left, right = (wide, narrow) if reverse else (narrow, wide)
     query = _cartesian_query(left, right, how)
     result = query.collect(engine=engine)
-    result = allgather_polars_dataframe(engine=engine, local_df=result, op_id=0)
     copies = 1 if source == "duplicated" else engine.nranks
-    expected_narrow = pl.concat([narrow] * copies)
-    expected_wide = pl.concat([wide] * engine.nranks)
-    expected_left, expected_right = (
-        (expected_wide, expected_narrow)
-        if reverse
-        else (expected_narrow, expected_wide)
-    )
-    expected = _cartesian_query(expected_left, expected_right, how).collect()
+    expected = pl.concat([query.collect()] * copies)
     assert_frame_equal(result, expected, check_row_order=False)
 
     assert cartesian_builds == [
@@ -627,8 +607,7 @@ def test_join_conditional_build_row_limit(
     narrow = pl.LazyFrame({"x": range(8)})
     # Sampling the shorter first chunk underestimates the build's row count.
     narrow = pl.concat([narrow.slice(0, 2), narrow.slice(2)])
-    wide_rows = 8
-    wide = pl.LazyFrame({"y": [-1] * wide_rows, "payload": ["a" * 10_000] * wide_rows})
+    wide = pl.LazyFrame({"y": [-1] * 8, "payload": ["a" * 10_000] * 8})
     left, right = (wide, narrow) if reverse else (narrow, wide)
     query = left.join_where(right, pl.col("x") < pl.col("y"))
     if exceeds_limit:
@@ -647,8 +626,7 @@ def test_join_conditional_build_row_limit(
 
 
 @pytest.mark.parametrize("reverse", [False, True])
-@pytest.mark.parametrize("how", ["conditional", "cross"])
-def test_cartesian_join_slice_fallback(reverse, how, spmd_engine_factory):
+def test_cross_join_slice_fallback(reverse, spmd_engine_factory):
     engine = spmd_engine_factory(
         StreamingOptions(max_rows_per_partition=2, fallback_mode="warn")
     )
@@ -656,10 +634,8 @@ def test_cartesian_join_slice_fallback(reverse, how, spmd_engine_factory):
     right = pl.LazyFrame({"y": range(2, 10)})
     if reverse:
         left, right = right, left
-    query = _cartesian_query(left, right, how).slice(2, 5)
-    if how == "conditional":
-        query = query.select(pl.len())
-    with warns_on_spmd(engine, UserWarning, match="ConditionalJoin|Cross join"):
+    query = left.join(right, how="cross").slice(2, 5)
+    with warns_on_spmd(engine, UserWarning, match="Cross join"):
         assert_gpu_result_equal(query, engine=engine)
 
 

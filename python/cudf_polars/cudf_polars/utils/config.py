@@ -1117,8 +1117,8 @@ class StreamingExecutor:
         device size in the cluster. If pynvml cannot query the the device size(s),
         the default ``target_partition_size`` will be 1.5GB.
     broadcast_limit
-        Byte threshold for selecting broadcast strategies. Cartesian joins may
-        exceed this threshold to assemble a complete build input.
+        Byte threshold for choosing broadcast when alternative execution
+        strategies are available.
         By default, cudf-polars uses the minimum of 16GB or 15% of the minimum
         device size in the cluster. If pynvml cannot query the the device size(s),
         the default ``broadcast_limit`` will be 16GB.

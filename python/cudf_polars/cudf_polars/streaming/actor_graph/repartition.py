@@ -24,6 +24,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     empty_table_chunk,
     recv_metadata,
     send_metadata,
+    shutdown_channels_on_error,
 )
 from cudf_polars.streaming.repartition import Repartition
 
@@ -93,7 +94,11 @@ async def concatenate_actor(
 
         chunks: list[TableChunk]
         if need_global_repartition:
-            async with AllGatherManager(context, comm, collective_id) as allgather:
+            # Close channels on errors before waiting for the collective.
+            async with (
+                AllGatherManager(context, comm, collective_id) as allgather,
+                shutdown_channels_on_error(context, ch_in, ch_out),
+            ):
                 with allgather.inserting() as inserter:
                     sequence_number = 0
                     while (msg := await ch_in.recv(context)) is not None:

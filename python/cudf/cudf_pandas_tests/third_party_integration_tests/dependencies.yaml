@@ -288,9 +288,8 @@ dependencies:
       - output_types: conda
         packages:
           - numpy
-          - pytorch>=2.4.0
           # Ensure we get a CUDA build.
-          - pytorch-gpu
+          - pytorch-gpu>=2.4.0
     specific:
       - output_types: conda
         matrices:

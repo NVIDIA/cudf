@@ -38,6 +38,7 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
@@ -1565,6 +1566,22 @@ register_proxy_func(pd.read_pickle)(
 )
 
 register_proxy_func(pd.to_pickle)(_FunctionProxy(_Unusable(), pd.to_pickle))
+
+
+def _read_json_fast(*args, **kwargs):
+    if PANDAS_GE_31 and kwargs.get("engine") == "pyarrow":
+        # pandas validates options specifically for the requested Arrow
+        # engine. Use that engine before cuDF can ignore those options.
+        raise NotImplementedError(
+            "Use the requested pandas PyArrow JSON engine"
+        )
+    return cudf.read_json(*args, **kwargs)
+
+
+register_proxy_func(pd.read_json)(
+    _FunctionProxy(_read_json_fast, pd.read_json)
+)
+
 register_proxy_func(pd.api.types.is_list_like)(  # noqa: TID251
     _FunctionProxy(_Unusable(), pd.api.types.is_list_like)  # noqa: TID251
 )

@@ -23,6 +23,7 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cub/device/device_merge_sort.cuh>
+#include <cub/device/device_radix_sort.cuh>
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
@@ -31,6 +32,7 @@
 #include <cuda/std/optional>
 #include <cuda/std/type_traits>
 #include <cuda/stream>
+#include <thrust/copy.h>
 #include <thrust/gather.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
@@ -57,7 +59,7 @@ struct string_prefix_extractor {
   __device__ PrefixKey operator()(size_type row) const
   {
     if constexpr (has_nulls) {
-      if (d_column.is_null(row)) { return 0; }
+      if (d_column.is_null(row)) { return null_prefix; }
     }
 
     auto const string = d_column.element<string_view>(row);
@@ -72,6 +74,20 @@ struct string_prefix_extractor {
   }
 
   column_device_view const d_column;
+  PrefixKey null_prefix;
+};
+
+/// True for positions whose sorted prefix equals a neighbour's.
+template <typename PrefixKey>
+struct has_tied_prefix {
+  __device__ bool operator()(size_type position) const
+  {
+    return (position > 0 and sorted_prefixes[position - 1] == sorted_prefixes[position]) or
+           (position + 1 < size and sorted_prefixes[position] == sorted_prefixes[position + 1]);
+  }
+
+  PrefixKey const* sorted_prefixes;
+  size_type size;
 };
 
 /**
@@ -196,17 +212,60 @@ struct column_sorted_order_fn {
                                 cuda::stream_ref stream,
                                 rmm::device_async_resource_ref temp_mr)
   {
-    auto prefixes = cuda::device_buffer<PrefixKey>(stream, temp_mr, input.size(), cuda::no_init);
-    auto rows     = cuda::counting_iterator<cudf::size_type>{0};
-    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
-                      rows,
-                      rows + input.size(),
-                      prefixes.begin(),
-                      string_prefix_extractor<PrefixKey, has_nulls>{keys});
+    auto const size = input.size();
+    auto const exec = rmm::exec_policy_nosync(stream, temp_mr);
+    auto const env  = cuda::std::execution::env{
+      cuda::std::execution::prop{cuda::get_stream_t{}, stream},
+      cuda::std::execution::prop{cuda::mr::get_memory_resource_t{}, temp_mr}};
+    auto const rows = cuda::counting_iterator<cudf::size_type>{0};
 
+    // The radix sort places nulls by giving them the smallest or largest prefix.
+    auto const null_prefix =
+      null_precedence == null_order::BEFORE ? PrefixKey{0} : std::numeric_limits<PrefixKey>::max();
+    auto prefixes        = cuda::device_buffer<PrefixKey>(stream, temp_mr, size, cuda::no_init);
+    auto sorted_prefixes = cuda::device_buffer<PrefixKey>(stream, temp_mr, size, cuda::no_init);
+    thrust::transform(exec,
+                      rows,
+                      rows + size,
+                      prefixes.begin(),
+                      string_prefix_extractor<PrefixKey, has_nulls>{keys, null_prefix});
+    auto* sorted_rows = indices.begin<size_type>();
+    {
+      auto unsorted_rows = cuda::device_buffer<size_type>(stream, temp_mr, size, cuda::no_init);
+      thrust::sequence(exec, unsorted_rows.begin(), unsorted_rows.end(), size_type{0});
+      auto const bits = std::numeric_limits<PrefixKey>::digits;
+      CUDF_CUDA_TRY(ascending ? cub::DeviceRadixSort::SortPairs(prefixes.data(),
+                                                                sorted_prefixes.data(),
+                                                                unsorted_rows.data(),
+                                                                sorted_rows,
+                                                                size,
+                                                                0,
+                                                                bits,
+                                                                env)
+                              : cub::DeviceRadixSort::SortPairsDescending(prefixes.data(),
+                                                                          sorted_prefixes.data(),
+                                                                          unsorted_rows.data(),
+                                                                          sorted_rows,
+                                                                          size,
+                                                                          0,
+                                                                          bits,
+                                                                          env));
+    }
+
+    // Rows with tied prefixes already sit in the right range of positions, so sorting them by
+    // comparison among themselves puts each one in its final position.
+    auto tied = cuda::device_buffer<size_type>(stream, temp_mr, size, cuda::no_init);
+    auto const num_tied =
+      thrust::copy_if(exec,
+                      rows,
+                      rows + size,
+                      tied.begin(),
+                      has_tied_prefix<PrefixKey>{sorted_prefixes.data(), size}) -
+      tied.begin();
     auto comp = string_prefix_comparator<PrefixKey, has_nulls>{
       keys, prefixes.data(), ascending, null_precedence};
-    merge_sort(indices, comp, stream, temp_mr);
+    CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeys(
+      cuda::make_permutation_iterator(sorted_rows, tied.begin()), num_tied, comp, env));
   }
 
   template <typename PrefixKey>

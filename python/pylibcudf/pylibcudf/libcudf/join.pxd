@@ -89,7 +89,7 @@ cdef extern from "cudf/join/hash_join.hpp" namespace "cudf" nogil:
             const table_view& right,
             null_equality compare_nulls,
             cudaStream_t stream,
-            device_async_resource_ref mr,
+            memory_resources mr,
         ) except +libcudf_exception_handler
         hash_join(
             const table_view& right,
@@ -97,7 +97,7 @@ cdef extern from "cudf/join/hash_join.hpp" namespace "cudf" nogil:
             null_equality compare_nulls,
             double load_factor,
             cudaStream_t stream,
-            device_async_resource_ref mr,
+            memory_resources mr,
         ) except +libcudf_exception_handler
         gather_map_pair_type inner_join(
             const table_view&,
@@ -261,13 +261,13 @@ cdef extern from "cudf/join/filtered_join.hpp" namespace "cudf" nogil:
             null_equality compare_nulls,
             double load_factor,
             cudaStream_t stream,
-            device_async_resource_ref mr,
+            memory_resources mr,
         ) except +libcudf_exception_handler
         filtered_join(
             const table_view right,
             null_equality compare_nulls,
             cudaStream_t stream,
-            device_async_resource_ref mr,
+            memory_resources mr,
         ) except +libcudf_exception_handler
         gather_map_type semi_join(
             const table_view left,

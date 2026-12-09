@@ -390,7 +390,7 @@ cpdef Column left_semi_join(
                 c_right_keys,
                 nulls_equal,
                 _cs,
-                mr.get_mr(),
+                _get_memory_resources(mr),
             )
         )
         c_result = join_obj.get()[0].semi_join(
@@ -442,7 +442,7 @@ cpdef Column left_anti_join(
                 c_right_keys,
                 nulls_equal,
                 _cs,
-                mr.get_mr(),
+                _get_memory_resources(mr),
             )
         )
         c_result = join_obj.get()[0].anti_join(
@@ -1091,7 +1091,7 @@ cdef class FilteredJoin:
                     compare_nulls,
                     load_factor,
                     _cs,
-                    self.mr.get_mr(),
+                    _get_memory_resources(self.mr),
                 )
             )
 
@@ -1237,7 +1237,7 @@ cdef class HashJoin:
                     compare_nulls,
                     load_factor,
                     _cs,
-                    self.mr.get_mr()
+                    _get_memory_resources(self.mr),
                 )
             )
 

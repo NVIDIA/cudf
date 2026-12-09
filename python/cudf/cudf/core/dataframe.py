@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -4542,6 +4543,31 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             * Not supporting: ``axis``, ``*args``, ``**kwargs``
 
         """
+        if (
+            PANDAS_GE_31
+            and isinstance(aggs, Iterable)
+            and not isinstance(aggs, (str, bytes))
+            and hasattr(aggs, "__len__")
+            and len(aggs) == 0
+        ):
+            reduction_axis = (
+                0 if axis is None else self._get_axis_from_axis_arg(axis)
+            )
+            if isinstance(aggs, dict):
+                if reduction_axis == 1:
+                    return DataFrame(
+                        index=self.index[:0], columns=pd.Index([])
+                    )
+                return DataFrame(
+                    index=pd.Index([]), columns=self._data.to_pandas_index[:0]
+                )
+            if reduction_axis == 1:
+                return DataFrame(index=self.index, columns=pd.Index([]))
+            return DataFrame(
+                index=pd.Index([]),
+                columns=self._data.to_pandas_index,
+                dtype=np.dtype("object"),
+            )
         dtypes = [dtype for _, dtype in self._dtypes]
         common_dtype = find_common_type(dtypes)
         if common_dtype.kind != "b" and any(

@@ -1235,14 +1235,30 @@ def _replace(
             op(_AST.GREATER, value, lit(high)),
         )
 
-    def check(
-        columns: list[plc.Column], invalid: plc.expressions.Expression, kind: str
-    ) -> None:
-        mask = plc.transform.compute_column(plc.Table(columns), invalid, stream=stream)
+    def invalid(
+        columns: list[plc.Column], expression: plc.expressions.Expression
+    ) -> plc.Column:
+        return plc.transform.compute_column(
+            plc.Table(columns), expression, stream=stream
+        )
+
+    def check(masks: list[plc.Column | None], unreplaced: plc.Column | None) -> None:
+        columns = [m for m in masks if m is not None]
+        if not columns:
+            return
+        refs = [plc.expressions.ColumnReference(i) for i in range(len(columns))]
+        expression = refs[0] if len(refs) == 1 else op(_AST.LOGICAL_OR, *refs)
+        if unreplaced is not None and len(columns) == 1:
+            x = plc.expressions.ColumnReference(1)
+            expression = op(_AST.LOGICAL_OR, expression, op(_AST.NOT_EQUAL, x, x))
+            columns.append(unreplaced)
         if plc.reduce.reduce(
-            mask, plc.aggregation.any(), plc.DataType(plc.TypeId.BOOL8), stream=stream
+            invalid(columns, expression),
+            plc.aggregation.any(),
+            plc.DataType(plc.TypeId.BOOL8),
+            stream=stream,
         ).to_py(stream=stream):
-            raise ComputeError(f"Invalid {kind} components supplied")
+            raise ComputeError("Invalid date or time components supplied")
 
     local = Column(_local_wall_clock(column.obj, tz_desc, stream), dtype=column.dtype)
     ticks = local.astype(_INT64_DTYPE, stream=stream).obj
@@ -1254,6 +1270,8 @@ def _replace(
         tick = _TIMESTAMP_TICK_NANOSECONDS[column.obj.type().id()]
         ticks_per_day = _NANOSECONDS_PER_DAY // tick
         days = evaluate([ticks], op(_AST.FLOOR_DIV, a, lit(ticks_per_day)))
+    invalid_date: plc.Column | None = None
+    invalid_time: plc.Column | None = None
 
     if any(component is not None for component in (year, month, day)):
 
@@ -1282,18 +1300,27 @@ def _replace(
             op(_AST.ADD, op(_AST.PYMOD, b, lit(12)), lit(1)),
             stream,
         )
-        check(
+        # chrono's NaiveDate supports the years -262144 to 262143.
+        invalid_date = invalid(
             columns,
             op(
                 _AST.LOGICAL_OR,
-                op(_AST.LOGICAL_OR, outside(b, 1, 12), op(_AST.LESS, c, lit(1))),
-                op(_AST.GREATER, c, op(_AST.SUB, next_month_start, month_start)),
+                op(
+                    _AST.LOGICAL_OR,
+                    outside(a, -262_144, 262_143),
+                    outside(b, 1, 12),
+                ),
+                op(
+                    _AST.LOGICAL_OR,
+                    op(_AST.LESS, c, lit(1)),
+                    op(_AST.GREATER, c, op(_AST.SUB, next_month_start, month_start)),
+                ),
             ),
-            "date",
         )
         days = evaluate(columns, op(_AST.SUB, op(_AST.ADD, month_start, c), lit(1)))
 
     if is_date:
+        check([invalid_date], None)
         result = Column(days, dtype=_INT64_DTYPE).astype(column.dtype, stream=stream)
     else:
         time_of_day = evaluate([ticks], op(_AST.PYMOD, a, lit(ticks_per_day)))
@@ -1318,7 +1345,18 @@ def _replace(
                 resolve(
                     None
                     if microsecond is None
-                    else evaluate([microsecond], op(_AST.MUL, a, lit(1_000))),
+                    else evaluate(
+                        # Clamp first so that the product cannot wrap into range.
+                        [
+                            plc.replace.clamp(
+                                microsecond,
+                                plc.Scalar.from_py(-1, _INT64, stream=stream),
+                                plc.Scalar.from_py(2_000_000, _INT64, stream=stream),
+                                stream=stream,
+                            )
+                        ],
+                        op(_AST.MUL, a, lit(1_000)),
+                    ),
                     lambda: evaluate(
                         [time_of_day],
                         op(
@@ -1331,7 +1369,7 @@ def _replace(
             ]
             # chrono allows up to two seconds of nanoseconds when the second
             # is 59, to represent a leap second.
-            check(
+            invalid_time = invalid(
                 columns,
                 op(
                     _AST.LOGICAL_OR,
@@ -1350,7 +1388,6 @@ def _replace(
                         ),
                     ),
                 ),
-                "time",
             )
             seconds_of_day = op(
                 _AST.ADD,
@@ -1365,6 +1402,13 @@ def _replace(
                     op(_AST.FLOOR_DIV, d, lit(tick)),
                 ),
             )
+        # Like polars, validate only rows where all seven resolved fields are
+        # non-null. An unreplaced part is null exactly where ``column`` is, so
+        # it adds ``x != x``: null on those rows and false elsewhere.
+        check(
+            [invalid_date, invalid_time],
+            days if invalid_date is None else time_of_day,
+        )
         result = Column(
             evaluate(
                 [days, time_of_day],

@@ -1411,10 +1411,12 @@ def test_datetime_replace_ambiguous(engine: pl.GPUEngine, ambiguous):
     [
         (pl.Date(), {"month": 2, "day": 30}),
         (pl.Date(), {"month": 13}),
+        (pl.Date(), {"year": 300_000}),
         (pl.Datetime("us"), {"year": 2023, "month": 2, "day": 29}),
         (pl.Datetime("us"), {"hour": 24}),
         (pl.Datetime("us"), {"minute": -1}),
         (pl.Datetime("us"), {"microsecond": 1_000_000}),
+        (pl.Datetime("us"), {"microsecond": 2**61}),
         (pl.Datetime("us", time_zone="Europe/London"), {"day": 25}),
         (pl.Datetime("us", time_zone="Europe/London"), {"month": 3, "day": 29}),
     ],
@@ -1432,6 +1434,21 @@ def test_datetime_replace_raises(engine: pl.GPUEngine, dtype: pl.DataType, kwarg
     else:
         with pytest.raises(pl.exceptions.ComputeError):
             q.collect(engine=engine)
+
+
+def test_datetime_replace_null_input_skips_validation(engine: pl.GPUEngine):
+    ldf = pl.LazyFrame(
+        {
+            "a": pl.Series(
+                [None, datetime.datetime(2024, 1, 1)], dtype=pl.Datetime("us")
+            ),
+            "hour": [24, 1],
+        }
+    )
+    q = ldf.select(
+        pl.col("a").dt.replace(hour=pl.col("hour"), minute=0, second=0, microsecond=0)
+    )
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize(

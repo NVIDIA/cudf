@@ -128,9 +128,10 @@ void expect_wire_layout(fused_for_packed_columns const& payload, cuda::stream_re
     } else if (segment.layout == fused_for_layout::linear) {
       reserved = mark(0, sizeof(std::uint64_t) * CHAR_BIT);
     } else {
-      auto const bits_per_value =
-        segment.wire_width * (segment.layout == fused_for_layout::bitpacked ? 1 : CHAR_BIT);
-      reserved = mark(0, std::size_t{segment.element_count} * bits_per_value);
+      auto const bits_per_value = segment.layout == fused_for_layout::bitpacked
+                                    ? std::size_t{segment.bit_width}
+                                    : std::size_t{segment.logical_width} * CHAR_BIT;
+      reserved                  = mark(0, std::size_t{segment.element_count} * bits_per_value);
     }
     next += cudf::detail::round_up_safe(reserved, wire_alignment);
   }
@@ -440,7 +441,7 @@ TEST_F(FusedForTest, NarrowsEachTileToItsRange)
     for (auto const& segment : descriptors_of(packed, stream())) {
       EXPECT_EQ(segment.logical_width, value_bytes);
       EXPECT_EQ(segment.layout, raw ? fused_for_layout::raw : fused_for_layout::bitpacked);
-      EXPECT_EQ(segment.wire_width, raw ? value_bytes : bits);
+      EXPECT_EQ(segment.bit_width, raw ? 0 : bits);
     }
     expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
   }

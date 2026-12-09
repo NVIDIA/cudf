@@ -753,7 +753,7 @@ __device__ void encode_tile(std::uint8_t* wire_buffer,
       reference,
       static_cast<std::uint32_t>(count),
       static_cast<std::uint8_t>(sizeof(T)),
-      bitpacked ? bits : static_cast<std::uint8_t>(sizeof(T)),
+      bitpacked ? bits : std::uint8_t{0},
       bitpacked ? detail::fused_for_layout::bitpacked : detail::fused_for_layout::raw};
   }
 
@@ -819,13 +819,12 @@ __device__ void copy_raw_tile(std::uint8_t* wire_buffer,
   auto const wire_offset =
     place_segment(placement, destination->dst_buf_index, segment_index == 0, bytes);
   if (threadIdx.x == 0) {
-    constexpr auto raw_width = static_cast<std::uint8_t>(sizeof(std::uint8_t));
-    segments[segment_index]  = detail::fused_for_segment{wire_offset,
+    segments[segment_index] = detail::fused_for_segment{wire_offset,
                                                         destination->dst_offset,
                                                         0,
                                                         static_cast<std::uint32_t>(bytes),
-                                                        raw_width,
-                                                        raw_width,
+                                                        sizeof(std::uint8_t),
+                                                        0,
                                                         detail::fused_for_layout::raw};
   }
   __syncthreads();
@@ -1157,7 +1156,7 @@ __device__ void decode_values(std::uint8_t const* wire,
     }
     return;
   }
-  auto const bits = static_cast<std::size_t>(segment.wire_width);
+  auto const bits = static_cast<std::size_t>(segment.bit_width);
   for (std::size_t i = threadIdx.x; i < segment.element_count; i += blockDim.x) {
     auto const offset =
       bits == constant_bit_width

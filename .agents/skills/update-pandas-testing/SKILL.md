@@ -151,7 +151,7 @@ Remove each listed entry from the dictionary named first on its line. A test in 
 
 ### Run the tests
 
-1. Run the same `run-pandas-tests.sh` command that `ci/cudf_pandas_scripts/pandas-tests/run.sh` runs, from the fresh working directory, and pipe the output to a file. Omit `--junitxml` and the sharding arguments, so the full suite runs unsharded like the nightly job:
+1. Run the same `run-pandas-tests.sh` command that `ci/cudf_pandas_scripts/pandas-tests/run.sh` runs, from the fresh working directory, and pipe the output to a file. Omit `--junitxml` and the sharding arguments, to run the full suite unsharded:
     ```bash
     bash <cudf repo>/python/cudf/cudf/pandas/scripts/run-pandas-tests.sh \
       --numprocesses 8 \
@@ -177,7 +177,9 @@ Remove each listed entry from the dictionary named first on its line. A test in 
 
 ### Run the tests with sharding
 
-Pull request CI splits the suite across shards (see `NUM_SHARDS` in the `pandas-tests-shards` job in `.github/workflows/pr.yaml`). Sharding changes the order the tests run in, which exposes order-dependent behavior in cudf.pandas. After the unsharded run passes, run each shard by adding `--shard-id <i> --num-shards <NUM_SHARDS>` to the command above for every `i` from `0` to `NUM_SHARDS - 1`. Add tests that fail only in a sharded run to `NODEIDS_TO_SKIP_WHEN_SHARDED`, and repeat until every shard reports no failures.
+After the unsharded suite passes for a pandas version update, follow the [refresh-pandas-shard-timings skill](../refresh-pandas-shard-timings/SKILL.md). Reuse the passing report if the runner produced representative timings. Include the verified snapshot with the pandas upgrade.
+
+For marker-only updates, follow the same skill's **Verify both shard layouts** section using the checked-in snapshot.
 
 Importantly when evaluating failing tests, do **not** attempt to fix cudf.pandas to solve the failures. This is out of scope.
 

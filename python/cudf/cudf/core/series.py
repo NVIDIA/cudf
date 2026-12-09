@@ -555,6 +555,21 @@ class Series(SingleColumnFrame, IndexedFrame):
             data = {}
             if dtype is None and index is not None and len(index) > 0:
                 dtype = np.dtype("float64")
+        checked_dtype = (
+            dtype if dtype is not None else getattr(data, "dtype", None)
+        )
+        if cudf.get_option("mode.pandas_compatible") and isinstance(
+            checked_dtype, (str, np.dtype)
+        ):
+            try:
+                numpy_dtype = np.dtype(checked_dtype)
+            except TypeError:
+                pass
+            else:
+                if not numpy_dtype.isnative:
+                    raise NotImplementedError(
+                        "Non-native byte-order dtypes require pandas storage"
+                    )
         if dtype is not None:
             dtype = cudf.dtype(dtype)
         attrs = None

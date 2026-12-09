@@ -1,0 +1,66 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import numpy as np
+import pandas as xpd
+import pyarrow as pa
+import pytest
+
+from cudf.core._compat import PANDAS_GE_31
+from cudf.pandas import LOADED
+from cudf.pandas.module_accelerator import disable_module_accelerator
+from cudf.testing import assert_eq
+
+if not LOADED:
+    raise ImportError("These tests must be run with cudf.pandas loaded")
+
+pd = xpd._fsproxy_slow
+
+
+@pytest.mark.parametrize("dtype", [">i4", ">i8", ">f8"])
+@pytest.mark.parametrize("box", ["series", "frame", "dict"])
+def test_non_native_byteorder_constructor(dtype, box):
+    def construct(module):
+        values = np.array([0, 256], dtype=dtype)
+        series = module.Series(values, dtype=dtype)
+        if box == "series":
+            return series
+        if box == "dict":
+            return module.DataFrame({"a": series, "b": series.copy()})
+        return module.DataFrame(pd.DataFrame({"a": pd.Series(values)}))
+
+    expected = construct(pd)
+    actual = construct(xpd)
+    assert_eq(actual._fsproxy_slow, expected)
+    with pytest.raises(AttributeError, match="Non-native byte-order"):
+        actual.as_gpu_object()
+    selected = actual if box == "series" else actual["a"]
+    expected_selected = expected if box == "series" else expected["a"]
+    assert selected.dtype == expected_selected.dtype
+    assert selected.tolist() == [0, 256]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 constructor axis isolation"
+)
+def test_shared_constructor_axes_have_independent_names():
+    labels = xpd.Index(["a", "b"])
+    result = xpd.DataFrame([[1, 2], [3, 4]], index=labels, columns=labels)
+    result.index.name = "rows"
+    assert result.columns.name is None
+    assert labels.name is None
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion policy"
+)
+def test_from_arrow_uses_pandas_conversion_policy():
+    table = pa.table({"a": pa.array(["a", "b", None])})
+    with pytest.warns(pd.errors.Pandas4Warning, match="future.infer_string"):
+        with pd.option_context("future.infer_string", False):
+            with disable_module_accelerator():
+                expected = pd.DataFrame.from_arrow(table)
+            actual = xpd.DataFrame.from_arrow(table)
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+    assert actual["a"].dtype == expected["a"].dtype

@@ -22,6 +22,7 @@ from collections.abc import (
     Mapping,
     MutableMapping,
     Sequence,
+    Sized,
 )
 from copy import deepcopy
 from typing import TYPE_CHECKING, Any, Literal, Self, assert_never
@@ -53,6 +54,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -107,6 +109,9 @@ from cudf.core.udf.mlir_backend.row_function import DataFrameApplyKernel
 from cudf.errors import MixedTypeError
 from cudf.options import get_option
 from cudf.utils import docutils, ioutils, queryutils
+from cudf.utils._warnings import (
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     SIZE_TYPE_DTYPE,
@@ -846,6 +851,18 @@ def _listlike_to_column_accessor(
     else:
         if index is None:
             index = cudf.RangeIndex(len(data))
+        if (
+            PANDAS_GE_31
+            and all(isinstance(row, Sized) for row in data)
+            and len({len(row) for row in data}) > 1
+        ):
+            _warn_pandas_31_deprecation(
+                "Constructing a DataFrame from a list of sequences with "
+                "mismatched lengths is deprecated and will raise in a future "
+                "version. The shorter sequences are currently padded with "
+                "NaN; make all sequences the same length before constructing "
+                "instead."
+            )
         data = list(itertools.zip_longest(*data))
         if columns is None:
             if isinstance(first_element, tuple) and hasattr(
@@ -872,6 +889,8 @@ def _array_to_column_accessor(
     data: np.ndarray | cupy.ndarray,
     columns: pd.Index | None,
     nan_as_null: bool,
+    *,
+    dtype: Dtype | None = None,
 ) -> ColumnAccessor:
     """Convert a 1D or 2D numpy or cupy array to a ColumnAccessor for DataFrame.__init__"""
     if data.ndim not in {1, 2}:
@@ -892,7 +911,11 @@ def _array_to_column_accessor(
         columns_labels = pd.RangeIndex(data.shape[1])
     ca = ColumnAccessor(
         {
-            column_label: as_column(data[:, i], nan_as_null=nan_as_null)
+            column_label: as_column(
+                data[:, i],
+                nan_as_null=nan_as_null,
+                dtype=cudf.dtype(dtype) if dtype is not None else None,
+            )
             for column_label, i in zip(
                 columns_labels, range(data.shape[1]), strict=True
             )
@@ -1098,8 +1121,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
     Build DataFrame via list of rows as tuples:
 
     >>> df = cudf.DataFrame([
-    ...     (5, "cats", "jump", np.nan),
-    ...     (2, "dogs", "dig", 7.5),
+    ...     (5, "cats", "jump", np.nan, None),
+    ...     (2, "dogs", "dig", 7.5, None),
     ...     (3, "cows", "moo", -2.1, "occasionally"),
     ... ])
     >>> df
@@ -1151,6 +1174,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if nan_as_null is no_default:
             nan_as_null = not get_option("mode.pandas_compatible")
 
+        if (
+            PANDAS_GE_31
+            and index is columns
+            and isinstance(index, (Index, pd.Index))
+        ):
+            index = index.copy(deep=False)
+            columns = columns.copy(deep=False)
+
         if columns is not None:
             if isinstance(columns, (Index, Series, cupy.ndarray)):
                 columns = ensure_index(columns).to_pandas()
@@ -1180,6 +1211,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
+                if get_option("mode.pandas_compatible") and any(
+                    isinstance(dtype, np.dtype) and not dtype.isnative
+                    for dtype in data.dtypes
+                ):
+                    raise NotImplementedError(
+                        "Non-native byte-order dtypes require pandas storage"
+                    )
                 cols = {
                     # Pass the Series (not ``col_value.array``) so that
                     # ``as_column`` sees the column's explicit dtype. For an
@@ -1309,7 +1347,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             arr_interface = data.__array_interface__
             if len(arr_interface["descr"]) == 1:
                 col_accessor = _array_to_column_accessor(
-                    np.asarray(data, order="F"), columns, nan_as_null
+                    np.asarray(data, order="F"),
+                    columns,
+                    nan_as_null,
+                    dtype=dtype
+                    if not np.dtype(arr_interface["typestr"]).isnative
+                    else None,
                 )
                 if index is None:
                     index = cudf.RangeIndex(arr_interface["shape"][0])
@@ -2771,10 +2814,20 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
 
         orient = orient.lower()
+        if not isinstance(data, dict) and orient != "index":
+            _warn_pandas_31_deprecation(
+                f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                "deprecated. Use the DataFrame constructor instead."
+            )
         if orient == "index":
             if isinstance(
                 next(iter(data.values()), None), (Series, cupy.ndarray)
             ):
+                if not isinstance(data, dict):
+                    _warn_pandas_31_deprecation(
+                        f"Passing a {type(data).__name__} to DataFrame.from_dict is "
+                        "deprecated. Use the DataFrame constructor instead."
+                    )
                 result = cls(data).T
                 result.columns = (
                     columns
@@ -9534,6 +9587,14 @@ def from_pandas(obj, nan_as_null=no_default):
     if isinstance(obj, pd.DataFrame):
         return DataFrame(obj, nan_as_null=nan_as_null)
     elif isinstance(obj, pd.Series):
+        if (
+            get_option("mode.pandas_compatible")
+            and isinstance(obj.dtype, np.dtype)
+            and not obj.dtype.isnative
+        ):
+            raise AttributeError(
+                "Non-native byte-order Series cannot use GPU storage"
+            )
         return Series(obj, nan_as_null=nan_as_null)
     # This carveout for cudf.pandas is undesirable, but fixes crucial issues
     # for core RAPIDS projects like cuML and cuGraph that rely on

@@ -9,6 +9,7 @@ import inspect
 import os
 import pickle
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -38,6 +39,7 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
@@ -300,12 +302,23 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+def _slow_to_fast_dataframe(slow):
+    if any(
+        isinstance(dtype, np.dtype) and not dtype.isnative
+        for dtype in slow.dtypes
+    ):
+        raise AttributeError(
+            "Non-native byte-order DataFrames cannot use GPU storage"
+        )
+    return cudf.from_pandas(slow)
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
     pd.DataFrame,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_dataframe,
     additional_attributes={
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
@@ -323,6 +336,8 @@ DataFrame = make_final_proxy_type(
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "plot": _FastSlowAttribute("plot", private=True),
         "sparse": _FastSlowAttribute("sparse", private=True),
+        # pandas' Arrow constructor applies its own dtype conversion policy.
+        "from_arrow": _FastSlowAttribute("from_arrow", private=PANDAS_GE_31),
         "expanding": _FastSlowAttribute("expanding", private=True),
         "_AXIS_LEN": _FastSlowAttribute("_AXIS_LEN", private=True),
         "_AXIS_TO_AXIS_NUMBER": _FastSlowAttribute(

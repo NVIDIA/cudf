@@ -23,6 +23,8 @@
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/concatenate.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/lists/extract.hpp>
 
@@ -94,6 +96,33 @@ TYPED_TEST(ListsExtractNumericsTest, ExtractElement)
     auto result = cudf::lists::extract_list_element(cudf::lists_column_view(input), -5);
     cudf::test::fixed_width_column_wrapper<TypeParam> expected({0, 0, 0, 0, 0}, {0, 0, 0, 0, 0});
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
+  }
+}
+
+TEST_F(ListsExtractTest, SlicedParentValidity)
+{
+  using LCW = cudf::test::lists_column_wrapper<int32_t>;
+  auto const validity =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 2 == 0; });
+  auto const input  = LCW({{-1}, {}, {10, 11}, {}, {30, 31}}, validity);
+  auto const parent = cudf::concatenate(std::vector<cudf::column_view>(17, input));
+
+  for (auto const start : {1, 31, 66}) {
+    auto const slice = cudf::slice(parent->view(), {start, start + 3}).front();
+    for (auto const index : {0, -1}) {
+      SCOPED_TRACE(start);
+      SCOPED_TRACE(index);
+      cudf::test::fixed_width_column_wrapper<int32_t> expected({0, index == 0 ? 10 : 11, 0},
+                                                               {0, 1, 0});
+      auto const scalar_result =
+        cudf::lists::extract_list_element(cudf::lists_column_view(slice), index);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *scalar_result);
+
+      cudf::test::fixed_width_column_wrapper<int32_t> indices{index, index, index};
+      auto const column_result =
+        cudf::lists::extract_list_element(cudf::lists_column_view(slice), indices);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *column_result);
+    }
   }
 }
 

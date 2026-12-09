@@ -7,6 +7,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
+#include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/sequence.hpp>
 #include <cudf/detail/structs/utilities.hpp>
@@ -19,6 +20,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/fill.h>
@@ -168,8 +170,14 @@ std::unique_ptr<column> extract_list_element_impl(lists_column_view lists_column
   // In such cases, the extracted elements corresponding to these non-empty nulls may not be null.
   // Thus, we need to superimpose nulls from the input column into the output to make sure each
   // input null list always results in a null output row.
+  auto sliced_mask = cuda::device_buffer<bitmask_type>{stream, mr.get_temporary_mr()};
+  auto parent_mask = lists_column.null_mask();
+  if (lists_column.offset() != 0) {
+    sliced_mask = cudf::detail::copy_bitmask(lists_column.parent(), stream, mr.as_temporary());
+    parent_mask = sliced_mask.data();
+  }
   return cudf::structs::detail::superimpose_and_sanitize_nulls(
-    lists_column.null_mask(), lists_column.null_count(), std::move(output), stream, mr);
+    parent_mask, lists_column.null_count(), std::move(output), stream, mr);
 }
 
 /**

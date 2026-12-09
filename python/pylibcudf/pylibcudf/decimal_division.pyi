@@ -9,7 +9,7 @@ from pylibcudf.column import Column
 from pylibcudf.round import RoundingMethod
 from pylibcudf.scalar import Scalar
 from pylibcudf.types import DataType, ErrorPolicy
-from pylibcudf.utils import CudaStreamLike
+from pylibcudf.typing import CudaStreamLike
 
 class DecimalIntermediate(IntEnum):
     STANDARD = ...

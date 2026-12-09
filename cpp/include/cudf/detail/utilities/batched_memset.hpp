@@ -62,5 +62,20 @@ void batched_memset(cudf::host_span<cudf::device_span<T> const> host_buffers,
   CUDF_CUDA_TRY(cub::DeviceCopy::Batched(iter_in, iter_out, sizes, num_buffers, env));
 }
 
+/**
+ * @brief Helper to batched memset a host span of device spans using the current device resource
+ *
+ * @param host_buffers Host span of device spans of data
+ * @param value Value to memset all device spans to
+ * @param stream Stream used for device memory operations and kernel launches
+ */
+template <typename T>
+void batched_memset(cudf::host_span<cudf::device_span<T> const> host_buffers,
+                    T const value,
+                    cuda::stream_ref stream)
+{
+  batched_memset(host_buffers, value, stream, cudf::get_current_device_resource_ref());
+}
+
 }  // namespace detail
 }  // namespace CUDF_EXPORT cudf

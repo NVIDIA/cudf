@@ -2400,6 +2400,9 @@ Flags = make_final_proxy_type(
     slow_to_fast=_Unusable(),
     additional_attributes={
         "__hash__": _FastSlowAttribute("__hash__"),
+        "_allows_duplicate_labels": _FastSlowAttribute(
+            "_allows_duplicate_labels", private=True
+        ),
     },
 )
 

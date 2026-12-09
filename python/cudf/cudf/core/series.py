@@ -27,6 +27,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -1595,6 +1596,22 @@ class Series(SingleColumnFrame, IndexedFrame):
     @classmethod
     @_performance_tracking
     def _concat(cls, objs, axis: Axis = 0, index: bool = True) -> Self:
+        if (
+            PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
+            and any(isinstance(obj.dtype, pd.DatetimeTZDtype) for obj in objs)
+            and any(
+                isinstance(obj.dtype, np.dtype)
+                and obj.dtype.kind == "M"
+                and len(obj) > 0
+                and obj._is_all_null
+                for obj in objs
+            )
+        ):
+            # pandas retains the naive NaT values in an object result.
+            raise NotImplementedError(
+                "Concatenating timezone-aware and all-null naive datetimes is not supported"
+            )
         # Concatenate index if not provided
         if index is True:
             if isinstance(objs[0].index, cudf.MultiIndex):

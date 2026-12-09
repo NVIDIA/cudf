@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -2139,12 +2140,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     result_index_length = sum(len(obj) for obj in objs)
 
                 # remove columns not present in all objs
-                for obj in objs:
+                objs = [
                     obj.drop(
                         columns=non_intersecting_columns,
-                        inplace=True,
                         errors="ignore",
                     )
+                    for obj in objs
+                ]
         elif join == "outer":
             # Get a list of the unique table column names
             names = [name for f in objs for name in f._column_names]
@@ -8231,6 +8233,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             f"levels, not {lv + 1}"
                         )
                     level_indices.append(lv)
+
+        if PANDAS_GE_31 and len(set(level_indices)) != len(level_indices):
+            raise ValueError(
+                "level should not contain duplicate values, "
+                f"got level numbers {level_indices}"
+            )
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices

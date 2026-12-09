@@ -391,10 +391,10 @@ inline std::vector<std::string> delta_test_strings(int n,
   return out;
 }
 
-// complete file: one DELTA_LENGTH_BYTE_ARRAY string column "a" (delta-encoded lengths followed
-// by the concatenated string bytes)
-inline std::vector<uint8_t> build_delta_length_byte_array_parquet(
-  std::vector<std::string> const& strings, int block_size, int mini_block_count)
+// DELTA_LENGTH_BYTE_ARRAY page body: delta-encoded lengths followed by the concatenated strings
+inline std::vector<uint8_t> encode_delta_length_byte_array(std::vector<std::string> const& strings,
+                                                           int block_size,
+                                                           int mini_block_count)
 {
   std::vector<int64_t> lengths(strings.size());
   std::transform(strings.begin(), strings.end(), lengths.begin(), [](auto const& s) {
@@ -404,18 +404,14 @@ inline std::vector<uint8_t> build_delta_length_byte_array_parquet(
   for (auto const& s : strings) {
     body.insert(body.end(), s.begin(), s.end());
   }
-  return wrap_single_page_parquet(body,
-                                  strings.size(),
-                                  cudf::io::parquet::Type::BYTE_ARRAY,
-                                  cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY,
-                                  true);
+  return body;
 }
 
-// complete file: one DELTA_BYTE_ARRAY string column "a" (front compression: delta-encoded
-// shared-prefix lengths, then delta-encoded suffix lengths, then the concatenated suffixes)
-inline std::vector<uint8_t> build_delta_byte_array_parquet(std::vector<std::string> const& strings,
-                                                           int block_size,
-                                                           int mini_block_count)
+// DELTA_BYTE_ARRAY page body (front compression): delta-encoded shared-prefix lengths, then
+// delta-encoded suffix lengths, then the concatenated suffixes
+inline std::vector<uint8_t> encode_delta_byte_array(std::vector<std::string> const& strings,
+                                                    int block_size,
+                                                    int mini_block_count)
 {
   std::vector<int64_t> prefix_lens, suffix_lens;
   std::string suffix_bytes;
@@ -435,6 +431,27 @@ inline std::vector<uint8_t> build_delta_byte_array_parquet(std::vector<std::stri
   auto const suffix_stream = encode_delta_binary_packed(suffix_lens, block_size, mini_block_count);
   body.insert(body.end(), suffix_stream.begin(), suffix_stream.end());
   body.insert(body.end(), suffix_bytes.begin(), suffix_bytes.end());
+  return body;
+}
+
+// complete file: one DELTA_LENGTH_BYTE_ARRAY string column "a"
+inline std::vector<uint8_t> build_delta_length_byte_array_parquet(
+  std::vector<std::string> const& strings, int block_size, int mini_block_count)
+{
+  auto const body = encode_delta_length_byte_array(strings, block_size, mini_block_count);
+  return wrap_single_page_parquet(body,
+                                  strings.size(),
+                                  cudf::io::parquet::Type::BYTE_ARRAY,
+                                  cudf::io::parquet::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                                  true);
+}
+
+// complete file: one DELTA_BYTE_ARRAY string column "a"
+inline std::vector<uint8_t> build_delta_byte_array_parquet(std::vector<std::string> const& strings,
+                                                           int block_size,
+                                                           int mini_block_count)
+{
+  auto const body = encode_delta_byte_array(strings, block_size, mini_block_count);
   return wrap_single_page_parquet(body,
                                   strings.size(),
                                   cudf::io::parquet::Type::BYTE_ARRAY,
@@ -455,6 +472,82 @@ inline std::vector<uint8_t> encode_levels_bit_packed(std::vector<int> const& lev
   append_uleb128(out, (groups << 1) | 1);
   std::vector<uint64_t> vals(levels.begin(), levels.end());
   bitpack_into(out, vals, width, groups * 8);
+  return out;
+}
+
+// V2 data page + footer for an OPTIONAL struct column "s" with one REQUIRED leaf "a" (max_def_level
+// 1, no repetition). Row i is null where `struct_valid[i]` is false; `values` encodes the leaf
+// values of the valid rows only.
+inline std::vector<uint8_t> wrap_single_page_struct_parquet(std::vector<bool> const& struct_valid,
+                                                            std::vector<uint8_t> const& values,
+                                                            cudf::io::parquet::Type leaf_type,
+                                                            cudf::io::parquet::Encoding encoding,
+                                                            bool utf8)
+{
+  namespace pq = cudf::io::parquet;
+
+  auto const num_rows = static_cast<int>(struct_valid.size());
+  auto const num_nulls =
+    static_cast<int>(std::count(struct_valid.begin(), struct_valid.end(), false));
+  auto const dfn =
+    encode_levels_bit_packed(std::vector<int>(struct_valid.begin(), struct_valid.end()), 1);
+  auto const page_size   = static_cast<int64_t>(dfn.size() + values.size());
+  auto const page_header = parquet_delta_test::serialize_data_page_header_v2(
+    num_rows, num_nulls, num_rows, encoding, dfn.size(), 0, page_size);
+
+  int const data_page_offset = 4;
+  auto const chunk_size      = static_cast<int64_t>(page_header.size()) + page_size;
+
+  pq::FileMetaData file_metadata;
+  file_metadata.version  = 2;
+  file_metadata.num_rows = num_rows;
+
+  // schema: root -> optional group "s" -> required leaf "a", built in place for the same reason as
+  // in `wrap_single_page_list_parquet`.
+  file_metadata.schema.reserve(3);
+  auto& root            = file_metadata.schema.emplace_back();
+  root.name             = "schema";
+  root.num_children     = 1;
+  root.repetition_type  = pq::FieldRepetitionType::UNSPECIFIED;
+  auto& group           = file_metadata.schema.emplace_back();
+  group.repetition_type = pq::FieldRepetitionType::OPTIONAL;
+  group.name            = "s";
+  group.num_children    = 1;
+  auto& leaf            = file_metadata.schema.emplace_back();
+  leaf.type             = leaf_type;
+  leaf.repetition_type  = pq::FieldRepetitionType::REQUIRED;
+  leaf.name             = "a";
+  if (utf8) { leaf.converted_type = pq::ConvertedType::UTF8; }
+
+  auto& row_group              = file_metadata.row_groups.emplace_back();
+  row_group.total_byte_size    = chunk_size;
+  row_group.num_rows           = num_rows;
+  auto& chunk                  = row_group.columns.emplace_back();
+  chunk.file_offset            = data_page_offset;
+  auto& meta                   = chunk.meta_data;
+  meta.type                    = leaf_type;
+  meta.encodings               = {pq::Encoding::RLE, encoding};
+  meta.path_in_schema          = {"s", "a"};
+  meta.codec                   = pq::Compression::UNCOMPRESSED;
+  meta.num_values              = num_rows;
+  meta.total_uncompressed_size = chunk_size;
+  meta.total_compressed_size   = chunk_size;
+  meta.data_page_offset        = data_page_offset;
+
+  auto const footer = parquet_delta_test::serialize_footer(file_metadata);
+
+  std::vector<uint8_t> out;
+  auto append = [&out](auto const& bytes) { out.insert(out.end(), bytes.begin(), bytes.end()); };
+  out.insert(out.end(), {'P', 'A', 'R', '1'});
+  append(page_header);
+  append(dfn);
+  append(values);
+  append(footer);
+  auto const flen = static_cast<uint32_t>(footer.size());
+  for (int i = 0; i < 4; i++) {
+    out.push_back((flen >> (8 * i)) & 0xff);
+  }
+  out.insert(out.end(), {'P', 'A', 'R', '1'});
   return out;
 }
 

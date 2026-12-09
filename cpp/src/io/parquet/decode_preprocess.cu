@@ -211,6 +211,139 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   if (t == 0) { pp->nz_map->nz_count = valid_count; }
 }
 
+/**
+ * @brief Computes the nz map for each page of a struct column, one block per page.
+ *
+ * Walks the page's already-decoded definition levels once, writing
+ *  - the null mask of every nesting depth for the rows this page contributes; depth d is valid
+ *    where the definition level is at least that depth's `max_def_level`
+ *  - each depth's null count to `page_nz_map::level_null_counts`
+ *  - `nz_idx[rank] = input position of the rank-th value that reaches the leaf`, and `nz_count`.
+ * The column has no repetition levels, so each value is one row and the rank map indexes it as for
+ * a flat column.
+ *
+ * @param[in,out] pages All pages to be processed
+ * @param[in] chunks All chunks to be processed
+ * @param[in] page_mask Boolean vector indicating which pages need to be processed
+ * @param[in] min_row Minimum row index to read
+ * @param[in] num_rows Number of rows to read starting from min_row
+ */
+template <typename level_t>
+CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
+  precompute_struct_nz_map_kernel(PageInfo* pages,
+                                  device_span<ColumnChunkDesc const> chunks,
+                                  cudf::device_span<bool const> page_mask,
+                                  size_t min_row,
+                                  size_t num_rows)
+{
+  constexpr int num_warps = level_decode_block_size / cudf::detail::warp_size;
+  __shared__ __align__(16) full_page_decode_state state_g;
+  __shared__ int warp_valid_counts[num_warps];
+  auto const block   = cg::this_thread_block();
+  int const page_idx = blockIdx.x;
+  int const t        = block.thread_rank();
+  PageInfo* const pp = &pages[page_idx];
+  if (!pp->has_nz_map(nz_map_kind::DELTA_STRUCT)) { return; }
+  if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
+
+  auto* const s = &state_g;
+  if (!setup_local_page_info(
+        s, pp, chunks, min_row, num_rows, all_types_filter{}, page_processing_stage::DECODE)) {
+    return;
+  }
+
+  // The same value range as `precompute_flat_nz_map_kernel` walks.
+  int const decoded_value_limit =
+    pp->num_decoded_level_values > 0
+      ? min(s->setup.page.num_input_values, pp->num_decoded_level_values)
+      : s->setup.page.num_input_values;
+  int const first_row   = s->setup.first_row;
+  int const value_limit = min(decoded_value_limit, first_row + s->setup.num_rows);
+  int const num_depths  = s->setup.col.max_nesting_depth;
+  auto* const counts    = pp->nz_map->level_null_counts;
+
+  // A page with no nulls keeps the identity map and leaves `counts` unwritten: the DELTA decode
+  // kernels see the same `should_process_nulls` and leave every null count at zero.
+  if (!should_process_nulls(s)) {
+    if (t == 0) { pp->nz_map->nz_count = value_limit; }
+    return;
+  }
+
+  // An optional page that contributes no rows to this read gets no level buffer.
+  auto const* def = reinterpret_cast<level_t const*>(pp->lvl_decode_buf[level_type::DEFINITION]);
+  if (def == nullptr) {
+    if (t == 0) {
+      pp->nz_map->nz_count = 0;
+      for (int d = 0; d < num_depths; ++d) {
+        counts[d] = 0;
+      }
+    }
+    return;
+  }
+
+  auto* const nesting_info = s->nesting.nesting_info;
+  auto* const nz_idx       = pp->nz_map->nz_idx;
+  int const lane           = t % cudf::detail::warp_size;
+  int const warp_id        = t / cudf::detail::warp_size;
+  int valid_count          = 0;
+
+  for (int value_base = 0; value_base < value_limit; value_base += level_decode_block_size) {
+    int const value_pos    = value_base + t;
+    bool const in_page     = value_pos < value_limit;
+    int const def_level    = in_page ? static_cast<int>(def[value_pos]) : -1;
+    auto const output_mask = ballot(in_page && value_pos >= first_row);
+    // `countr_zero` is `warp_size` on an empty mask, which is what rejects a warp with no lane in
+    // range.
+    int const write_start = cuda::std::countr_zero(output_mask);
+    int const write_end   = cuda::std::bit_width(output_mask);
+
+    // Write each depth's null mask and count its nulls.
+    uint32_t valid_mask = 0;
+    for (int d = 0; d < num_depths; ++d) {
+      auto& ni   = nesting_info[d];
+      valid_mask = ballot(def_level >= ni.max_def_level);
+      if (write_start < cudf::detail::warp_size && lane == 0) {
+        if (ni.valid_map != nullptr) {
+          store_validity(ni.valid_map_offset + value_base + (t - lane) + write_start - first_row,
+                         ni.valid_map,
+                         valid_mask >> write_start,
+                         write_end - write_start);
+        }
+        // `atomicAdd` because lane 0 of every warp adds to the same count. `nesting_info` is in
+        // shared memory, or in global memory when the column is too deep to cache.
+        int const nulls = cuda::std::popcount(output_mask & ~valid_mask);
+        if (nulls > 0) { atomicAdd(&ni.null_count, nulls); }
+      }
+    }
+
+    // The last depth is the leaf, whose mask selects the values the rank map indexes.
+    auto const leaf_mask = valid_mask;
+    bool const is_valid  = (leaf_mask >> lane) & 1;
+    if (lane == 0) { warp_valid_counts[warp_id] = cuda::std::popcount(leaf_mask); }
+    block.sync();
+    int warp_prefix       = 0;
+    int block_valid_count = 0;
+    for (int w = 0; w < num_warps; ++w) {
+      if (w < warp_id) { warp_prefix += warp_valid_counts[w]; }
+      block_valid_count += warp_valid_counts[w];
+    }
+    int const thread_valid_count =
+      warp_prefix + cuda::std::popcount(leaf_mask & ((1u << lane) - 1));
+
+    if (is_valid) { nz_idx[valid_count + thread_valid_count] = value_pos; }
+    valid_count += block_valid_count;
+    block.sync();
+  }
+
+  // The loop's trailing barrier orders every warp's null-count atomics before this read.
+  if (t == 0) {
+    pp->nz_map->nz_count = valid_count;
+    for (int d = 0; d < num_depths; ++d) {
+      counts[d] = nesting_info[d].null_count;
+    }
+  }
+}
+
 using unused_state_buf = page_state_buffers_s<0, 0, 0>;
 
 /**
@@ -708,13 +841,15 @@ void preprocess_levels(cudf::detail::hostdevice_span<PageInfo> pages,
   }
 }
 
-void precompute_flat_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
-                            cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
-                            cudf::device_span<bool const> page_mask,
-                            size_t min_row,
-                            size_t num_rows,
-                            int level_type_size,
-                            cuda::stream_ref stream)
+void precompute_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
+                       cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
+                       cudf::device_span<bool const> page_mask,
+                       size_t min_row,
+                       size_t num_rows,
+                       int level_type_size,
+                       bool has_flat_map,
+                       bool has_struct_map,
+                       cuda::stream_ref stream)
 {
   if (pages.size() == 0) { return; }
 
@@ -722,12 +857,21 @@ void precompute_flat_nz_map(cudf::detail::hostdevice_span<PageInfo> pages,
   dim3 const block(level_decode_block_size, 1);
   static_assert(level_decode_block_size % cudf::detail::warp_size == 0,
                 "level_decode_block_size must be a multiple of the warp size");
+  auto launch = [&](auto level_tag) {
+    using level_t = decltype(level_tag);
+    if (has_flat_map) {
+      precompute_flat_nz_map_kernel<level_t><<<grid, block, 0, stream.get()>>>(
+        pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+    }
+    if (has_struct_map) {
+      precompute_struct_nz_map_kernel<level_t><<<grid, block, 0, stream.get()>>>(
+        pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+    }
+  };
   if (level_type_size == 1) {
-    precompute_flat_nz_map_kernel<uint8_t>
-      <<<grid, block, 0, stream.get()>>>(pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+    launch(uint8_t{});
   } else {
-    precompute_flat_nz_map_kernel<uint16_t>
-      <<<grid, block, 0, stream.get()>>>(pages.device_ptr(), chunks, page_mask, min_row, num_rows);
+    launch(uint16_t{});
   }
   CUDF_CUDA_TRY(cudaGetLastError());
 }

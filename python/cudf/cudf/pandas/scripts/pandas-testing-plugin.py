@@ -2,13 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import importlib
 import json
+import math
 import sys
 import traceback
 from collections import defaultdict
 from functools import wraps
+from pathlib import Path
+from statistics import median
 
 import pytest
+
+_FILE_OWNERS = pytest.StashKey[dict[Path, int]]()
+_HEAVY_FILE_COUNT = 6
+# Importing the registrar registers decimal and decimal2. The consumer reads
+# that registry during collection and loses both cases on a different shard.
+_DECIMAL_REGISTRAR = "tests/arrays/test_array.py"
+_DECIMAL_CONSUMER = "tests/frame/indexing/test_setitem.py"
 
 
 def positive_int(value):
@@ -41,28 +52,80 @@ def pytest_addoption(parser):
         default=1,
         help="Total number of shards.",
     )
+    group.addoption(
+        "--shard-file-timings",
+        type=Path,
+        help="Enable hybrid sharding with a JSON mapping of test paths to durations.",
+    )
 
 
 def _sha256_hash(value: str) -> int:
     return int.from_bytes(hashlib.sha256(value.encode()).digest(), "little")
 
 
-def partition_items_by_shard(items, shard_id, num_shards):
-    """Split ``items`` into those assigned to ``shard_id`` and the rest.
-
-    Assignment is by a stable hash of each item's node id, so every pytest
-    worker (and every shard) partitions the suite identically and the shards
-    are disjoint and collectively exhaustive.
-    """
+def partition_items_by_shard(items, shard_id, num_shards, owners):
+    """Keep files together where assigned, and hash remaining tests by node ID."""
     selected, deselected = [], []
     for item in items:
-        target = (
-            selected
-            if (_sha256_hash(item.nodeid) % num_shards == shard_id)
-            else deselected
-        )
-        target.append(item)
+        owner = owners.get(item.path)
+        if owner is None:
+            owner = _sha256_hash(item.nodeid) % num_shards
+        (selected if owner == shard_id else deselected).append(item)
     return selected, deselected
+
+
+def plan_file_shards(root, num_shards, timings):
+    try:
+        weights = json.loads(timings.read_text())
+    except (OSError, ValueError) as error:
+        raise pytest.UsageError(
+            f"Cannot read shard timings {timings}: {error}"
+        ) from error
+    if not isinstance(weights, dict) or any(
+        not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+        for value in weights.values()
+    ):
+        raise pytest.UsageError(
+            "Shard timings must map paths to nonnegative seconds"
+        )
+
+    files = sorted(
+        path.relative_to(root).as_posix()
+        for path in (root / "tests").rglob("*.py")
+        if path.name.startswith("test_") or path.name.endswith("_test.py")
+    )
+    known = {path: weights[path] for path in files if weights.get(path, 0) > 0}
+    together = {_DECIMAL_REGISTRAR, _DECIMAL_CONSUMER}.intersection(files)
+    measured = sorted(
+        known.keys() - together, key=lambda path: (-known[path], path)
+    )
+    if len(measured) < _HEAVY_FILE_COUNT:
+        raise pytest.UsageError(
+            f"Hybrid sharding requires at least {_HEAVY_FILE_COUNT} timed files to split"
+        )
+    split = set(measured[:_HEAVY_FILE_COUNT])
+    default = median(known.values())
+    totals = [0.0] * num_shards
+    owners = {}
+    # Break equal costs by path and equal shard loads by shard index.
+    for path in sorted(files, key=lambda path: -known.get(path, default)):
+        if path not in split:
+            shard = min(range(num_shards), key=totals.__getitem__)
+            totals[shard] += known.get(path, default)
+            owners[root / path] = shard
+    if len(together) == 2:
+        owners[root / _DECIMAL_REGISTRAR] = owners[root / _DECIMAL_CONSUMER]
+    return owners
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path, config):
+    owner = config.stash.get(_FILE_OWNERS, {}).get(collection_path)
+    if owner is not None and owner != config.getoption("shard_id"):
+        return True
+    return None
 
 
 def pytest_report_collectionfinish(config, items):
@@ -165,6 +228,10 @@ def trace_calls(frame, event, arg):
 
 
 def pytest_sessionstart(session):
+    # pandas' TestApi.test_api expects internals in dir(pandas.api), but the
+    # pandas test file that imports it may be collected by a different shard.
+    # https://github.com/pandas-dev/pandas/blob/v3.0.6/pandas/tests/internals/test_api.py#L15
+    importlib.import_module("pandas.api.internals")
     # Set the profile function to trace calls
     sys.setprofile(trace_calls)
 
@@ -2915,7 +2982,7 @@ NODEIDS_THAT_FAIL = {
     "tests/strings/test_cat.py::test_str_cat_categorical[series-category-category-None-False]": "AssertionError: Attributes of Series are different",
     "tests/strings/test_cat.py::test_str_cat_categorical[series-category-object--False]": "AssertionError: Attributes of Series are different",
     "tests/strings/test_cat.py::test_str_cat_categorical[series-category-object-None-False]": "AssertionError: Attributes of Series are different",
-    "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[datetime-string=object]": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
+    "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[datetime-string=object]": "The accelerated expected frame collapses object NaN to None",
     "tests/strings/test_extract.py::test_extract_expand_False_mixed_object": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
     "tests/strings/test_extract.py::test_extract_expand_True[string=object]": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
     "tests/strings/test_extract.py::test_extract_expand_True_mixed_object": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
@@ -12316,7 +12383,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[uint8-string=object]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[uint8-string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[uint8-string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_end_of_string[string=object]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
@@ -12374,7 +12440,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[uint8-string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[uint8-string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[uint8-string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_lookarounds[string=object-(ab)-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_extract.py::test_extract_optional_groups[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_optional_groups[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_optional_groups[string=string[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
@@ -12387,7 +12452,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_find_replace.py::test_contains_compiled_regex[string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_contains_compiled_regex[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_contains_end_of_string[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_lookarounds[string=object-na5-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_contains_lookarounds[string=string[pyarrow]-False-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_contains_lookarounds[string=string[pyarrow]-True-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_endswith[False-None-object-foo]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12400,7 +12464,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_find_replace.py::test_match_anchored_alternation[string=string[pyarrow]-^foo|bar$]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_match_end_of_string[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_pyarrow_ambiguous_group_references[pyarrow_string_dtype0-(\\\\w+) (\\\\w+) (\\\\w+)-\\\\20]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
-    "tests/strings/test_find_replace.py::test_pyarrow_backend_group_replacement[\\\\[(\\\\d+)\\\\]-(\\\\1)-expected_list1]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
     "tests/strings/test_find_replace.py::test_replace_end_of_string[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_replace_end_of_string[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_str_match_extra_cases[string=string[pyarrow]-(bc)|(ab)-True-exp5]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12410,7 +12473,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_split_partition.py::test_rsplit_max_number[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_rsplit_max_number[string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_rsplit_max_number[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_split_partition.py::test_rsplit_to_multiindex_expand_no_split": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split[string=str[pyarrow]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split[string=string[python]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split_more_than_one_char[string=str[python]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12423,7 +12485,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_string_array.py::test_string_array[string[python]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_string_array.py::test_string_array_boolean_array[string[pyarrow]-isalnum-expected3]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_string_array.py::test_string_array_numeric_integer_array[string[pyarrow]-find-expected1]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_empty_str_methods[string=object]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_strings.py::test_empty_str_methods[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_strings.py::test_empty_str_methods[string=string[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_index[series-string=string[pyarrow]-index-E-4-8-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12502,6 +12563,11 @@ def pytest_configure(config):
             f"--shard-id ({shard_id}) must be in "
             f"[0, --num-shards ({num_shards}))"
         )
+    timings = config.getoption("shard_file_timings")
+    if num_shards > 1 and timings is not None:
+        config.stash[_FILE_OWNERS] = plan_file_shards(
+            config.rootpath, num_shards, timings
+        )
 
 
 @pytest.hookimpl(trylast=True)
@@ -12510,10 +12576,8 @@ def pytest_collection_modifyitems(session, config, items):
     sharded = num_shards > 1
     if sharded:
         shard_id = config.getoption("shard_id")
-        # Keep only this shard's items before applying skip/xfail markers so
-        # the markers are only attached to the tests this shard will run.
         items[:], deselected = partition_items_by_shard(
-            items, shard_id, num_shards
+            items, shard_id, num_shards, config.stash.get(_FILE_OWNERS, {})
         )
         if deselected:
             # Tell pytest what the other shards took, so reporting plugins

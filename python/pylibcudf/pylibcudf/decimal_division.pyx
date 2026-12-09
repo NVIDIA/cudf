@@ -78,23 +78,24 @@ cpdef Column divide_decimal(
     rhs : Column
         The divisor column. Must be a decimal type, of any width and scale.
     output_type : DataType
-        The decimal type and scale of the result. A row fails if its result
-        has more digits than this type can hold, or if its divisor is zero.
+        The decimal type and scale of the result. A row has an error if its
+        quotient has more digits than this type can hold, or if its divisor is
+        zero.
     policy : ErrorPolicy
-        How failing rows are handled. ErrorPolicy.PROPAGATE raises if any row
-        fails, and ErrorPolicy.NULLIFY makes failing rows null. Null inputs
-        give null results and are never errors.
+        How rows with errors are handled. ErrorPolicy.PROPAGATE raises if any
+        row has an error, and ErrorPolicy.NULLIFY makes those output rows null.
+        Null inputs give null outputs and are never errors.
     round_method : RoundingMethod, optional
         How to round the quotient to the scale of ``output_type``.
         Can be one of { RoundingMethod.HALF_UP, RoundingMethod.HALF_EVEN }
         (default RoundingMethod.HALF_UP)
     intermediate : DecimalIntermediate, optional
         The width of the intermediate value used to rescale the dividend.
-        With DecimalIntermediate.STANDARD, a row also fails if the
+        With DecimalIntermediate.STANDARD, a row also has an error if the
         magnitude of the rescaled dividend does not fit in an unsigned 64-bit
         integer (if all three types are DECIMAL32) or an unsigned 128-bit
         integer (otherwise).
-        DecimalIntermediate.WIDE uses 256 bits, so a row fails only for
+        DecimalIntermediate.WIDE uses 256 bits, so a row has an error only for
         a zero divisor or a quotient that does not fit ``output_type``.
         (default DecimalIntermediate.STANDARD)
     stream : Stream | None
@@ -112,7 +113,7 @@ cpdef Column divide_decimal(
     TypeError
         If either operand or ``output_type`` is None or is not a decimal type.
     RuntimeError
-        If ``policy`` is ErrorPolicy.PROPAGATE and any row fails.
+        If ``policy`` is ErrorPolicy.PROPAGATE and any row has an error.
     """
     _check_decimal(lhs, "Left")
     _check_decimal(rhs, "Right")
@@ -161,23 +162,24 @@ cpdef Column divide_decimal_column_scalar(
     rhs : Scalar
         The divisor. Must be a decimal type, of any width and scale.
     output_type : DataType
-        The decimal type and scale of the result. A row fails if its result
-        has more digits than this type can hold, or if its divisor is zero.
+        The decimal type and scale of the result. A row has an error if its
+        quotient has more digits than this type can hold, or if its divisor is
+        zero.
     policy : ErrorPolicy
-        How failing rows are handled. ErrorPolicy.PROPAGATE raises if any row
-        fails, and ErrorPolicy.NULLIFY makes failing rows null. Null inputs
-        give null results and are never errors.
+        How rows with errors are handled. ErrorPolicy.PROPAGATE raises if any
+        row has an error, and ErrorPolicy.NULLIFY makes those output rows null.
+        Null inputs give null outputs and are never errors.
     round_method : RoundingMethod, optional
         How to round the quotient to the scale of ``output_type``.
         Can be one of { RoundingMethod.HALF_UP, RoundingMethod.HALF_EVEN }
         (default RoundingMethod.HALF_UP)
     intermediate : DecimalIntermediate, optional
         The width of the intermediate value used to rescale the dividend.
-        With DecimalIntermediate.STANDARD, a row also fails if the
+        With DecimalIntermediate.STANDARD, a row also has an error if the
         magnitude of the rescaled dividend does not fit in an unsigned 64-bit
         integer (if all three types are DECIMAL32) or an unsigned 128-bit
         integer (otherwise).
-        DecimalIntermediate.WIDE uses 256 bits, so a row fails only for
+        DecimalIntermediate.WIDE uses 256 bits, so a row has an error only for
         a zero divisor or a quotient that does not fit ``output_type``.
         (default DecimalIntermediate.STANDARD)
     stream : Stream | None
@@ -195,7 +197,7 @@ cpdef Column divide_decimal_column_scalar(
     TypeError
         If either operand or ``output_type`` is None or is not a decimal type.
     RuntimeError
-        If ``policy`` is ErrorPolicy.PROPAGATE and any row fails.
+        If ``policy`` is ErrorPolicy.PROPAGATE and any row has an error.
     """
     _check_decimal(lhs, "Left")
     _check_decimal(rhs, "Right")
@@ -244,23 +246,24 @@ cpdef Column divide_decimal_scalar_column(
     rhs : Column
         The divisor column. Must be a decimal type, of any width and scale.
     output_type : DataType
-        The decimal type and scale of the result. A row fails if its result
-        has more digits than this type can hold, or if its divisor is zero.
+        The decimal type and scale of the result. A row has an error if its
+        quotient has more digits than this type can hold, or if its divisor is
+        zero.
     policy : ErrorPolicy
-        How failing rows are handled. ErrorPolicy.PROPAGATE raises if any row
-        fails, and ErrorPolicy.NULLIFY makes failing rows null. Null inputs
-        give null results and are never errors.
+        How rows with errors are handled. ErrorPolicy.PROPAGATE raises if any
+        row has an error, and ErrorPolicy.NULLIFY makes those output rows null.
+        Null inputs give null outputs and are never errors.
     round_method : RoundingMethod, optional
         How to round the quotient to the scale of ``output_type``.
         Can be one of { RoundingMethod.HALF_UP, RoundingMethod.HALF_EVEN }
         (default RoundingMethod.HALF_UP)
     intermediate : DecimalIntermediate, optional
         The width of the intermediate value used to rescale the dividend.
-        With DecimalIntermediate.STANDARD, a row also fails if the
+        With DecimalIntermediate.STANDARD, a row also has an error if the
         magnitude of the rescaled dividend does not fit in an unsigned 64-bit
         integer (if all three types are DECIMAL32) or an unsigned 128-bit
         integer (otherwise).
-        DecimalIntermediate.WIDE uses 256 bits, so a row fails only for
+        DecimalIntermediate.WIDE uses 256 bits, so a row has an error only for
         a zero divisor or a quotient that does not fit ``output_type``.
         (default DecimalIntermediate.STANDARD)
     stream : Stream | None
@@ -278,7 +281,7 @@ cpdef Column divide_decimal_scalar_column(
     TypeError
         If either operand or ``output_type`` is None or is not a decimal type.
     RuntimeError
-        If ``policy`` is ErrorPolicy.PROPAGATE and any row fails.
+        If ``policy`` is ErrorPolicy.PROPAGATE and any row has an error.
     """
     _check_decimal(lhs, "Left")
     _check_decimal(rhs, "Right")

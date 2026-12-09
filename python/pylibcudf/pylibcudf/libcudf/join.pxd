@@ -14,10 +14,7 @@ from pylibcudf.libcudf.table.table cimport table
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport null_equality, size_type
 from cuda.bindings.cyruntime cimport cudaStream_t
-from pylibcudf.libcudf.utilities.memory_resource cimport (
-    any_device_resource,
-    device_resource_ref,
-)
+from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
 
 from rmm.librmm.device_uvector cimport device_uvector
 from pylibcudf.libcudf.utilities.span cimport device_span
@@ -92,7 +89,7 @@ cdef extern from "cudf/join/hash_join.hpp" namespace "cudf" nogil:
             const table_view& right,
             null_equality compare_nulls,
             cudaStream_t stream,
-            any_device_resource mr,
+            device_resource_ref mr,
         ) except +libcudf_exception_handler
         hash_join(
             const table_view& right,
@@ -100,7 +97,7 @@ cdef extern from "cudf/join/hash_join.hpp" namespace "cudf" nogil:
             null_equality compare_nulls,
             double load_factor,
             cudaStream_t stream,
-            any_device_resource mr,
+            device_resource_ref mr,
         ) except +libcudf_exception_handler
         gather_map_pair_type inner_join(
             const table_view&,
@@ -264,13 +261,13 @@ cdef extern from "cudf/join/filtered_join.hpp" namespace "cudf" nogil:
             null_equality compare_nulls,
             double load_factor,
             cudaStream_t stream,
-            any_device_resource mr,
+            device_resource_ref mr,
         ) except +libcudf_exception_handler
         filtered_join(
             const table_view right,
             null_equality compare_nulls,
             cudaStream_t stream,
-            any_device_resource mr,
+            device_resource_ref mr,
         ) except +libcudf_exception_handler
         gather_map_type semi_join(
             const table_view left,

@@ -28,7 +28,7 @@ from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
     from pylibcudf.typing import CudaStreamLike
-from cuda.bindings.cyruntime cimport cudaStream_t
+from rmm.librmm.cuda_stream_ref cimport stream_ref
 
 __all__ = [
     "DecimalIntermediate",
@@ -120,7 +120,7 @@ cpdef Column divide_decimal(
 
     cdef unique_ptr[column] c_result
     cdef Stream _stream = _get_stream(stream)
-    cdef cudaStream_t _cs = _stream.view().get()
+    cdef stream_ref _cs = _stream.view()
     mr = _get_memory_resource(mr)
 
     cdef column_view c_lhs = lhs.view()
@@ -203,7 +203,7 @@ cpdef Column divide_decimal_column_scalar(
 
     cdef unique_ptr[column] c_result
     cdef Stream _stream = _get_stream(stream)
-    cdef cudaStream_t _cs = _stream.view().get()
+    cdef stream_ref _cs = _stream.view()
     mr = _get_memory_resource(mr)
 
     cdef column_view c_lhs = lhs.view()
@@ -286,7 +286,7 @@ cpdef Column divide_decimal_scalar_column(
 
     cdef unique_ptr[column] c_result
     cdef Stream _stream = _get_stream(stream)
-    cdef cudaStream_t _cs = _stream.view().get()
+    cdef stream_ref _cs = _stream.view()
     mr = _get_memory_resource(mr)
 
     cdef const scalar* c_lhs = lhs.get()

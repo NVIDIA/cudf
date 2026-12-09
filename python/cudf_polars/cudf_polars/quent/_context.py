@@ -247,17 +247,17 @@ class QuentQueryWorkerState:
 
     runtime: QuentWorkerRuntime
     query_id: uuid.UUID
-    _reservation_context_creator: ReservationContextCreator = dataclasses.field(
+    reservation_context_creator: ReservationContextCreator = dataclasses.field(
         default_factory=ReservationContextCreator, compare=False, repr=False
     )
-    _reservation_contexts: dict[
+    reservation_contexts: dict[
         tuple[uuid.UUID, ReservationSite], ReservationContext
     ] = dataclasses.field(default_factory=dict, compare=False, repr=False)
-    _reservation_attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = (
+    reservation_attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = (
         dataclasses.field(default_factory=dict, compare=False, repr=False)
     )
     # Actor lookups and worker-wide drains can run on different threads.
-    _reservation_contexts_lock: threading.Lock = dataclasses.field(
+    reservation_contexts_lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, compare=False, repr=False
     )
 
@@ -265,26 +265,26 @@ class QuentQueryWorkerState:
         self, actor_id: uuid.UUID, site: ReservationSite
     ) -> ReservationContext:
         """Return the query's stable reservation context for this actor and site."""
-        with self._reservation_contexts_lock:
+        with self.reservation_contexts_lock:
             key = (actor_id, site)
-            if (token := self._reservation_contexts.get(key)) is None:
-                token = self._reservation_context_creator.create()
-                self._reservation_contexts[key] = token
-                self._reservation_attribution[token] = (actor_id, site.value)
+            if (token := self.reservation_contexts.get(key)) is None:
+                token = self.reservation_context_creator.create()
+                self.reservation_contexts[key] = token
+                self.reservation_attribution[token] = (actor_id, site.value)
             return token
 
     def resolve_reservation_context(
         self, token: ReservationContext
     ) -> tuple[uuid.UUID, str] | None:
         """Resolve a token owned by this query, including after its actor exits."""
-        with self._reservation_contexts_lock:
-            return self._reservation_attribution.get(token)
+        with self.reservation_contexts_lock:
+            return self.reservation_attribution.get(token)
 
     @property
     def reservation_context_tokens(self) -> tuple[ReservationContext, ...]:
         """Return the tokens to retire when this query exits."""
-        with self._reservation_contexts_lock:
-            return tuple(self._reservation_attribution)
+        with self.reservation_contexts_lock:
+            return tuple(self.reservation_attribution)
 
     def get_or_declare_processor(self, thread_ident: int) -> uuid.UUID:
         resources = self.runtime.worker_resources

@@ -52,6 +52,7 @@ from cudf_polars.utils.dtypes import make_empty_column
 if TYPE_CHECKING:
     from collections.abc import (
         AsyncIterator,
+        Awaitable,
         Callable,
         Coroutine,
         Generator,
@@ -139,7 +140,7 @@ def set_memory_resource(mr: rmm.mr.DeviceMemoryResource) -> Iterator[None]:
         rmm.mr.set_current_device_resource(old)
 
 
-async def gather_in_task_group(*coroutines: Coroutine[Any, Any, Any]) -> list[Any]:
+async def gather_in_task_group(*coroutines: Awaitable[Any]) -> list[Any]:
     """
     asyncio.gather-like API for running tasks in a asyncio.TaskGroup.
 
@@ -153,8 +154,12 @@ async def gather_in_task_group(*coroutines: Coroutine[Any, Any, Any]) -> list[An
     list[Any]
         The results of the coroutines.
     """
+
+    async def wait_for_result(awaitable: Awaitable[Any]) -> Any:
+        return await awaitable
+
     async with asyncio.TaskGroup() as tg:
-        tasks = [tg.create_task(coro) for coro in coroutines]
+        tasks = [tg.create_task(wait_for_result(coro)) for coro in coroutines]
     return [task.result() for task in tasks]
 
 
@@ -667,6 +672,12 @@ async def concat_batch(
     -------
     The table chunk after concatenation.
     """
+    row_count = sum(chunk.shape[0] for chunk in batch)
+    if row_count > CUDF_ROW_LIMIT:
+        raise OverflowError(
+            f"Cannot concatenate {row_count} rows: cuDF tables are limited to "
+            f"{CUDF_ROW_LIMIT} rows"
+        )
     if len(batch) == 1:
         (chunk,) = batch
         available, _ = await make_table_chunks_available_or_wait(

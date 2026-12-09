@@ -9,6 +9,7 @@ from __future__ import annotations
 # ``@generate_ir_sub_network.register(...)`` handlers at import time so the
 # dispatch table is populated before any query is evaluated.
 import cudf_polars.streaming.actor_graph.asof_join
+import cudf_polars.streaming.actor_graph.cartesian_join
 import cudf_polars.streaming.actor_graph.collectives.shuffle
 import cudf_polars.streaming.actor_graph.collectives.sort
 import cudf_polars.streaming.actor_graph.groupby

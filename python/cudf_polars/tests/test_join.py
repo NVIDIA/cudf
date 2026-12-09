@@ -347,7 +347,7 @@ def test_cross_join(engine: pl.GPUEngine, left, right, zlice):
     if zlice is not None:
         q = q.slice(*zlice)
 
-    assert_gpu_result_equal(q, engine=engine)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=zlice is not None)
 
 
 @pytest.mark.parametrize(
@@ -682,12 +682,14 @@ def test_cross_join_maintain_order_empty(engine: pl.GPUEngine, maintain_order, e
 @pytest.mark.parametrize(
     "maintain_order", ["none", "left", "right", "left_right", "right_left"]
 )
-def test_cross_join_left_sortedness(maintain_order):
+def test_cross_join_primary_sortedness(maintain_order):
     left = pl.LazyFrame({"x": [0, 1]}).set_sorted("x")
-    right = pl.LazyFrame({"y": [10, 20]})
+    right = pl.LazyFrame({"y": [10, 20]}).set_sorted("y")
     q = left.join(right, how="cross", maintain_order=maintain_order)
     node = Translator(q._ldf.visit(), pl.GPUEngine()).translate_ir()
     result = node.evaluate(cache={}, context=IRExecutionContext())
     swapped = maintain_order.startswith("right")
     expected = plc.types.Sorted.NO if swapped else plc.types.Sorted.YES
     assert result.column_map["x"].is_sorted == expected
+    expected = plc.types.Sorted.YES if swapped else plc.types.Sorted.NO
+    assert result.column_map["y"].is_sorted == expected

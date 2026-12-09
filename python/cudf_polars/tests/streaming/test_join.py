@@ -10,6 +10,7 @@ import asyncio
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import (
@@ -24,11 +25,13 @@ from cudf_streaming.channel_metadata import (
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.streaming.core.message import Message
 
+import cudf_polars.streaming.actor_graph.cartesian_join as cartesian_join_module
 from cudf_polars import Translator
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import Join
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
+from cudf_polars.engine.spmd import SPMDEngine, allgather_polars_dataframe
 from cudf_polars.streaming.actor_graph.core import evaluate_logical_plan
 from cudf_polars.streaming.actor_graph.join import (
     _forward_join_partitioning,
@@ -261,7 +264,9 @@ def _order_partitioning(
     )
 
 
-def _set_sorted_join_metadata(spmd_engine_factory) -> ChannelMetadata:
+def _set_sorted_join_metadata(
+    spmd_engine_factory, maintain_order="none"
+) -> ChannelMetadata:
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=128,
@@ -273,7 +278,11 @@ def _set_sorted_join_metadata(spmd_engine_factory) -> ChannelMetadata:
     )
     left = pl.LazyFrame({"k": [1, 2, 3], "x": [10, 20, 30]}).set_sorted("k")
     right = pl.LazyFrame({"k": [1, 2, 3], "y": [100, 200, 300]}).set_sorted("k")
-    q = left.join(right, on="k", how="inner")
+    q = (
+        left.join(right, on="k", how="inner")
+        if maintain_order == "none"
+        else left.join(right, how="cross", maintain_order=maintain_order)
+    )
 
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
     ir = Translator(q._ldf.visit(), engine).translate_ir()
@@ -285,16 +294,25 @@ def _set_sorted_join_metadata(spmd_engine_factory) -> ChannelMetadata:
     return metadata_collector[0]
 
 
-def test_ordered_join_after_set_sorted_inputs(spmd_engine_factory):
-    metadata = _set_sorted_join_metadata(spmd_engine_factory)
+@pytest.mark.parametrize("maintain_order", ["none", "left_right", "right_left"])
+def test_ordered_join_after_set_sorted_inputs(spmd_engine_factory, maintain_order):
+    metadata = _set_sorted_join_metadata(spmd_engine_factory, maintain_order)
 
     assert metadata.partitioning is not None
     assert isinstance(metadata.partitioning.inter_rank, OrderScheme)
     assert metadata.partitioning.local == "inherit"
     (ordering,) = metadata.partitioning.inter_rank.orderings
-    assert tuple(key.column_index for key in ordering.keys) == (0,)
+    expected_index = 2 if maintain_order == "right_left" else 0
+    assert tuple(key.column_index for key in ordering.keys) == (expected_index,)
     assert ordering.strict_boundaries is True
-    assert metadata.partitioning.row_orderings == ()
+    if maintain_order == "none":
+        assert metadata.partitioning.row_orderings == ()
+    else:
+        (row_ordering,) = metadata.partitioning.row_orderings
+        assert row_ordering.scope == RowOrderingScope.GLOBAL
+        assert tuple(key.column_index for key in row_ordering.order_keys) == (
+            expected_index,
+        )
 
 
 @pytest.mark.parametrize(
@@ -303,7 +321,9 @@ def test_ordered_join_after_set_sorted_inputs(spmd_engine_factory):
         ("inner", "left", "left_value"),
         ("inner", "right", "right_value"),
         ("cross", "left", "left_value"),
-        ("cross", "right", None),
+        ("cross", "left_right", "left_value"),
+        ("cross", "right", "right_value"),
+        ("cross", "right_left", "right_value"),
         ("semi", "left", None),
         ("anti", "left", None),
     ],
@@ -327,11 +347,16 @@ def test_partitionwise_join_preserves_maintained_side_ordering(
             plc.types.Order.ASCENDING,
             plc.types.NullOrder.BEFORE,
         )
+        input_scheme = _order_partitioning(
+            spmd_engine, (key.column_index,)
+        ).inter_rank_scheme
         child_metadatas.append(
             ChannelMetadata(
                 local_count=1,
                 partitioning=Partitioning(
-                    row_orderings=(RowOrdering((key,), RowOrderingScope.GLOBAL),)
+                    input_scheme,
+                    input_scheme,
+                    row_orderings=(RowOrdering((key,), RowOrderingScope.GLOBAL),),
                 ),
             )
         )
@@ -349,6 +374,12 @@ def test_partitionwise_join_preserves_maintained_side_ordering(
     (row_ordering,) = result.row_orderings
     (key,) = row_ordering.order_keys
     assert tuple(join.schema)[key.column_index] == expected_column
+    for output_scheme in (result.inter_rank, result.local):
+        assert isinstance(output_scheme, OrderScheme)
+        (ordering,) = output_scheme.orderings
+        assert tuple(join.schema)[ordering.keys[0].column_index] == expected_column
+        assert ordering.strict_boundaries is True
+        assert ordering.num_boundaries == 2
 
 
 def test_ordered_join_strategy_matches_exact_ordering_width(spmd_engine):
@@ -417,11 +448,13 @@ def test_ordered_join_strategy_rejects_ambiguous_output_key_metadata(spmd_engine
     assert _make_ordered_strategy(join_ir, partitioning, partitioning) is None
 
 
-def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory):
+def assert_conditional_join(
+    reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode="warn"
+):
     streaming_engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=max_rows_per_partition,
-            fallback_mode="warn",
+            fallback_mode=fallback_mode,
         ),
     )
     left = pl.LazyFrame({"x": range(15), "y": [1, 2, 3] * 5})
@@ -429,10 +462,15 @@ def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_fa
     if reverse:
         left, right = right, left
     q = left.join_where(right, pl.col("y") < pl.col("yy"))
+    if fallback_mode == "raise":
+        with pytest.raises(NotImplementedError, match="ConditionalJoin not supported"):
+            q.collect(engine=streaming_engine)
+        return
     with warns_on_spmd(
         streaming_engine,
         UserWarning,
         match="ConditionalJoin not supported for multiple partitions.",
+        when=fallback_mode == "warn",
     ):
         assert_gpu_result_equal(q, engine=streaming_engine, check_row_order=False)
 
@@ -440,8 +478,189 @@ def assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_fa
 @pytest.mark.engine_params(["spmd", "spmd-small"])
 @pytest.mark.parametrize("reverse", [True, False])
 @pytest.mark.parametrize("max_rows_per_partition", [3, 9])
-def test_join_conditional(reverse, max_rows_per_partition, streaming_engine_factory):
-    assert_conditional_join(reverse, max_rows_per_partition, streaming_engine_factory)
+@pytest.mark.parametrize("fallback_mode", ["silent", "warn", "raise"])
+def test_join_conditional(
+    reverse, max_rows_per_partition, fallback_mode, streaming_engine_factory
+):
+    assert_conditional_join(
+        reverse, max_rows_per_partition, streaming_engine_factory, fallback_mode
+    )
+
+
+def _cartesian_query(left, right, how, maintain_order="none"):
+    return (
+        left.join(right, how="cross", maintain_order=maintain_order)
+        if how == "cross"
+        else left.join_where(right, pl.col("x") < pl.col("y"))
+    )
+
+
+@pytest.fixture
+def cartesian_builds(monkeypatch):
+    builds = []
+    concatenate = cartesian_join_module.concatenate_actor
+
+    async def record_build(context, comm, ir, *args, **kwargs):
+        builds.append(tuple(ir.schema))
+        return await concatenate(context, comm, ir, *args, **kwargs)
+
+    monkeypatch.setattr(cartesian_join_module, "concatenate_actor", record_build)
+    return builds
+
+
+@pytest.mark.spmd
+@pytest.mark.engine_params(["spmd", "spmd-small"])
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("empty", [False, True])
+@pytest.mark.parametrize("source", ["independent", "shared", "duplicated"])
+@pytest.mark.parametrize("how", ["conditional", "cross"])
+def test_cartesian_join_build_size(
+    reverse, empty, source, how, streaming_engine_factory, cartesian_builds
+):
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            broadcast_limit=1,
+            dynamic_planning={"sample_byte_count": 1},
+            fallback_mode="raise" if how == "cross" else "silent",
+        )
+    )
+    # The separate wide input has fewer partitions but needs more memory to assemble.
+    narrow = pl.LazyFrame({"x": range(8)})
+    wide = pl.LazyFrame({"y": [4], "payload": ["a" * 10_000]})
+    if source == "shared":
+        narrow = narrow.cache()
+        wide = narrow.select(
+            pl.col("x").alias("y"), pl.lit("a" * 10_000).alias("payload")
+        )
+    elif source == "duplicated":
+        narrow = pl.LazyFrame({"x": [0], "padding": ["p" * 256]}).select(
+            pl.col("x").min(), pl.col("padding").first()
+        )
+        # The logical duplicated build is smaller, but its rank-summed sample is not.
+        wide = pl.LazyFrame({"y": [4], "payload": ["a" * (384 // engine.nranks)]})
+    if empty:
+        wide = wide.filter(pl.col("y") < 0)
+    left, right = (wide, narrow) if reverse else (narrow, wide)
+    query = _cartesian_query(left, right, how)
+    result = query.collect(engine=engine)
+    result = allgather_polars_dataframe(engine=engine, local_df=result, op_id=0)
+    copies = 1 if source == "duplicated" else engine.nranks
+    expected_narrow = pl.concat([narrow] * copies)
+    expected_wide = pl.concat([wide] * engine.nranks)
+    expected_left, expected_right = (
+        (expected_wide, expected_narrow)
+        if reverse
+        else (expected_narrow, expected_wide)
+    )
+    expected = _cartesian_query(expected_left, expected_right, how).collect()
+    assert_frame_equal(result, expected, check_row_order=False)
+
+    assert cartesian_builds == [
+        tuple((wide if empty else narrow).collect_schema().names())
+    ]
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize(
+    "how,maintain_order",
+    [
+        ("conditional", "none"),
+        ("cross", "none"),
+        ("cross", "left_right"),
+        ("cross", "right_left"),
+    ],
+)
+def test_cartesian_join_asymmetric_ranks(
+    spmd_engine_factory, cartesian_builds, how, maintain_order
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=1,
+            dynamic_planning={"sample_byte_count": 1 << 20},
+            fallback_mode="silent",
+        )
+    )
+
+    def inputs(rank):
+        return (
+            pl.LazyFrame({"x": [rank], "a": ["a" * (1024 if rank == 0 else 8192)]}),
+            pl.LazyFrame({"y": [rank + 1], "b": ["b" * (4096 if rank == 0 else 512)]}),
+        )
+
+    result = _cartesian_query(*inputs(engine.rank), how, maintain_order).collect(
+        engine=engine
+    )
+    result = allgather_polars_dataframe(engine=engine, local_df=result, op_id=0)
+    pairs = [inputs(rank) for rank in range(engine.nranks)]
+    expected = _cartesian_query(
+        *(pl.concat(parts) for parts in zip(*pairs, strict=True)), how, maintain_order
+    ).collect()
+    assert_frame_equal(result, expected, check_row_order=maintain_order != "none")
+    build_left = (
+        engine.nranks == 1
+        if maintain_order == "none"
+        else maintain_order.startswith("right")
+    )
+    expected_build = ("x", "a") if build_left else ("y", "b")
+    assert cartesian_builds == [expected_build]
+
+
+@pytest.mark.spmd
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("exceeds_limit", [False, True])
+def test_join_conditional_build_row_limit(
+    reverse, exceeds_limit, spmd_engine_factory, monkeypatch
+):
+    engine = spmd_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=6,
+            dynamic_planning={"sample_byte_count": 1},
+            fallback_mode="silent",
+        )
+    )
+    row_count = 8 * engine.nranks
+    row_limit = row_count - int(exceeds_limit)
+    monkeypatch.setattr(
+        "cudf_polars.streaming.actor_graph.utils.CUDF_ROW_LIMIT", row_limit
+    )
+    narrow = pl.LazyFrame({"x": range(8)})
+    # Sampling the shorter first chunk underestimates the build's row count.
+    narrow = pl.concat([narrow.slice(0, 2), narrow.slice(2)])
+    wide_rows = 8
+    wide = pl.LazyFrame({"y": [-1] * wide_rows, "payload": ["a" * 10_000] * wide_rows})
+    left, right = (wide, narrow) if reverse else (narrow, wide)
+    query = left.join_where(right, pl.col("x") < pl.col("y"))
+    if exceeds_limit:
+        match = (
+            f"Cannot concatenate {row_count} rows: cuDF tables are limited to "
+            f"{row_limit} rows"
+        )
+        with pytest.RaisesGroup(
+            pytest.RaisesExc(OverflowError, match=match),
+            flatten_subgroups=True,
+            allow_unwrapped=True,
+        ):
+            query.collect(engine=engine)
+    else:
+        assert_gpu_result_equal(query, engine=engine)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize("how", ["conditional", "cross"])
+def test_cartesian_join_slice_fallback(reverse, how, spmd_engine_factory):
+    engine = spmd_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="warn")
+    )
+    left = pl.LazyFrame({"x": range(8)})
+    right = pl.LazyFrame({"y": range(2, 10)})
+    if reverse:
+        left, right = right, left
+    query = _cartesian_query(left, right, how).slice(2, 5)
+    if how == "conditional":
+        query = query.select(pl.len())
+    with warns_on_spmd(engine, UserWarning, match="ConditionalJoin|Cross join"):
+        assert_gpu_result_equal(query, engine=engine)
 
 
 @pytest.mark.engine_params(["dask", "ray"])
@@ -593,25 +812,46 @@ def test_join_and_slice(request, zlice, streaming_engine_factory):
 @pytest.mark.parametrize(
     "maintain_order", ["left_right", "right_left", "left", "right"]
 )
-def test_join_maintain_order_fallback_streaming(
-    left, right, maintain_order, streaming_engine_factory
+@pytest.mark.parametrize("how", ["inner", "cross"])
+def test_join_maintain_order_streaming(
+    left,
+    right,
+    maintain_order,
+    how,
+    streaming_engine_factory,
+    cartesian_builds,
+    monkeypatch,
 ):
     streaming_engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=3,
             target_partition_size=64,
             broadcast_limit=64,
-            fallback_mode="warn",
+            fallback_mode="raise" if how == "cross" else "warn",
         ),
     )
-    q = left.join(right, on="y", how="inner", maintain_order=maintain_order)
+    q = left.join(
+        right,
+        on="y" if how == "inner" else None,
+        how=how,
+        maintain_order=maintain_order,
+    )
+
+    def unexpected_sampling(*args, **kwargs):
+        pytest.fail("Ordered cross joins must not sample their inputs")
+
+    monkeypatch.setattr(cartesian_join_module, "sample_inputs", unexpected_sampling)
 
     with warns_on_spmd(
         streaming_engine,
         UserWarning,
         match=r"Join\(maintain_order=.*\) not supported for multiple partitions\.",
+        when=how == "inner",
     ):
         assert_gpu_result_equal(q, engine=streaming_engine)
+    if how == "cross" and isinstance(streaming_engine, SPMDEngine):
+        build = left if maintain_order.startswith("right") else right
+        assert cartesian_builds == [tuple(build.collect_schema().names())]
 
 
 # ---------------------------------------------------------------------------

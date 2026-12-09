@@ -1900,7 +1900,12 @@ public final class Table implements AutoCloseable {
       if (writerHandle == 0) {
         throw new IllegalStateException("Writer was already closed");
       }
-      long arrowHandle = convertCudfToArrowTable(writerHandle, table.nativeHandle);
+      long arrowHandle;
+      try {
+        arrowHandle = convertCudfToArrowTable(writerHandle, table.nativeHandle);
+      } finally {
+        reachabilityFence(table);
+      }
       try {
         callback.doneWithTheGpu(table);
         writeArrowIPCArrowChunk(writerHandle, arrowHandle, maxChunkSize);

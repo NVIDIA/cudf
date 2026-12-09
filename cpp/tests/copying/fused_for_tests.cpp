@@ -48,8 +48,7 @@ using cudf::detail::fused_for_packed_columns;
 using cudf::detail::fused_for_segment;
 
 constexpr std::size_t wire_alignment = 16;
-constexpr std::array tile_sizes{
-  std::size_t{1024}, fused_for_options::default_tile_bytes, std::size_t{32 * 1024}};
+constexpr std::array tile_sizes{std::size_t{1024}, std::size_t{8 * 1024}, std::size_t{32 * 1024}};
 
 std::vector<fused_for_segment> descriptors_of(fused_for_packed_columns const& payload,
                                               cuda::stream_ref stream)

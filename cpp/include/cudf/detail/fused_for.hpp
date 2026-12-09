@@ -94,10 +94,7 @@ struct fused_for_packed_columns {
  * @brief Controls fused FOR packing.
  */
 struct fused_for_options {
-  /// Default logical bytes considered per tile.
-  static constexpr std::size_t default_tile_bytes = 8 * 1024;
-
-  std::size_t tile_bytes{default_tile_bytes};  ///< Logical bytes considered per tile
+  std::size_t tile_bytes{32 * 1024};  ///< Logical bytes per tile, a power of two from 1 to 32 KiB
 };
 
 /**

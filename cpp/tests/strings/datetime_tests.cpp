@@ -728,3 +728,19 @@ TEST_F(StringsDatetimeTest, IsTimestampLiteralOverrun)
   auto expected = cudf::test::fixed_width_column_wrapper<bool>({0});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(result->view(), expected);
 }
+
+TEST_F(StringsDatetimeTest, IsTimestampMissingField)
+{
+  // Each first value ends before the last field of the format. The next
+  // value starts with a digit, which must not be read as that field.
+  auto const date_hour = cudf::test::strings_column_wrapper{"2024-01-01 ", "12", "2024-01-01 12"};
+  auto results = cudf::strings::is_timestamp(cudf::strings_column_view(date_hour), "%Y-%m-%d %H");
+  auto const date_hour_expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view(), date_hour_expected);
+
+  // 60 is a valid second, so the check reaches %H.
+  auto const second_hour = cudf::test::strings_column_wrapper{"60", "12", "6012"};
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(second_hour), "%S%H");
+  auto const second_hour_expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1});
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(results->view(), second_hour_expected);
+}

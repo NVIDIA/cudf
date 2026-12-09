@@ -322,6 +322,14 @@ class StringFunction(Expr):
                 # libcudf raises ValueError for an empty format at evaluation
                 # time, too late to fall back.
                 raise NotImplementedError("Strptime does not support an empty format")
+            if format is not None and "\x00" in format:
+                # libcudf reads a regex pattern up to its first NUL, so the
+                # layout regex would ignore the rest of the format. Escaping
+                # the NUL doesn't help, because the regex engine reads a NUL
+                # at the end of each value, so it would match there.
+                raise NotImplementedError(
+                    "Strptime does not support a NUL character in the format"
+                )
             if format is None and not strict:
                 raise NotImplementedError("format inference requires strict checking")
             if cache:
@@ -1442,10 +1450,9 @@ def _is_timestamp_in_layout(
     result is valid on stream. This synchronizes stream with the host,
     because libcudf copies the format to the device.
     """
-    # is_timestamp can read past the end of a value that is shorter than
-    # fmt. With "%Y-%m-%d %H:%M:%S" on "2024-01-01 ", it reads a byte after
-    # the value for %H. A value that matches the layout has every field of
-    # fmt, so the other values are null before is_timestamp runs.
+    # A value that matches the layout has every field of fmt. The other
+    # values are False in the result, so they are null before is_timestamp
+    # runs and it checks only values in the layout.
     masked = plc.copying.copy_if_else(
         column,
         plc.Scalar.from_py(None, column.type(), stream=stream),

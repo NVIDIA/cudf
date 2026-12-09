@@ -413,6 +413,7 @@ def test_strptime_escaped_percent(engine: pl.GPUEngine, values, format):
         (["2024-01-01 PM"], "%Y-%m-%d %p"),
         (["2024-01-01 03:30 PM 03"], "%Y-%m-%d %I:%M %p %I"),
         (["2024-01-01"], ""),
+        (["2024-01-01\x00X"], "%Y-%m-%d\x00X"),
     ],
 )
 def test_strptime_unsupported_format_raises(

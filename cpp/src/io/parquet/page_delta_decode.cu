@@ -669,7 +669,7 @@ using exchange_type = cub::WarpExchange<uint64_t, items_per_lane, warp_lanes>;
  * place it in local memory.
  */
 template <uint32_t K, uint32_t N>
-__device__ __forceinline__ uint64_t select_word(uint64_t const (&w)[N], uint32_t i)
+[[nodiscard]] __device__ __forceinline__ uint64_t select_word(uint64_t const (&w)[N], uint32_t i)
 {
   static_assert(K >= 1 && K <= N, "The index bound must lie within the array");
   uint64_t result = w[0];
@@ -683,7 +683,9 @@ __device__ __forceinline__ uint64_t select_word(uint64_t const (&w)[N], uint32_t
 /**
  * @brief Returns the 64 bits starting at bit `shift` (< 64) of the 128-bit value `hi:lo`.
  */
-__device__ __forceinline__ uint64_t extract64(uint64_t lo, uint64_t hi, uint32_t shift)
+[[nodiscard]] __device__ __forceinline__ uint64_t extract64(uint64_t lo,
+                                                            uint64_t hi,
+                                                            uint32_t shift)
 {
   bool const upper = shift >= 32;
   uint32_t const a = upper ? static_cast<uint32_t>(lo >> 32) : static_cast<uint32_t>(lo);
@@ -696,15 +698,15 @@ __device__ __forceinline__ uint64_t extract64(uint64_t lo, uint64_t hi, uint32_t
  * @brief Returns the number of bytes up to and including the lowest byte of `stop` whose top bit is
  * set.
  *
- * `stop` must be nonzero and have only the top bit of each byte set. The lowest set bit, 8k+7 for
- * byte k, has a bit width of 8(k+1).
+ * `stop` must be nonzero and have only the top bit of each byte set, so its lowest set bit is 8k+7
+ * for byte k.
  */
-__device__ __forceinline__ uint32_t stop_byte_count(uint64_t stop)
+[[nodiscard]] __device__ __forceinline__ uint32_t stop_byte_count(uint64_t stop)
 {
-  return static_cast<uint32_t>(cuda::std::bit_width(stop & (0 - stop))) / byte_bits;
+  return (static_cast<uint32_t>(cuda::std::countr_zero(stop)) + 1) / byte_bits;
 }
 
-__device__ __forceinline__ uintptr_t aligned_word(uint8_t const* p)
+[[nodiscard]] __device__ __forceinline__ uintptr_t aligned_word(uint8_t const* p)
 {
   return reinterpret_cast<uintptr_t>(cuda::align_down(p, word_bytes));
 }
@@ -712,7 +714,9 @@ __device__ __forceinline__ uintptr_t aligned_word(uint8_t const* p)
 /**
  * @brief Returns `w` with the bytes at or past `end` cleared, for the word at address `word`.
  */
-__device__ __forceinline__ uint64_t clear_past_end(uint64_t w, uintptr_t word, uintptr_t end)
+[[nodiscard]] __device__ __forceinline__ uint64_t clear_past_end(uint64_t w,
+                                                                 uintptr_t word,
+                                                                 uintptr_t end)
 {
   if (word >= end) { return 0; }
   if (word + word_bytes > end) { w &= (uint64_t{1} << (byte_bits * (end - word))) - 1; }
@@ -974,7 +978,7 @@ __device__ __forceinline__ tile_input load_tile(walker& wk,
  * @brief Unpacks the `Item`-th value of a lane from its tile input.
  */
 template <uint32_t Item>
-__device__ __forceinline__ uint64_t unpack(tile_input const& in)
+[[nodiscard]] __device__ __forceinline__ uint64_t unpack(tile_input const& in)
 {
   // shift < 64 and bits <= 64, so item k starts in word k or earlier.
   uint32_t const bit                       = in.shift + Item * in.bits;
@@ -1037,9 +1041,9 @@ __device__ kernel_error::value_type decode_page(warp_tile const& warp,
   uint64_t carry    = static_cast<uint64_t>(first_value);
 
   // Prefetch the page into L2 in bursts ahead of the read position.
-  uintptr_t prefetched = reinterpret_cast<uintptr_t>(p) & ~uintptr_t{cache_line_bytes - 1};
-  auto const page_end  = reinterpret_cast<uintptr_t>(end);
-  auto prefetch_burst  = [&]() {
+  auto prefetched     = reinterpret_cast<uintptr_t>(cuda::align_down(p, cache_line_bytes));
+  auto const page_end = reinterpret_cast<uintptr_t>(end);
+  auto prefetch_burst = [&]() {
     for (uint32_t k = 0; k < prefetch_window / (cache_line_bytes * warp_lanes); ++k) {
       auto const line = prefetched + (k * warp_lanes + lane) * cache_line_bytes;
       if (line < page_end) {
@@ -1136,7 +1140,7 @@ struct rank_map_output {
   uint8_t* data_out;       ///< Output of row `first_row`
   uint32_t const* nz_idx;  ///< Rank map, or null when each ordinal is its own row
   uint32_t dtype_len;
-  int32_t dtype_len_in;
+  int32_t dtype_len_in;  ///< Physical type width, read by the decimal conversion
   bool is_decimal;
   int32_t first_row;  ///< First row the page outputs
   int32_t row_end;    ///< One past the last row the page outputs
@@ -1292,7 +1296,7 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
 
   bool const process_nulls = should_process_nulls(s);
   auto const* const nz_idx = page.nz_map->nz_idx;
-  auto const nz_count      = page.nz_map->nz_count;
+  auto const nz_count      = static_cast<uint32_t>(page.nz_map->nz_count);
 
   auto& ni = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
   cg::invoke_one(warp, [&] {
@@ -1309,10 +1313,9 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
   auto const is_decimal   = s->setup.col.logical_type.has_value() and
                           s->setup.col.logical_type->type == LogicalType::DECIMAL;
   auto const first_row = s->setup.first_row;
-  // Pages with nulls zero the null slots as the values are placed. Writing every row of the range
-  // turns the partial-sector stores of a sparse rank map into full-sector ones.
-  // Resolve the common output widths at compile time.
-  auto decode = [&]<uint32_t Width>() {
+  auto decode          = [&]<uint32_t Width>() {
+    // Pages with nulls zero the null slots as the values are placed. Writing every row of the range
+    // turns the partial-sector stores of a sparse rank map into full-sector ones.
     nz_register_delta::rank_map_output<Width> output{warp,
                                                      ni.data_out,
                                                      process_nulls ? nz_idx : nullptr,
@@ -1322,18 +1325,15 @@ __device__ __forceinline__ kernel_error::value_type decode_mapped_page(
                                                      first_row,
                                                      first_row + s->setup.num_rows,
                                                      process_nulls};
-    auto const error = nz_register_delta::decode_page(warp,
-                                                      s->stream.data_start,
-                                                      s->stream.data_end,
-                                                      static_cast<uint32_t>(nz_count),
-                                                      exchange,
-                                                      staged_header,
-                                                      output);
-    if (error == 0) { output.fill_tail(static_cast<uint32_t>(nz_count)); }
+    auto const error = nz_register_delta::decode_page(
+      warp, s->stream.data_start, s->stream.data_end, nz_count, exchange, staged_header, output);
+    if (error == 0) { output.fill_tail(nz_count); }
     return error;
   };
-  // A decimal read at a width other than its physical type's is converted as it is stored.
-  switch (is_decimal and dtype_len != static_cast<uint32_t>(dtype_len_in) ? 0 : dtype_len) {
+  // Resolve the common output widths at compile time. A decimal read at a width other than its
+  // physical type's is converted as it is stored, at run time.
+  bool const converts_decimal = is_decimal and dtype_len != static_cast<uint32_t>(dtype_len_in);
+  switch (converts_decimal ? 0 : dtype_len) {
     case 8: return decode.template operator()<8>();
     case 4: return decode.template operator()<4>();
     default: return decode.template operator()<0>();

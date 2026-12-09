@@ -81,7 +81,7 @@ inline __device__ uleb128_t get_uleb128(uint8_t const*& cur, uint8_t const* end)
  *
  * @return The decoded value
  */
-inline __device__ zigzag128_t zigzag_decode(uleb128_t u)
+[[nodiscard]] inline __device__ zigzag128_t zigzag_decode(uleb128_t u)
 {
   return static_cast<zigzag128_t>((u >> 1u) ^ -static_cast<zigzag128_t>(u & 1));
 }
@@ -115,9 +115,9 @@ inline __device__ zigzag128_t get_zz128(uint8_t const*& cur, uint8_t const* end)
  *
  * @return Whether the header is valid
  */
-inline __device__ bool is_valid_delta_header(uleb128_t block_size,
-                                             uleb128_t mini_block_count,
-                                             uleb128_t value_count)
+[[nodiscard]] inline __device__ bool is_valid_delta_header(uleb128_t block_size,
+                                                           uleb128_t mini_block_count,
+                                                           uleb128_t value_count)
 {
   constexpr uleb128_t max_count = cuda::std::numeric_limits<int32_t>::max();
   return not(mini_block_count == 0 or block_size == 0 or block_size > max_count or

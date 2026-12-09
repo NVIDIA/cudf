@@ -48,7 +48,6 @@ std::unique_ptr<cudf::column> column_from_scalar_dispatch::operator()<cudf::stri
 {
   if (size == 0) return make_empty_column(value.type());
 
-  auto const temp_mr = mr.get_temporary_mr();
   if (!value.is_valid(stream)) {
     return make_strings_column(
       size,
@@ -64,7 +63,7 @@ std::unique_ptr<cudf::column> column_from_scalar_dispatch::operator()<cudf::stri
 
   // fill the column with the scalar
   cuda::device_buffer<cudf::strings::detail::string_index_pair> indices(
-    stream, temp_mr, size, cuda::no_init);
+    stream, mr.get_temporary_mr(), size, cuda::no_init);
   auto const row_value =
     d_str.empty() ? cudf::strings::detail::string_index_pair{"", 0}
                   : cudf::strings::detail::string_index_pair{d_str.data(), d_str.size_bytes()};

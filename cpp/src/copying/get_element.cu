@@ -62,9 +62,8 @@ struct get_element_functor {
   {
     auto device_col = column_device_view::create(input, stream);
 
-    auto const temp_mr = mr.get_temporary_mr();
-    cudf::detail::device_scalar<string_view> temp_data(stream, temp_mr);
-    cudf::detail::device_scalar<bool> temp_valid(stream, temp_mr);
+    cudf::detail::device_scalar<string_view> temp_data(stream, mr.get_temporary_mr());
+    cudf::detail::device_scalar<bool> temp_valid(stream, mr.get_temporary_mr());
 
     device_single_thread(
       [buffer   = temp_data.data(),

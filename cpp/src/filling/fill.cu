@@ -115,11 +115,9 @@ struct out_of_place_fill_range_dispatch {
           0);
       }
 
-      auto ret_view      = p_ret->mutable_view();
-      using DeviceType   = cudf::device_storage_type_t<T>;
-      auto const temp_mr = mr.get_temporary_mr();
-      in_place_fill<DeviceType>(
-        ret_view, begin, end, value, stream, cudf::memory_resources{temp_mr, temp_mr});
+      auto ret_view    = p_ret->mutable_view();
+      using DeviceType = cudf::device_storage_type_t<T>;
+      in_place_fill<DeviceType>(ret_view, begin, end, value, stream, mr.as_temporary());
       p_ret->set_null_count(ret_view.null_count());
     }
 

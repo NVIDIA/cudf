@@ -104,15 +104,9 @@ struct out_of_place_copy_range_dispatch {
     }
 
     if (source_end != source_begin) {  // otherwise no-op
-      auto ret_view      = p_ret->mutable_view();
-      auto const temp_mr = mr.get_temporary_mr();
-      in_place_copy_range<T>(source,
-                             ret_view,
-                             source_begin,
-                             source_end,
-                             target_begin,
-                             stream,
-                             cudf::memory_resources{temp_mr, temp_mr});
+      auto ret_view = p_ret->mutable_view();
+      in_place_copy_range<T>(
+        source, ret_view, source_begin, source_end, target_begin, stream, mr.as_temporary());
       p_ret->set_null_count(ret_view.null_count());
     }
 
@@ -171,14 +165,13 @@ std::unique_ptr<cudf::column> out_of_place_copy_range_dispatch::operator()<cudf:
                                         target_indices->mutable_view().head(),
                                         target_contents.null_mask->data(),
                                         dict_target.null_count());
-  auto const temp_mr = mr.get_temporary_mr();
   cudf::type_dispatcher(new_indices.type(),
                         in_place_copy_range_dispatch{source_indices, new_indices},
                         source_begin,
                         source_end,
                         target_begin,
                         stream,
-                        cudf::memory_resources{temp_mr, temp_mr});
+                        mr.as_temporary());
   auto null_count     = new_indices.null_count();
   auto indices_column = std::make_unique<cudf::column>(
     new_indices.type(),

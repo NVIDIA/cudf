@@ -2650,6 +2650,7 @@ public final class Table implements AutoCloseable {
    * to pre-allocate all scratch and temporary space required for the state of `cudf::chunked_pack`.
    *
    * The caller is responsible for calling close on the returned `ChunkedPack` object.
+   * This table and `tempMemoryResource` must stay open until the `ChunkedPack` is closed.
    *
    * @param bounceBufferSize The size of bounce buffer that will be utilized to pack into
    * @param tempMemoryResource A memory resource that is used to satisfy allocations for
@@ -2676,6 +2677,7 @@ public final class Table implements AutoCloseable {
    * for scratch and temporary space required for the state of `cudf::chunked_pack`.
    *
    * The caller is responsible for calling close on the returned `ChunkedPack` object.
+   * This table must stay open until the `ChunkedPack` is closed.
    *
    * @param bounceBufferSize The size of bounce buffer that will be utilized to pack into
    * @return An instance of `ChunkedPack` that the caller must use to finish the operation.

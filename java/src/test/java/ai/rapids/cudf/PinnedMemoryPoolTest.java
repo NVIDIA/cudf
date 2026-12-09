@@ -305,6 +305,7 @@ class PinnedMemoryPoolTest extends CudfTestBase {
       consumer.get();
     } finally {
       executor.shutdownNow();
+      executor.awaitTermination(60, TimeUnit.SECONDS);
     }
   }
 
@@ -342,6 +343,7 @@ class PinnedMemoryPoolTest extends CudfTestBase {
       }
     } finally {
       executor.shutdownNow();
+      executor.awaitTermination(60, TimeUnit.SECONDS);
     }
     try (HostMemoryBuffer buf = PinnedMemoryPool.tryAllocate(poolSize)) {
       assertNotNull(buf);

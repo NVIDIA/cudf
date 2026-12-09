@@ -1341,6 +1341,121 @@ def test_datetime_combine_integer_time_unsupported(in_memory_engine: pl.GPUEngin
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pl.Date(),
+        pl.Datetime("ms"),
+        pl.Datetime("ns"),
+        pl.Datetime("us", time_zone="UTC"),
+        pl.Datetime("us", time_zone="America/New_York"),
+    ],
+    ids=repr,
+)
+@pytest.mark.parametrize(
+    "kwargs",
+    [
+        {},
+        {"year": 2010},
+        {"month": pl.col("month"), "day": pl.col("day")},
+        {"hour": 1, "minute": pl.col("month"), "microsecond": pl.col("us")},
+        {"second": 59, "microsecond": 1_500_000},
+    ],
+    ids=["none", "year", "month_day", "time", "leap_second"],
+)
+def test_datetime_replace(engine: pl.GPUEngine, dtype: pl.DataType, kwargs):
+    dates = pl.Series(
+        [
+            datetime.datetime(2024, 3, 15, 10, 20, 30, 123456),
+            datetime.datetime(1969, 12, 31, 23, 59, 59, 999999),
+            datetime.datetime(1900, 6, 15, 6, 30),
+            None,
+            datetime.datetime(2020, 1, 31),
+        ],
+        dtype=pl.Datetime("ns"),
+    )
+    if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+        dates = dates.dt.replace_time_zone(dtype.time_zone)
+    ldf = pl.LazyFrame(
+        {
+            "a": dates.cast(dtype),
+            "month": pl.Series([2, None, 12, 5, 7], dtype=pl.Int8),
+            "day": [29, 1, None, 3, 30],
+            "us": [0, 999_999, None, 5, 123],
+        }
+    )
+    q = ldf.select(pl.col("a").dt.replace(**kwargs))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "ambiguous",
+    ["earliest", "latest", "null", pl.col("ambiguous")],
+    ids=["earliest", "latest", "null", "column"],
+)
+def test_datetime_replace_ambiguous(engine: pl.GPUEngine, ambiguous):
+    ldf = pl.LazyFrame(
+        {
+            "a": pl.Series(
+                [datetime.datetime(2020, 10, 1, 1, 30)] * 3
+            ).dt.replace_time_zone("Europe/London"),
+            "ambiguous": ["earliest", "latest", "null"],
+        }
+    )
+    q = ldf.select(pl.col("a").dt.replace(day=25, ambiguous=ambiguous))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "dtype,kwargs",
+    [
+        (pl.Date(), {"month": 2, "day": 30}),
+        (pl.Date(), {"month": 13}),
+        (pl.Datetime("us"), {"year": 2023, "month": 2, "day": 29}),
+        (pl.Datetime("us"), {"hour": 24}),
+        (pl.Datetime("us"), {"minute": -1}),
+        (pl.Datetime("us"), {"microsecond": 1_000_000}),
+        (pl.Datetime("us", time_zone="Europe/London"), {"day": 25}),
+        (pl.Datetime("us", time_zone="Europe/London"), {"month": 3, "day": 29}),
+    ],
+    ids=repr,
+)
+def test_datetime_replace_raises(engine: pl.GPUEngine, dtype: pl.DataType, kwargs):
+    dates = pl.Series([datetime.datetime(2020, 10, 1, 1, 30)])
+    if isinstance(dtype, pl.Datetime) and dtype.time_zone is not None:
+        dates = dates.dt.replace_time_zone(dtype.time_zone)
+    ldf = pl.LazyFrame({"a": dates.cast(dtype)})
+    q = ldf.select(pl.col("a").dt.replace(**kwargs))
+    if is_streaming_engine(engine):
+        with pytest.RaisesGroup(pl.exceptions.ComputeError):
+            q.collect(engine=engine)
+    else:
+        with pytest.raises(pl.exceptions.ComputeError):
+            q.collect(engine=engine)
+
+
+@pytest.mark.parametrize(
+    "kwargs,exception",
+    [
+        ({"day": 1.0}, NotImplementedError),
+        ({"ambiguous": "bogus"}, pl.exceptions.InvalidOperationError),
+    ],
+    ids=["float_component", "invalid_ambiguous"],
+)
+def test_datetime_replace_translation_raises(
+    in_memory_engine: pl.GPUEngine, kwargs, exception
+):
+    ldf = pl.LazyFrame(
+        {
+            "a": pl.Series(
+                [datetime.datetime(2020, 1, 1)], dtype=pl.Datetime("us", "UTC")
+            )
+        }
+    )
+    q = ldf.select(pl.col("a").dt.replace(**kwargs))
+    assert_ir_translation_raises(q, in_memory_engine, exception)
+
+
 _OFFSET_BY_FIXED = [
     # Durations finer than the storage unit are rounded toward zero.
     "7ns",

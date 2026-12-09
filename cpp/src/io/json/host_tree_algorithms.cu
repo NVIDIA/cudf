@@ -127,7 +127,7 @@ std::vector<std::string> copy_strings_to_host_sync(
                                    0,
                                    options_view,
                                    stream,
-                                   mr.get_temporary_mr());
+                                   mr.as_temporary());
   auto to_host            = [stream, mr](auto const& col) {
     if (col.is_empty()) return std::vector<std::string>{};
     auto const scv     = cudf::strings_column_view(col);

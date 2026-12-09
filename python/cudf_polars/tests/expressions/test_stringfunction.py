@@ -1099,6 +1099,80 @@ def test_concat_str_with_boolean(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.mark.parametrize(
+    "format_string,args",
+    [
+        ("{}:{}", (pl.col("a"), pl.col("b"))),
+        ("{1}-{0}-{1}", (pl.col("a"), pl.col("b"))),
+        ("{{{}}}é{}{}", (pl.col("a"), pl.col("b"), pl.col("a"))),
+    ],
+)
+def test_format_placeholders(engine: pl.GPUEngine, format_string, args):
+    lf = pl.LazyFrame(
+        {"a": ["x", "y", "z", "a", "b", "c"], "b": ["🙂", "é", "c", "d", "e", "f"]}
+    )
+    q = lf.select(pl.format(format_string, *args).alias("formatted"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_format_named_placeholders(engine: pl.GPUEngine):
+    lf = pl.LazyFrame({"a": ["x", "y", "z", "a", "b", "c"]})
+    q = lf.select(pl.format("{a}/{a}"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_format_numeric_boolean_and_scalar_broadcast(engine: pl.GPUEngine):
+    lf = pl.LazyFrame({"number": [1, 2, 3, 4, 5, 6], "flag": [True, False] * 3})
+    q = lf.select(pl.format("n={} flag={}", pl.col("number"), pl.col("flag")))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_format_null_and_empty_inputs(engine: pl.GPUEngine):
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(["x", None, None], dtype=pl.String),
+            "all_null": pl.Series([None, None, None], dtype=pl.String),
+        }
+    )
+    assert_gpu_result_equal(
+        lf.select(pl.format("{}!", pl.col("a")), pl.format("{}?", pl.col("all_null"))),
+        engine=engine,
+    )
+    empty = pl.LazyFrame({"a": pl.Series([], dtype=pl.String)})
+    assert_gpu_result_equal(
+        empty.select(pl.format("value={}", pl.col("a"))), engine=engine
+    )
+
+
+def test_format_scalar_only_and_retained_format_plan(engine: pl.GPUEngine):
+    q = pl.LazyFrame({"a": range(6)}).select(pl.format("constant {{value}}"))
+    assert_gpu_result_equal(
+        q,
+        engine=engine,
+        collect_kwargs={"optimizations": pl.QueryOptFlags(simplify_expression=False)},
+    )
+
+    q = pl.LazyFrame({"a": ["x", "y", "z", "a", "b", "c"]}).select(
+        pl.format("prefix:{}", pl.col("a"))
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "series",
+    [
+        pl.Series("a", [None, None], dtype=pl.Null),
+        pl.Series("a", [1, 2], dtype=pl.Date),
+        pl.Series("a", [[1], [2]], dtype=pl.List(pl.Int64)),
+        pl.Series("a", ["x", "y"], dtype=pl.Categorical),
+    ],
+    ids=["null", "temporal", "nested", "categorical"],
+)
+def test_format_unsupported_input_conversion(engine: pl.GPUEngine, series):
+    q = pl.LazyFrame({"a": series}).select(pl.format("{}", pl.col("a")))
+    assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
 def test_split_regex_not_supported(engine: pl.GPUEngine):
     lf = pl.LazyFrame({"a": ["foo1bar", "baz456boo", "abc321"]})
 

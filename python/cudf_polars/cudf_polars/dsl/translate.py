@@ -1443,6 +1443,37 @@ def _translate_function(
     name, *options = node.function_data
     options = tuple(options)
     if isinstance(name, plrs._expr_nodes.StringFunction):
+        if name is plrs._expr_nodes.StringFunction.Format:
+            format_string, offsets = options
+            input_exprs = [
+                translator.translate_expr(n=n, schema=schema) for n in node.input
+            ]
+            string_dtype = DataType(pl.String())
+            segments: list[expr.Expr] = []
+            text = format_string.encode("utf-8")
+            previous_offset = 0
+            for offset, child in zip(offsets, input_exprs, strict=True):
+                segments.append(
+                    expr.Literal(
+                        string_dtype, text[previous_offset:offset].decode("utf-8")
+                    )
+                )
+                formatted_child: expr.Expr
+                if child.dtype != string_dtype:
+                    formatted_child = expr.Cast(string_dtype, strict=False, value=child)
+                else:
+                    formatted_child = child
+                segments.append(formatted_child)
+                previous_offset = offset
+            segments.append(
+                expr.Literal(string_dtype, text[previous_offset:].decode("utf-8"))
+            )
+            return expr.StringFunction(
+                dtype,
+                expr.StringFunction.Name.ConcatHorizontal,
+                ("", False),
+                *segments,
+            )
         if name in {
             plrs._expr_nodes.StringFunction.StripChars,
             plrs._expr_nodes.StringFunction.StripCharsStart,

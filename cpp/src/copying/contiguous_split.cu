@@ -399,10 +399,10 @@ namespace fused_for_impl {
 constexpr size_type threads_per_block = 256;
 
 /// Number of value bits represented by one byte.
-constexpr std::size_t bits_per_byte = std::numeric_limits<std::uint8_t>::digits;
+constexpr std::size_t bits_per_byte = cudf::detail::size_in_bits<std::uint8_t>();
 
 /// Number of bits written by each bitpacking store.
-constexpr std::size_t packing_word_bits = std::numeric_limits<std::uint32_t>::digits;
+constexpr std::size_t packing_word_bits = cudf::detail::size_in_bits<std::uint32_t>();
 
 /// Alignment of the descriptor area and every encoded segment in the wire buffer.
 constexpr std::size_t wire_alignment = 16;
@@ -430,7 +430,7 @@ constexpr std::int64_t lane_bytes = sizeof(std::uint64_t);
 constexpr int max_lanes = 8;
 
 /// Bit width of a lane whose values are stored raw.
-constexpr std::uint8_t raw_lane_bits = std::numeric_limits<std::uint64_t>::digits;
+constexpr std::uint8_t raw_lane_bits = cudf::detail::size_in_bits<std::uint64_t>();
 
 /// Alignment of the lane header and of each lane's stream within a lanes segment.
 constexpr std::size_t lane_alignment = sizeof(std::uint64_t);
@@ -439,7 +439,6 @@ static_assert(wire_alignment % lane_alignment == 0);
 // Every thread of a block then handles the same lane of every row it touches.
 static_assert(threads_per_block % max_lanes == 0 && cudf::detail::warp_size % max_lanes == 0);
 
-static_assert(packing_word_bits == sizeof(std::uint32_t) * bits_per_byte);
 static_assert(sizeof(detail::fused_for_segment) == segment_descriptor_bytes);
 
 /**
@@ -3618,7 +3617,7 @@ class fused_for_plan {
               temp_mr);
     CUDF_CUDA_TRY(
       scan_state.Init(num_tiles, device_data() + scan_state_offset, size - scan_state_offset));
-    constexpr int threads_per_block = 256;
+    using fused_for_impl::threads_per_block;
     fused_for_impl::initialize_segment_placement<<<cuda::ceil_div(num_tiles, threads_per_block),
                                                    threads_per_block,
                                                    0,

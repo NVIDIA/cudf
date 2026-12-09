@@ -572,7 +572,7 @@ TEST_F(FusedForTest, RejectsInvalidOptions)
   }
 }
 
-TEST_F(FusedForTest, RejectsMalformedEnvelope)
+TEST_F(FusedForTest, RejectsMalformedPayload)
 {
   cudf::test::fixed_width_column_wrapper<std::int64_t> column({1, 2, 3, 4, 5});
   cudf::table_view const input{{column}};

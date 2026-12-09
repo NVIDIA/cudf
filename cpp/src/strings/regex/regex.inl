@@ -136,11 +136,6 @@ __device__ __forceinline__ reclass_device reprog_device::get_class(int32_t id) c
   return _classes[id];
 }
 
-__device__ __forceinline__ bool reprog_device::is_empty() const
-{
-  return insts_counts() == 0 || get_inst(0).type == END;
-}
-
 __device__ __forceinline__ void reprog_device::store(void* buffer) const
 {
   if (_prog_size > MAX_SHARED_MEM) { return; }

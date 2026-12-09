@@ -354,6 +354,48 @@ def test_orc_read_skiprows():
     assert_eq(expected, got)
 
 
+@pytest.mark.parametrize("file_version", ["0.11", "0.12"])
+@pytest.mark.parametrize("use_index", [False, True])
+@pytest.mark.parametrize("num_rows", [1, 129, None])
+@pytest.mark.parametrize("dictionary_threshold", [0.0, 1.0])
+@pytest.mark.parametrize(
+    "column",
+    [
+        pa.array([["aa"], ["aa"], ["aa"]]),
+        pa.array([["a"], ["éé"]]),
+        pa.array(
+            [
+                [
+                    1500000000000000000
+                    + (i % 19) * 1000000000
+                    + (i % 7) * 1000000
+                ]
+                for i in range(1031)
+            ],
+            type=pa.list_(pa.timestamp("ns")),
+        ),
+    ],
+)
+def test_orc_nested_run_prefix(
+    file_version, use_index, num_rows, dictionary_threshold, column
+):
+    table = pa.table({"a": column})
+    buffer = BytesIO()
+    orc.write_table(
+        table,
+        buffer,
+        file_version=file_version,
+        compression="uncompressed",
+        dictionary_key_size_threshold=dictionary_threshold,
+    )
+    buffer.seek(0)
+    got = cudf.read_orc(
+        buffer, engine="cudf", num_rows=num_rows, use_index=use_index
+    )
+    expected = cudf.DataFrame.from_arrow(table.slice(0, num_rows))
+    assert_eq(expected, got)
+
+
 def test_orc_reader_uncompressed_block(datadir):
     path = datadir / "uncompressed_snappy.orc"
 

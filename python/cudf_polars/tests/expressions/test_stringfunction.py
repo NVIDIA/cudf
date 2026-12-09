@@ -4,13 +4,19 @@ from __future__ import annotations
 
 import string
 from functools import partial
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
 import polars as pl
+from polars import _plr as plrs
 
 from cudf_polars import execute_with_cudf
-from cudf_polars.dsl.translate import Translator
+from cudf_polars.containers import DataType
+from cudf_polars.dsl.expressions.literal import Literal
+from cudf_polars.dsl.expressions.string import StringFunction
+from cudf_polars.dsl.translate import Translator, _translate_function
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
@@ -1142,6 +1148,22 @@ def test_format_null_and_empty_inputs(engine: pl.GPUEngine):
     assert_gpu_result_equal(
         empty.select(pl.format("value={}", pl.col("a"))), engine=engine
     )
+
+
+def test_format_empty_string_lowering():
+    # Polars constant-folds pl.format("") before translation, so supply the
+    # equivalent Format node directly to exercise the empty-segment fallback.
+    node = SimpleNamespace(
+        function_data=(plrs._expr_nodes.StringFunction.Format, "", []), input=()
+    )
+    result = _translate_function(node, Mock(), DataType(pl.String()), {})
+
+    assert isinstance(result, StringFunction)
+    assert result.name is StringFunction.Name.ConcatHorizontal
+    assert result.options == ("", False)
+    assert len(result.children) == 1
+    assert isinstance(result.children[0], Literal)
+    assert result.children[0].value == ""
 
 
 def test_format_scalar_only_and_retained_format_plan(engine: pl.GPUEngine):

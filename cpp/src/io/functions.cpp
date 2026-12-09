@@ -487,7 +487,8 @@ orc_metadata read_orc_metadata(source_info const& src_info, cuda::stream_ref str
 
   return {{make_orc_column_schema(footer.types, 0, "")},
           footer.numberOfRows,
-          static_cast<size_type>(footer.stripes.size())};
+          static_cast<size_type>(footer.stripes.size()),
+          footer.calendar};
 }
 
 /**
@@ -740,6 +741,7 @@ table_input_metadata::table_input_metadata(table_metadata const& metadata)
       auto col_meta = column_in_metadata{name.name};
       if (name.is_nullable.has_value()) { col_meta.set_nullability(name.is_nullable.value()); }
       if (name.is_binary.value_or(false)) { col_meta.set_output_as_binary(true); }
+      if (name.is_file.value_or(false)) { col_meta.set_struct_column_as_file(); }
       if (name.type_length.has_value()) { col_meta.set_type_length(name.type_length.value()); }
       std::ranges::transform(name.children, std::back_inserter(col_meta.children), process_node);
       return col_meta;
@@ -1055,6 +1057,12 @@ void parquet_writer_options_base::set_column_index_truncate_length(int32_t size_
   _column_index_truncate_length = size_bytes;
 }
 
+void parquet_writer_options_base::set_statistics_truncate_length(int32_t size_bytes)
+{
+  CUDF_EXPECTS(size_bytes >= 0, "Statistics truncate length cannot be negative.");
+  _statistics_truncate_length = size_bytes;
+}
+
 void parquet_writer_options_base::set_dictionary_policy(dictionary_policy policy)
 {
   _dictionary_policy = policy;
@@ -1182,6 +1190,14 @@ BuilderT& parquet_writer_options_builder_base<BuilderT, OptionsT>::column_index_
   int32_t val)
 {
   _options.set_column_index_truncate_length(val);
+  return static_cast<BuilderT&>(*this);
+}
+
+template <class BuilderT, class OptionsT>
+BuilderT& parquet_writer_options_builder_base<BuilderT, OptionsT>::statistics_truncate_length(
+  int32_t val)
+{
+  _options.set_statistics_truncate_length(val);
   return static_cast<BuilderT&>(*this);
 }
 

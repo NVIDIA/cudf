@@ -58,7 +58,6 @@ TEST_F(StringsReplaceRegexTest, InvalidRegex)
 {
   // these are quantifiers that do not have a preceding character/class
   EXPECT_THROW(cudf::strings::regex_program::create("*"), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("|"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("+"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("ab(*)"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("\\"), cudf::logic_error);
@@ -67,16 +66,29 @@ TEST_F(StringsReplaceRegexTest, InvalidRegex)
 
 TEST_F(StringsReplaceRegexTest, WithEmptyPattern)
 {
-  std::vector<char const*> h_strings{"asd", "xcv"};
-  cudf::test::strings_column_wrapper strings(
-    h_strings.begin(), h_strings.end(), cudf::test::iterators::nulls_from_nullptrs(h_strings));
-  auto strings_view = cudf::strings_column_view(strings);
+  auto input = cudf::test::strings_column_wrapper({"asd", "xcv", "", "日a", ""}, {1, 1, 1, 1, 0});
+  auto sv    = cudf::strings_column_view(input);
 
-  auto empty_pattern = std::string("");
-  auto repl          = cudf::string_scalar("bbb");
-  auto prog          = cudf::strings::regex_program::create(empty_pattern);
-  auto results       = cudf::strings::replace_re(strings_view, *prog, repl);
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, strings);
+  // an empty pattern matches before and after each character
+  auto repl = cudf::string_scalar("_");
+  auto expected =
+    cudf::test::strings_column_wrapper({"_a_s_d_", "_x_c_v_", "_", "_日_a_", ""}, {1, 1, 1, 1, 0});
+  for (auto const pattern : {"", "(?:)", "(?i)"}) {
+    auto prog    = cudf::strings::regex_program::create(pattern);
+    auto results = cudf::strings::replace_re(sv, *prog, repl);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  }
+
+  auto prog    = cudf::strings::regex_program::create("");
+  auto results = cudf::strings::replace_re(sv, *prog, repl, 2);
+  auto expected_max =
+    cudf::test::strings_column_wrapper({"_a_sd", "_x_cv", "_", "_日_a", ""}, {1, 1, 1, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected_max);
+
+  results  = cudf::strings::replace_with_backrefs(sv, *prog, "[${0}]");
+  expected = cudf::test::strings_column_wrapper(
+    {"[]a[]s[]d[]", "[]x[]c[]v[]", "[]", "[]日[]a[]", ""}, {1, 1, 1, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
 TEST_F(StringsReplaceRegexTest, EmptyInput)
@@ -422,6 +434,7 @@ TEST_F(StringsReplaceRegexTest, ReplaceBackrefsRegexErrorTest)
   // group index(3) exceeds the group count(2)
   auto prog = cudf::strings::regex_program::create("(\\w).(\\w)");
   EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, "\\3"), cudf::logic_error);
+  // the empty pattern has no capture groups
   prog = cudf::strings::regex_program::create("");
   EXPECT_THROW(cudf::strings::replace_with_backrefs(view, *prog, "\\1"), cudf::logic_error);
   prog = cudf::strings::regex_program::create("(\\w)");

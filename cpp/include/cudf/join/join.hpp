@@ -7,6 +7,7 @@
 
 #include <cudf/ast/expressions.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/transform.hpp>
 #include <cudf/types.hpp>
 #include <cudf/udf.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -16,6 +17,7 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/buffer>
 #include <cuda/std/limits>
 #include <cuda/stream>
 
@@ -23,6 +25,7 @@
 #include <cstdint>
 #include <memory>
 #include <optional>
+#include <span>
 #include <string>
 #include <utility>
 
@@ -94,27 +97,6 @@ constexpr size_type JoinNoMatch = cuda::std::numeric_limits<size_type>::min();
  * join object and left table must outlive it.
  */
 struct join_match_context {
-  /// @deprecated Since 26.12. Use left_table(); this field will be removed in 27.02.
-  [[deprecated("Use left_table(); _left_table will be removed in 27.02.")]]
-  table_view _left_table;
-
-  /// @deprecated Since 26.12. Use match_counts(); this field will be removed in 27.02.
-  [[deprecated("Use match_counts(); _match_counts will be removed in 27.02.")]]
-  std::unique_ptr<rmm::device_uvector<size_type>> _match_counts;
-
-  /**
-   * @brief Construct a join_match_context
-   *
-   * @deprecated Since 26.12. Use a join object's `*_join_match_context()` factory; this
-   * constructor will be removed in 27.02.
-   *
-   * @param left_table View of the left table involved in the join operation
-   * @param match_counts Device vector containing the count of matching rows in the right table
-   *                     for each row in the left table
-   */
-  [[deprecated("Use a *_join_match_context() factory; this constructor will be removed in 27.02.")]]
-  join_match_context(table_view const& left_table,
-                     std::unique_ptr<rmm::device_uvector<size_type>> match_counts);
   join_match_context(join_match_context const&)            = delete;
   join_match_context& operator=(join_match_context const&) = delete;
   join_match_context(join_match_context&&) noexcept;  ///< Move constructor
@@ -152,9 +134,12 @@ struct join_match_context {
    * @throw std::invalid_argument If the context has no match counts
    *
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Number of row index pairs
    */
-  [[nodiscard]] std::size_t output_size(cuda::stream_ref stream = cudf::get_default_stream()) const;
+  [[nodiscard]] std::size_t output_size(
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
 
  private:
   friend struct detail::join_match_state;
@@ -163,7 +148,9 @@ struct join_match_context {
                      std::unique_ptr<rmm::device_uvector<size_type>> match_counts,
                      std::unique_ptr<detail::join_match_state> state);
 
-  std::unique_ptr<detail::join_match_state> _state;  ///< Join-specific cached state
+  table_view _left_table;                                         ///< Left table of the join
+  std::unique_ptr<rmm::device_uvector<size_type>> _match_counts;  ///< Per-row match counts
+  std::unique_ptr<detail::join_match_state> _state;               ///< Join-specific cached state
 };
 
 /**
@@ -463,7 +450,7 @@ filter_join_indices(cudf::table_view const& left,
  * @return A pair containing the exact number of pairs that `filter_join_indices` would produce
  *         and the per-output contribution counts that sum to that number.
  */
-[[nodiscard]] std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>>
+[[nodiscard]] std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_output_size(
   cudf::table_view const& left,
   cudf::table_view const& right,
@@ -522,13 +509,23 @@ filter_join_indices_output_size(
  * The first parameter is a pointer to a bool that the function must set to `true` or `false`.
  * For both null-aware and non-null-aware predicates, the output value is uninitialized and must
  * be set on every execution path.
- * The remaining parameters correspond to columns in the left table followed by the right table.
+ * The remaining parameters correspond to columns in the left table, then the right table, then
+ * `extra_inputs`. Extra scalars are broadcast to every pair and extra columns are read at the
+ * pair's index in `left_indices`/`right_indices`, so they must have as many rows as the maps.
  * The CUDA function may return `cudf::errc` instead of `void` to report evaluation errors.
- * PTX modules functions must return `cudf::errc` as a 32-bit integer status.
+ * PTX predicates must return a 32-bit `cudf::errc` status and use physical storage types
+ * for the inputs and output. The PTX output argument is `uint8_t*`.
+ * If `user_data` is provided, the predicate takes `void*`, then the `cudf::size_type` left
+ * and right row indices, followed by the output pointer and input values. With `null_aware::YES`,
+ * the inputs are `cuda::std::optional` values and the output is `cuda::std::optional<bool>*`
+ * for CUDA source or `cuda::std::optional<uint8_t>*` for PTX. A null output rejects the pair.
+ * An evaluation error's row index identifies the row in `left`.
  *
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw std::invalid_argument if left_indices and right_indices have different sizes.
+ * @throw std::invalid_argument if an extra input column's size differs from left_indices'.
+ * @throw std::invalid_argument if an extra input is not a fixed-width or string type.
  * @throw cudf::jit_compilation_error if predicate_code fails to compile.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.
  *
@@ -538,7 +535,10 @@ filter_join_indices_output_size(
  * @param right_indices Device span of row indices in the right table from hash join.
  * @param predicate_code String containing CUDA device code for predicate function.
  * @param join_kind The type of join operation. Must be INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
- * @param is_ptx Whether predicate_code contains PTX assembly instead of CUDA C++.
+ * @param source_type Whether predicate_code contains CUDA C++ or PTX assembly.
+ * @param is_null_aware Whether the predicate receives row inputs as optional values.
+ * @param user_data Caller-owned device data passed to the predicate.
+ * @param extra_inputs Scalars or per-pair columns passed to the predicate after the table columns.
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *
@@ -553,9 +553,57 @@ filter_join_indices_jit(cudf::table_view const& left,
                         cudf::device_span<size_type const> right_indices,
                         std::string const& predicate_code,
                         cudf::join_kind join_kind,
-                        bool is_ptx               = false,
-                        cuda::stream_ref stream   = cudf::get_default_stream(),
+                        udf_source_type source_type                   = udf_source_type::CUDA,
+                        null_aware is_null_aware                      = null_aware::NO,
+                        std::optional<void*> user_data                = std::nullopt,
+                        std::span<transform_input const> extra_inputs = {},
+                        cuda::stream_ref stream                       = cudf::get_default_stream(),
                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
+
+/**
+ * @brief Filters join indices using a precompiled LTO IR, FATBIN, or PTX predicate.
+ *
+ * Same join semantics and `extra_inputs` as the string overload of `filter_join_indices_jit`.
+ * The predicate must be an `extern "C"` function named `transform` returning a 32-bit `cudf::errc`
+ * status. Inputs and the output use their physical storage types, e.g. the BOOL8 output is passed
+ * as `uint8_t*` (`cuda::std::optional<uint8_t>*` if null-aware). For PTX, the first function and
+ * references to it are renamed to `transform` before linking, and the PTX must be null-terminated.
+ *
+ * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
+ * @throw std::invalid_argument if left_indices and right_indices have different sizes.
+ * @throw std::invalid_argument if an extra input column's size differs from left_indices'.
+ * @throw std::invalid_argument if an extra input is not a fixed-width or string type.
+ * @throw cudf::evaluation_error if the predicate reports an evaluation error.
+ *
+ * @param left The left table for predicate evaluation (conditional columns only).
+ * @param right The right table for predicate evaluation (conditional columns only).
+ * @param left_indices Device span of row indices in the left table.
+ * @param right_indices Device span of row indices in the right table.
+ * @param udf The LTO-IR, FATBIN, or PTX fragment containing the predicate.
+ * @param join_kind The type of join operation. Must be INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
+ * @param binary_type The type of the binary provided in `udf`.
+ * @param is_null_aware Whether the predicate receives row inputs as optional values.
+ * @param user_data Caller-owned device data passed to the predicate.
+ * @param extra_inputs Scalars or per-pair columns passed to the predicate after the table columns.
+ * @param stream CUDA stream used for kernel launches and memory operations.
+ * @param mr Device memory resource used to allocate output indices.
+ *
+ * @return A pair of device vectors [filtered_left_indices, filtered_right_indices].
+ */
+std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
+          std::unique_ptr<rmm::device_uvector<size_type>>>
+filter_join_indices_jit_lto(cudf::table_view const& left,
+                            cudf::table_view const& right,
+                            cudf::device_span<size_type const> left_indices,
+                            cudf::device_span<size_type const> right_indices,
+                            std::span<uint8_t const> udf,
+                            cudf::join_kind join_kind,
+                            lto_binary_type binary_type,
+                            null_aware is_null_aware                      = null_aware::NO,
+                            std::optional<void*> user_data                = std::nullopt,
+                            std::span<transform_input const> extra_inputs = {},
+                            cuda::stream_ref stream   = cudf::get_default_stream(),
+                            cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Filters join indices using a JIT-compiled predicate from an AST expression.
@@ -563,6 +611,7 @@ filter_join_indices_jit(cudf::table_view const& left,
  * This overload converts an AST expression referencing columns from both left and right
  * tables into JIT-compiled CUDA code and uses it to filter the join index pairs.
  * The input-map contract and join semantics are the same as `filter_join_indices`.
+ * Evaluation errors identify a row in `left`.
  *
  * @throw std::invalid_argument if join_kind is not INNER_JOIN, LEFT_JOIN, or FULL_JOIN.
  * @throw cudf::evaluation_error if the predicate reports an evaluation error.

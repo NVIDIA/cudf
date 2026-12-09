@@ -19,8 +19,6 @@ from pathlib import Path
 from statistics import mean
 from typing import TYPE_CHECKING, Any
 
-from rapidsmpf.utils.string import format_bytes
-
 from cudf_benchmarks.polars.utils import SuccessRecord, record_from_dict
 
 _DESCRIPTION = (
@@ -32,6 +30,29 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
 
     from cudf_benchmarks.polars.utils import FailedRecord
+
+
+def format_bytes(nbytes: float) -> str:
+    """
+    Format a byte count with binary units.
+
+    This reader also ships in the CPU-only wheel, which does not install ``rapidsmpf``.
+
+    Parameters
+    ----------
+    nbytes
+        Number of bytes.
+
+    Returns
+    -------
+    The size with the largest unit that keeps it below 1024, e.g. ``"4.77 MiB"``.
+    """
+    n = float(nbytes)
+    for unit in ("B", "KiB", "MiB", "GiB", "TiB"):
+        if abs(n) < 1024:
+            return f"{int(n)} {unit}" if n.is_integer() else f"{n:.2f} {unit}"
+        n /= 1024
+    return f"{n:.2f} PiB"
 
 
 def load_runs(path: Path) -> list[dict[str, Any]]:

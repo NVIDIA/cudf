@@ -34,6 +34,7 @@
 #include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/gather.h>
+#include <thrust/scan.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
 
@@ -77,17 +78,27 @@ struct string_prefix_extractor {
   PrefixKey null_prefix;
 };
 
-/// True for positions whose sorted prefix equals a neighbour's.
-template <typename PrefixKey>
-struct has_tied_prefix {
+/// True for sorted positions whose row ties with the previous row's prefix but is not equal to it.
+template <typename PrefixKey, bool has_nulls>
+struct differs_from_previous {
   __device__ bool operator()(size_type position) const
   {
-    return (position > 0 and sorted_prefixes[position - 1] == sorted_prefixes[position]) or
-           (position + 1 < size and sorted_prefixes[position] == sorted_prefixes[position + 1]);
+    if (position == 0 or sorted_prefixes[position - 1] != sorted_prefixes[position]) {
+      return false;
+    }
+    auto const lhs = sorted_rows[position - 1];
+    auto const rhs = sorted_rows[position];
+    if constexpr (has_nulls) {
+      bool const lhs_null{d_column.is_null(lhs)};
+      bool const rhs_null{d_column.is_null(rhs)};
+      if (lhs_null or rhs_null) { return lhs_null != rhs_null; }
+    }
+    return d_column.element<string_view>(lhs) != d_column.element<string_view>(rhs);
   }
 
+  column_device_view const d_column;
   PrefixKey const* sorted_prefixes;
-  size_type size;
+  size_type const* sorted_rows;
 };
 
 /**
@@ -253,14 +264,33 @@ struct column_sorted_order_fn {
     }
 
     // Rows with tied prefixes already sit in the right range of positions, so sorting them by
-    // comparison among themselves puts each one in its final position.
+    // comparison among themselves puts each one in its final position. A run of tied prefixes
+    // needs that only if it holds different strings: both scans spread that fact over the run.
+    auto unordered = cuda::device_buffer<uint8_t>(stream, temp_mr, size, cuda::no_init);
+    thrust::transform(
+      exec,
+      rows,
+      rows + size,
+      unordered.begin(),
+      differs_from_previous<PrefixKey, has_nulls>{keys, sorted_prefixes.data(), sorted_rows});
+    thrust::inclusive_scan_by_key(exec,
+                                  sorted_prefixes.begin(),
+                                  sorted_prefixes.end(),
+                                  unordered.begin(),
+                                  unordered.begin(),
+                                  cuda::std::equal_to{},
+                                  cuda::maximum{});
+    thrust::inclusive_scan_by_key(exec,
+                                  cuda::std::make_reverse_iterator(sorted_prefixes.end()),
+                                  cuda::std::make_reverse_iterator(sorted_prefixes.begin()),
+                                  cuda::std::make_reverse_iterator(unordered.end()),
+                                  cuda::std::make_reverse_iterator(unordered.end()),
+                                  cuda::std::equal_to{},
+                                  cuda::maximum{});
     auto tied = cuda::device_buffer<size_type>(stream, temp_mr, size, cuda::no_init);
     auto const num_tied =
-      thrust::copy_if(exec,
-                      rows,
-                      rows + size,
-                      tied.begin(),
-                      has_tied_prefix<PrefixKey>{sorted_prefixes.data(), size}) -
+      thrust::copy_if(
+        exec, rows, rows + size, unordered.begin(), tied.begin(), cuda::std::identity{}) -
       tied.begin();
     auto comp = string_prefix_comparator<PrefixKey, has_nulls>{
       keys, prefixes.data(), ascending, null_precedence};

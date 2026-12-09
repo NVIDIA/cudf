@@ -138,6 +138,16 @@ engine.shutdown()
 `engine.shutdown()` stops the GPU worker processes (rank actors) and, if the engine started Ray itself,
 also calls `ray.shutdown()`. It is idempotent, so calling it twice is safe.
 
+## Struct projections in file scans
+
+With Polars 2.2, cudf-polars falls back to the CPU for Parquet and NDJSON scans
+when a query may need only part of a struct, including structs inside lists.
+Direct scans and direct column additions that preserve every whole struct
+can run on the GPU. The Polars scan visitor exposes top-level columns as its
+finest projection detail. Polars disables struct-field pruning in the plan it
+prepares for GPU collection, including when collection falls back. Use
+`query.collect(engine="in-memory")` to prune unused fields on the CPU.
+
 ## Sink behavior
 
 When a streaming engine is used, sink operations such as `df.sink_parquet("my_path")` always produce

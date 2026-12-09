@@ -17,7 +17,7 @@ from cudf_polars.testing.asserts import (
     assert_ir_translation_raises,
 )
 from cudf_polars.testing.engine_utils import is_streaming_engine
-from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21, POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Iterator
@@ -1244,7 +1244,10 @@ def test_scan_lake_deletions_sliced(
     deleted_rows_scan: pl.LazyFrame,
     query: Any,
 ) -> None:
-    if request.node.callspec.params["deleted_positions"] == "past_file_ends":
+    if (
+        POLARS_VERSION_LT_22
+        and request.node.callspec.params["deleted_positions"] == "past_file_ends"
+    ):
         request.applymarker(
             pytest.mark.xfail(
                 reason="https://github.com/pola-rs/polars/issues/30407",

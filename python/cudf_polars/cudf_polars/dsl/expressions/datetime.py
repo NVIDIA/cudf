@@ -20,6 +20,7 @@ import pylibcudf as plc
 from cudf_polars.containers import Column, DataType
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
 from cudf_polars.dsl.utils.reshape import broadcast
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from typing import Self
@@ -1100,12 +1101,9 @@ def _scale_ticks(
         ),
         stream=stream,
     )
-    return plc.copying.copy_if_else(
-        _wrapping(plc.binaryop.BinaryOperator.MUL, ticks, factor, stream),
-        plc.Scalar.from_py(None, _INT64, stream=stream),
-        in_range,
-        stream=stream,
-    )
+    scaled = _wrapping(plc.binaryop.BinaryOperator.MUL, ticks, factor, stream)
+    # The comparison propagates input nulls, which bools_to_mask marks invalid.
+    return scaled.with_mask(*plc.transform.bools_to_mask(in_range, stream=stream))
 
 
 class TemporalFunction(Expr):
@@ -1119,6 +1117,7 @@ class TemporalFunction(Expr):
         ConvertTimeZone = auto()
         DSTOffset = auto()
         Date = auto()
+        DateDiff = auto()
         Datetime = auto()
         DatetimeFunction = auto()
         Day = auto()
@@ -1548,20 +1547,22 @@ class TemporalFunction(Expr):
             (column,) = columns
             source_ns = _unit_to_nanoseconds_conversion[column.obj.type().id()]
             target_ns = self._TOTAL_COMPONENT_NANOSECONDS[self.name]
-            # Reinterpret the duration's integer tick count as int64.
+            # Extract the tick count as Int64 or Float64 (for fractional totals).
             casted = column.astype(self.dtype, stream=df.stream)
-            if source_ns >= target_ns:
-                # Coarser (or equal) storage unit: exact integer multiply.
+            if source_ns == target_ns:
+                return casted
+            if source_ns > target_ns:
                 op = plc.binaryop.BinaryOperator.MUL
                 factor = source_ns // target_ns
+                if not POLARS_VERSION_LT_22 and self.dtype.id() == plc.TypeId.INT64:
+                    return Column(
+                        _scale_ticks(casted.obj, factor, df.stream), dtype=self.dtype
+                    )
             else:
                 # Finer storage unit: integer divide. libcudf (like polars)
                 # truncates toward zero for signed integer division.
                 op = plc.binaryop.BinaryOperator.DIV
                 factor = target_ns // source_ns
-            if factor == 1:
-                # Storage unit already matches the requested unit.
-                return casted
             result = plc.binaryop.binary_operation(
                 casted.obj,
                 plc.Scalar.from_py(

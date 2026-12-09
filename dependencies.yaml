@@ -730,7 +730,7 @@ files:
   test_cudf_polars_compat:
     output: none
     matrix:
-      polars_compat_version: ["2.0", "2.1"]
+      polars_compat_version: ["2.0", "2.1", "2.2"]
     includes:
       - test_cudf_polars_compat
   test_cudf_polars_quent:
@@ -1142,7 +1142,7 @@ dependencies:
           - &nvidia_ml_py nvidia-ml-py>=12
           - nvtx>=0.2.1
           - packaging
-          - polars>=2.0,<2.2
+          - polars>=2.0,<2.3
   run_cudf_polars_dask:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1947,5 +1947,9 @@ dependencies:
               polars_compat_version: "2.1"
             packages:
               - polars==2.1.*
+          - matrix:
+              polars_compat_version: "2.2"
+            packages:
+              - polars==2.2.*
           - matrix:
             packages:

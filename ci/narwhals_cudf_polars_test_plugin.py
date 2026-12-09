@@ -8,6 +8,10 @@ from __future__ import annotations
 from typing import TYPE_CHECKING
 
 import pytest
+from cudf_polars.utils.versions import (
+    POLARS_VERSION_LT_21,
+    POLARS_VERSION_LT_22,
+)
 
 if TYPE_CHECKING:
     from collections.abc import Mapping
@@ -21,7 +25,7 @@ TESTS_TO_SKIP: Mapping[str, str] = {
 }
 
 
-EXPECTED_FAILURES: Mapping[str, str] = {
+EXPECTED_FAILURES: dict[str, str] = {
     "tests/expr_and_series/dt/convert_time_zone_test.py::test_convert_time_zone[polars[lazy]]": "https://github.com/NVIDIA/cudf/issues/23935",
     "tests/expr_and_series/dt/convert_time_zone_test.py::test_convert_time_zone_from_none[polars[lazy]]": "https://github.com/NVIDIA/cudf/issues/23935",
     "tests/expr_and_series/dt/replace_time_zone_test.py::test_replace_time_zone[polars[lazy]]": "https://github.com/NVIDIA/cudf/issues/23935",
@@ -30,9 +34,15 @@ EXPECTED_FAILURES: Mapping[str, str] = {
     "tests/expr_and_series/str/zfill_test.py::test_str_zfill[polars[lazy]-non_ascii_plus_w3]": "cudf-polars zfill only supports ascii strings.",
     "tests/expr_and_series/str/zfill_test.py::test_str_zfill[polars[lazy]-non_ascii_plus_w4]": "cudf-polars zfill only supports ascii strings.",
     "tests/expr_and_series/str/zfill_test.py::test_str_zfill[polars[lazy]-non_ascii_sign_w5]": "cudf-polars zfill only supports ascii strings.",
-    "tests/expr_and_series/first_last_test.py::test_first_expr_in_group_by[polars[lazy]]": "Polars 2.1 panics converting the BinaryOffset dtype of a row-encoded multi-key sort_by to Python, and the panic poisons the visitor so there is no CPU fallback: https://github.com/NVIDIA/cudf/issues/24843",
-    "tests/expr_and_series/first_last_test.py::test_first_expr_broadcasting[polars[lazy]]": "Polars 2.1 panics converting the BinaryOffset dtype of a row-encoded multi-key sort_by to Python, and the panic poisons the visitor so there is no CPU fallback: https://github.com/NVIDIA/cudf/issues/24843",
 }
+
+if not POLARS_VERSION_LT_21 and POLARS_VERSION_LT_22:
+    EXPECTED_FAILURES.update(
+        {
+            "tests/expr_and_series/first_last_test.py::test_first_expr_in_group_by[polars[lazy]]": "https://github.com/NVIDIA/cudf/issues/24843",
+            "tests/expr_and_series/first_last_test.py::test_first_expr_broadcasting[polars[lazy]]": "https://github.com/NVIDIA/cudf/issues/24843",
+        }
+    )
 
 
 def pytest_configure(config: pytest.Config) -> None:

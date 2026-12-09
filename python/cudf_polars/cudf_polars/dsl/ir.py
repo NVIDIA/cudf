@@ -4071,13 +4071,7 @@ class HStack(IR):
         """Evaluate and return a dataframe."""
         columns = [c.evaluate(df) for c in exprs]
         if should_broadcast:
-            columns = broadcast(
-                *columns,
-                target_length=(
-                    df.num_rows if df.num_columns != 0 or df.num_rows != 0 else None
-                ),
-                stream=df.stream,
-            )
+            columns = broadcast(*columns, target_length=df.num_rows, stream=df.stream)
         else:  # pragma: no cover; streaming rewrites HStack(False)
             # Polars ensures this is true, but let's make sure nothing
             # went wrong. In this case, the parent node is
@@ -4459,12 +4453,9 @@ class MapFunction(IR):
         if self.name == "explode":
             if len(self.options) == 1:
                 (to_explode,) = self.options
+                empty_as_null = keep_nulls = True
             else:
-                (to_explode, _, keep_nulls) = self.options
-                if not keep_nulls:
-                    raise NotImplementedError(
-                        "Explode an empty or null list/array"
-                    )  # pragma: no cover
+                to_explode, empty_as_null, keep_nulls = self.options
             if len(to_explode) > 1:
                 # TODO: straightforward, but need to error check
                 # polars requires that all to-explode columns have the
@@ -4474,7 +4465,7 @@ class MapFunction(IR):
                 isinstance(df.schema[name].polars_type, pl.Array) for name in to_explode
             ):
                 raise NotImplementedError("Explode on Array is not supported")
-            self.options = (tuple(to_explode),)
+            self.options = (tuple(to_explode), empty_as_null, keep_nulls)
         elif self.name == "unpivot":
             indices, pivotees, variable_name, value_name = self.options
             value_name = "value" if value_name is None else value_name
@@ -4571,9 +4562,31 @@ class MapFunction(IR):
             # Don't think this appears in a plan tree from python
             return df  # pragma: no cover
         elif name == "explode":
-            ((to_explode,),) = options
+            (to_explode,), empty_as_null, keep_nulls = options
             index = df.column_names.index(to_explode)
             subset = df.column_names_set - {to_explode}
+            # libcudf's outer explode emits one row for every empty or null
+            # list. Filter only the parent lists Polars wants to drop.
+            if not empty_as_null or not keep_nulls:
+                lists = df.column_map[to_explode].obj
+                bool_dtype = DataType(pl.Boolean())
+                if empty_as_null:
+                    keep = plc.unary.is_valid(lists, stream=df.stream)
+                else:
+                    lengths = plc.lists.count_elements(lists, stream=df.stream)
+                    op = (
+                        plc.binaryop.BinaryOperator.NULL_NOT_EQUALS
+                        if keep_nulls
+                        else plc.binaryop.BinaryOperator.NOT_EQUAL
+                    )
+                    keep = plc.binaryop.binary_operation(
+                        lengths,
+                        plc.Scalar.from_py(0, lengths.type(), stream=df.stream),
+                        op,
+                        bool_dtype.plc_type,
+                        stream=df.stream,
+                    )
+                df = df.filter(Column(keep, dtype=bool_dtype))
             return DataFrame.from_table(
                 plc.lists.explode_outer(df.table, index, stream=df.stream),
                 df.column_names,
@@ -4784,9 +4797,10 @@ class HConcat(IR):
                 ordered = [by_name[name] for name in schema]
                 result = DataFrame(ordered, stream=stream)
             else:
-                max_rows = max(df.num_rows for df in dfs)
-                if strict and any(df.num_rows != max_rows for df in dfs):
-                    heights = [df.num_rows for df in dfs]
+                # A frame with neither rows nor columns is neutral in a horizontal concat.
+                heights = [df.num_rows for df in dfs if df.num_columns or df.num_rows]
+                max_rows = max(heights, default=0)
+                if strict and any(height != max_rows for height in heights):
                     msg = (
                         f"cannot concat DataFrames horizontally"
                         f" with strict=True: height mismatch {heights}"
@@ -4811,9 +4825,11 @@ class HConcat(IR):
                                 stream=stream,
                             )
                             for df in dfs
+                            if df.num_columns
                         )
                     ),
                     stream=stream,
+                    num_rows=max_rows,
                 )
 
         return result

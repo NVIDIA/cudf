@@ -21,7 +21,7 @@ from cudf_polars.testing.asserts import (
 )
 from cudf_polars.testing.engine_utils import is_streaming_engine
 from cudf_polars.typing import Duration
-from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21, POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from cudf_polars.typing import RankMethod
@@ -586,6 +586,27 @@ def test_range_rolling_nested_window_decomposition_raises() -> None:
 def test_over_group_various(engine: pl.GPUEngine, df, expr):
     q = df.select(expr)
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.skipif(
+    POLARS_VERSION_LT_22, reason="Polars 2.2 broadcasts literal windows"
+)
+@pytest.mark.parametrize(
+    "inner", [pl.lit(5), pl.lit(-5).abs(), pl.lit("abc").str.len_chars()]
+)
+def test_literal_window_falls_back(in_memory_engine: pl.GPUEngine, inner):
+    query = pl.LazyFrame({"g": [1, 1, 2]}).select(inner.over("g").sum())
+    optimizations = pl.QueryOptFlags(simplify_expression=False)
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="Scalar-only window expressions"
+    ):
+        query.collect(engine=in_memory_engine, optimizations=optimizations)
+    assert_frame_equal(
+        query.collect(
+            engine=pl.GPUEngine(raise_on_fail=False), optimizations=optimizations
+        ),
+        query.collect(engine="in-memory", optimizations=optimizations),
+    )
 
 
 def test_window_over_group_sum_all_null_group_is_zero(engine: pl.GPUEngine, df):

@@ -10,6 +10,7 @@ from decimal import Decimal
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
@@ -21,7 +22,7 @@ from cudf_polars.testing.asserts import (
     assert_ir_translation_raises,
 )
 from cudf_polars.testing.engine_utils import is_streaming_engine
-from cudf_polars.utils.versions import POLARS_VERSION_LT_21
+from cudf_polars.utils.versions import POLARS_VERSION_LT_21, POLARS_VERSION_LT_22
 
 
 @pytest.fixture
@@ -545,6 +546,30 @@ def test_groupby_sort_by_multiple_order_keys_in_memory(
     assert_gpu_result_equal(q, engine=in_memory_engine, check_row_order=True)
 
 
+@pytest.mark.skipif(POLARS_VERSION_LT_22, reason="Polars 2.2 exposes row_encode")
+def test_groupby_sort_by_multiple_order_keys_falls_back(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    df = pl.LazyFrame(
+        {
+            "g": [1, 1, 1, 2],
+            "x": [None, 4, 9, 3],
+            "a": [9, None, None, 7],
+            "b": [9, 8, 7, 7],
+        }
+    )
+    q = df.group_by("g", maintain_order=True).agg(pl.col("x").sort_by("a", "b").first())
+
+    with pytest.raises(
+        pl.exceptions.ComputeError, match="NotImplementedError: row_encode"
+    ):
+        q.collect(engine=in_memory_engine)
+    assert_frame_equal(
+        q.collect(engine=pl.GPUEngine(raise_on_fail=False)),
+        q.collect(engine="in-memory"),
+    )
+
+
 def test_groupby_sort_by_first_pointwise_in_memory(
     in_memory_engine: pl.GPUEngine,
 ) -> None:
@@ -1008,33 +1033,51 @@ def test_groupby_sum_all_null_group_returns_null(engine: pl.GPUEngine):
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
-@pytest.mark.parametrize(
-    "agg_expr",
-    [
-        pl.all().sum(),
-        pl.all().mean(),
-        pl.all().median(),
-        pl.all().quantile(0.5),
-    ],
-    ids=["sum", "mean", "median", "quantile-0.5"],
-)
+@pytest.mark.parametrize("name", ["sum", "mean", "median", "quantile"])
 def test_groupby_aggs_keep_unsupported_as_null(
-    engine: pl.GPUEngine, request, df: pl.LazyFrame, agg_expr
+    engine: pl.GPUEngine, request, df: pl.LazyFrame, name
 ) -> None:
+    agg = getattr(pl.all(), name)
+    agg_expr = agg(0.5) if name == "quantile" else agg()
+    lf = df.filter(pl.col("datetime") == date(2004, 12, 1))
+    q = lf.group_by("datetime").agg(agg_expr)
+    if not POLARS_VERSION_LT_22:
+        for selected_engine in ("in-memory", engine):
+            with pytest.raises(
+                pl.exceptions.InvalidOperationError,
+                match=f"`{name}` operation not supported",
+            ):
+                q.collect(engine=selected_engine)
+        return
     request.applymarker(
         pytest.mark.xfail(
             # Polars 2.0 only raises for sum; 2.1 also raises for mean and median.
-            condition="sum" in str(agg_expr)
-            or (
-                not POLARS_VERSION_LT_21
-                and any(name in str(agg_expr) for name in ("mean", "median"))
-            ),
+            condition=name == "sum"
+            or (not POLARS_VERSION_LT_21 and name in ("mean", "median")),
             reason="polars raises now",
         )
     )
-    lf = df.filter(pl.col("datetime") == date(2004, 12, 1))
-    q = lf.group_by("datetime").agg(agg_expr)
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.skipif(
+    POLARS_VERSION_LT_22, reason="Unsupported aggregations fall back on Polars 2.2"
+)
+def test_groupby_unsupported_date_mean_falls_back(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    df = pl.LazyFrame({"key": [1, 1], "d": [date(2026, 1, 1), date(2026, 1, 2)]})
+    q = df.group_by("key").agg(pl.col("d").mean())
+
+    with pytest.raises(
+        pl.exceptions.ComputeError,
+        match="Groupby aggregation 'mean' does not support Date",
+    ):
+        q.collect(engine=in_memory_engine)
+    assert_frame_equal(
+        q.collect(engine=pl.GPUEngine(raise_on_fail=False)),
+        q.collect(engine="in-memory"),
+    )
 
 
 @pytest.mark.parametrize(

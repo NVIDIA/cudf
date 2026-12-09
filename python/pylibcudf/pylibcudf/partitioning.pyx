@@ -160,7 +160,7 @@ cpdef tuple[Column, list] hash_partition_indices(
             hash_function,
             seed,
             _cs,
-            mr.get_mr()
+            to_device_resource_ref(mr.get_mr())
         )
     return (
         Column.from_libcudf(move(c_result.first), _stream, mr),

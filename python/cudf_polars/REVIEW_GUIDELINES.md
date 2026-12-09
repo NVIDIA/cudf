@@ -224,7 +224,9 @@ with set_memory_resource(mr):
 
 If a shuffle, allgather, or `SparseAlltoall` is never told that insertion
 is finished, the worker aborts. Finish insertion on every path, including
-errors and cancellation. Clear temporary `ChunkStore`s in `finally`.
+errors and cancellation. Use `ChunkStore` as a context manager at its final
+owner when practical. Producers that hand off a store must clean up failures
+before the handoff.
 
 Release every collective when it is no longer needed. Otherwise its
 unextracted data stays alive until the Python garbage collector frees it,

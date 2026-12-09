@@ -60,6 +60,7 @@ TEST_F(JoinStringsTest, JoinWithNulls)
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::strings_column_wrapper({"x"}));
     results = cudf::strings::join_strings(view, cudf::string_scalar("<>"));
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::strings_column_wrapper({"x"}));
+    EXPECT_EQ(results->release().data->size(), 1);
     results = cudf::strings::join_strings(view, sep, narep);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::strings_column_wrapper({"x|-"}));
   }
@@ -78,6 +79,7 @@ TEST_F(JoinStringsTest, JoinWithNulls)
 
     auto results = cudf::strings::join_strings(view, sep);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::strings_column_wrapper({"x"}));
+    EXPECT_EQ(results->release().data->size(), 1);
     results = cudf::strings::join_strings(view, sep, narep);
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::strings_column_wrapper({"x|-|-"}));
   }
@@ -125,6 +127,7 @@ TEST_F(JoinStringsTest, JoinLongStringsWithNulls)
 
   auto expected_data = data + "+" + data;
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::strings_column_wrapper({expected_data}));
+  EXPECT_EQ(results->release().data->size(), expected_data.size());
 }
 
 TEST_F(JoinStringsTest, JoinLongStrings)

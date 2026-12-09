@@ -311,15 +311,14 @@ class StreamingEngine(pl.GPUEngine):
     singleton, this overrides mutable prior ``kvikio.defaults.set(...)`` calls
     made in the process. The ``MULTI_POLL`` reactor settings are process-lifetime
     values: after the first remote I/O, subsequent engines must use the same
-    values. When the backend is ``EASY_THREADPOOL``, engine creation
-    also configures kvikio's thread pool (default 256 threads), which blocks
-    any concurrent kvikio IO in the process until in-flight IO completes. Use
-    the ``kvikio_nthreads`` executor option or the ``KVIKIO_NTHREADS``
-    environment variable to control the thread count. Under ``MULTI_POLL``,
-    cudf-polars does not resolve a thread-pool size at all (kvikio itself may
-    still honor ``KVIKIO_NTHREADS`` via its own deferred default); remote I/O
-    concurrency is instead controlled by the ``kvikio_reactor_count`` and
-    ``kvikio_request_ceiling`` executor options.
+    values. Engine creation also configures kvikio's thread pool (default 16
+    threads under ``MULTI_POLL``, where it serves only local file I/O, and 256
+    under ``EASY_THREADPOOL``), which blocks any concurrent kvikio IO in the
+    process until in-flight IO completes. Use the ``kvikio_nthreads`` executor
+    option or the ``KVIKIO_NTHREADS`` environment variable to control the
+    thread count. Under ``MULTI_POLL``, remote I/O concurrency is instead
+    controlled by the ``kvikio_reactor_count`` and ``kvikio_request_ceiling``
+    executor options.
 
     Parameters
     ----------

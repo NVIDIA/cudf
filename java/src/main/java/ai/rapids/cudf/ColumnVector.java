@@ -1723,8 +1723,10 @@ public final class ColumnVector extends ColumnView {
   }
 
   static ColumnVector[] getColumnVectorsFromPointers(long[] nativeHandles) {
-    ColumnVector[] columns = new ColumnVector[nativeHandles.length];
+    ColumnVector[] columns = null;
     try {
+      // Allocated inside the try so that a failure here still frees every native handle.
+      columns = new ColumnVector[nativeHandles.length];
       for (int i = 0; i < nativeHandles.length; i++) {
         long nativeHandle = nativeHandles[i];
         // setting address to zero, so we don't clean it in case of an exception as it
@@ -1734,12 +1736,14 @@ public final class ColumnVector extends ColumnView {
       }
       return columns;
     } catch (Throwable t) {
-      for (ColumnVector columnVector : columns) {
-        if (columnVector != null) {
-          try {
-            columnVector.close();
-          } catch (Throwable s) {
-            t.addSuppressed(s);
+      if (columns != null) {
+        for (ColumnVector columnVector : columns) {
+          if (columnVector != null) {
+            try {
+              columnVector.close();
+            } catch (Throwable s) {
+              t.addSuppressed(s);
+            }
           }
         }
       }

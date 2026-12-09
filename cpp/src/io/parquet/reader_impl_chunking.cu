@@ -214,7 +214,7 @@ void reader_impl::setup_next_pass(read_mode mode)
 void reader_impl::setup_next_subpass(read_mode mode)
 {
   auto& pass    = *_pass_itm_data;
-  pass.subpass  = std::make_unique<subpass_intermediate_data>(_stream);
+  pass.subpass  = std::make_unique<subpass_intermediate_data>(_stream, _mr);
   auto& subpass = *pass.subpass;
 
   auto const num_columns = _input_columns.size();

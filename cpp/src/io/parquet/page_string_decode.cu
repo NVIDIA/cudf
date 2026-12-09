@@ -1100,8 +1100,8 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
                                      cuda::std::plus<int64_t>{});
 
     // allocate the temp space
-    temp_string_buf = cuda::device_buffer<uint8_t>(
-      stream, temp_string_buf.memory_resource(), total_size, cuda::no_init);
+    temp_string_buf =
+      cuda::device_buffer<uint8_t>(stream, mr.get_temporary_mr(), total_size, cuda::no_init);
 
     // now use the offsets array to set each page's temp_string_buf pointers
     thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),

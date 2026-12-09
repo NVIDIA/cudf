@@ -285,6 +285,19 @@ class output_builder {
   }
 
   /**
+   * @brief Sets the stream used for subsequent destruction of the internal buffers.
+   *
+   * @param stream The new stream. All previous work on the internal buffers must be ordered before
+   *               work on this stream.
+   */
+  void set_stream(cuda::stream_ref stream)
+  {
+    for (auto& chunk : _chunks) {
+      chunk.storage.set_stream(stream);
+    }
+  }
+
+  /**
    * @brief Returns the first element that was written to the output.
    *        Requires a previous call to `next_output` and `advance_output` and `size() > 0`.
    * @param stream The stream used to access the element.

@@ -499,6 +499,9 @@ std::unique_ptr<cudf::column> multibyte_split(cudf::io::text::data_chunk_source 
     CUDF_CUDA_TRY(cudaEventDestroy(last_launch_event));
 
     cudf::detail::join_streams(streams, stream);
+    // Free the chunks on `stream` after the gathers below, not on the forked streams.
+    char_storage.set_stream(stream);
+    row_offset_storage.set_stream(stream);
 
     auto chars = char_storage.gather<cuda::device_buffer<char>>(stream, mr);
     auto global_offsets =

@@ -723,6 +723,7 @@ files:
     output: none
     matrix:
       cuda: ["12.9", "13.4"]
+      dependencies: ["oldest", "latest"]
       pandas_compat_version: ["3.0"]
     includes:
       - test_cudf_pandas_compat
@@ -1421,7 +1422,8 @@ dependencies:
             packages:
               - numba-cuda-mlir[cu13]>=0.6.1
               # The CUDA 13.5 nvcc launcher can shadow the system compiler in downstream builds.
-              - nvidia-cuda-nvcc<13.5
+              # Cap the metapackage rather than nvidia-cuda-nvcc to avoid pip resolver backtracking.
+              - cuda-toolkit<13.5
           # fallback to numba-cuda-mlir with no extra CUDA packages if
           # 'cuda_suffixed' isn't true
           - matrix:
@@ -1915,6 +1917,15 @@ dependencies:
           - narwhals==2.28.0
   test_cudf_pandas_compat:
     specific:
+      # https://github.com/NVIDIA/cudf/pull/25779
+      # Keep the latest-deps resolver from falling back to Numba 0.63.0b1 with NumPy 2.5.
+      - output_types: [requirements, constraints]
+        matrices:
+          - matrix: {dependencies: "latest"}
+            packages:
+              - numba>=0.64.0
+          - matrix:
+            packages:
       - output_types: [requirements, constraints]
         matrices:
           - matrix:

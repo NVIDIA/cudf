@@ -26,17 +26,19 @@ Notes on the development environment:
 
 ## The `pandas-testing-plugin.py` dictionaries
 
-`python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py` marks tests to skip or as expected to fail before the tests are run. Each dictionary has keys that are pytest node ids of the form `tests/<path>.py::<test>[<params>]` and values that are a short reason. The node ids are relative to the `pandas-testing/pandas-tests` directory, which is where pytest runs. Keep the keys in each dictionary in alphabetical order.
+`python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py` ignores, deselects, or marks tests before the tests run. Most dictionaries have keys that are pytest node ids of the form `tests/<path>.py::<test>[<params>]` and values that are a short reason. `NODEIDS_PATHS_TO_SKIP` has keys that are file paths (`tests/<path>.py`) or directory paths (`tests/<dir>/`) only. All paths and node ids are relative to the `pandas-testing/pandas-tests` directory, which is where pytest runs. Keep the keys in each dictionary in alphabetical order.
 
-| Dictionary | Marker applied | Use for |
+| Dictionary | Action | Use for |
 |---|---|---|
-| `NODEIDS_TO_SKIP` | `skip` | Tests of behavior that cudf.pandas cannot support, for example tests of private pandas APIs |
-| `NODEIDS_PATHS_TO_SKIP` | `skip` | Keys are node id prefixes; skips a whole file, directory, or test name |
+| `NODEIDS_PATHS_TO_SKIP` | Ignore at collection | Whole files or directories of tests that cudf.pandas cannot support |
+| `NODEIDS_TO_SKIP` | Deselect before running | Individual tests of behavior that cudf.pandas cannot support, for example tests of private pandas APIs |
 | `NODEIDS_TO_SKIP_WHEN_SHARDED` | `skip`, only with `--num-shards` > 1 | Tests that fail only because sharding changes the test order |
 | `NODEIDS_THAT_MAY_FAIL` | `xfail(strict=False)` | Flaky or environment-sensitive tests |
 | `NODEIDS_THAT_FAIL` | `xfail` (strict) | Tests that fail because of a bug in cudf.pandas, or a bug or bad assumption in pandas |
 
-`pytest_collection_modifyitems` checks the dictionaries in this order and applies only the first match: `NODEIDS_TO_SKIP`, `NODEIDS_TO_SKIP_WHEN_SHARDED`, `NODEIDS_PATHS_TO_SKIP`, `NODEIDS_THAT_MAY_FAIL`, `NODEIDS_THAT_FAIL`.
+By default, `pytest_ignore_collect` ignores every file and directory in `NODEIDS_PATHS_TO_SKIP`, and `pytest_collection_modifyitems` deselects every test in `NODEIDS_TO_SKIP`. Pass `--collect-skipped` to collect those tests and apply `skip` markers instead.
+
+`pytest_collection_modifyitems` applies only the first matching dictionary in this order: `NODEIDS_TO_SKIP`, `NODEIDS_TO_SKIP_WHEN_SHARDED`, `NODEIDS_PATHS_TO_SKIP`, `NODEIDS_THAT_MAY_FAIL`, `NODEIDS_THAT_FAIL`.
 
 The vendored `pyproject.toml` in `run-pandas-tests.sh` sets `xfail_strict = true`. So a test in `NODEIDS_THAT_FAIL` that now passes is reported as `[XPASS(strict)]` and fails the run.
 
@@ -51,9 +53,9 @@ The scripts in `.agents/skills/update-pandas-testing/scripts/` make this determi
     PANDAS_VERSION=$(python -c "import pandas; print(pandas.__version__)")
     git clone https://github.com/pandas-dev/pandas --depth=1 -b "v${PANDAS_VERSION}" pandas-testing/pandas
     ```
-2. Collect the node ids of the tests. This also creates `pandas-testing/pandas-tests`. The script exits with status 1 after a `--collect-only` run because it finds no report log to move; this is expected.
+2. Collect the node ids of all tests, including skipped tests. This also creates `pandas-testing/pandas-tests`. The script exits with status 1 after a `--collect-only` run because it finds no report log to move. This is expected.
     ```bash
-    bash <cudf repo>/python/cudf/cudf/pandas/scripts/run-pandas-tests.sh --collect-only -q > collected.txt
+    bash <cudf repo>/python/cudf/cudf/pandas/scripts/run-pandas-tests.sh --collect-only -q --collect-skipped > collected.txt
     ```
 3. Collect the public API into a text file with one fully qualified name per line, for example `pandas.DataFrame.groupby`. Use this file to check by hand whether a name is public, for example with `grep -x "pandas.Series.str.lower" public_api.txt`.
     ```bash
@@ -105,15 +107,16 @@ for name in (
 ):
     for key in sorted(set(plugin[name]) - collected):
         print(name, key)
-for prefix in plugin["NODEIDS_PATHS_TO_SKIP"]:
+for path in plugin["NODEIDS_PATHS_TO_SKIP"]:
+    prefix = path if path.endswith("/") else f"{path}::"
     if not any(nodeid.startswith(prefix) for nodeid in collected):
-        print("NODEIDS_PATHS_TO_SKIP", prefix)
+        print("NODEIDS_PATHS_TO_SKIP", path)
 ```
-The `-m "not slow and not single_cpu and not db and not network"` filter in `run-pandas-tests.sh` deselects some tests. Before removing a key, confirm that it is truly gone from the new pandas test suite (for example with `grep` in `pandas-testing/pandas-tests`) and not only deselected by a marker.
+The `-m "not slow and not single_cpu and not db and not network"` filter in `run-pandas-tests.sh` deselects some tests. Before removing a key, make sure that it is truly gone from the new pandas test suite (for example with `grep` in `pandas-testing/pandas-tests`) and not only deselected by a marker.
 
 ### Remove entries that never apply
 
-`pytest_collection_modifyitems` applies only the first dictionary that matches a test, in the order given in "The `pandas-testing-plugin.py` dictionaries". List the entries that an earlier dictionary already covers:
+`pytest_ignore_collect` and `pytest_collection_modifyitems` apply only the first dictionary that matches a test, in the order given in "The `pandas-testing-plugin.py` dictionaries". List the entries that an earlier dictionary already covers:
 ```python
 import runpy
 
@@ -121,7 +124,9 @@ plugin = runpy.run_path(
     "<cudf repo>/python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py"
 )
 skip = set(plugin["NODEIDS_TO_SKIP"])
-paths = tuple(plugin["NODEIDS_PATHS_TO_SKIP"])
+paths = tuple(
+    p if p.endswith("/") else f"{p}::" for p in plugin["NODEIDS_PATHS_TO_SKIP"]
+)
 may_fail = set(plugin["NODEIDS_THAT_MAY_FAIL"])
 for name in (
     "NODEIDS_TO_SKIP_WHEN_SHARDED",
@@ -130,14 +135,19 @@ for name in (
 ):
     for key in sorted(set(plugin[name]) & skip):
         print(name, key, "is in NODEIDS_TO_SKIP")
-for name in ("NODEIDS_TO_SKIP", "NODEIDS_THAT_MAY_FAIL", "NODEIDS_THAT_FAIL"):
+for name in (
+    "NODEIDS_TO_SKIP",
+    "NODEIDS_TO_SKIP_WHEN_SHARDED",
+    "NODEIDS_THAT_MAY_FAIL",
+    "NODEIDS_THAT_FAIL",
+):
     for key in sorted(plugin[name]):
         if key.startswith(paths):
-            print(name, key, "is under a NODEIDS_PATHS_TO_SKIP prefix")
+            print(name, key, "is under a NODEIDS_PATHS_TO_SKIP path")
 for key in sorted(set(plugin["NODEIDS_THAT_FAIL"]) & may_fail):
     print("NODEIDS_THAT_FAIL", key, "is in NODEIDS_THAT_MAY_FAIL")
 ```
-Remove each listed entry from the dictionary named first on its line. The one exception is a `NODEIDS_TO_SKIP` entry under a `NODEIDS_PATHS_TO_SKIP` key that is the node id of that single test. In that case, keep the `NODEIDS_TO_SKIP` entry and remove the `NODEIDS_PATHS_TO_SKIP` entry. A test in both `NODEIDS_TO_SKIP_WHEN_SHARDED` and `NODEIDS_THAT_MAY_FAIL` is intended: it is skipped when sharded and allowed to fail otherwise. Run this check again before sorting the dictionaries.
+Remove each listed entry from the dictionary named first on its line. A test in both `NODEIDS_TO_SKIP_WHEN_SHARDED` and `NODEIDS_THAT_MAY_FAIL` is intended. It is skipped when sharded and allowed to fail otherwise. Run this check again before sorting the dictionaries.
 
 ### Run the tests
 

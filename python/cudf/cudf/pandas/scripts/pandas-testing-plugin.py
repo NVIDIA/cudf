@@ -8,6 +8,7 @@ import sys
 import traceback
 from collections import defaultdict
 from functools import wraps
+from pathlib import Path
 
 import pytest
 
@@ -41,6 +42,16 @@ def pytest_addoption(parser):
         type=positive_int,
         default=1,
         help="Total number of shards.",
+    )
+    group.addoption(
+        "--collect-skipped",
+        dest="collect_skipped",
+        action="store_true",
+        default=False,
+        help=(
+            "Collect tests in NODEIDS_PATHS_TO_SKIP and NODEIDS_TO_SKIP "
+            "with skip markers instead of ignoring or deselecting them."
+        ),
     )
 
 
@@ -166,8 +177,10 @@ def trace_calls(frame, event, arg):
 
 
 def pytest_sessionstart(session):
-    # pandas' TestApi.test_api expects internals in dir(pandas.api), but the
-    # pandas test file that imports it may be collected by a different shard.
+    # TODO: Remove this import once we test with pandas 3.1 or later.
+    # https://github.com/pandas-dev/pandas/pull/68081
+    # pandas' TestApi.test_api expects internals in dir(pandas.api), and
+    # tests/internals/test_api.py (which imports it) is not collected.
     # https://github.com/pandas-dev/pandas/blob/v3.0.6/pandas/tests/internals/test_api.py#L15
     importlib.import_module("pandas.api.internals")
     # Set the profile function to trace calls
@@ -3087,17 +3100,15 @@ NODEIDS_THAT_FAIL = {
     "tests/window/test_win_type.py::test_win_type_not_implemented": "TODO: Add a reason for failure",
 }
 
-# Keep keys in alphabeical order
+# Keep keys in alphabetical order.
+# Keys are file or directory paths that are not collected;
+# --collect-skipped collects them with skip markers instead.
 NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/arithmetic/test_array_ops.py": "Tests private pandas APIs, for example pandas.core.ops.array_ops.comparison_op",
     "tests/arrays/sparse/test_libsparse.py": "Tests private pandas APIs",
     "tests/arrays/test_ndarray_backed.py": "Tests private pandas APIs, for example pandas.core.arrays.Categorical._empty",
     "tests/construction/test_extract_array.py": "Tests private pandas APIs, for example pandas.core.construction.extract_array",
     "tests/copy_view/test_internals.py": "Tests private pandas APIs",
-    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg": "flaky test",
-    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg_inplace": "flaky test",
-    "tests/copy_view/test_methods.py::test_groupby_column_index_in_references": "flaky test",
-    "tests/copy_view/test_methods.py::test_groupby_modify_series": "flaky test",
     "tests/dtypes/cast/test_box_unbox.py": "Tests private pandas APIs, for example pandas.core.dtypes.cast.maybe_box_native",
     "tests/dtypes/cast/test_can_hold_element.py": "Tests private pandas APIs, for example pandas.core.dtypes.cast.can_hold_element",
     "tests/dtypes/cast/test_construct_from_scalar.py": "Tests private pandas APIs, for example pandas.core.dtypes.cast.construct_1d_arraylike_from_scalar",
@@ -3126,7 +3137,6 @@ NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/indexes/test_frozen.py": "Tests private pandas APIs, for example pandas.core.indexes.frozen.FrozenList",
     "tests/indexing/multiindex/test_chaining_and_caching.py": "Tests private pandas APIs",
     "tests/indexing/test_chaining_and_caching.py": "Tests private pandas APIs",
-    "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_frame_duplicate_columns_multiple_blocks": "flaky test",
     "tests/indexing/test_indexers.py": "Tests private pandas APIs, for example pandas.core.indexers.validate_indices",
     "tests/interchange/": "DataFrame interchange protocol unsupported in ecosystem",
     "tests/internals/": "Tests private pandas APIs",
@@ -3162,9 +3172,16 @@ NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/window/test_cython_aggregations.py": "Tests private pandas APIs, for example pandas._libs.window.aggregations.roll_sum",
 }
 
-# Keep keys in alphabeical order
+# Keep keys in alphabetical order.
+# Keys are node ids that are deselected;
+# --collect-skipped keeps them with skip markers instead.
 NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/apply/test_frame_apply.py::test_apply_empty_infer_type[python-0-False-mean-columns]": "Asserts private APIs",
+    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg": "flaky test",
+    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg_inplace": "flaky test",
+    "tests/copy_view/test_methods.py::test_groupby_column_index_in_references": "flaky test",
+    "tests/copy_view/test_methods.py::test_groupby_modify_series": "flaky test",
+    "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_frame_duplicate_columns_multiple_blocks": "flaky test",
     "tests/apply/test_frame_apply.py::test_apply_empty_infer_type[python-0-False-mean-index]": "Asserts private APIs",
     "tests/apply/test_frame_apply.py::test_apply_empty_infer_type[python-0-True-mean-columns]": "Asserts private APIs",
     "tests/apply/test_frame_apply.py::test_apply_empty_infer_type[python-0-True-mean-index]": "Asserts private APIs",
@@ -12503,8 +12520,45 @@ def pytest_configure(config):
         )
 
 
+_SKIPPED_DIR_PATHS: tuple[str, ...] = tuple(
+    path for path in NODEIDS_PATHS_TO_SKIP if path.endswith("/")
+)
+_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
+    path.rstrip("/") for path in _SKIPPED_DIR_PATHS
+)
+
+
+def pytest_ignore_collect(
+    collection_path: Path, config: pytest.Config
+) -> bool | None:
+    if config.getoption("collect_skipped"):
+        return None
+    try:
+        rel_path = collection_path.relative_to(config.rootpath).as_posix()
+    except ValueError:
+        return None
+    if (
+        rel_path in NODEIDS_PATHS_TO_SKIP
+        or rel_path in _SKIPPED_DIR_NAMES
+        or rel_path.startswith(_SKIPPED_DIR_PATHS)
+    ):
+        return True
+    return None
+
+
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
+    collect_skipped = config.getoption("collect_skipped")
+    if not collect_skipped:
+        kept, skipped_deselected = [], []
+        for item in items:
+            if item.nodeid in NODEIDS_TO_SKIP:
+                skipped_deselected.append(item)
+            else:
+                kept.append(item)
+        items[:] = kept
+        if skipped_deselected:
+            config.hook.pytest_deselected(items=skipped_deselected)
     num_shards = config.getoption("num_shards")
     sharded = num_shards > 1
     if sharded:

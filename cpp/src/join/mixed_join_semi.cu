@@ -99,18 +99,20 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
   // TODO: The non-conditional join impls start with a dictionary matching,
   // figure out what that is and what it's needed for (and if conditional joins
   // need to do the same).
-  auto& left                  = left_equality;
-  auto& right                 = right_equality;
-  auto const temp_mr          = mr.get_temporary_mr();
-  auto left_view              = table_device_view::create(left, stream, temp_mr);
-  auto right_view             = table_device_view::create(right, stream, temp_mr);
-  auto left_conditional_view  = table_device_view::create(left_conditional, stream, temp_mr);
-  auto right_conditional_view = table_device_view::create(right_conditional, stream, temp_mr);
+  auto& left         = left_equality;
+  auto& right        = right_equality;
+  auto const temp_mr = mr.get_temporary_mr();
+  auto left_view     = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_view    = table_device_view::create(right, stream, mr.as_temporary());
+  auto left_conditional_view =
+    table_device_view::create(left_conditional, stream, mr.as_temporary());
+  auto right_conditional_view =
+    table_device_view::create(right_conditional, stream, mr.as_temporary());
 
   auto const preprocessed_right =
-    cudf::detail::row::equality::preprocessed_table::create(right, stream, temp_mr);
+    cudf::detail::row::equality::preprocessed_table::create(right, stream, mr.as_temporary());
   auto const preprocessed_left =
-    cudf::detail::row::equality::preprocessed_table::create(left, stream, temp_mr);
+    cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.as_temporary());
   auto const row_comparator =
     cudf::detail::row::equality::two_table_comparator{preprocessed_left, preprocessed_right};
   auto const equality_left = row_comparator.equal_to<false>(has_nulls, compare_nulls);
@@ -136,7 +138,8 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
   auto const equality_right_equality =
     row_comparator_right.equal_to<false>(right_nulls, compare_nulls);
   auto const preprocessed_right_condtional =
-    cudf::detail::row::equality::preprocessed_table::create(right_conditional, stream, temp_mr);
+    cudf::detail::row::equality::preprocessed_table::create(
+      right_conditional, stream, mr.as_temporary());
   auto const row_comparator_conditional_right = cudf::detail::row::equality::two_table_comparator{
     preprocessed_right_condtional, preprocessed_right_condtional};
   auto const right_conditional_nulls = cudf::nullate::DYNAMIC{cudf::has_nulls(right_conditional)};

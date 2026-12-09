@@ -514,7 +514,7 @@ std::unique_ptr<column> sha_hash(table_view const& input,
   auto chars   = cuda::device_buffer<char>(stream, mr.get_output_mr(), bytes, cuda::no_init);
   auto d_chars = chars.data();
 
-  auto const device_input = table_device_view::create(input, stream);
+  auto const device_input = table_device_view::create(input, stream, mr.as_temporary());
 
   // Hash each row, hashing each element sequentially left to right
   thrust::for_each(

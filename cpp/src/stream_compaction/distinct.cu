@@ -87,9 +87,8 @@ std::pair<cuda::device_buffer<size_type>, size_type> distinct_indices(table_view
     return {cuda::device_buffer<size_type>{stream, mr.get_output_mr()}, 0};
   }
 
-  auto temp_mr = mr.get_temporary_mr();
   auto const preprocessed_input =
-    cudf::detail::row::hash::preprocessed_table::create(input, stream, temp_mr);
+    cudf::detail::row::hash::preprocessed_table::create(input, stream, mr.as_temporary());
   auto const has_nulls          = nullate::DYNAMIC{cudf::has_nested_nulls(input)};
   auto const has_nested_columns = cudf::detail::has_nested_columns(input);
 
@@ -107,7 +106,7 @@ std::pair<cuda::device_buffer<size_type>, size_type> distinct_indices(table_view
                                         d_hash,
                                         {},
                                         {},
-                                        rmm::mr::polymorphic_allocator<char>{temp_mr},
+                                        rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
                                         stream.get()};
     return reduce_func(set);
   };

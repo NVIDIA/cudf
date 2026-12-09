@@ -750,7 +750,7 @@ class streaming_hash_join_impl {
                  cudf::data_type_error);
     auto const keys = right_partition.select(right_key_indices);
 
-    auto preprocessed = row::equality::preprocessed_table::create(keys, stream, mr.get_output_mr());
+    auto preprocessed     = row::equality::preprocessed_table::create(keys, stream, mr);
     auto const batch_rows = keys.num_rows();
     auto row_bitmask      = [&]() -> std::optional<cuda::device_buffer<cudf::bitmask_type>> {
       if (batch_rows > 0 && compare_nulls == null_equality::UNEQUAL && cudf::has_nulls(keys)) {
@@ -804,7 +804,7 @@ class streaming_hash_join_impl {
     static_assert(!(has_nested && use_primitive),
                   "primitive row comparators are never used for nested keys");
     auto preprocessed_left =
-      row::equality::preprocessed_table::create(left, stream, resources.get_temporary_mr());
+      row::equality::preprocessed_table::create(left, stream, resources.as_temporary());
     auto const num_batches = inserted_batches.load(std::memory_order_relaxed);
     auto const right_comparators =
       std::span{preprocessed_right}.first(static_cast<std::size_t>(num_batches));

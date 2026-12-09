@@ -68,7 +68,7 @@ std::unique_ptr<column> murmurhash3_x86_32(table_view const& input,
                                            cudf::memory_resources mr)
 {
   auto const preprocessed_input =
-    cudf::detail::row::hash::preprocessed_table::create(input, stream, mr.get_temporary_mr());
+    cudf::detail::row::hash::preprocessed_table::create(input, stream, mr.as_temporary());
   return murmurhash3_x86_32_impl(
     preprocessed_input, input.num_rows(), seed, nullate::DYNAMIC{has_nulls(input)}, stream, mr);
 }

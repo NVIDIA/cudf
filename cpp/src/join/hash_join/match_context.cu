@@ -40,7 +40,7 @@ void hash_join<Hasher>::probe(join_kind join,
   auto const data_or_null = [](auto span) { return span.empty() ? nullptr : span.data(); };
 
   auto const preprocessed_left =
-    cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.get_temporary_mr());
+    cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.as_temporary());
   auto const row_bitmask = cudf::detail::bitmask_and(left, stream, mr.as_temporary()).first;
   auto const valid_rows  = _nulls_equal == null_equality::UNEQUAL ? row_bitmask.data() : nullptr;
 

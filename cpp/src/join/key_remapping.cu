@@ -380,8 +380,6 @@ class key_remap_table : public key_remap_table_interface {
       return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
     }
 
-    auto const temp_mr = mr.get_temporary_mr();
-
     if (this->_right.num_rows() == 0) {
       auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
         stream, mr.get_output_mr(), left_num_rows, cuda::no_init);
@@ -398,7 +396,7 @@ class key_remap_table : public key_remap_table_interface {
       cuda::make_transform_output_iterator(result->begin(), extract_index{});
 
     auto preprocessed_left =
-      cudf::detail::row::equality::preprocessed_table::create(left_keys, stream, temp_mr);
+      cudf::detail::row::equality::preprocessed_table::create(left_keys, stream, mr.as_temporary());
 
     if (cudf::detail::is_primitive_row_op_compatible(_right)) {
       auto const d_hasher = cudf::detail::row::primitive::row_hasher{

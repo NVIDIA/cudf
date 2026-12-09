@@ -661,10 +661,9 @@ std::pair<std::unique_ptr<table>, std::vector<size_type>> hash_partition_table(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  auto const num_rows = table_to_hash.num_rows();
-  auto const temp_mr  = mr.get_temporary_mr();
-
-  auto const row_hasher = detail::row::hash::row_hasher(table_to_hash, stream, temp_mr);
+  auto const num_rows   = table_to_hash.num_rows();
+  auto const row_hasher = detail::row::hash::row_hasher(
+    detail::row::hash::preprocessed_table::create(table_to_hash, stream, mr.as_temporary()));
   auto const hasher =
     row_hasher.device_hasher<hash_function>(nullate::DYNAMIC{hash_has_nulls}, seed);
 
@@ -1002,7 +1001,8 @@ std::pair<std::unique_ptr<column>, std::vector<size_type>> hash_partition_indice
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  auto const row_hasher = detail::row::hash::row_hasher(keys, stream, mr.get_temporary_mr());
+  auto const row_hasher = detail::row::hash::row_hasher(
+    detail::row::hash::preprocessed_table::create(keys, stream, mr.as_temporary()));
   auto const hasher =
     row_hasher.device_hasher<hash_function>(nullate::DYNAMIC{hash_has_nulls}, seed);
   if (is_power_two(num_partitions)) {

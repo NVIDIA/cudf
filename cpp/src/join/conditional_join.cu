@@ -64,8 +64,8 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
   CUDF_EXPECTS(parser.output_type().id() == type_id::BOOL8,
                "The expression must produce a Boolean output.");
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   detail::grid_1d const config(left.num_rows(), DEFAULT_JOIN_BLOCK_SIZE);
   auto const shmem_size_per_block = parser.shmem_per_thread * config.num_threads_per_block;
@@ -183,8 +183,8 @@ conditional_join(table_view const& left,
                "The expression must produce a boolean output.",
                cudf::data_type_error);
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   // For inner joins we support optimizing the join by launching one thread for
   // whichever table is larger rather than always using the left table.
@@ -342,8 +342,8 @@ std::size_t compute_conditional_join_output_size(table_view const& left,
                "The expression must produce a boolean output.",
                cudf::data_type_error);
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   // For inner joins we support optimizing the join by launching one thread for
   // whichever table is larger rather than always using the left table.

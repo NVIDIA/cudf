@@ -79,7 +79,7 @@ hash_join<Hasher>::join_retrieve(cudf::table_view const& left,
       auto matched_groups =
         Join == join_kind::FULL_JOIN
           ? cudf::detail::make_zeroed_device_buffer_async<cuda::std::uint32_t>(
-              _right.num_rows(), stream, temp_mr)
+              _right.num_rows(), stream, mr.as_temporary())
           : cuda::device_buffer<cuda::std::uint32_t>{stream, temp_mr, 0, cuda::no_init};
       auto matched_build_rows =
         cudf::detail::device_scalar<cuda::std::uint64_t>(0, stream, temp_mr);

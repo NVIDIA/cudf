@@ -239,7 +239,7 @@ distinct_hash_join::inner_join(cudf::table_view const& left,
   auto const found_begin = cuda::make_transform_output_iterator(found_indices.begin(), output_fn{});
 
   auto preprocessed_left =
-    cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.get_temporary_mr());
+    cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.as_temporary());
   if (cudf::detail::is_primitive_row_op_compatible(_right)) {
     auto const d_hasher =
       cudf::detail::row::primitive::row_hasher{nullate::DYNAMIC{has_nulls}, preprocessed_left};
@@ -336,7 +336,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> distinct_hash_join::left_join(
     cuda::make_transform_output_iterator(right_indices->begin(), output_fn{});
 
   auto preprocessed_left =
-    cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.get_temporary_mr());
+    cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.as_temporary());
 
   if (cudf::detail::is_primitive_row_op_compatible(_right)) {
     auto const d_hasher =

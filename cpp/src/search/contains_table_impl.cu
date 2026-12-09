@@ -30,13 +30,12 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_ro
   // If there are more than one nullable column, we compute `bitmask_and` of their null masks.
   // Otherwise, we have only one nullable column and can use its null mask directly.
   if (nullable_columns.size() > 1) {
-    auto row_bitmask =
-      cudf::detail::bitmask_and(table_view{nullable_columns}, stream, mr.get_output_mr()).first;
+    auto row_bitmask = cudf::detail::bitmask_and(table_view{nullable_columns}, stream, mr).first;
     auto const row_bitmask_ptr = row_bitmask.data();
     return std::pair(std::move(row_bitmask), row_bitmask_ptr);
   }
 
-  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream),
+  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
                    nullable_columns.front().null_mask());
 }
 

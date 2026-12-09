@@ -84,7 +84,8 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(table_view const& input,
   check_spark_murmurhash3_compatibility(input);
 
   auto const nullable   = nullate::DYNAMIC{has_nested_nulls(input)};
-  auto const row_hasher = cudf::detail::row::hash::row_hasher(input, stream, mr.get_temporary_mr());
+  auto const row_hasher = cudf::detail::row::hash::row_hasher(
+    cudf::detail::row::hash::preprocessed_table::create(input, stream, mr.as_temporary()));
   auto const output_begin = output->mutable_view().begin<output_type>();
 
   // Compute the hash value for each row

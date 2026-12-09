@@ -53,10 +53,14 @@ std::unique_ptr<table> unique(table_view const& input,
 
   cudf::memory_resources mrs(mr);
   auto temp_mr        = mrs.get_temporary_mr();
-  auto unique_indices = make_numeric_column(
-    data_type{type_to_id<size_type>()}, num_rows, mask_state::UNALLOCATED, stream, temp_mr);
-  auto mutable_view = mutable_column_device_view::create(*unique_indices, stream, temp_mr);
-  auto keys_view    = input.select(keys);
+  auto unique_indices = make_numeric_column(data_type{type_to_id<size_type>()},
+                                            num_rows,
+                                            mask_state::UNALLOCATED,
+                                            stream,
+                                            mrs.as_temporary());
+  auto mutable_view =
+    mutable_column_device_view::create(*unique_indices, stream, mrs.as_temporary());
+  auto keys_view = input.select(keys);
 
   auto comp = cudf::detail::row::equality::self_comparator(keys_view, stream, temp_mr);
 

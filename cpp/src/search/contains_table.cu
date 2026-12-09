@@ -36,11 +36,10 @@ cuda::device_buffer<bool> contains(table_view const& haystack,
   auto const needles_has_nulls  = has_nested_nulls(needles);
   auto const has_any_nulls      = haystack_has_nulls || needles_has_nulls;
 
-  auto const temp_mr = mr.get_temporary_mr();
   auto const preprocessed_needles =
-    cudf::detail::row::equality::preprocessed_table::create(needles, stream, temp_mr);
+    cudf::detail::row::equality::preprocessed_table::create(needles, stream, mr.as_temporary());
   auto const preprocessed_haystack =
-    cudf::detail::row::equality::preprocessed_table::create(haystack, stream, temp_mr);
+    cudf::detail::row::equality::preprocessed_table::create(haystack, stream, mr.as_temporary());
 
   // The output vector.
   auto contained =

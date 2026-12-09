@@ -114,7 +114,7 @@ std::unique_ptr<table> murmurhash3_x64_128(table_view const& input,
 
   if (input.num_rows() != 0) {
     bool const nullable   = has_nulls(input);
-    auto const input_view = table_device_view::create(input, stream);
+    auto const input_view = table_device_view::create(input, stream, mr.as_temporary());
     auto d_output1        = output1->mutable_view().data<uint64_t>();
     auto d_output2        = output2->mutable_view().data<uint64_t>();
 

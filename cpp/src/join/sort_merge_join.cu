@@ -663,7 +663,6 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
           std::unique_ptr<rmm::device_uvector<size_type>>>
 merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto const temp_mr        = mr.get_temporary_mr();
   auto const larger_numrows = larger.num_rows();
 
   auto [match_starts, match_counts] =
@@ -694,10 +693,10 @@ merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr
 
   // Use 64-bit prefix sums to handle large output sizes (> INT32_MAX rows)
   // The prefix sums can exceed INT32_MAX even though individual match counts are small
-  auto match_offsets =
-    cudf::detail::make_zeroed_device_buffer_async<int64_t>(match_counts->size(), stream, temp_mr);
+  auto match_offsets = cudf::detail::make_zeroed_device_buffer_async<int64_t>(
+    match_counts->size(), stream, mr.as_temporary());
   // Use pinned memory as bounce buffer for efficient device-to-host transfer of the last element
-  auto last_element = cudf::detail::device_scalar<int64_t>(0, stream, temp_mr);
+  auto last_element = cudf::detail::device_scalar<int64_t>(0, stream, mr.get_temporary_mr());
   auto output_itr   = cudf::detail::make_sizes_to_offsets_iterator(
     match_offsets.begin(), match_offsets.end(), last_element.data());
   thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
@@ -744,7 +743,6 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
           std::unique_ptr<rmm::device_uvector<size_type>>>
 merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto const temp_mr        = mr.get_temporary_mr();
   auto const larger_numrows = larger.num_rows();
 
   auto [match_starts, match_counts] =
@@ -765,9 +763,9 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
             std::make_unique<rmm::device_uvector<size_type>>(std::move(larger_indices))};
   }
 
-  cudf::detail::device_scalar<int64_t> total_matches(stream, temp_mr);
-  auto match_offsets =
-    cudf::detail::make_zeroed_device_buffer_async<int64_t>(match_counts->size(), stream, temp_mr);
+  cudf::detail::device_scalar<int64_t> total_matches(stream, mr.get_temporary_mr());
+  auto match_offsets = cudf::detail::make_zeroed_device_buffer_async<int64_t>(
+    match_counts->size(), stream, mr.as_temporary());
   auto const output_sizes = cuda::transform_iterator(
     cuda::counting_iterator<size_type>{0},
     [match_counts = match_counts->begin(), larger_numrows] __device__(auto idx) -> size_type {
@@ -832,7 +830,7 @@ void sort_merge_join::preprocessed_table::apply_nonnull_filter(cuda::stream_ref 
   // construct bool column to apply mask
   cudf::scalar_type_t<bool> true_scalar(true, true, stream, temp_mr);
   auto bool_mask =
-    cudf::make_column_from_scalar(true_scalar, _table_view.num_rows(), stream, temp_mr);
+    cudf::make_column_from_scalar(true_scalar, _table_view.num_rows(), stream, mr.as_temporary());
   CUDF_EXPECTS(_validity_mask.has_value() && _num_nulls.has_value(),
                "Something went wrong while dropping nulls in the unprocessed tables");
   bool_mask->set_null_mask(
@@ -1107,17 +1105,15 @@ sort_merge_join::left_join(table_view const& left,
         preprocessed_left_indices->size() + static_cast<int64_t>(num_filtered_nulls);
 
       auto const validity_mask = preprocessed_left._validity_mask.value().data();
-      cudf::memory_resources mrs(mr);
-      auto temp_mr = mrs.get_temporary_mr();
       cuda::device_buffer<size_type> null_left_indices(
-        stream, temp_mr, static_cast<std::size_t>(num_filtered_nulls), cuda::no_init);
+        stream, mr.get_temporary_mr(), static_cast<std::size_t>(num_filtered_nulls), cuda::no_init);
       cudf::detail::copy_if_async(cuda::counting_iterator<size_type>{0},
                                   cuda::counting_iterator<size_type>{left.num_rows()},
                                   cuda::counting_iterator<size_type>{0},
                                   null_left_indices.begin(),
                                   is_row_null{validity_mask},
                                   stream,
-                                  mrs.as_temporary());
+                                  mr.as_temporary());
 
       rmm::device_uvector<size_type> left_result_indices(
         total_output_size, stream, mr.get_output_mr());

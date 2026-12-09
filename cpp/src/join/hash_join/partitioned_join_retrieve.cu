@@ -8,7 +8,7 @@
 #include "join/join_common_utils.hpp"
 #include "join/join_match_state.hpp"
 
-#include <cudf/copying.hpp>
+#include <cudf/detail/copy.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
@@ -64,7 +64,7 @@ hash_join<Hasher>::partitioned_join_retrieve(join_kind join,
         std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
     }
     return get_trivial_left_join_indices(
-      cudf::slice(match_ctx.left_table(), {left_start_idx, left_end_idx})[0],
+      cudf::detail::slice(match_ctx.left_table(), {left_start_idx, left_end_idx}, stream, mr)[0],
       left_start_idx,
       stream,
       mr);

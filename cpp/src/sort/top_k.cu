@@ -233,7 +233,7 @@ std::unique_ptr<column> top_k(column_view const& col,
     return sorted_order<sort_method::STABLE>(col, topk_order, nulls, stream, mr.as_temporary());
   }();
 
-  auto const k_indices = cudf::detail::split(indices->view(), {k}, stream).front();
+  auto const k_indices = cudf::detail::split(indices->view(), {k}, stream, mr).front();
 
   auto const dont_check  = out_of_bounds_policy::DONT_CHECK;
   auto const not_allowed = negative_index_policy::NOT_ALLOWED;
@@ -265,7 +265,7 @@ std::unique_ptr<column> top_k_order(column_view const& col,
     sorted_order<sort_method::STABLE>(col, topk_order, nulls, stream, mr.as_temporary());
 
   return std::make_unique<column>(
-    cudf::detail::split(indices->view(), {k}, stream).front(), stream, mr);
+    cudf::detail::split(indices->view(), {k}, stream, mr).front(), stream, mr);
 }
 
 }  // namespace detail

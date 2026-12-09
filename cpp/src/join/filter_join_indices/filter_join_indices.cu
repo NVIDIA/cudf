@@ -159,8 +159,8 @@ filter_join_indices(cudf::table_view const& left,
   auto const has_complex_type = parser.has_complex_type();
 
   // Create device views of tables
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   // Allocate array to store predicate evaluation results
   auto predicate_results =
@@ -412,8 +412,8 @@ filter_join_indices_output_size(cudf::table_view const& left,
 
   auto const has_complex_type = parser.has_complex_type();
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   detail::grid_1d const config(left_indices.size(), DEFAULT_JOIN_BLOCK_SIZE);
   auto const shmem_per_block = parser.shmem_per_thread * DEFAULT_JOIN_BLOCK_SIZE;

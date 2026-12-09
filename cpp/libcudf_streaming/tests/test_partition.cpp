@@ -12,6 +12,7 @@
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/contiguous_split.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
 #include <cudf_streaming/partition_utils.hpp>
@@ -181,16 +182,49 @@ TEST_F(PartitionReservation, unspill_reservation)
 
   // The unspill and the concatenation are split off separately, so the total is checked
   // before either. Without that the first split would have consumed the reservation.
+  auto const requester = rapidsmpf::ReservationContextCreator{}.create();
+  br->start_memory_event_recording();
   auto too_small = br->reserve_or_fail(cost - 1, rapidsmpf::MemoryType::DEVICE);
   EXPECT_THROW(std::ignore = unpack_and_concat(std::move(chunks), stream, too_small),
                rapidsmpf::reservation_error);
   EXPECT_EQ(too_small.size(), cost - 1);
+  EXPECT_TRUE(br->drain_memory_events().spill_events.empty());
 
   // Nothing was consumed, so reserving more and retrying works.
-  auto reservation = br->reserve_or_fail(cost, rapidsmpf::MemoryType::DEVICE);
+  auto reservation = br->reserve_or_fail(cost, rapidsmpf::MemoryType::DEVICE, requester);
   auto result      = unpack_and_concat(std::move(chunks), stream, reservation);
   EXPECT_EQ(reservation.size(), 0);
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(sort_table(table), sort_table(result));
+
+  auto const batch = br->stop_memory_event_recording();
+  ASSERT_EQ(batch.spill_events.size(), 1);
+  auto const& unspill = batch.spill_events.front();
+  EXPECT_EQ(unspill.source_type, rapidsmpf::MemoryType::HOST);
+  EXPECT_EQ(unspill.destination_type, rapidsmpf::MemoryType::DEVICE);
+  EXPECT_EQ(unspill.bytes, device_cost);
+  EXPECT_EQ(unspill.trigger, requester);
+  EXPECT_FALSE(unspill.owner.is_attributed());
+}
+
+TEST_F(PartitionReservation, failed_concatenation_does_not_record_unspill)
+{
+  auto stream = cudf::get_default_stream();
+  auto br     = rapidsmpf::BufferResource::create(mr());
+  cudf::test::fixed_width_column_wrapper<int> ints{1, 2};
+  cudf::test::fixed_width_column_wrapper<float> floats{3.0f, 4.0f};
+  std::vector<rapidsmpf::PackedData> chunks;
+  for (auto const& table : {cudf::table_view{{ints}}, cudf::table_view{{floats}}}) {
+    auto packed = cudf::pack(table, stream, br->device_mr());
+    chunks.emplace_back(std::move(packed.metadata), br->move(std::move(packed.gpu_data), stream));
+  }
+  chunks = rapidsmpf::spill_partitions(std::move(chunks), br.get());
+  auto reservation =
+    br->reserve_or_fail(unpack_and_concat_cost(chunks), rapidsmpf::MemoryType::DEVICE);
+
+  br->start_memory_event_recording();
+  EXPECT_THROW(std::ignore = unpack_and_concat(std::move(chunks), stream, reservation),
+               cudf::data_type_error);
+  EXPECT_TRUE(br->stop_memory_event_recording().spill_events.empty());
 }
 
 TEST_P(NumOfPartitions, split_and_pack)

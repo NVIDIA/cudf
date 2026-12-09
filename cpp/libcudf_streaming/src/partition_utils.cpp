@@ -22,10 +22,12 @@
 #include <rapidsmpf/memory/buffer_resource.hpp>
 #include <rapidsmpf/memory/memory_type.hpp>
 #include <rapidsmpf/memory/packed_data.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/nvtx.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 #include <rapidsmpf/utils/misc.hpp>
 
+#include <chrono>
 #include <optional>
 #include <ranges>
 #include <span>
@@ -315,9 +317,14 @@ std::unique_ptr<cudf::table> unpack_and_concat(std::vector<rapidsmpf::PackedData
   // reservation throws before it is mutated, so the caller can reserve more and retry.
   auto res = reservation.split(total_size + non_device_size);
 
+  rapidsmpf::PerMemoryType<std::size_t> source_bytes;
+  auto const start = std::chrono::steady_clock::now();
   for (auto& packed_data : partitions) {
     if (!packed_data.empty()) {
-      if (packed_data.data->size > 0) {  // No need to sync empty buffers.
+      auto const nbytes = packed_data.data->size;
+      auto const source = packed_data.data->mem_type();
+      if (source != rapidsmpf::MemoryType::DEVICE) { source_bytes[source] += nbytes; }
+      if (nbytes > 0) {  // No need to sync empty buffers.
         packed_data_streams.push_back(packed_data.data->stream());
       }
       unpacked.push_back(cudf::unpack(
@@ -335,7 +342,19 @@ std::unique_ptr<cudf::table> unpack_and_concat(std::vector<rapidsmpf::PackedData
     packed_columns.gpu_data->set_stream(stream);
   }
 
-  return cudf::concatenate(unpacked, stream, br->device_mr());
+  auto result    = cudf::concatenate(unpacked, stream, br->device_mr());
+  auto const end = std::chrono::steady_clock::now();
+  rapidsmpf::SpillRecorder const recorder{*br, {.trigger = reservation.reservation_context()}};
+  for (auto const source : rapidsmpf::MEMORY_TYPES) {
+    if (source_bytes[source] > 0) {
+      recorder.record({.source_type      = source,
+                       .destination_type = rapidsmpf::MemoryType::DEVICE,
+                       .bytes            = source_bytes[source],
+                       .start            = start,
+                       .end              = end});
+    }
+  }
+  return result;
 }
 
 }  // namespace cudf_streaming

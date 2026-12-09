@@ -52,6 +52,73 @@ public class VariantUtils {
     }
   }
 
+  private static void validatePaths(String[] paths) {
+    Objects.requireNonNull(paths, "paths");
+    for (int i = 0; i < paths.length; i++) {
+      Objects.requireNonNull(paths[i], "paths[" + i + "]");
+    }
+  }
+
+  /** Validate {@code targetTypes} and write each type's native id and scale. */
+  private static void validateTargetTypes(
+      DType[] targetTypes, int numPaths, int[] typeIds, int[] scales) {
+    Objects.requireNonNull(targetTypes, "targetTypes");
+    if (targetTypes.length != numPaths) {
+      throw new IllegalArgumentException("targetTypes length " + targetTypes.length +
+          " does not match paths length " + numPaths);
+    }
+    for (int i = 0; i < targetTypes.length; i++) {
+      DType targetType = targetTypes[i];
+      Objects.requireNonNull(targetType, "targetTypes[" + i + "]");
+      validateTargetType(targetType);
+      typeIds[i] = targetType.getTypeId().getNativeId();
+      scales[i] = targetType.getScale();
+    }
+  }
+
+  private static void closeAll(ColumnVector[] columns, Throwable error) {
+    for (ColumnVector column : columns) {
+      if (column != null) {
+        try {
+          column.close();
+        } catch (Throwable failure) {
+          error.addSuppressed(failure);
+        }
+      }
+    }
+  }
+
+  private static ColumnVector[] toColumns(long[] columnHandles, int expectedCount) {
+    ColumnVector[] columns = ColumnVector.getColumnVectorsFromPointers(columnHandles);
+    if (columns.length != expectedCount) {
+      IllegalStateException error = new IllegalStateException("expected " + expectedCount +
+          " Variant result columns, found " + columns.length);
+      closeAll(columns, error);
+      throw error;
+    }
+    return columns;
+  }
+
+  /**
+   * Wrap {@code numPaths} value handles followed by {@code numPaths} status handles into one
+   * result per path. On failure every column is closed exactly once before the exception
+   * propagates.
+   */
+  private static VariantOperationResult[] toResults(long[] columnHandles, int numPaths) {
+    ColumnVector[] columns = toColumns(columnHandles, 2 * numPaths);
+    try {
+      VariantOperationResult[] results = new VariantOperationResult[numPaths];
+      for (int i = 0; i < numPaths; i++) {
+        results[i] = new VariantOperationResult(columns[i], columns[numPaths + i]);
+      }
+      return results;
+    } catch (Throwable t) {
+      // The results share these columns, so close the columns rather than the results.
+      closeAll(columns, t);
+      throw t;
+    }
+  }
+
   /**
    * Extract raw Variant-encoded value bytes at {@code path} from a Variant struct column.
    *
@@ -258,6 +325,124 @@ public class VariantUtils {
         targetType.getScale()));
   }
 
+  /**
+   * Extract raw Variant-encoded value bytes at each of {@code paths} in one pass.
+   *
+   * <p>Equivalent to calling {@link #getVariantFieldValue(ColumnView, String)} once per path, but
+   * a prefix shared by several paths is resolved once per row. Element {@code i} of the result
+   * corresponds to {@code paths[i]}. Duplicate and overlapping paths are allowed; each duplicate is
+   * a separate, fully materialized column, so deduplicate paths when possible.
+   *
+   * <p>Temporary device memory grows with the number of (path, row) pairs; see the libcudf
+   * {@code get_variant_fields} documentation. Extracting many paths from a large column can be
+   * split into several calls over subsets of the paths to bound peak memory.
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization: STRUCT(metadata LIST&lt;UINT8&gt;,
+   *                      value LIST&lt;UINT8&gt;, optional shredded children...)
+   * @param paths non-null array of non-null paths, each with the syntax accepted by
+   *              {@link #getVariantFieldValue(ColumnView, String)}; may be empty
+   * @return one owning LIST&lt;UINT8&gt; column per path, in path order; the caller must close
+   *         each element
+   * @throws NullPointerException if {@code variantStruct}, {@code paths}, or any path is null
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static ColumnVector[] getVariantFieldValues(ColumnView variantStruct, String[] paths) {
+    Objects.requireNonNull(variantStruct, "variantStruct");
+    validatePaths(paths);
+    return toColumns(getVariantFieldValues(variantStruct.getNativeView(), paths, false),
+        paths.length);
+  }
+
+  /**
+   * Extract raw Variant-encoded value bytes at each of {@code paths} in one pass and return a
+   * per-row operation status for each path.
+   *
+   * <p>Values match {@link #getVariantFieldValues(ColumnView, String[])}, and each status has the
+   * same meaning as in {@link #getVariantFieldValueWithStatus(ColumnView, String)}. Each status
+   * column is a non-nullable UINT8 column with no validity buffer, so it can be passed as the
+   * prior status to {@link #castVariantValueWithStatus(ColumnView, DType, ColumnView)}. The status
+   * columns, one byte per (path, row) pair, are allocated before extraction starts.
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization
+   * @param paths non-null array of non-null paths; may be empty
+   * @return one owning value and status result per path, in path order; the caller must close
+   *         each element
+   * @throws NullPointerException if {@code variantStruct}, {@code paths}, or any path is null
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static VariantOperationResult[] getVariantFieldValuesWithStatus(
+      ColumnView variantStruct, String[] paths) {
+    Objects.requireNonNull(variantStruct, "variantStruct");
+    validatePaths(paths);
+    return toResults(getVariantFieldValues(variantStruct.getNativeView(), paths, true),
+        paths.length);
+  }
+
+  /**
+   * Extract each of {@code paths} and decode it into the matching {@code targetTypes} element.
+   *
+   * <p>Equivalent to calling {@link #extractVariantField(ColumnView, String, DType)} once per
+   * path, but a prefix shared by several paths is resolved once per row. Element {@code i} of the
+   * result corresponds to {@code paths[i]} and has type {@code targetTypes[i]}. Every target type
+   * is validated before any GPU work. Peak device memory includes the raw bytes of every path
+   * until all paths are decoded.
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization
+   * @param paths non-null array of non-null paths; may be empty
+   * @param targetTypes non-null array with the same length as {@code paths}; each element is a
+   *                    target type supported by {@link #castVariantValue(ColumnView, DType)}
+   * @return one owning typed column per path, in path order; the caller must close each element
+   * @throws NullPointerException if any argument or array element is null
+   * @throws IllegalArgumentException if the array lengths differ or a target type is unsupported
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static ColumnVector[] extractVariantFields(
+      ColumnView variantStruct, String[] paths, DType[] targetTypes) {
+    Objects.requireNonNull(variantStruct, "variantStruct");
+    validatePaths(paths);
+    int[] typeIds = new int[paths.length];
+    int[] scales = new int[paths.length];
+    validateTargetTypes(targetTypes, paths.length, typeIds, scales);
+    return toColumns(extractVariantFields(
+        variantStruct.getNativeView(), paths, typeIds, scales, false), paths.length);
+  }
+
+  /**
+   * Extract and decode each of {@code paths} and return the final per-row operation status for
+   * each path.
+   *
+   * <p>Values match {@link #extractVariantFields(ColumnView, String[], DType[])}, and each status
+   * has the same meaning as in {@link #extractVariantFieldWithStatus(ColumnView, String, DType)}.
+   * The status columns, one byte per (path, row) pair, are allocated before extraction starts.
+   *
+   * <p>This API mirrors an experimental libcudf API and is subject to change.
+   *
+   * @param variantStruct Variant materialization
+   * @param paths non-null array of non-null paths; may be empty
+   * @param targetTypes non-null array of supported target types, parallel to {@code paths}
+   * @return one owning value and status result per path, in path order; the caller must close
+   *         each element
+   * @throws NullPointerException if any argument or array element is null
+   * @throws IllegalArgumentException if the array lengths differ or a target type is unsupported
+   * @throws CudfException if any path is empty or malformed, or the input is not a Variant struct
+   */
+  public static VariantOperationResult[] extractVariantFieldsWithStatus(
+      ColumnView variantStruct, String[] paths, DType[] targetTypes) {
+    Objects.requireNonNull(variantStruct, "variantStruct");
+    validatePaths(paths);
+    int[] typeIds = new int[paths.length];
+    int[] scales = new int[paths.length];
+    validateTargetTypes(targetTypes, paths.length, typeIds, scales);
+    return toResults(extractVariantFields(
+        variantStruct.getNativeView(), paths, typeIds, scales, true), paths.length);
+  }
+
   private static native long getVariantFieldValue(long variantStructHandle, String path);
 
   private static native long[] getVariantFieldValueWithStatus(
@@ -276,4 +461,13 @@ public class VariantUtils {
 
   private static native long[] extractVariantFieldWithStatus(
       long variantStructHandle, String path, int cudfTypeId, int scale);
+
+  // Returns paths.length value handles, followed by paths.length status handles when withStatus.
+  private static native long[] getVariantFieldValues(
+      long variantStructHandle, String[] paths, boolean withStatus);
+
+  // Returns paths.length value handles, followed by paths.length status handles when withStatus.
+  private static native long[] extractVariantFields(
+      long variantStructHandle, String[] paths, int[] cudfTypeIds, int[] scales,
+      boolean withStatus);
 }

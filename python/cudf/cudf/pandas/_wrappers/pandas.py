@@ -370,9 +370,11 @@ def _Series_dtype(self):
 
 
 def _slow_to_fast_series(slow):
-    if PANDAS_GE_31 and getattr(slow.array, "_readonly", False):
-        # pandas 3.1 keeps arrays exposed by an Index read-only, including
-        # Series sharing that array. Copying to the device would lose the flag.
+    # Series.array would wrap ordinary NumPy storage just to check this flag.
+    if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
+        # Even a read can replace the proxy's backing Series with a writable
+        # device copy. A later assignment would then succeed where pandas
+        # rejects writes to the array shared with the Index.
         raise NotImplementedError(
             "Read-only Series must remain on the slow side"
         )

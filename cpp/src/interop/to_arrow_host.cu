@@ -46,8 +46,6 @@
 #include <nanoarrow/nanoarrow_device.h>
 #include <sys/mman.h>
 
-#include <iostream>
-
 namespace cudf {
 namespace detail {
 
@@ -314,26 +312,6 @@ int get_column(cudf::column_view column,
   return column.type().id() != type_id::EMPTY
            ? type_dispatcher(column.type(), dispatch_to_arrow_host{column, stream, mr}, out)
            : initialize_array(out, NANOARROW_TYPE_NA, column);
-}
-
-unique_device_array_t create_device_array(nanoarrow::UniqueArray&& out)
-{
-  ArrowError err;
-  if (ArrowArrayFinishBuildingDefault(out.get(), &err) != NANOARROW_OK) {
-    std::cerr << err.message << std::endl;
-    CUDF_FAIL("failed to build");
-  }
-
-  unique_device_array_t result(new ArrowDeviceArray, [](ArrowDeviceArray* arr) {
-    if (arr->array.release != nullptr) { ArrowArrayRelease(&arr->array); }
-    delete arr;
-  });
-
-  result->device_id   = -1;
-  result->device_type = ARROW_DEVICE_CPU;
-  result->sync_event  = nullptr;
-  ArrowArrayMove(out.get(), &result->array);
-  return result;
 }
 
 }  // namespace

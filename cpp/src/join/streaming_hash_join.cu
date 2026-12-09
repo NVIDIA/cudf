@@ -122,7 +122,7 @@ auto make_device_row_comparators(
   using equality_type =
     row::equality::device_row_comparator<has_nested,
                                          nullate::DYNAMIC,
-                                         row::equality::nan_equal_physical_equality_comparator>;
+                                         row::equality::nan_equal_physical_equality_comparator<>>;
 
   return make_device_comparators<equality_type>(
     preprocessed_right,

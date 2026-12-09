@@ -24,6 +24,7 @@
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/algorithm.upper_bound.h>
 #include <cuda/std/cstdint>
+#include <cuda/std/utility>
 #include <thrust/for_each.h>
 #include <thrust/gather.h>
 #include <thrust/scan.h>
@@ -37,6 +38,7 @@
 #if defined(PREPROCESS_DEBUG)
 #include <iostream>
 #endif  // PREPROCESS_DEBUG
+#include <limits>
 #include <numeric>
 
 namespace cudf::io::parquet::detail {
@@ -176,16 +178,15 @@ void generate_depth_remappings(
   }
 }
 
-[[nodiscard]] std::future<void> read_column_chunks_async(
-  std::vector<std::unique_ptr<datasource>> const& sources,
-  cudf::host_span<rmm::device_buffer> page_data,
-  cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
-  size_t begin_chunk,
-  size_t end_chunk,
-  std::vector<size_t> const& column_chunk_offsets,
-  std::vector<size_type> const& chunk_source_map,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
+[[nodiscard]] std::pair<std::vector<cuda::device_buffer<uint8_t>>, std::future<void>>
+read_column_chunks_async(std::vector<std::unique_ptr<datasource>> const& sources,
+                         cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
+                         size_t begin_chunk,
+                         size_t end_chunk,
+                         std::vector<size_t> const& column_chunk_offsets,
+                         std::vector<size_type> const& chunk_source_map,
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
 {
   // Construct per source byte ranges in chunk iteration order
   std::vector<std::vector<byte_range_info>> source_byte_ranges(sources.size());
@@ -223,13 +224,7 @@ void generate_depth_remappings(
                   if (range_idx == data_per_source[src_idx].size()) { range_idx = 0; }
                 });
 
-  // Transfer device buffer ownership to the page data span
-  CUDF_EXPECTS(page_data.size() == buffers.size(),
-               "Parquet reader encountered a mismatch in size of page data and read buffers");
-
-  std::move(buffers.begin(), buffers.end(), page_data.begin());
-
-  return std::move(read_task);
+  return {std::move(buffers), std::move(read_task)};
 }
 
 [[nodiscard]] size_t count_page_headers_with_pgidx(
@@ -366,14 +361,19 @@ namespace {
  */
 page_index_info make_page_index_info(page_info const& source, Type physical_type, size_t start_row)
 {
+  using str_bytes_type = decltype(page_index_info::str_bytes);
+  // Out-of-range sizes are treated as absent so the decode kernels compute and validate them
+  auto const str_bytes_fits = source.var_bytes_size.has_value() and *source.var_bytes_size >= 0 and
+                              cuda::std::in_range<str_bytes_type>(*source.var_bytes_size);
+
   page_index_info page{};
   page.num_rows       = source.num_rows;
   page.chunk_row      = start_row;
   page.num_nulls      = source.num_nulls.value_or(0);
   page.num_valids     = source.num_valid.value_or(0);
-  page.str_bytes      = source.var_bytes_size.value_or(0);
+  page.str_bytes      = str_bytes_fits ? static_cast<str_bytes_type>(*source.var_bytes_size) : 0;
   page.has_value_info = source.num_nulls.has_value() and source.num_valid.has_value() and
-                        (physical_type != Type::BYTE_ARRAY or source.var_bytes_size.has_value());
+                        (physical_type != Type::BYTE_ARRAY or str_bytes_fits);
   return page;
 }
 

@@ -7900,6 +7900,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         output_as_binary=None,
         *args,
         filesystem=None,
+        file_columns=None,
         **kwargs,
     ):
         """{docstring}"""
@@ -7930,6 +7931,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             column_encoding=column_encoding,
             column_type_length=column_type_length,
             output_as_binary=output_as_binary,
+            file_columns=file_columns,
             *args,
             **kwargs,
         )

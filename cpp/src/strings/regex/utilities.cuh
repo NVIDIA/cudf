@@ -159,14 +159,14 @@ auto make_strings_children(SizeAndExecuteFunction size_and_exec_fn,
                            cuda::stream_ref stream,
                            cudf::memory_resources mr)
 {
-  auto output_sizes = cuda::device_buffer<size_type>(
-    stream, cudf::get_current_device_resource_ref(), strings_count, cuda::no_init);
+  auto output_sizes =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
   size_and_exec_fn.d_sizes = output_sizes.data();
 
   auto [buffer_size, thread_count] = d_prog.compute_strided_working_memory(strings_count);
 
-  auto d_buffer = cuda::device_buffer<std::byte>(
-    stream, cudf::get_current_device_resource_ref(), buffer_size, cuda::no_init);
+  auto d_buffer =
+    cuda::device_buffer<std::byte>(stream, mr.get_temporary_mr(), buffer_size, cuda::no_init);
   d_prog.set_working_memory(d_buffer.data(), thread_count);
   auto const shmem_size = d_prog.compute_shared_memory_size();
   set_regex_carveout(for_each_kernel<SizeAndExecuteFunction, ProgDevice>, shmem_size);
@@ -185,7 +185,7 @@ auto make_strings_children(SizeAndExecuteFunction size_and_exec_fn,
     cudf::detail::offsetalator_factory::make_input_iterator(offsets->view());
 
   // Now build the chars column
-  rmm::device_uvector<char> chars(char_bytes, stream, mr.get_output_mr());
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), char_bytes, cuda::no_init);
   if (char_bytes > 0) {
     size_and_exec_fn.d_chars = chars.data();
     for_each_kernel<<<grid.num_blocks, grid.num_threads_per_block, shmem_size, stream.get()>>>(

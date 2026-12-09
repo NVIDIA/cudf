@@ -581,10 +581,12 @@ void reader_impl::compute_page_string_offset_indices(size_t skip_rows, size_t nu
 
 std::pair<bool, std::future<void>> reader_impl::read_column_chunks()
 {
+  CUDF_EXPECTS(_pass_itm_data->raw_page_data.empty(),
+               "Parquet reader expects an empty page data vector");
+
   auto const& row_groups_info = _pass_itm_data->row_groups;
 
-  auto& raw_page_data = _pass_itm_data->raw_page_data;
-  auto& chunks        = _pass_itm_data->chunks;
+  auto& chunks = _pass_itm_data->chunks;
 
   // Descriptors for all the chunks that make up the selected columns
   auto const num_input_columns = _input_columns.size();
@@ -592,9 +594,6 @@ std::pair<bool, std::future<void>> reader_impl::read_column_chunks()
 
   // Association between each column chunk and its source
   std::vector<size_type> chunk_source_map(num_chunks);
-
-  // Tracker for eventually deallocating compressed and uncompressed data
-  raw_page_data = std::vector<rmm::device_buffer>(_num_sources);
 
   // Keep track of column chunk file offsets
   std::vector<size_t> column_chunk_offsets(num_chunks);
@@ -632,16 +631,16 @@ std::pair<bool, std::future<void>> reader_impl::read_column_chunks()
   }
 
   // Read compressed chunk data to device memory
-  return {total_decompressed_size > 0,
-          read_column_chunks_async(_sources,
-                                   raw_page_data,
-                                   chunks,
-                                   0,
-                                   chunks.size(),
-                                   column_chunk_offsets,
-                                   chunk_source_map,
-                                   _stream,
-                                   _mr.get_temporary_mr())};
+  auto [buffers, read_task]     = read_column_chunks_async(_sources,
+                                                       chunks,
+                                                       0,
+                                                       chunks.size(),
+                                                       column_chunk_offsets,
+                                                       chunk_source_map,
+                                                       _stream,
+                                                       _mr.get_temporary_mr());
+  _pass_itm_data->raw_page_data = std::move(buffers);
+  return {total_decompressed_size > 0, std::move(read_task)};
 }
 
 void reader_impl::read_compressed_data()
@@ -948,6 +947,7 @@ void reader_impl::preprocess_subpass_pages(read_mode mode, size_t chunk_read_lim
 
     if (has_string_page_without_info || has_flba) {
       constexpr bool compute_all_string_sizes = true;
+      kernel_error error_code(_stream, _mr.as_temporary());
       compute_page_string_sizes_pass1(subpass.pages,
                                       pass.chunks,
                                       subpass_page_mask_span(),
@@ -957,7 +957,12 @@ void reader_impl::preprocess_subpass_pages(read_mode mode, size_t chunk_read_lim
                                       subpass.kernel_mask,
                                       compute_all_string_sizes,
                                       _pass_itm_data->level_type_size,
+                                      error_code.data(),
                                       _stream);
+      if (auto const error = error_code.value_sync(_stream); error != 0) {
+        CUDF_FAIL("Parquet string size computation failed with code(s) " +
+                  kernel_error::to_string(error));
+      }
     }
     // set str_bytes_all
     thrust::for_each(rmm::exec_policy_nosync(_stream, _mr.get_temporary_mr()),

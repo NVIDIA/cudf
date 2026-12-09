@@ -284,7 +284,7 @@ def _set_sorted_join_metadata(
         else left.join(right, how="cross", maintain_order=maintain_order)
     )
 
-    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=maintain_order != "none")
     ir = Translator(q._ldf.visit(), engine).translate_ir()
     metadata_collector = evaluate_logical_plan(
         ir, ConfigOptions.from_polars_engine(engine), collect_metadata=True

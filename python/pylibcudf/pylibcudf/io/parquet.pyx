@@ -418,7 +418,7 @@ cdef class ParquetReaderOptions:
 
     cpdef overflow_policy get_timestamp_overflow_policy(self):
         """
-        Returns the policy for int64 overflow when upscaling timestamps.
+        Returns the policy for timestamps that overflow the output timestamp type.
 
         Returns
         -------
@@ -431,14 +431,17 @@ cdef class ParquetReaderOptions:
         self, overflow_policy policy
     ):
         """
-        Sets the policy for int64 overflow when timestamps are upscaled to
-        the reader's timestamp type or converted from INT96.
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
 
         Parameters
         ----------
         policy : OverflowPolicy
-            ``WRAP`` silently wraps around (default), ``SATURATE`` clamps to
-            the int64 limits, and ``THROW`` fails the read.
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
 
         Returns
         -------
@@ -731,14 +734,17 @@ cdef class ParquetReaderOptionsBuilder:
         self, overflow_policy policy
     ):
         """
-        Sets the policy for int64 overflow when timestamps are upscaled to
-        the reader's timestamp type or converted from INT96.
+        Sets the policy for timestamps that overflow the output timestamp type.
+
+        Applies to INT64 timestamps upscaled to a finer unit and INT96
+        timestamps converted to the output unit (nanoseconds by default).
 
         Parameters
         ----------
         policy : OverflowPolicy
-            ``WRAP`` silently wraps around (default), ``SATURATE`` clamps to
-            the int64 limits, and ``THROW`` fails the read.
+            ``WRAP`` wraps overflowing values around (default), ``SATURATE``
+            clamps them to the minimum or maximum output value, and ``THROW``
+            throws when an overflowing value is read.
 
         Returns
         -------

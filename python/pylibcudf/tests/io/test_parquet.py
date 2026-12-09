@@ -1419,37 +1419,130 @@ def test_read_parquet_timestamp_units(tmp_path, units, mismatched):
             plc.io.parquet.read_parquet(options)
 
 
+# INT64 columns written with each non-dictionary encoding, then INT96
+@pytest.mark.parametrize(
+    "encoding",
+    [
+        plc.io.types.ColumnEncoding.PLAIN,
+        plc.io.types.ColumnEncoding.BYTE_STREAM_SPLIT,
+        plc.io.types.ColumnEncoding.DELTA_BINARY_PACKED,
+        None,  # INT96
+    ],
+)
 @pytest.mark.parametrize(
     "policy",
     [
+        None,
         plc.io.types.OverflowPolicy.WRAP,
         plc.io.types.OverflowPolicy.SATURATE,
         plc.io.types.OverflowPolicy.THROW,
     ],
 )
-def test_read_parquet_timestamp_overflow_policy(tmp_path, policy):
-    # Upscaling ms to ns overflows int64 for this value
-    value = 2**62
-    path = tmp_path / "overflow.parquet"
-    write_table(pa.table({"t": pa.array([value], pa.timestamp("ms"))}), path)
-    options = (
-        plc.io.parquet.ParquetReaderOptions.builder(plc.io.SourceInfo([path]))
-        .timestamp_type(plc.DataType(plc.types.TypeId.TIMESTAMP_NANOSECONDS))
-        .timestamp_overflow_policy(policy)
+def test_read_parquet_timestamp_overflow_policy(encoding, policy):
+    # Year 3000 in milliseconds overflows when scaled to nanoseconds
+    far_future_ms = 32_503_680_000_000
+    values = [1, far_future_ms, -far_future_ms]
+    int64 = plc.DataType(plc.types.TypeId.INT64)
+    ms = plc.DataType(plc.types.TypeId.TIMESTAMP_MILLISECONDS)
+    ns = plc.DataType(plc.types.TypeId.TIMESTAMP_NANOSECONDS)
+    table = plc.Table(
+        [plc.unary.bit_cast(plc.Column.from_iterable_of_py(values, int64), ms)]
+    )
+    metadata = plc.io.types.TableInputMetadata(table)
+    if encoding is None:
+        metadata.column_metadata[0].set_int96_timestamps(True)
+    else:
+        metadata.column_metadata[0].set_encoding(encoding)
+    buf = io.BytesIO()
+    plc.io.parquet.write_parquet(
+        plc.io.parquet.ParquetWriterOptions.builder(
+            plc.io.SinkInfo([buf]), table
+        )
+        .metadata(metadata)
+        .dictionary_policy(plc.io.types.DictionaryPolicy.NEVER)
         .build()
     )
-    assert options.get_timestamp_overflow_policy() == policy
+
+    builder = plc.io.parquet.ParquetReaderOptions.builder(
+        plc.io.SourceInfo([buf])
+    ).timestamp_type(ns)
+    if policy is not None:
+        builder = builder.timestamp_overflow_policy(policy)
+    options = builder.build()
+    if policy is None:
+        assert (
+            options.get_timestamp_overflow_policy()
+            == plc.io.types.OverflowPolicy.WRAP
+        )
+
     if policy == plc.io.types.OverflowPolicy.THROW:
-        with pytest.raises(ValueError, match="0x4000"):
+        with pytest.raises(RuntimeError, match="0x4000"):
             plc.io.parquet.read_parquet(options)
         return
-    result = plc.io.parquet.read_parquet(options).tbl.to_arrow()
-    expected = (
-        2**63 - 1
-        if policy == plc.io.types.OverflowPolicy.SATURATE
-        else (value * 10**6 + 2**63) % 2**64 - 2**63
+    if policy == plc.io.types.OverflowPolicy.SATURATE:
+        expected = [10**6, 2**63 - 1, -(2**63)]
+    else:
+        expected = [(v * 10**6 + 2**63) % 2**64 - 2**63 for v in values]
+    result = plc.io.parquet.read_parquet(options).tbl.columns()[0]
+    assert plc.unary.bit_cast(result, int64).to_pylist() == expected
+
+
+def test_read_parquet_timestamp_upscale():
+    ms = plc.DataType(plc.types.TypeId.TIMESTAMP_MILLISECONDS)
+    us = plc.DataType(plc.types.TypeId.TIMESTAMP_MICROSECONDS)
+    int64 = plc.DataType(plc.types.TypeId.INT64)
+    column = plc.unary.bit_cast(
+        plc.Column.from_iterable_of_py([1234], int64), ms
     )
-    assert result.column(0).cast(pa.int64()).to_pylist() == [expected]
+    buf = io.BytesIO()
+    plc.io.parquet.write_parquet(
+        plc.io.parquet.ParquetWriterOptions.builder(
+            plc.io.SinkInfo([buf]), plc.Table([column])
+        ).build()
+    )
+    options = (
+        plc.io.parquet.ParquetReaderOptions.builder(plc.io.SourceInfo([buf]))
+        .timestamp_type(us)
+        .timestamp_overflow_policy(plc.io.types.OverflowPolicy.THROW)
+        .build()
+    )
+    result = plc.io.parquet.read_parquet(options).tbl.columns()[0]
+    assert plc.unary.bit_cast(result, int64).to_pylist() == [1234000]
+
+
+def test_read_parquet_timestamp_overflow_large_column():
+    # The overflowing value is in the second warp of the decode block, not the
+    # first, and more values remain after the first batch so that the loop
+    # guard is evaluated again
+    values = list(range(1024))
+    values[32] = (2**63 - 1) // 1000 + 1
+    int64 = plc.DataType(plc.types.TypeId.INT64)
+    ms = plc.DataType(plc.types.TypeId.TIMESTAMP_MILLISECONDS)
+    us = plc.DataType(plc.types.TypeId.TIMESTAMP_MICROSECONDS)
+    table = plc.Table(
+        [plc.unary.bit_cast(plc.Column.from_iterable_of_py(values, int64), ms)]
+    )
+    metadata = plc.io.types.TableInputMetadata(table)
+    metadata.column_metadata[0].set_encoding(
+        plc.io.types.ColumnEncoding.BYTE_STREAM_SPLIT
+    )
+    buf = io.BytesIO()
+    plc.io.parquet.write_parquet(
+        plc.io.parquet.ParquetWriterOptions.builder(
+            plc.io.SinkInfo([buf]), table
+        )
+        .metadata(metadata)
+        .dictionary_policy(plc.io.types.DictionaryPolicy.NEVER)
+        .build()
+    )
+    options = (
+        plc.io.parquet.ParquetReaderOptions.builder(plc.io.SourceInfo([buf]))
+        .timestamp_type(us)
+        .timestamp_overflow_policy(plc.io.types.OverflowPolicy.THROW)
+        .build()
+    )
+    with pytest.raises(RuntimeError, match="0x4000"):
+        plc.io.parquet.read_parquet(options)
 
 
 @pytest.mark.parametrize("mismatched", [False, True])

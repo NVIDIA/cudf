@@ -23,11 +23,13 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    infer_dtype,
     is_hashable,
     is_integer,
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -61,6 +63,9 @@ from cudf.core.dtypes import (
 from cudf.core.join._join_helpers import _match_join_keys
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.errors import MixedTypeError
+from cudf.utils._warnings import (
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
@@ -83,11 +88,31 @@ if TYPE_CHECKING:
     from collections.abc import Generator, Iterable
     from datetime import tzinfo
 
-    from cudf._typing import ColumnLike, Dtype, DtypeObj
+    from cudf._typing import ColumnLike, Dtype, DtypeObj, NoDefault
     from cudf.core.dataframe import DataFrame
     from cudf.core.multiindex import MultiIndex
     from cudf.core.series import Series
     from cudf.core.tools.datetimes import DateOffset
+
+
+def _warn_pandas_31_date_indexer(indexer, *, infer: bool) -> None:
+    if (
+        PANDAS_GE_31
+        and isinstance(indexer, (list, tuple, np.ndarray))
+        and infer_dtype(indexer, skipna=True) == "date"
+    ):
+        if cudf.get_option("mode.pandas_compatible"):
+            raise NotImplementedError(
+                "Deprecated Python-date indexing requires pandas coercion semantics"
+            )
+        _warn_pandas_31_deprecation(
+            "Inferring datetime64 from data containing datetime.date objects "
+            "is deprecated. In a future version, these will be left as object "
+            "dtype. Use pd.to_datetime to explicitly convert to datetime64."
+            if infer
+            else "Indexing a DatetimeIndex with a sequence of datetime.date "
+            "objects is deprecated. Use Timestamp objects instead."
+        )
 
 
 def ensure_index(index_like: Any, nan_as_null=no_default) -> Index:
@@ -1913,6 +1938,8 @@ class Index(SingleColumnFrame):
             )
 
         needle = as_column(target)
+        if self.dtype.kind == "M":
+            _warn_pandas_31_date_indexer(target, infer=False)
         result = as_column(
             -1,
             length=len(needle),
@@ -3537,14 +3564,20 @@ class DatetimeIndex(Index):
         data=None,
         freq=None,
         tz=None,
-        ambiguous: Literal["raise"] = "raise",
-        dayfirst: bool = False,
-        yearfirst: bool = False,
+        ambiguous: Literal["raise"] | NoDefault = no_default,
+        dayfirst: bool | NoDefault = no_default,
+        yearfirst: bool | NoDefault = no_default,
         dtype=None,
         copy: bool = False,
         name=None,
         nan_as_null=no_default,
     ):
+        if (
+            PANDAS_GE_31
+            and isinstance(data, (np.ndarray, cupy.ndarray))
+            and data.ndim == 0
+        ):
+            raise ValueError("Cannot construct DatetimeArray from 0-dim input")
         self._freq = None
         # we should be more strict on what we accept here but
         # we'd have to go and figure out all the semantics around
@@ -3555,11 +3588,11 @@ class DatetimeIndex(Index):
 
         if tz is not None:
             raise NotImplementedError("tz is not yet supported")
-        if ambiguous != "raise":
+        if ambiguous is not no_default and ambiguous != "raise":
             raise NotImplementedError("ambiguous is not yet supported")
-        if dayfirst is not False:
+        if dayfirst is not no_default and dayfirst is not False:
             raise NotImplementedError("dayfirst == True is not yet supported")
-        if yearfirst is not False:
+        if yearfirst is not no_default and yearfirst is not False:
             raise NotImplementedError("yearfirst == True is not yet supported")
 
         if freq is None and isinstance(data, (type(self), pd.DatetimeIndex)):
@@ -3613,6 +3646,22 @@ class DatetimeIndex(Index):
         # existing pandas index needs no additional validation
         if not was_pd_index:
             self._validate_freq_against_data(self._freq)
+        for keyword, value in (
+            ("dayfirst", dayfirst),
+            ("yearfirst", yearfirst),
+            ("ambiguous", ambiguous),
+        ):
+            if value is not no_default:
+                replacement = (
+                    f"{type(self).__name__}.tz_localize"
+                    if keyword == "ambiguous"
+                    else "pd.to_datetime"
+                )
+                _warn_pandas_31_deprecation(
+                    f"The '{keyword}' keyword in {type(self).__name__} is deprecated "
+                    "and will be removed in a future version. "
+                    f"Use {replacement} instead."
+                )
 
     @_performance_tracking
     def serialize(self):
@@ -4138,7 +4187,13 @@ class DatetimeIndex(Index):
         # .days_in_month is already a cached_property
         return Index._from_column(self._column.days_in_month, name=self.name)
 
-    daysinmonth = days_in_month
+    @property
+    def daysinmonth(self) -> Index:
+        _warn_pandas_31_deprecation(
+            "DatetimeIndex.daysinmonth is deprecated and will be removed in a "
+            "future version. Use DatetimeIndex.days_in_month instead."
+        )
+        return self.days_in_month
 
     @property
     def day_of_week(self) -> Index:
@@ -4146,7 +4201,7 @@ class DatetimeIndex(Index):
         Get the day of week that the date falls on.
         """
         # .day_of_week is already a cached_property
-        return Index._from_column(self._column.day_of_week, name=self.name)
+        return Index._from_column(self._column.weekday, name=self.name)
 
     @property
     @_performance_tracking
@@ -4342,10 +4397,14 @@ class DatetimeIndex(Index):
                     '2017-01-04', '2017-01-05', '2017-01-06', '2017-01-07',
                     '2017-01-08'],
                     dtype='datetime64[us]', freq='D')
-        >>> datetime_index.weekday
+        >>> datetime_index.day_of_week
         Index([5, 6, 0, 1, 2, 3, 4, 5, 6], dtype='int32')
         """
         # .weekday is already a cached_property
+        _warn_pandas_31_deprecation(
+            "DatetimeIndex.weekday is deprecated and will be removed in a "
+            "future version. Use DatetimeIndex.day_of_week instead."
+        )
         return Index._from_column(self._column.weekday, name=self.name)
 
     @property
@@ -4365,10 +4424,14 @@ class DatetimeIndex(Index):
                     '2017-01-04', '2017-01-05', '2017-01-06', '2017-01-07',
                     '2017-01-08'],
                     dtype='datetime64[us]', freq='D')
-        >>> datetime_index.dayofweek
+        >>> datetime_index.day_of_week
         Index([5, 6, 0, 1, 2, 3, 4, 5, 6], dtype='int32')
         """
         # .weekday is already a cached_property
+        _warn_pandas_31_deprecation(
+            "DatetimeIndex.dayofweek is deprecated and will be removed in a "
+            "future version. Use DatetimeIndex.day_of_week instead."
+        )
         return Index._from_column(self._column.weekday, name=self.name)
 
     @property
@@ -4389,10 +4452,14 @@ class DatetimeIndex(Index):
                     '2017-01-04', '2017-01-05', '2017-01-06', '2017-01-07',
                     '2017-01-08'],
                     dtype='datetime64[us]', freq='D')
-        >>> datetime_index.dayofyear
+        >>> datetime_index.day_of_year
         Index([366, 1, 2, 3, 4, 5, 6, 7, 8], dtype='int16')
         """
         # .day_of_year is already a cached_property
+        _warn_pandas_31_deprecation(
+            "DatetimeIndex.dayofyear is deprecated and will be removed in a "
+            "future version. Use DatetimeIndex.day_of_year instead."
+        )
         return Index._from_column(self._column.day_of_year, name=self.name)
 
     @property
@@ -4464,7 +4531,7 @@ class DatetimeIndex(Index):
         """
         # .quarter is already a cached_property
         return Index._from_column(
-            self._column.quarter.astype(np.dtype(np.int8))
+            self._column.quarter.astype(np.dtype(np.int8)), name=self.name
         )
 
     @_performance_tracking
@@ -4497,11 +4564,11 @@ class DatetimeIndex(Index):
         Examples
         --------
         >>> import cudf
-        >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='W')
+        >>> datetime_index = cudf.date_range("2017-12-30", periods=6, freq='7D')
         >>> datetime_index
         DatetimeIndex(['2017-12-30', '2018-01-06', '2018-01-13', '2018-01-20',
                     '2018-01-27', '2018-02-03'],
-                      dtype='datetime64[us]', freq='W')
+                      dtype='datetime64[us]', freq='7D')
         >>> datetime_index.month_name()
         Index(['December', 'January', 'January', 'January', 'January', 'February'], dtype='str')
         """
@@ -4543,8 +4610,23 @@ class DatetimeIndex(Index):
             # Fall back to the cached freq when inference is impossible
             # (empty / single-element indexes), so resample round-trips
             # preserve `freq` to match pandas.
-            inferred = result.inferred_freq
-            if inferred is None:
+            if PANDAS_GE_31:
+                # The public property warns unless a global pandas option is
+                # set. Changing that option races with concurrent conversions.
+                inferred = (
+                    pd.tseries.frequencies.infer_freq_str(result)
+                    if len(result) >= 3
+                    else None
+                )
+            else:
+                inferred = result.inferred_freq
+            if PANDAS_GE_31:
+                try:
+                    result.freq = _validate_freq(self._freq)
+                except (TypeError, ValueError):
+                    if inferred is not None:
+                        result.freq = inferred
+            elif inferred is None:
                 try:
                     result.freq = self._freq
                 except ValueError:
@@ -6051,7 +6133,7 @@ def _get_nearest_indexer(
 
 
 def _validate_freq(freq: Any) -> pd.tseries.offsets.BaseOffset | None:
-    """Normalize ``freq`` to a canonical pandas offset.
+    """Normalize ``freq`` to a pandas offset.
 
     Accepts freq strings, pandas offsets and cudf's own offset classes,
     rejecting frequencies that cudf cannot represent.
@@ -6066,7 +6148,12 @@ def _validate_freq(freq: Any) -> pd.tseries.offsets.BaseOffset | None:
         # cudf supports a subset of pandas frequency strings; parse with
         # cudf's DateOffset (which raises for unsupported ones) and store
         # the equivalent pandas offset.
-        return DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        offset = DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        if PANDAS_GE_31:
+            # Retain explicit tick aliases such as 24h, and weekly anchors,
+            # after validating the frequency against cudf's supported set.
+            return pd.tseries.frequencies.to_offset(freq)
+        return offset
     if not isinstance(freq, pd.tseries.offsets.BaseOffset):
         raise ValueError(f"Invalid frequency: {freq}")
     # gate pandas offsets on the same supported subset

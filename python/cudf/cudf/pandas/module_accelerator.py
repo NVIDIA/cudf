@@ -544,6 +544,14 @@ class ModuleAccelerator(ModuleAcceleratorBase):
         -------
         The requested attribute (either real or wrapped)
         """
+        if (
+            name == "Timestamp"
+            and real.get("__name__") == "pandas._libs.tslibs.timestamps"
+        ):
+            # pandas' Cython timezone bounds checks import this private class
+            # and cast Timestamp(0) directly to its C extension type. Cython
+            # callers have no Python frame for the denylist to recognize.
+            return real[name]
         use_real = (
             loader._disable_count[threading.get_ident()] > 0
             # If acceleration was disabled on the main thread, we should respect that.

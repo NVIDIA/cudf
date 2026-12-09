@@ -6,9 +6,12 @@ import copyreg
 import datetime
 import functools
 import inspect
+import operator
 import os
 import pickle
+import re
 
+import numpy as np
 import pandas as pd
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
@@ -38,6 +41,7 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
@@ -50,6 +54,7 @@ from ..fast_slow_proxy import (
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
+    get_final_type_map,
     is_proxy_object,
     make_final_proxy_type as _make_final_proxy_type,
     make_intermediate_proxy_type as _make_intermediate_proxy_type,
@@ -141,6 +146,12 @@ def Timestamp_Timedelta__new__(cls, *args, **kwargs):
     return self
 
 
+def _timestamp_rsub(self, other):
+    # Wide pandas timestamps cannot use our Python datetime base, so they
+    # remain raw scalars. Unwrap a proxied right operand before subtracting.
+    return _fast_slow_function_call(operator.sub, other, self)[0]
+
+
 Timedelta = make_final_proxy_type(
     "Timedelta",
     _Unusable,
@@ -167,6 +178,7 @@ Timestamp = make_final_proxy_type(
     additional_attributes={
         "__hash__": _FastSlowAttribute("__hash__"),
         "__new__": Timestamp_Timedelta__new__,
+        "__rsub__": _timestamp_rsub,
         "__init__": _DELETE,
         "__array_priority__": 100,
     },
@@ -442,13 +454,47 @@ def _Index_values(self):
     return _fast_slow_function_call(getattr, self, "values")[0]
 
 
+def _construct_index(cls, args, kwargs):
+    if cls is cudf.DatetimeIndex and kwargs.get("dtype") is None:
+        data = args[0] if args else kwargs.get("data")
+        if (
+            isinstance(data, (list, tuple))
+            or (
+                isinstance(data, np.ndarray)
+                and data.ndim == 1
+                and data.dtype == np.dtype("object")
+            )
+        ) and any(
+            isinstance(value, str) and re.search(r"\.[0-9]{7,}", value)
+            for value in data
+        ):
+            raise NotImplementedError(
+                "Inferring high-precision datetime strings requires pandas"
+            )
+    if PANDAS_GE_31 and cls is cudf.Index:
+        data = args[0] if args else kwargs.get("data")
+        dtype = args[1] if len(args) > 1 else kwargs.get("dtype")
+        if (
+            dtype is None
+            and isinstance(data, (list, tuple))
+            and cudf.api.types.infer_dtype(data, skipna=True) == "date"
+        ):
+            # pandas keeps Python dates in an object Index. Inferring GPU
+            # datetimes here would lose that dtype and suppress subsequent
+            # indexing/coercion deprecation warnings.
+            raise NotImplementedError(
+                "An object Index of Python dates requires pandas"
+            )
+    return cls(*args, **kwargs)
+
+
 def Index__new__(cls, *args, **kwargs):
     # Call fast/slow constructor
     # This takes care of running __init__ as well, but must be paired
     # with a removal of the defaulted __init__ that
     # make_final_proxy_type provides.
     self, _ = _fast_slow_function_call(
-        lambda cls, args, kwargs: cls(*args, **kwargs),
+        _construct_index,
         cls,
         args,
         kwargs,
@@ -616,6 +662,9 @@ DatetimeIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
+        "inferred_freq": _FastSlowAttribute(
+            "inferred_freq", private=PANDAS_GE_31
+        ),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
@@ -665,6 +714,9 @@ TimedeltaIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
+        "inferred_freq": _FastSlowAttribute(
+            "inferred_freq", private=PANDAS_GE_31
+        ),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
@@ -1877,6 +1929,7 @@ FY5253 = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1888,6 +1941,7 @@ BDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1899,6 +1953,7 @@ BHalfYearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1910,6 +1965,7 @@ BHalfYearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1921,6 +1977,7 @@ BMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1932,6 +1989,7 @@ BMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1943,6 +2001,7 @@ BQuarterBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1954,6 +2013,7 @@ BQuarterEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1965,6 +2025,7 @@ BusinessDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1976,6 +2037,7 @@ BusinessHour = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1987,6 +2049,7 @@ BusinessMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -1998,6 +2061,7 @@ BusinessMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2009,6 +2073,7 @@ BYearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2020,6 +2085,7 @@ BYearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2031,6 +2097,7 @@ CBMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2042,6 +2109,7 @@ CBMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2053,6 +2121,7 @@ CDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2064,6 +2133,7 @@ CustomBusinessDay = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2075,6 +2145,7 @@ CustomBusinessHour = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2086,6 +2157,7 @@ CustomBusinessMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2097,6 +2169,7 @@ CustomBusinessMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2121,6 +2194,7 @@ DateOffset = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
         **_DATEOFFSET_INSTANCE_ATTRS,
     },
@@ -2133,6 +2207,7 @@ BaseOffset = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
         **_DATEOFFSET_INSTANCE_ATTRS,
     },
@@ -2145,6 +2220,7 @@ Day = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2156,6 +2232,7 @@ Easter = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2167,6 +2244,7 @@ FY5253Quarter = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2178,6 +2256,7 @@ HalfYearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2189,6 +2268,7 @@ HalfYearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2200,6 +2280,7 @@ Hour = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2211,6 +2292,7 @@ LastWeekOfMonth = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2222,6 +2304,7 @@ Micro = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2233,6 +2316,7 @@ Milli = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2244,6 +2328,7 @@ Minute = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2256,6 +2341,7 @@ MonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2267,6 +2353,7 @@ MonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2278,6 +2365,7 @@ Nano = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2289,6 +2377,7 @@ QuarterBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2300,6 +2389,7 @@ QuarterEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2311,6 +2401,7 @@ Second = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2322,6 +2413,7 @@ SemiMonthBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2333,6 +2425,7 @@ SemiMonthEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2344,6 +2437,7 @@ Tick = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2355,6 +2449,7 @@ Week = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2366,6 +2461,7 @@ WeekOfMonth = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2377,6 +2473,7 @@ YearBegin = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2388,6 +2485,7 @@ YearEnd = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array_priority__": pd.offsets.BaseOffset.__array_priority__,
         "__hash__": _FastSlowAttribute("__hash__"),
     },
 )
@@ -2884,6 +2982,11 @@ for _offset_cls in vars(pd.tseries.offsets).values():
         and _offset_cls is not pd.DateOffset
     ):
         copyreg.dispatch_table.setdefault(_offset_cls, _reduce_obj)
+        _offset_proxy = get_final_type_map().get(_offset_cls)
+        if _offset_proxy is not None:
+            copyreg.dispatch_table.setdefault(
+                _offset_proxy, _reduce_proxied_td_obj
+            )
 
 
 def _unpickle_NaT():

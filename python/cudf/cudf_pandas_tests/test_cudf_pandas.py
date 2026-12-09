@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import collections
+import contextlib
 import copy
 import cProfile
 import datetime
@@ -31,6 +32,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
     AttributeFallbackError,
@@ -516,12 +518,18 @@ def test_module_attribute_types():
 
 
 def test_infer_freq():
-    expected = pd.infer_freq(
-        pd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
+    context = (
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else contextlib.nullcontext()
     )
-    got = xpd.infer_freq(
-        xpd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
-    )
+    with context:
+        expected = pd.infer_freq(
+            pd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
+        )
+        got = xpd.infer_freq(
+            xpd.date_range(start="2020/12/01", end="2020/12/30", periods=30)
+        )
     assert expected == got
 
 
@@ -1212,10 +1220,23 @@ def test_dataframe_query():
 
 
 def test_private_method_result_wrapped():
-    xoffset = xpd.offsets.Day()
-    dt = datetime.datetime(2020, 1, 1)
-    result = xoffset._apply(dt)
+    df = xpd.DataFrame({"date": [datetime.datetime(2020, 1, 1)]})
+    result = df._get_value(0, "date")
     assert isinstance(result, xpd.Timestamp)
+
+
+@pytest.mark.parametrize("year", [1, 9999, 0, 10000, -1])
+def test_timestamp_datetime_range(year):
+    value = np.datetime64(f"{year:04d}-01-01", "s")
+    expected = pd.Timestamp(value)
+    result = xpd.Timestamp(value)
+    assert result == expected
+    assert result.year == expected.year
+    assert result.month == expected.month
+    assert result.day == expected.day
+    assert result.asm8 == expected.asm8
+    if 1 <= year <= 9999:
+        assert is_proxy_object(result)
 
 
 def test_numpy_var():

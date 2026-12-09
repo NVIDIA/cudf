@@ -5,6 +5,7 @@
 from __future__ import annotations
 
 import copy
+import datetime
 import itertools
 import textwrap
 import warnings
@@ -36,6 +37,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
@@ -71,6 +73,7 @@ from cudf.core.window import ExponentialMovingWindow, Rolling
 from cudf.errors import MixedTypeError
 from cudf.utils import docutils, ioutils
 from cudf.utils._numba import _CUDFNumbaConfig
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
@@ -4137,7 +4140,53 @@ class IndexedFrame(Frame):
                 )
                 df.index = joined.index
                 if fill_value is not NA and rows_added:
+                    temporal_fill_dtypes = (
+                        {
+                            dtype
+                            for _, dtype in df._dtypes
+                            if isinstance(dtype, np.dtype)
+                            and dtype.kind in "mM"
+                        }
+                        if PANDAS_GE_31 and isinstance(fill_value, str)
+                        else set()
+                    )
+                    if temporal_fill_dtypes and cudf.get_option(
+                        "mode.pandas_compatible"
+                    ):
+                        raise NotImplementedError(
+                            "Temporal string reindex fill requires pandas "
+                            "dtype promotion."
+                        )
+                    if PANDAS_GE_31 and isinstance(
+                        fill_value, datetime.datetime
+                    ):
+                        for _, dtype in df._dtypes:
+                            if (
+                                isinstance(dtype, pd.ArrowDtype)
+                                and dtype.kind == "M"
+                                and (fill_value.tzinfo is None)
+                                != (dtype.pyarrow_dtype.tz is None)
+                            ):
+                                raise TypeError(
+                                    f"Invalid value '{fill_value}' for dtype '{dtype}'"
+                                )
                     df.loc[diff] = fill_value
+                    for dtype in temporal_fill_dtypes:
+                        promoted_dtype = np.dtype("object")
+                        if dtype.kind == "M":
+                            try:
+                                pd.array([fill_value], dtype="datetime64[ns]")
+                            except (TypeError, ValueError, OverflowError):
+                                pass
+                            else:
+                                promoted_dtype = np.dtype("datetime64[ns]")
+                        if promoted_dtype != dtype:
+                            _warn_pandas_31_deprecation(
+                                "reindexing with a fill_value that cannot be "
+                                "held by the original dtype is deprecated. "
+                                "Explicitly cast to a common dtype "
+                                f"(in this case {promoted_dtype}) instead."
+                            )
 
         index = index if index is not None else df.index
 

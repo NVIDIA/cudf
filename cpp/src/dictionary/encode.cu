@@ -84,10 +84,12 @@ std::unique_ptr<column> encode(column_view const& input,
     cudf::detail::row::hash::device_row_hasher<cudf::hashing::detail::default_hash,
                                                cudf::nullate::DYNAMIC>>;
 
-  auto const has_nulls  = nullate::DYNAMIC{input.has_nulls()};
-  auto const tv         = cudf::table_view({input});
-  auto const row_hash   = cudf::detail::row::hash::row_hasher(tv, stream, temp_mr);
-  auto const row_equal  = cudf::detail::row::equality::self_comparator(tv, stream, temp_mr);
+  auto const has_nulls = nullate::DYNAMIC{input.has_nulls()};
+  auto const tv        = cudf::table_view({input});
+  auto const preprocessed =
+    cudf::detail::row::equality::preprocessed_table::create(tv, stream, mr.as_temporary());
+  auto const row_hash   = cudf::detail::row::hash::row_hasher(preprocessed);
+  auto const row_equal  = cudf::detail::row::equality::self_comparator(preprocessed);
   auto const comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
   auto const d_equal    = row_equal.equal_to<false>(has_nulls, null_equality::EQUAL, comparator);
   auto const empty_key  = cuco::empty_key{cudf::detail::CUDF_SIZE_TYPE_SENTINEL};

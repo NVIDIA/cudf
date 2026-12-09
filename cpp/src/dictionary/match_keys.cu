@@ -48,11 +48,13 @@ struct unique_keys_dispatch_fn {
       cudf::detail::row::hash::device_row_hasher<cudf::hashing::detail::default_hash,
                                                  cudf::nullate::DYNAMIC>>;
 
-    auto const has_nulls  = nullate::DYNAMIC{false};
-    auto const keys_tv    = table_view({all_keys});
-    auto const temp_mr    = mr.get_temporary_mr();
-    auto const row_hash   = cudf::detail::row::hash::row_hasher(keys_tv, stream, temp_mr);
-    auto const row_equal  = cudf::detail::row::equality::self_comparator(keys_tv, stream, temp_mr);
+    auto const has_nulls = nullate::DYNAMIC{false};
+    auto const keys_tv   = table_view({all_keys});
+    auto const temp_mr   = mr.get_temporary_mr();
+    auto const preprocessed =
+      cudf::detail::row::equality::preprocessed_table::create(keys_tv, stream, mr.as_temporary());
+    auto const row_hash   = cudf::detail::row::hash::row_hasher(preprocessed);
+    auto const row_equal  = cudf::detail::row::equality::self_comparator(preprocessed);
     auto const comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
     auto const d_equal    = row_equal.equal_to<false>(has_nulls, null_equality::EQUAL, comparator);
     auto const empty_key  = cuco::empty_key{cudf::detail::CUDF_SIZE_TYPE_SENTINEL};

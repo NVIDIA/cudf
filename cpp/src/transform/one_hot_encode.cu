@@ -68,11 +68,11 @@ std::pair<std::unique_ptr<column>, table_view> one_hot_encode(column_view const&
   auto all_encodings =
     make_numeric_column(data_type{type_id::BOOL8}, total_size, mask_state::UNALLOCATED, stream, mr);
 
-  auto const temp_mr = mr.get_temporary_mr();
-  auto const t_lhs   = table_view{{input}};
-  auto const t_rhs   = table_view{{categories}};
-  auto const comparator =
-    cudf::detail::row::equality::two_table_comparator{t_lhs, t_rhs, stream, temp_mr};
+  auto const t_lhs      = table_view{{input}};
+  auto const t_rhs      = table_view{{categories}};
+  auto const comparator = cudf::detail::row::equality::two_table_comparator{
+    cudf::detail::row::equality::preprocessed_table::create(t_lhs, stream, mr.as_temporary()),
+    cudf::detail::row::equality::preprocessed_table::create(t_rhs, stream, mr.as_temporary())};
 
   auto const comparator_helper = [&](auto const fn) {
     thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),

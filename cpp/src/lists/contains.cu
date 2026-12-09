@@ -211,7 +211,8 @@ std::unique_ptr<column> dispatch_index_of(lists_column_view const& lists,
   auto const child_tview = cudf::table_view{{child}};
   auto const has_nulls   = has_nested_nulls(child_tview) || has_nested_nulls(keys_tview);
   auto const comparator  = cudf::detail::row::equality::two_table_comparator(
-    child_tview, keys_tview, stream, mr.get_temporary_mr());
+    cudf::detail::row::equality::preprocessed_table::create(child_tview, stream, mr.as_temporary()),
+    cudf::detail::row::equality::preprocessed_table::create(keys_tview, stream, mr.as_temporary()));
   if (cudf::is_nested(search_keys.type())) {
     auto const d_comp = comparator.equal_to<true>(nullate::DYNAMIC{has_nulls});
     index_of(input_it,

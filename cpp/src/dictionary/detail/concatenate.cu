@@ -197,9 +197,11 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
     1,
     cudf::detail::row::hash::device_row_hasher<cudf::hashing::detail::default_hash,
                                                cudf::nullate::NO>>;
-  auto const tv         = cudf::table_view({all_keys->view()});
-  auto const row_hash   = cudf::detail::row::hash::row_hasher(tv, stream, temp_mr);
-  auto const row_equal  = cudf::detail::row::equality::self_comparator(tv, stream, temp_mr);
+  auto const tv = cudf::table_view({all_keys->view()});
+  auto const preprocessed =
+    cudf::detail::row::equality::preprocessed_table::create(tv, stream, mr.as_temporary());
+  auto const row_hash   = cudf::detail::row::hash::row_hasher(preprocessed);
+  auto const row_equal  = cudf::detail::row::equality::self_comparator(preprocessed);
   auto const comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
   auto const d_equal =
     row_equal.equal_to<false>(cudf::nullate::NO{}, null_equality::EQUAL, comparator);

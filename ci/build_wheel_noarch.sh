@@ -7,7 +7,7 @@ set -euo pipefail
 # shellcheck source=ci/build_wheel_common.sh
 source ./ci/build_wheel_common.sh
 
-# Build pure-Python wheels independently of the non-noarch wheel chain.
+trap 'cleanup_builds 4227 4228 4229' EXIT
 
 SCCACHE_SERVER_PORT=4227 run_logged_build cudf-parallel-build.log \
   build_noarch_wheel cudf cudf python/cudf 5M &

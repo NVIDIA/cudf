@@ -5,30 +5,17 @@
 set -euo pipefail
 
 source rapids-configure-sccache
-source rapids-datetime-string
-# shellcheck source=ci/build_python_common.sh
-source ./ci/build_python_common.sh
-
-export CMAKE_GENERATOR=Ninja
-rapids-generate-version | tee ./VERSION > ./python/cudf/cudf/VERSION
-RAPIDS_PACKAGE_VERSION=$(<VERSION)
-export RAPIDS_PACKAGE_VERSION
-source rapids-rattler-channel-string
+# shellcheck source=ci/build_conda_common.sh
+source ./ci/build_conda_common.sh
 
 cpp_dir=${RAPIDS_CONDA_BLD_OUTPUT_DIR}
 python_dir="${cpp_dir}-python"
 channel_dir="${cpp_dir}-channels"
-log_dir="${RAPIDS_ARTIFACTS_DIR}/conda-combined"
+python_channel_dir="${python_dir}/channel"
+log_dir="${RAPIDS_ARTIFACTS_DIR}/conda"
 mkdir -p "${log_dir}"
 
-cleanup_combined_build() {
-  # Drain children before stopping their cache servers, including when a prerequisite fails.
-  wait || true
-  for port in 4226 4227 4228 4229; do
-    SCCACHE_SERVER_PORT=${port} sccache --stop-server >/dev/null 2>&1 || true
-  done
-}
-trap cleanup_combined_build EXIT
+trap 'cleanup_builds 4226 4227 4228 4229' EXIT
 
 export SCCACHE_SERVER_PORT=4226
 sccache --stop-server >/dev/null 2>&1 || true
@@ -98,9 +85,12 @@ wait_for_builds \
   "$!" "${log_dir}/cudf_kafka.log"
 
 sccache --show-adv-stats
-collect_conda_packages "${python_dir}"/*
+collect_conda_packages "${python_channel_dir}" \
+  "${python_dir}/pylibcudf" "${python_dir}/cudf_streaming" "${python_dir}/cudf_kafka"
 rm -rf "${cpp_dir}/build_cache" "${channel_dir}"
 
-# Keep the experiment's combined channel separate from the normal C++ and Python artifacts.
-RAPIDS_PACKAGE_NAME="$(rapids-artifact-name conda_python cudf cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")-combined"
-export RAPIDS_PACKAGE_NAME
+# Preserve the channels consumed by downstream jobs and dependent repositories.
+record_package_artifact libcudf "${cpp_dir}" \
+  "$(rapids-artifact-name conda_cpp libcudf cudf --cuda "${RAPIDS_CUDA_VERSION}")"
+record_package_artifact cudf "${python_channel_dir}" \
+  "$(rapids-artifact-name conda_python cudf cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"

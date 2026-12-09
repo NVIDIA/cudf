@@ -36,3 +36,33 @@ wait_for_builds() {
   done
   return "${status}"
 }
+
+cleanup_builds() {
+  # Drain children before stopping their cache servers when a prerequisite fails.
+  wait || true
+  for port in "$@"; do
+    SCCACHE_SERVER_PORT=${port} sccache --stop-server >/dev/null 2>&1 || true
+  done
+}
+
+check_cython_performance_hints() {
+  local package_name=$1
+  local build_log=$2
+
+  rapids-logger "Checking for Cython performance warnings"
+  if grep -Fq "performance hint:" "${build_log}"; then
+    echo "Cython performance hints found in ${package_name} build:"
+    grep -F "performance hint:" "${build_log}"
+    exit 1
+  fi
+}
+
+record_package_artifact() {
+  local package_key=$1
+  local output_dir=$2
+  local artifact_name=$3
+  {
+    echo "${package_key}_artifact_name=${artifact_name}"
+    echo "${package_key}_output_dir=${output_dir}"
+  } >> "${GITHUB_OUTPUT}"
+}

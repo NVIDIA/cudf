@@ -2,8 +2,15 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-# shellcheck source=ci/build_parallel.sh
-source ./ci/build_parallel.sh
+# shellcheck source=ci/build_common.sh
+source ./ci/build_common.sh
+
+source rapids-datetime-string
+export CMAKE_GENERATOR=Ninja
+rapids-generate-version | tee ./VERSION > ./python/cudf/cudf/VERSION
+RAPIDS_PACKAGE_VERSION=$(<VERSION)
+export RAPIDS_PACKAGE_VERSION
+source rapids-rattler-channel-string
 
 build_conda_package() (
   local package=$1
@@ -29,11 +36,7 @@ build_conda_package() (
       "${build_args[@]}" "${RATTLER_CHANNELS[@]}" 2>&1 | tee "${package}-build-output.log"
 
   if [[ "${package}" == "pylibcudf" || "${package}" == "cudf_streaming" ]]; then
-    if grep -Fq "performance hint:" "${package}-build-output.log"; then
-      echo "Cython performance hints found in ${package} build:"
-      grep -F "performance hint:" "${package}-build-output.log"
-      exit 1
-    fi
+    check_cython_performance_hints "${package}" "${package}-build-output.log"
   fi
   if [[ -n "${SCCACHE_SERVER_PORT:-}" ]]; then
     sccache --show-adv-stats
@@ -43,16 +46,18 @@ build_conda_package() (
 )
 
 collect_conda_packages() {
+  local channel_dir=$1
+  shift
   local output_dir package_file subdir
   for output_dir in "$@"; do
     for package_file in "${output_dir}"/*/*.conda; do
       [[ -f "${package_file}" ]] || continue
       subdir=${package_file%/*}
       subdir=${subdir##*/}
-      mkdir -p "${RAPIDS_CONDA_BLD_OUTPUT_DIR}/${subdir}"
-      cp "${package_file}" "${RAPIDS_CONDA_BLD_OUTPUT_DIR}/${subdir}/"
+      mkdir -p "${channel_dir}/${subdir}"
+      cp "${package_file}" "${channel_dir}/${subdir}/"
     done
   done
   # Consumers download this directory as a channel, so its index must include all collected packages.
-  conda index "${RAPIDS_CONDA_BLD_OUTPUT_DIR}"
+  conda index "${channel_dir}"
 }

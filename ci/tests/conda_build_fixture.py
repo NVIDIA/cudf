@@ -37,7 +37,7 @@ def publish(directory, name):
 if tool == "rapids-generate-version":
     print("1.0.0")
 elif tool == "rapids-artifact-name":
-    print("python-artifact")
+    print(args[0] + "-artifact")
 elif tool == "conda":
     directory = Path(args[1])
     assert all(
@@ -59,15 +59,17 @@ elif tool == "rattler-build":
         if not failure:
             await_marker("cudf_streaming.start")
             await_marker("cudf_kafka.start")
-        for name in [
-            "libcudf-example",
-            "libcudf-tests",
-            "libcudf-streaming-tests",
-        ]:
-            publish(output, name)
+        if os.environ.get("BUILD_CPP_TESTS", "true") == "true":
+            for name in [
+                "libcudf-example",
+                "libcudf-tests",
+                "libcudf-benchmarks",
+                "libcudf-streaming-tests",
+            ]:
+                publish(output, name)
         if failure == "cpp-final":
             sys.exit(44)
-    else:
+    elif package in ["pylibcudf", "cudf_streaming", "cudf_kafka"]:
         channels = [
             Path(args[i + 1])
             for i, value in enumerate(args)
@@ -89,13 +91,17 @@ elif tool == "rattler-build":
                 list(channel.glob(f"*/{name}-[0-9]*.conda"))
                 for channel in channels
             ), name
-        if failure == "pylibcudf" and package == "pylibcudf":
+        if failure == package:
             sys.exit(43)
+        if failure == "cython" and package == "pylibcudf":
+            print("performance hint: test warning")
         publish(
             output,
             package.replace("_", "-")
             if package == "cudf_streaming"
             else package,
         )
+    else:
+        publish(output, package)
     (output / "indexed").touch()
     mark(package + ".done")

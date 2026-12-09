@@ -7,7 +7,9 @@ set -euo pipefail
 # shellcheck source=ci/build_wheel_common.sh
 source ./ci/build_wheel_common.sh
 
-# Complete the shared prerequisites before building independent Python wheels.
+trap 'cleanup_builds 4226 4227 4228' EXIT
+
+export SCCACHE_SERVER_PORT=4226
 
 RAPIDS_CUDA_MAJOR="${RAPIDS_CUDA_VERSION%%.*}"
 RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
@@ -48,8 +50,7 @@ add_wheel_constraint() {
   echo "${package_name}-${RAPIDS_PY_CUDA_SUFFIX} @ file://${wheel_paths[0]}" >> "${PIP_CONSTRAINT}"
 }
 
-(
-  setup_build_log libcudf-serial-build.log
+build_libcudf_wheel() {
   SKBUILD_CMAKE_ARGS="-DUSE_NVCOMP_RUNTIME_WHEEL=ON" \
     build_package_wheel libcudf libcudf python/libcudf
 
@@ -73,7 +74,8 @@ add_wheel_constraint() {
 
   # Dependent builds consume the constraint file, not this subshell's wheel-directory variable.
   add_wheel_constraint libcudf "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/libcudf_*.whl"
-) &
+}
+run_logged_build libcudf-serial-build.log build_libcudf_wheel &
 wait_for_builds "$!" libcudf-serial-build.log
 
 # libcudf-streaming and pylibcudf both depend only on libcudf, so build them in
@@ -81,9 +83,7 @@ wait_for_builds "$!" libcudf-serial-build.log
 # it here is a no-op for the libcudf-streaming C++ wheel.
 export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
 
-(
-  setup_build_log libcudf-streaming-parallel-build.log
-  export SCCACHE_SERVER_PORT=4227
+build_libcudf_streaming_wheel() {
   build_package_wheel libcudf_streaming libcudf_streaming python/libcudf_streaming
 
   repair_wheel python/libcudf_streaming/dist/*
@@ -95,12 +95,12 @@ export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
     "$(rapids-artifact-name wheel_cpp libcudf-streaming cudf --cuda "${RAPIDS_CUDA_VERSION}")"
 
   add_wheel_constraint libcudf-streaming "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/libcudf_streaming_*.whl"
-) &
+}
+SCCACHE_SERVER_PORT=4227 run_logged_build libcudf-streaming-parallel-build.log \
+  build_libcudf_streaming_wheel &
 libcudf_streaming_pid=$!
 
-(
-  setup_build_log pylibcudf-parallel-build.log
-  export SCCACHE_SERVER_PORT=4228
+build_pylibcudf_wheel() {
   build_package_wheel \
     pylibcudf \
     pylibcudf \
@@ -118,12 +118,13 @@ libcudf_streaming_pid=$!
     "$(rapids-artifact-name wheel_python pylibcudf cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"
 
   add_wheel_constraint pylibcudf "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/pylibcudf_*.whl"
-) &
+}
+SCCACHE_SERVER_PORT=4228 run_logged_build pylibcudf-parallel-build.log \
+  build_pylibcudf_wheel &
 pylibcudf_pid=$!
 wait_for_builds "${libcudf_streaming_pid}" libcudf-streaming-parallel-build.log "${pylibcudf_pid}" pylibcudf-parallel-build.log
-(
-  setup_build_log cudf-streaming-parallel-build.log
-  export SCCACHE_SERVER_PORT=4228
+
+build_cudf_streaming_wheel() {
   build_package_wheel \
     cudf_streaming \
     cudf-streaming \
@@ -139,5 +140,7 @@ wait_for_builds "${libcudf_streaming_pid}" libcudf-streaming-parallel-build.log 
     python/cudf_streaming \
     2M \
     "$(rapids-artifact-name wheel_python cudf-streaming cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"
-) &
+}
+SCCACHE_SERVER_PORT=4228 run_logged_build cudf-streaming-parallel-build.log \
+  build_cudf_streaming_wheel &
 wait_for_builds "$!" cudf-streaming-parallel-build.log

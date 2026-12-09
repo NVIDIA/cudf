@@ -649,76 +649,90 @@ TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
   md[4].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
   md[5].child(1).child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
 
-  std::vector<char> buffer;
-  cudf::io::write_parquet(
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
-      .write_v2_headers(true)
-      .metadata(input_metadata)
-      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-      .max_page_fragment_size(1000)
-      .max_page_size_rows(1000)
-      .build());
+  // A V1 page compresses its levels with its values, behind a length prefix; a V2 page stores them
+  // uncompressed ahead of the values and their lengths in the header. Write both.
+  for (bool const v2 : {true, false}) {
+    SCOPED_TRACE(v2 ? "V2 pages" : "V1 pages");
+    std::vector<char> buffer;
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+        .write_v2_headers(v2)
+        .metadata(input_metadata)
+        .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+        .max_page_fragment_size(1000)
+        .max_page_size_rows(1000)
+        .build());
+    {
+      // The writer must keep the requested encoding with either header version.
+      auto const footer_source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()});
+      cudf::io::parquet::FileMetaData fmd;
+      read_footer(footer_source, &fmd);
+      auto const& encodings = fmd.row_groups[0].columns[0].meta_data.encodings;
+      EXPECT_NE(std::ranges::find(encodings, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
+                encodings.end());
+    }
+    auto const source    = cudf::io::source_info{cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+    auto const read_rows = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+      auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
+      if (rows) { opts.set_num_rows(*rows); }
+      return cudf::io::read_parquet(opts);
+    };
+    auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+      auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
+      if (rows) { opts.set_num_rows(*rows); }
+      auto reader = cudf::io::chunked_parquet_reader(1'024, 8'192, opts);
+      std::vector<std::unique_ptr<cudf::table>> chunks;
+      while (reader.has_next()) {
+        chunks.push_back(reader.read_chunk().tbl);
+      }
+      std::vector<cudf::table_view> views;
+      views.reserve(chunks.size());
+      for (auto const& c : chunks) {
+        views.push_back(c->view());
+      }
+      return std::pair{cudf::concatenate(views), std::move(chunks)};
+    };
+    // 1500 lands mid-page against 1000-row pages.
+    constexpr cudf::size_type skip = 1500;
+    constexpr cudf::size_type rows = 4321;
+    auto const sliced              = cudf::slice(expected, {skip, skip + rows})[0];
+    auto const expect_equal        = [](table_view const& lhs, table_view const& rhs) {
+      CUDF_TEST_EXPECT_TABLES_EQUAL(lhs, rhs);
+      expect_struct_validity_equal(lhs, rhs);
+    };
+    auto const expect_chunked_equal = [](table_view const& lhs, table_view const& rhs) {
+      CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs, rhs);
+      expect_struct_validity_equal(lhs, rhs);
+    };
 
-  auto const source    = cudf::io::source_info{cudf::host_span<std::byte const>{
-    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
-  auto const read_rows = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
-    auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
-    if (rows) { opts.set_num_rows(*rows); }
-    return cudf::io::read_parquet(opts);
-  };
-  auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
-    auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
-    if (rows) { opts.set_num_rows(*rows); }
-    auto reader = cudf::io::chunked_parquet_reader(1'024, 8'192, opts);
-    std::vector<std::unique_ptr<cudf::table>> chunks;
-    while (reader.has_next()) {
-      chunks.push_back(reader.read_chunk().tbl);
-    }
-    std::vector<cudf::table_view> views;
-    views.reserve(chunks.size());
-    for (auto const& c : chunks) {
-      views.push_back(c->view());
-    }
-    return std::pair{cudf::concatenate(views), std::move(chunks)};
-  };
-  // 1500 lands mid-page against 1000-row pages.
-  constexpr cudf::size_type skip = 1500;
-  constexpr cudf::size_type rows = 4321;
-  auto const sliced              = cudf::slice(expected, {skip, skip + rows})[0];
-  auto const expect_equal        = [](table_view const& lhs, table_view const& rhs) {
-    CUDF_TEST_EXPECT_TABLES_EQUAL(lhs, rhs);
-    expect_struct_validity_equal(lhs, rhs);
-  };
-  auto const expect_chunked_equal = [](table_view const& lhs, table_view const& rhs) {
-    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs, rhs);
-    expect_struct_validity_equal(lhs, rhs);
-  };
-
-  for (auto const* const nz_map : {"0", "1"}) {
-    SCOPED_TRACE(std::string{"nz map "} + nz_map);
-    tmp_env_var const env{nz_map_env_var, nz_map};
-    expect_equal(expected, read_rows(0, std::nullopt).tbl->view());
-    expect_equal(sliced, read_rows(skip, rows).tbl->view());
-    // Read past the end of the file from mid-page, so the last page is cut short too.
-    expect_equal(cudf::slice(expected, {num_rows - 2345, num_rows})[0],
-                 read_rows(num_rows - 2345, std::nullopt).tbl->view());
-    {
-      auto const [joined, keep] = read_chunked(0, std::nullopt);
-      EXPECT_GT(keep.size(), 1);
-      expect_chunked_equal(expected, joined->view());
-    }
-    {
-      auto const [joined, keep] = read_chunked(skip, rows);
-      EXPECT_GT(keep.size(), 1);
-      expect_chunked_equal(sliced, joined->view());
-    }
-    {
-      tmp_env_var const threshold{"LIBCUDF_LARGE_STRINGS_THRESHOLD", "1000"};
-      auto const full = read_rows(0, std::nullopt);
-      EXPECT_EQ(cudf::strings_column_view(full.tbl->view().column(0).child(1)).offsets().type(),
-                cudf::data_type{cudf::type_id::INT64});
-      expect_equal(expected, full.tbl->view());
+    for (auto const* const nz_map : {"0", "1"}) {
+      SCOPED_TRACE(std::string{"nz map "} + nz_map);
+      tmp_env_var const env{nz_map_env_var, nz_map};
+      expect_equal(expected, read_rows(0, std::nullopt).tbl->view());
       expect_equal(sliced, read_rows(skip, rows).tbl->view());
+      // Read past the end of the file from mid-page, so the last page is cut short too.
+      expect_equal(cudf::slice(expected, {num_rows - 2345, num_rows})[0],
+                   read_rows(num_rows - 2345, std::nullopt).tbl->view());
+      {
+        auto const [joined, keep] = read_chunked(0, std::nullopt);
+        EXPECT_GT(keep.size(), 1);
+        expect_chunked_equal(expected, joined->view());
+      }
+      {
+        auto const [joined, keep] = read_chunked(skip, rows);
+        EXPECT_GT(keep.size(), 1);
+        expect_chunked_equal(sliced, joined->view());
+      }
+      {
+        tmp_env_var const threshold{"LIBCUDF_LARGE_STRINGS_THRESHOLD", "1000"};
+        auto const full = read_rows(0, std::nullopt);
+        EXPECT_EQ(cudf::strings_column_view(full.tbl->view().column(0).child(1)).offsets().type(),
+                  cudf::data_type{cudf::type_id::INT64});
+        expect_equal(expected, full.tbl->view());
+        expect_equal(sliced, read_rows(skip, rows).tbl->view());
+      }
     }
   }
 }

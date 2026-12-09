@@ -628,37 +628,42 @@ TEST_F(FromArrowHostDeviceTest, FixedSizeListColumnNulls)
 {
   constexpr int32_t width    = 2;
   constexpr int64_t num_rows = 4;
-  // a null fixed-size-list row still occupies `width` child slots, so the child data is
-  // dense and the offsets stay exact multiples of the width
+  // a null fixed-size-list row still occupies `width` child slots in Arrow. libcudf requires
+  // null lists to be empty, so the copy drops the child values 3, 4, 7 and 8.
   std::vector<int64_t> values{1, 2, 3, 4, 5, 6, 7, 8};
   std::vector<uint8_t> list_validity{1, 0, 1, 0};
-
-  // lists_column_wrapper cannot express this: it encodes a null row as a repeated offset
-  // and drops that row's child values, which breaks the multiple-of-width invariant.
-  auto child =
-    cudf::test::fixed_width_column_wrapper<int64_t>(values.begin(), values.end()).release();
-  auto offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 4, 6, 8}.release();
-  auto [null_mask, null_count] =
-    cudf::test::detail::make_null_mask(list_validity.begin(), list_validity.end());
-  auto expected_col = cudf::make_lists_column(
-    num_rows, std::move(offsets), std::move(child), null_count, std::move(null_mask));
+  auto expected =
+    cudf::test::lists_column_wrapper<int64_t>({{1, 2}, {}, {5, 6}, {}}, list_validity.begin());
 
   auto input_schema = make_struct_fixed_size_list_int64_schema(width, /*nullable=*/true);
   auto input_array =
     make_struct_fixed_size_list_int64_array(input_schema.get(), values, num_rows, list_validity);
   auto input = as_host_device_array(input_array);
 
-  auto got_cudf_table       = cudf::from_arrow_host(input_schema.get(), &input);
-  auto const expected_lists = cudf::lists_column_view(expected_col->view());
-  auto const got_lists      = cudf::lists_column_view(got_cudf_table->get_column(0));
+  auto got_cudf_table = cudf::from_arrow_host(input_schema.get(), &input);
+  auto const got      = got_cudf_table->get_column(0).view();
 
-  EXPECT_TRUE(cudf::has_nonempty_nulls(got_lists.parent()));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_lists.offsets(), got_lists.offsets());
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_lists.child(), got_lists.child());
+  EXPECT_FALSE(cudf::has_nonempty_nulls(got));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got);
+}
 
-  auto const expected_logical = cudf::purge_nonempty_nulls(expected_lists.parent());
-  auto const got_logical      = cudf::purge_nonempty_nulls(got_lists.parent());
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*expected_logical, *got_logical);
+TEST_F(FromArrowHostDeviceTest, ListColumnNonEmptyNulls)
+{
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_LIST));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_INT64));
+
+  // [[1], null], where the null row spans the child value 2, which Arrow allows
+  auto array = get_nanoarrow_list_array<int64_t>({1, 2}, {0, 1, 2}, {}, {1, 0});
+  NANOARROW_THROW_NOT_OK(
+    ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
+  auto input = as_host_device_array(array);
+
+  auto got = cudf::from_arrow_host_column(schema.get(), &input);
+  EXPECT_FALSE(cudf::has_nonempty_nulls(got->view()));
+  auto expected =
+    cudf::test::lists_column_wrapper<int64_t>({{1}, {}}, cudf::test::iterators::null_at(1));
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got->view());
 }
 
 TEST_F(FromArrowHostDeviceTest, FixedSizeListColumnSliced)

@@ -946,7 +946,7 @@ std::pair<cuda::device_buffer<size_type>, cuda::device_buffer<size_type>> hash_n
   auto const num_columns = key_set.insert(nodes_itr, nodes_itr + num_nodes, stream.get());
 
   cuda::device_buffer<size_type> unique_keys(
-    stream, mr.get_temporary_mr(), num_columns, cuda::no_init);
+    stream, mr.get_output_mr(), num_columns, cuda::no_init);
   cuda::device_buffer<size_type> col_id(stream, mr.get_output_mr(), num_nodes, cuda::no_init);
   key_set.find_async(nodes_itr, nodes_itr + num_nodes, col_id.begin(), stream);
   std::ignore = key_set.retrieve_all(unique_keys.begin(), stream);

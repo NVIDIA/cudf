@@ -5,7 +5,7 @@ description: Use when implementing or reviewing support for Polars Expressions i
 
 # Polars Expression implementation in cudf-polars
 
-This rule describes guidelines and implementation patterns for supporting Polars' Expression Python APIs in cudf-polars. A successful implementation:
+This skill gives the procedure and implementation patterns to support Polars' Expression Python APIs in cudf-polars. A successful implementation:
 
 1. Runs entirely on the GPU through cudf-polars and does not fall back to Polars on the CPU.
 2. If an expression cannot be supported or only partially supported (e.g. a parameter is unsupported), an error is raised during IR translation and not during runtime.

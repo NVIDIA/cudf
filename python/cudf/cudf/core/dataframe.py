@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -7244,6 +7245,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 try:
                     axis_0_results.append(_apply_reduction(col, op, kwargs))
                 except (AttributeError, ValueError) as err:
+                    if isinstance(err, pd.errors.OutOfBoundsTimedelta):
+                        raise
                     if numeric_only:
                         raise NotImplementedError(
                             f"Column {col_label} with type {col.dtype} does not support {op}"
@@ -7638,6 +7641,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 or (common_dtype is not None and common_dtype.kind == "M")
                 else None
             )
+            if (
+                PANDAS_GE_31
+                and isinstance(common_dtype, np.dtype)
+                and common_dtype.kind == "M"
+                and method in {"std", "nanstd"}
+            ):
+                result_dtype = np.dtype(
+                    f"timedelta64[{np.datetime_data(common_dtype)[0]}]"
+                )
 
             if result_dtype is None and is_pandas_nullable_extension_dtype(
                 common_dtype

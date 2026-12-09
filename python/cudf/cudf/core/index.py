@@ -28,6 +28,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -4806,6 +4807,14 @@ class TimedeltaIndex(Index):
         name=None,
         nan_as_null=no_default,
     ):
+        if (
+            PANDAS_GE_31
+            and isinstance(data, (np.ndarray, cupy.ndarray))
+            and data.ndim == 0
+        ):
+            raise ValueError(
+                "Cannot construct TimedeltaArray from 0-dim input"
+            )
         if freq is not None:
             raise NotImplementedError("freq is not yet supported")
 

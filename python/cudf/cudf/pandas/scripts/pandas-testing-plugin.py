@@ -2984,7 +2984,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/test_logical_ops.py::TestSeriesLogicalOps::test_logical_ops_df_compat": "TODO: Add a reason for failure",
     "tests/series/test_logical_ops.py::TestSeriesLogicalOps::test_logical_ops_label_based": "TODO: Add a reason for failure",
     "tests/series/test_npfuncs.py::test_log_arrow_backed_missing_value[False]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/series/test_reductions.py::test_td64_summation_overflow": "TODO: Add a reason for failure",
     "tests/series/test_subclass.py::TestSeriesSubclassing::test_asof": "TODO: Add a reason for failure",
     "tests/series/test_subclass.py::TestSeriesSubclassing::test_equals": "TODO: Add a reason for failure",
     "tests/series/test_ufunc.py::test_binary_ufunc_scalar[add-sparse-False]": "TODO: Add a reason for failure",

@@ -177,16 +177,15 @@ void generate_depth_remappings(
   }
 }
 
-[[nodiscard]] std::future<void> read_column_chunks_async(
-  std::vector<std::unique_ptr<datasource>> const& sources,
-  cudf::host_span<rmm::device_buffer> page_data,
-  cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
-  size_t begin_chunk,
-  size_t end_chunk,
-  std::vector<size_t> const& column_chunk_offsets,
-  std::vector<size_type> const& chunk_source_map,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr)
+[[nodiscard]] std::pair<std::vector<cuda::device_buffer<uint8_t>>, std::future<void>>
+read_column_chunks_async(std::vector<std::unique_ptr<datasource>> const& sources,
+                         cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
+                         size_t begin_chunk,
+                         size_t end_chunk,
+                         std::vector<size_t> const& column_chunk_offsets,
+                         std::vector<size_type> const& chunk_source_map,
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
 {
   // Construct per source byte ranges in chunk iteration order
   std::vector<std::vector<byte_range_info>> source_byte_ranges(sources.size());
@@ -224,13 +223,7 @@ void generate_depth_remappings(
                   if (range_idx == data_per_source[src_idx].size()) { range_idx = 0; }
                 });
 
-  // Transfer device buffer ownership to the page data span
-  CUDF_EXPECTS(page_data.size() == buffers.size(),
-               "Parquet reader encountered a mismatch in size of page data and read buffers");
-
-  std::move(buffers.begin(), buffers.end(), page_data.begin());
-
-  return std::move(read_task);
+  return {std::move(buffers), std::move(read_task)};
 }
 
 [[nodiscard]] size_t count_page_headers_with_pgidx(

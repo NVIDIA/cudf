@@ -546,32 +546,32 @@ class packed_to_arrow {
  * @brief A range of rows of an Arrow array, checked by `ArrowArrayViewSetArray`.
  */
 struct arrow_slice {
-  ArrowArrayView const* view;  ///< The checked view of the array
-  int64_t offset;              ///< First row in the buffers, including the array's own offset
-  int64_t length;              ///< Number of rows
+  ArrowArrayView const* view = nullptr;  ///< The checked view of the array
+  int64_t offset             = 0;  ///< First row in the buffers, including the array's own offset
+  int64_t length             = 0;  ///< Number of rows
 };
 
 /**
  * @brief What a column writes into its data buffer.
  */
-enum class data_kind {
-  fixed_width,         ///< The fixed-width values
-  boolean,             ///< Arrow bits unpacked to one byte per row
-  string,              ///< The chars of an Arrow string or large string array
-  string_view,         ///< The chars of an Arrow string view array, where null rows have none
-  offsets,             ///< The offsets of a string or list column, rebased to start at zero
-  parent,              ///< Nothing, the data is in the children
-  dictionary_indices,  ///< The dictionary indices, converted to a signed type
+enum class data_kind : uint8_t {
+  fixed_width        = 0,  ///< The fixed-width values
+  boolean            = 1,  ///< Arrow bits unpacked to one byte per row
+  string             = 2,  ///< The chars of an Arrow string or large string array
+  string_view        = 3,  ///< The chars of an Arrow string view array, where null rows have none
+  offsets            = 4,  ///< The offsets of a string or list column, rebased to start at zero
+  parent             = 5,  ///< Nothing, the data is in the children
+  dictionary_indices = 6,  ///< The dictionary indices, converted to a signed type
 };
 
 /**
  * @brief Where the values of an offsets column come from.
  */
-enum class offsets_source {
-  int32,        ///< The INT32 offsets of an Arrow string or list array
-  int64,        ///< The INT64 offsets of an Arrow large string or large list array
-  fixed_size,   ///< Computed from the width of an Arrow fixed-size list
-  string_view,  ///< Computed from the lengths of an Arrow string view array
+enum class offsets_source : uint8_t {
+  int32       = 0,  ///< The INT32 offsets of an Arrow string or list array
+  int64       = 1,  ///< The INT64 offsets of an Arrow large string or large list array
+  fixed_size  = 2,  ///< Computed from the width of an Arrow fixed-size list
+  string_view = 3,  ///< Computed from the lengths of an Arrow string view array
 };
 
 /**

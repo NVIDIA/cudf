@@ -6,6 +6,7 @@
 #include "arrow_utilities.hpp"
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
@@ -16,6 +17,7 @@
 #include <limits>
 #include <stdexcept>
 #include <string>
+#include <type_traits>
 #include <utility>
 
 namespace cudf {
@@ -66,7 +68,8 @@ data_type arrow_to_cudf_type(ArrowSchemaView const* arrow_view)
     case NANOARROW_TYPE_DECIMAL64:
     case NANOARROW_TYPE_DECIMAL128: {
       // cudf's scale is the negated Arrow scale
-      CUDF_EXPECTS(arrow_view->decimal_scale != std::numeric_limits<int32_t>::min(),
+      CUDF_EXPECTS(arrow_view->decimal_scale !=
+                     std::numeric_limits<std::underlying_type_t<numeric::scale_type>>::min(),
                    "Unsupported decimal scale in arrow",
                    cudf::data_type_error);
       auto const id = arrow_view->type == NANOARROW_TYPE_DECIMAL32   ? type_id::DECIMAL32

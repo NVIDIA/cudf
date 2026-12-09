@@ -682,7 +682,8 @@ table_with_metadata read_json_impl(host_span<std::unique_ptr<datasource>> source
     // multiple batches
     batched_reader_opts.set_byte_range_offset(batch_offsets[0]);
     batched_reader_opts.set_byte_range_size(batch_offsets[1] - batch_offsets[0]);
-    insert_partial_tables(read_batch(sources, batched_reader_opts, stream, mr, diagnostics_out));
+    insert_partial_tables(
+      read_batch(sources, batched_reader_opts, stream, mr.as_temporary(), diagnostics_out));
 
     auto& tbl = partial_tables.back().tbl;
     std::vector<column_view> children;
@@ -712,8 +713,10 @@ table_with_metadata read_json_impl(host_span<std::unique_ptr<datasource>> source
     }
   }
 
-  // If there is a single partial table, then there is no need to concatenate
-  if (partial_tables.size() == 1) return std::move(partial_tables[0]);
+  // If a single batch produced a single partial table, then there is no need to concatenate
+  if (batch_offsets.size() <= 2 && partial_tables.size() == 1) {
+    return std::move(partial_tables[0]);
+  }
   auto expects_schema_equality =
     std::all_of(partial_tables.begin() + 1,
                 partial_tables.end(),

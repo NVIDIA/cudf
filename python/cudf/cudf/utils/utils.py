@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -15,6 +15,8 @@ import pyarrow as pa
 import pyarrow.compute as pc
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 
 # Mapping from ufuncs to the corresponding binary operators.
 _ufunc_binary_operations = {
@@ -180,6 +182,33 @@ def is_na_like(obj: Any) -> bool:
         or obj is pd.NaT
         or (isinstance(obj, pa.Scalar) and pc.is_null(obj).as_py())
     )
+
+
+def _warn_pandas_31_numeric_only(numeric_only, op: str) -> None:
+    if (
+        PANDAS_GE_31
+        and not isinstance(numeric_only, (bool, np.bool_))
+        and op
+        in {
+            "mean",
+            "min",
+            "max",
+            "median",
+            "skew",
+            "kurt",
+            "kurtosis",
+            "std",
+            "var",
+            "sem",
+            "sum",
+            "prod",
+            "product",
+        }
+    ):
+        _warn_pandas_31_deprecation(
+            "Passing non-boolean values for 'numeric_only' is deprecated and "
+            "will raise in a future version of pandas."
+        )
 
 
 def _warn_no_dask_cudf(fn):

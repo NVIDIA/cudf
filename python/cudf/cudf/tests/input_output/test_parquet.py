@@ -8,6 +8,7 @@ import hashlib
 import math
 import os
 import pathlib
+import shutil
 import string
 from contextlib import contextmanager
 from io import BytesIO
@@ -631,17 +632,15 @@ def test_parquet_reader_spark_decimals(datadir):
     assert_eq(expect, got)
 
 
-def test_parquet_file_logical_type(datadir):
+def test_parquet_file_logical_type(datadir, tmp_path):
     # Written with arrow-rs (parquet 60.1.0), one column per way a FILE value
     # can appear: inline_only {inline, content_type}, external_whole {uri,
     # content_type, checksum}, external_prefix {uri, size}, external_range
     # {uri, offset, size}, inline_and_locator (all six fields, inline first),
     # repeated_file (legacy `repeated group (FILE)`), file_list (list<FILE>),
     # nested {id, file: FILE} and required_file (a REQUIRED FILE group).
-    # pyarrow cannot open FILE groups yet, so read from a buffer to skip its
-    # dataset discovery.
     fname = datadir / "file_logical_type.parquet"
-    got = cudf.read_parquet(BytesIO(fname.read_bytes()))
+    got = cudf.read_parquet(fname)
 
     # FILE groups read as structs with the `inline` child read as binary
     field_types = {
@@ -790,6 +789,14 @@ def test_parquet_file_logical_type(datadir):
         },
     )
     assert_eq(cudf.read_parquet(buffer), got)
+
+    # pyarrow cannot open FILE groups, so listing a directory and finding its
+    # hive keys must not make it read a footer
+    (tmp_path / "part=a").mkdir()
+    shutil.copy(fname, tmp_path / "part=a")
+    partitioned = cudf.read_parquet(tmp_path)
+    assert (partitioned["part"] == "a").all()
+    assert_eq(partitioned.drop(columns="part"), got)
 
 
 @pytest.mark.parametrize(

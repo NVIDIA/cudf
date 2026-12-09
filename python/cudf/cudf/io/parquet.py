@@ -861,19 +861,37 @@ def _process_dataset(
         filters = filters_to_expression(filters)
 
     # Initialize ds.FilesystemDataset
-    # TODO: Remove the if len(paths) workaround after following bug is fixed:
-    # https://issues.apache.org/jira/browse/ARROW-16438
-    dataset = ds.dataset(
-        source=paths[0] if len(paths) == 1 else paths,
-        filesystem=fs,
-        **(
-            dataset_kwargs
-            or {
-                "format": "parquet",
-                "partitioning": "hive",
-            }
-        ),
-    )
+    if filters is None and not dataset_kwargs:
+        # Listing files and finding hive keys only needs the paths, so
+        # pyarrow does not open a file here: it cannot read every footer
+        # that libcudf can (e.g. the FILE logical type).
+        from pyarrow.fs import FileSelector, FSSpecHandler, PyFileSystem
+
+        factory = ds.FileSystemDatasetFactory(
+            PyFileSystem(FSSpecHandler(fs)),
+            FileSelector(paths, recursive=True)
+            if isinstance(paths, str)
+            else paths,
+            ds.ParquetFileFormat(),
+            ds.FileSystemFactoryOptions(
+                partitioning=ds.HivePartitioning.discover()
+            ),
+        )
+        dataset = factory.finish(factory.inspect(fragments=0))
+    else:
+        # TODO: Remove the if len(paths) workaround after following bug is
+        # fixed: https://issues.apache.org/jira/browse/ARROW-16438
+        dataset = ds.dataset(
+            source=paths[0] if len(paths) == 1 else paths,
+            filesystem=fs,
+            **(
+                dataset_kwargs
+                or {
+                    "format": "parquet",
+                    "partitioning": "hive",
+                }
+            ),
+        )
 
     file_list = dataset.files
     if len(file_list) == 0:

@@ -137,9 +137,8 @@ CUDF_EXPORT fused_for_packed_columns pack_fused_for(table_view const& input,
  * @brief Reconstruct ordinary packed columns from a fused
  * frame-of-reference wire payload.
  *
- * The output is materialized exactly once. Raw bytes, null masks, and string
- * offsets are copied into their final packed locations while encoded numeric
- * values are reconstructed directly into their final logical-width locations.
+ * Each segment is reconstructed once, directly into its final location in the
+ * packed layout.
  *
  * @param input Payload produced by `contiguous_split_fused_for` or
  * `pack_fused_for`, whose wire buffer must be ready on `stream`. The payload

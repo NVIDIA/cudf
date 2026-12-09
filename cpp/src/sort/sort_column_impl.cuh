@@ -10,6 +10,7 @@
 
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/indexalator.cuh>
+#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/row_operator/common_utils.cuh>
 #include <cudf/dictionary/dictionary_column_view.hpp>
@@ -33,8 +34,12 @@
 #include <cuda/std/type_traits>
 #include <cuda/stream>
 #include <thrust/copy.h>
+#include <thrust/count.h>
 #include <thrust/gather.h>
+#include <thrust/partition.h>
+#include <thrust/remove.h>
 #include <thrust/scan.h>
+#include <thrust/scatter.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
 
@@ -49,9 +54,9 @@ namespace detail {
  * @brief Extracts the first bytes of a string as an unsigned big-endian integer.
  *
  * Zero padding is order preserving. It can create a prefix tie between a short string and a
- * longer string containing zero bytes; string lengths resolve that case.
+ * longer string containing zero bytes; comparing the tied rows resolves that case.
  */
-template <typename PrefixKey, bool has_nulls>
+template <typename PrefixKey>
 struct string_prefix_extractor {
   static_assert(cuda::std::is_unsigned_v<PrefixKey>);
   static constexpr auto prefix_bytes  = static_cast<size_type>(sizeof(PrefixKey));
@@ -59,10 +64,6 @@ struct string_prefix_extractor {
 
   __device__ PrefixKey operator()(size_type row) const
   {
-    if constexpr (has_nulls) {
-      if (d_column.is_null(row)) { return null_prefix; }
-    }
-
     auto const string = d_column.element<string_view>(row);
     PrefixKey prefix  = 0;
     for (size_type byte = 0; byte < prefix_bytes; ++byte) {
@@ -75,91 +76,60 @@ struct string_prefix_extractor {
   }
 
   column_device_view const d_column;
-  PrefixKey null_prefix;
 };
 
-/// True for sorted positions whose row ties with the previous row's prefix but is not equal to it.
-template <typename PrefixKey, bool has_nulls>
-struct differs_from_previous {
-  __device__ bool operator()(size_type position) const
+/// Marks a prefix-sorted position that needs no comparison with its neighbours.
+constexpr size_type no_tie = std::numeric_limits<size_type>::max();
+
+/**
+ * @brief Number of leading bytes a prefix-sorted row shares with the previous row.
+ *
+ * Returns `no_tie` when the two prefixes differ or the two strings are equal.
+ */
+template <typename PrefixKey>
+struct common_prefix_with_previous {
+  __device__ size_type operator()(size_type position) const
   {
-    if (position == 0 or sorted_prefixes[position - 1] != sorted_prefixes[position]) {
-      return false;
+    if (position == 0 or prefixes[position - 1] != prefixes[position]) { return no_tie; }
+    auto const lhs  = d_column.element<string_view>(rows[position - 1]);
+    auto const rhs  = d_column.element<string_view>(rows[position]);
+    auto const size = cuda::std::min(lhs.size_bytes(), rhs.size_bytes());
+    auto common     = size_type{0};
+    while (common < size and lhs.data()[common] == rhs.data()[common]) {
+      ++common;
     }
-    auto const lhs = sorted_rows[position - 1];
-    auto const rhs = sorted_rows[position];
-    if constexpr (has_nulls) {
-      bool const lhs_null{d_column.is_null(lhs)};
-      bool const rhs_null{d_column.is_null(rhs)};
-      if (lhs_null or rhs_null) { return lhs_null != rhs_null; }
-    }
-    return d_column.element<string_view>(lhs) != d_column.element<string_view>(rhs);
+    return common == size and lhs.size_bytes() == rhs.size_bytes() ? no_tie : common;
   }
 
   column_device_view const d_column;
-  PrefixKey const* sorted_prefixes;
-  size_type const* sorted_rows;
+  PrefixKey const* prefixes;
+  size_type const* rows;
 };
 
 /**
- * @brief String comparator accelerated by a contiguous array of cached prefix keys.
+ * @brief Orders prefix-sorted positions whose prefixes tie.
  *
- * This optimization was inspired by Eiger (https://arxiv.org/abs/2607.04489), which optionally
- * caches four-byte prefixes based on runtime prefix-distribution statistics. This implementation
- * instead uses a fixed-width prefix (currently eight bytes) for every nontrivial single-column
- * string sort and does not perform Eiger's runtime profiling or algorithm selection.
- *
- * This implementation also right-pads short strings with zero bytes and resolves the resulting
- * prefix collisions using string lengths. Comparisons tied after a complete prefix resume at the
- * first uncached byte, and nullable and non-nullable inputs use separate comparator
- * specializations.
+ * Positions with different prefixes are already in order. Positions with the same prefix belong
+ * to one run, and their strings are compared after the bytes the whole run has in common.
  */
-template <typename PrefixKey, bool has_nulls>
-struct string_prefix_comparator {
-  static_assert(cuda::std::is_unsigned_v<PrefixKey>);
-  static constexpr auto prefix_bytes = static_cast<size_type>(sizeof(PrefixKey));
-
-  __device__ bool operator()(size_type lhs, size_type rhs)
+template <typename PrefixKey>
+struct tied_prefix_comparator {
+  __device__ bool operator()(size_type lhs, size_type rhs) const
   {
-    if constexpr (has_nulls) {
-      bool const lhs_null{d_column.is_null(lhs)};
-      bool const rhs_null{d_column.is_null(rhs)};
-      if (lhs_null || rhs_null) {
-        return null_compare(lhs_null, rhs_null, null_precedence) ==
-               (ascending ? weak_ordering::LESS : weak_ordering::GREATER);
-      }
-    }
-
-    auto const lhs_prefix = prefixes[lhs];
-    auto const rhs_prefix = prefixes[rhs];
-    if (lhs_prefix != rhs_prefix) {
-      return ascending ? lhs_prefix < rhs_prefix : lhs_prefix > rhs_prefix;
-    }
-
-    auto const left_element  = d_column.element<string_view>(lhs);
-    auto const right_element = d_column.element<string_view>(rhs);
-    auto const left_size     = left_element.size_bytes();
-    auto const right_size    = right_element.size_bytes();
-    if (left_size <= prefix_bytes or right_size <= prefix_bytes) {
-      // Equal zero-padded prefixes prove that all bytes in the shorter value match and that any
-      // represented bytes beyond it are zero. The shorter value is therefore lexicographically
-      // smaller, while equal lengths prove equality without rereading either string.
-      return ascending ? left_size < right_size : right_size < left_size;
-    }
-
-    // Both values contain a complete cached prefix, so resume comparison at the first byte not
-    // represented by the key instead of rescanning known-equal bytes.
-    auto const left_suffix =
-      string_view{left_element.data() + prefix_bytes, left_element.size_bytes() - prefix_bytes};
-    auto const right_suffix =
-      string_view{right_element.data() + prefix_bytes, right_element.size_bytes() - prefix_bytes};
+    if (prefixes[lhs] != prefixes[rhs]) { return lhs < rhs; }
+    auto const skip         = common_prefixes[lhs];
+    auto const left         = d_column.element<string_view>(rows[lhs]);
+    auto const right        = d_column.element<string_view>(rows[rhs]);
+    auto const left_suffix  = string_view{left.data() + skip, left.size_bytes() - skip};
+    auto const right_suffix = string_view{right.data() + skip, right.size_bytes() - skip};
     return ascending ? left_suffix < right_suffix : right_suffix < left_suffix;
   }
 
   column_device_view const d_column;
   PrefixKey const* prefixes;
+  size_type const* rows;
+  size_type const* common_prefixes;
   bool ascending;
-  null_order null_precedence{};
 };
 
 /**
@@ -214,90 +184,6 @@ struct column_sorted_order_fn {
     }
   }
 
-  template <typename PrefixKey, bool has_nulls>
-  void prefix_sorted_order_impl(column_view const& input,
-                                column_device_view const& keys,
-                                mutable_column_view& indices,
-                                bool ascending,
-                                null_order null_precedence,
-                                cuda::stream_ref stream,
-                                rmm::device_async_resource_ref temp_mr)
-  {
-    auto const size = input.size();
-    auto const exec = rmm::exec_policy_nosync(stream, temp_mr);
-    auto const env  = cuda::std::execution::env{
-      cuda::std::execution::prop{cuda::get_stream_t{}, stream},
-      cuda::std::execution::prop{cuda::mr::get_memory_resource_t{}, temp_mr}};
-    auto const rows = cuda::counting_iterator<cudf::size_type>{0};
-
-    // The radix sort places nulls by giving them the smallest or largest prefix.
-    auto const null_prefix =
-      null_precedence == null_order::BEFORE ? PrefixKey{0} : std::numeric_limits<PrefixKey>::max();
-    auto prefixes        = cuda::device_buffer<PrefixKey>(stream, temp_mr, size, cuda::no_init);
-    auto sorted_prefixes = cuda::device_buffer<PrefixKey>(stream, temp_mr, size, cuda::no_init);
-    thrust::transform(exec,
-                      rows,
-                      rows + size,
-                      prefixes.begin(),
-                      string_prefix_extractor<PrefixKey, has_nulls>{keys, null_prefix});
-    auto* sorted_rows = indices.begin<size_type>();
-    {
-      auto unsorted_rows = cuda::device_buffer<size_type>(stream, temp_mr, size, cuda::no_init);
-      thrust::sequence(exec, unsorted_rows.begin(), unsorted_rows.end(), size_type{0});
-      auto const bits = std::numeric_limits<PrefixKey>::digits;
-      CUDF_CUDA_TRY(ascending ? cub::DeviceRadixSort::SortPairs(prefixes.data(),
-                                                                sorted_prefixes.data(),
-                                                                unsorted_rows.data(),
-                                                                sorted_rows,
-                                                                size,
-                                                                0,
-                                                                bits,
-                                                                env)
-                              : cub::DeviceRadixSort::SortPairsDescending(prefixes.data(),
-                                                                          sorted_prefixes.data(),
-                                                                          unsorted_rows.data(),
-                                                                          sorted_rows,
-                                                                          size,
-                                                                          0,
-                                                                          bits,
-                                                                          env));
-    }
-
-    // Rows with tied prefixes already sit in the right range of positions, so sorting them by
-    // comparison among themselves puts each one in its final position. A run of tied prefixes
-    // needs that only if it holds different strings: both scans spread that fact over the run.
-    auto unordered = cuda::device_buffer<uint8_t>(stream, temp_mr, size, cuda::no_init);
-    thrust::transform(
-      exec,
-      rows,
-      rows + size,
-      unordered.begin(),
-      differs_from_previous<PrefixKey, has_nulls>{keys, sorted_prefixes.data(), sorted_rows});
-    thrust::inclusive_scan_by_key(exec,
-                                  sorted_prefixes.begin(),
-                                  sorted_prefixes.end(),
-                                  unordered.begin(),
-                                  unordered.begin(),
-                                  cuda::std::equal_to{},
-                                  cuda::maximum{});
-    thrust::inclusive_scan_by_key(exec,
-                                  cuda::std::make_reverse_iterator(sorted_prefixes.end()),
-                                  cuda::std::make_reverse_iterator(sorted_prefixes.begin()),
-                                  cuda::std::make_reverse_iterator(unordered.end()),
-                                  cuda::std::make_reverse_iterator(unordered.end()),
-                                  cuda::std::equal_to{},
-                                  cuda::maximum{});
-    auto tied = cuda::device_buffer<size_type>(stream, temp_mr, size, cuda::no_init);
-    auto const num_tied =
-      thrust::copy_if(
-        exec, rows, rows + size, unordered.begin(), tied.begin(), cuda::std::identity{}) -
-      tied.begin();
-    auto comp = string_prefix_comparator<PrefixKey, has_nulls>{
-      keys, prefixes.data(), ascending, null_precedence};
-    CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeys(
-      cuda::make_permutation_iterator(sorted_rows, tied.begin()), num_tied, comp, env));
-  }
-
   template <typename PrefixKey>
   void prefix_sorted_order(column_view const& input,
                            mutable_column_view& indices,
@@ -306,26 +192,97 @@ struct column_sorted_order_fn {
                            cuda::stream_ref stream,
                            rmm::device_async_resource_ref temp_mr)
   {
+    auto const size = input.size();
+    auto const exec = rmm::exec_policy_nosync(stream, temp_mr);
+    auto const rows = cuda::counting_iterator<cudf::size_type>{0};
     // A non-null strings column with no chars buffer contains only empty strings. Checking the
     // buffer pointer avoids the host synchronization required to read the terminal offset.
     auto const all_values_equal =
       not input.has_nulls() and strings_column_view{input}.chars_begin(stream) == nullptr;
-    if (input.size() < 2 or input.null_count() == input.size() or all_values_equal) {
-      thrust::sequence(rmm::exec_policy_nosync(stream, temp_mr),
-                       indices.begin<size_type>(),
-                       indices.end<size_type>(),
-                       size_type{0});
+    if (size < 2 or input.null_count() == size or all_values_equal) {
+      thrust::sequence(exec, indices.begin<size_type>(), indices.end<size_type>(), size_type{0});
       return;
     }
 
-    auto keys = column_device_view::create(input, stream, temp_mr);
-    if (input.has_nulls()) {
-      prefix_sorted_order_impl<PrefixKey, true>(
-        input, *keys, indices, ascending, null_precedence, stream, temp_mr);
-    } else {
-      prefix_sorted_order_impl<PrefixKey, false>(
-        input, *keys, indices, ascending, null_precedence, stream, temp_mr);
-    }
+    auto const env = cuda::std::execution::env{
+      cuda::std::execution::prop{cuda::get_stream_t{}, stream},
+      cuda::std::execution::prop{cuda::mr::get_memory_resource_t{}, temp_mr}};
+    auto const keys        = column_device_view::create(input, stream, temp_mr);
+    auto const num_valid   = size - input.null_count();
+    auto const nulls_first = (null_precedence == null_order::BEFORE) == ascending;
+    auto* const valid_out  = indices.begin<size_type>() + (nulls_first ? input.null_count() : 0);
+    auto* const null_out   = indices.begin<size_type>() + (nulls_first ? 0 : num_valid);
+
+    // Radix sort the valid rows by prefix.
+    auto prefixes     = cuda::device_buffer<PrefixKey>(stream, temp_mr, num_valid, cuda::no_init);
+    auto prefixes_alt = cuda::device_buffer<PrefixKey>(stream, temp_mr, num_valid, cuda::no_init);
+    auto sorted       = cuda::device_buffer<size_type>(stream, temp_mr, num_valid, cuda::no_init);
+    auto sorted_alt   = cuda::device_buffer<size_type>(stream, temp_mr, num_valid, cuda::no_init);
+    thrust::stable_partition_copy(exec,
+                                  rows,
+                                  rows + size,
+                                  cudf::detail::make_validity_iterator<true>(*keys),
+                                  sorted.begin(),
+                                  null_out,
+                                  cuda::std::identity{});
+    thrust::transform(exec,
+                      sorted.begin(),
+                      sorted.end(),
+                      prefixes.begin(),
+                      string_prefix_extractor<PrefixKey>{*keys});
+    auto prefix_buffers = cub::DoubleBuffer<PrefixKey>{prefixes.data(), prefixes_alt.data()};
+    auto row_buffers    = cub::DoubleBuffer<size_type>{sorted.data(), sorted_alt.data()};
+    auto const bits     = std::numeric_limits<PrefixKey>::digits;
+    CUDF_CUDA_TRY(ascending ? cub::DeviceRadixSort::SortPairs(
+                                prefix_buffers, row_buffers, num_valid, 0, bits, env)
+                            : cub::DeviceRadixSort::SortPairsDescending(
+                                prefix_buffers, row_buffers, num_valid, 0, bits, env));
+    auto const* sorted_prefixes = prefix_buffers.Current();
+    auto const* sorted_rows     = row_buffers.Current();
+    thrust::copy_n(exec, sorted_rows, num_valid, valid_out);
+
+    // A run of tied prefixes that holds different strings is not ordered yet. Both scans give
+    // every position of such a run the number of bytes the whole run has in common.
+    auto common = cuda::device_buffer<size_type>(stream, temp_mr, num_valid, cuda::no_init);
+    thrust::transform(exec,
+                      rows,
+                      rows + num_valid,
+                      common.begin(),
+                      common_prefix_with_previous<PrefixKey>{*keys, sorted_prefixes, sorted_rows});
+    thrust::inclusive_scan_by_key(exec,
+                                  sorted_prefixes,
+                                  sorted_prefixes + num_valid,
+                                  common.begin(),
+                                  common.begin(),
+                                  cuda::std::equal_to{},
+                                  cuda::minimum{});
+    thrust::inclusive_scan_by_key(exec,
+                                  cuda::std::make_reverse_iterator(sorted_prefixes + num_valid),
+                                  cuda::std::make_reverse_iterator(sorted_prefixes),
+                                  cuda::std::make_reverse_iterator(common.end()),
+                                  cuda::std::make_reverse_iterator(common.end()),
+                                  cuda::std::equal_to{},
+                                  cuda::minimum{});
+
+    // Those rows already sit in the right range of positions, so sorting their positions by
+    // comparison says which row each position takes.
+    auto const num_tied = num_valid - thrust::count(exec, common.begin(), common.end(), no_tie);
+    auto tied           = cuda::device_buffer<size_type>(stream, temp_mr, num_tied, cuda::no_init);
+    auto tied_sorted    = cuda::device_buffer<size_type>(stream, temp_mr, num_tied, cuda::no_init);
+    thrust::remove_copy_if(
+      exec, rows, rows + num_valid, common.begin(), tied.begin(), cuda::equal_to_value{no_tie});
+    CUDF_CUDA_TRY(cub::DeviceMergeSort::StableSortKeysCopy(
+      tied.begin(),
+      tied_sorted.begin(),
+      num_tied,
+      tied_prefix_comparator<PrefixKey>{
+        *keys, sorted_prefixes, sorted_rows, common.data(), ascending},
+      env));
+    thrust::scatter(exec,
+                    cuda::make_permutation_iterator(sorted_rows, tied_sorted.begin()),
+                    cuda::make_permutation_iterator(sorted_rows, tied_sorted.end()),
+                    tied.begin(),
+                    valid_out);
   }
 
  public:

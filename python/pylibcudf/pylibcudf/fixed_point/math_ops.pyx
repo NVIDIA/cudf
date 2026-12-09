@@ -10,7 +10,7 @@ from pylibcudf.libcudf.fixed_point.math_ops cimport (
 )
 
 from pylibcudf.libcudf.fixed_point.math_ops import \
-    decimal_intermediate as DecimalIntermediate  # no-cython-lint
+    decimal_intermediate as DecimalIntermediate
 
 from pylibcudf.libcudf.round cimport rounding_method
 from pylibcudf.libcudf.scalar.scalar cimport scalar

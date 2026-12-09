@@ -14,6 +14,7 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 struct DispatcherTest : public cudf::test::BaseFixture {};
@@ -44,6 +45,28 @@ TYPED_TEST(TypedDispatcherTest, TypeToId)
                                     type_tester<TypeParam>{}));
   EXPECT_TRUE(cudf::type_dispatcher(cudf::data_type{cudf::type_to_id<TypeParam const volatile>()},
                                     type_tester<TypeParam>{}));
+}
+
+TYPED_TEST(TypedDispatcherTest, AlignOf)
+{
+  auto const type = cudf::data_type{cudf::type_to_id<TypeParam>()};
+  if constexpr (cudf::is_fixed_point<TypeParam>()) {
+    EXPECT_EQ(cudf::align_of(type), alignof(typename TypeParam::rep));
+    EXPECT_EQ(cudf::align_of(cudf::data_type{type.id(), -2}), alignof(typename TypeParam::rep));
+  } else {
+    EXPECT_EQ(cudf::align_of(type), alignof(TypeParam));
+  }
+}
+
+TEST_F(DispatcherTest, AlignOfNonFixedWidth)
+{
+  for (auto const id : {cudf::type_id::EMPTY,
+                        cudf::type_id::STRING,
+                        cudf::type_id::LIST,
+                        cudf::type_id::STRUCT,
+                        cudf::type_id::DICTIONARY32}) {
+    EXPECT_THROW(cudf::align_of(cudf::data_type{id}), cudf::logic_error);
+  }
 }
 
 namespace {

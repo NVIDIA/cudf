@@ -66,6 +66,19 @@ def test_getitem_out_of_bounds():
     assert_eq(result, expected)
 
 
+def test_standalone_object_string_fillna_with_pandas_na():
+    with cudf.option_context("mode.pandas_compatible", False):
+        obj = cudf.Series(["1", None], dtype=object)
+        assert obj.fillna(pd.NA).to_arrow().to_pylist() == ["1", None]
+
+
+def test_standalone_empty_index_split_expand():
+    result = cudf.Index([], dtype="str").str.split("_", expand=True)
+    assert isinstance(result, cudf.MultiIndex)
+    assert len(result) == 0
+    assert result.nlevels == 1
+
+
 @pytest.mark.parametrize(
     "dtype",
     [
@@ -1880,6 +1893,11 @@ def test_string_rsplit_re(n, expand):
     got = gs.str.rsplit(pat="\\s", n=n, expand=expand, regex=True)
     assert_eq(expect, got)
 
+    # no pattern splits on whitespace even when regex=True
+    expect = ps.str.rsplit(n=n, expand=expand)
+    got = gs.str.rsplit(n=n, expand=expand, regex=True)
+    assert_eq(expect, got)
+
 
 @pytest.mark.parametrize(
     "data, delimiter, index, expected",
@@ -2532,7 +2550,7 @@ def test_string_replace(
         assert_eq(expect, got)
 
 
-@pytest.mark.parametrize("pat", ["A*", "F?H?"])
+@pytest.mark.parametrize("pat", ["A*", "F?H?", "", "(?:)"])
 def test_string_replace_zero_length(ps_gs, pat):
     _, gs = ps_gs
     # https://github.com/pandas-dev/pandas/issues/64872
@@ -2542,6 +2560,31 @@ def test_string_replace_zero_length(ps_gs, pat):
 
     expect = ps.str.replace(pat, "_", regex=True)
     got = gs.str.replace(pat, "_", regex=True)
+
+    assert_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "n,regex",
+    [
+        (-1, True),
+        (0, True),
+        (1, True),
+        (2, True),
+        (-1, False),
+        (0, False),
+        (1, False),
+        (2, False),
+    ],
+)
+def test_string_replace_empty_pattern(n, regex):
+    data = ["bab", "", "日a", "x y", None]
+    # pandas<3.0.3 passes an empty pattern to pyarrow for the default dtype
+    gs = cudf.Series(data).astype(pd.StringDtype("python"))
+    ps = gs.to_pandas()
+
+    expect = ps.str.replace("", "-", n=n, regex=regex)
+    got = gs.str.replace("", "-", n=n, regex=regex)
 
     assert_eq(expect, got)
 

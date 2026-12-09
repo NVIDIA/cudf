@@ -440,13 +440,14 @@ cuda::device_buffer<size_type> inplace_segmented_bitmask_binop(
     cudf::detail::div_rounding_up_safe<int>(dest_mask_size, block_size);
 
   // The number of waves was chosen empirically based on Parquet and segmented bitmask benchmarks.
-  auto constexpr target_waves    = 8;
-  auto blocks_per_multiprocessor = int{};
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &blocks_per_multiprocessor, segmented_offset_bitmask_binop<block_size, Binop>, block_size, 0));
+  auto constexpr target_waves = 8;
   auto const block_budget_per_segment =
-    target_waves * blocks_per_multiprocessor * cudf::detail::num_multiprocessors() / num_segments;
-  auto const blocks_per_segment = std::clamp(block_budget_per_segment, 1, blocks_to_cover_segment);
+    target_waves *
+    cudf::detail::max_resident_blocks(segmented_offset_bitmask_binop<block_size, Binop>,
+                                      block_size) /
+    num_segments;
+  auto const blocks_per_segment = static_cast<int>(
+    std::clamp<thread_index_type>(block_budget_per_segment, 1, blocks_to_cover_segment));
 
   segmented_offset_bitmask_binop<block_size>
     <<<num_segments * blocks_per_segment, block_size, 0, stream.get()>>>(op,

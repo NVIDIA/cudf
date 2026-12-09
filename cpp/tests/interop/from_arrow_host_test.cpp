@@ -649,21 +649,37 @@ TEST_F(FromArrowHostDeviceTest, FixedSizeListColumnNulls)
 
 TEST_F(FromArrowHostDeviceTest, ListColumnNonEmptyNulls)
 {
+  using LCW = cudf::test::lists_column_wrapper<int64_t>;
+
   nanoarrow::UniqueSchema schema;
   NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_LIST));
   NANOARROW_THROW_NOT_OK(ArrowSchemaSetType(schema->children[0], NANOARROW_TYPE_INT64));
 
-  // [[1], null], where the null row spans the child value 2, which Arrow allows
-  auto array = get_nanoarrow_list_array<int64_t>({1, 2}, {0, 1, 2}, {}, {1, 0});
+  // [[1], null, [4, 5], null, [7]], where the null rows span the child values 2, 3 and 6, which
+  // Arrow allows
+  auto array = get_nanoarrow_list_array<int64_t>(
+    {1, 2, 3, 4, 5, 6, 7}, {0, 1, 3, 5, 6, 7}, {}, {1, 0, 1, 0, 1});
   NANOARROW_THROW_NOT_OK(
     ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
   auto input = as_host_device_array(array);
 
-  auto got = cudf::from_arrow_host_column(schema.get(), &input);
-  EXPECT_FALSE(cudf::has_nonempty_nulls(got->view()));
-  auto expected =
-    cudf::test::lists_column_wrapper<int64_t>({{1}, {}}, cudf::test::iterators::null_at(1));
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got->view());
+  // The full array.
+  {
+    auto expected = LCW({{1}, {}, {4, 5}, {}, {7}}, cudf::test::iterators::nulls_at({1, 3}));
+    auto got      = cudf::from_arrow_host_column(schema.get(), &input);
+    EXPECT_FALSE(cudf::has_nonempty_nulls(got->view()));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got->view());
+  }
+
+  // Rows 1 to 3, whose offsets start at a non-zero value.
+  {
+    input.array.offset = 1;
+    input.array.length = 3;
+    auto expected      = LCW({{}, {4, 5}, {}}, cudf::test::iterators::nulls_at({0, 2}));
+    auto got           = cudf::from_arrow_host_column(schema.get(), &input);
+    EXPECT_FALSE(cudf::has_nonempty_nulls(got->view()));
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, got->view());
+  }
 }
 
 TEST_F(FromArrowHostDeviceTest, FixedSizeListColumnSliced)

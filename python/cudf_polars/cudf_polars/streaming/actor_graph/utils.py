@@ -600,6 +600,8 @@ async def allgather_and_reduce(
     local_chunk: TableChunk,
     reduce_ir: IR,
     ir_context: IRExecutionContext,
+    *,
+    sequence_number: int = 0,
 ) -> AvailableTableChunk:
     """
     AllGather ``local_chunk`` across ranks and apply ``reduce_ir`` to the result.
@@ -618,6 +620,8 @@ async def allgather_and_reduce(
         IR node applied to the concatenated AllGather output.
     ir_context
         The IR execution context.
+    sequence_number
+        Sequence number of the local contribution.
 
     Returns
     -------
@@ -626,7 +630,7 @@ async def allgather_and_reduce(
     stream = ir_context.get_cuda_stream()
     async with AllGatherManager(context, comm, collective_id) as allgather:
         with allgather.inserting() as inserter:
-            await inserter.insert(0, local_chunk)
+            await inserter.insert(sequence_number, local_chunk)
         concat_table = await allgather.extract_concatenated(
             stream, ir_context=ir_context
         )
@@ -689,9 +693,9 @@ async def concat_batch(
             ],
             context=ir_context,
         )
-    return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
-    )
+        return TableChunk.from_pylibcudf_table(
+            df.table, df.stream, exclusive_view=True, br=context.br()
+        )
 
 
 async def evaluate_batch(

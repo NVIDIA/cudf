@@ -25,7 +25,7 @@ import pylibcudf as plc
 from pylibcudf import expressions as plc_expr
 
 from cudf.api.types import is_list_like
-from cudf.core._compat import PYARROW_GE_26
+from cudf.core._compat import PYARROW_GE_22, PYARROW_GE_26
 from cudf.core.column import (
     ColumnBase,
     access_columns,
@@ -861,14 +861,23 @@ def _process_dataset(
         filters = filters_to_expression(filters)
 
     # Initialize ds.FilesystemDataset
-    if filters is None and not dataset_kwargs:
+    if PYARROW_GE_22 and filters is None and not dataset_kwargs:
         # Listing files and finding hive keys only needs the paths, so
         # pyarrow does not open a file here: it cannot read every footer
-        # that libcudf can (e.g. the FILE logical type).
-        from pyarrow.fs import FileSelector, FSSpecHandler, PyFileSystem
+        # that libcudf can (e.g. the FILE logical type). Before pyarrow 22
+        # the factory cannot skip the footers.
+        from pyarrow.fs import (
+            FileSelector,
+            FSSpecHandler,
+            LocalFileSystem,
+            PyFileSystem,
+        )
 
         factory = ds.FileSystemDatasetFactory(
-            PyFileSystem(FSSpecHandler(fs)),
+            # As ds.dataset does: fsspec's local listing skips symlinks
+            LocalFileSystem()
+            if ioutils._is_local_filesystem(fs)
+            else PyFileSystem(FSSpecHandler(fs)),
             FileSelector(paths, recursive=True)
             if isinstance(paths, str)
             else paths,
@@ -973,7 +982,7 @@ def _process_dataset(
 
             # Apply row-group filtering
             selection = row_groups_map.get(path, None)
-            if selection is not None or filters is not None:
+            if filters is not None:
                 filtered_row_groups = [
                     rg_info.id
                     for rg_fragment in file_fragment.split_by_row_group(

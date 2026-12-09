@@ -23,7 +23,7 @@ from packaging import version
 from pyarrow import parquet as pq
 
 import cudf
-from cudf.core._compat import PYARROW_GE_26
+from cudf.core._compat import PYARROW_GE_22, PYARROW_GE_26
 from cudf.io.parquet import (
     ParquetDatasetWriter,
     ParquetWriter,
@@ -632,15 +632,17 @@ def test_parquet_reader_spark_decimals(datadir):
     assert_eq(expect, got)
 
 
-def test_parquet_file_logical_type(datadir, tmp_path):
+def test_parquet_file_logical_type(datadir):
     # Written with arrow-rs (parquet 60.1.0), one column per way a FILE value
     # can appear: inline_only {inline, content_type}, external_whole {uri,
     # content_type, checksum}, external_prefix {uri, size}, external_range
     # {uri, offset, size}, inline_and_locator (all six fields, inline first),
     # repeated_file (legacy `repeated group (FILE)`), file_list (list<FILE>),
     # nested {id, file: FILE} and required_file (a REQUIRED FILE group).
+    # pyarrow cannot open FILE groups yet, so read from a buffer to skip its
+    # dataset discovery.
     fname = datadir / "file_logical_type.parquet"
-    got = cudf.read_parquet(fname)
+    got = cudf.read_parquet(BytesIO(fname.read_bytes()))
 
     # FILE groups read as structs with the `inline` child read as binary
     field_types = {
@@ -790,13 +792,34 @@ def test_parquet_file_logical_type(datadir, tmp_path):
     )
     assert_eq(cudf.read_parquet(buffer), got)
 
-    # pyarrow cannot open FILE groups, so listing a directory and finding its
-    # hive keys must not make it read a footer
+
+@pytest.mark.skipif(
+    not PYARROW_GE_22,
+    reason="pyarrow < 22 reads a footer to discover a dataset",
+)
+def test_parquet_file_logical_type_by_path(datadir, tmp_path):
+    # pyarrow cannot open FILE groups, so listing the files and finding
+    # their hive keys must not make it read a footer
+    fname = datadir / "file_logical_type.parquet"
+    expect = cudf.read_parquet(BytesIO(fname.read_bytes()))
+    assert_eq(cudf.read_parquet(fname), expect)
+
     (tmp_path / "part=a").mkdir()
     shutil.copy(fname, tmp_path / "part=a")
+    (tmp_path / "part=b").mkdir()
+    os.symlink(fname, tmp_path / "part=b" / fname.name)
     partitioned = cudf.read_parquet(tmp_path)
-    assert (partitioned["part"] == "a").all()
-    assert_eq(partitioned.drop(columns="part"), got)
+    parts = partitioned["part"].to_pandas().tolist()
+    assert parts == ["a"] * len(expect) + ["b"] * len(expect)
+    assert_eq(
+        partitioned.drop(columns="part").head(len(expect)),
+        expect,
+    )
+
+    one_file = cudf.read_parquet(
+        tmp_path / "part=a" / fname.name, row_groups=[0]
+    )
+    assert_eq(one_file.drop(columns="part"), expect)
 
 
 @pytest.mark.parametrize(

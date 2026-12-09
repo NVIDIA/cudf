@@ -958,8 +958,10 @@ struct compute_page_nz_map_size {
   {
     if (page.flags & PAGEINFO_FLAGS_DICTIONARY) { return 0; }
     auto const& chunk = chunks[page.chunk_idx];
-    if (classify_nz_map_kind(page, chunk) == nz_map_kind::NONE) { return 0; }
-    return sizeof(page_nz_map) + compute_page_rank_map_size(page, chunk, skip_rows, num_rows);
+    auto const kind   = classify_nz_map_kind(page, chunk);
+    if (kind == nz_map_kind::NONE) { return 0; }
+    return sizeof(page_nz_map) + compute_page_rank_map_size(page, chunk, skip_rows, num_rows) +
+           compute_page_level_null_counts_size(kind, chunk);
   }
 };
 

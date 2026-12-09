@@ -418,7 +418,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
                              size_t min_row,
                              size_t num_rows,
                              cudf::device_span<bool const> page_mask,
-                             bool has_flat_nz_map,
+                             bool has_mapped_pages,
                              kernel_error::pointer error_code)
 {
   __shared__ __align__(16) delta_binary_decoder db_state;
@@ -436,7 +436,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // A page carrying an nz map is decoded by `decode_delta_binary_kernel_with_nz_map` instead.
   // Gated on the same flag that launches that kernel, so the two routing decisions are one bit.
-  if (has_flat_nz_map and pages[page_idx].has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (has_mapped_pages and pages[page_idx].has_delta_nz_map()) { return; }
 
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
 
@@ -604,8 +604,27 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
   return num_rows - (nz_count - prefix_valid_count);
 }
 
-// Decodes flat DELTA_BINARY_PACKED pages, like `decode_delta_binary_kernel`, but places values
-// using the nz map's rank map instead of decoding definition levels itself.
+// Sets the null counts that the level decoder would have set, for the DELTA decode kernels that
+// use the nz map. A struct page copies every depth's count from `precompute_struct_nz_map_kernel`,
+// since only the definition levels determine them; a flat page counts its leaf's nulls from the
+// rank map. Called by one thread, after `setup_local_page_info` zeroed the counts.
+__device__ void set_nz_map_null_counts(auto* s, page_nz_map const& map, bool process_nulls)
+{
+  if (not process_nulls) { return; }
+  auto* const nesting_info = s->nesting.nesting_info;
+  int const depth          = s->setup.col.max_nesting_depth;
+  if (map.level_null_counts != nullptr) {
+    for (int d = 0; d < depth; ++d) {
+      nesting_info[d].null_count = map.level_null_counts[d];
+    }
+  } else {
+    nesting_info[depth - 1].null_count =
+      nz_map_null_count(map.nz_idx, map.nz_count, s->setup.first_row, s->setup.num_rows);
+  }
+}
+
+// Decodes DELTA_BINARY_PACKED pages of a non-repeated column, like `decode_delta_binary_kernel`,
+// but places values using the nz map's rank map instead of decoding definition levels itself.
 CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
   decode_delta_binary_kernel_with_nz_map(PageInfo* pages,
                                          device_span<ColumnChunkDesc const> chunks,
@@ -625,7 +644,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
 
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
-  if (not pages[page_idx].has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (not pages[page_idx].has_delta_nz_map()) { return; }
 
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
   if (!setup_local_page_info(s,
@@ -645,9 +664,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
 
   auto& ni = s->nesting.nesting_info[s->setup.col.max_nesting_depth - 1];
   cg::invoke_one(block, [&] {
-    ni.null_count =
-      process_nulls ? nz_map_null_count(nz_idx, nz_count_in, s->setup.first_row, s->setup.num_rows)
-                    : 0;
+    set_nz_map_null_counts(s, *pp->nz_map, process_nulls);
     s->progress.nz_count = nz_count_in;
   });
   block.sync();
@@ -774,7 +791,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
                                  size_t min_row,
                                  size_t num_rows,
                                  cudf::device_span<bool const> page_mask,
-                                 bool has_flat_nz_map,
+                                 bool has_mapped_pages,
                                  cudf::device_span<size_t> initial_str_offsets,
                                  kernel_error::pointer error_code)
 {
@@ -793,7 +810,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Skip pages that `decode_delta_byte_array_kernel_with_nz_map` decodes. Gated on the same flag
   // that launches that kernel, so the two always agree on which pages it takes.
-  if (has_flat_nz_map and pages[page_idx].has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (has_mapped_pages and pages[page_idx].has_delta_nz_map()) { return; }
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
 
   if (!setup_local_page_info(s,
@@ -980,7 +997,8 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 }
 
 /**
- * @brief Decodes flat DELTA_BYTE_ARRAY pages using the nz map instead of definition levels
+ * @brief Decodes DELTA_BYTE_ARRAY pages of a non-repeated column using the nz map instead of
+ * definition levels
  *
  * Warps 0 and 1 decode the prefix and suffix lengths of batch b + 1 while the other six warps
  * build the strings of batch b. Byte j of string i is byte `j - p_k` of the suffix of the latest
@@ -1061,7 +1079,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
   auto* const dba       = &db_state;
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Decode only the pages with a map. `decode_delta_byte_array_kernel` skips them.
-  if (not pages[page_idx].has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (not pages[page_idx].has_delta_nz_map()) { return; }
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
 
   if (!setup_local_page_info(s,
@@ -1106,9 +1124,7 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_byte_array_with_nz_map_block_siz
               s->setup.page.temp_string_buf,
               s->setup.page.temp_string_size);
     // the null count and progress that the level decoder would set
-    ni.null_count =
-      process_nulls ? nz_map_null_count(nz_idx, nz_count_in, s->setup.first_row, s->setup.num_rows)
-                    : 0;
+    set_nz_map_null_counts(s, *pp->nz_map, process_nulls);
     s->progress.nz_count = nz_count_in;
     bs                   = {ni.string_out, dba->suffix_char_data, nullptr, 0};
     nz_idx_sh            = nz_idx;
@@ -1482,7 +1498,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
                                         size_t min_row,
                                         size_t num_rows,
                                         cudf::device_span<bool const> page_mask,
-                                        bool has_flat_nz_map,
+                                        bool has_mapped_pages,
                                         cudf::device_span<size_t> initial_str_offsets,
                                         kernel_error::pointer error_code)
 {
@@ -1501,7 +1517,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Skip pages that `decode_delta_length_byte_array_kernel_with_nz_map` decodes. Gated on the same
   // flag that launches that kernel, so the two always agree on which pages it takes.
-  if (has_flat_nz_map and pages[page_idx].has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (has_mapped_pages and pages[page_idx].has_delta_nz_map()) { return; }
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
 
   auto const mask = decode_kernel_mask::DELTA_LENGTH_BA;
@@ -1702,8 +1718,9 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   if (block.thread_rank() == 0 and s->setup.error != 0) { set_error(s->setup.error, error_code); }
 }
 
-// Decodes flat DELTA_LENGTH_BYTE_ARRAY pages like `decode_delta_length_byte_array_kernel`, but
-// places values using the nz map instead of decoding definition levels.
+// Decodes DELTA_LENGTH_BYTE_ARRAY pages of a non-repeated column like
+// `decode_delta_length_byte_array_kernel`, but places values using the nz map instead of decoding
+// definition levels.
 CUDF_KERNEL void __launch_bounds__(decode_block_size)
   decode_delta_length_byte_array_kernel_with_nz_map(PageInfo* pages,
                                                     device_span<ColumnChunkDesc const> chunks,
@@ -1725,7 +1742,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   auto* const db     = &db_state;
   if (page_mask.size() > 0 and not page_mask[page_idx]) { return; }
   // Pages with a map are decoded here; the level-decoding kernel takes the rest.
-  if (not pages[page_idx].has_nz_map(nz_map_kind::DELTA_FLAT)) { return; }
+  if (not pages[page_idx].has_delta_nz_map()) { return; }
 
   [[maybe_unused]] null_count_back_copier _{s, static_cast<int>(block.thread_rank())};
 
@@ -1756,9 +1773,7 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   int const init_valid_map_offset = ni.valid_map_offset;
 
   cg::invoke_one(block, [&] {
-    ni.null_count =
-      process_nulls ? nz_map_null_count(nz_idx, nz_count_in, s->setup.first_row, s->setup.num_rows)
-                    : 0;
+    set_nz_map_null_counts(s, *pp->nz_map, process_nulls);
     s->progress.nz_count = nz_count_in;
     string_offset        = 0;
     page_string_data     = db->find_end_of_block(s->stream.data_start, s->stream.data_end);
@@ -1907,7 +1922,7 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
                          size_t min_row,
                          int level_type_size,
                          cudf::device_span<bool const> page_mask,
-                         bool has_flat_nz_map,
+                         bool has_mapped_pages,
                          bool needs_level_decoder,
                          kernel_error::pointer error_code,
                          cuda::stream_ref stream,
@@ -1923,7 +1938,7 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
-  if (has_flat_nz_map) {
+  if (has_mapped_pages) {
     // Not templated on `level_t`: this kernel never reads levels.
     decode_delta_binary_kernel_with_nz_map<<<dim_grid,
                                              dim_block_nz_map,
@@ -1938,11 +1953,11 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
 
   if (level_type_size == 1) {
     decode_delta_binary_kernel<uint8_t><<<dim_grid, dim_block, 0, stream.get()>>>(
-      pages.device_ptr(), chunks, min_row, num_rows, page_mask, has_flat_nz_map, error_code);
+      pages.device_ptr(), chunks, min_row, num_rows, page_mask, has_mapped_pages, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   } else {
     decode_delta_binary_kernel<uint16_t><<<dim_grid, dim_block, 0, stream.get()>>>(
-      pages.device_ptr(), chunks, min_row, num_rows, page_mask, has_flat_nz_map, error_code);
+      pages.device_ptr(), chunks, min_row, num_rows, page_mask, has_mapped_pages, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 }
@@ -1956,7 +1971,7 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                              size_t min_row,
                              int level_type_size,
                              cudf::device_span<bool const> page_mask,
-                             bool has_flat_nz_map,
+                             bool has_mapped_pages,
                              bool needs_level_decoder,
                              cudf::device_span<size_t> initial_str_offsets,
                              kernel_error::pointer error_code,
@@ -1971,7 +1986,7 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
-  if (has_flat_nz_map) {
+  if (has_mapped_pages) {
     decode_delta_byte_array_kernel_with_nz_map<<<dim_grid,
                                                  dim_block_nz_map,
                                                  0,
@@ -1991,7 +2006,7 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                                                  min_row,
                                                  num_rows,
                                                  page_mask,
-                                                 has_flat_nz_map,
+                                                 has_mapped_pages,
                                                  initial_str_offsets,
                                                  error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
@@ -2002,7 +2017,7 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                                                  min_row,
                                                  num_rows,
                                                  page_mask,
-                                                 has_flat_nz_map,
+                                                 has_mapped_pages,
                                                  initial_str_offsets,
                                                  error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
@@ -2018,7 +2033,7 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
                                     size_t min_row,
                                     int level_type_size,
                                     cudf::device_span<bool const> page_mask,
-                                    bool has_flat_nz_map,
+                                    bool has_mapped_pages,
                                     bool needs_level_decoder,
                                     cudf::device_span<size_t> initial_str_offsets,
                                     kernel_error::pointer error_code,
@@ -2035,7 +2050,7 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
 
   // `consumer_stream` is ordered after the producer by the caller. The level-decoding kernel below
   // needs no such ordering because it reads only fields set on the host.
-  if (has_flat_nz_map) {
+  if (has_mapped_pages) {
     decode_delta_length_byte_array_kernel_with_nz_map<<<dim_grid,
                                                         dim_block,
                                                         0,
@@ -2055,7 +2070,7 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
                                                  min_row,
                                                  num_rows,
                                                  page_mask,
-                                                 has_flat_nz_map,
+                                                 has_mapped_pages,
                                                  initial_str_offsets,
                                                  error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
@@ -2066,7 +2081,7 @@ void decode_delta_length_byte_array(cudf::detail::hostdevice_span<PageInfo> page
                                                  min_row,
                                                  num_rows,
                                                  page_mask,
-                                                 has_flat_nz_map,
+                                                 has_mapped_pages,
                                                  initial_str_offsets,
                                                  error_code);
     CUDF_CUDA_TRY(cudaGetLastError());

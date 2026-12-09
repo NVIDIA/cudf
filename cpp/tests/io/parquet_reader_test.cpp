@@ -31,6 +31,7 @@
 #include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/strings/strings_column_view.hpp>
+#include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
@@ -71,6 +72,35 @@ constexpr char const* nz_map_env_var = "LIBCUDF_PARQUET_NZ_MAP";
 
 // Strings per batch in `decode_delta_byte_array_kernel_with_nz_map`; keep the two equal.
 constexpr int nz_map_dba_batch_size = 576;
+
+/**
+ * @brief Compares the null mask of every struct depth of two columns
+ *
+ * `CUDF_TEST_EXPECT_COLUMNS_EQUAL` and `CUDF_TEST_EXPECT_TABLES_EQUIVALENT` check every column's
+ * null count, but recurse into a struct's children without comparing the struct's own null mask.
+ */
+void expect_struct_validity_equal(cudf::column_view const& lhs, cudf::column_view const& rhs)
+{
+  if (lhs.type().id() != cudf::type_id::STRUCT) { return; }
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::is_valid(lhs), *cudf::is_valid(rhs));
+  cudf::structs_column_view const l{lhs};
+  cudf::structs_column_view const r{rhs};
+  for (cudf::size_type i = 0; i < l.num_children(); ++i) {
+    expect_struct_validity_equal(l.get_sliced_child(i, cudf::test::get_default_stream()),
+                                 r.get_sliced_child(i, cudf::test::get_default_stream()));
+  }
+}
+
+/**
+ * @brief Compares the null mask of every struct depth of each pair of columns of two tables
+ */
+void expect_struct_validity_equal(cudf::table_view const& lhs, cudf::table_view const& rhs)
+{
+  ASSERT_EQ(lhs.num_columns(), rhs.num_columns());
+  for (cudf::size_type i = 0; i < lhs.num_columns(); ++i) {
+    expect_struct_validity_equal(lhs.column(i), rhs.column(i));
+  }
+}
 
 auto page_boundary_slices(cudf::size_type const num_rows)
 {
@@ -526,6 +556,320 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
       CUDF_TEST_EXPECT_TABLES_EQUAL(expected, full.tbl->view());
       CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {1500, 1500 + 4321}),
                                     read_rows(1500, 4321).tbl->view());
+    }
+  }
+}
+
+// Reads struct columns of DELTA leaves with the nz map off and on, in full, sliced mid-page,
+// chunked and with large strings, and requires both to match the input. A struct gets a map
+// because each of its values is still one row; `precompute_struct_nz_map_kernel` also writes every
+// depth's null mask and null count.
+TEST_F(ParquetReaderTest, NzMapStructMatchesLevelDecoder)
+{
+  constexpr int num_rows = 50000;
+  auto const ints        = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<int32_t>(i * 3 - 7); });
+  auto const int64s = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<int64_t>(i) * 5 + 1; });
+  auto const strings = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return std::string(1 + (i % 37), static_cast<char>('a' + (i % 26))); });
+  auto const prefixed = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "prefix_" + std::to_string(i / 3) + std::string(1 + (i % 4), 'x'); });
+  // Row i is null where `i % m == r`.
+  auto const nulls_at = [](int m, int r) {
+    return cudf::detail::make_counting_transform_iterator(0,
+                                                          [m, r](auto i) { return (i % m) != r; });
+  };
+  auto const all_valid =
+    cudf::detail::make_counting_transform_iterator(0, [](auto) { return true; });
+
+  using int32_col  = cudf::test::fixed_width_column_wrapper<int32_t>;
+  using int64_col  = cudf::test::fixed_width_column_wrapper<int64_t>;
+  using str_col    = cudf::test::strings_column_wrapper;
+  using struct_col = cudf::test::structs_column_wrapper;
+
+  // 0: a nullable struct of nullable leaves, one per delta encoding plus a PLAIN leaf whose pages
+  // stay on the level-decoding kernel. Struct nulls and leaf nulls fall on different rows.
+  int32_col s0_ints{ints, ints + num_rows, nulls_at(7, 0)};
+  str_col s0_dlba{strings, strings + num_rows, nulls_at(5, 1)};
+  str_col s0_dba{prefixed, prefixed + num_rows, nulls_at(9, 2)};
+  int64_col s0_plain{int64s, int64s + num_rows, nulls_at(13, 3)};
+  struct_col s0{{s0_ints, s0_dlba, s0_dba, s0_plain}, nulls_at(11, 4)};
+
+  // 1: a required struct of nullable and required leaves.
+  int32_col s1_ints{ints, ints + num_rows, nulls_at(7, 5)};
+  str_col s1_dba{prefixed, prefixed + num_rows, nulls_at(4, 0)};
+  int32_col s1_req(ints, ints + num_rows);
+  struct_col s1{{s1_ints, s1_dba, s1_req}};
+
+  // 2: struct<struct<int, string>, string>, with nulls at both struct depths and at the leaves.
+  int32_col s2_inner_ints{ints, ints + num_rows, nulls_at(5, 0)};
+  str_col s2_inner_dlba{strings, strings + num_rows, nulls_at(3, 1)};
+  struct_col s2_inner{{s2_inner_ints, s2_inner_dlba}, nulls_at(6, 2)};
+  str_col s2_dba{prefixed, prefixed + num_rows, nulls_at(8, 3)};
+  struct_col s2{{s2_inner, s2_dba}, nulls_at(17, 4)};
+
+  // 3: a nullable struct with no nulls anywhere, so `maybe_has_nulls` short-circuits.
+  int32_col s3_ints{ints, ints + num_rows, all_valid};
+  str_col s3_dba{prefixed, prefixed + num_rows, all_valid};
+  struct_col s3{{s3_ints, s3_dba}, all_valid};
+
+  // 4: a flat column, so one subpass has both flat and struct maps.
+  int32_col flat{ints, ints + num_rows, nulls_at(7, 3)};
+
+  // 5: list<struct<int>>, which the classifier declines: a struct inside a list is repeated.
+  auto const list_offsets = cudf::detail::make_counting_transform_iterator(
+    cudf::size_type{0}, [](auto row) { return static_cast<cudf::size_type>(2 * row); });
+  int32_col ls_ints{ints, ints + 2 * num_rows, nulls_at(7, 1)};
+  struct_col ls_struct{{ls_ints}};
+  auto const list_of_structs =
+    cudf::make_lists_column(num_rows,
+                            int32_col(list_offsets, list_offsets + num_rows + 1).release(),
+                            ls_struct.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+
+  auto const expected = table_view({s0, s1, s2, s3, flat, list_of_structs->view()});
+
+  auto input_metadata = cudf::io::table_input_metadata{expected};
+  auto& md            = input_metadata.column_metadata;
+  md[0].child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[0].child(1).set_encoding(cudf::io::column_encoding::DELTA_LENGTH_BYTE_ARRAY);
+  md[0].child(2).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[0].child(3).set_encoding(cudf::io::column_encoding::PLAIN);
+  md[1].set_nullability(false);
+  md[1].child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[1].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[1].child(2).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[2].child(0).child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[2].child(0).child(1).set_encoding(cudf::io::column_encoding::DELTA_LENGTH_BYTE_ARRAY);
+  md[2].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[3].child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[3].child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  md[4].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md[5].child(1).child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+      .write_v2_headers(true)
+      .metadata(input_metadata)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .max_page_fragment_size(1000)
+      .max_page_size_rows(1000)
+      .build());
+
+  auto const source    = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+  auto const read_rows = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+    auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
+    if (rows) { opts.set_num_rows(*rows); }
+    return cudf::io::read_parquet(opts);
+  };
+  auto const read_chunked = [&](cudf::size_type skip, std::optional<cudf::size_type> rows) {
+    auto opts = cudf::io::parquet_reader_options::builder(source).skip_rows(skip).build();
+    if (rows) { opts.set_num_rows(*rows); }
+    auto reader = cudf::io::chunked_parquet_reader(1'024, 8'192, opts);
+    std::vector<std::unique_ptr<cudf::table>> chunks;
+    while (reader.has_next()) {
+      chunks.push_back(reader.read_chunk().tbl);
+    }
+    std::vector<cudf::table_view> views;
+    views.reserve(chunks.size());
+    for (auto const& c : chunks) {
+      views.push_back(c->view());
+    }
+    return std::pair{cudf::concatenate(views), std::move(chunks)};
+  };
+  // 1500 lands mid-page against 1000-row pages.
+  constexpr cudf::size_type skip = 1500;
+  constexpr cudf::size_type rows = 4321;
+  auto const sliced              = cudf::slice(expected, {skip, skip + rows})[0];
+  auto const expect_equal        = [](table_view const& lhs, table_view const& rhs) {
+    CUDF_TEST_EXPECT_TABLES_EQUAL(lhs, rhs);
+    expect_struct_validity_equal(lhs, rhs);
+  };
+  auto const expect_chunked_equal = [](table_view const& lhs, table_view const& rhs) {
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(lhs, rhs);
+    expect_struct_validity_equal(lhs, rhs);
+  };
+
+  for (auto const* const nz_map : {"0", "1"}) {
+    SCOPED_TRACE(std::string{"nz map "} + nz_map);
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    expect_equal(expected, read_rows(0, std::nullopt).tbl->view());
+    expect_equal(sliced, read_rows(skip, rows).tbl->view());
+    // Read past the end of the file from mid-page, so the last page is cut short too.
+    expect_equal(cudf::slice(expected, {num_rows - 2345, num_rows})[0],
+                 read_rows(num_rows - 2345, std::nullopt).tbl->view());
+    {
+      auto const [joined, keep] = read_chunked(0, std::nullopt);
+      EXPECT_GT(keep.size(), 1);
+      expect_chunked_equal(expected, joined->view());
+    }
+    {
+      auto const [joined, keep] = read_chunked(skip, rows);
+      EXPECT_GT(keep.size(), 1);
+      expect_chunked_equal(sliced, joined->view());
+    }
+    {
+      tmp_env_var const threshold{"LIBCUDF_LARGE_STRINGS_THRESHOLD", "1000"};
+      auto const full = read_rows(0, std::nullopt);
+      EXPECT_EQ(cudf::strings_column_view(full.tbl->view().column(0).child(1)).offsets().type(),
+                cudf::data_type{cudf::type_id::INT64});
+      expect_equal(expected, full.tbl->view());
+      expect_equal(sliced, read_rows(skip, rows).tbl->view());
+    }
+  }
+}
+
+// A struct nested deeper than the decode kernels' shared nesting cache holds, so
+// `precompute_struct_nz_map_kernel` and the DELTA decode kernels keep the per-depth state in the
+// page's global `nesting_decode` instead.
+TEST_F(ParquetReaderTest, NzMapDeepStruct)
+{
+  constexpr int num_rows  = 20000;
+  constexpr int num_depth = 12;
+  auto const ints         = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<int32_t>(i * 3 - 7); });
+  auto const prefixed = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "prefix_" + std::to_string(i / 3) + std::string(1 + (i % 4), 'x'); });
+  auto const nulls_at = [](int m, int r) {
+    return cudf::detail::make_counting_transform_iterator(0,
+                                                          [m, r](auto i) { return (i % m) != r; });
+  };
+
+  std::vector<std::unique_ptr<cudf::column>> leaves;
+  leaves.push_back(
+    cudf::test::fixed_width_column_wrapper<int32_t>(ints, ints + num_rows, nulls_at(7, 0))
+      .release());
+  leaves.push_back(
+    cudf::test::strings_column_wrapper(prefixed, prefixed + num_rows, nulls_at(9, 1)).release());
+  std::unique_ptr<cudf::column> col;
+  for (int d = 0; d < num_depth; ++d) {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    if (d == 0) {
+      children = std::move(leaves);
+    } else {
+      children.push_back(std::move(col));
+    }
+    // Depth d is null on rows where i % (23 + d) == d, so every depth has its own nulls.
+    col =
+      cudf::test::structs_column_wrapper(
+        std::move(children), std::vector<bool>(nulls_at(23 + d, d), nulls_at(23 + d, d) + num_rows))
+        .release();
+  }
+  auto const expected = table_view({col->view()});
+
+  auto input_metadata = cudf::io::table_input_metadata{expected};
+  auto* md            = &input_metadata.column_metadata[0];
+  for (int d = 1; d < num_depth; ++d) {
+    md = &md->child(0);
+  }
+  md->child(0).set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+  md->child(1).set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+      .write_v2_headers(true)
+      .metadata(input_metadata)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .max_page_size_rows(1000)
+      .build());
+  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+
+  for (auto const* const nz_map : {"0", "1"}) {
+    SCOPED_TRACE(std::string{"nz map "} + nz_map);
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    auto const full =
+      cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source).build()).tbl;
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, full->view());
+    expect_struct_validity_equal(expected, full->view());
+    auto const sliced = cudf::slice(expected, {1500, 1500 + 4321})[0];
+    auto const trimmed =
+      cudf::io::read_parquet(
+        cudf::io::parquet_reader_options::builder(source).skip_rows(1500).num_rows(4321).build())
+        .tbl;
+    CUDF_TEST_EXPECT_TABLES_EQUAL(sliced, trimmed->view());
+    expect_struct_validity_equal(sliced, trimmed->view());
+  }
+}
+
+// Reads required DELTA leaves under an optional struct with the nz map off and on. The leaf has no
+// definition level of its own, so the file holds no value on the rows where the struct is null.
+// Each file is one hand-built page: the cuDF writer copies a struct's nulls into its children, so
+// it cannot write a required child of a nullable struct.
+TEST_F(ParquetReaderTest, NzMapStructRequiredLeaves)
+{
+  namespace pq           = cudf::io::parquet;
+  constexpr int num_rows = 3000;
+  std::vector<bool> struct_valid(num_rows);
+  for (int i = 0; i < num_rows; ++i) {
+    struct_valid[i] = (i % 11) != 4;
+  }
+  auto const ints    = delta_test_int64_values(num_rows);
+  auto const strings = delta_test_strings(num_rows, true);
+  std::vector<int64_t> valid_ints;
+  std::vector<std::string> valid_strings;
+  for (int i = 0; i < num_rows; ++i) {
+    if (struct_valid[i]) {
+      valid_ints.push_back(ints[i]);
+      valid_strings.push_back(strings[i]);
+    }
+  }
+
+  auto const int_file =
+    wrap_single_page_struct_parquet(struct_valid,
+                                    encode_delta_binary_packed(valid_ints, 128, 4),
+                                    pq::Type::INT64,
+                                    pq::Encoding::DELTA_BINARY_PACKED,
+                                    false);
+  auto const dlba_file =
+    wrap_single_page_struct_parquet(struct_valid,
+                                    encode_delta_length_byte_array(valid_strings, 128, 4),
+                                    pq::Type::BYTE_ARRAY,
+                                    pq::Encoding::DELTA_LENGTH_BYTE_ARRAY,
+                                    true);
+  auto const dba_file =
+    wrap_single_page_struct_parquet(struct_valid,
+                                    encode_delta_byte_array(valid_strings, 128, 4),
+                                    pq::Type::BYTE_ARRAY,
+                                    pq::Encoding::DELTA_BYTE_ARRAY,
+                                    true);
+
+  cudf::test::fixed_width_column_wrapper<int64_t> int_leaf(ints.begin(), ints.end());
+  cudf::test::structs_column_wrapper int_struct{{int_leaf}, struct_valid};
+  cudf::test::strings_column_wrapper str_leaf(strings.begin(), strings.end());
+  cudf::test::structs_column_wrapper str_struct{{str_leaf}, struct_valid};
+
+  auto const read = [](std::vector<uint8_t> const& file, int skip, std::optional<int> rows) {
+    auto opts = cudf::io::parquet_reader_options::builder(
+                  cudf::io::source_info{cudf::host_span<std::byte const>{
+                    reinterpret_cast<std::byte const*>(file.data()), file.size()}})
+                  .skip_rows(skip)
+                  .build();
+    if (rows) { opts.set_num_rows(*rows); }
+    return cudf::io::read_parquet(opts).tbl;
+  };
+  constexpr int skip = 1000;
+  constexpr int rows = 1234;
+
+  for (auto const* const nz_map : {"0", "1"}) {
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    for (auto const& [file, expected, name] :
+         {std::tuple{&int_file, cudf::column_view{int_struct}, "DELTA_BINARY_PACKED"},
+          std::tuple{&dlba_file, cudf::column_view{str_struct}, "DELTA_LENGTH_BYTE_ARRAY"},
+          std::tuple{&dba_file, cudf::column_view{str_struct}, "DELTA_BYTE_ARRAY"}}) {
+      SCOPED_TRACE(std::string{name} + ", nz map " + nz_map);
+      for (auto const& [first, count] :
+           {std::pair{0, num_rows}, std::pair{skip, rows}, std::pair{skip, num_rows - skip}}) {
+        auto const want = cudf::slice(expected, {first, first + count})[0];
+        auto const got  = read(*file, first, count);
+        CUDF_TEST_EXPECT_COLUMNS_EQUAL(want, got->view().column(0));
+        expect_struct_validity_equal(want, got->view().column(0));
+      }
     }
   }
 }

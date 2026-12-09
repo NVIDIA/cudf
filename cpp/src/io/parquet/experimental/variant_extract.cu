@@ -2009,7 +2009,7 @@ std::unique_ptr<table> extract_variant_fields(column_view const& variant_column,
                                   desired_types[path_idx],
                                   want_status ? std::optional{statuses[path_idx]} : std::nullopt,
                                   stream,
-                                  resources.get_output_mr()));
+                                  resources));
   }
   return std::make_unique<table>(std::move(output));
 }

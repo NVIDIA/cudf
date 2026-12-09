@@ -267,6 +267,59 @@ TEST_F(HashPartition, LargePartitionCountWithNulls)
   EXPECT_EQ(output->get_column(1).null_count(), num_rows / 4);
 }
 
+TEST_F(HashPartition, ManyBlocksSlicedMixedTypes)
+{
+  // Enough rows for each thread to process several of them, with an offset in every column.
+  // TODO: The offset is eight rows so that the decimal128 data starts on a 128-byte boundary, to
+  // work around a `cub::DeviceTransform` bug on Hopper. See NVIDIA/cudf#25771 for more details.
+  cudf::size_type const num_rows = 1'000'016;
+  auto const iter                = cuda::counting_iterator<int64_t>{0};
+  auto const valids   = cuda::transform_iterator(iter, [](auto i) { return i % 7 != 0; });
+  auto const str_iter = cuda::transform_iterator(iter, [](auto i) { return std::to_string(i); });
+
+  fixed_width_column_wrapper<int64_t> row_ids(iter, iter + num_rows);
+  fixed_width_column_wrapper<int8_t, int64_t> bytes(iter, iter + num_rows, valids);
+  fixed_width_column_wrapper<int16_t, int64_t> shorts(
+    iter, iter + num_rows, cudf::test::iterators::no_nulls());
+  cudf::test::fixed_point_column_wrapper<__int128_t> decimals(
+    iter, iter + num_rows, numeric::scale_type{-2});
+  strings_column_wrapper strings(str_iter, str_iter + num_rows, valids);
+  // The decimal128 column is repeated to make the rows wide enough for more than one copy batch
+  std::vector<cudf::column_view> columns{row_ids, bytes, shorts};
+  columns.insert(columns.end(), 16, decimals);
+  columns.push_back(strings);
+  auto const input = cudf::slice(cudf::table_view(columns), {8, num_rows - 8}).front();
+
+  for (cudf::size_type const num_partitions :
+       {13, 1024, 2049, partitions_exceeding_shared_memory()}) {
+    auto [output, offsets] = cudf::hash_partition(input, {0, 1}, num_partitions);
+
+    EXPECT_EQ(static_cast<size_t>(num_partitions + 1), offsets.size());
+    EXPECT_EQ(0, offsets.front());
+    EXPECT_EQ(input.num_rows(), offsets.back());
+
+    // Every row is in the partition of its hash
+    auto const hashes = cudf::test::to_host<uint32_t>(
+                          cudf::hashing::murmurhash3_x86_32(output->view().select({0, 1}))->view())
+                          .first;
+    std::vector<cudf::size_type> expected(hashes.size());
+    std::transform(hashes.begin(), hashes.end(), expected.begin(), [&](auto hash) {
+      return hash % num_partitions;
+    });
+    std::vector<cudf::size_type> partitions(hashes.size());
+    for (cudf::size_type partition = 0; partition < num_partitions; ++partition) {
+      std::fill(partitions.begin() + offsets[partition],
+                partitions.begin() + offsets[partition + 1],
+                partition);
+    }
+    EXPECT_EQ(expected, partitions);
+
+    // Every row keeps the values of all its columns
+    auto const sorted = cudf::sort_by_key(output->view(), output->view().select({0}));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(input, sorted->view());
+  }
+}
+
 TEST_F(HashPartition, MixedColumnTypes)
 {
   fixed_width_column_wrapper<float> floats({1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f});

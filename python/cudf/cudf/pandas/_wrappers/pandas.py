@@ -38,7 +38,9 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 
+from ... import testing as cudf_testing
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
@@ -1629,6 +1631,47 @@ def _register_series_accessor(name):
 @register_proxy_func(pd.core.accessor.register_index_accessor)
 def _register_index_accessor(name):
     return pd.core.accessor._register_accessor(name, Index)
+
+
+def _assertion_has_integer_dtype(obj):
+    if isinstance(obj, (cudf.Series, cudf.Index)):
+        return obj.dtype.kind in "iu"
+    if isinstance(obj, cudf.DataFrame):
+        return any(dtype.kind in "iu" for dtype in obj.dtypes)
+    return False
+
+
+def _assertion_with_integer_precision(fast_function, slow_function):
+    def fast_assert(left, right, *args, **kwargs):
+        if (
+            PANDAS_GE_31
+            and ("rtol" in kwargs or "atol" in kwargs)
+            and (
+                _assertion_has_integer_dtype(left)
+                or _assertion_has_integer_dtype(right)
+            )
+        ):
+            # pandas 3.1 preserves integer precision when applying an explicit
+            # tolerance, including comparisons with floating-point values.
+            raise NotImplementedError(
+                "Integer assertion tolerances require pandas precision"
+            )
+        return fast_function(left, right, *args, **kwargs)
+
+    return _FunctionProxy(fast_assert, slow_function)
+
+
+for _assertion_name in (
+    "assert_frame_equal",
+    "assert_index_equal",
+    "assert_series_equal",
+):
+    _slow_assertion = getattr(pd._testing, _assertion_name)
+    register_proxy_func(_slow_assertion)(
+        _assertion_with_integer_precision(
+            getattr(cudf_testing, _assertion_name), _slow_assertion
+        )
+    )
 
 
 @contextlib.contextmanager

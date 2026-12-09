@@ -392,6 +392,25 @@ CUDF_KERNEL void copy_partitions(IndexToDstBuf index_to_buffer,
   copy_one_buffer<block_size>(dst_data, src_bufs[src_buf_index], dst);
 }
 
+template <typename T>
+  requires std::is_trivially_copyable_v<T>
+void append_bytes(std::vector<uint8_t>& output, std::span<T const> values)
+{
+  auto const begin = reinterpret_cast<uint8_t const*>(values.data());
+  output.insert(output.end(), begin, begin + values.size_bytes());
+}
+
+template <typename T>
+  requires std::is_trivially_copyable_v<T>
+[[nodiscard]] T read_bytes(std::span<uint8_t const> input, std::size_t offset)
+{
+  CUDF_EXPECTS(offset <= input.size() && sizeof(T) <= input.size() - offset,
+               "Packed metadata is truncated");
+  T value;
+  std::memcpy(&value, input.data() + offset, sizeof(T));
+  return value;
+}
+
 namespace fused_for_impl {
 
 /// CUDA threads used by each fused encode or decode block.
@@ -4308,25 +4327,6 @@ struct block_descriptor {
   copy.dst_offset        = dst_offset;
   copy.valid_count       = 0;  // Keeps the copy kernel from counting bits that nothing reads
   return copy;
-}
-
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-void append_bytes(std::vector<uint8_t>& output, std::span<T const> values)
-{
-  auto const begin = reinterpret_cast<uint8_t const*>(values.data());
-  output.insert(output.end(), begin, begin + values.size_bytes());
-}
-
-template <typename T>
-  requires std::is_trivially_copyable_v<T>
-[[nodiscard]] T read_bytes(std::span<uint8_t const> input, std::size_t offset)
-{
-  CUDF_EXPECTS(offset <= input.size() && sizeof(T) <= input.size() - offset,
-               "Compressed region metadata is truncated");
-  T value;
-  std::memcpy(&value, input.data() + offset, sizeof(T));
-  return value;
 }
 
 template <typename T>

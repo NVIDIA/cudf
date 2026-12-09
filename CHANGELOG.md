@@ -1,3 +1,704 @@
+# cudf 26.12.00 (9 Dec 2026)
+
+### 🚨 Breaking Changes
+* Add Hybrid scan page pruning when offset index is absent by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/23731
+* Reserve the memory `into_packed_data()` allocates by @madsbk in https://github.com/NVIDIA/cudf/pull/23894
+* Disable memory tracing in cudf-polars by default by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24175
+* Remove deprecated API cudf::nans_to_nulls by @davidwendt in https://github.com/NVIDIA/cudf/pull/24201
+* Use `cuda::device_buffer<std::byte>` for null masks by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/23989
+* Remove deprecated cudf::strings::slice_strings API by @davidwendt in https://github.com/NVIDIA/cudf/pull/24186
+* Add hybrid scan column selection specific pass construction by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24207
+* Unify AST walks across Parquet filter collectors and expr transformers by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24208
+* Use CCCL random engines and drop libcurand dependency by @bdice in https://github.com/NVIDIA/cudf/pull/21777
+* Propagate hybrid scan impl constness to the public APIs by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24284
+* Decorrelate partitioning hashes from internal hashes in grouped aggregations and joins by @wence- in https://github.com/NVIDIA/cudf/pull/24396
+* Accept a temporary memory resource in device compression and decompression by @vuule in https://github.com/NVIDIA/cudf/pull/24426
+* Fix cast_to_integer little-endian encoding to preserve string sort order by @davidwendt in https://github.com/NVIDIA/cudf/pull/24411
+* Convert non-column `rmm::device_buffer`s in public API to `cuda::device_buffer` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24491
+* Implement `is_relationally_comparable` and `is_equality_comparable` using standard traits and deprecate the cudf aliases by @vuule in https://github.com/NVIDIA/cudf/pull/24475
+* Deprecate `cudf::is_convertible` in favor of the standard implementation by @vuule in https://github.com/NVIDIA/cudf/pull/24482
+* Deprecate `cudf::void_t` by @vuule in https://github.com/NVIDIA/cudf/pull/24481
+* Migrate cudf-polars tracing to generated Quent bindings by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24390
+* Preserve empty `KeyValue` values in the Parquet footer round trip by @ttnghia in https://github.com/NVIDIA/cudf/pull/24375
+* Complete cudf-polars Quent telemetry migration by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24565
+* Upcast merge-introduced integer nulls to float64 only in pandas-compatible mode by @a-hirota in https://github.com/NVIDIA/cudf/pull/24443
+* Make hybrid reader column names accessible in java by @pmattione-nvidia in https://github.com/NVIDIA/cudf/pull/24325
+* Use `cudf::bitmask_type` for null masks by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24590
+* Make all scalar ctors explicit by @wence- in https://github.com/NVIDIA/cudf/pull/24636
+* Move the file read cache env var out of the `RAPIDSMPF_` prefix by @madsbk in https://github.com/NVIDIA/cudf/pull/24683
+* Harden behavior of ``Ordering.as_strict`` by @rjzamora in https://github.com/NVIDIA/cudf/pull/24458
+* Remove the cudf-polars kvikio_reactor_dispatch option by @kingcrimsontianyu in https://github.com/NVIDIA/cudf/pull/24681
+* Use std::span in Parquet readers internals by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24765
+* [FEA] Remove deprecated `transform_extended` and `multi_transform` by @lamarrr in https://github.com/NVIDIA/cudf/pull/24855
+* [FEA] Drop Obsolete `cudf::filter` API by @lamarrr in https://github.com/NVIDIA/cudf/pull/23934
+* Migrate cudf-polars to use `RowOrdering` metadata by @rjzamora in https://github.com/NVIDIA/cudf/pull/24844
+* Add missing hybrid scan reader public constructors and APIs by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24659
+* Convert headers' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24975
+* [Proposal] Assign `Ordering` boundary values to the lower-numbered partition by @rjzamora in https://github.com/NVIDIA/cudf/pull/24991
+* Cache hash join probe state in existing match contexts by @PointKernel in https://github.com/NVIDIA/cudf/pull/24909
+* Let AST JIT expressions call consumer device functions linked from LTO-IR by @pramodsatya in https://github.com/NVIDIA/cudf/pull/24476
+* Add memory_resources parameters to internal functions that allocate on the current device resource by @bdice in https://github.com/NVIDIA/cudf/pull/24953
+* [FEA] Unify JIT storage access and mutable string representations by @lamarrr in https://github.com/NVIDIA/cudf/pull/24766
+* [FEA] Drop PTX Parser and Merge JIT `binary_operation` into `transform` by @lamarrr in https://github.com/NVIDIA/cudf/pull/24856
+* Use cudf::memory_resources for all remaining memory resource parameters by @bdice in https://github.com/NVIDIA/cudf/pull/25104
+* Fix csv quoted value inference by @merterbak in https://github.com/NVIDIA/cudf/pull/25015
+* Convert more of JSON's RMM buffers to CUDA buffers by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/25179
+* Backport #25122: [FEA] Replace Ambiguous  char-span with `mutable_string_view` by @paul-aiyedun in https://github.com/NVIDIA/cudf/pull/25597
+### 🐛 Bug Fixes
+* Fix update of `libcudf-streaming-tests` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24082
+* Cast to float instead of decimal when evaluating decimal/float inequality joins in cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/23958
+* Fix `get_json_object` dropping object fields that follow an empty key by @vuule in https://github.com/NVIDIA/cudf/pull/24028
+* Avoid dropping in-memory Quent events by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24174
+* Fix nullable Array columns in partitioned DataFrameScan by @0guban0v in https://github.com/NVIDIA/cudf/pull/24131
+* fix(cudf-polars): handle underflowed moment denominators by @vyasr in https://github.com/NVIDIA/cudf/pull/24165
+* Fix nvCOMP allocations on non-default streams by @gerashegalov in https://github.com/NVIDIA/cudf/pull/24170
+* CI: Disable GTest XML for MPI streaming tests by @vyasr in https://github.com/NVIDIA/cudf/pull/24211
+* Fix all-null nvtext token replacement inputs by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24228
+* Fix memory resource routing for JIT join temporaries by @bdice in https://github.com/NVIDIA/cudf/pull/24220
+* Skip hive write test in spmd-small run by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24257
+* Add missing __syncthreads() around reused cub::BlockScan temp storage in Parquet decode_fixed by @vyasr in https://github.com/NVIDIA/cudf/pull/24249
+* Reject conflicting flags for compiled string contains patterns by @galipremsagar in https://github.com/NVIDIA/cudf/pull/24076
+* Fix ambiguous `Message` construction against the latest RapidsMPF by @madsbk in https://github.com/NVIDIA/cudf/pull/24273
+* Fix documentation builds with Breathe 5 by @bdice in https://github.com/NVIDIA/cudf/pull/24279
+* Suppress sqlalchemy deprecation warning in cudf-polars test by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24294
+* Fix JIT transform validity for partial warps by @zoltan in https://github.com/NVIDIA/cudf/pull/24288
+* Fix bool dispatch compilation with NVCC 13.1 and 13.2 by @zoltan in https://github.com/NVIDIA/cudf/pull/24290
+* Load Python symbols in timeout_with_stack helper by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24323
+* Keep the time of day in cudf-polars `dt.month_start` and `dt.month_end` by @Arthur031221 in https://github.com/NVIDIA/cudf/pull/24310
+* Fix empty strings becoming null in Series.str.join by @Arthur031221 in https://github.com/NVIDIA/cudf/pull/24308
+* Fix metadata view for empty packed tables by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24333
+* Fix result meta of dask_cudf list accessor methods by @Arthur031221 in https://github.com/NVIDIA/cudf/pull/24301
+* Fix regex_flags::ASCII behavior for \W and \S by @davidwendt in https://github.com/NVIDIA/cudf/pull/24306
+* Fix Parquet device asserts in V2 boolean page sizing and all-null string pages by @davidwendt in https://github.com/NVIDIA/cudf/pull/24334
+* Skip auto-assign for bot actors by @bdice in https://github.com/NVIDIA/cudf/pull/24372
+* fix: Ensure null mask is created with appropriate alignment by @wence- in https://github.com/NVIDIA/cudf/pull/24358
+* Fix unsanitized nulls output from percentile_approx with partial empty input by @davidwendt in https://github.com/NVIDIA/cudf/pull/24095
+* Fix ORC reader decode_column_data_kernel causing a device assert by @davidwendt in https://github.com/NVIDIA/cudf/pull/24330
+* Canonicalize bool8 values for murmur hash by @scanhex12 in https://github.com/NVIDIA/cudf/pull/24295
+* Fix cudf-polars fallback in `Filter` lowering by @rjzamora in https://github.com/NVIDIA/cudf/pull/24399
+* Decide the ORC timestamp borrow in the writer's timezone by @vuule in https://github.com/NVIDIA/cudf/pull/24265
+* Fix Parquet V2 inputs to decompression scratch queries by @a-hirota in https://github.com/NVIDIA/cudf/pull/24006
+* Fix for constant calculation in count_page_headers_kernel by @y2kiran in https://github.com/NVIDIA/cudf/pull/24286
+* Fix ``set_sorted`` test in cudf-polars by @rjzamora in https://github.com/NVIDIA/cudf/pull/24429
+* Fix Parquet bloom filter probes for types whose physical encoding differs from the cudf type by @kita-renji in https://github.com/NVIDIA/cudf/pull/24320
+* Fix first-occurrence tie breaking in groupby argmin/argmax by @PointKernel in https://github.com/NVIDIA/cudf/pull/24474
+* Fix host buffer lifetime in hybrid scan multifile test by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24465
+* Fix single-character tokens in vocabulary tokenization by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24227
+* Skip categorical tests on select polars versions by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24502
+* Remove redundant schema check in `read_parquet_footers` by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24496
+* Fix join_strings handling trailing separator on trailing null rows by @davidwendt in https://github.com/NVIDIA/cudf/pull/24404
+* Fix string_char_range being ignored by the benchmark string generator by @davidwendt in https://github.com/NVIDIA/cudf/pull/24416
+* fix(cudf): fix string dtype comparison null semantics (#24393) by @Michal-Pinchasi in https://github.com/NVIDIA/cudf/pull/24422
+* Fix Parquet page index byte range computation by @a-hirota in https://github.com/NVIDIA/cudf/pull/24001
+* Make Parquet case-insensitive column selection UTF8 aware by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24380
+* Pin pyarrow below 26 by @wence- in https://github.com/NVIDIA/cudf/pull/24520
+* Fix nlargest and nsmallest returning nulls with keep="last" by @Arthur031221 in https://github.com/NVIDIA/cudf/pull/24318
+* Fix cudf-polars CI coverage by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24548
+* cudf-polars sink_batches coverage by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24552
+* Drain offloaded work before propagating cancellation in cudf-polars by @vyasr in https://github.com/NVIDIA/cudf/pull/24566
+* Simplify and unify Parquet filter collectors and transformers by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24435
+* Preserve streaming metadata for "safe" ``HConcat`` nodes by @rjzamora in https://github.com/NVIDIA/cudf/pull/24533
+* Reject JSON object names that are not followed by a colon in `get_json_object` by @vuule in https://github.com/NVIDIA/cudf/pull/24141
+* Fix copy range of sliced characters in replace_character_parallel by @davidwendt in https://github.com/NVIDIA/cudf/pull/24551
+* Preserve row order when adjusting ordered partitions by @rjzamora in https://github.com/NVIDIA/cudf/pull/24591
+* Fix stale cpp_build_inputs references in pr.yaml by @bdice in https://github.com/NVIDIA/cudf/pull/24599
+* Fix ambiguous union_member::get overloads with GCC 16 by @nethum529 in https://github.com/NVIDIA/cudf/pull/24567
+* Fix dangling column views in CudftableTest.ManyColumns by @vyasr in https://github.com/NVIDIA/cudf/pull/24594
+* Fix filter lifetime in pylibcudf Parquet reader options by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24285
+* Fix Parquet dictionary filtering for INT96 and long strings  by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24581
+* Initialize padded Parquet input buffers by @matal-nvidia in https://github.com/NVIDIA/cudf/pull/24300
+* Keep chunked ORC writer out-of-memory failures retryable by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24530
+* Fix option_context restoring old option values by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24440
+* Workaround flaky test in cudf-polars by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24632
+* Preserve stream and resource when packing empty tables by @vyasr in https://github.com/NVIDIA/cudf/pull/24633
+* Fix CSV reader exception for skiprows past end of file with nrows set by @rootkiller6788 in https://github.com/NVIDIA/cudf/pull/24239
+* Address review feedback in interop scratch buffer PR by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24579
+* Fix default stream check in `memcpy_batch_async` by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24655
+* Match PyArrow's row count for read_parquet with columns=[] by @bdice in https://github.com/NVIDIA/cudf/pull/24663
+* Default nvCOMP decompression to the CUDA backend by @vuule in https://github.com/NVIDIA/cudf/pull/24699
+* Fix cupy nightly test env configuration by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24710
+* Fix decimals support in Hybrid scan dictionary page filters by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24388
+* Fix missing column slice bounds raising UnboundLocalError by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24680
+* Require only major.minor rapidsmpf version in libcudf_streaming by @bdice in https://github.com/NVIDIA/cudf/pull/24719
+* Fix cut(right=False) mutating CuPy inputs by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24678
+* Fix to_numeric accepting misplaced plus signs by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24708
+* Pin DuckDB below 2 for upstream Polars tests by @rjzamora in https://github.com/NVIDIA/cudf/pull/24737
+* Fix HashCSR retrieval addresses for large join outputs by @PointKernel in https://github.com/NVIDIA/cudf/pull/24730
+* Add support for new Parquet footer column orders and logical types by @ttnghia in https://github.com/NVIDIA/cudf/pull/24419
+* Fix instances of `__host__` code calling `__device__` code by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24755
+* Bump cudf nightly CI limit by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24773
+* Update polars xfail/skip list since polars 2.0 upgrade. by @Matt711 in https://github.com/NVIDIA/cudf/pull/24742
+* Fix is_in with a list literal in cudf-polars parquet predicates by @Matt711 in https://github.com/NVIDIA/cudf/pull/24772
+* Improve nvtext::byte_pair_encoding performance and fix overflow/null handling by @davidwendt in https://github.com/NVIDIA/cudf/pull/24534
+* Avoid duplicate sort keys in cudf-polars by @rjzamora in https://github.com/NVIDIA/cudf/pull/24739
+* Ignore `NaN` Parquet stats values in stats filtering by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24745
+* Skip additional polars tests using unsupported sqlite features by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24808
+* Skip additional upstream polars tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24814
+* Fix sortedness metadata for multi-column hints by @rjzamora in https://github.com/NVIDIA/cudf/pull/24782
+* Fix nesting info for one-level Parquet list columns by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24622
+* Skip flaky upstream polars lance test by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24821
+* Fix overflow in floor/ceil/round_datetimes for minute, hour, and day frequencies by @davidwendt in https://github.com/NVIDIA/cudf/pull/24783
+* Avoid deadlocks in cudf-polars ray Actor cleanup by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24827
+* [Fix] Default-initialize row-ordering metadata by @rjzamora in https://github.com/NVIDIA/cudf/pull/24841
+* Fix nightly cudf-polars TPC tests: add pyarrow to the tpch extra by @Matt711 in https://github.com/NVIDIA/cudf/pull/24860
+* Rename cudf dask integration test directory by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24880
+* Preserve row order for ordered multi-rank Union by @aryansri05 in https://github.com/NVIDIA/cudf/pull/24685
+* Compare UInt64 with signed integers in cudf-polars when Polars widens to Int128 by @Matt711 in https://github.com/NVIDIA/cudf/pull/24861
+* Fix disengaged optional dereference in null-aware transform_kernel by @davidwendt in https://github.com/NVIDIA/cudf/pull/24738
+* Improve performance and reduce memory usage of nvtext::wordpiece_tokenize by @davidwendt in https://github.com/NVIDIA/cudf/pull/24468
+* Fix ORC decimal sum statistics and detect sum overflow exactly by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24596
+* Allow `--iterations 1` to work with remote file paths in cudf-polars benchmarking by @mroeschke in https://github.com/NVIDIA/cudf/pull/24929
+* Honor JIT filter option in hybrid scan by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24888
+* Remove invalid CUDF_HOST_DEVICE annotations from constexpr variables by @bdice in https://github.com/NVIDIA/cudf/pull/24237
+* Skip 'test_scan_http_same_host' in polars tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24958
+* Support equi joins that Polars plans with a fused predicate by @Matt711 in https://github.com/NVIDIA/cudf/pull/24858
+* Move the pandas tests dependencies out of the all conda environments by @bdice in https://github.com/NVIDIA/cudf/pull/24960
+* Support 0-length struct columns in make_column_from_scalar by @Matt711 in https://github.com/NVIDIA/cudf/pull/24957
+* Fix cudf-polars-polars-tests SPMD nightly failures by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24973
+* Wait for all submitted host tasks before propagating exceptions in cuIO by @morristai in https://github.com/NVIDIA/cudf/pull/24791
+* Fix count statistics for ORC nested columns by @wjxiz1992 in https://github.com/NVIDIA/cudf/pull/24874
+* Fix failing `test_scan_iceberg_parquet_prefilter_with_column_mapping` tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25024
+* Respect nulls_equal and haystack nulls/NaN in is_in parquet filter pushdown by @Matt711 in https://github.com/NVIDIA/cudf/pull/25004
+* Strip `file://` scheme from Iceberg position-delete and puffin paths by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25023
+* Report non-literal str.slice offsets accurately in cudf-polars by @WeAreResilience in https://github.com/NVIDIA/cudf/pull/24992
+* Compute integer pow exactly in cudf-polars by @ksapru in https://github.com/NVIDIA/cudf/pull/25044
+* Fix chunked Parquet reads of pages outside the row bounds without decoded levels by @mattgara in https://github.com/NVIDIA/cudf/pull/24608
+* Fix string cast error messages in cudf-polars by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24959
+* Enable `sccache-dist` when buliding `cudf-polars-quent` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/25068
+* Deselect the upstream Delta deletion vector test that reads Polars' log by @Matt711 in https://github.com/NVIDIA/cudf/pull/25065
+* Fix leaked host objects from moving out of unique_ptr::release() by @davidwendt in https://github.com/NVIDIA/cudf/pull/25003
+* xfail upstream Iceberg overwrite tests hitting libcudf converted_type mismatch by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25078
+* Fix null count of `cudf::detail::slice` for inputs with an offset by @mythrocks in https://github.com/NVIDIA/cudf/pull/25054
+* Fix ORC timestamp statistics in non-UTC files and outside the nanosecond range by @vuule in https://github.com/NVIDIA/cudf/pull/24541
+* Order NaN above all other values in cudf-polars float comparisons by @Matt711 in https://github.com/NVIDIA/cudf/pull/25064
+* Keep rows of an all-duplicated passthrough Union on every rank by @madsbk in https://github.com/NVIDIA/cudf/pull/25070
+* Fix sorted flags after unordered unique in cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/25095
+* Pin cuda-bindings<13.5 by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25107
+* Fix strict XPASS failures in cudf-polars polars-tests expected-failures by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25106
+* Fix stream ordering of status buffer initialization in variant extract tests by @bdice in https://github.com/NVIDIA/cudf/pull/25111
+* Stop CSV fields at record boundaries by @wjxiz1992 in https://github.com/NVIDIA/cudf/pull/24823
+* Fix stable descending radix sort order for NaN values by @davidwendt in https://github.com/NVIDIA/cudf/pull/25072
+* Fix stream ordering of key initialization in percentile_approx tests by @bdice in https://github.com/NVIDIA/cudf/pull/25114
+* Fix cudf-polars iceberg identity partition filter by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25116
+* Fix read_parquet index length errors with nrows, skip_rows or row_groups on a RangeIndex by @Arthur031221 in https://github.com/NVIDIA/cudf/pull/24317
+* Do not treat same-named columns as join keys in cross merge by @ViderStar in https://github.com/NVIDIA/cudf/pull/24822
+* Fix timeseries empty ranges and null mask length by @fallintoplace in https://github.com/NVIDIA/cudf/pull/24709
+* Support string NULL_MIN/NULL_MAX in binops::is_supported_operation by @davidwendt in https://github.com/NVIDIA/cudf/pull/25069
+* Support is_in with an all-null haystack in cudf-polars by @Matt711 in https://github.com/NVIDIA/cudf/pull/24878
+* Fix null masks copied from sliced columns in cudf-polars by @Arthur031221 in https://github.com/NVIDIA/cudf/pull/24297
+* Fix racecheck hazard in build_string_dictionary_index_kernel by @davidwendt in https://github.com/NVIDIA/cudf/pull/25158
+* Fix DELTA_BYTE_ARRAY columns read from Parquet files with a page index by @mattgara in https://github.com/NVIDIA/cudf/pull/24611
+* Fix misaligned compressed Parquet pages with GZIP and V2 page headers by @mattgara in https://github.com/NVIDIA/cudf/pull/24617
+* Fall back to CPU for strptime formats using the %# flag in cudf-polars by @WeAreResilience in https://github.com/NVIDIA/cudf/pull/24990
+* Fix Parquet reads of BYTE_STREAM_SPLIT 8- and 16-bit integer columns by @mattgara in https://github.com/NVIDIA/cudf/pull/24618
+* Fix unique_count returning 0 for all-null column with null_policy::INCLUDE by @davidwendt in https://github.com/NVIDIA/cudf/pull/25145
+* Fix groupby covariance and correlation on sliced struct columns by @joosthooz in https://github.com/NVIDIA/cudf/pull/24917
+* Additional Q47 Fixes (Row Ordering) by @quasiben in https://github.com/NVIDIA/cudf/pull/25125
+* fix(cudf-polars): skip NaN in max_horizontal and min_horizontal by @pcbeingused33 in https://github.com/NVIDIA/cudf/pull/25097
+* Fix circular docs inventory dependency for first release builds by @msarahan in https://github.com/NVIDIA/cudf/pull/25207
+* cudf CI dependency fixes by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25227
+* Backport fix for slow Polars decimal parquet test to release/26.12 by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25234
+* Remove xfail markers on passing narwhals tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25244
+* Fix cudf::strings::contains_multiple for empty input column by @davidwendt in https://github.com/NVIDIA/cudf/pull/25169
+* Fix strings concatenate fused chars kernel for >2GB output by @davidwendt in https://github.com/NVIDIA/cudf/pull/25174
+* Use a per-process NVRTC PCH directory for NVRTC < 13.2 by @davidwendt in https://github.com/NVIDIA/cudf/pull/25229
+* Update cudf-polars upstream test selection by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25260
+* Fix Parquet writer's dict encode for more than 65535 cols by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/25242
+* Close rotated `ParquetDatasetWriter` writers to release file descriptors by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/25019
+* Ignore unordered INT96 min/max in Parquet stats filters by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/25177
+* Fix scalar validation for Parquet AST filters by @VibhuJawa in https://github.com/NVIDIA/cudf/pull/24969
+* fix: Series.replace with cudf.NA on a bool column by @pcbeingused33 in https://github.com/NVIDIA/cudf/pull/25150
+* Match float NaN against missing values of NaN-backed str in isin by @Satya-0023 in https://github.com/NVIDIA/cudf/pull/25195
+* Avoid CMake 4.5 CUDA target export incompatibility by @vyasr in https://github.com/NVIDIA/cudf/pull/25284
+* Fix floating-point PyMod for infinite and large negative divisors by @bodapatisaikrishna in https://github.com/NVIDIA/cudf/pull/24947
+* Fix the cudf-polars nightly test audit by @Matt711 in https://github.com/NVIDIA/cudf/pull/25333
+* Fix groupby JIT fallback with numba-cuda-mlr by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25429
+* Allocate collective IDs lazily for cudf-polars queries by @vyasr in https://github.com/NVIDIA/cudf/pull/25439
+* Serialize GPU collects in the polars test plugin by @madsbk in https://github.com/NVIDIA/cudf/pull/25451
+* Skip surrogates when truncating Parquet UTF-8 max statistics by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/25515
+* Use the system CUDA compiler in pip devcontainers by @vyasr in https://github.com/NVIDIA/cudf/pull/25758
+* Cap the CUDA 13 nvcc wheel below 13.5 by @vyasr in https://github.com/NVIDIA/cudf/pull/25767
+* Handle size overflow in `JCudfSerialization` by @ttnghia in https://github.com/NVIDIA/cudf/pull/25717
+* Fix dependency resolution in cudf.pandas compatibility tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25779
+* Cap cuda-toolkit<13.5 instead of nvidia-cuda-nvcc<13.5 by @bdice in https://github.com/NVIDIA/cudf/pull/25795
+### 📖 Documentation
+* Update several rapids docs links to the nvidia docs equivalent.  by @ncclementi in https://github.com/NVIDIA/cudf/pull/24163
+* Add cuDF query-engine builder skill by @jsack-ga in https://github.com/NVIDIA/cudf/pull/24303
+* Migrate RAPIDS language by @ncclementi in https://github.com/NVIDIA/cudf/pull/24337
+* Document sorted-input requirement for Java window aggregations by @piotrrzysko in https://github.com/NVIDIA/cudf/pull/24291
+* [DOC] Add local build resource guidance by @nethum529 in https://github.com/NVIDIA/cudf/pull/24558
+* Update docs to match actual project requirements by @robertmaynard in https://github.com/NVIDIA/cudf/pull/24647
+* add docs on nvdashboard  gpu accelerator toggle by @ncclementi in https://github.com/NVIDIA/cudf/pull/24744
+* Expand cuDF query-engine builder evaluations and cleanup guidance by @jsack-ga in https://github.com/NVIDIA/cudf/pull/24346
+* Fix Java Aggregation.sumOverflow doc: sort-based groupby is supported by @findepi in https://github.com/NVIDIA/cudf/pull/24949
+* Correct outdated and incorrect cudf-polars documentation by @mroeschke in https://github.com/NVIDIA/cudf/pull/25047
+* Update stability notes in cudf-polars documentation by @mroeschke in https://github.com/NVIDIA/cudf/pull/25042
+* Render cuDF Java API docs in Sphinx by @GaryShen2008 in https://github.com/NVIDIA/cudf/pull/24105
+* Add AI-assisted contribution guidelines by @bdice in https://github.com/NVIDIA/cudf/pull/25050
+* Add TornadoVM to notable projects that use cuDF by @mikepapadim in https://github.com/NVIDIA/cudf/pull/25071
+* Expand README examples of projects using cuDF by @jsack-ga in https://github.com/NVIDIA/cudf/pull/25140
+* Remove Polars open beta from README by @mroeschke in https://github.com/NVIDIA/cudf/pull/25148
+### 🚀 New Features
+* Multifile hybrid scan python bindings to enable page-level IO by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/23930
+* Add native dependency extraction utility by @gerashegalov in https://github.com/NVIDIA/cudf/pull/23854
+* [FEA] Multi-String Output & LTO Transform Examples by @lamarrr in https://github.com/NVIDIA/cudf/pull/23173
+* [MLIR] Datetime operations over masked types by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/23309
+* [FEA] Add Java bindings for multi-output and reusable AST JIT execution by @thirtiseven in https://github.com/NVIDIA/cudf/pull/23828
+* [MLIR] Contains over MaskedTypes by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/23310
+* [FEA] Deprecate cudf::filter by @lamarrr in https://github.com/NVIDIA/cudf/pull/24062
+* [MLIR] MaskedType `pack_return` by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/23311
+* Publish nightly cudf-java JARs to Sonatype snapshots by @paul-aiyedun in https://github.com/NVIDIA/cudf/pull/24134
+* Add public experimental Parquet footer reader/writer APIs by @ttnghia in https://github.com/NVIDIA/cudf/pull/23345
+* Add Spark-compatible MurmurHash3 by @PointKernel in https://github.com/NVIDIA/cudf/pull/23265
+* [FEA] Update rtcx GIT_TAG to latest commit by @lamarrr in https://github.com/NVIDIA/cudf/pull/24244
+* [MLIR] Introduce MLIRString scalar string type by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24240
+* Add writer_timezone option to the ORC writer by @vuule in https://github.com/NVIDIA/cudf/pull/23449
+* [MLIR] `MLIRString` data model and `len` operator by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24256
+* Fix DECIMAL128 SUM support reporting and streaming null handling by @PointKernel in https://github.com/NVIDIA/cudf/pull/24092
+* Infer parquet scan ordering from footer metadata by @rjzamora in https://github.com/NVIDIA/cudf/pull/24199
+* Add python bindings for multi-file hybrid scan reader by @Matt711 in https://github.com/NVIDIA/cudf/pull/22795
+* [FEA] Add precompiled checked arithmetic operators by @lamarrr in https://github.com/NVIDIA/cudf/pull/23981
+* Implement single-rank streaming rolling aggregation by @wence- in https://github.com/NVIDIA/cudf/pull/22308
+* [MLIR] Comparison stringops by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24338
+* Allow prebuilt `filesystem` object in cuIO readers and writers by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/23904
+* [MLIR] Strings `startswith`/`endswith` by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24485
+* Add basic support for ``sink_batches`` by @rjzamora in https://github.com/NVIDIA/cudf/pull/24418
+* Add libcudf concepts mirroring the type traits by @vuule in https://github.com/NVIDIA/cudf/pull/24413
+* [MLIR] String search  by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24524
+* Support arbitrary `dt.truncate` durations in cudf-polars by @pentschev in https://github.com/NVIDIA/cudf/pull/24522
+* Support timestamp types in variant casting by @vuule in https://github.com/NVIDIA/cudf/pull/24382
+* Refactor streaming rolling and add `rolling_mean` support by @rjzamora in https://github.com/NVIDIA/cudf/pull/24589
+* Upgrade to nvcomp 6.0.0.12 by @vuule in https://github.com/NVIDIA/cudf/pull/24580
+* Add the flat nz map producer and its DELTA_BINARY consumer by @vyasr in https://github.com/NVIDIA/cudf/pull/24501
+* Support streaming `first` and `last` groupby aggregations by @rjzamora in https://github.com/NVIDIA/cudf/pull/24653
+* Remove fatbin linker script from libcudf builds by @robertmaynard in https://github.com/NVIDIA/cudf/pull/24654
+* [MLIR] Strings predicates by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24569
+* [FEA] Implement error handling in JIT filter join operations by @lamarrr in https://github.com/NVIDIA/cudf/pull/24444
+* Dictionary pruning on files without an offset index or encoding stats by @pmattione-nvidia in https://github.com/NVIDIA/cudf/pull/24278
+* Improve Register Usage for `transform_kernel` by @lamarrr in https://github.com/NVIDIA/cudf/pull/24437
+* Add multi-rank support for streaming rolling windows by @rjzamora in https://github.com/NVIDIA/cudf/pull/24603
+* [FE] Update rtcx GIT_TAG to latest commit by @lamarrr in https://github.com/NVIDIA/cudf/pull/24712
+* Support decimal_mul in cudf-polars by @Matt711 in https://github.com/NVIDIA/cudf/pull/24768
+* Track peak memory in remaining benchmarks by @PointKernel in https://github.com/NVIDIA/cudf/pull/24786
+* [FEA] Extract JIT transform reflection and storage helpers by @lamarrr in https://github.com/NVIDIA/cudf/pull/24425
+* Support has_nulls in cudf-polars group-by aggregations by @Matt711 in https://github.com/NVIDIA/cudf/pull/24771
+* Support decimal_div in cudf-polars by @Matt711 in https://github.com/NVIDIA/cudf/pull/24769
+* Add DECIMAL32/64/128 support to Java Variant decoding by @nartal1 in https://github.com/NVIDIA/cudf/pull/24809
+* Track peak memory in join benchmarks by @PointKernel in https://github.com/NVIDIA/cudf/pull/24731
+* Support Time sort keys in cudf-polars by @rjzamora in https://github.com/NVIDIA/cudf/pull/24900
+* Add minimal `group_by_dynamic` support for TAQ workloads by @rjzamora in https://github.com/NVIDIA/cudf/pull/24701
+* Support `drop_nans` in grouped reductions by @rjzamora in https://github.com/NVIDIA/cudf/pull/24892
+* [MLIR] String `strip`/`lstrip`/`rstrip`  by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24876
+* Support single-partition grouped Pearson correlation in cudf-polars by @rjzamora in https://github.com/NVIDIA/cudf/pull/24905
+* Add microsecond and nanosecond timestamp support to Java Variant decoding by @nartal1 in https://github.com/NVIDIA/cudf/pull/24811
+* Expose per-row Variant operation status in Java by @nartal1 in https://github.com/NVIDIA/cudf/pull/24810
+* [MLIR] Remaining stringops by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24918
+* Extract reusable sparse exchange class from rolling overlap by @rjzamora in https://github.com/NVIDIA/cudf/pull/25056
+* Build and test cudf-polars-quent (conda) by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25049
+* [MLIR] Wire up `numba-cuda-mlir` UDF backend by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/25096
+* [FEA] LTO Reduce 1: Add LTO UDF compilation helpers by @lamarrr in https://github.com/NVIDIA/cudf/pull/25036
+* Add a pylibcudf regex search example by @JayYarlagadda in https://github.com/NVIDIA/cudf/pull/23286
+* Make pylibcudf transform UDF test self-contained and drop numba-cuda dep by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/25173
+* Add As-of join libcudf primitive with backward strategy by @shrshi in https://github.com/NVIDIA/cudf/pull/24180
+* Add explicit nulls behavior control to masking APIs by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/25175
+* Support floating-point and nullable keys in cudf::top_k by @pramodsatya in https://github.com/NVIDIA/cudf/pull/24214
+* Add experimental prepared `pack` APIs with compression by @vuule in https://github.com/NVIDIA/cudf/pull/24261
+* Add pylibcudf bindings for as-of join by @rjzamora in https://github.com/NVIDIA/cudf/pull/25268
+* [JNI] Add exportable CUDA async pools and memory pool IPC APIs by @abellina in https://github.com/NVIDIA/cudf/pull/25346
+* Support multi-field extraction from variant columns by @vuule in https://github.com/NVIDIA/cudf/pull/23737
+* [FEA] Increase PCH heap size and Improve PCH usage by @lamarrr in https://github.com/NVIDIA/cudf/pull/25295
+* Add Java bindings for cached hash join match contexts by @paul-aiyedun in https://github.com/NVIDIA/cudf/pull/25362
+* Backport #25176: [FEA] Java: support zero-column Tables by @paul-aiyedun in https://github.com/NVIDIA/cudf/pull/25609
+* Backport #24686, #25255, #25384, #25421, #25538, #25497: Java transform and join features by @paul-aiyedun in https://github.com/NVIDIA/cudf/pull/25663
+### 🛠️ Improvements
+* Restore mergeAndSetValidity as a single ColumnView API by @rishic3 in https://github.com/NVIDIA/cudf/pull/23919
+* Update pip devcontainers to UCX 1.21 by @bdice in https://github.com/NVIDIA/cudf/pull/24067
+* Align HashJoin API and cleaner behavior by @rishic3 in https://github.com/NVIDIA/cudf/pull/23960
+* ci: seed pre-commit cache from main builds by @vyasr in https://github.com/NVIDIA/cudf/pull/24093
+* TEST: Reduce redundant numerical test matrices by @vyasr in https://github.com/NVIDIA/cudf/pull/24019
+* Reduce segmented sort template instantiations by @vyasr in https://github.com/NVIDIA/cudf/pull/23733
+* CI: Shard pandas tests three ways by @vyasr in https://github.com/NVIDIA/cudf/pull/24099
+* TEST: Address Python test optimization review feedback by @vyasr in https://github.com/NVIDIA/cudf/pull/24098
+* docs-build: use shared 'build-docs' matrix by @jameslamb in https://github.com/NVIDIA/cudf/pull/24102
+* Main merge release/26.10 by @wence- in https://github.com/NVIDIA/cudf/pull/24107
+* CI: Cache libcudf JIT kernels in C++ tests by @vyasr in https://github.com/NVIDIA/cudf/pull/24008
+* Use rapids-python-build-retry instead of python -m build. by @robertmaynard in https://github.com/NVIDIA/cudf/pull/24036
+* CI: Select Conda other Python test suites by @vyasr in https://github.com/NVIDIA/cudf/pull/24101
+* Add batched computeNumDeletedRows Java API by @sdrp713 in https://github.com/NVIDIA/cudf/pull/24047
+* CI: Combine C++ and Python wheel builds by @vyasr in https://github.com/NVIDIA/cudf/pull/24104
+* TEST: Reuse ORC statistics test inputs by @vyasr in https://github.com/NVIDIA/cudf/pull/24120
+* TEST: Remove legacy reduction concurrency smoke test by @vyasr in https://github.com/NVIDIA/cudf/pull/24119
+* TEST: Reuse rolling GroupBy test inputs by @vyasr in https://github.com/NVIDIA/cudf/pull/24118
+* TEST: Deduplicate doctest collection by @vyasr in https://github.com/NVIDIA/cudf/pull/24126
+* CI: combine nightly and PR C++ test matrices by @vyasr in https://github.com/NVIDIA/cudf/pull/24135
+* CI: Make cudf-spark-jni build non-blocking by @vyasr in https://github.com/NVIDIA/cudf/pull/24136
+* CI: Split Conda cuDF-Polars tests by @vyasr in https://github.com/NVIDIA/cudf/pull/24143
+* Forward Merge #24115 with conflict resolution by @msarahan in https://github.com/NVIDIA/cudf/pull/24133
+* Reuse null comparison helper in single-column sorting by @PointKernel in https://github.com/NVIDIA/cudf/pull/24142
+* Add Parquet reader edge case coverage by @vyasr in https://github.com/NVIDIA/cudf/pull/23909
+* Allow DuckDB to read tables from S3 in cudf_polars benchmark runner by @mroeschke in https://github.com/NVIDIA/cudf/pull/24139
+* Simplify Parquet AST expressions for row group and page pruning by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/23992
+* Add ``ParquetScanTask`` for all parquet scan tasks by @rjzamora in https://github.com/NVIDIA/cudf/pull/23953
+* Update blocksize for upstream polars tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24091
+* Include variant from ast/expressions.hpp by @asuhan in https://github.com/NVIDIA/cudf/pull/24173
+* Speed up ORC reader null decoding for narrow tables by @vuule in https://github.com/NVIDIA/cudf/pull/23797
+* Remove skip for test_shuffle_group_by_reseed by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/23121
+* RM unused version-map parameter from GHA workflows by @josephine-wolf-oberholtzer in https://github.com/NVIDIA/cudf/pull/24179
+* CI: Reduce Python test overhead by @vyasr in https://github.com/NVIDIA/cudf/pull/24185
+* TEST: Reuse describe test frames by @vyasr in https://github.com/NVIDIA/cudf/pull/24122
+* TEST: Reuse DataFrame dot test inputs by @vyasr in https://github.com/NVIDIA/cudf/pull/24121
+* TEST: Reuse ORC reader test inputs by @vyasr in https://github.com/NVIDIA/cudf/pull/24124
+* TEST: Reuse pct_change test inputs by @vyasr in https://github.com/NVIDIA/cudf/pull/24125
+* TEST: Reuse CUDA interface test inputs by @vyasr in https://github.com/NVIDIA/cudf/pull/24123
+* Update multifile hybrid scan test fixtures by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24158
+* CI: Switch upstream Polars job to run on RTX Pro runners by @vyasr in https://github.com/NVIDIA/cudf/pull/24184
+* test: reduce C++ I/O test fixture work by @vyasr in https://github.com/NVIDIA/cudf/pull/24044
+* test: reduce JSON multi-batch coverage by @vyasr in https://github.com/NVIDIA/cudf/pull/24043
+* Change strings::translate API to accept span instead of vector by @davidwendt in https://github.com/NVIDIA/cudf/pull/24113
+* test: reduce Parquet stress test data by @vyasr in https://github.com/NVIDIA/cudf/pull/24042
+* TEST: Reuse Python test inputs by @vyasr in https://github.com/NVIDIA/cudf/pull/24127
+* Use new `verify-dependencies` hook from pre-commit-hooks by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24195
+* Move cudf-polars-polars-test test deselection by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24181
+* PERF: Avoid linking UDF shim for numeric apply by @vyasr in https://github.com/NVIDIA/cudf/pull/24197
+* Suppress std::pair compiler messages on arm systems by @davidwendt in https://github.com/NVIDIA/cudf/pull/24198
+* Clean up XGBoost third-party test dependencies by @bdice in https://github.com/NVIDIA/cudf/pull/24196
+* CI: Gate C++ test suites by @vyasr in https://github.com/NVIDIA/cudf/pull/24007
+* Update Doxygen to 1.18.0 by @vuule in https://github.com/NVIDIA/cudf/pull/24167
+* Ensure cuml tests match installed `cuml` version by @jcrist in https://github.com/NVIDIA/cudf/pull/24212
+* test(cudf-polars): record CPU fallback telemetry by @vyasr in https://github.com/NVIDIA/cudf/pull/24216
+* Simplify cudf-polars input/output bytes tracing by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24109
+* Support hive partitioned parquet files (except HybridScan) in cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/23966
+* Adjust cudf.pandas, pandas test failures for 3.0.6 by @mroeschke in https://github.com/NVIDIA/cudf/pull/24243
+* JNI wrapper for reusable filtered joins and harden join wrappers by @rishic3 in https://github.com/NVIDIA/cudf/pull/24149
+* test: batch JIT expression checks by @vyasr in https://github.com/NVIDIA/cudf/pull/24041
+* Improve strings sort performance with specialized compare_elements by @davidwendt in https://github.com/NVIDIA/cudf/pull/24213
+* Report the spill in `table_chunk::copy` to RapidsMPF by @madsbk in https://github.com/NVIDIA/cudf/pull/24189
+* Expose SchemaElement in parquet metadata in pylibcudf by @mroeschke in https://github.com/NVIDIA/cudf/pull/24250
+* Remove unused JIT device span by @PointKernel in https://github.com/NVIDIA/cudf/pull/24245
+* Replace libcudf cuda stream owners by @vyasr in https://github.com/NVIDIA/cudf/pull/24234
+* Coalesce dense-null zero fill in Parquet decode by @vyasr in https://github.com/NVIDIA/cudf/pull/24221
+* Improve single-GPU broadcast join performance by @wence- in https://github.com/NVIDIA/cudf/pull/24209
+* Reduce HashCSR hash join peak memory usage by @PointKernel in https://github.com/NVIDIA/cudf/pull/24231
+* Tighten Parquet page config in benchmarks so requested page layout is produced by @qbacpey in https://github.com/NVIDIA/cudf/pull/24191
+* Spill `table_chunk` through `Message::move()` by @madsbk in https://github.com/NVIDIA/cudf/pull/24287
+* Remove unused device views in text deduplication by @PointKernel in https://github.com/NVIDIA/cudf/pull/24282
+* Remove deprecated `arrow_filter_policy` alias by @PointKernel in https://github.com/NVIDIA/cudf/pull/24203
+* refactor(hash-join): centralize HashCSR kernel instantiations by @vyasr in https://github.com/NVIDIA/cudf/pull/24258
+* Remove unused device allocation in JSON column conversion by @PointKernel in https://github.com/NVIDIA/cudf/pull/24281
+* Fix parquet encoding benchmark silently ignoring the encoding request on string columns by @vyasr in https://github.com/NVIDIA/cudf/pull/24248
+* CI: Reduce Python test overhead by @vyasr in https://github.com/NVIDIA/cudf/pull/24177
+* Remove deprecated `sort_merge_join` overloads taking `is_left_sorted` by @PointKernel in https://github.com/NVIDIA/cudf/pull/24202
+* [MINOR] Fix/streaming table chunk empty spill records by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24307
+* Speed up ORC writer dictionary encoding for narrow tables with string columns by @vuule in https://github.com/NVIDIA/cudf/pull/23796
+* Remove redundant replace_multiple detail function by @PointKernel in https://github.com/NVIDIA/cudf/pull/24280
+* CI: Split cuDF-Polars compatibility endpoints by @vyasr in https://github.com/NVIDIA/cudf/pull/24326
+* Use primitive lexicographic comparison for numeric sorting by @PointKernel in https://github.com/NVIDIA/cudf/pull/24138
+* Forward-merge release/26.10 into main by @bdice in https://github.com/NVIDIA/cudf/pull/24324
+* Add a sized unpack overload for packed metadata by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24336
+* Remove power-of-two capacity rounding from HashCSR by @PointKernel in https://github.com/NVIDIA/cudf/pull/24331
+* Replace libcudf CUB umbrella includes by @vyasr in https://github.com/NVIDIA/cudf/pull/24344
+* Accelerate hybrid scan's row mask construction using page stats by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24169
+* Enable clang-tidy's `modernize-use-ranges` check by @vuule in https://github.com/NVIDIA/cudf/pull/24335
+* bench(parquet): sweep flat nullable page decode to 90% nulls by @vyasr in https://github.com/NVIDIA/cudf/pull/24263
+* Optimize cudf.pandas PDSH queries by @mroeschke in https://github.com/NVIDIA/cudf/pull/24342
+* Add generated Quent bindings for cudf-polars by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24271
+* Update internal usages of `rmm::device_buffer` to `cuda::device_buffer<std::byte>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24360
+* Update internal usages of `rmm::device_buffer` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24348
+* test(parquet): cover more delta block geometries and the all-null case by @vyasr in https://github.com/NVIDIA/cudf/pull/24252
+* Bump cudf-polars' Quent dependency by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24378
+* Validate dynamic broadcast-join candidates before committing by @rjzamora in https://github.com/NVIDIA/cudf/pull/24312
+* Bump cudf-polars' pinned Quent version by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24397
+* Add missing libcudf includes identified by IWYU by @vyasr in https://github.com/NVIDIA/cudf/pull/24377
+* Deprecate bitmask construction helpers in favor of CCCL by @PointKernel in https://github.com/NVIDIA/cudf/pull/24374
+* Fix type-category traits for cv qualified types by @vuule in https://github.com/NVIDIA/cudf/pull/24339
+* Reduce duplicate table and column sort kernel instantiations by @vyasr in https://github.com/NVIDIA/cudf/pull/24386
+* Reuse compiled transform programs for AST tail coverage by @vyasr in https://github.com/NVIDIA/cudf/pull/24408
+* Extend hybrid scan dictionary page pruning benchmark to fixed-width types by @qbacpey in https://github.com/NVIDIA/cudf/pull/24190
+* Run scheduled release field sync only in NVIDIA/cudf by @nethum529 in https://github.com/NVIDIA/cudf/pull/24420
+* Update ascii benchmarks to use the create_ascii_string_column utility by @davidwendt in https://github.com/NVIDIA/cudf/pull/24414
+* Speedup streaming `group by` with making copy_if more lightweight by @scanhex12 in https://github.com/NVIDIA/cudf/pull/24421
+* Add hybrid scan Parquet reader page index setup benchmarks by @qbacpey in https://github.com/NVIDIA/cudf/pull/24192
+* Add column projection resolution benchmarks for the Parquet readers by @qbacpey in https://github.com/NVIDIA/cudf/pull/24193
+* Fix mypy warnings by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24394
+* Add nvtext::normalize_characters with strip-accents and pad-punctuation options by @davidwendt in https://github.com/NVIDIA/cudf/pull/23822
+* Support evaluation of hive partitioned scans with hybrid scan by @Matt711 in https://github.com/NVIDIA/cudf/pull/24446
+* Add fast-path for regex split_re APIs by @davidwendt in https://github.com/NVIDIA/cudf/pull/24183
+* Deduplicate cudf-polars expression and behavioral tests by @vyasr in https://github.com/NVIDIA/cudf/pull/24434
+* Improve single-column string sorting with cached prefixes by @vyasr in https://github.com/NVIDIA/cudf/pull/24267
+* Consolidate shared strings split CUDA instantiations by @vyasr in https://github.com/NVIDIA/cudf/pull/24415
+* Replace hash groupby internals with HashCSR by @PointKernel in https://github.com/NVIDIA/cudf/pull/24050
+* Add the Parquet level-prepass data model, selector and allocation by @vyasr in https://github.com/NVIDIA/cudf/pull/24276
+* Remove unused cpp/src/unary/unary_ops.cuh by @bdice in https://github.com/NVIDIA/cudf/pull/24459
+* Reduce cudf-polars streaming test matrix overhead by @vyasr in https://github.com/NVIDIA/cudf/pull/24432
+* Reduce duplicate groupby and string reduction device code by @vyasr in https://github.com/NVIDIA/cudf/pull/24438
+* Remove unused power-of-two helper by @PointKernel in https://github.com/NVIDIA/cudf/pull/24427
+* Split primitive row equality and hashing into separate headers by @PointKernel in https://github.com/NVIDIA/cudf/pull/24343
+* Batch AST overflow tests across numeric types by @vyasr in https://github.com/NVIDIA/cudf/pull/24405
+* Migrate internal-only usages of `rmm::device_buffer` in headers by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24457
+* CI: Parallelize independent Python package builds by @vyasr in https://github.com/NVIDIA/cudf/pull/24472
+* Add cudf-polars Quent analyzer by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24379
+* Use cuda::proclaim_copyable_arguments to speed up low-overhead small-output transforms by @davidwendt in https://github.com/NVIDIA/cudf/pull/24448
+* ci: use proxy cache for pypi.anaconda.org, remove pip indices from dependencies.yaml by @jameslamb in https://github.com/NVIDIA/cudf/pull/24466
+* Replace bare `delete` operator with `safe_delete` in JNI code by @ttnghia in https://github.com/NVIDIA/cudf/pull/24487
+* Preliminary categorical support for cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/24430
+* Move special-case char table generator out of libcudf into cpp/scripts by @davidwendt in https://github.com/NVIDIA/cudf/pull/24469
+* Replace custom hash bit helpers with CCCL utilities by @PointKernel in https://github.com/NVIDIA/cudf/pull/24347
+* Simplify transform JIT argument invocation by @vyasr in https://github.com/NVIDIA/cudf/pull/24406
+* Share sort-groupby ARGMIN/ARGMAX reduction launchers by @vyasr in https://github.com/NVIDIA/cudf/pull/24486
+* Streamline cudf-polars IO test matrices and statistics setup by @vyasr in https://github.com/NVIDIA/cudf/pull/24433
+* Remove redundant CUB and Thrust device includes by @vyasr in https://github.com/NVIDIA/cudf/pull/24356
+* Update skill with latest evaluation by @vyasr in https://github.com/NVIDIA/cudf/pull/24154
+* Expose more parquet SchemaElement attributes in pylibcudf by @mroeschke in https://github.com/NVIDIA/cudf/pull/24385
+* PyTorch interoperability for the SPMD engine by @madsbk in https://github.com/NVIDIA/cudf/pull/24305
+* Add examples and benchmarks for the pack and unpack APIs by @paul-aiyedun in https://github.com/NVIDIA/cudf/pull/20466
+* Introduce `lists_column_initializer` to list column view  by @nirandaperera in https://github.com/NVIDIA/cudf/pull/23688
+* Add groupby and string segmented extrema regression coverage by @vyasr in https://github.com/NVIDIA/cudf/pull/24454
+* Fully expose `cudf::io::parquet::SchemaElement` in pylibcudf by @mroeschke in https://github.com/NVIDIA/cudf/pull/24514
+* Migrate null_mask APIs to cudf::memory_resources by @bdice in https://github.com/NVIDIA/cudf/pull/24269
+* Add terminal finalization for streaming groupby by @shrshi in https://github.com/NVIDIA/cudf/pull/24494
+* Replace integer ceiling division helper with CCCL by @PointKernel in https://github.com/NVIDIA/cudf/pull/24428
+* Migrate benchmarks from `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24532
+* Preliminary time type support in cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/24511
+* Make create_ascii_string_column support all data profile settings by @davidwendt in https://github.com/NVIDIA/cudf/pull/24509
+* Replace the custom pointer alignment helper with CCCL by @PointKernel in https://github.com/NVIDIA/cudf/pull/24363
+* Update gitignore and Makefile  by @ncclementi in https://github.com/NVIDIA/cudf/pull/24539
+* Enable table chunk disk copies by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24283
+* test(cudf-polars): report upstream CPU fallback diagnostics by @vyasr in https://github.com/NVIDIA/cudf/pull/24215
+* Drop Python 3.11 support, use PEP 695 format for generic types by @jameslamb in https://github.com/NVIDIA/cudf/pull/24508
+* Fix hybrid scan page-stats filtering for mismatched PQ schemas by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24512
+* Disable libcudf JIT cache preloading in CI by @vyasr in https://github.com/NVIDIA/cudf/pull/24561
+* Remove redundant Python Conda recipe tests by @vyasr in https://github.com/NVIDIA/cudf/pull/24546
+* Migrate lists column factories to cudf::memory_resources by @bdice in https://github.com/NVIDIA/cudf/pull/24535
+* Clean up streaming ``set_sorted`` ordering metadata by @rjzamora in https://github.com/NVIDIA/cudf/pull/24553
+* Reduce fixture and validation overhead in libcudf tests by @vyasr in https://github.com/NVIDIA/cudf/pull/24543
+* Convert interop's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24550
+* Fuse page info count kernel into header parsing by @y2kiran in https://github.com/NVIDIA/cudf/pull/24484
+* Reduce third-party pandas integration overhead by @vyasr in https://github.com/NVIDIA/cudf/pull/24544
+* [MINOR] Expose rapidsmpf's `disk_spill_dir` and `spill_host_limit` in `StreamingOptions` by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24577
+* Add `memory_resources::as_temporary()` method by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24571
+* Convert groupby's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24572
+* [CI] Tighten PR test timeouts by @vyasr in https://github.com/NVIDIA/cudf/pull/24587
+* Split cpp_build_inputs by component in pr.yaml by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24355
+* [CI] Tighten wheel size limits by @vyasr in https://github.com/NVIDIA/cudf/pull/24586
+* [CI] Skip unused Conda C++ test and example builds in PRs by @vyasr in https://github.com/NVIDIA/cudf/pull/24585
+* Reduce working memory and improve performance of nvtext::normalize_characters by @davidwendt in https://github.com/NVIDIA/cudf/pull/24450
+* Use a realistic vocabulary and input for the wordpiece_tokenize benchmark by @davidwendt in https://github.com/NVIDIA/cudf/pull/24467
+* Reimplement the type traits on the libcudf concepts by @vuule in https://github.com/NVIDIA/cudf/pull/24576
+* Normalize BOOL8 storage before row hashing by @PointKernel in https://github.com/NVIDIA/cudf/pull/24417
+* Remove unused cudf/io/text/detail/trie.hpp by @bdice in https://github.com/NVIDIA/cudf/pull/24460
+* Hybrid scan sparse page-level I/O gap tests by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/23362
+* Remove unused cudf/lists/detail/reverse.hpp by @bdice in https://github.com/NVIDIA/cudf/pull/24461
+* Replace redundant integer rounding helpers with CCCL by @PointKernel in https://github.com/NVIDIA/cudf/pull/24362
+* skills: remove hard-coded Python and CUDA versions in 'accelerated-computing-cudf' skill by @jameslamb in https://github.com/NVIDIA/cudf/pull/24526
+* Add memory resources to fill_in_place by @bdice in https://github.com/NVIDIA/cudf/pull/24536
+* Convert join's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24575
+* Convert lists's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24573
+* Convert sort's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24593
+* Bump cudf-polars' quent dependency to 4049c42d by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24628
+* Use a realistic table and input for the unicode_normalize benchmark by @davidwendt in https://github.com/NVIDIA/cudf/pull/24506
+* Speed up libcudf examples by @vyasr in https://github.com/NVIDIA/cudf/pull/24516
+* [MINOR] Move shared streaming sort helpers into `sort_utils.py` by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24584
+* Scope collective ID pool per query by @Jesse-Bakker in https://github.com/NVIDIA/cudf/pull/24547
+* Reduce Conda packaging and wheel upload overhead by @vyasr in https://github.com/NVIDIA/cudf/pull/24592
+* Fix oldest numba-cuda CI pin for current UCXX by @vyasr in https://github.com/NVIDIA/cudf/pull/24630
+* Upgrade conda builds to latest rattler-build by @vyasr in https://github.com/NVIDIA/cudf/pull/24597
+* Adapt callback_memory_resource usage by @wence- in https://github.com/NVIDIA/cudf/pull/24643
+* Add tests and benchmark for nvtext::byte_pair_encoding by @davidwendt in https://github.com/NVIDIA/cudf/pull/24554
+* Skip devcontainer build for changes that don't affect it by @bdice in https://github.com/NVIDIA/cudf/pull/24650
+* Remove temporary rattler-build installer by @vyasr in https://github.com/NVIDIA/cudf/pull/24640
+* Convert orc's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24629
+* feat: add `T value()` and `set_value(T)`  fixed_point_scalar_device_view by @jayshrivastava in https://github.com/NVIDIA/cudf/pull/23436
+* Replace the operator concepts with the libcudf and standard concepts by @vuule in https://github.com/NVIDIA/cudf/pull/24578
+* Replace SFINAE with C++20 features in cuIO by @vuule in https://github.com/NVIDIA/cudf/pull/24570
+* Test cudf against cupy nightly in nightly test job by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24644
+* Update cudf-polars upstream test configuration by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24691
+* Use `cudf::bitmask_allocation_size_words()` where appropriate by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24692
+* Convert json's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24627
+* Remove unneeded `reinterpret_cast<cudf::bitmask_type*>()` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24656
+* Convert dictionary's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24626
+* Convert nvtext scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @davidwendt in https://github.com/NVIDIA/cudf/pull/24651
+* Convert parquet's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24635
+* Improve matches reduce for hash joins by @scanhex12 in https://github.com/NVIDIA/cudf/pull/24637
+* Reduce peak GPU memory and build CSV string columns on the calling thread by @thirtiseven in https://github.com/NVIDIA/cudf/pull/24321
+* Pin Polars to 2.0 and drop Polars 1.x support in cudf-polars by @Matt711 in https://github.com/NVIDIA/cudf/pull/24549
+* Improve throughput for whole column `M2`, `var`, and `std` aggregations by @wence- in https://github.com/NVIDIA/cudf/pull/24489
+* Use rapids-github-fetch in ci/check_style.sh by @bdice in https://github.com/NVIDIA/cudf/pull/24687
+* Convert split's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24714
+* Route list-offset utilities through memory resources by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24089
+* Reuse grouped values in collect and histogram outputs by @PointKernel in https://github.com/NVIDIA/cudf/pull/24564
+* Convert IO utilities' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24697
+* Reduce groupby template duplication and unused allocations by @PointKernel in https://github.com/NVIDIA/cudf/pull/24563
+* Avoid reduction overhead in hash join probe kernels by @PointKernel in https://github.com/NVIDIA/cudf/pull/24706
+* Use `cuda::std` integral traits and concepts instead of `std` to avoid the `__int128_t`  inconsistency by @vuule in https://github.com/NVIDIA/cudf/pull/24662
+* Replace streaming groupby internals with a persistent slot table and warp aggregation by @PointKernel in https://github.com/NVIDIA/cudf/pull/24623
+* Convert regex and replace's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24722
+* Convert comp's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24711
+* Refactor groupby grouping and Python ordering by @PointKernel in https://github.com/NVIDIA/cudf/pull/24562
+* Migrate Parquet scratch device_uvectors to cuda device_buffers by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24725
+* Convert quantiles' and reductions' scratch RMM vectors to CUDA buffers by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24638
+* Support `polars.Expr.dt.combine` in cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/24702
+* Support Parquet IEEE 754 `nan_count` statistics fields by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24753
+* Pin mkl below 2026.2 for environments that install PyTorch by @Matt711 in https://github.com/NVIDIA/cudf/pull/24775
+* Convert IO text's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24724
+* Allow for reseting the Quent context in `StreamingEngine._reset`. by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24649
+* Skip polars test using unsupported sqlite features by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24803
+* Skip long duration upstream polars tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24806
+* Expose output_dict_columns in pylibcudf ParquetReaderOptions by @mroeschke in https://github.com/NVIDIA/cudf/pull/24705
+* Add explicit row-ordering metadata to ``cudf_streaming`` by @rjzamora in https://github.com/NVIDIA/cudf/pull/24805
+* Use std::span in Parquet I/O utils by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24801
+* Consolidate hybrid scan reader impl APIs by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24624
+* Optimizations for build_string_dictionary_index_kernel by @y2kiran in https://github.com/NVIDIA/cudf/pull/24473
+* Support inline regex flags (?i), (?m), (?s) in libcudf regex enabled APIs by @davidwendt in https://github.com/NVIDIA/cudf/pull/24784
+* Remove CI telemetry setup and reporting by @msarahan in https://github.com/NVIDIA/cudf/pull/24690
+* Remove unneeded quotes from Conda recipe context by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24824
+* Migrate repeat APIs to cudf::memory_resources by @PointKernel in https://github.com/NVIDIA/cudf/pull/24749
+* Remove unused hash groupby single-pass functors by @PointKernel in https://github.com/NVIDIA/cudf/pull/24789
+* Remove `constraints` argument from `rapids-generate-pip-constraints` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24828
+* Run Polars TPC benchmarks in CI by @Matt711 in https://github.com/NVIDIA/cudf/pull/22848
+* Bound HashCSR groupby build kernel registers on Ampere and Hopper by @PointKernel in https://github.com/NVIDIA/cudf/pull/24747
+* Migrate allocate_like to cudf::memory_resources by @PointKernel in https://github.com/NVIDIA/cudf/pull/24751
+* Revert "Bump cudf nightly CI limit (#24773)" by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24834
+* Rename internal regcomp.h to regcomp.hpp by @davidwendt in https://github.com/NVIDIA/cudf/pull/24826
+* Fix StreamingEngine reuse in cudf-polars tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24859
+* Migrate tile to cudf::memory_resources by @PointKernel in https://github.com/NVIDIA/cudf/pull/24750
+* Migrate apply_mask APIs to cudf::memory_resources by @PointKernel in https://github.com/NVIDIA/cudf/pull/24748
+* cuIO host-device vectors accept an `mr` by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24846
+* [MLIR] Docs + String Concat by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/24780
+* Convert stream compaction's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24778
+* Convert strings convert's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24777
+* Convert copying and filling's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24779
+* Add an upgrade-polars agent skill and support Polars 2.1 by @Matt711 in https://github.com/NVIDIA/cudf/pull/24825
+* Convert CSV's scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24776
+* Update cudf_streaming for disk-to-disk copy support in rapidsmpf by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24890
+* wheels: use wildcards in auditwheel exclusions by @jameslamb in https://github.com/NVIDIA/cudf/pull/24648
+* Use `cudf::memory_resources` in Parquet readers by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24849
+* Use concepts instead of SFINAE in binaryop, unary, transform, strings and dictionary by @vuule in https://github.com/NVIDIA/cudf/pull/24794
+* Select GPU-executing upstream Polars tests in PR CI by @vyasr in https://github.com/NVIDIA/cudf/pull/24568
+* Default nvCOMP decompression to nvCOMP's default backend selection by @vuule in https://github.com/NVIDIA/cudf/pull/24908
+* Add agent skill for cudf.pandas testing with pandas test suite; update xfail/skip test list by @mroeschke in https://github.com/NVIDIA/cudf/pull/24835
+* Reduce memory usage and improve performance of nvtext::normalize_unicode by @davidwendt in https://github.com/NVIDIA/cudf/pull/24507
+* Allow PDS-H benchmarks to accept SQL queries by @mroeschke in https://github.com/NVIDIA/cudf/pull/24746
+* Convert IO's remaining scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24925
+* Support ingesting Arrow dictionary data using unsigned integer indices by @mroeschke in https://github.com/NVIDIA/cudf/pull/24704
+* Convert replace, reshape, and text's remaining scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24921
+* Remove `PANDAS_CURRENT_SUPPORTED_VERSION` check by @mroeschke in https://github.com/NVIDIA/cudf/pull/24813
+* Add some Python review guidelines by @mroeschke in https://github.com/NVIDIA/cudf/pull/24932
+* Update the upgrade-polars skill for the GPU test selection by @Matt711 in https://github.com/NVIDIA/cudf/pull/24891
+* Convert strings' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24928
+* Parquet reader casts nested decimals to `decimal_width` by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24850
+* Preserve empty dictionary32 key types in gather, scatter, copy, column constructors by @mroeschke in https://github.com/NVIDIA/cudf/pull/24732
+* Route sort and rank through memory resources by @nirandaperera in https://github.com/NVIDIA/cudf/pull/24088
+* Migrate nvtext minhash, jaccard, and deduplicate APIs to cudf::memory_resources by @davidwendt in https://github.com/NVIDIA/cudf/pull/24924
+* Migrate nvtext normalize, replace, stemmer, edit_distance, and ngrams APIs to cudf::memory_resources by @davidwendt in https://github.com/NVIDIA/cudf/pull/24923
+* Migrate nvtext tokenizer APIs to cudf::memory_resources by @davidwendt in https://github.com/NVIDIA/cudf/pull/24922
+* Convert implementation's remaining scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24931
+* Skip Polars SQL tests that need RIGHT and FULL JOIN on old sqlite. by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24952
+* Convert examples' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24956
+* Convert reductions tests' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24965
+* Convert test helpers' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24962
+* Reimplement Categorical support in cudf-polars using dictionary32 types by @mroeschke in https://github.com/NVIDIA/cudf/pull/24764
+* Replace custom bit-manipulation helpers with CCCL by @PointKernel in https://github.com/NVIDIA/cudf/pull/24893
+* Convert stragglers' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24955
+* Replace fixed-point integer power loops with CCCL by @PointKernel in https://github.com/NVIDIA/cudf/pull/24901
+* Support `polars.scan_iceberg/delta` (for non hybrid scan) by @mroeschke in https://github.com/NVIDIA/cudf/pull/24345
+* Convert IO tests' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24963
+* Use the value of a Decimal literal when checking a comparison for overflow by @Matt711 in https://github.com/NVIDIA/cudf/pull/24933
+* Build and test with CUDA 13.4.3 by @jameslamb in https://github.com/NVIDIA/cudf/pull/24903
+* Move internal integer utilities into cudf::detail by @PointKernel in https://github.com/NVIDIA/cudf/pull/24889
+* Convert other tests' scratch `rmm::device_uvector<T>` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/24966
+* Remove fast-fail flag from upstream polars tests by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25008
+* Skip unnecessary sorting in cudf-polars by @rjzamora in https://github.com/NVIDIA/cudf/pull/25006
+* Add libcudf debug build/test to nightly by @davidwendt in https://github.com/NVIDIA/cudf/pull/24954
+* Use concepts instead of SFINAE in benchmark and test data generators by @vuule in https://github.com/NVIDIA/cudf/pull/24796
+* ci: Revert matrix_type overrides in for CUDA 13.4 by @jameslamb in https://github.com/NVIDIA/cudf/pull/25013
+* Use concepts instead of SFINAE in reductions, quantiles, rolling and groupby by @vuule in https://github.com/NVIDIA/cudf/pull/24793
+* Use concepts instead of SFINAE in libcudf detail headers by @vuule in https://github.com/NVIDIA/cudf/pull/24792
+* Default libcudf tests to CUDA async allocation by @vyasr in https://github.com/NVIDIA/cudf/pull/24595
+* Build and test cudf-polars-quent in CI by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/24588
+* Add memory resources to temporary-only null mask functions by @bdice in https://github.com/NVIDIA/cudf/pull/24538
+* Support a conditional operand of a comparison in a fused join predicate by @Matt711 in https://github.com/NVIDIA/cudf/pull/24934
+* Add host_span to span conversion guidance to review guides by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24815
+* Support the nested loop join that Polars SQL plans for NOT IN (subquery) by @Matt711 in https://github.com/NVIDIA/cudf/pull/24857
+* Make the TPC tests fail when a query falls back to the CPU by @Matt711 in https://github.com/NVIDIA/cudf/pull/24935
+* Remove the sort-based groupby backend by @PointKernel in https://github.com/NVIDIA/cudf/pull/24251
+* Set libcudf ctest GPU reservations from measured peak memory usage by @bdice in https://github.com/NVIDIA/cudf/pull/18603
+* Move Hybrid scan internals out of the experimental namespace by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24940
+* Gracefully stop processes in timeout_with_stack by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25027
+* Use uv for wheel builds, tests, and upstream Python tests by @vyasr in https://github.com/NVIDIA/cudf/pull/25011
+* [MLIR] GroupBy JIT cooperative block reductions by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/25018
+* Conditional launch of preprocess_levels_kernel by @y2kiran in https://github.com/NVIDIA/cudf/pull/25087
+* No-op/perform element selection for (cum)max/min in cudf_polars if `Column.is_sorted` by @mroeschke in https://github.com/NVIDIA/cudf/pull/25083
+* Move execution_env.hpp to detail and add exec_policy_nosync helper by @bdice in https://github.com/NVIDIA/cudf/pull/24964
+* Migrate factories cycle to cudf::memory_resources by @bdice in https://github.com/NVIDIA/cudf/pull/24531
+* Run the Narwhals tests in nightly CI only by @Matt711 in https://github.com/NVIDIA/cudf/pull/25101
+* Pass `keys_are_sorted` in intermediate groupby operation in cudf_polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/25079
+* Use a struct order_by in TPC-DS queries 47 and 57 by @Matt711 in https://github.com/NVIDIA/cudf/pull/25053
+* Update Narwhals to 2.28.0 by @Matt711 in https://github.com/NVIDIA/cudf/pull/24862
+* Add dedicated pylibcudf and cudf_polars review guides for CodeRabbit by @mroeschke in https://github.com/NVIDIA/cudf/pull/24967
+* Expose parsed Parquet footer to Java without copying by @pmattione-nvidia in https://github.com/NVIDIA/cudf/pull/25086
+* Add cudf-polars review point to use in_memory_engine for translation assertions by @mroeschke in https://github.com/NVIDIA/cudf/pull/25115
+* No-op Sort expression if input `Column.is_sorted` in cudf_polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/25085
+* Overlap mixed JOIN and large CSV work in libcudf tests by @vyasr in https://github.com/NVIDIA/cudf/pull/25010
+* Implement numerically stable M2 aggregation in hash-groupby by @wence- in https://github.com/NVIDIA/cudf/pull/24492
+* Preserve bloom filter and encryption fields when reading and writing Parquet footers by @pmattione-nvidia in https://github.com/NVIDIA/cudf/pull/25077
+* Accept a span of split points in contiguous_split by @Umang-projects in https://github.com/NVIDIA/cudf/pull/24677
+* Update pre-commit hooks without bumping clang-format by @vyasr in https://github.com/NVIDIA/cudf/pull/25163
+* Use null_count or `plc.sorting.uniqe_count` sortedness optimizations for  `n_unique` in cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/25084
+* Skip large-memory tests unless enabled on a large enough GPU by @PointKernel in https://github.com/NVIDIA/cudf/pull/25035
+* Cover sorted singleton group keys in GroupBy.transform index test by @Connor-Campbell-Code in https://github.com/NVIDIA/cudf/pull/24906
+* Perform slice in `top_k` if cudf_polars Column `is_sorted` in cudf-polars by @mroeschke in https://github.com/NVIDIA/cudf/pull/25080
+* Support boolean XOR in cudf-polars predicate pushdown  by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25119
+* Use Parquet NaN counts in stats filtering by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24754
+* Keep joins comparing decimals cast from floats on the GPU by @Matt711 in https://github.com/NVIDIA/cudf/pull/25058
+* Convert more scratch `rmm::device_uvector<T>` and `rmm::device_buffer` to `cuda::device_buffer<T>` by @KyleFromNVIDIA in https://github.com/NVIDIA/cudf/pull/25046
+* Improve datasource interface for gds use/determination by @pmattione-nvidia in https://github.com/NVIDIA/cudf/pull/25112
+* Find sort groupby group boundaries with typed comparisons for presorted keys by @joosthooz in https://github.com/NVIDIA/cudf/pull/24913
+* Add sort_merge_join fast paths for a single integer key and unique build keys by @joosthooz in https://github.com/NVIDIA/cudf/pull/24915
+* Drop numba-cuda as a cudf test dependency by @brandon-b-miller in https://github.com/NVIDIA/cudf/pull/25178
+* Allow the stream call typing exception when RMM is unavailable by @msarahan in https://github.com/NVIDIA/cudf/pull/25185
+* Generalize and improve ordered groupby execution in cudf-polars by @rjzamora in https://github.com/NVIDIA/cudf/pull/25143
+* Avoid accidental fp64 arithmetic in float32 TRUE_DIV, var/std and EWM by @maxwbuckley in https://github.com/NVIDIA/cudf/pull/25110
+* Read presorted nested groupby values without gathering them by @PointKernel in https://github.com/NVIDIA/cudf/pull/25094
+* Use correct mrs to allocate columns in Parquet readers by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/24941
+* Update cuda-bindings/cuda-core dependency metadata by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25240
+* More robust cudf-polars CI job identification by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25263
+* Clean up groupby internals after removing the sort-based backend by @PointKernel in https://github.com/NVIDIA/cudf/pull/25090
+* Wait for outstanding ORC reads after an error by @0z5a in https://github.com/NVIDIA/cudf/pull/25075
+* AI skill to retarget PRs by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/25246
+* Restore byte copy loop in preprocess_string_offset kernel by @y2kiran in https://github.com/NVIDIA/cudf/pull/25274
+* Do not rebuild other columns when assigning an empty column to an empty DataFrame by @a-hirota in https://github.com/NVIDIA/cudf/pull/24442
+* Add zstd native chunks to the cuDF Java JAR by @gerashegalov in https://github.com/NVIDIA/cudf/pull/24945
+* Replace streaming hash join internals with a persistent slot table by @PointKernel in https://github.com/NVIDIA/cudf/pull/24866
+* Update pip devcontainers to UCX 1.21.1 by @jameslamb in https://github.com/NVIDIA/cudf/pull/25348
+* Backport Stop using numba.cuda in test_stumpy to release/26.12 by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25386
+* Update cudf-polars Polars test run list by @TomAugspurger in https://github.com/NVIDIA/cudf/pull/25480
+* Truncate long Parquet chunk and page statistics by @mhaseeb123 in https://github.com/NVIDIA/cudf/pull/25483
+* Enable automatic cuDF Java Maven publication by @msarahan in https://github.com/NVIDIA/cudf/pull/24621
+* Backport #25277: Migrate cuDF hash functors to cuda::hash by @bdice in https://github.com/NVIDIA/cudf/pull/25683
+* Backport #25693: Fix cuDF Polars test audits after CI reruns by @vyasr in https://github.com/NVIDIA/cudf/pull/25781
+
+## New Contributors
+* @asuhan made their first contribution in https://github.com/NVIDIA/cudf/pull/24173
+* @zoltan made their first contribution in https://github.com/NVIDIA/cudf/pull/24288
+* @Arthur031221 made their first contribution in https://github.com/NVIDIA/cudf/pull/24310
+* @kita-renji made their first contribution in https://github.com/NVIDIA/cudf/pull/24320
+* @Michal-Pinchasi made their first contribution in https://github.com/NVIDIA/cudf/pull/24422
+* @Jesse-Bakker made their first contribution in https://github.com/NVIDIA/cudf/pull/24547
+* @rootkiller6788 made their first contribution in https://github.com/NVIDIA/cudf/pull/24239
+* @morristai made their first contribution in https://github.com/NVIDIA/cudf/pull/24791
+* @WeAreResilience made their first contribution in https://github.com/NVIDIA/cudf/pull/24992
+* @mikepapadim made their first contribution in https://github.com/NVIDIA/cudf/pull/25071
+* @ViderStar made their first contribution in https://github.com/NVIDIA/cudf/pull/24822
+* @JayYarlagadda made their first contribution in https://github.com/NVIDIA/cudf/pull/23286
+* @Connor-Campbell-Code made their first contribution in https://github.com/NVIDIA/cudf/pull/24906
+* @merterbak made their first contribution in https://github.com/NVIDIA/cudf/pull/25015
+* @maxwbuckley made their first contribution in https://github.com/NVIDIA/cudf/pull/25110
+* @0z5a made their first contribution in https://github.com/NVIDIA/cudf/pull/25075
+* @Satya-0023 made their first contribution in https://github.com/NVIDIA/cudf/pull/25195
+* @bodapatisaikrishna made their first contribution in https://github.com/NVIDIA/cudf/pull/24947
+
+**Full Changelog**: https://github.com/NVIDIA/cudf/compare/v26.12.00a...release/26.12
+
 # cudf 26.10.00 (7 Oct 2026)
 
 ### 🚨 Breaking Changes

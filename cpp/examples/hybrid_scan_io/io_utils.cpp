@@ -6,8 +6,8 @@
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet_io_utils.hpp>
 #include <cudf/io/text/byte_range_info.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
-#include <cuda/memory_resource>
 #include <cuda/stream>
 
 /**
@@ -34,7 +34,7 @@ std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
 fetch_byte_ranges_async(cudf::io::datasource& datasource,
                         cudf::host_span<cudf::io::text::byte_range_info const> byte_ranges,
                         cuda::stream_ref stream,
-                        cuda::mr::device_resource_ref mr)
+                        cudf::memory_resources mr)
 {
   // Using libcudf utility but may have custom implementation in the future
   return cudf::io::parquet::fetch_byte_ranges_to_device_async(

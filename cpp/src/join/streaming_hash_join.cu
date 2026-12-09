@@ -592,14 +592,11 @@ join_indices retrieve_matches(size_type num_rows,
 {
   // Count and retrieval launch the same grid and walk rows in the same order, so each warp's count
   // is the size of its output range.
-  int blocks_per_sm{};
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &blocks_per_sm, retrieve_kernel<GroupSize, Equal, Hasher>, block_size, 0));
   auto const num_blocks = static_cast<cuda::std::uint32_t>(std::max<thread_index_type>(
     1,
-    std::min<thread_index_type>(
+    std::min(
       cuda::ceil_div(static_cast<thread_index_type>(num_rows), block_size),
-      static_cast<thread_index_type>(blocks_per_sm) * cudf::detail::num_multiprocessors())));
+      cudf::detail::max_resident_blocks(retrieve_kernel<GroupSize, Equal, Hasher>, block_size))));
   auto const num_warps  = static_cast<thread_index_type>(num_blocks) * warps_per_block;
 
   auto const temp_mr = resources.get_temporary_mr();

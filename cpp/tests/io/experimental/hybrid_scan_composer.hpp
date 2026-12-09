@@ -10,8 +10,6 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <cuda/memory_resource>
-
 /**
  * @brief Read parquet file with the hybrid scan reader
  *
@@ -32,7 +30,7 @@ std::tuple<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> hybrid_sc
   bool case_sensitive_names,
   bool use_jit_filter,
   cuda::stream_ref stream,
-  cuda::mr::device_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Read parquet file with the hybrid scan reader
@@ -52,7 +50,7 @@ std::tuple<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> chunked_h
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  cuda::mr::device_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Read parquet file with the hybrid scan reader in a single step
@@ -74,7 +72,7 @@ std::unique_ptr<cudf::table> hybrid_scan_single_step(
   bool case_sensitive_names,
   bool use_jit_filter,
   cuda::stream_ref stream,
-  cuda::mr::device_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Read parquet file with the hybrid scan reader in a single step using chunked reading
@@ -94,4 +92,4 @@ std::unique_ptr<cudf::table> chunked_hybrid_scan_single_step(
   std::optional<std::vector<std::string>> const& column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  cuda::mr::device_resource_ref mr);
+  cudf::memory_resources mr);

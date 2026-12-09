@@ -17,7 +17,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
-#include <cuda/memory_resource>
 
 #include <nvbench/nvbench.cuh>
 
@@ -316,7 +315,7 @@ void pad_to_equal_size(std::vector<uint8_t>& hit_val, std::vector<uint8_t>& miss
 std::unique_ptr<cudf::column> build_variant_column(std::span<std::span<uint8_t const>> meta_rows,
                                                    std::span<std::span<uint8_t const>> val_rows,
                                                    cuda::stream_ref stream,
-                                                   cuda::mr::device_resource_ref mr)
+                                                   cudf::memory_resources mr)
 {
   auto const n = static_cast<cudf::size_type>(meta_rows.size());
 
@@ -334,8 +333,10 @@ std::unique_ptr<cudf::column> build_variant_column(std::span<std::span<uint8_t c
       offsets[i + 1] = static_cast<int32_t>(flat.size());
     }
 
-    auto d_offsets = cuda::device_buffer<int32_t>{stream, mr, offsets.begin(), offsets.end()};
-    auto d_data    = cuda::device_buffer<uint8_t>{stream, mr, flat.begin(), flat.end()};
+    auto d_offsets =
+      cuda::device_buffer<int32_t>{stream, mr.get_output_mr(), offsets.begin(), offsets.end()};
+    auto d_data =
+      cuda::device_buffer<uint8_t>{stream, mr.get_output_mr(), flat.begin(), flat.end()};
     cudf::detail::sync_stream(stream);
 
     auto off_col =

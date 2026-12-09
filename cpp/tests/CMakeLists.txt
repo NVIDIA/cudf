@@ -12,7 +12,27 @@ enable_testing()
 
 include(rapids-test)
 rapids_test_init()
-rapids_cmake_install_lib_dir(lib_dir)
+
+add_library(cudf_test_helpers utilities/testing_main.cpp)
+set_target_properties(
+  cudf_test_helpers PROPERTIES INSTALL_RPATH "\$ORIGIN" POSITION_INDEPENDENT_CODE ON
+)
+target_link_libraries(
+  cudf_test_helpers
+  PUBLIC cudf::cudftestutil
+  PRIVATE cudf::cudftestutil_impl
+)
+cudf_link_test_frameworks(cudf_test_helpers ${BUILD_SHARED_LIBS} GTest::gmock GTest::gtest)
+target_compile_definitions(cudf_test_helpers PUBLIC CUDF_USE_PRIVATE_TEST_STARTUP)
+
+if(BUILD_SHARED_LIBS)
+  install(
+    TARGETS cudf_test_helpers
+    LIBRARY DESTINATION ${lib_dir}
+            COMPONENT testing
+            EXCLUDE_FROM_ALL
+  )
+endif()
 
 # ##################################################################################################
 # **Note about test memory usage:**
@@ -81,7 +101,7 @@ function(ConfigureTest CMAKE_TEST_NAME)
   )
 
   target_link_libraries(
-    ${CMAKE_TEST_NAME} PRIVATE cudf::cudftestutil_objects nvtx3::nvtx3-cpp
+    ${CMAKE_TEST_NAME} PRIVATE cudf_test_helpers nvtx3::nvtx3-cpp
                                $<TARGET_NAME_IF_EXISTS:conda_env> "${_CUDF_TEST_EXTRA_LIBS}"
   )
   rapids_cuda_set_runtime(${CMAKE_TEST_NAME} USE_STATIC ON)
@@ -167,6 +187,7 @@ ConfigureTest(
   groupby/merge_lists_tests.cpp
   groupby/merge_sets_tests.cpp
   groupby/min_scan_tests.cpp
+  groupby/minmax_nan_tests.cpp
   groupby/nth_element_tests.cpp
   groupby/nunique_tests.cpp
   groupby/product_scan_tests.cpp
@@ -257,6 +278,7 @@ ConfigureTest(
   reductions/ewm_tests.cpp
   reductions/host_udf_example_tests.cu
   reductions/list_rank_test.cpp
+  reductions/minmax_nan_tests.cpp
   reductions/rank_tests.cpp
   reductions/reduction_tests.cpp
   reductions/scan_tests.cpp
@@ -279,7 +301,10 @@ ConfigureTest(CLAMP_TEST replace/clamp_test.cpp)
 
 # ##################################################################################################
 # * fixed_point tests -----------------------------------------------------------------------------
-ConfigureTest(FIXED_POINT_TEST fixed_point/fixed_point_tests.cpp fixed_point/fixed_point_tests.cu)
+ConfigureTest(
+  FIXED_POINT_TEST fixed_point/fixed_point_tests.cpp fixed_point/fixed_point_tests.cu
+  fixed_point/math_ops_tests.cpp
+)
 
 # ##################################################################################################
 # * unary tests -----------------------------------------------------------------------------------
@@ -333,6 +358,7 @@ ConfigureTest(
   interop/from_arrow_host_test.cpp
   interop/from_arrow_stream_test.cpp
   interop/dlpack_test.cpp
+  interop/packed_arrow_host_test.cpp
   EXTRA_LIBS
   nanoarrow::nanoarrow
 )
@@ -476,6 +502,13 @@ ConfigureTest(
 )
 
 # ##################################################################################################
+# * memory resources tests ------------------------------------------------------------------------
+ConfigureTest(
+  MEMORY_RESOURCES_TEST memory_resources/bitmask_tests.cpp memory_resources/column_tests.cpp
+  memory_resources/operations_tests.cpp memory_resources/strings_tests.cpp
+)
+
+# ##################################################################################################
 # * span tests -------------------------------------------------------------------------------
 
 ConfigureTest(SPAN_TEST utilities_tests/span_tests.cu)
@@ -515,6 +548,8 @@ ConfigureTest(TABLE_TEST table/table_tests.cpp table/table_view_tests.cu)
 # * row operator tests ----------------------------------------------------------------------------
 ConfigureTest(
   ROW_OPERATOR_TEST
+  row_operator/equal_scale_ordering_tests.cu
+  row_operator/equal_scale_type_validation_tests.cu
   row_operator/row_operator_tests.cu
   row_operator/nan_tests.cpp
   row_operator/self_comparison_utilities.cu
@@ -715,12 +750,22 @@ ConfigureTest(ENCODE_TEST encode/encode_tests.cpp)
 
 # ##################################################################################################
 # * ast tests -------------------------------------------------------------------------------------
-ConfigureTest(AST_TEST ast/transform_tests.cpp ast/ast_tree_tests.cpp ast/jit_expressions_tests.cpp)
+ConfigureTest(
+  AST_TEST ast/transform_tests.cpp ast/ast_tree_tests.cpp ast/jit_expressions_tests.cpp
+  ast/operator_tests.cu
+)
 
 # ##################################################################################################
 # * transform LTO tests
 # -------------------------------------------------------------------------------------
 rtcx_add_embed(cudf_test_fragments)
+
+if(BUILD_DOCS_TESTS)
+  add_fragment(
+    cudf_test_fragments FRAGMENT asymmetric_squared_loss_udf SOURCE
+    docs/fragments/asymmetric_squared_loss_udf.cu
+  )
+endif()
 
 add_fragment(
   cudf_test_fragments FRAGMENT bankers_rounding SOURCE transform/fragments/bankers_rounding.cu
@@ -744,6 +789,15 @@ add_fragment(
   cudf_test_fragments FRAGMENT ast_udf_callees SOURCE transform/fragments/ast_udf_callees.cu
 )
 
+add_fragment(
+  cudf_test_fragments FRAGMENT join_overflow_filter SOURCE join/fragments/join_overflow_filter.cu
+)
+
+add_fragment(
+  cudf_test_fragments FRAGMENT join_null_aware_filter SOURCE
+  join/fragments/join_null_aware_filter.cu
+)
+
 rtcx_embed(
   cudf_test_fragments COMPRESSION none OUTPUT_DIRECTORY "${CMAKE_CURRENT_BINARY_DIR}/rtcx_embed"
 )
@@ -761,6 +815,17 @@ foreach(test AST_TEST JOIN_TEST MIXED_JOIN_TEST)
   add_dependencies(${test} cudf_test_fragments)
   target_include_directories(${test} PRIVATE ${cudf_test_fragments_SOURCE_DIR})
 endforeach()
+
+# ##################################################################################################
+# * documentation tests ---------------------------------------------------------------------------
+if(BUILD_DOCS_TESTS)
+  ConfigureTest(
+    DOCS_TEST docs/kernel_authoring_test.cu ${cudf_test_fragments_SOURCE_DIR}/cudf_test_fragments.s
+    EXTRA_LIBS rtcx::rtcx
+  )
+  add_dependencies(DOCS_TEST cudf_test_fragments)
+  target_include_directories(DOCS_TEST PRIVATE ${cudf_test_fragments_SOURCE_DIR})
+endif()
 
 # ##################################################################################################
 # * lists tests ----------------------------------------------------------------------------------
@@ -809,6 +874,7 @@ ConfigureTest(STREAM_COPYING_TEST streams/copying_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_DATETIME_TEST streams/datetime_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_DICTIONARY_TEST streams/dictionary_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_FILLING_TEST streams/filling_test.cpp STREAM_MODE testing)
+ConfigureTest(STREAM_FIXED_POINT_TEST streams/fixed_point_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_GROUPBY_TEST streams/groupby_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_HASHING_TEST streams/hash_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_INTEROP streams/interop_test.cpp STREAM_MODE testing)

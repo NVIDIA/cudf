@@ -1327,10 +1327,13 @@ class RayEngine(StreamingEngine):
             ).values()
         )
 
-    # TODO: adopt polars' Engine.execute(lf, *, optimizations) contract so we can
-    # return our own result type from LazyFrame.execute(engine=...) too (See https://github.com/NVIDIA/cudf/issues/22917).
     @unstable()
-    def execute(self, lf: pl.LazyFrame) -> PersistedQueryResult:  # type: ignore[override]
+    def execute(
+        self,
+        lf: pl.LazyFrame,
+        *,
+        optimizations: pl.QueryOptFlags | None = None,
+    ) -> PersistedQueryResult:
         """
         Execute a :class:`~polars.LazyFrame` and return a distributed result.
 
@@ -1342,6 +1345,9 @@ class RayEngine(StreamingEngine):
         ----------
         lf
             The lazy query to execute.
+        optimizations
+            Optimization passes to apply before execution. If ``None``, the
+            default optimizations apply.
 
         Returns
         -------
@@ -1355,4 +1361,6 @@ class RayEngine(StreamingEngine):
         ...     df = result.lazy().filter(pl.col("x") > 0).collect(engine=engine)
         """
         backend = RayPersistedBackend(self._store_uid, self.rank_actors)
-        return execute_persisted_query(self, lf, backend, self._store_uid)
+        return execute_persisted_query(
+            self, lf, backend, self._store_uid, optimizations
+        )

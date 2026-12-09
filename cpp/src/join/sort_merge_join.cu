@@ -21,6 +21,7 @@
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
@@ -51,10 +52,10 @@
 #include <thrust/gather.h>
 #include <thrust/sequence.h>
 #include <thrust/transform.h>
-#include <thrust/unique.h>
 
 #include <memory>
 #include <utility>
+#include <vector>
 
 namespace cudf {
 
@@ -86,24 +87,77 @@ struct index_mapping {
 };
 
 /**
- * @brief Functor to filter and update validity masks for list columns.
- *
- * Propagates null information from a reduced validity mask to specific child positions
- * in the output validity mask for nested list columns.
+ * @brief Functor to map a list offset to the position of its element in a null mask.
  */
-struct list_nonnull_filter {
-  bitmask_type* validity_mask;                   ///< Output validity mask to update
-  bitmask_type const* reduced_validity_mask;     ///< Input reduced validity mask
-  device_span<size_type const> child_positions;  ///< Positions in the child column
-  size_type subset_offset;                       ///< Offset into child_positions
+struct shift_offset {
+  size_type _shift;  ///< Distance from an offset to its bit position
 
-  __device__ void operator()(size_type idx) const noexcept
-  {
-    if (!bit_is_set(reduced_validity_mask, idx)) {
-      clear_bit(validity_mask, child_positions[idx + subset_offset]);
-    }
-  };
+  __device__ size_type operator()(size_type offset) const noexcept { return offset + _shift; }
 };
+
+/**
+ * @brief Collects the null masks that tell whether a row of `col` has a null at any nesting level.
+ *
+ * A row has no null if its bit is set in every collected mask, each read from its begin bit.
+ *
+ * @param col Column to inspect
+ * @param masks Null masks collected so far
+ * @param begin_bits Position of the first row of `col` in each collected mask
+ * @param owned Storage of the masks computed for list columns
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate the computed masks and scratch space
+ */
+void append_nested_null_masks(column_view const& col,
+                              std::vector<bitmask_type const*>& masks,
+                              std::vector<size_type>& begin_bits,
+                              std::vector<cuda::device_buffer<bitmask_type>>& owned,
+                              cuda::stream_ref stream,
+                              cudf::memory_resources mr)
+{
+  // The children of a zero-row slice can still have nulls
+  if (col.size() == 0) { return; }
+  // An EMPTY column has nulls but no null mask
+  if (col.nullable() && col.has_nulls()) {
+    masks.push_back(col.null_mask());
+    begin_bits.push_back(col.offset());
+  }
+  if (col.type().id() == type_id::STRUCT) {
+    structs_column_view const structs{col};
+    for (size_type idx = 0; idx < structs.num_children(); ++idx) {
+      append_nested_null_masks(
+        structs.get_sliced_child(idx, stream), masks, begin_bits, owned, stream, mr);
+    }
+  } else if (col.type().id() == type_id::LIST) {
+    lists_column_view const lists{col};
+    auto const elements = lists.get_sliced_child(stream);
+    std::vector<bitmask_type const*> element_masks;
+    std::vector<size_type> element_begin_bits;
+    append_nested_null_masks(elements, element_masks, element_begin_bits, owned, stream, mr);
+    if (element_masks.empty()) { return; }
+    if (element_masks.size() > 1) {
+      owned.push_back(
+        cudf::detail::bitmask_and(element_masks, element_begin_bits, elements.size(), stream, mr)
+          .first);
+      element_masks      = {owned.back().data()};
+      element_begin_bits = {0};
+    }
+    // A list has no null if all of its elements have none. The offsets count from the first
+    // element of the unsliced child.
+    auto const shift = element_begin_bits.front() - (elements.offset() - lists.child().offset());
+    auto const first_bits = cuda::transform_iterator(lists.offsets_begin(), shift_offset{shift});
+    owned.push_back(detail::segmented_null_mask_reduction(element_masks.front(),
+                                                          first_bits,
+                                                          first_bits + col.size(),
+                                                          first_bits + 1,
+                                                          null_policy::INCLUDE,
+                                                          true,
+                                                          stream,
+                                                          mr)
+                      .first);
+    masks.push_back(owned.back().data());
+    begin_bits.push_back(0);
+  }
+}
 
 /**
  * @brief Functor to check if a row is valid in an unprocessed table.
@@ -759,142 +813,71 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
 
 namespace detail {
 
-void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr)
 {
-  auto table   = this->_table_view;
-  auto temp_mr = cudf::get_current_device_resource_ref();
+  auto const table = this->_table_view;
   // remove rows that have nulls at any nesting level
-  // step 1: identify nulls at root level
-  auto [validity_mask, num_nulls] = cudf::bitmask_and(table, stream, temp_mr);
-
-  // If the table has no nullable top-level columns, then we need to create
-  // an all-valid bitmask that is passed to subsequent operations. This bitmask
-  // is updated if any of the nested struct/list children columns have nulls.
-  if (validity_mask.empty())
-    validity_mask =
-      cudf::create_null_mask(table.num_rows(), mask_state::ALL_VALID, stream, temp_mr);
-
-  // step 2: identify nulls at non-root levels
-  for (size_type col_idx = 0; col_idx < table.num_columns(); col_idx++) {
-    auto col = table.column(col_idx);
-    if (col.type().id() == type_id::LIST) {
-      auto lcv     = lists_column_view(col);
-      auto offsets = lcv.offsets();
-      auto child   = lcv.child();
-
-      cuda::device_buffer<int32_t> offsets_subset(stream, temp_mr, offsets.size(), cuda::no_init);
-      cuda::device_buffer<int32_t> child_positions(stream, temp_mr, offsets.size(), cuda::no_init);
-      auto unique_end = thrust::unique_by_key_copy(
-        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-        cuda::std::reverse_iterator(lcv.offsets_end()),
-        cuda::std::reverse_iterator(lcv.offsets_end()) + offsets.size(),
-        cuda::std::reverse_iterator(cuda::counting_iterator{offsets.size()}),
-        cuda::std::reverse_iterator(offsets_subset.end()),
-        cuda::std::reverse_iterator(child_positions.end()));
-      auto subset_size   = cuda::std::distance(cuda::std::reverse_iterator(offsets_subset.end()),
-                                             cuda::std::get<0>(unique_end));
-      auto subset_offset = offsets.size() - subset_size;
-
-      auto [reduced_validity_mask, num_nulls] =
-        detail::segmented_null_mask_reduction(lcv.child().null_mask(),
-                                              offsets_subset.data() + subset_offset,
-                                              offsets_subset.data() + offsets_subset.size() - 1,
-                                              offsets_subset.data() + subset_offset + 1,
-                                              null_policy::INCLUDE,
-                                              std::nullopt,
-                                              stream,
-                                              temp_mr);
-
-      thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                       cuda::counting_iterator<cudf::size_type>{0},
-                       cuda::counting_iterator<cudf::size_type>{0} + subset_size,
-                       list_nonnull_filter{validity_mask.data(),
-                                           reduced_validity_mask.data(),
-                                           child_positions,
-                                           static_cast<size_type>(subset_offset)});
-    } else if (col.type().id() == type_id::STRUCT) {
-      // Recursive lambda to traverse struct hierarchy and accumulate null information.
-      // This lambda ANDs the column's null mask with the accumulated mask in-place and recursively
-      // processes all child columns to capture nested nulls.
-      auto and_bitmasks = [&](auto&& self, bitmask_type* mask, column_view const& colview) -> void {
-        auto const num_rows = colview.size();
-        if (colview.type().id() == cudf::type_id::EMPTY) { return; }
-
-        if (colview.nullable()) {
-          // AND this column's null mask with the accumulated mask
-          auto colmask = colview.null_mask();
-          std::vector<bitmask_type const*> masks{colmask, mask};
-          std::vector<size_type> begin_bits{0, 0};
-          cudf::detail::inplace_bitmask_and(
-            device_span<bitmask_type>(mask, num_bitmask_words(num_rows)),
-            masks,
-            begin_bits,
-            num_rows,
-            stream);
-        }
-
-        if (colview.type().id() == cudf::type_id::STRUCT ||
-            colview.type().id() == cudf::type_id::LIST) {
-          CUDF_EXPECTS(
-            std::all_of(colview.child_begin(),
-                        colview.child_end(),
-                        [&](auto const& child_col) { return num_rows == child_col.size(); }),
-            "Child columns must have the same number of rows as the Struct column.");
-
-          // Recursively process child columns to capture nulls at deeper nesting levels.
-          for (auto it = colview.child_begin(); it != colview.child_end(); it++) {
-            auto& child = *it;
-            self(self, mask, child);
-          }
-        }
-      };
-      // Process all children of the struct column
-      for (auto it = col.child_begin(); it != col.child_end(); it++) {
-        auto& child = *it;
-        and_bitmasks(and_bitmasks, validity_mask.data(), child);
-      }
-    }
+  std::vector<bitmask_type const*> masks;
+  std::vector<size_type> begin_bits;
+  std::vector<cuda::device_buffer<bitmask_type>> owned;
+  for (auto const& col : table) {
+    append_nested_null_masks(col, masks, begin_bits, owned, stream, mr.as_temporary());
   }
-  this->_num_nulls     = null_count(validity_mask.data(), 0, table.num_rows(), stream);
+  // Subsequent operations need a bitmask even when no mask was collected
+  auto validity_mask =
+    masks.empty()
+      ? cudf::create_null_mask(table.num_rows(), mask_state::ALL_VALID, stream, mr)
+      : cudf::detail::bitmask_and(masks, begin_bits, table.num_rows(), stream, mr).first;
+  this->_num_nulls =
+    cudf::detail::null_count(validity_mask.data(), 0, table.num_rows(), stream, mr.as_temporary());
   this->_validity_mask = std::move(validity_mask);
 }
 
-void sort_merge_join::preprocessed_table::apply_nonnull_filter(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::apply_nonnull_filter(cuda::stream_ref stream,
+                                                               cudf::memory_resources mr)
 {
-  auto temp_mr = cudf::get_current_device_resource_ref();
+  auto temp_mr = mr.get_temporary_mr();
   // construct bool column to apply mask
   cudf::scalar_type_t<bool> true_scalar(true, true, stream, temp_mr);
   auto bool_mask =
     cudf::make_column_from_scalar(true_scalar, _table_view.num_rows(), stream, temp_mr);
   CUDF_EXPECTS(_validity_mask.has_value() && _num_nulls.has_value(),
                "Something went wrong while dropping nulls in the unprocessed tables");
-  bool_mask->set_null_mask(_validity_mask.value(), _num_nulls.value(), stream);
+  bool_mask->set_null_mask(
+    cuda::device_buffer<cudf::bitmask_type>{stream, temp_mr, _validity_mask.value()},
+    _num_nulls.value());
 
   // Use the internal apply_mask directly to avoid the public API overhead (NVTX range).
   _null_processed_table = detail::apply_mask(
-    _table_view, *bool_mask, detail::mask_type::RETENTION, null_policy::EXCLUDE, stream, temp_mr);
+    _table_view, *bool_mask, detail::mask_type::RETENTION, null_policy::EXCLUDE, stream, mr);
   _null_processed_table_view = _null_processed_table.value()->view();
 }
 
-void sort_merge_join::preprocessed_table::preprocess_unprocessed_table(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::preprocess_unprocessed_table(cuda::stream_ref stream,
+                                                                       cudf::memory_resources mr)
 {
-  populate_nonnull_filter(stream);
-  apply_nonnull_filter(stream);
+  populate_nonnull_filter(stream, mr);
+  apply_nonnull_filter(stream, mr);
 }
 
-void sort_merge_join::preprocessed_table::compute_sorted_order(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::compute_sorted_order(cuda::stream_ref stream,
+                                                               cudf::memory_resources mr)
 {
-  auto temp_mr = cudf::get_current_device_resource_ref();
   std::vector<cudf::order> column_order(_null_processed_table_view.num_columns(),
                                         cudf::order::ASCENDING);
   std::vector<cudf::null_order> null_precedence(_null_processed_table_view.num_columns(),
                                                 cudf::null_order::BEFORE);
   this->_null_processed_table_sorted_order =
-    cudf::sorted_order(_null_processed_table_view, column_order, null_precedence, stream, temp_mr);
+    cudf::sorted_order(_null_processed_table_view, column_order, null_precedence, stream, mr);
 }
 
 sort_merge_join::preprocessed_table sort_merge_join::preprocessed_table::create(
-  table_view const& table, null_equality compare_nulls, sorted is_sorted, cuda::stream_ref stream)
+  table_view const& table,
+  null_equality compare_nulls,
+  sorted is_sorted,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   preprocessed_table result;
   result._table_view = table;
@@ -904,13 +887,13 @@ sort_merge_join::preprocessed_table sort_merge_join::preprocessed_table::create(
   } else {
     // if a table has no nullable column, then there's no preprocessing to be done
     if (has_nested_nulls(table)) {
-      result.preprocess_unprocessed_table(stream);
+      result.preprocess_unprocessed_table(stream, mr);
     } else {
       result._null_processed_table_view = table;
     }
   }
 
-  if (is_sorted == cudf::sorted::NO) { result.compute_sorted_order(stream); }
+  if (is_sorted == cudf::sorted::NO) { result.compute_sorted_order(stream, mr); }
 
   return result;
 }
@@ -918,8 +901,10 @@ sort_merge_join::preprocessed_table sort_merge_join::preprocessed_table::create(
 sort_merge_join::sort_merge_join(table_view const& right,
                                  sorted is_right_sorted,
                                  null_equality compare_nulls,
-                                 cuda::stream_ref stream)
-  : preprocessed_right{preprocessed_table::create(right, compare_nulls, is_right_sorted, stream)},
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+  : preprocessed_right{preprocessed_table::create(
+      right, compare_nulls, is_right_sorted, stream, mr)},
     compare_nulls{compare_nulls}
 {
   cudf::scoped_range range{"sort_merge_join::sort_merge_join"};
@@ -928,8 +913,6 @@ sort_merge_join::sort_merge_join(table_view const& right,
                "Number of columns the keys table must be non-zero for a join",
                std::invalid_argument);
 
-  // The run index is owned by this object, which takes no caller-provided resource.
-  cudf::memory_resources const mr{cudf::get_current_device_resource_ref()};
   auto const& right_view = preprocessed_right._null_processed_table_view;
   auto run_index         = [&] {
     if (preprocessed_right._null_processed_table_sorted_order.has_value()) {
@@ -1072,7 +1055,7 @@ sort_merge_join::inner_join(table_view const& left,
 
   // Match discovery probes rows in their original order, so skip the unused probe-side sort.
   auto preprocessed_left =
-    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream);
+    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream, mr.as_temporary());
 
   return invoke_merge(
     preprocessed_right._null_processed_table_view,
@@ -1103,7 +1086,7 @@ sort_merge_join::left_join(table_view const& left,
 
   // Match discovery probes rows in their original order, so skip the unused probe-side sort.
   auto preprocessed_left =
-    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream);
+    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream, mr.as_temporary());
 
   return invoke_merge(
     preprocessed_right._null_processed_table_view,
@@ -1180,7 +1163,7 @@ std::unique_ptr<cudf::join_match_context> sort_merge_join::inner_join_match_cont
 
   // Match counts are produced in original probe-row order, so skip the unused probe-side sort.
   auto preprocessed_left =
-    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream);
+    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream, mr);
 
   auto match_counts = invoke_merge(
     preprocessed_right._null_processed_table_view,
@@ -1225,12 +1208,9 @@ sort_merge_join::partitioned_inner_join(cudf::join_partition_context const& cont
   CUDF_EXPECTS(context.left_table_context != nullptr,
                "join_partition_context is missing left_table_context",
                std::invalid_argument);
-  auto const* state = join_match_state::get<sort_merge_join_match_state>(
-    *context.left_table_context, this, join_kind::INNER_JOIN);
-  CUDF_EXPECTS(state != nullptr,
-               "join_match_context was not created by inner_join_match_context()",
-               std::invalid_argument);
-  auto const& preprocessed_left = state->preprocessed_left;
+  auto const& preprocessed_left = join_match_state::get<sort_merge_join_match_state>(
+                                    *context.left_table_context, this, join_kind::INNER_JOIN)
+                                    .preprocessed_left;
 
   auto const left_partition_start_idx = context.left_start_idx;
   auto const left_partition_end_idx   = context.left_end_idx;
@@ -1284,8 +1264,9 @@ sort_merge_join::~sort_merge_join() = default;
 sort_merge_join::sort_merge_join(table_view const& right,
                                  sorted is_right_sorted,
                                  null_equality compare_nulls,
-                                 cuda::stream_ref stream)
-  : _impl{std::make_unique<impl_type>(right, is_right_sorted, compare_nulls, stream)}
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+  : _impl{std::make_unique<impl_type>(right, is_right_sorted, compare_nulls, stream, mr)}
 {
 }
 

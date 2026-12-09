@@ -43,7 +43,7 @@ dependencies:
 - kvikio==27.2.*,>=0.0.0a0
 - libcufile-dev
 - libkvikio==27.2.*,>=0.0.0a0
-- libnvcomp-dev==6.0.0.12
+- libnvcomp-dev==6.1.0.15
 - libnvjitlink-dev
 - librapidsmpf==27.2.*,>=0.0.0a0
 - librdkafka<2.15.0a0
@@ -98,6 +98,7 @@ dependencies:
 - sphinx-copybutton
 - sphinx-remove-toctrees
 - sphinx>=8.1.0
+- sphinxcontrib-mermaid
 - sqlalchemy>=2.0.18
 - streamz
 - sysroot_linux-aarch64==2.28

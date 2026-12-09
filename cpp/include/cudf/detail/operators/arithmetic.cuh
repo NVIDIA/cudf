@@ -46,6 +46,8 @@ __device__ numeric::decimal<R> abs(numeric::decimal<R> a)
 /**
  * @brief Computes sum of two values.
  *
+ * Floating-point results use round-to-nearest-even without multiply-add contraction.
+ *
  * @tparam A Left operand type.
  * @tparam B Right operand type.
  * @param a Left operand.
@@ -54,6 +56,14 @@ __device__ numeric::decimal<R> abs(numeric::decimal<R> a)
 template <typename A, typename B>
 __device__ auto add(A a, B b) -> decltype(a + b)
 {
+#if defined(__CUDA_ARCH__)
+  using result_type = decltype(a + b);
+  if constexpr (cuda::std::is_same_v<result_type, float>) {
+    return __fadd_rn(a, b);
+  } else if constexpr (cuda::std::is_same_v<result_type, double>) {
+    return __dadd_rn(a, b);
+  }
+#endif
   return a + b;
 }
 
@@ -85,8 +95,9 @@ __device__ auto floor_div(A a, B b) -> decltype(cudf::detail::integral_floor_div
   return cudf::detail::integral_floor_div(a, b);
 }
 
-template <cuda::std::floating_point A, cuda::std::floating_point B>
-__device__ auto floor_div(A a, B b) -> decltype(cuda::std::floor(a / b))
+template <typename A, typename B>
+__device__ auto floor_div(A a, B b) -> cuda::std::common_type_t<A, B>
+  requires(cuda::std::floating_point<cuda::std::common_type_t<A, B>>)
 {
   return cuda::std::floor(a / b);
 }
@@ -105,10 +116,12 @@ __device__ auto mod(A a, B b) -> decltype(a % b)
   return a % b;
 }
 
-template <cuda::std::floating_point A, cuda::std::floating_point B>
-__device__ auto mod(A a, B b) -> decltype(cuda::std::fmod(a, b))
+template <typename A, typename B>
+__device__ auto mod(A a, B b) -> cuda::std::common_type_t<A, B>
+  requires(cuda::std::floating_point<cuda::std::common_type_t<A, B>>)
 {
-  return cuda::std::fmod(a, b);
+  using common_t = cuda::std::common_type_t<A, B>;
+  return cuda::std::fmod(static_cast<common_t>(a), static_cast<common_t>(b));
 }
 
 /**
@@ -143,6 +156,8 @@ __device__ auto pymod(A a, B b) -> cuda::std::common_type_t<A, B>
 /**
  * @brief Computes product of two values.
  *
+ * Floating-point results use round-to-nearest-even without multiply-add contraction.
+ *
  * @tparam A Left operand type.
  * @tparam B Right operand type.
  * @param a Left operand.
@@ -151,6 +166,14 @@ __device__ auto pymod(A a, B b) -> cuda::std::common_type_t<A, B>
 template <typename A, typename B>
 __device__ auto mul(A a, B b) -> decltype(a * b)
 {
+#if defined(__CUDA_ARCH__)
+  using result_type = decltype(a * b);
+  if constexpr (cuda::std::is_same_v<result_type, float>) {
+    return __fmul_rn(a, b);
+  } else if constexpr (cuda::std::is_same_v<result_type, double>) {
+    return __dmul_rn(a, b);
+  }
+#endif
   return a * b;
 }
 
@@ -176,6 +199,8 @@ __device__ numeric::decimal<R> neg(numeric::decimal<R> a)
 /**
  * @brief Computes subtraction of two values.
  *
+ * Floating-point results use round-to-nearest-even without multiply-add contraction.
+ *
  * @tparam A Minuend type.
  * @tparam B Subtrahend type.
  * @param a Minuend.
@@ -184,6 +209,14 @@ __device__ numeric::decimal<R> neg(numeric::decimal<R> a)
 template <typename A, typename B>
 __device__ auto sub(A a, B b) -> decltype(a - b)
 {
+#if defined(__CUDA_ARCH__)
+  using result_type = decltype(a - b);
+  if constexpr (cuda::std::is_same_v<result_type, float>) {
+    return __fsub_rn(a, b);
+  } else if constexpr (cuda::std::is_same_v<result_type, double>) {
+    return __dsub_rn(a, b);
+  }
+#endif
   return a - b;
 }
 
@@ -199,6 +232,47 @@ template <typename A, typename B>
 __device__ auto true_div(A a, B b) -> decltype(static_cast<double>(a) / static_cast<double>(b))
 {
   return static_cast<double>(a) / static_cast<double>(b);
+}
+
+/**
+ * @brief Computes positive modulus, adjusting negative remainders by the divisor.
+ *
+ * @tparam A Dividend type.
+ * @tparam B Divisor type.
+ * @param a Dividend.
+ * @param b Divisor.
+ */
+template <typename A, typename B>
+__device__ auto pmod(A a, B b)
+  requires(cuda::std::integral<cuda::std::common_type_t<A, B>>)
+{
+  using common_t = cuda::std::common_type_t<A, B>;
+  auto const lhs = static_cast<common_t>(a);
+  auto const rhs = static_cast<common_t>(b);
+  auto rem       = lhs % rhs;
+  if constexpr (cuda::std::is_signed_v<decltype(rem)>) {
+    if (rem < 0) { rem = (rem + rhs) % rhs; }
+  }
+  return rem;
+}
+
+template <typename A, typename B>
+__device__ auto pmod(A a, B b)
+  requires(cuda::std::floating_point<cuda::std::common_type_t<A, B>>)
+{
+  using common_t = cuda::std::common_type_t<A, B>;
+  auto const lhs = static_cast<common_t>(a);
+  auto const rhs = static_cast<common_t>(b);
+  auto rem       = cuda::std::fmod(lhs, rhs);
+  if (rem < 0) { rem = cuda::std::fmod(rem + rhs, rhs); }
+  return rem;
+}
+
+template <concepts::fixed_point A, cuda::std::same_as<A> B>
+__device__ auto pmod(A a, B b)
+{
+  auto const rem = a % b;
+  return rem.value() < 0 ? (rem + b) % b : rem;
 }
 
 }  // namespace ops

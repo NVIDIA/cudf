@@ -1,0 +1,734 @@
+{
+  "tests": {
+    "AST_TEST": {
+      "srcs": [
+        "ast/transform_tests.cpp",
+        "ast/ast_tree_tests.cpp",
+        "ast/jit_expressions_tests.cpp",
+        "ast/operator_tests.cu"
+      ]
+    },
+    "BINARYOP_TEST": {
+      "srcs": [
+        "binaryop/binop-verify-input-test.cpp",
+        "binaryop/binop-null-test.cpp",
+        "binaryop/binop-compiled-test.cpp",
+        "binaryop/binop-compiled-fixed_point-test.cpp",
+        "binaryop/binop-generic-ptx-test.cpp",
+        "binaryop/operator_parity_test.cpp"
+      ]
+    },
+    "BITMASK_TEST": {
+      "srcs": [
+        "bitmask/valid_if_tests.cu",
+        "bitmask/set_nullmask_tests.cu",
+        "bitmask/bitmask_tests.cpp",
+        "bitmask/is_element_valid_tests.cpp"
+      ]
+    },
+    "CLAMP_TEST": {
+      "srcs": [
+        "replace/clamp_test.cpp"
+      ]
+    },
+    "COLUMN_TEST": {
+      "srcs": [
+        "column/bit_cast_test.cpp",
+        "column/column_device_view_test.cu",
+        "column/column_test.cpp",
+        "column/column_view_device_span_test.cpp",
+        "column/column_view_shallow_test.cpp",
+        "column/compound_test.cu"
+      ]
+    },
+    "COMPACT_PROTOCOL_READER_TEST": {
+      "srcs": [
+        "io/compact_protocol_reader_test.cpp"
+      ]
+    },
+    "COMPRESSION_TEST": {
+      "srcs": [
+        "io/comp/comp_test.cpp"
+      ]
+    },
+    "COPYING_TEST": {
+      "srcs": [
+        "copying/concatenate_tests.cpp",
+        "copying/copy_if_else_nested_tests.cpp",
+        "copying/copy_range_tests.cpp",
+        "copying/copy_tests.cpp",
+        "copying/gather_list_tests.cpp",
+        "copying/gather_str_tests.cpp",
+        "copying/gather_struct_tests.cpp",
+        "copying/gather_tests.cpp",
+        "copying/get_value_tests.cpp",
+        "copying/pack_tests.cpp",
+        "copying/purge_nonempty_nulls_tests.cpp",
+        "copying/sample_tests.cpp",
+        "copying/scatter_tests.cpp",
+        "copying/scatter_list_tests.cpp",
+        "copying/scatter_list_scalar_tests.cpp",
+        "copying/scatter_struct_tests.cpp",
+        "copying/scatter_struct_scalar_tests.cpp",
+        "copying/segmented_gather_list_tests.cpp",
+        "copying/shift_tests.cpp",
+        "copying/slice_tests.cpp",
+        "copying/split_tests.cpp",
+        "copying/utility_tests.cpp",
+        "copying/reverse_tests.cpp"
+      ]
+    },
+    "CSV_TEST": {
+      "srcs": [
+        "io/csv_test.cpp"
+      ]
+    },
+    "CUDFTABLE_TEST": {
+      "srcs": [
+        "io/cudftable_test.cpp"
+      ]
+    },
+    "DATA_CHUNK_SOURCE_TEST": {
+      "srcs": [
+        "io/text/data_chunk_source_test.cpp"
+      ]
+    },
+    "DATETIME_OPS_TEST": {
+      "srcs": [
+        "datetime/datetime_ops_test.cpp"
+      ]
+    },
+    "DEVICE_ATOMICS_TEST": {
+      "srcs": [
+        "device_atomics/device_atomics_test.cu"
+      ]
+    },
+    "DICTIONARY_TEST": {
+      "srcs": [
+        "dictionary/add_keys_test.cpp",
+        "dictionary/decode_test.cpp",
+        "dictionary/encode_test.cpp",
+        "dictionary/factories_test.cpp",
+        "dictionary/fill_test.cpp",
+        "dictionary/gather_test.cpp",
+        "dictionary/remove_keys_test.cpp",
+        "dictionary/scatter_test.cpp",
+        "dictionary/search_test.cpp",
+        "dictionary/set_keys_test.cpp",
+        "dictionary/slice_test.cpp",
+        "dictionary/sort_test.cpp"
+      ]
+    },
+    "DISPATCHER_TEST": {
+      "srcs": [
+        "types/type_dispatcher_test.cu"
+      ]
+    },
+    "ENCODE_TEST": {
+      "srcs": [
+        "encode/encode_tests.cpp"
+      ]
+    },
+    "FACTORIES_TEST": {
+      "srcs": [
+        "scalar/factories_test.cpp",
+        "column/factories_test.cpp"
+      ]
+    },
+    "FILEPATH_SOURCE_TEST": {
+      "srcs": [
+        "io/filepath_source_test.cpp"
+      ]
+    },
+    "FILLING_TEST": {
+      "srcs": [
+        "filling/fill_tests.cpp",
+        "filling/repeat_tests.cpp",
+        "filling/sequence_tests.cpp"
+      ]
+    },
+    "FILTER_TEST": {
+      "srcs": [
+        "filter/filter_test.cpp"
+      ]
+    },
+    "FIXED_POINT_TEST": {
+      "srcs": [
+        "fixed_point/fixed_point_tests.cpp",
+        "fixed_point/fixed_point_tests.cu",
+        "fixed_point/math_ops_tests.cpp"
+      ]
+    },
+    "FST_TEST": {
+      "srcs": [
+        "io/fst/fst_test.cu"
+      ]
+    },
+    "GROUPBY_TEST": {
+      "srcs": [
+        "groupby/argmin_tests.cpp",
+        "groupby/argmax_tests.cpp",
+        "groupby/batched_reductions_tests.cpp",
+        "groupby/bitwise_tests.cpp",
+        "groupby/collect_list_tests.cpp",
+        "groupby/collect_set_tests.cpp",
+        "groupby/correlation_tests.cpp",
+        "groupby/count_scan_tests.cpp",
+        "groupby/count_tests.cpp",
+        "groupby/covariance_tests.cpp",
+        "groupby/groupby_test_util.cpp",
+        "groupby/groups_tests.cpp",
+        "groupby/histogram_tests.cpp",
+        "groupby/host_udf_example_tests.cu",
+        "groupby/host_udf_tests.cpp",
+        "groupby/keys_tests.cpp",
+        "groupby/lists_tests.cpp",
+        "groupby/m2_tests.cpp",
+        "groupby/min_tests.cpp",
+        "groupby/max_scan_tests.cpp",
+        "groupby/max_tests.cpp",
+        "groupby/mean_tests.cpp",
+        "groupby/median_tests.cpp",
+        "groupby/merge_m2_tests.cpp",
+        "groupby/merge_lists_tests.cpp",
+        "groupby/merge_sets_tests.cpp",
+        "groupby/min_scan_tests.cpp",
+        "groupby/minmax_nan_tests.cpp",
+        "groupby/nth_element_tests.cpp",
+        "groupby/nunique_tests.cpp",
+        "groupby/product_scan_tests.cpp",
+        "groupby/product_tests.cpp",
+        "groupby/quantile_tests.cpp",
+        "groupby/rank_scan_tests.cpp",
+        "groupby/replace_nulls_tests.cpp",
+        "groupby/shift_tests.cpp",
+        "groupby/std_tests.cpp",
+        "groupby/streaming_groupby_test.cpp",
+        "groupby/structs_tests.cpp",
+        "groupby/sum_of_squares_tests.cpp",
+        "groupby/sum_scan_tests.cpp",
+        "groupby/sum_tests.cpp",
+        "groupby/sum_overflow_tests.cpp",
+        "groupby/tdigest_tests.cpp",
+        "groupby/topk_tests.cpp",
+        "groupby/var_tests.cpp"
+      ]
+    },
+    "HASHING_TEST": {
+      "srcs": [
+        "hashing/md5_test.cpp",
+        "hashing/murmurhash3_x86_32_test.cpp",
+        "hashing/murmurhash3_x64_128_test.cpp",
+        "hashing/spark_murmurhash3_x86_32_test.cpp",
+        "hashing/sha1_test.cpp",
+        "hashing/sha224_test.cpp",
+        "hashing/sha256_test.cpp",
+        "hashing/sha384_test.cpp",
+        "hashing/sha512_test.cpp",
+        "hashing/xxhash_32_test.cpp",
+        "hashing/xxhash_64_test.cpp"
+      ]
+    },
+    "HYBRID_SCAN_TEST": {
+      "srcs": [
+        "io/experimental/hybrid_scan_common.cpp",
+        "io/experimental/hybrid_scan_composer.cpp",
+        "io/experimental/hybrid_scan_filters_test.cpp",
+        "io/experimental/hybrid_scan_multifile_composer.cpp",
+        "io/experimental/hybrid_scan_multifile_filters_test.cpp",
+        "io/experimental/hybrid_scan_multifile_test.cpp",
+        "io/experimental/hybrid_scan_test.cpp",
+        "io/parquet_common.cpp",
+        "io/parquet_test.cpp"
+      ]
+    },
+    "INTEROP_TEST": {
+      "srcs": [
+        "interop/arrow_data_structures_test.cpp",
+        "interop/nanoarrow_utils.cpp",
+        "interop/to_arrow_device_test.cpp",
+        "interop/to_arrow_host_test.cpp",
+        "interop/from_arrow_device_test.cpp",
+        "interop/from_arrow_host_test.cpp",
+        "interop/from_arrow_stream_test.cpp",
+        "interop/dlpack_test.cpp",
+        "interop/packed_arrow_host_test.cpp"
+      ]
+    },
+    "IS_SORTED_TEST": {
+      "srcs": [
+        "sort/is_sorted_tests.cpp"
+      ]
+    },
+    "ITERATOR_TEST": {
+      "srcs": [
+        "iterator/indexalator_test.cu",
+        "iterator/offsetalator_test.cu",
+        "iterator/optional_iterator_test_chrono.cu",
+        "iterator/optional_iterator_test_numeric.cu",
+        "iterator/pair_iterator_test_chrono.cu",
+        "iterator/pair_iterator_test_numeric.cu",
+        "iterator/scalar_iterator_test.cu",
+        "iterator/sizes_to_offsets_iterator_test.cu",
+        "iterator/value_iterator.cpp",
+        "iterator/value_iterator_test_chrono.cu",
+        "iterator/value_iterator_test_numeric.cu",
+        "iterator/value_iterator_test_strings.cu",
+        "iterator/value_iterator_test_transform.cu"
+      ]
+    },
+    "JIT_PARSER_TEST": {
+      "srcs": [
+        "jit/parse_ptx_function.cpp"
+      ]
+    },
+    "JOIN_TEST": {
+      "srcs": [
+        "join/asof_join_tests.cpp",
+        "join/join_tests.cpp",
+        "join/conditional_join_tests.cu",
+        "join/cross_join_tests.cpp",
+        "join/semi_anti_join_tests.cpp",
+        "join/direct_join_tests.cpp",
+        "join/distinct_join_tests.cpp",
+        "join/key_remapping_tests.cpp",
+        "join/streaming_hash_join_tests.cpp"
+      ]
+    },
+    "JSON_PATH_TEST": {
+      "srcs": [
+        "json/json_tests.cpp"
+      ]
+    },
+    "JSON_QUOTE_NORMALIZATION_TEST": {
+      "srcs": [
+        "io/json/json_quote_normalization_test.cpp"
+      ]
+    },
+    "JSON_TEST": {
+      "srcs": [
+        "io/json/json_chunked_reader.cpp",
+        "io/json/json_test.cpp",
+        "io/json/json_type_cast_test.cpp",
+        "io/json/json_utils.cu"
+      ]
+    },
+    "JSON_TREE_CSR_TEST": {
+      "srcs": [
+        "io/json/json_tree_csr.cu"
+      ]
+    },
+    "JSON_WHITESPACE_NORMALIZATION_TEST": {
+      "srcs": [
+        "io/json/json_whitespace_normalization_test.cpp"
+      ]
+    },
+    "JSON_WRITER_TEST": {
+      "srcs": [
+        "io/json/json_writer.cpp"
+      ]
+    },
+    "LABEL_BINS_TEST": {
+      "srcs": [
+        "labeling/label_bins_tests.cpp"
+      ]
+    },
+    "LARGE_STRINGS_CSV_TEST": {
+      "srcs": [
+        "large_strings/csv_tests.cpp",
+        "large_strings/large_strings_fixture.cpp"
+      ]
+    },
+    "LARGE_STRINGS_TEST": {
+      "srcs": [
+        "large_strings/concatenate_tests.cpp",
+        "large_strings/case_tests.cpp",
+        "large_strings/find_tests.cpp",
+        "large_strings/json_tests.cpp",
+        "large_strings/large_strings_fixture.cpp",
+        "large_strings/bpe_tests.cpp",
+        "large_strings/merge_tests.cpp",
+        "large_strings/parquet_tests.cpp",
+        "large_strings/replace_tests.cpp",
+        "large_strings/reshape_tests.cpp",
+        "large_strings/split_strings_tests.cpp",
+        "io/json/json_utils.cu"
+      ]
+    },
+    "LISTS_TEST": {
+      "srcs": [
+        "lists/combine/concatenate_list_elements_tests.cpp",
+        "lists/combine/concatenate_rows_tests.cpp",
+        "lists/contains_tests.cpp",
+        "lists/count_elements_tests.cpp",
+        "lists/explode_tests.cpp",
+        "lists/extract_tests.cpp",
+        "lists/reverse_tests.cpp",
+        "lists/sequences_tests.cpp",
+        "lists/set_operations/difference_distinct_tests.cpp",
+        "lists/set_operations/have_overlap_tests.cpp",
+        "lists/set_operations/intersect_distinct_tests.cpp",
+        "lists/set_operations/union_distinct_tests.cpp",
+        "lists/sort_lists_tests.cpp",
+        "lists/stream_compaction/apply_mask_tests.cpp",
+        "lists/stream_compaction/distinct_tests.cpp"
+      ]
+    },
+    "LOGICAL_STACK_TEST": {
+      "srcs": [
+        "io/fst/logical_stack_test.cu"
+      ]
+    },
+    "MEMORY_RESOURCES_TEST": {
+      "srcs": [
+        "memory_resources/bitmask_tests.cpp",
+        "memory_resources/column_tests.cpp",
+        "memory_resources/operations_tests.cpp",
+        "memory_resources/strings_tests.cpp"
+      ]
+    },
+    "MERGE_TEST": {
+      "srcs": [
+        "merge/merge_test.cpp",
+        "merge/merge_dictionary_test.cpp",
+        "merge/merge_string_test.cpp"
+      ]
+    },
+    "MIXED_JOIN_TEST": {
+      "srcs": [
+        "join/mixed_join_tests.cu"
+      ]
+    },
+    "MULTIBYTE_SPLIT_TEST": {
+      "srcs": [
+        "io/text/multibyte_split_test.cpp"
+      ]
+    },
+    "NESTED_JSON_TEST": {
+      "srcs": [
+        "io/json/nested_json_test.cpp",
+        "io/json/json_tree.cpp"
+      ]
+    },
+    "NORMALIZE_REPLACE_TEST": {
+      "srcs": [
+        "replace/normalize_replace_tests.cpp"
+      ]
+    },
+    "ORC_TEST": {
+      "srcs": [
+        "io/orc_chunked_reader_test.cu",
+        "io/orc_test.cpp"
+      ]
+    },
+    "PARQUET_DELETION_VECTORS_TEST": {
+      "srcs": [
+        "io/parquet_deletion_vectors_test.cpp",
+        "io/parquet_common.cpp",
+        "io/parquet_test.cpp"
+      ]
+    },
+    "PARQUET_FOOTER_FACADE_TEST": {
+      "srcs": [
+        "io/experimental/parquet_footer_facade_test.cpp"
+      ]
+    },
+    "PARQUET_TEST": {
+      "srcs": [
+        "io/parquet_bloom_filter_test.cu",
+        "io/parquet_chunked_reader_test.cu",
+        "io/parquet_chunked_writer_test.cpp",
+        "io/parquet_common.cpp",
+        "io/parquet_misc_test.cpp",
+        "io/parquet_reader_dict_test.cpp",
+        "io/parquet_reader_test.cpp",
+        "io/parquet_test.cpp",
+        "io/parquet_v2_test.cpp",
+        "io/parquet_writer_test.cpp"
+      ]
+    },
+    "PARTITIONING_TEST": {
+      "srcs": [
+        "partitioning/hash_partition_test.cpp",
+        "partitioning/round_robin_test.cpp",
+        "partitioning/partition_test.cpp"
+      ]
+    },
+    "QUANTILES_TEST": {
+      "srcs": [
+        "quantiles/percentile_approx_test.cpp",
+        "quantiles/quantile_test.cpp",
+        "quantiles/quantiles_test.cpp"
+      ]
+    },
+    "REDUCTIONS_TEST": {
+      "srcs": [
+        "reductions/approx_distinct_count_tests.cpp",
+        "reductions/bitwise_tests.cpp",
+        "reductions/collect_ops_tests.cpp",
+        "reductions/distinct_count_tests.cpp",
+        "reductions/ewm_tests.cpp",
+        "reductions/host_udf_example_tests.cu",
+        "reductions/list_rank_test.cpp",
+        "reductions/minmax_nan_tests.cpp",
+        "reductions/rank_tests.cpp",
+        "reductions/reduction_tests.cpp",
+        "reductions/scan_tests.cpp",
+        "reductions/segmented_reduction_tests.cpp",
+        "reductions/tdigest_tests.cpp",
+        "reductions/unique_count_tests.cpp"
+      ]
+    },
+    "REPLACE_NANS_TEST": {
+      "srcs": [
+        "replace/replace_nans_tests.cpp"
+      ]
+    },
+    "REPLACE_NULLS_TEST": {
+      "srcs": [
+        "replace/replace_nulls_tests.cpp"
+      ]
+    },
+    "REPLACE_TEST": {
+      "srcs": [
+        "replace/replace_tests.cpp"
+      ]
+    },
+    "RESHAPE_TEST": {
+      "srcs": [
+        "reshape/byte_cast_tests.cpp",
+        "reshape/interleave_columns_tests.cpp",
+        "reshape/table_to_array_tests.cpp",
+        "reshape/tile_tests.cpp"
+      ]
+    },
+    "ROARING_BITMAP_TEST": {
+      "srcs": [
+        "utilities/roaring_bitmap_test.cpp"
+      ]
+    },
+    "ROLLING_TEST": {
+      "srcs": [
+        "rolling/collect_ops_test.cpp",
+        "rolling/empty_input_test.cpp",
+        "rolling/grouped_rolling_range_test.cpp",
+        "rolling/grouped_rolling_test.cpp",
+        "rolling/lead_lag_test.cpp",
+        "rolling/nth_element_test.cpp",
+        "rolling/offset_row_window_test.cpp",
+        "rolling/range_comparator_test.cu",
+        "rolling/range_rolling_window_test.cpp",
+        "rolling/range_window_bounds_test.cpp",
+        "rolling/range_window_type_test.cpp",
+        "rolling/rolling_test.cpp"
+      ]
+    },
+    "ROUND_TEST": {
+      "srcs": [
+        "round/round_tests.cpp"
+      ]
+    },
+    "ROW_IR_TEST": {
+      "srcs": [
+        "jit/row_ir.cpp"
+      ]
+    },
+    "ROW_OPERATOR_TEST": {
+      "srcs": [
+        "row_operator/equal_scale_ordering_tests.cu",
+        "row_operator/equal_scale_type_validation_tests.cu",
+        "row_operator/row_operator_tests.cu",
+        "row_operator/nan_tests.cpp",
+        "row_operator/self_comparison_utilities.cu",
+        "row_operator/two_table_comparison_utilities.cu",
+        "row_operator/two_table_equality_utilities.cu"
+      ]
+    },
+    "ROW_SELECTION_TEST": {
+      "srcs": [
+        "io/row_selection_test.cpp"
+      ]
+    },
+    "SCALAR_TEST": {
+      "srcs": [
+        "scalar/scalar_test.cpp",
+        "scalar/scalar_device_view_test.cu"
+      ]
+    },
+    "SEARCH_TEST": {
+      "srcs": [
+        "search/search_dictionary_test.cpp",
+        "search/search_list_test.cpp",
+        "search/search_struct_test.cpp",
+        "search/search_test.cpp"
+      ]
+    },
+    "SORT_TEST": {
+      "srcs": [
+        "sort/rank_test.cpp",
+        "sort/segmented_sort_tests.cpp",
+        "sort/sort_nested_types_tests.cpp",
+        "sort/sort_test.cpp",
+        "sort/stable_sort_tests.cpp",
+        "sort/string_sort_prefix_test.cpp",
+        "sort/top_k_tests.cpp"
+      ]
+    },
+    "SPAN_TEST": {
+      "srcs": [
+        "utilities_tests/span_tests.cu"
+      ]
+    },
+    "STREAM_COMPACTION_TEST": {
+      "srcs": [
+        "stream_compaction/apply_mask_tests.cpp",
+        "stream_compaction/distinct_tests.cpp",
+        "stream_compaction/drop_nans_tests.cpp",
+        "stream_compaction/drop_nulls_tests.cpp",
+        "stream_compaction/stable_distinct_tests.cpp",
+        "stream_compaction/unique_tests.cpp"
+      ]
+    },
+    "STRINGS_TEST": {
+      "srcs": [
+        "strings/array_tests.cpp",
+        "strings/attrs_tests.cpp",
+        "strings/booleans_tests.cpp",
+        "strings/case_tests.cpp",
+        "strings/chars_types_tests.cpp",
+        "strings/combine/concatenate_tests.cpp",
+        "strings/combine/join_list_elements_tests.cpp",
+        "strings/combine/join_strings_tests.cpp",
+        "strings/concatenate_tests.cpp",
+        "strings/contains_tests.cpp",
+        "strings/datetime_tests.cpp",
+        "strings/durations_tests.cpp",
+        "strings/extract_tests.cpp",
+        "strings/factories_test.cu",
+        "strings/fill_tests.cpp",
+        "strings/findall_tests.cpp",
+        "strings/find_tests.cpp",
+        "strings/find_multiple_tests.cpp",
+        "strings/fixed_point_tests.cpp",
+        "strings/floats_tests.cpp",
+        "strings/format_lists_tests.cpp",
+        "strings/integers_tests.cpp",
+        "strings/ipv4_tests.cpp",
+        "strings/like_tests.cpp",
+        "strings/pad_tests.cpp",
+        "strings/repeat_strings_tests.cpp",
+        "strings/replace_regex_tests.cpp",
+        "strings/replace_tests.cpp",
+        "strings/reverse_tests.cpp",
+        "strings/slice_tests.cpp",
+        "strings/split_tests.cpp",
+        "strings/strip_tests.cpp",
+        "strings/translate_tests.cpp",
+        "strings/urls_tests.cpp"
+      ]
+    },
+    "STRUCTS_TEST": {
+      "srcs": [
+        "structs/structs_column_tests.cpp",
+        "structs/utilities_tests.cpp"
+      ]
+    },
+    "TABLE_TEST": {
+      "srcs": [
+        "table/table_tests.cpp",
+        "table/table_view_tests.cu"
+      ]
+    },
+    "TEXT_TEST": {
+      "srcs": [
+        "text/deduplicate_tests.cpp",
+        "text/bpe_tests.cpp",
+        "text/edit_distance_tests.cpp",
+        "text/jaccard_tests.cpp",
+        "text/minhash_tests.cpp",
+        "text/ngrams_tests.cpp",
+        "text/ngrams_tokenize_tests.cpp",
+        "text/normalize_tests.cpp",
+        "text/replace_tests.cpp",
+        "text/stemmer_tests.cpp",
+        "text/subword_tests.cpp",
+        "text/tokenize_tests.cpp",
+        "text/unicode_normalize_tests.cpp"
+      ]
+    },
+    "TIMESTAMPS_TEST": {
+      "srcs": [
+        "wrappers/timestamps_test.cu"
+      ]
+    },
+    "TIMEZONE_TEST": {
+      "srcs": [
+        "datetime/timezone_test.cpp"
+      ]
+    },
+    "TRAITS_TEST": {
+      "srcs": [
+        "types/traits_test.cpp"
+      ]
+    },
+    "TRANSFORM_LTO_TEST": {
+      "srcs": [
+        "transform/transform_lto_test.cpp"
+      ]
+    },
+    "TRANSFORM_TEST": {
+      "srcs": [
+        "transform/integration/unary_transform_test.cpp",
+        "transform/nans_to_null_test.cpp",
+        "transform/mask_to_bools_test.cpp",
+        "transform/bools_to_mask_test.cpp",
+        "transform/row_bit_count_test.cu",
+        "transform/segmented_row_bit_count_test.cu",
+        "transform/one_hot_encode_tests.cpp"
+      ]
+    },
+    "TRANSPOSE_TEST": {
+      "srcs": [
+        "transpose/transpose_test.cpp"
+      ]
+    },
+    "TYPE_INFERENCE_TEST": {
+      "srcs": [
+        "io/type_inference_test.cpp"
+      ]
+    },
+    "UNARY_TEST": {
+      "srcs": [
+        "unary/math_ops_test.cpp",
+        "unary/unary_ops_test.cpp",
+        "unary/cast_tests.cpp",
+        "unary/operator_parity_test.cpp"
+      ]
+    },
+    "UTILITIES_TEST": {
+      "srcs": [
+        "utilities_tests/batched_memcpy_tests.cu",
+        "utilities_tests/batched_memset_tests.cu",
+        "utilities_tests/buffer_factories_tests.cpp",
+        "utilities_tests/column_debug_tests.cpp",
+        "utilities_tests/column_utilities_tests.cpp",
+        "utilities_tests/column_wrapper_tests.cpp",
+        "utilities_tests/context_tests.cpp",
+        "utilities_tests/default_stream_tests.cpp",
+        "utilities_tests/io_utilities_tests.cpp",
+        "utilities_tests/lists_column_wrapper_tests.cpp",
+        "utilities_tests/memory_resource_tests.cpp",
+        "utilities_tests/parse_size_tests.cpp",
+        "utilities_tests/pinned_memory_tests.cpp",
+        "utilities_tests/stream_pool_tests.cpp",
+        "utilities_tests/type_check_tests.cpp",
+        "utilities_tests/type_list_tests.cpp"
+      ]
+    },
+    "VARIANT_EXTRACT_TEST": {
+      "srcs": [
+        "io/experimental/variant_extract_test.cpp"
+      ]
+    }
+  }
+}

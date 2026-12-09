@@ -1167,10 +1167,11 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
                       ->release();
     } else {
       // Gather map of the surviving rows, computed once for both subsets
-      auto const row_indices = cudf::detail::sequence(read_table->num_rows(),
-                                                      numeric_scalar<size_type>(0, true, _stream),
-                                                      _stream,
-                                                      _mr.get_temporary_mr());
+      auto const row_indices =
+        cudf::detail::sequence(read_table->num_rows(),
+                               numeric_scalar<size_type>(0, true, _stream, _mr.as_temporary()),
+                               _stream,
+                               _mr.get_temporary_mr());
       auto const gather_map =
         cudf::detail::apply_mask(table_view{std::vector<column_view>{row_indices->view()}},
                                  *predicate,

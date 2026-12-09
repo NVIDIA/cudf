@@ -70,7 +70,7 @@ TEST(MultiBufferTestIntegral, BasicTest1)
     });
 
   // Function call
-  cudf::detail::batched_memset<uint64_t>(buffers, uint64_t{0}, stream);
+  cudf::detail::batched_memset<uint64_t>(buffers, uint64_t{0}, stream, mr);
 
   // Set all buffer regions to 0 for expected comparison
   std::for_each(

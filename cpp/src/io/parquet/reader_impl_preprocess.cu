@@ -1264,14 +1264,15 @@ void reader_impl::allocate_columns(read_mode mode,
   auto pinned_nullmask_bufs = cudf::detail::make_pinned_vector(
     cudf::host_span<cudf::device_span<cudf::bitmask_type> const>{nullmask_bufs}, _stream);
   cudf::detail::batched_memset<cudf::bitmask_type>(
-    pinned_nullmask_bufs, std::numeric_limits<cudf::bitmask_type>::max(), _stream);
+    pinned_nullmask_bufs, std::numeric_limits<cudf::bitmask_type>::max(), _stream, mr);
 
   // Need to zero non-nullable string lengths with nullable ancestors
   if (not unwritten_bufs.empty()) {
     cudf::detail::batched_memset<cuda::std::byte>(
       cudf::host_span<cudf::device_span<cuda::std::byte> const>{unwritten_bufs},
       static_cast<cuda::std::byte>(0),
-      _stream);
+      _stream,
+      mr);
   }
 }
 

@@ -736,8 +736,9 @@ void reader_impl::decompress_and_decode_stripes(read_mode mode)
                "Number or rows to decode exceeds the column size limit.",
                std::overflow_error);
 
-  auto const tz_table_dptr = table_device_view::create(_file_itm_data.tz_table->view(), _stream);
-  auto const num_levels    = _selected_columns.num_levels();
+  auto const tz_table_dptr =
+    table_device_view::create(_file_itm_data.tz_table->view(), _stream, _mr.as_temporary());
+  auto const num_levels = _selected_columns.num_levels();
   _out_buffers.resize(num_levels);
 
   // Column descriptors ('chunks').

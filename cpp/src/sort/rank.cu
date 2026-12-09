@@ -273,7 +273,6 @@ std::unique_ptr<column> rank(column_view const& input,
                              cudf::memory_resources mr)
 {
   auto const output_mr                = mr.get_output_mr();
-  auto const temp_mr                  = mr.get_temporary_mr();
   data_type const output_type         = (percentage or method == rank_method::AVERAGE)
                                           ? data_type(type_id::FLOAT64)
                                           : data_type(type_to_id<size_type>());
@@ -303,11 +302,11 @@ std::unique_ptr<column> rank(column_view const& input,
   // dense: All equal values have same rank and rank always increases by 1 between groups
   // acts as key for min, max, average to denote equal value groups
   cuda::device_buffer<size_type> const dense_rank_sorted =
-    [&method, &input, &sorted_order_view, &stream, temp_mr, mr] {
+    [&method, &input, &sorted_order_view, &stream, &mr] {
       if (method != rank_method::FIRST)
         return sorted_dense_rank(input, sorted_order_view, stream, mr.as_temporary());
       else
-        return cuda::device_buffer<size_type>(stream, temp_mr, 0, cuda::no_init);
+        return cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), 0, cuda::no_init);
     }();
 
   if (output_type.id() == type_id::FLOAT64) {

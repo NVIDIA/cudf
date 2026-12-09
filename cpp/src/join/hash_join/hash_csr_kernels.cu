@@ -131,8 +131,8 @@ std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_o
                                               padded_counts{match_counts.data(), num_rows});
   cuda::device_buffer<cuda::std::int64_t> offsets(
     stream, mr.get_output_mr(), match_counts.size() + 1, cuda::no_init);
-  auto const output_size =
-    cudf::detail::sizes_to_offsets(sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, mr);
+  auto const output_size = cudf::detail::sizes_to_offsets(
+    sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, mr.as_temporary());
   return {std::move(offsets), static_cast<std::size_t>(output_size)};
 }
 

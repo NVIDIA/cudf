@@ -97,7 +97,6 @@ std::unique_ptr<column> segmented_top_k_order(column_view const& col,
                std::invalid_argument);
 
   auto const nulls   = topk_order == order::ASCENDING ? null_order::AFTER : null_order::BEFORE;
-  auto const temp_mr = mr.get_temporary_mr();
   auto const indices = cudf::detail::segmented_sorted_order(
     cudf::table_view({col}), segment_offsets, {topk_order}, {nulls}, stream, mr.as_temporary());
   auto const d_indices = indices->mutable_view().begin<size_type>();
@@ -105,7 +104,7 @@ std::unique_ptr<column> segmented_top_k_order(column_view const& col,
   // Zero-initialized because resolve_segment_indices writes a segment's size only from its
   // first element; an empty segment has none, so its slot must remain 0, not uninitialized.
   auto segment_sizes = cudf::detail::make_zeroed_device_buffer_async<size_type>(
-    segment_offsets.size() - 1, stream, temp_mr);
+    segment_offsets.size() - 1, stream, mr.as_temporary());
   auto span_indices = device_span<size_type>{d_indices, static_cast<std::size_t>(indices->size())};
   auto const grid   = cudf::detail::grid_1d(indices->size(), 256);
   resolve_segment_indices<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(

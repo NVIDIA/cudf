@@ -625,11 +625,11 @@ class reader_impl {
   // Parquet-dict → DICTIONARY32 transcode.
   std::vector<bool> _dict_transcode_eligible;
 
-  // LIBCUDF_PARQUET_NZ_MAP selector is fixed for the reader lifetime so
-  // every pass and output chunk agrees on which nz map consumer kinds may
-  // be selected. Read here rather than in a constructor body because
-  // `hybrid_scan_reader_impl` reaches this class through the default constructor.
-  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", false)};
+  // The nz map is on by default; LIBCUDF_PARQUET_NZ_MAP=0 turns it off and sends every page to the
+  // level-decoding kernels. The setting is fixed for the reader lifetime so every pass and output
+  // chunk agrees on which nz map kinds may be selected. Read here rather than in a constructor body
+  // because `hybrid_scan_reader_impl` reaches this class through the default constructor.
+  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", true)};
 };
 
 }  // namespace cudf::io::parquet::detail

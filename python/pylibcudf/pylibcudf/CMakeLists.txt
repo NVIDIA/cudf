@@ -15,7 +15,6 @@ set(cython_sources
     concatenate.pyx
     copying.pyx
     datetime.pyx
-    decimal_division.pyx
     expressions.pyx
     filling.pyx
     gpumemoryview.pyx
@@ -71,3 +70,4 @@ add_subdirectory(strings)
 add_subdirectory(io)
 add_subdirectory(nvtext)
 add_subdirectory(experimental)
+add_subdirectory(fixed_point)

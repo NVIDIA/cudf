@@ -4,9 +4,9 @@ from pylibcudf.libcudf.fixed_point.math_ops cimport decimal_intermediate
 from pylibcudf.libcudf.round cimport rounding_method
 from pylibcudf.libcudf.types cimport error_policy
 
-from .column cimport Column
-from .scalar cimport Scalar
-from .types cimport DataType
+from pylibcudf.column cimport Column
+from pylibcudf.scalar cimport Scalar
+from pylibcudf.types cimport DataType
 
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 

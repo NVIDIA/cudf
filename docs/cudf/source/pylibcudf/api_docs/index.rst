@@ -16,7 +16,6 @@ This page provides API documentation for pylibcudf.
     contiguous_split
     copying
     datetime
-    decimal_division
     expressions
     filling
     gpumemoryview
@@ -54,6 +53,7 @@ This page provides API documentation for pylibcudf.
     :caption: Subpackages
 
     experimental/index.rst
+    fixed_point/index.rst
     io/index.rst
     strings/index.rst
     nvtext/index.rst

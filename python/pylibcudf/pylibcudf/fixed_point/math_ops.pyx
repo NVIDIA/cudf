@@ -19,11 +19,11 @@ from pylibcudf.libcudf.types cimport error_policy
 from rmm.pylibrmm.stream cimport Stream
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
-from .column cimport Column
-from .scalar cimport Scalar
-from .traits cimport is_fixed_point
-from .types cimport DataType
-from .utils cimport _get_stream, _get_memory_resource
+from pylibcudf.column cimport Column
+from pylibcudf.scalar cimport Scalar
+from pylibcudf.traits cimport is_fixed_point
+from pylibcudf.types cimport DataType
+from pylibcudf.utils cimport _get_stream, _get_memory_resource
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:

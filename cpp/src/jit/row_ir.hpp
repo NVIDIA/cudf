@@ -5,11 +5,10 @@
 
 #pragma once
 
-#include "jit/error.hpp"
-
 #include <cudf/ast/detail/operators.hpp>
 #include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/row_ir.hpp>
 #include <cudf/detail/row_ir/opcode.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/scalar/scalar_factories.hpp>
@@ -48,13 +47,6 @@ namespace detail {
 namespace row_ir {
 
 /**
- * @brief The target for which the IR is generated.
- */
-enum class target {
-  CUDA = 0  /// < CUDA C++
-};
-
-/**
  * @brief The information about the variable used in the IR.
  */
 struct var_info {
@@ -89,28 +81,6 @@ struct column_input {
 
 using input = std::variant<scalar_input, column_input>;
 
-/**
- * @brief The arguments needed to invoke a `cudf::transform`
- */
-struct [[nodiscard]] transform_args {
-  // Keeps materialized scalar inputs alive; borrowed scalar_column_views retain external owners.
-  std::vector<std::unique_ptr<column>> scalar_columns      = {};
-  std::vector<std::optional<int32_t>> input_table_sources  = {};
-  std::vector<std::optional<int32_t>> input_column_indices = {};
-  std::string udf                                          = {};
-  udf_source_type source_type                              = cudf::udf_source_type::CUDA;
-  null_aware is_null_aware                                 = null_aware::NO;
-  std::optional<void*> user_data                           = std::nullopt;
-  std::vector<transform_input> inputs                      = {};
-  std::vector<transform_output> outputs                    = {};
-  std::vector<std::unique_ptr<column>> string_offsets      = {};
-  std::optional<size_type> row_size                        = std::nullopt;
-  std::string udf_expression = {};  ///< The generated function, which the kernel calls by name
-  // Borrowed modules: descriptors and their bytes must stay valid until the kernel is retrieved.
-  cudf::lto_fragments lto_fragments = {};
-  std::vector<error_operator> error_operator_map{};
-};
-
 struct node;
 
 /**
@@ -134,6 +104,16 @@ struct [[nodiscard]] instance_context {
 
  public:
   friend struct ast_converter;
+  friend transform_args lower_transform(
+    target target,
+    std::span<std::reference_wrapper<ast::expression const> const> expressions,
+    cudf::lto_fragments fragments,
+    table_view const& left_table,
+    table_view const& right_table,
+    std::string_view function_name,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr);
+
   friend struct node;
 
   instance_context(cuda::stream_ref stream, cudf::memory_resources mr)
@@ -520,6 +500,16 @@ struct [[nodiscard]] node {
  */
 struct [[nodiscard]] ast_converter {
  private:
+  friend transform_args lower_transform(
+    target target,
+    std::span<std::reference_wrapper<ast::expression const> const> expressions,
+    cudf::lto_fragments fragments,
+    table_view const& left_table,
+    table_view const& right_table,
+    std::string_view function_name,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr);
+
   std::vector<std::unique_ptr<row_ir::node>> output_irs_;  ///< The output IR nodes
   cuda::stream_ref stream_;  ///< CUDA stream used for device memory operations and kernel launches.
   cudf::memory_resources
@@ -588,50 +578,6 @@ struct [[nodiscard]] ast_converter {
     target target,
     std::span<std::reference_wrapper<ast::expression const> const> expressions,
     std::string_view function_name);
-
-  /**
-   * @brief Converts AST expressions to arguments for a multi-output `cudf::transform`.
-   * @param target The target for which the IR is generated
-   * @param expressions AST expressions, one for each output column
-   * @param fragments Device modules to link into the generated kernel
-   * @param left_table The left input table for the expression
-   * @param right_table The right input table for the expression
-   * @param function_name The name of the generated function, which kernels call it by (see
-   * `generate_code`)
-   * @param stream CUDA stream used for device memory operations and kernel launches.
-   * @param mr Device memory resource used to allocate the returned table's device memory
-   * @return The result of the conversion, containing the transform arguments and scalar columns
-   */
-  static transform_args compute_table(
-    target target,
-    std::span<std::reference_wrapper<ast::expression const> const> expressions,
-    cudf::lto_fragments fragments,
-    table_view const& left_table,
-    table_view const& right_table,
-    std::string_view function_name,
-    cuda::stream_ref stream,
-    cudf::memory_resources mr);
-
-  /**
-   * @brief Convert an AST `filter` expression to a `cudf::filter`
-   * @param target The target for which the IR is generated
-   * @param expr The AST expression to convert
-   * @param left_table The left input table for the expression
-   * @param right_table The right input table for the expression
-   * @param function_name The name of the generated function, which kernels call it by (see
-   * `generate_code`)
-   * @param stream CUDA stream used for device memory operations and kernel launches.
-   * @param mr Device memory resource used to allocate the returned table's device memory
-   * @return The result of the conversion, containing the filter arguments and scalar columns
-   */
-  static transform_args filter(target target,
-                               ast::expression const& expr,
-                               cudf::lto_fragments fragments,
-                               table_view const& left_table,
-                               table_view const& right_table,
-                               std::string_view function_name,
-                               cuda::stream_ref stream,
-                               cudf::memory_resources mr);
 };
 
 }  // namespace row_ir

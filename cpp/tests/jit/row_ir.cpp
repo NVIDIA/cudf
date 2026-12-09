@@ -12,9 +12,12 @@
 
 #include <cudf/ast/jit/udf.hpp>
 #include <cudf/column/column_factories.hpp>
+#include <cudf/detail/row_ir.hpp>
 #include <cudf/transform.hpp>
+#include <cudf/udf.hpp>
 #include <cudf/utilities/evaluation_error.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 
 #include <algorithm>
@@ -25,6 +28,7 @@
 #include <functional>
 #include <limits>
 #include <optional>
+#include <vector>
 
 namespace row_ir = cudf::detail::row_ir;
 
@@ -74,6 +78,57 @@ TEST(EvaluationStatusTest, PackingAndPriority)
   EXPECT_FALSE(error.op_name().has_value());
   EXPECT_FALSE(error.op().has_value());
   EXPECT_FALSE(error.expression_id().has_value());
+}
+
+TEST(RowIRCompilationTest, NullableUdfTypesAndErrors)
+{
+  std::vector<cudf::type_id> types(cudf::test::all_type_ids.begin(),
+                                   cudf::test::all_type_ids.end());
+  types.push_back(cudf::type_id::STRING);
+  // Lowering needs only metadata; the mask marks these empty views as nullable.
+  cuda::device_buffer<cudf::bitmask_type> mask{
+    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), 1, cuda::no_init};
+  std::vector<cudf::column_view> columns;
+  std::vector<std::reference_wrapper<cudf::ast::expression const>> expressions;
+  cudf::ast::tree tree;
+  for (auto const type : types) {
+    columns.emplace_back(cudf::data_type{type}, 0, nullptr, mask.data(), 0);
+    expressions.emplace_back(
+      tree.push(cudf::ast::column_reference{static_cast<cudf::size_type>(expressions.size())}));
+  }
+  auto const integer_index =
+    std::distance(types.begin(), std::find(types.begin(), types.end(), cudf::type_id::INT32));
+  auto const& integer = expressions[integer_index].get();
+  for (auto op : {cudf::ast::jit::op::ADD_OVERFLOW, cudf::ast::jit::op::DIV_OVERFLOW}) {
+    for (auto policy : {cudf::error_policy::PROPAGATE, cudf::error_policy::NULLIFY}) {
+      expressions.emplace_back(cudf::ast::jit::operation(tree, op, {integer, integer}, policy));
+    }
+  }
+  cudf::table_view table{columns};
+  auto const args = row_ir::lower_transform(row_ir::target::CUDA,
+                                            expressions,
+                                            {},
+                                            table,
+                                            {},
+                                            "nullable_udf",
+                                            cudf::get_default_stream(),
+                                            cudf::get_current_device_resource_ref());
+  EXPECT_EQ(args.is_null_aware, cudf::null_aware::YES);
+  EXPECT_EQ(args.inputs.size(), types.size());
+  ASSERT_EQ(args.outputs.size(), types.size() + 4);
+  for (std::size_t i = 0; i < types.size(); ++i) {
+    EXPECT_EQ(args.outputs[i].type.id(), types[i]);
+  }
+  EXPECT_EQ(args.error_operator_map.size(), 2);
+  for (auto const& output : args.outputs) {
+    EXPECT_EQ(output.nullability, cudf::output_nullability::PRESERVE);
+  }
+  auto const source   = std::string{R"CUDA(#include <cudf/detail/row_ir/includes.hpp>
+#pragma nv_hdrstop
+)CUDA"} + args.udf;
+  auto const fragment = cudf::compile_cuda_to_lto_ir(source.c_str(), {}, {}, {});
+  EXPECT_EQ(fragment.view().type, cudf::lto_binary_type::LTO_IR);
+  EXPECT_FALSE(fragment.view().data.empty());
 }
 
 struct RowIRCudaCodeGenTest : public ::testing::Test {
@@ -397,16 +452,17 @@ TEST_F(RowIRCudaCodeGenTest, AstConversionBasic)
     cudf::test::fixed_width_column_wrapper<int32_t>(expected_iter, expected_iter + column->size());
 
   std::array<std::reference_wrapper<cudf::ast::expression const>, 1> output_expressions{add_op};
-  auto transform_args =
-    row_ir::ast_converter::compute_table(row_ir::target::CUDA,
-                                         output_expressions,
-                                         {},
-                                         cudf::table_view{{*column}},
-                                         cudf::table_view{},
-                                         "expression",
-                                         cudf::get_default_stream(),
-                                         cudf::get_current_device_resource_ref());
+  auto transform_args = row_ir::lower_transform(row_ir::target::CUDA,
+                                                output_expressions,
+                                                {},
+                                                cudf::table_view{{*column}},
+                                                cudf::table_view{},
+                                                "expression",
+                                                cudf::get_default_stream(),
+                                                cudf::get_current_device_resource_ref());
 
+  EXPECT_EQ(transform_args.udf_expression, "expression");
+  EXPECT_EQ(transform_args.row_size, column->size());
   ASSERT_EQ(transform_args.scalar_columns.size(), 1);
   ASSERT_EQ(transform_args.scalar_columns[0]->view().size(), 1);
   EXPECT_EQ(transform_args.source_type, cudf::udf_source_type::CUDA);
@@ -542,14 +598,14 @@ TEST_F(RowIRCudaCodeGenTest, ExpressionIdsPreserveCSE)
       return jit::operation(tree, DIV_OVERFLOW, {ref, ref}, PROPAGATE, std::nullopt, id);
     };
     std::reference_wrapper<expression const> expressions[]{divide(first_id), divide(second_id)};
-    return row_ir::ast_converter::compute_table(row_ir::target::CUDA,
-                                                expressions,
-                                                {},
-                                                table,
-                                                {},
-                                                "compute_operation",
-                                                cudf::get_default_stream(),
-                                                cudf::get_current_device_resource_ref());
+    return row_ir::lower_transform(row_ir::target::CUDA,
+                                   expressions,
+                                   {},
+                                   table,
+                                   {},
+                                   "compute_operation",
+                                   cudf::get_default_stream(),
+                                   cudf::get_current_device_resource_ref());
   };
   auto original  = generate(17, 23);
   auto relabeled = generate(41, 53);

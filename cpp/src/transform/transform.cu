@@ -902,14 +902,14 @@ std::unique_ptr<table> compute_table_jit(
   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto args = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
-                                                           expressions,
-                                                           fragments,
-                                                           table,
-                                                           {},
-                                                           "compute_operation",
-                                                           stream,
-                                                           mr);
+  auto args = detail::row_ir::lower_transform(detail::row_ir::target::CUDA,
+                                              expressions,
+                                              fragments,
+                                              table,
+                                              {},
+                                              "compute_operation",
+                                              stream,
+                                              mr);
   perform_checks(args.source_type,
                  args.is_null_aware,
                  args.row_size,
@@ -1118,15 +1118,15 @@ transform_program::transform_program(
   cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto args = detail::row_ir::ast_converter::compute_table(detail::row_ir::target::CUDA,
-                                                           expressions,
-                                                           fragments,
-                                                           table,
-                                                           {},
-                                                           "compute_operation",
-                                                           stream,
-                                                           mr);
-  impl_     = std::make_unique<impl>(args.udf,
+  auto args                      = detail::row_ir::lower_transform(detail::row_ir::target::CUDA,
+                                              expressions,
+                                              fragments,
+                                              table,
+                                                                   {},
+                                              "compute_operation",
+                                              stream,
+                                              mr);
+  impl_                          = std::make_unique<impl>(args.udf,
                                  args.source_type,
                                  args.is_null_aware,
                                  args.user_data,

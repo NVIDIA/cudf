@@ -5,6 +5,7 @@
 
 #include "error.hpp"
 
+#include <cudf/detail/row_ir.hpp>
 #include <cudf/utilities/evaluation_error.hpp>
 
 #include <format>

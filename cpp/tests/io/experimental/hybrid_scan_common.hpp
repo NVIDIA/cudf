@@ -19,8 +19,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -65,7 +64,7 @@ struct multifile_inputs {
  * @brief Device buffers and spans from multiple input sources
  */
 struct multisource_device_data {
-  std::vector<rmm::device_buffer> buffers;
+  std::vector<cuda::device_buffer<uint8_t>> buffers;
   std::vector<std::vector<cudf::device_span<uint8_t const>>> per_source_spans;
   std::vector<cudf::device_span<uint8_t const>> flat_spans;
 };

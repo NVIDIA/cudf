@@ -28,7 +28,7 @@ std::unique_ptr<cudf::io::datasource::buffer> fetch_page_index_bytes(
   return cudf::io::parquet::fetch_page_index_to_host(datasource, page_index_bytes);
 }
 
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<cudf::device_span<uint8_t const>>,
            std::future<void>>
 fetch_byte_ranges_async(cudf::io::datasource& datasource,

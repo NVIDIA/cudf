@@ -1500,6 +1500,10 @@ def _fast_slow_function_call(
     fast = False
     block_transfer_to_fast = False
     try:
+        if func is call_operator and type(args[0]._fsproxy_fast) is _Unusable:
+            # Argument conversion can transfer data even when no GPU
+            # implementation exists. Keep the usual fallback diagnostics.
+            args[0]._fsproxy_fast()
         with nvtx.annotate(
             "EXECUTE_FAST",
             color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_FAST"],

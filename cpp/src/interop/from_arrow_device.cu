@@ -396,6 +396,21 @@ dispatch_tuple_t get_column(ArrowSchemaView* schema,
     "Number of rows exceeds cuDF's maximum supported row count (cudf::size_type).",
     std::overflow_error);
 
+  // Arrow permits an unknown null count, while cuDF consumers require a concrete count.
+  ArrowArray normalized = *input;
+  if (type.id() != type_id::EMPTY && input->null_count == -1) {
+    CUDF_EXPECTS(
+      input->offset >= 0 && input->offset <= std::numeric_limits<size_type>::max() - input->length,
+      "Arrow bitmap range exceeds cuDF's supported row bounds",
+      std::overflow_error);
+    normalized.null_count = cudf::detail::null_count(
+      static_cast<bitmask_type const*>(input->buffers[validity_buffer_idx]),
+      static_cast<size_type>(input->offset),
+      static_cast<size_type>(input->offset + input->length),
+      stream);
+    input = &normalized;
+  }
+
   return type.id() != type_id::EMPTY
            ? std::move(type_dispatcher(
                type, dispatch_from_arrow_device{}, schema, input, type, skip_mask, stream, mr))

@@ -2076,6 +2076,21 @@ CUDF_HOST_DEVICE dst_buf_info make_dst_buf_info(src_buf_info const& src_info,
 }
 
 /**
+ * @brief Returns the number of batches of `batch_size` bytes the copy of destination buffer `buf`
+ * is split into, and the batch size.
+ *
+ * A buffer without bytes, such as the parent of a strings or struct column, still takes one empty
+ * batch.
+ */
+CUDF_HOST_DEVICE cuda::std::pair<std::size_t, std::size_t> batches_of(dst_buf_info const& buf,
+                                                                      std::size_t batch_size)
+{
+  std::size_t const bytes = buf.num_elements * static_cast<std::size_t>(buf.element_size);
+  if (bytes == 0) { return {1, 0}; }
+  return {cudf::detail::div_rounding_up_safe(bytes, batch_size), batch_size};
+}
+
+/**
  * @brief Describes batch `batch_index` of the copy of destination buffer `in`, when the copy is
  * split into batches of `batch_size` bytes.
  *
@@ -2843,30 +2858,14 @@ std::unique_ptr<chunk_iteration_state> compute_batches(int num_bufs,
   // occupancy.
   cuda::device_buffer<cuda::std::pair<std::size_t, std::size_t>> batches(
     stream, temp_mr, num_bufs, cuda::no_init);
-  thrust::transform(
-    rmm::exec_policy_nosync(stream, temp_mr),
-    d_dst_buf_info,
-    d_dst_buf_info + num_bufs,
-    batches.begin(),
-    cuda::proclaim_return_type<cuda::std::pair<std::size_t, std::size_t>>(
-      [desired_batch_size = desired_batch_size] __device__(
-        dst_buf_info const& buf) -> cuda::std::pair<std::size_t, std::size_t> {
-        // Total bytes for this incoming partition
-        std::size_t const bytes = buf.num_elements * static_cast<std::size_t>(buf.element_size);
-
-        // This clause handles nested data types (e.g. list or string) that store no data in the row
-        // columns, only in their children.
-        if (bytes == 0) { return {1, 0}; }
-
-        // The number of batches we want to subdivide this buffer into
-        std::size_t const num_batches = cuda::std::max(
-          std::size_t{1}, cuda::round_up(bytes, desired_batch_size) / desired_batch_size);
-
-        // NOTE: leaving batch size as a separate parameter for future tuning
-        // possibilities, even though in the current implementation it will be a
-        // constant.
-        return {num_batches, desired_batch_size};
-      }));
+  thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+                    d_dst_buf_info,
+                    d_dst_buf_info + num_bufs,
+                    batches.begin(),
+                    cuda::proclaim_return_type<cuda::std::pair<std::size_t, std::size_t>>(
+                      [batch_size = desired_batch_size] __device__(dst_buf_info const& buf) {
+                        return batches_of(buf, batch_size);
+                      }));
 
   return chunk_iteration_state::create(batches,
                                        num_bufs,
@@ -3480,20 +3479,6 @@ std::vector<fused_for_packed_columns> make_unencoded_results(
 }
 
 /**
- * @brief Returns the number of tiles of a destination buffer and the logical bytes each covers.
- *
- * A buffer without bytes (such as a strings or struct parent) still takes one empty tile, so that
- * it receives one segment.
- */
-CUDF_HOST_DEVICE cuda::std::pair<std::size_t, std::size_t> tiles_of(dst_buf_info const& buf,
-                                                                    std::size_t tile_bytes)
-{
-  auto const bytes = buf.num_elements * static_cast<std::size_t>(buf.element_size);
-  if (bytes == 0) { return {1, 0}; }
-  return {cudf::detail::div_rounding_up_safe(bytes, tile_bytes), tile_bytes};
-}
-
-/**
  * @brief Returns the destination buffers of `input` split at `splits`, in partition and source
  * buffer order, and the size of each partition's packed allocation.
  *
@@ -3555,7 +3540,7 @@ void cut_tiles(dst_buf_info const* buffers,
       auto const buffer_index = out_to_in_index(tile);
       auto const& buffer      = buffers[buffer_index];
       tiles[tile]             = make_batch_dst_buf_info(
-        buffer, tile - batch_offsets[buffer_index], tiles_of(buffer, tile_bytes).second);
+        buffer, tile - batch_offsets[buffer_index], batches_of(buffer, tile_bytes).second);
     });
 }
 
@@ -3785,7 +3770,7 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
   std::vector<size_type> batch_offsets{0};
   std::size_t num_tiles = 0;
   for (auto const& buffer : buffers) {
-    num_tiles += fused_for::tiles_of(buffer, options.tile_bytes).first;
+    num_tiles += batches_of(buffer, options.tile_bytes).first;
     CUDF_EXPECTS(num_tiles <= static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
                  "fused FOR tile count overflow");
     batch_offsets.push_back(static_cast<size_type>(num_tiles));

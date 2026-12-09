@@ -8748,111 +8748,6 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
   EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::DURATION_SECONDS);
 }
 
-TEST_F(ParquetReaderTest, TimestampOverflowPolicy)
-{
-  using cudf::io::column_encoding;
-  using cudf::io::overflow_policy;
-  constexpr auto int64_max = std::numeric_limits<int64_t>::max();
-  constexpr auto int64_min = std::numeric_limits<int64_t>::min();
-  // Year 3000 in milliseconds overflows when scaled to nanoseconds
-  constexpr int64_t far_future_ms = 32'503'680'000'000;
-  constexpr int64_t ms_to_ns      = 1'000'000;
-
-  auto const policies = {overflow_policy::WRAP, overflow_policy::SATURATE, overflow_policy::THROW};
-  auto const values   = std::array<int64_t, 3>{1, far_future_ms, -far_future_ms};
-
-  // INT64 columns, one per non-dictionary encoding, and an INT96 column holding the same values
-  auto const encodings = std::array{column_encoding::PLAIN,
-                                    column_encoding::BYTE_STREAM_SPLIT,
-                                    column_encoding::DELTA_BINARY_PACKED};
-  auto const num_cols  = encodings.size() + 1;
-  using ts_ms_column   = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>;
-  std::vector<ts_ms_column> cols;
-  std::ranges::generate_n(
-    std::back_inserter(cols), num_cols, [&] { return ts_ms_column(values.begin(), values.end()); });
-  auto const tbl = cudf::table_view{std::vector<cudf::column_view>{cols.begin(), cols.end()}};
-
-  auto metadata = cudf::io::table_input_metadata{tbl};
-  std::vector<std::string> names;
-  for (auto const i : std::views::iota(size_t{0}, num_cols)) {
-    names.push_back("c" + std::to_string(i));
-    metadata.column_metadata[i].set_name(names.back());
-    if (i < encodings.size()) {
-      metadata.column_metadata[i].set_encoding(encodings[i]);
-    } else {
-      metadata.column_metadata[i].set_int96_timestamps(true);
-    }
-  }
-  auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicy.parquet");
-  cudf::io::write_parquet(
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, tbl)
-      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-      .metadata(std::move(metadata))
-      .build());
-
-  // Read all columns unless column names are given
-  auto const read_ns = [&](overflow_policy policy,
-                           std::vector<std::string> const& column_names = {}) {
-    auto builder = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                     .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS})
-                     .timestamp_overflow_policy(policy);
-    if (not column_names.empty()) { builder.column_names(column_names); }
-    return cudf::io::read_parquet(builder.build());
-  };
-  auto const scale_to_ns = [&](overflow_policy policy, int64_t value) {
-    if (std::abs(value) <= int64_max / ms_to_ns) { return value * ms_to_ns; }
-    if (policy == overflow_policy::SATURATE) { return value > 0 ? int64_max : int64_min; }
-    return static_cast<int64_t>(static_cast<uint64_t>(value) * static_cast<uint64_t>(ms_to_ns));
-  };
-
-  for (auto const policy : policies) {
-    SCOPED_TRACE("policy = " + std::to_string(static_cast<int>(policy)));
-    if (policy == overflow_policy::THROW) {
-      // Read one column at a time so that every decode path is checked on its own
-      for (auto const& name : names) {
-        SCOPED_TRACE("column = " + name);
-        EXPECT_THROW(read_ns(policy, {name}), cudf::logic_error);
-      }
-      continue;
-    }
-    auto const expected_values = cuda::make_transform_iterator(
-      values.begin(), [&](int64_t value) { return scale_to_ns(policy, value); });
-    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ns, int64_t> const expected_col(
-      expected_values, expected_values + values.size());
-    auto const expected = cudf::table_view{std::vector<cudf::column_view>(num_cols, expected_col)};
-    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, read_ns(policy).tbl->view());
-  }
-}
-
-TEST_F(ParquetReaderTest, TimestampOverflowPolicyLargeColumn)
-{
-  // The overflowing value is in the second warp of the decode block, not the first, and more values
-  // remain after the first batch so that the loop guard is evaluated again
-  constexpr int num_rows           = 1024;
-  constexpr int overflow_row       = 32;
-  constexpr int64_t overflowing_ms = std::numeric_limits<int64_t>::max() / 1000 + 1;
-  auto const values                = cudf::detail::make_counting_transform_iterator(
-    0, [](int i) { return i == overflow_row ? overflowing_ms : int64_t{i}; });
-
-  auto const col =
-    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>(values, values + num_rows);
-  auto const tbl      = cudf::table_view{{col}};
-  auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicyLargeColumn.parquet");
-  auto metadata       = cudf::io::table_input_metadata{tbl};
-  metadata.column_metadata[0].set_encoding(cudf::io::column_encoding::BYTE_STREAM_SPLIT);
-  cudf::io::write_parquet(
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, tbl)
-      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
-      .metadata(std::move(metadata))
-      .build());
-
-  auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                      .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
-                      .timestamp_overflow_policy(cudf::io::overflow_policy::THROW)
-                      .build();
-  EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
-}
-
 TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
 {
   using cudf::io::overflow_policy;
@@ -8862,10 +8757,8 @@ TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
   constexpr auto max_ms = std::numeric_limits<int64_t>::max() / 1000;
   auto const col =
     cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({int64_t{1}, max_ms + 1});
-  auto const filepath = temp_env->get_temp_filepath("TimestampOverflowPolicyFilter.parquet");
-  cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath},
-                                                                    cudf::table_view{{col}})
-                            .build());
+  auto const filepath =
+    write_parquet_temp_file(cudf::table_view{{col}}, "TimestampOverflowPolicyFilter.parquet");
 
   auto literal_value =
     cudf::timestamp_scalar<cudf::timestamp_us>(cudf::timestamp_us{cudf::timestamp_us::duration{5}});

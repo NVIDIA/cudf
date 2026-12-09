@@ -653,12 +653,13 @@ class parquet_reader_options {
   /**
    * @brief Sets the policy for timestamps that overflow the output timestamp type.
    *
-   * Defaults to `overflow_policy::WRAP`. Row group, page and dictionary filtering never
-   * prunes on statistics or values that overflow, regardless of the policy. With
-   * `overflow_policy::THROW`, reading an overflowing value throws.
-   *
    * Applies to INT64 timestamps upscaled to a finer unit and INT96 timestamps converted to the
    * output unit (nanoseconds by default).
+   *
+   * Defaults to `overflow_policy::WRAP`. Statistics, page index and dictionary filtering never
+   * prune on values that overflow, regardless of the policy.
+   *
+   * @note Bloom filters may incorrectly prune row groups with overflowing INT96 values.
    *
    * @param policy Timestamp overflow policy
    */

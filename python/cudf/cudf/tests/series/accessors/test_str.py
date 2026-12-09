@@ -66,6 +66,19 @@ def test_getitem_out_of_bounds():
     assert_eq(result, expected)
 
 
+def test_standalone_object_string_fillna_with_pandas_na():
+    with cudf.option_context("mode.pandas_compatible", False):
+        obj = cudf.Series(["1", None], dtype=object)
+        assert obj.fillna(pd.NA).to_arrow().to_pylist() == ["1", None]
+
+
+def test_standalone_empty_index_split_expand():
+    result = cudf.Index([], dtype="str").str.split("_", expand=True)
+    assert isinstance(result, cudf.MultiIndex)
+    assert len(result) == 0
+    assert result.nlevels == 1
+
+
 @pytest.mark.parametrize(
     "dtype",
     [

@@ -3243,18 +3243,30 @@ class RangeIndex(Index):
             # join. Hence falling back to performing a merge on pd.RangeIndex
             # since the conversion is cheap.
             if isinstance(other, RangeIndex):
-                result = self.to_pandas().join(
-                    other.to_pandas(),
+                left = self.to_pandas()
+                right = left if other is self else other.to_pandas()
+                result = left.join(
+                    right,
                     how=how,
                     level=level,
                     return_indexers=return_indexers,
                     sort=sort,
                 )
                 if return_indexers:
-                    return tuple(
-                        cudf.from_pandas(result[0]), result[1], result[2]
+                    return (
+                        self
+                        if result[0] is left
+                        else other
+                        if result[0] is right
+                        else cudf.from_pandas(result[0]),
+                        result[1],
+                        result[2],
                     )
                 else:
+                    if result is left:
+                        return self
+                    if result is right:
+                        return other
                     return cudf.from_pandas(result)
         return self._as_int_index().join(
             other, how, level, return_indexers, sort

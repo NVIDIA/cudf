@@ -329,6 +329,7 @@ repos:
             cpp/include/cudf_test/cxxopts[.]hpp$
           )
       - id: verify-alpha-spec
+        args: ["--fix", "--mode", "release"]
       - id: verify-codeowners
         args: [--fix, --org=NVIDIA, --project-prefix=cudf]
       - id: verify-hardcoded-version

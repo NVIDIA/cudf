@@ -503,7 +503,8 @@ std::unique_ptr<cudf::column> multibyte_split(cudf::io::text::data_chunk_source 
     char_storage.set_stream(stream);
     row_offset_storage.set_stream(stream);
 
-    auto chars = char_storage.gather<cuda::device_buffer<char>>(stream, mr);
+    auto chars = char_storage.gather<cuda::device_buffer<char>>(
+      stream, strip_delimiters ? mr.as_temporary() : mr);
     auto global_offsets =
       row_offset_storage.gather<cuda::device_buffer<byte_offset>>(stream, mr.as_temporary());
     return std::pair{std::move(global_offsets), std::move(chars)};

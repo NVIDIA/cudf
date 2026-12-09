@@ -263,6 +263,8 @@ __device__ errc empty_init() { return errc::SUCCESS; }
 
 __device__ errc empty_update(int32_t) { return errc::SUCCESS; }
 
+__device__ errc empty_update_no_input() { return errc::SUCCESS; }
+
 __device__ errc empty_merge() { return errc::SUCCESS; }
 
 __device__ errc empty_finalize() { return errc::SUCCESS; }

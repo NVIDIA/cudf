@@ -299,16 +299,23 @@ using reduce_input = std::variant<column_view, scalar_column_view, user_data>;
  * | merge | destination state pointers..., source state values... |
  * | finalize | output pointers..., state values... |
  *
- * Initialize every independent state to its identity. Merge must be associative and preserve
- * that identity; update/merge order is unspecified. An empty filter symbol makes all rows pass and
- * requires an empty filter-input list. A filter error or false selection skips update for that row.
+ * The `init` callback must initialize every state field to its identity, even when returning an
+ * error. Leaving any state field uninitialized results in undefined behavior.
+ *
+ * The `merge` callback must be associative and preserve that identity. The order of `update` and
+ * `merge` calls is unspecified.
+ *
+ * An empty filter symbol makes all rows pass and requires an empty filter-input list. A filter
+ * error or false selection skips update for that row.
+ *
  * Row indices use `cudf::size_type` and are passed only when `indexed_filter` or `indexed_update`
  * is true for the corresponding callback.
  *
  * Callback errors are tracked independently of state and reported after device execution completes.
- * Filter and update errors carry their input row; other callback errors have no specified row.
- * Errors do not otherwise stop subsequent callbacks. Callbacks must leave state safe for
- * later callbacks to consume.
+ * Filter and update errors carry their input row. Other callback errors have no specified row.
+ *
+ * Errors do not stop subsequent callbacks. Callbacks must leave state initialized and safe for
+ * later callbacks to consume, including when returning an error.
  *
  * Inputs follow transform's decoded types, including dictionary keys and @c cudf::string_view.
  * State and outputs support fixed-width types and strings.

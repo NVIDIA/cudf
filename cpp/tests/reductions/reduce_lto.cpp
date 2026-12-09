@@ -94,6 +94,7 @@ TEST_F(ReduceUdf, EmptyStateAndOutputs)
     auto result = cudf::reduce(udf, inputs, {}, {});
     EXPECT_TRUE(result.empty());
   }
+  udf.update   = "empty_update_no_input";
   udf.finalize = "empty_finalize_error";
   try {
     auto result = cudf::reduce(udf, {}, {}, {});

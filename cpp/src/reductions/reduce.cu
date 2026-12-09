@@ -59,7 +59,7 @@ namespace cudf {
 namespace {
 
 constexpr int32_t default_block_size    = 8 * detail::warp_size;
-constexpr int32_t max_block_size        = 1024;
+constexpr int32_t max_block_size        = 1024;  // CUDA's maximum threads per block.
 constexpr int32_t reduction_table_index = 0;
 
 constexpr size_t small_state_bytes       = 64;
@@ -77,6 +77,8 @@ struct reduction_launch_config {
   bool warp_reduce   = true;
 };
 
+// Import the column_view and scalar_column_view overloads so the visitor resolves them directly.
+// Otherwise, either view converts back to reduce_input and recursively re-enters the visitor.
 using jit::as_column_view;
 
 column_view as_column_view(user_data const& value)

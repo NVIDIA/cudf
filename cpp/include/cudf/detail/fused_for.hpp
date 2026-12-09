@@ -115,31 +115,31 @@ struct fused_for_options {
  *
  * @param input Input table
  * @param splits Row indices at which to split `input`
+ * @param options Tile size
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned packed allocations and temporaries
- * @param options Tile size
  * @return One compressed wire payload per partition
  */
 CUDF_EXPORT std::vector<fused_for_packed_columns> contiguous_split_fused_for(
   table_view const& input,
   std::span<size_type const> splits,
+  fused_for_options const& options,
   cuda::stream_ref stream,
-  cudf::memory_resources mr,
-  fused_for_options const& options = {});
+  cudf::memory_resources mr);
 
 /**
  * @brief Pack a table with the same fused frame-of-reference transform.
  *
  * @param input Input table
+ * @param options Tile size
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned packed allocation and temporaries
- * @param options Tile size
  * @return One compressed wire payload
  */
 CUDF_EXPORT fused_for_packed_columns pack_fused_for(table_view const& input,
+                                                    fused_for_options const& options,
                                                     cuda::stream_ref stream,
-                                                    cudf::memory_resources mr,
-                                                    fused_for_options const& options = {});
+                                                    cudf::memory_resources mr);
 
 /**
  * @brief Reconstruct ordinary packed columns from a fused

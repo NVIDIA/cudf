@@ -160,7 +160,7 @@ void expect_split_round_trip(cudf::table_view const& input,
 {
   auto const expected =
     cudf::contiguous_split(input, std::span<cudf::size_type const>{splits}, stream);
-  auto parts = cudf::detail::contiguous_split_fused_for(input, splits, stream, mr, options);
+  auto parts = cudf::detail::contiguous_split_fused_for(input, splits, options, stream, mr);
   ASSERT_EQ(parts.size(), expected.size());
   for (std::size_t i = 0; i < parts.size(); ++i) {
     expect_wire_layout(parts[i], stream);
@@ -397,12 +397,12 @@ TEST_F(FusedForTest, RoundTripsEveryKindOfBuffer)
     for (auto const tile_bytes : tile_sizes) {
       SCOPED_TRACE(test_case.name + "/" + std::to_string(tile_bytes));
       auto const options = fused_for_options{tile_bytes};
-      auto packed = cudf::detail::pack_fused_for(test_case.view, stream(), poisoned, options);
+      auto packed = cudf::detail::pack_fused_for(test_case.view, options, stream(), poisoned);
       expect_wire_layout(packed, stream());
       // A split at the last row keeps every row in its first partition, which equals the pack.
       std::vector<cudf::size_type> const all_rows{rows};
       auto split = cudf::detail::contiguous_split_fused_for(
-        test_case.view, all_rows, stream(), poisoned, options);
+        test_case.view, all_rows, options, stream(), poisoned);
       expect_same_payload(packed, split.front(), stream());
       expect_decodes_to(cudf::pack(test_case.view, stream()), std::move(packed), stream());
       // Each partition's offsets start at zero, and the last partition is empty.
@@ -437,7 +437,7 @@ TEST_F(FusedForTest, NarrowsEachTileToItsRange)
     cudf::table_view const input{{column->view()}};
     auto const value_bytes = static_cast<int>(cudf::size_of(column->type()));
     auto const raw         = bits == value_bytes * CHAR_BIT;
-    auto packed            = cudf::detail::pack_fused_for(input, stream(), mr(), {32 * 1024});
+    auto packed            = cudf::detail::pack_fused_for(input, {32 * 1024}, stream(), mr());
     for (auto const& segment : descriptors_of(packed, stream())) {
       EXPECT_EQ(segment.logical_width, value_bytes);
       EXPECT_EQ(segment.layout, raw ? fused_for_layout::raw : fused_for_layout::bitpacked);
@@ -466,7 +466,7 @@ TYPED_TEST(FusedForTypedTest, NarrowsIntegerBackedTypes)
     cudf::size_of(type) >= 2 && cudf::size_of(type) <= 8 && !cudf::is_floating_point(type);
   auto const stream = cudf::test::get_default_stream();
   cudf::table_view const input{{column->view()}};
-  auto packed = cudf::detail::pack_fused_for(input, stream, this->mr(), {1024});
+  auto packed = cudf::detail::pack_fused_for(input, {1024}, stream, this->mr());
   auto const encoded =
     count_segments(packed, stream, [](auto const& segment) { return segment.is_encoded(); });
   EXPECT_EQ(encoded, narrowed ? packed.segment_count : 0);
@@ -486,15 +486,15 @@ TEST_F(FusedForTest, PackingTheSameInputGivesIdenticalWireBytes)
   auto const mr      = cudf::get_current_device_resource_ref();
   std::vector<cudf::size_type> const splits{rows / 4, rows / 2};
 
-  auto const first_pack = cudf::detail::pack_fused_for(input, stream(), mr, options);
+  auto const first_pack = cudf::detail::pack_fused_for(input, options, stream(), mr);
   auto const first_split =
-    cudf::detail::contiguous_split_fused_for(input, splits, stream(), mr, options);
+    cudf::detail::contiguous_split_fused_for(input, splits, options, stream(), mr);
   for (int repeat = 0; repeat < 3; ++repeat) {
     SCOPED_TRACE(repeat);
     expect_same_payload(
-      cudf::detail::pack_fused_for(input, stream(), mr, options), first_pack, stream());
+      cudf::detail::pack_fused_for(input, options, stream(), mr), first_pack, stream());
     auto const split =
-      cudf::detail::contiguous_split_fused_for(input, splits, stream(), mr, options);
+      cudf::detail::contiguous_split_fused_for(input, splits, options, stream(), mr);
     ASSERT_EQ(split.size(), first_split.size());
     for (std::size_t partition = 0; partition < split.size(); ++partition) {
       expect_same_payload(split[partition], first_split[partition], stream());
@@ -510,7 +510,7 @@ TEST_F(FusedForTest, DecodeReleasesTheWireBufferOnItsStream)
   cuda::stream_ref const consumer_ref = consumer;
   auto const column                   = sequence_column<std::int64_t>(16'384, 7'000'000, 1'024);
   cudf::table_view const input{{column->view()}};
-  auto packed = cudf::detail::pack_fused_for(input, producer_ref, resources());
+  auto packed = cudf::detail::pack_fused_for(input, {}, producer_ref, resources());
   producer.synchronize();
   EXPECT_EQ(static_cast<std::size_t>(harness().output_mr().get_bytes_counter().value),
             packed.wire_data->capacity());
@@ -535,7 +535,7 @@ TEST_F(FusedForTest, UsesTheGivenResources)
   }()};
   auto const input = cudf::slice(owner.view(), {33, 99'000}).front();
   {
-    auto packed = cudf::detail::pack_fused_for(input, stream(), resources());
+    auto packed = cudf::detail::pack_fused_for(input, {}, stream(), resources());
     // The partition is planned on the host: its only temporary is the device copy of the plan, and
     // its only output is the wire buffer.
     EXPECT_EQ(harness().temporary_mr().get_allocations_counter().total, 1);
@@ -543,7 +543,8 @@ TEST_F(FusedForTest, UsesTheGivenResources)
     expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
   }
   std::vector<cudf::size_type> const splits{rows / 2};
-  auto const parts = cudf::detail::contiguous_split_fused_for(input, splits, stream(), resources());
+  auto const parts =
+    cudf::detail::contiguous_split_fused_for(input, splits, {}, stream(), resources());
   std::size_t wire_capacity = 0;
   for (auto const& part : parts) {
     wire_capacity += part.wire_data->capacity();
@@ -556,7 +557,7 @@ TEST_F(FusedForTest, UsesTheGivenResources)
 
 TEST_F(FusedForTest, PacksATableWithoutColumnsOrRows)
 {
-  auto const packed = cudf::detail::pack_fused_for(cudf::table_view{}, stream(), mr());
+  auto const packed = cudf::detail::pack_fused_for(cudf::table_view{}, {}, stream(), mr());
   EXPECT_EQ(packed.segment_count, 0);
   EXPECT_EQ(packed.logical_data_size, 0);
   EXPECT_EQ(packed.wire_data->size(), 0);
@@ -567,7 +568,7 @@ TEST_F(FusedForTest, RejectsInvalidOptions)
   cudf::test::fixed_width_column_wrapper<std::int64_t> column({1, 2, 3, 4, 5});
   cudf::table_view const input{{column}};
   for (std::size_t const tile_bytes : {512, 1536, 64 * 1024}) {
-    EXPECT_THROW(cudf::detail::pack_fused_for(input, stream(), mr(), {tile_bytes}),
+    EXPECT_THROW(cudf::detail::pack_fused_for(input, {tile_bytes}, stream(), mr()),
                  cudf::logic_error);
   }
 }
@@ -584,7 +585,7 @@ TEST_F(FusedForTest, RejectsMalformedEnvelope)
     [](auto& payload) { payload.metadata.reset(); },
     [](auto& payload) { payload.wire_data.reset(); }};
   for (auto const& corrupt : corruptions) {
-    auto packed = cudf::detail::pack_fused_for(input, stream(), mr());
+    auto packed = cudf::detail::pack_fused_for(input, {}, stream(), mr());
     corrupt(packed);
     EXPECT_THROW(cudf::detail::decode_fused_for(std::move(packed), stream(), mr()),
                  cudf::logic_error);
@@ -599,14 +600,14 @@ TEST_F(FusedForTest, NarrowsStringsColumns)
   auto const options             = fused_for_options{32 * 1024};
   // Rows of one width are stored as lanes, and their offsets, which grow by one step, as the step.
   auto packed =
-    cudf::detail::pack_fused_for(cudf::table_view{{one_width->view()}}, stream(), mr(), options);
+    cudf::detail::pack_fused_for(cudf::table_view{{one_width->view()}}, options, stream(), mr());
   EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::lanes, 4)), 0);
   EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::linear)), 0);
   // The count, overflow, and sign lanes need at most 5, 0, and 1 bits, and the sum at most 20.
   EXPECT_LT(packed.wire_data->size() * 4, packed.logical_data_size);
   // The offsets of rows of 0 to 12 bytes need far fewer than 32 bits within a tile.
   packed =
-    cudf::detail::pack_fused_for(cudf::table_view{{varying->view()}}, stream(), mr(), options);
+    cudf::detail::pack_fused_for(cudf::table_view{{varying->view()}}, options, stream(), mr());
   EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::bitpacked)), 0);
 }
 
@@ -628,7 +629,7 @@ TEST_F(FusedForTest, LaneCountsAndRawLanesRoundTrip)
     auto const column = lanes_strings_column(values, lanes);
     cudf::table_view const input{{column->view()}};
     SCOPED_TRACE(lanes);
-    auto packed = cudf::detail::pack_fused_for(input, stream(), mr(), {1024});
+    auto packed = cudf::detail::pack_fused_for(input, {1024}, stream(), mr());
     auto const lanes_segments =
       count_segments(packed, stream(), has_layout(fused_for_layout::lanes, lanes));
     EXPECT_EQ(lanes_segments > 0, lanes == 2 || lanes == 4 || lanes == 8);
@@ -653,7 +654,7 @@ TEST_F(FusedForTest, LanesAreCheckedForEveryTile)
   auto const column = strings_from(offsets, chars.data(), chars.size());
   cudf::table_view const input{{column->view()}};
   auto const options = fused_for_options{1024};
-  auto packed        = cudf::detail::pack_fused_for(input, stream(), mr(), options);
+  auto packed        = cudf::detail::pack_fused_for(input, options, stream(), mr());
   // 1024-byte tiles hold 32 rows, so the rows before the long one fill 62 lanes tiles.
   EXPECT_EQ(count_segments(packed, stream(), has_layout(fused_for_layout::lanes, 4)),
             long_row / 32);
@@ -685,7 +686,7 @@ TEST_F(FusedForTest, LanesReadCharactersAtAnyAlignment)
                                     0,
                                     {offsets_column}};
     cudf::table_view const input{{strings}};
-    auto packed = cudf::detail::pack_fused_for(input, stream(), mr());
+    auto packed = cudf::detail::pack_fused_for(input, {}, stream(), mr());
     EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::lanes, 4)), 0);
     expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
   }

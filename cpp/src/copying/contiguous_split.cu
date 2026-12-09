@@ -3757,9 +3757,9 @@ class fused_for_plan {
 
 std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view const& input,
                                                                  std::span<size_type const> splits,
+                                                                 fused_for_options const& options,
                                                                  cuda::stream_ref stream,
-                                                                 cudf::memory_resources mr,
-                                                                 fused_for_options const& options)
+                                                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -3853,11 +3853,11 @@ std::vector<fused_for_packed_columns> contiguous_split_fused_for(table_view cons
 }
 
 fused_for_packed_columns pack_fused_for(table_view const& input,
+                                        fused_for_options const& options,
                                         cuda::stream_ref stream,
-                                        cudf::memory_resources mr,
-                                        fused_for_options const& options)
+                                        cudf::memory_resources mr)
 {
-  auto result = contiguous_split_fused_for(input, {}, stream, mr, options);
+  auto result = contiguous_split_fused_for(input, {}, options, stream, mr);
   if (result.empty()) {
     return fused_for_packed_columns{
       std::make_unique<std::vector<std::uint8_t>>(),

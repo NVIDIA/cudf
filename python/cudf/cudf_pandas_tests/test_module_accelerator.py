@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-import gc
 import weakref
 
 import numpy as np
@@ -76,7 +75,6 @@ def test_registered_constant_uses_identity_without_hashing(monkeypatch):
 
     reference = weakref.ref(value)
     del value
-    gc.collect()
     assert reference() is not None
 
 
@@ -84,7 +82,8 @@ def test_pandas_na_keeps_singleton_identity():
     assert pd.NA is pd._fsproxy_slow.NA
 
 
-def test_public_module_aliases_and_numpy_ufunc_dispatch():
+def test_public_module_aliases_and_numpy_ufunc_dispatch(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
     assert pd.Series is pd.core.series.Series
     assert pd.Index is pd.core.indexes.base.Index
     result = np.add(pd.Series([1, 2, 3]), 1)

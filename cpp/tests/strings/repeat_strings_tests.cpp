@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021-2025, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -12,6 +12,9 @@
 #include <cudf/strings/repeat_strings.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/strings/utilities.hpp>
+
+#include <string>
+#include <vector>
 
 using namespace cudf::test::iterators;
 
@@ -576,4 +579,23 @@ TYPED_TEST(RepeatStringsTypedTest, SlicedStringsColumnWithNullsWithColumnRepeatT
     auto results = cudf::strings::repeat_strings(sliced_strs_cv, sliced_rtimes);
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_strs, *results, verbosity);
   }
+}
+
+TEST_F(RepeatStringsTest, ScalarRepeatWorkExceedsInt32)
+{
+  constexpr cudf::size_type num_rows     = 65536;
+  constexpr cudf::size_type repeat_times = 65537;
+  std::vector<std::string> input(num_rows, "");
+  input.back()       = "é";
+  auto const strings = strs_col(input.begin(), input.end());
+  auto const result =
+    cudf::strings::repeat_strings(cudf::strings_column_view(strings), repeat_times);
+
+  std::string repeated;
+  for (cudf::size_type i = 0; i < repeat_times; ++i) {
+    repeated += "é";
+  }
+  input.back()        = std::move(repeated);
+  auto const expected = strs_col(input.begin(), input.end());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result, verbosity);
 }

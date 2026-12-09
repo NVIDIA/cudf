@@ -23,6 +23,7 @@
 #include <cuda/iterator>
 #include <cuda/std/algorithm.max.h>
 #include <cuda/stream>
+#include <thrust/for_each.h>
 #include <thrust/transform.h>
 
 namespace cudf {
@@ -88,9 +89,8 @@ auto generate_empty_output(strings_column_view const& input,
 /**
  * @brief Functor to compute output string sizes and repeat the input strings.
  *
- * This functor is called only when `repeat_times > 0`. In addition, the total number of threads
- * running this functor is `repeat_times * strings_count` (instead of `string_count`) for maximizing
- * parallelism and better load-balancing.
+ * The size pass visits each row once. The copy pass visits each repetition separately
+ * for maximizing parallelism and better load-balancing.
  */
 struct compute_size_and_repeat_fn {
   column_device_view const strings_dv;
@@ -101,20 +101,20 @@ struct compute_size_and_repeat_fn {
   cudf::detail::input_offsetalator d_offsets;
 
   /**
-   * @brief Called by make_strings_children to build output
+   * @brief Compute row sizes or copy repetitions into the output
    *
-   * @param idx Thread index in the range [0,repeat_times * strings_count)
+   * @param idx Row index for sizing, repetition index for copying
    * @param d_sizes Return output size here in 1st call (d_chars==nullptr)
    * @param d_chars Write output here in 2nd call
    * @param d_offsets Offsets to address output row within d_chars
    */
-  __device__ void operator()(size_type idx) const noexcept
+  __device__ void operator()(int64_t idx) const noexcept
   {
-    auto const str_idx    = idx / repeat_times;  // value cycles in [0, string_count)
-    auto const repeat_idx = idx % repeat_times;  // value cycles in [0, repeat_times)
+    auto const str_idx    = static_cast<size_type>(d_chars ? idx / repeat_times : idx);
+    auto const repeat_idx = idx % repeat_times;
     auto const is_valid   = !has_nulls || strings_dv.is_valid_nocheck(str_idx);
 
-    if (!d_chars && repeat_idx == 0) {
+    if (!d_chars) {
       d_sizes[str_idx] =
         is_valid ? repeat_times * strings_dv.element<string_view>(str_idx).size_bytes() : 0;
     }
@@ -152,10 +152,22 @@ std::unique_ptr<column> repeat_strings(strings_column_view const& input,
   if (repeat_times == 1) { return std::make_unique<column>(input.parent(), stream, mr); }
 
   auto const strings_dv_ptr = column_device_view::create(input.parent(), stream, mr.as_temporary());
-  auto const fn = compute_size_and_repeat_fn{*strings_dv_ptr, repeat_times, input.has_nulls()};
+  auto sizes =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), strings_count, cuda::no_init);
+  auto fn = compute_size_and_repeat_fn{
+    *strings_dv_ptr, repeat_times, input.has_nulls(), sizes.data(), nullptr, {}};
+  auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
+  thrust::for_each_n(policy, cuda::counting_iterator<size_type>{0}, strings_count, fn);
 
-  auto [offsets_column, chars] =
-    make_strings_children(fn, strings_count * repeat_times, strings_count, stream, mr);
+  auto [offsets_column, bytes] = make_offsets_child_column(sizes, stream, mr);
+  auto chars = cuda::device_buffer<char>(stream, mr.get_output_mr(), bytes, cuda::no_init);
+  cudf::prefetch::detail::prefetch(chars.data(), chars.size(), stream);
+  if (bytes > 0) {
+    fn.d_chars   = chars.data();
+    fn.d_offsets = cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
+    thrust::for_each_n(
+      policy, cuda::counting_iterator<int64_t>{0}, int64_t{strings_count} * repeat_times, fn);
+  }
   return make_strings_column(strings_count,
                              std::move(offsets_column),
                              std::move(chars),

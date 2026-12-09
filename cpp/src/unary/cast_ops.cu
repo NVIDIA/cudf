@@ -132,7 +132,7 @@ std::unique_ptr<column> rescale(column_view input,
   auto output = std::make_unique<column>(
     type,
     input.size(),
-    rmm::device_buffer{input.size() * sizeof(RepType), stream, mr.get_output_mr()},
+    cuda::device_buffer<RepType>(stream, mr.get_output_mr(), input.size(), cuda::no_init),
     detail::copy_bitmask(input, stream, mr),
     input.null_count());
   auto output_view       = output->mutable_view();
@@ -141,7 +141,7 @@ std::unique_ptr<column> rescale(column_view input,
   thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
                     input.begin<RepType>(),
                     input.end<RepType>(),
-                    output_view.begin<RepType>(),
+                    output_view.template begin<RepType>(),
                     [input_scale, scale] __device__(RepType value) -> RepType {
                       return ops::rescale(T{scaled_integer<RepType>{value, input_scale}},
                                           static_cast<int32_t>(scale))
@@ -188,7 +188,7 @@ struct dispatch_unary_cast_to {
     auto output     = std::make_unique<column>(
       type,
       size,
-      rmm::device_buffer{size * sizeof(TargetT), stream, mr.get_output_mr()},
+      cuda::device_buffer<TargetT>(stream, mr.get_output_mr(), size, cuda::no_init),
       detail::copy_bitmask(input, stream, mr),
       input.null_count());
 
@@ -212,7 +212,7 @@ struct dispatch_unary_cast_to {
     auto output     = std::make_unique<column>(
       type,
       size,
-      rmm::device_buffer{size * sizeof(TargetT), stream, mr.get_output_mr()},
+      cuda::device_buffer<TargetT>(stream, mr.get_output_mr(), size, cuda::no_init),
       detail::copy_bitmask(input, stream, mr),
       input.null_count());
 
@@ -241,7 +241,7 @@ struct dispatch_unary_cast_to {
     auto output     = std::make_unique<column>(
       type,
       size,
-      rmm::device_buffer{size * sizeof(DeviceT), stream, mr.get_output_mr()},
+      cuda::device_buffer<DeviceT>(stream, mr.get_output_mr(), size, cuda::no_init),
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
       0);
 
@@ -304,7 +304,7 @@ struct dispatch_unary_cast_to {
       auto output     = std::make_unique<column>(
         cudf::data_type{type.id(), input.type().scale()},
         size,
-        rmm::device_buffer{size * sizeof(TargetDeviceT), stream, casted_mr.get_output_mr()},
+        cuda::device_buffer<TargetDeviceT>(stream, casted_mr.get_output_mr(), size, cuda::no_init),
         detail::copy_bitmask(input, stream, casted_mr),
         input.null_count());
 

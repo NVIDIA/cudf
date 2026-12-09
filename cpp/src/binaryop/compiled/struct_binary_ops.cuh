@@ -55,7 +55,7 @@ struct device_comparison_functor {
 
 template <class BinaryOperator,
           typename PhysicalElementComparator =
-            cudf::detail::row::lexicographic::sorting_physical_element_comparator>
+            cudf::detail::row::lexicographic::sorting_physical_element_comparator<>>
 void apply_struct_binary_op(mutable_column_view& out,
                             column_view const& lhs,
                             column_view const& rhs,
@@ -130,7 +130,7 @@ struct struct_equality_functor {
 };
 
 template <
-  typename PhysicalEqualityComparator = cudf::detail::row::equality::physical_equality_comparator>
+  typename PhysicalEqualityComparator = cudf::detail::row::equality::physical_equality_comparator<>>
 void apply_struct_equality_op(mutable_column_view& out,
                               column_view const& lhs,
                               column_view const& rhs,

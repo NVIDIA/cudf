@@ -55,7 +55,7 @@ if TYPE_CHECKING:
 
 from cython.operator import dereference
 
-from rmm.pylibrmm.device_buffer cimport DeviceBuffer
+from pylibcudf.gpumemoryview cimport _from_cuda_device_buffer
 from cuda.bindings.cyruntime cimport cudaStream_t
 
 __all__ = [
@@ -887,8 +887,9 @@ cpdef TableWithMetadata read_json_from_string_column(
         c_contents = c_join_string_column.get().release()
 
     # Create a new source from the joined string data
-    cdef SourceInfo joined_source = SourceInfo(
-            [DeviceBuffer.c_from_unique_ptr(move(c_contents.data), _stream, mr)])
+    cdef SourceInfo joined_source = SourceInfo([
+        _from_cuda_device_buffer(move(c_contents.data), _stream, mr)
+    ])
 
     # Create new options using the joined string as source
     cdef JsonReaderOptions options = (

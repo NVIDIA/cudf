@@ -17,6 +17,7 @@
 
 #include <rmm/device_uvector.hpp>
 
+#include <cuda/buffer>
 #include <cuda/std/limits>
 #include <cuda/stream>
 
@@ -133,9 +134,12 @@ struct join_match_context {
    * @throw std::invalid_argument If the context has no match counts
    *
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used for temporary allocations
    * @return Number of row index pairs
    */
-  [[nodiscard]] std::size_t output_size(cuda::stream_ref stream = cudf::get_default_stream()) const;
+  [[nodiscard]] std::size_t output_size(
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
 
  private:
   friend struct detail::join_match_state;
@@ -446,7 +450,7 @@ filter_join_indices(cudf::table_view const& left,
  * @return A pair containing the exact number of pairs that `filter_join_indices` would produce
  *         and the per-output contribution counts that sum to that number.
  */
-[[nodiscard]] std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>>
+[[nodiscard]] std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_output_size(
   cudf::table_view const& left,
   cudf::table_view const& right,

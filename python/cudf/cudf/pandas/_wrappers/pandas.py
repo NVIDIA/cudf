@@ -38,6 +38,7 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
@@ -1201,6 +1202,19 @@ RollingGroupBy = make_intermediate_proxy_type(
     pd.core.window.rolling.RollingGroupby,
 )
 
+
+def _DataFrameIlocIndexer__setitem__(self, key, value):
+    if PANDAS_GE_31 and isinstance(key, tuple):
+        # Preserve rectangular indexing when pandas handles a datetimelike
+        # value on the fallback path. NumPy treats two ranges as paired keys.
+        key = tuple(
+            list(item) if isinstance(item, range) else item for item in key
+        )
+    return _FastSlowAttribute("__setitem__").__get__(self, type(self))(
+        key, value
+    )
+
+
 _SeriesIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.series._SeriesIlocIndexer,
@@ -1211,6 +1225,7 @@ _DataFrameIlocIndexer = make_intermediate_proxy_type(
     "_SeriesIlocIndexer",
     cudf.core.dataframe._DataFrameIlocIndexer,
     pd.core.indexing._iLocIndexer,
+    additional_attributes={"__setitem__": _DataFrameIlocIndexer__setitem__},
 )
 
 _SeriesLocIndexer = make_intermediate_proxy_type(

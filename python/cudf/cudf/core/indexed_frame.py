@@ -36,6 +36,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
@@ -71,6 +72,7 @@ from cudf.core.window import ExponentialMovingWindow, Rolling
 from cudf.errors import MixedTypeError
 from cudf.utils import docutils, ioutils
 from cudf.utils._numba import _CUDFNumbaConfig
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
@@ -200,7 +202,12 @@ def _get_unique_drop_labels(array):
 def _indices_from_labels(obj, labels):
     if not isinstance(labels, cudf.MultiIndex):
         labels = as_column(labels)
-        labels = labels.astype(obj.index.dtype)
+        if not (
+            PANDAS_GE_31
+            and labels.dtype.kind == obj.index.dtype.kind == "f"
+            and labels.dtype.itemsize > obj.index.dtype.itemsize
+        ):
+            labels = labels.astype(obj.index.dtype)
         idx_labels = cudf.Index._from_column(labels)
     else:
         idx_labels = labels
@@ -278,7 +285,11 @@ class _FrameIndexer:
         key_val = key[0] if isinstance(key, (tuple, list)) else key
 
         if isinstance(idx, RangeIndex):
-            if isinstance(key_val, int) and (key_val == idx[-1] + idx.step):
+            if (
+                len(idx) > 0
+                and isinstance(key_val, int)
+                and key_val == idx[-1] + idx.step
+            ):
                 idx_copy = cudf.RangeIndex(
                     start=idx.start,
                     stop=idx.stop + idx.step,
@@ -304,13 +315,21 @@ class _FrameIndexer:
         # columns reflects the new lengths.
         old_ncols = len(self._frame._data)
         if columns_df is not None:
-            for col in columns_df._column_names:
-                self._frame._data._data[col] = _append_new_row(
-                    self._frame._data[col], value
+            new_columns = {
+                col: _append_new_row(
+                    self._frame._data[col], value, warn_if_cast=True
                 )
+                for col in columns_df._column_names
+            }
         elif column is not None:
-            new_col = _append_new_row(self._frame._column, value)
-            self._frame._data._data[self._frame.name] = new_col
+            new_columns = {
+                self._frame.name: _append_new_row(
+                    self._frame._column, value, warn_if_cast=True
+                )
+            }
+        else:
+            new_columns = {}
+        self._frame._data._data.update(new_columns)
 
         try:
             del self._frame._data.nrows
@@ -2927,7 +2946,7 @@ class IndexedFrame(Frame):
             elif (ascending and idx.is_monotonic_increasing) or (
                 not ascending and idx.is_monotonic_decreasing
             ):
-                out = self.copy()
+                out = self.copy(deep=not PANDAS_GE_31)
             else:
                 inds = idx.argsort(
                     ascending=ascending, na_position=na_position
@@ -3437,6 +3456,12 @@ class IndexedFrame(Frame):
         4     True
         dtype: bool
         """
+        if PANDAS_GE_31 and isinstance(self, cudf.DataFrame) and self.empty:
+            return cudf.Series._from_column(
+                as_column(False, dtype=np.dtype("bool"), length=len(self)),
+                index=self.index,
+                attrs=self.attrs,
+            )
         subset = self._preprocess_subset(subset)
 
         name = None
@@ -4092,7 +4117,7 @@ class IndexedFrame(Frame):
                 column_names = (
                     column_names
                     if column_names is not None
-                    else list(df._column_names)
+                    else df._data.to_pandas_index
                 )
                 df = cudf.DataFrame()
             else:
@@ -7540,7 +7565,9 @@ def _is_same_dtype(lhs_dtype, rhs_dtype):
         return False
 
 
-def _append_new_row(col: ColumnBase, value: ScalarLike) -> ColumnBase:
+def _append_new_row(
+    col: ColumnBase, value: ScalarLike, *, warn_if_cast: bool = False
+) -> ColumnBase:
     """Return a new column with a scalar `value` appended to the end of `col`.
     Cast to common type if possible
     """
@@ -7550,7 +7577,14 @@ def _append_new_row(col: ColumnBase, value: ScalarLike) -> ColumnBase:
         if (cudf.utils.utils.is_na_like(value) or value in {None, np.nan})
         else None,
     )
-    if val_col.dtype.kind != "f" and val_col.can_cast_safely(col.dtype):
+    if (
+        PANDAS_GE_31
+        and is_dtype_obj_string(col.dtype)
+        and is_dtype_obj_string(val_col.dtype)
+    ) or (
+        (PANDAS_GE_31 or val_col.dtype.kind != "f")
+        and val_col.can_cast_safely(col.dtype)
+    ):
         # If the value can be cast to the column dtype, do so
         val_col = val_col.astype(col.dtype)
         to_type = col.dtype
@@ -7594,4 +7628,29 @@ def _append_new_row(col: ColumnBase, value: ScalarLike) -> ColumnBase:
             "Cannot append mixed types: "
             f"Column dtype {col.dtype} is not compatible with {res_col.dtype}"
         )
+    if PANDAS_GE_31 and warn_if_cast and res_col.dtype != col.dtype:
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and col.dtype.kind == "b"
+            and res_col.dtype.kind != "b"
+        ):
+            raise MixedTypeError(
+                "Appending mixed boolean values requires object storage"
+            )
+        missing_integer_promotion = (
+            isinstance(col.dtype, np.dtype)
+            and col.dtype.kind in "iu"
+            and isinstance(res_col.dtype, np.dtype)
+            and res_col.dtype.kind == "f"
+            and res_col.has_nulls(include_nan=True)
+        )
+        if not missing_integer_promotion:
+            _warn_pandas_31_deprecation(
+                "Setting an item of incompatible dtype is deprecated "
+                "and will raise an error in a future version of pandas. "
+                f"The existing dtype {col.dtype} cannot hold the value being "
+                f"set, so the result has dtype {res_col.dtype}. Cast the "
+                f"object to {res_col.dtype} before this operation to "
+                "retain the current behavior."
+            )
     return res_col

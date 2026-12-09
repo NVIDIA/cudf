@@ -27,6 +27,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.accessors import (
     CategoricalAccessor,
     ListMethods,
@@ -436,6 +437,7 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
+        indexing_utils.warn_if_expanding_at(self._frame, key)
         return super().__setitem__(key, value)
 
 
@@ -1499,7 +1501,16 @@ class Series(SingleColumnFrame, IndexedFrame):
         if len(lines) > 1:
             if lines[-1].startswith("Name: "):
                 lines = lines[:-1]
-                lines.append("Name: %s" % str(self.name))
+                display_name = str(self.name)
+                if (
+                    PANDAS_GE_31
+                    and isinstance(self.name, (float, np.floating))
+                    and not pd.isna(self.name)
+                ):
+                    display_name = pd.io.formats.format.format_array(
+                        np.asarray([self.name]), None, leading_space=False
+                    )[0]
+                lines.append("Name: %s" % display_name)
                 if len(self) > len(preprocess):
                     lines[-1] = lines[-1] + ", Length: %d" % len(self)
                 lines[-1] = lines[-1] + ", "

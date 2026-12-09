@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import collections
+import contextlib
 import copy
 import cProfile
 import datetime
@@ -31,6 +32,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
     AttributeFallbackError,
@@ -1689,8 +1691,17 @@ def test_at_iat(indexer):
 
 def test_at_setitem_empty():
     df = xpd.DataFrame({"name": []}, dtype="float64")
-    df.at[0, "name"] = 1.0
-    df.at[0, "new"] = 2.0
+    context = (
+        pytest.warns(
+            pd.errors.Pandas4Warning,
+            match="Setting a value on a DataFrame via .at",
+        )
+        if PANDAS_GE_31
+        else contextlib.nullcontext()
+    )
+    with context:
+        df.at[0, "name"] = 1.0
+        df.at[0, "new"] = 2.0
     expected = pd.DataFrame({"name": [1.0], "new": [2.0]})
     tm.assert_frame_equal(df, expected)
 

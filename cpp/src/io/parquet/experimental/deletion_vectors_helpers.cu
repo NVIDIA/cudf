@@ -190,13 +190,15 @@ namespace {
  * @param rows_per_deletion_vector Rows per deletion vector
  * @param output BOOL8 mutable column view to receive membership results
  * @param stream CUDA stream to launch the query kernel
+ * @param mr Memory resources used to allocate temporary device memory
  */
 void query_deletion_vectors(
   cudf::column_view const& row_index_column,
   cudf::host_span<std::reference_wrapper<cudf::roaring_bitmap const> const> deletion_vector_refs,
   cudf::host_span<size_type const> rows_per_deletion_vector,
   cudf::mutable_column_view const& output,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   auto const num_rows             = row_index_column.size();
   auto const num_deletion_vectors = static_cast<cudf::size_type>(deletion_vector_refs.size());
@@ -205,7 +207,7 @@ void query_deletion_vectors(
     CUDF_EXPECTS(
       std::cmp_greater_equal(rows_per_deletion_vector.front(), num_rows),
       "Encountered insufficient deletion vector size to query the entire row index column");
-    deletion_vector_refs.front().get().contains_async(row_index_column, output, stream);
+    deletion_vector_refs.front().get().contains_async(row_index_column, output, stream, mr);
     return;
   }
 
@@ -230,7 +232,8 @@ void query_deletion_vectors(
                     deletion_vector_refs[dv_idx].get().contains_async(
                       cudf::detail::slice(row_index_column, begin, end, streams[dv_idx]),
                       cudf::detail::slice(output, begin, end, streams[dv_idx]),
-                      streams[dv_idx]);
+                      streams[dv_idx],
+                      mr);
                   });
     cudf::detail::join_streams(streams, stream);
   } else {
@@ -242,7 +245,8 @@ void query_deletion_vectors(
                     deletion_vector_refs[dv_idx].get().contains_async(
                       cudf::detail::slice(row_index_column, begin, end, stream),
                       cudf::detail::slice(output, begin, end, stream),
-                      stream);
+                      stream,
+                      mr);
                   });
   }
 }
@@ -261,8 +265,12 @@ std::unique_ptr<cudf::column> compute_row_mask_column(
     cudf::data_type{cudf::type_id::BOOL8}, num_rows, mask_state::UNALLOCATED, stream, mr);
   auto const row_mask_view = row_mask_column->mutable_view();
 
-  query_deletion_vectors(
-    row_index_column, deletion_vector_refs, rows_per_deletion_vector, row_mask_view, stream);
+  query_deletion_vectors(row_index_column,
+                         deletion_vector_refs,
+                         rows_per_deletion_vector,
+                         row_mask_view,
+                         stream,
+                         mr.as_temporary());
 
   return row_mask_column;
 }

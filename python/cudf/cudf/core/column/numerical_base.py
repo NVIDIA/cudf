@@ -15,7 +15,6 @@ from cudf.core.column import column_empty
 from cudf.core.column.column import (
     ColumnBase,
     PylibcudfFunction,
-    pylibcudf_result_dtype_policy,
     pylibcudf_result_same_kind_dtype_policy,
     same_dtype_policy,
 )
@@ -272,7 +271,7 @@ class NumericalBaseColumn(ColumnBase, Scannable):
             "cudf.core.column.numerical_base.NumericalBaseColumn",
             PylibcudfFunction(
                 plc.round.round,
-                pylibcudf_result_dtype_policy,
+                pylibcudf_result_same_kind_dtype_policy,
             ).execute_with_args(self, decimals, plc_how),
         )
 

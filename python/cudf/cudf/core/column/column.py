@@ -35,6 +35,7 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -1963,7 +1964,13 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         Returns a copy with null filled.
         """
-        if not self.has_nulls(include_nan=True):
+        distinguish_arrow_nan = (
+            PANDAS_GE_31
+            and isinstance(self.dtype, pd.ArrowDtype)
+            and self.dtype.kind == "f"
+            and pd.get_option("future.distinguish_nan_and_na")
+        )
+        if not self.has_nulls(include_nan=not distinguish_arrow_nan):
             return self.copy()
         elif method is None:
             if (
@@ -1982,6 +1989,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     and is_pandas_nullable_extension_dtype(self.dtype)
                     and isinstance(fill_value, float)
                     and np.isnan(fill_value)
+                    and not distinguish_arrow_nan
                 )
             ):
                 return self.copy()
@@ -1994,7 +2002,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if fill_value and method:
             raise ValueError("Cannot specify both 'value' and 'method'.")
 
-        input_col = self.nans_to_nulls()
+        input_col = self if distinguish_arrow_nan else self.nans_to_nulls()
 
         with self.access(mode="read", scope="internal"):
             plc_replace: plc.replace.ReplacePolicy | plc.Scalar | plc.Column

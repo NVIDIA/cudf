@@ -1876,9 +1876,9 @@ class Frame(BinaryOperand, Scannable, Serializable):
             mode="read",
             scope="internal",
         ):
-            mask = None
             data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
             for name, (left, right, _, _) in operands.items():
+                mask = None
                 cupy_inputs = []
                 source_dtype = None
                 for inp in (left, right) if ufunc.nin == 2 else (left,):

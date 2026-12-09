@@ -40,6 +40,7 @@ from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
+    DecimalColumn,
     access_columns,
     as_column,
     column_empty,
@@ -4385,14 +4386,14 @@ class IndexedFrame(Frame):
             )
 
         cols = (
-            col.round(decimals[name], how=how)
-            if name in decimals
-            and (
-                col.dtype.kind in "fiu"
-                or isinstance(
-                    col.dtype, (cudf.Decimal32Dtype, cudf.Decimal64Dtype)
-                )
+            (
+                col.round(decimals[name], how=how).astype(col.dtype)
+                if isinstance(col, DecimalColumn)
+                and isinstance(col.dtype, pd.ArrowDtype)
+                else col.round(decimals[name], how=how)
             )
+            if name in decimals
+            and (col.dtype.kind in "fiu" or isinstance(col, DecimalColumn))
             else col.copy(deep=True)
             for name, col in self._column_labels_and_values
         )

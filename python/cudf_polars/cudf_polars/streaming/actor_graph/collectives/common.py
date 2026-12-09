@@ -26,6 +26,7 @@ from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import StreamingScan
 from cudf_polars.streaming.join import Join
 from cudf_polars.streaming.over import Over
+from cudf_polars.streaming.rank import Rank
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.rolling import FixedSizeRolling
 from cudf_polars.streaming.shuffle import Shuffle
@@ -148,7 +149,9 @@ class ReserveOpIDs:
             Union,
         )
         self.collective_nodes: list[IR] = [
-            node for node in traversal([ir]) if isinstance(node, collective_types)
+            node
+            for node in traversal([ir])
+            if isinstance(node, (*collective_types, Rank))
         ]
         self.collective_id_map: dict[IR, list[int]] = {}
         self._pool: _CollectiveIDPool | None = None
@@ -196,6 +199,11 @@ class ReserveOpIDs:
                     # share), and ID i for child i's exchange.
                     self.collective_id_map[node] = [
                         pool.acquire_unsafe() for _ in node.children
+                    ]
+                elif isinstance(node, Rank):
+                    self.collective_id_map[node] = [
+                        pool.acquire_unsafe(),
+                        pool.acquire_unsafe(),
                     ]
                 elif isinstance(node, Over) and not node.is_scalar:
                     # Non-scalar Over needs 2 IDs: one for the size AllGather +

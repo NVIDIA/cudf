@@ -512,26 +512,33 @@ class Agg(Expr):
             dtype=self.dtype,
         )
 
-    def _item(self, column: Column, stream: Stream) -> Column:
+    def _item(
+        self, column: Column, stream: Stream, *, counts: Column | None = None
+    ) -> Column:
         n = column.size
-        if n == 0:
-            if not self.options:
-                raise ComputeError(
-                    "aggregation 'item' expected a single value, got none"
-                )
-            plc_result = plc.Column.all_null_like(column.obj, 1, stream=stream)
-        elif n == 1:
-            plc_result = plc.copying.slice(column.obj, [0, 1], stream=stream)[0]
-        else:
+        if counts is not None:
+            total = plc.reduce.reduce(
+                counts.obj, plc.aggregation.sum(), counts.dtype.plc_type, stream=stream
+            )
+            n = int(total.to_py(stream=stream) or 0)
+        if n == 0 and not self.options:
+            raise ComputeError("aggregation 'item' expected a single value, got none")
+        if n > 1:
             qualifier = "no or a single value" if self.options else "a single value"
             raise ComputeError(
                 f"aggregation 'item' expected {qualifier}, got {n} values"
             )
-        return Column(
-            plc_result,
-            name=column.name,
-            dtype=self.dtype,
-        )
+        if counts is not None:
+            # Each chunk contributes its first value, including nulls. Only a
+            # nonempty chunk can supply the result.
+            mask = plc.unary.cast(
+                counts.obj, plc.DataType(plc.TypeId.BOOL8), stream=stream
+            )
+            (result,) = plc.stream_compaction.apply_retention_mask(
+                plc.Table([column.obj]), mask, stream=stream
+            ).columns()
+            column = Column(result, name=column.name, dtype=self.dtype)
+        return self._first(column, stream)
 
     def do_evaluate(
         self, df: DataFrame, *, context: ExecutionContext = ExecutionContext.FRAME
@@ -545,7 +552,11 @@ class Agg(Expr):
         # Aggregations like quantiles may have additional children that were
         # preprocessed into pylibcudf requests.
         child = self.children[0]
-        return self.op(child.evaluate(df, context=context), stream=df.stream)
+        column = child.evaluate(df, context=context)
+        if self.name == "item" and len(self.children) == 2:
+            counts = self.children[1].evaluate(df, context=context)
+            return self._item(column, df.stream, counts=counts)
+        return self.op(column, stream=df.stream)
 
 
 class Skew(Expr):

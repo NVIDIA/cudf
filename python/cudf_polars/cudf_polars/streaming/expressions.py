@@ -44,11 +44,11 @@ from cudf_polars.containers import DataType
 from cudf_polars.dsl.expressions.aggregation import Agg
 from cudf_polars.dsl.expressions.base import Col, ExecutionContext, NamedExpr
 from cudf_polars.dsl.expressions.binaryop import BinOp
-from cudf_polars.dsl.expressions.literal import Literal
+from cudf_polars.dsl.expressions.literal import Literal, LiteralColumn
 from cudf_polars.dsl.expressions.rolling import FixedSizeRollingWindow, GroupedWindow
 from cudf_polars.dsl.expressions.ternary import Ternary
 from cudf_polars.dsl.expressions.unary import Cast, Len, UnaryFunction
-from cudf_polars.dsl.ir import Distinct, Empty, HConcat, Select
+from cudf_polars.dsl.ir import Distinct, Empty, HConcat, Select, Sort
 from cudf_polars.dsl.traversal import (
     CachingVisitor,
     traversal,
@@ -56,6 +56,7 @@ from cudf_polars.dsl.traversal import (
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.distinct import lower_distinct
 from cudf_polars.streaming.over import _decompose_grouped_window_node
+from cudf_polars.streaming.rank import Rank, RankInput
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.rolling import FixedSizeRolling
 from cudf_polars.streaming.shuffle import Shuffle
@@ -336,6 +337,31 @@ def _decompose_agg_node(
             names=names,
         )
         (expr,) = columns
+    elif agg.name == "item":
+        (child,) = agg.children
+        columns, input_ir, partition_info = select(
+            [
+                Agg(agg.dtype, "first", None, ExecutionContext.FRAME, child),
+                Agg(
+                    DataType(pl.UInt64()),
+                    "count",
+                    True,  # noqa: FBT003
+                    ExecutionContext.FRAME,
+                    child,
+                ),
+            ],
+            input_ir,
+            partition_info,
+            names=names,
+            repartition=True,
+        )
+        columns, input_ir, partition_info = select(
+            [agg.reconstruct(columns)],
+            input_ir,
+            partition_info,
+            names=names,
+        )
+        (expr,) = columns
     elif agg.name == "mean":
         # Chunkwise stage
         exprs = [
@@ -445,7 +471,44 @@ def _decompose_agg_node(
     return expr, input_ir, partition_info
 
 
-_SUPPORTED_AGGS = ("count", "min", "max", "sum", "mean", "n_unique")
+_SUPPORTED_AGGS = ("count", "min", "max", "sum", "mean", "n_unique", "item")
+
+
+def _has_literal_column(expr: Expr) -> bool:
+    # Literal columns are evaluated in full in each chunk.
+    return any(isinstance(child, LiteralColumn) for child in traversal(expr.children))
+
+
+def _decompose_min_rank(
+    expr: UnaryFunction,
+    input_ir: IR,
+    partition_info: MutableMapping[IR, PartitionInfo],
+    *,
+    names: Generator[str, None, None],
+) -> tuple[Col, IR, MutableMapping[IR, PartitionInfo]]:
+    (key,), keys, partition_info = select(
+        expr.children, input_ir, partition_info, names=names
+    )
+    stamp_type = DataType(pl.Int32())
+    rank_input = RankInput(
+        keys.schema | {next(names): stamp_type for _ in range(3)}, keys
+    )
+    _, descending, _ = expr.options
+    sorted_keys = Sort(
+        rank_input.schema,
+        (NamedExpr(key.name, key),),
+        (plc.types.Order.DESCENDING if descending else plc.types.Order.ASCENDING,),
+        (plc.types.NullOrder.BEFORE if descending else plc.types.NullOrder.AFTER,),
+        stable=False,
+        zlice=None,
+        df=rank_input,
+    )
+    name = next(names)
+    rank = Rank({name: expr.dtype}, expr.reconstruct((key,)), keys, sorted_keys)
+    partition_info[rank_input] = partition_info[sorted_keys] = partition_info[rank] = (
+        partition_info[keys]
+    )
+    return Col(expr.dtype, name), rank, partition_info
 
 
 def _decompose_expr_node(
@@ -496,7 +559,9 @@ def _decompose_expr_node(
     if expr.is_pointwise:
         return expr, input_ir, partition_info, hconcat_shape
     elif isinstance(expr, Len) or (
-        isinstance(expr, Agg) and expr.name in _SUPPORTED_AGGS
+        isinstance(expr, Agg)
+        and expr.name in _SUPPORTED_AGGS
+        and (expr.name != "item" or not _has_literal_column(expr))
     ):
         # This is a supported Agg expression.
         expr, input_ir, partition_info = _decompose_agg_node(
@@ -513,6 +578,18 @@ def _decompose_expr_node(
             names=names,
         )
         return expr, input_ir, partition_info, "unaligned"
+    elif (
+        isinstance(expr, UnaryFunction)
+        and expr.name == "rank"
+        and expr.options[0] == "min"
+        and not _has_literal_column(expr)
+    ):
+        if hconcat_shape == "broadcast":
+            return expr, input_ir, partition_info, hconcat_shape
+        expr, input_ir, partition_info = _decompose_min_rank(
+            expr, input_ir, partition_info, names=names
+        )
+        return expr, input_ir, partition_info, hconcat_shape
     elif isinstance(expr, FixedSizeRollingWindow):
         # TODO: Batch sibling fixed-size rolling expressions that share an
         # input IR so they can reuse one overlap pass.

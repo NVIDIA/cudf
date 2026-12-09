@@ -39,6 +39,7 @@ Forward + return shuffle (non-decomposable aggregations)
 
 from __future__ import annotations
 
+from contextlib import aclosing
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
@@ -109,6 +110,12 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.ir import IR, GroupBy, IRExecutionContext, Select
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.utils import TableSizeStats
+
+if TYPE_CHECKING:
+    from collections.abc import AsyncGenerator
+
+
+type _OriginRoute = tuple[AvailableTableChunk, AvailableTableChunk]
 
 
 @dataclass(frozen=True)
@@ -560,7 +567,8 @@ async def _evaluate_and_route_to_origin(
     duplicated_origin: bool,
 ) -> None:
     """Window-evaluate each local forward partition, then ship rows back to their origin."""
-    async with return_shuffle.inserting() as inserter:
+
+    async def evaluate() -> AsyncGenerator[_OriginRoute, None]:
         for partition_id in forward_shuffle.local_partitions():
             stream = ir_context.get_cuda_stream()
             extracted = await forward_shuffle.extract_chunk(partition_id, stream)
@@ -593,6 +601,30 @@ async def _evaluate_and_route_to_origin(
             )
             del evaluated
             if routed is not None:
+                yield routed
+                del routed
+
+    await _route_to_origin(
+        comm,
+        ir_context,
+        return_shuffle,
+        evaluate(),
+        duplicated_origin=duplicated_origin,
+    )
+
+
+async def _route_to_origin(
+    comm: Communicator,
+    ir_context: IRExecutionContext,
+    return_shuffle: ShuffleManager,
+    results: AsyncGenerator[_OriginRoute | None, None],
+    *,
+    duplicated_origin: bool,
+) -> None:
+    """Send stamped results to the original input owners."""
+    async with aclosing(results), return_shuffle.inserting() as inserter:
+        async for routed in results:
+            if routed:
                 if duplicated_origin:
                     # Duplicated input was inserted by rank 0 only. Every
                     # input owner needs the window result, with the same
@@ -616,7 +648,7 @@ async def _reassemble_input_chunks(
     ir_context: IRExecutionContext,
     return_shuffle: ShuffleManager,
     sequence_numbers: list[int],
-    ir: Over,
+    ir: IR,
     tracer: Any,
 ) -> None:
     """Emit one output chunk per input chunk, in original order."""
@@ -624,7 +656,7 @@ async def _reassemble_input_chunks(
     if n_chunks == 0:
         return
 
-    n_exprs = len(ir.exprs)
+    n_exprs = len(ir.schema)
     chunk_index_column = n_exprs
 
     # TODO: unpack each PackedData piece in repartition_by_index on its own

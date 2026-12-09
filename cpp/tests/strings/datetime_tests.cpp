@@ -777,6 +777,14 @@ TEST_F(StringsDatetimeTest, ToTimestampAmPmCase)
   results = cudf::strings::is_timestamp(sv, "%Y-%m-%d %I:%M %p");
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results,
                                  cudf::test::fixed_width_column_wrapper<bool>({1, 1, 1, 0}));
+
+  // %p is truncated: the timestamp value is undefined but must not read past the string
+  input   = cudf::test::strings_column_wrapper{"2024-01-01 03:30 ", "2024-01-01 03:30 P"};
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%m-%d %I:%M %p");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({0, 0}));
+  EXPECT_NO_THROW(cudf::strings::to_timestamps(cudf::strings_column_view(input),
+                                               cudf::data_type{cudf::type_id::TIMESTAMP_SECONDS},
+                                               "%Y-%m-%d %I:%M %p"));
 }
 
 TEST_F(StringsDatetimeTest, ToTimestampDayOfYear)
@@ -801,6 +809,18 @@ TEST_F(StringsDatetimeTest, ToTimestampDayOfYear)
   input   = cudf::test::strings_column_wrapper{"2023-366", "2024-000", "2024-367"};
   results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%j");
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0}));
+  // %j takes precedence over %m/%d, which are only range checked, like Python strptime
+  input = cudf::test::strings_column_wrapper{"2023-02-29 001", "2023-13-01 001", "2023-02-32 001"};
+  results = cudf::strings::is_timestamp(cudf::strings_column_view(input), "%Y-%m-%d %j");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*results, cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0}));
+  input   = cudf::test::strings_column_wrapper{"2023-02-29 001"};
+  results = cudf::strings::to_timestamps(cudf::strings_column_view(input),
+                                         cudf::data_type{cudf::type_id::TIMESTAMP_DAYS},
+                                         "%Y-%m-%d %j");
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    *results,
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_D, cudf::timestamp_D::rep>({19358}));
+
   input   = cudf::test::strings_column_wrapper{"2023-366"};
   results = cudf::strings::to_timestamps(
     cudf::strings_column_view(input), cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}, "%Y-%j");

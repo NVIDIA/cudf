@@ -624,6 +624,9 @@ struct check_datetime_format {
         case 'j': {
           auto const cv = check_value(ptr, item.length, 1, 366);
           result        = cv.first;
+          if (result) {
+            dateparts.day_of_year = static_cast<int16_t>(parse_int(ptr, item.length).first);
+          }
           bytes_read -= cv.second;
           break;
         }
@@ -712,6 +715,10 @@ struct check_datetime_format {
     auto const year  = dateparts.value().year;
     auto const month = static_cast<uint32_t>(dateparts.value().month);
     auto const day   = static_cast<uint32_t>(dateparts.value().day);
+    // %j takes precedence over %m/%d so only their individual ranges are checked
+    if (dateparts.value().day_of_year > 0) {
+      return month >= 1 && month <= 12 && day >= 1 && day <= 31;
+    }
     return cuda::std::chrono::year_month_day(cuda::std::chrono::year{year},
                                              cuda::std::chrono::month{month},
                                              cuda::std::chrono::day{day})

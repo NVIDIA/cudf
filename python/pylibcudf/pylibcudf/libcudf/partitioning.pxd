@@ -56,7 +56,7 @@ cdef extern from "cudf/partitioning.hpp" namespace "cudf" nogil:
         hash_id hash_function,
         uint32_t seed,
         cudaStream_t stream,
-        device_async_resource_ref mr
+        memory_resources mr
     ) except +libcudf_exception_handler
 
     cdef pair[unique_ptr[table], vector[libcudf_types.size_type]] \

@@ -167,6 +167,7 @@ extensions = [
     "sphinx.ext.autosummary",
     "sphinx_copybutton",
     "sphinx_remove_toctrees",
+    "sphinxcontrib.mermaid",
     "sphinx.ext.linkcode",
     "numpydoc",
     "IPython.sphinxext.ipython_console_highlighting",
@@ -873,6 +874,7 @@ nitpick_ignore = [
     ("py:class", "pl.Expr"),
     ("py:class", "pl.GPUEngine"),
     ("py:class", "pl.LazyFrame"),
+    ("py:class", "pl.QueryOptFlags"),
     ("py:class", "polars.LazyFrame"),
     ("py:class", "polars.DataFrame"),
     ("py:class", "polars.dataframe.frame.DataFrame"),
@@ -1052,7 +1054,7 @@ def register_sections_as_label(app: Sphinx, document: Node) -> None:
 
 
 _libcudf_developer_guide_documents = {
-    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/DEVELOPER_GUIDE",
+    "DEVELOPER_GUIDE.md": "libcudf/developer_guide/index",
     "DOCUMENTATION.md": "libcudf/developer_guide/DOCUMENTATION",
     "TESTING.md": "libcudf/developer_guide/TESTING",
     "BENCHMARKING.md": "libcudf/developer_guide/BENCHMARKING",

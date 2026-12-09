@@ -65,7 +65,6 @@ async def pushdown_filter_actor(
         chs_in=(ch_target,),
         chs_out=(ch_out,),
         chs_aux=(ch_domain,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -76,8 +75,6 @@ async def pushdown_filter_actor(
                 recv_metadata(ch_domain, context),
             )
             dynamic_planning = executor.dynamic_planning
-            if dynamic_planning is None:
-                raise ValueError("Standalone prefilters require dynamic planning")
             collected_samples = await sample_inputs(
                 context,
                 comm,
@@ -137,7 +134,6 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
-                        trace_ir=ir,
                     ),
                 )
             else:
@@ -158,7 +154,6 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
-                        trace_ir=ir,
                     )
                 )
                 execution.add_task(
@@ -168,7 +163,6 @@ async def pushdown_filter_actor(
                         ch_domain,
                         domain_sample.local_sample.chunks,
                         domain_metadata,
-                        trace_ir=ir,
                     )
                 )
                 add_prefilter(
@@ -188,7 +182,6 @@ async def pushdown_filter_actor(
                 async with shutdown_on_error(
                     context,
                     chs_aux=execution.channels,
-                    trace_ir=ir,
                     ir_context=ir_context,
                 ):
                     await gather_in_task_group(*execution.tasks)

@@ -43,6 +43,7 @@ from cudf_polars.utils.cuda_stream import stream_ordered_after
 if TYPE_CHECKING:
     from collections.abc import AsyncIterator, Sequence
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -116,7 +117,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
         self,
         cursor: BufferedChunkT,
         chunks: Sequence[BufferedChunkT],
-    ) -> TableChunk:
+    ) -> AvailableTableChunk:
         """
         Evaluate one owned cursor with its required overlap.
 
@@ -286,7 +287,7 @@ async def rolling_actor(
 ) -> None:
     """Streaming actor for rolling operations."""
     async with shutdown_on_error(
-        context, chs_in=(ch_in,), chs_out=(ch_out,), trace_ir=ir, ir_context=ir_context
+        context, chs_in=(ch_in,), chs_out=(ch_out,), ir_context=ir_context
     ) as actor_scope:
         tracer = actor_scope.tracer
         ir_context = actor_scope.require_ir_context()

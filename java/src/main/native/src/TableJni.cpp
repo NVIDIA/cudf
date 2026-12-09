@@ -17,6 +17,7 @@
 #include <cudf/concatenate.hpp>
 #include <cudf/contiguous_split.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/groupby.hpp>
 #include <cudf/interop.hpp>
@@ -926,7 +927,7 @@ jlongArray mixed_join_size(JNIEnv* env,
       throw std::runtime_error("Too many values in device buffer to convert into a column");
     }
     auto col_size = static_cast<size_type>(matches_per_row->size());
-    auto col_data = matches_per_row->release();
+    auto col_data = std::move(*matches_per_row);
     cudf::jni::native_jlongArray result(env, 2);
     result[0] = static_cast<jlong>(join_size);
     result[1] =
@@ -2342,6 +2343,7 @@ Java_ai_rapids_cudf_ParquetTableWriter_writeParquetBufferBegin(JNIEnv* env,
                                                                jlong j_max_dictionary_size,
                                                                jint j_dictionary_policy,
                                                                jint j_stats_freq,
+                                                               jint j_stats_truncate_length,
                                                                jbooleanArray j_isInt96,
                                                                jintArray j_precisions,
                                                                jbooleanArray j_is_map,
@@ -2402,6 +2404,7 @@ Java_ai_rapids_cudf_ParquetTableWriter_writeParquetBufferBegin(JNIEnv* env,
         .max_dictionary_size(j_max_dictionary_size)
         .dictionary_policy(static_cast<cudf::io::dictionary_policy>(j_dictionary_policy))
         .stats_level(static_cast<statistics_freq>(j_stats_freq))
+        .statistics_truncate_length(j_stats_truncate_length)
         .key_value_metadata({kv_metadata})
         .compression_statistics(stats)
         .build();
@@ -2428,6 +2431,7 @@ Java_ai_rapids_cudf_ParquetTableWriter_writeParquetFileBegin(JNIEnv* env,
                                                              jlong j_max_dictionary_size,
                                                              jint j_dictionary_policy,
                                                              jint j_stats_freq,
+                                                             jint j_stats_truncate_length,
                                                              jbooleanArray j_isInt96,
                                                              jintArray j_precisions,
                                                              jbooleanArray j_is_map,
@@ -2486,6 +2490,7 @@ Java_ai_rapids_cudf_ParquetTableWriter_writeParquetFileBegin(JNIEnv* env,
         .max_dictionary_size(j_max_dictionary_size)
         .dictionary_policy(static_cast<cudf::io::dictionary_policy>(j_dictionary_policy))
         .stats_level(static_cast<statistics_freq>(j_stats_freq))
+        .statistics_truncate_length(j_stats_truncate_length)
         .key_value_metadata({kv_metadata})
         .compression_statistics(stats)
         .build();
@@ -3699,13 +3704,20 @@ Java_ai_rapids_cudf_Table_filterJoinGatherMaps(JNIEnv* env,
     auto const condition   = reinterpret_cast<cudf::jni::ast::compiled_expr const*>(j_condition);
     auto const join_kind   = static_cast<cudf::join_kind>(j_join_kind);
 
-    return cudf::jni::gather_maps_to_java(env,
-                                          cudf::filter_join_indices(*left_table,
-                                                                    *right_table,
-                                                                    left_indices,
-                                                                    right_indices,
-                                                                    condition->get_top_expression(),
-                                                                    join_kind));
+    return cudf::jni::gather_maps_to_java(
+      env,
+      condition->is_jit() ? cudf::filter_join_indices_jit(*left_table,
+                                                          *right_table,
+                                                          left_indices,
+                                                          right_indices,
+                                                          condition->get_jit_top_expression(),
+                                                          join_kind)
+                          : cudf::filter_join_indices(*left_table,
+                                                      *right_table,
+                                                      left_indices,
+                                                      right_indices,
+                                                      condition->get_top_expression(),
+                                                      join_kind));
   }
   JNI_CATCH(env, NULL);
 }
@@ -4095,6 +4107,49 @@ JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_hashPartition(JNIEnv* env
     return convert_table_with_row_count_for_return(env, partitioned_table);
   }
   JNI_CATCH(env, NULL);
+}
+
+JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Table_hashPartitionIndices(JNIEnv* env,
+                                                                       jclass,
+                                                                       jlong input_table,
+                                                                       jintArray columns_to_hash,
+                                                                       jint hash_function,
+                                                                       jint number_of_partitions,
+                                                                       jboolean stable,
+                                                                       jint seed,
+                                                                       jintArray output_offsets)
+{
+  JNI_NULL_CHECK(env, input_table, "input table is null", 0);
+  JNI_NULL_CHECK(env, columns_to_hash, "columns_to_hash is null", 0);
+  JNI_NULL_CHECK(env, output_offsets, "output_offsets is null", 0);
+  JNI_ARG_CHECK(env, number_of_partitions > 0, "number_of_partitions is zero", 0);
+
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    auto const hash_func = static_cast<cudf::hash_id>(hash_function);
+    auto const hash_seed = static_cast<uint32_t>(seed);
+    auto const order     = stable ? cudf::partition_order::STABLE : cudf::partition_order::UNSTABLE;
+    auto const n_input_table = reinterpret_cast<cudf::table_view const*>(input_table);
+    cudf::jni::native_jintArray n_columns_to_hash(env, columns_to_hash);
+    JNI_ARG_CHECK(env, n_columns_to_hash.size() > 0, "columns_to_hash is zero", 0);
+
+    std::vector<cudf::size_type> columns_to_hash_vec(n_columns_to_hash.begin(),
+                                                     n_columns_to_hash.end());
+
+    auto [gather_map, partition_offsets] =
+      cudf::hash_partition_indices(n_input_table->select(columns_to_hash_vec),
+                                   number_of_partitions,
+                                   order,
+                                   hash_func,
+                                   hash_seed);
+
+    cudf::jni::native_jintArray n_output_offsets(env, output_offsets);
+    std::copy(partition_offsets.begin(), partition_offsets.end(), n_output_offsets.begin());
+
+    return release_as_jlong(gather_map);
+  }
+  JNI_CATCH(env, 0);
 }
 
 JNIEXPORT jlongArray JNICALL Java_ai_rapids_cudf_Table_roundRobinPartition(JNIEnv* env,
@@ -5123,8 +5178,11 @@ Java_ai_rapids_cudf_Table_contiguousSplitGroups(JNIEnv* env,
       auto end        = std::cend(split_indices);
       auto const size = cudf::distance(begin, end);
       auto const vec  = thrust::host_vector<cudf::size_type>(begin, end);
-      auto buf =
-        rmm::device_buffer{vec.data(), size * sizeof(cudf::size_type), cudf::get_default_stream()};
+      auto buf        = cuda::device_buffer<cudf::size_type>{cudf::get_default_stream(),
+                                                             cudf::get_current_device_resource_ref(),
+                                                             vec.data(),
+                                                             vec.data() + size};
+      cudf::detail::sync_stream(cudf::get_default_stream());
       auto gather_map_col =
         std::make_unique<cudf::column>(cudf::data_type{cudf::type_id::INT32},
                                        size,

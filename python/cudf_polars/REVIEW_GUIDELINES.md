@@ -88,7 +88,9 @@ replay channels, and side or filter channels. Side channels go in
 ```python
 # Bad: the replay channel is not shut down on error, so peers hang
 ch_replay = context.create_channel()
-async with shutdown_on_error(context, chs_in=(ch_in,), chs_out=(ch_out,), trace_ir=ir):
+async with shutdown_on_error(
+    context, chs_in=(ch_in,), chs_out=(ch_out,), ir_context=ir_context
+):
     ...
 
 # Good
@@ -98,7 +100,6 @@ async with shutdown_on_error(
     chs_in=(ch_in,),
     chs_out=(ch_out,),
     chs_aux=(ch_replay,),
-    trace_ir=ir,
     ir_context=ir_context,
 ) as actor_scope:
     ...
@@ -179,6 +180,15 @@ with opaque_memory_usage(
 - Release device chunks before long host-only work.
 - Finish reading `chunk.table_view()` before moving the chunk into a
   `Message` or `ChunkStore`. Spilling can free the buffer after that.
+- Only `AvailableTableChunk` has `table_view()`. It is a type in the
+  `cudf_streaming` stubs, returned by `make_available*`,
+  `make_table_chunks_available_or_wait` and `from_pylibcudf_table`. Annotate
+  a chunk that is known to be on device as `AvailableTableChunk`, and check a
+  chunk with `TableChunk.is_available(chunk)`, which narrows it. Do not use
+  `cast` or `# type: ignore` to call `table_view()` on a `TableChunk`. mypy
+  does not catch `table_view()` after the chunk is consumed by a call such as
+  `make_available()`, or moved into a `Message` or `ChunkStore`, because the
+  variable keeps its type.
 
 ```python
 # Bad: unspills just to count rows
@@ -214,7 +224,9 @@ with set_memory_resource(mr):
 
 If a shuffle, allgather, or `SparseAlltoall` is never told that insertion
 is finished, the worker aborts. Finish insertion on every path, including
-errors and cancellation. Clear temporary `ChunkStore`s in `finally`.
+errors and cancellation. Use `ChunkStore` as a context manager at its final
+owner when practical. Producers that hand off a store must clean up failures
+before the handoff.
 
 Release every collective when it is no longer needed. Otherwise its
 unextracted data stays alive until the Python garbage collector frees it,
@@ -372,13 +384,51 @@ if left_count == 1 or right_count == 1:
     return broadcast_join(...)
 ```
 
-### Empty ranks and side-effecting actors
+### Require empty chunks only for a specific semantic or protocol reason
 
-- A rank or channel with no chunks must still send a correctly typed empty
-  chunk (`empty_table_chunk(ir, context, stream)`) and still take part in
-  collectives.
-- Sink, write, and callback actors must act on one rank only when the input
-  metadata is `duplicated`. The other ranks must still drain their input.
+A data channel may send metadata and then end without sending any data
+chunks. Distinguish **zero chunks**, **a zero-row chunk with a schema**, and
+**a zero-column table**. They are not always interchangeable, but an empty
+rank does not by itself require a data chunk.
+`ChannelMetadata.local_count` is an estimate, not an exact message-count
+promise: `local_count=1` alone does not require emitting an empty chunk.
+
+Require a correctly typed empty chunk only when a concrete consumer or
+operation needs it:
+
+- **Evaluation on empty input must still produce a result.** Global reductions
+  such as `len()` and `sum()`, and scalar selections, can produce a row even
+  when their input has no rows. Evaluate the operation on a typed empty
+  input at the boundary responsible for that result; merely forwarding an
+  empty output chunk would lose the scalar result. `chunkwise_evaluate`
+  supports this through `handle_empty_input=True`.
+- **A protocol requires a data item for a partition, sequence slot, or
+  completion result.** For example, paired chunkwise joins require matching
+  partition sequence numbers, and sink actors emit an empty result chunk on
+  completion. Preserve the specific protocol; do not apply its requirement
+  to unrelated channels.
+- **Materialization needs the schema after receiving no data.** An AllGather
+  with no inserted chunks can produce a zero-column table. Restore the
+  expected schema with `empty_table_chunk` where that result becomes a typed
+  table. This does not require every input rank to insert an empty chunk.
+
+Otherwise, metadata followed by end-of-stream is sufficient. Pass-through,
+fanout, and replay actors do not need to manufacture data for an empty
+input. The final result collector can construct a typed empty result from
+`ir.schema` when no chunks arrive. Multi-input consumers may construct an
+empty operand locally, as `default_node_multi` does when another input has
+rows; upstream producers need not all emit placeholders.
+
+All ranks must still participate in required collectives and finish
+insertion, including ranks that insert zero chunks. A reviewer requesting
+an empty chunk must identify the consumer or protocol and explain the
+incorrect result or failure without it. An empty local rank or an estimated
+chunk count is insufficient evidence.
+
+### Drain duplicated input in side-effecting actors
+
+Sink, write, and callback actors must act on one rank only when the input
+metadata is `duplicated`. The other ranks must still drain their input.
 
 ## Translation
 

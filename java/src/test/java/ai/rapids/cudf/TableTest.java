@@ -14,16 +14,21 @@ import ai.rapids.cudf.HostColumnVector.ListType;
 import ai.rapids.cudf.HostColumnVector.StructData;
 import ai.rapids.cudf.HostColumnVector.StructType;
 
+import ai.rapids.cudf.ast.AstExpression;
 import ai.rapids.cudf.ast.BinaryOperation;
 import ai.rapids.cudf.ast.BinaryOperator;
 import ai.rapids.cudf.ast.ColumnReference;
 import ai.rapids.cudf.ast.CompiledExpression;
+import ai.rapids.cudf.ast.JitErrorPolicy;
+import ai.rapids.cudf.ast.JitOperation;
+import ai.rapids.cudf.ast.JitOperator;
 import ai.rapids.cudf.ast.TableReference;
 import com.google.common.base.Charsets;
 import com.google.common.collect.Lists;
 import com.google.common.collect.Maps;
 import org.apache.hadoop.conf.Configuration;
 import org.apache.hadoop.fs.Path;
+import org.apache.parquet.column.statistics.Statistics;
 import org.apache.parquet.hadoop.ParquetFileReader;
 import org.apache.parquet.hadoop.util.HadoopInputFile;
 import org.apache.parquet.schema.GroupType;
@@ -55,6 +60,7 @@ import static ai.rapids.cudf.AssertUtils.assertPartialColumnsAreEqual;
 import static ai.rapids.cudf.AssertUtils.assertPartialTablesAreEqual;
 import static ai.rapids.cudf.AssertUtils.assertTableTypes;
 import static ai.rapids.cudf.AssertUtils.assertTablesAreEqual;
+import static ai.rapids.cudf.AssertUtils.assertThrowsWithMessageMatching;
 import static ai.rapids.cudf.ColumnWriterOptions.mapColumn;
 import static ai.rapids.cudf.ParquetWriterOptions.listBuilder;
 import static ai.rapids.cudf.ParquetWriterOptions.structBuilder;
@@ -614,8 +620,9 @@ public class TableTest extends CudfTestBase {
       .withNormalizeSingleQuotes(false)
       .build();
     try (MultiBufferDataSource source = sourceFrom(TEST_JSON_SINGLE_QUOTES_FILE)) {
-      assertThrows(CudfException.class, () ->
-        Table.readJSON(schema, opts, source));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: The logical stack is not empty!",
+          () -> Table.readJSON(schema, opts, source));
     }
   }
 
@@ -1017,8 +1024,9 @@ public class TableTest extends CudfTestBase {
             .withLines(true)
             .withMixedTypesAsStrings(false)
             .build();
-    assertThrows(CudfException.class, () ->
-      Table.readJSON(schema, opts, TEST_MIXED_TYPE_2_JSON));
+    assertThrowsWithMessageMatching(CudfException.class,
+        "CUDF failure at: \\S+:\\d+: A mix of lists and structs within the same column is not supported",
+        () -> Table.readJSON(schema, opts, TEST_MIXED_TYPE_2_JSON));
   }
 
   @Test
@@ -1103,8 +1111,9 @@ public class TableTest extends CudfTestBase {
               .withLines(true)
               .withRecoverWithNull(false)
               .build();
-      assertThrows(CudfException.class, () ->
-        Table.readJSON(schema, opts, TEST_JSON_ERROR_FILE));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: JSON Parser encountered an invalid format at location 68",
+          () -> Table.readJSON(schema, opts, TEST_JSON_ERROR_FILE));
     }
   }
 
@@ -3267,6 +3276,116 @@ public class TableTest extends CudfTestBase {
   }
 
   @Test
+  void testFilterJoinGatherMapsJitMatchesAst() {
+    final int inv = Integer.MIN_VALUE;
+    BinaryOperation expression = new BinaryOperation(BinaryOperator.GREATER,
+        new ColumnReference(0, TableReference.LEFT),
+        new ColumnReference(0, TableReference.RIGHT));
+    try (Table leftKeys = new Table.TestBuilder().column(1, 2).build();
+         Table rightKeys = new Table.TestBuilder().column(1, 3).build();
+         Table leftConditional = new Table.TestBuilder().column(10, 20).build();
+         Table rightConditional = new Table.TestBuilder().column(5, 30).build();
+         HashJoin rightHash = new HashJoin(rightKeys, false);
+         CompiledExpression astCondition = expression.compile();
+         CompiledExpression jitCondition = expression.compileJit()) {
+      for (JoinKind kind : JoinKind.values()) {
+        int[] expectedLeft = kind == JoinKind.INNER ? new int[]{0} :
+            kind == JoinKind.LEFT ? new int[]{0, 1} : new int[]{inv, 0, 1};
+        int[] expectedRight = kind == JoinKind.INNER ? new int[]{0} :
+            kind == JoinKind.LEFT ? new int[]{0, inv} : new int[]{1, 0, inv};
+        try (ColumnVector expectedLeftColumn = ColumnVector.fromInts(expectedLeft);
+             ColumnVector expectedRightColumn = ColumnVector.fromInts(expectedRight);
+             Table expected = new Table(expectedLeftColumn, expectedRightColumn)) {
+          GatherMap[] equalityMaps = equalityJoinGatherMaps(leftKeys, rightHash, kind);
+          try (GatherMap leftEqualityMap = equalityMaps[0];
+               GatherMap rightEqualityMap = equalityMaps[1]) {
+            GatherMap[] astMaps = Table.filterJoinGatherMaps(
+                leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+                astCondition, kind);
+            try (GatherMap astLeft = astMaps[0]; GatherMap astRight = astMaps[1]) {
+              assertGatherMapsEqualUnordered(expected, astMaps);
+            }
+            GatherMap[] jitMaps = Table.filterJoinGatherMaps(
+                leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+                jitCondition, kind);
+            try (GatherMap jitLeft = jitMaps[0]; GatherMap jitRight = jitMaps[1]) {
+              assertGatherMapsEqualUnordered(expected, jitMaps);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testFilterJoinGatherMapsJitWithJitOperation() {
+    final int inv = Integer.MIN_VALUE;
+    // left.price * left.qty > right.limit, where an overflowing product never matches.
+    AstExpression expression = new BinaryOperation(BinaryOperator.GREATER,
+        new JitOperation(JitOperator.MUL_OVERFLOW, JitErrorPolicy.NULLIFY,
+            new ColumnReference(0, TableReference.LEFT),
+            new ColumnReference(1, TableReference.LEFT)),
+        new ColumnReference(0, TableReference.RIGHT));
+    try (Table leftKeys = new Table.TestBuilder().column(1, 1, 1, 2).build();
+         Table rightKeys = new Table.TestBuilder().column(1, 2).build();
+         Table leftConditional = new Table.TestBuilder()
+             .column(2, 10, 100000, 3)
+             .column(3, 1, 100000, 5)
+             .build();
+         Table rightConditional = new Table.TestBuilder().column(5, 20).build();
+         HashJoin rightHash = new HashJoin(rightKeys, false);
+         CompiledExpression condition = expression.compileJit()) {
+      for (JoinKind kind : JoinKind.values()) {
+        int[] expectedLeft = kind == JoinKind.INNER ? new int[]{0, 1} :
+            kind == JoinKind.LEFT ? new int[]{0, 1, 2, 3} : new int[]{inv, 0, 1, 2, 3};
+        int[] expectedRight = kind == JoinKind.INNER ? new int[]{0, 0} :
+            kind == JoinKind.LEFT ? new int[]{0, 0, inv, inv} : new int[]{1, 0, 0, inv, inv};
+        try (ColumnVector expectedLeftColumn = ColumnVector.fromInts(expectedLeft);
+             ColumnVector expectedRightColumn = ColumnVector.fromInts(expectedRight);
+             Table expected = new Table(expectedLeftColumn, expectedRightColumn)) {
+          GatherMap[] equalityMaps = equalityJoinGatherMaps(leftKeys, rightHash, kind);
+          try (GatherMap leftEqualityMap = equalityMaps[0];
+               GatherMap rightEqualityMap = equalityMaps[1]) {
+            GatherMap[] filteredMaps = Table.filterJoinGatherMaps(
+                leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+                condition, kind);
+            try (GatherMap leftFilteredMap = filteredMaps[0];
+                 GatherMap rightFilteredMap = filteredMaps[1]) {
+              assertGatherMapsEqualUnordered(expected, filteredMaps);
+            }
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testFilterJoinGatherMapsJitPropagatesEvaluationError() {
+    AstExpression expression = new BinaryOperation(BinaryOperator.GREATER,
+        new JitOperation(JitOperator.MUL_OVERFLOW,
+            new ColumnReference(0, TableReference.LEFT),
+            new ColumnReference(1, TableReference.LEFT)),
+        new ColumnReference(0, TableReference.RIGHT));
+    try (Table leftKeys = new Table.TestBuilder().column(1, 1).build();
+         Table rightKeys = new Table.TestBuilder().column(1).build();
+         Table leftConditional = new Table.TestBuilder()
+             .column(2, 100000)
+             .column(3, 100000)
+             .build();
+         Table rightConditional = new Table.TestBuilder().column(5).build();
+         HashJoin rightHash = new HashJoin(rightKeys, false);
+         CompiledExpression condition = expression.compileJit()) {
+      GatherMap[] equalityMaps = leftKeys.innerJoinGatherMaps(rightHash);
+      try (GatherMap leftEqualityMap = equalityMaps[0];
+           GatherMap rightEqualityMap = equalityMaps[1]) {
+        assertThrows(CudfException.class, () -> Table.filterJoinGatherMaps(
+            leftEqualityMap, rightEqualityMap, leftConditional, rightConditional,
+            condition, JoinKind.INNER));
+      }
+    }
+  }
+
+  @Test
   void testFilterJoinGatherMapsRejectsMismatchedMaps() {
     BinaryOperation expression = new BinaryOperation(BinaryOperator.GREATER,
         new ColumnReference(0, TableReference.LEFT),
@@ -4345,8 +4464,12 @@ public class TableTest extends CudfTestBase {
             .column(.3)
             .column(.7)
             .build()) {
-      assertThrows(CudfException.class, () -> getBoundsCv(descFlags, true, table, values));
-      assertThrows(CudfException.class, () ->  getBoundsCv(descFlags, false, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, true, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, false, table, values));
     }
   }
 
@@ -4362,8 +4485,12 @@ public class TableTest extends CudfTestBase {
             .column(120)
             .column(.3)
             .build()) {
-      assertThrows(CudfException.class, () -> getBoundsCv(descFlags, true, table, values));
-      assertThrows(CudfException.class, () -> getBoundsCv(descFlags, false, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, true, table, values));
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Cannot compare tables with different number of columns",
+          () -> getBoundsCv(descFlags, false, table, values));
     }
   }
 
@@ -4653,8 +4780,9 @@ public class TableTest extends CudfTestBase {
         .column(1f,2f,3f,4f,5f)
         .column(6,7,8,9,10)
         .build()) {
-      assertThrows(CudfException.class, () -> t.interleaveColumns(),
-          "All columns must have the same data type in interleave_columns");
+      assertThrowsWithMessageMatching(CudfException.class,
+          "CUDF failure at: \\S+:\\d+: Input columns must have the same type",
+          t::interleaveColumns);
     }
   }
 
@@ -5027,6 +5155,80 @@ public class TableTest extends CudfTestBase {
           }
           assertTrue(expected.isEmpty());
         }
+      }
+    }
+  }
+
+  @Test
+  void testHashPartitionIndices() {
+    final int count = 1024 * 1024;
+    final int numParts = 5;
+    try (ColumnVector aIn = ColumnVector.build(DType.INT64, count, Range.appendLongs(count));
+         ColumnVector bIn = ColumnVector.build(DType.INT32, count, (b) -> {
+           for (int i = 0; i < count; i++) {
+             b.append(i / 2);
+           }
+         });
+         Table input = new Table(aIn, bIn)) {
+      for (boolean stable : new boolean[]{true, false}) {
+        try (HashPartitionIndices indices = input.onColumns(1).hashPartitionIndices(numParts, stable);
+             PartitionedTable expected = input.onColumns(1).hashPartition(numParts);
+             Table gathered = input.gather(indices.getGatherMap());
+             HostColumnVector mapHost = indices.getGatherMap().copyToHost();
+             HostColumnVector gatheredA = gathered.getColumn(0).copyToHost();
+             HostColumnVector expectedA = expected.getColumn(0).copyToHost()) {
+          int[] offsets = indices.getPartitionOffsets();
+          assertEquals(numParts + 1, offsets.length);
+          assertEquals(0, offsets[0]);
+          assertEquals(count, offsets[numParts]);
+          assertEquals(DType.INT32, indices.getGatherMap().getType());
+          assertEquals(count, indices.getGatherMap().getRowCount());
+          assertArrayEquals(expected.getPartitions(), offsets);
+          for (int p = 0; p < numParts; p++) {
+            HashSet<Long> expectedRows = new HashSet<>();
+            HashSet<Long> actualRows = new HashSet<>();
+            for (int i = offsets[p]; i < offsets[p + 1]; i++) {
+              expectedRows.add(expectedA.getLong(i));
+              actualRows.add(gatheredA.getLong(i));
+              if (stable && i > offsets[p]) {
+                assertTrue(mapHost.getInt(i - 1) < mapHost.getInt(i));
+              }
+            }
+            assertEquals(expectedRows, actualRows, "partition " + p);
+          }
+        }
+      }
+    }
+  }
+
+  @Test
+  void testHashPartitionIndicesStableSeed() {
+    try (Table input = new Table.TestBuilder()
+             .column(5, 3, 5, 1, 3, 5, null, 1, null)
+             .build();
+         HashPartitionIndices indices =
+             input.onColumns(0).hashPartitionIndices(HashType.MURMUR3, 3, true, 42);
+         PartitionedTable expected = input.onColumns(0).hashPartition(HashType.MURMUR3, 3, 42);
+         Table gathered = input.gather(indices.getGatherMap());
+         HostColumnVector mapHost = indices.getGatherMap().copyToHost();
+         HostColumnVector gatheredHost = gathered.getColumn(0).copyToHost();
+         HostColumnVector expectedHost = expected.getColumn(0).copyToHost()) {
+      int[] offsets = indices.getPartitionOffsets();
+      assertArrayEquals(expected.getPartitions(), offsets);
+      // hashPartition does not preserve row order within a partition, so compare value counts
+      for (int p = 0; p + 1 < offsets.length; p++) {
+        Map<Integer, Integer> expectedCounts = new HashMap<>();
+        Map<Integer, Integer> actualCounts = new HashMap<>();
+        for (int i = offsets[p]; i < offsets[p + 1]; i++) {
+          Integer expectedValue = expectedHost.isNull(i) ? null : expectedHost.getInt(i);
+          Integer actualValue = gatheredHost.isNull(i) ? null : gatheredHost.getInt(i);
+          expectedCounts.merge(expectedValue, 1, Integer::sum);
+          actualCounts.merge(actualValue, 1, Integer::sum);
+          if (i > offsets[p]) {
+            assertTrue(mapHost.getInt(i - 1) < mapHost.getInt(i));
+          }
+        }
+        assertEquals(expectedCounts, actualCounts, "partition " + p);
       }
     }
   }
@@ -11129,6 +11331,35 @@ public class TableTest extends CudfTestBase {
         assertTablesAreEqual(table0, table2);
       }
     }
+  }
+
+  @Test
+  void testParquetWriteStatisticsTruncateLength() throws IOException {
+    String longString = String.join("", Collections.nCopies(100, "a"));
+    for (int truncateLength : new int[]{8, 0}) {
+      try (TempFile tempFile = TempFile.create("test-stats-truncate", ".parquet");
+           Table table0 = new Table.TestBuilder().column(longString, longString).build()) {
+        File file = tempFile.getFile();
+        ParquetWriterOptions options = ParquetWriterOptions.builder()
+            .withNonNullableColumns("a")
+            .withStatisticsTruncateLength(truncateLength)
+            .build();
+        try (TableWriter writer = Table.writeParquetChunked(options, file.getAbsoluteFile())) {
+          writer.write(table0);
+        }
+        try (ParquetFileReader reader = ParquetFileReader.open(HadoopInputFile.fromPath(
+            new Path(file.getAbsolutePath()), new Configuration()))) {
+          // 0 keeps the full values, otherwise min/max are truncated to `truncateLength` bytes
+          Statistics<?> stats = reader.getFooter().getBlocks().get(0).getColumns().get(0)
+              .getStatistics();
+          int expectedLength = truncateLength == 0 ? longString.length() : truncateLength;
+          assertEquals(expectedLength, stats.getMinBytes().length);
+          assertEquals(expectedLength, stats.getMaxBytes().length);
+        }
+      }
+    }
+    assertThrows(IllegalArgumentException.class,
+        () -> ParquetWriterOptions.builder().withStatisticsTruncateLength(-1));
   }
 
   @Test

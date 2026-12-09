@@ -1913,7 +1913,7 @@ TEST_F(ContiguousSplitUntypedTest, OffsetAlignment)
     auto long_str =
       cudf::make_strings_column(12,
                                 long_offsets.release(),
-                                std::move(*contents.data),
+                                std::move(*contents.data).template as_type<char>(),
                                 0,
                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
     cudf::strings_column_view scv(*long_str);

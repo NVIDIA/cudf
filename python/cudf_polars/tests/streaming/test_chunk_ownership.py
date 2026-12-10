@@ -355,8 +355,9 @@ def test_consume_chunk_append_reuses_and_spills_backing(
 
 @pytest.mark.parametrize("packed_input", [False, True])
 @pytest.mark.parametrize("append_count", [0, 2], ids=["direct", "after-appends"])
-def test_consume_projection_reclaims_dropped_allocation(
-    spmd_engine_factory, packed_input, append_count
+@pytest.mark.parametrize("overwrite", [False, True], ids=["projection", "overwrite"])
+def test_consume_reclaims_dropped_allocation(
+    spmd_engine_factory, packed_input, append_count, overwrite
 ):
     engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
     context = engine.context
@@ -395,12 +396,22 @@ def test_consume_projection_reclaims_dropped_allocation(
 
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
     chunk, host = _append_columns(context, chunk, host, append_count, ir_context)
-    ir = Select(
-        {"b": dtype},
-        [NamedExpr("b", Col(dtype, "b"))],
-        should_broadcast=True,
-        df=DataFrameScan(dict.fromkeys(host.columns, dtype), host._df, None),
-    )
+    schema = dict.fromkeys(host.columns, dtype)
+    scan = DataFrameScan(schema, host._df, None)
+    if overwrite:
+        add = BinOp(
+            dtype, plc.binaryop.BinaryOperator.ADD, Col(dtype, "a"), Literal(dtype, 1)
+        )
+        ir = HStack(schema, [NamedExpr("a", add)], should_broadcast=True, df=scan)
+        host = host.with_columns(pl.col("a") + 1)
+    else:
+        ir = Select(
+            {"b": dtype},
+            [NamedExpr("b", Col(dtype, "b"))],
+            should_broadcast=True,
+            df=scan,
+        )
+        host = host.select("b")
     result = asyncio.run(
         utils.evaluate_chunk(
             context,
@@ -413,13 +424,17 @@ def test_consume_projection_reclaims_dropped_allocation(
     del chunk
     assert result.is_spillable()
     result.stream.synchronize()
-    assert (result.table_view().columns()[0].data().ptr != original_ptr) == packed_input
-    expected = input_bytes // 2
+    retained = result.table_view().columns()[host.columns.index("b")]
+    assert (retained.data().ptr != original_ptr) == packed_input
+    del retained
+    expected = input_bytes // 2 * host.width
     assert result.data_alloc_size(MemoryType.DEVICE) == expected
     assert mr.current_allocated - initial == expected
 
     restored = _spill_and_restore(result, br, expected, initial)
-    assert restored.table_view().columns()[0].to_pylist() == host["b"].to_list()
+    assert [col.to_pylist() for col in restored.table_view().columns()] == [
+        col.to_list() for col in host
+    ]
 
 
 def _spill_and_restore(result, br, expected, remaining_device_bytes):

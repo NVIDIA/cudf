@@ -561,24 +561,25 @@ def _try_append_to_consumed_chunk(
     return output
 
 
-def _try_project_consumed_chunk(
+def _try_rebuild_consumed_chunk(
     chunk: TableChunk, result: DataFrame, source: DataFrame, br: BufferResource
 ) -> TableChunk | None:
-    """Give a projection its retained allocations without holding the input chunk."""
+    """Transfer retained allocations and release any dropped input allocations."""
     original = chunk._consumable_table()
     if original is None:
         return None
 
     indices = {id(column.obj): i for i, column in enumerate(source.columns)}
     selected = [indices.get(id(column.obj)) for column in result.columns]
-    if None in selected or len(set(selected)) != len(selected):
+    retained = {index for index in selected if index is not None}
+    if not retained or len(retained) != sum(index is not None for index in selected):
         return None
 
     columns = original.columns()
     sizes = []
     owners = set()
     for column in columns:
-        # A projection must be able to release each dropped allocation independently.
+        # Retained columns must be separable from allocations the output drops.
         allocation = _independent_column_buffer(column)
         if allocation is None or id(allocation) in owners:
             return None
@@ -587,14 +588,26 @@ def _try_project_consumed_chunk(
     if sum(sizes) != chunk.data_alloc_size():
         return None
 
-    retained = [index for index in selected if index is not None]
+    output_columns = []
+    output_bytes = 0
+    for output_column, index in zip(result.columns, selected, strict=True):
+        if index is not None:
+            output_columns.append(columns[index])
+            output_bytes += sizes[index]
+        else:
+            allocation = _independent_column_buffer(output_column.obj)
+            if allocation is None or id(allocation) in owners:
+                return None
+            owners.add(id(allocation))
+            output_columns.append(output_column.obj)
+            output_bytes += allocation.size
     output = TableChunk.from_pylibcudf_table(
-        plc.Table([columns[i] for i in retained], num_rows=result.num_rows),
+        plc.Table(output_columns, num_rows=result.num_rows),
         result.stream,
         exclusive_view=True,
         br=br,
     )
-    if output.data_alloc_size() != sum(sizes[i] for i in retained):
+    if output.data_alloc_size() != output_bytes:
         return None
     return output
 
@@ -642,33 +655,28 @@ def _evaluate_chunk_sync(
         consume_input
         and chunk.is_spillable()
         and result.num_rows == handoff_input.num_rows
-        and 0 < result.num_columns < handoff_input.num_columns
-        and (projected := _try_project_consumed_chunk(chunk, result, handoff_input, br))
-        is not None
     ):
-        return projected
-
-    if (
-        consume_input
-        and chunk.is_spillable()
-        and result.num_rows == handoff_input.num_rows
-        and result.num_columns >= handoff_input.num_columns
-        and all(
+        if result.num_columns >= handoff_input.num_columns and all(
             output.obj is source.obj
             for output, source in zip(
                 result.columns[: handoff_input.num_columns],
                 handoff_input.columns,
                 strict=True,
             )
-        )
-    ):
-        if result.num_columns == handoff_input.num_columns:
-            # Reuse the whole owner and its spill accounting when only metadata changed.
-            return chunk
-        if (
-            appended := _try_append_to_consumed_chunk(chunk, result, handoff_input, br)
+        ):
+            if result.num_columns == handoff_input.num_columns:
+                # Reuse the whole owner and its spill accounting when only metadata changed.
+                return chunk
+            if (
+                appended := _try_append_to_consumed_chunk(
+                    chunk, result, handoff_input, br
+                )
+            ) is not None:
+                return appended
+        elif (
+            rebuilt := _try_rebuild_consumed_chunk(chunk, result, handoff_input, br)
         ) is not None:
-            return appended
+            return rebuilt
 
     output = _copy_shared_output_columns(result, handoff_input)
     return TableChunk.from_pylibcudf_table(

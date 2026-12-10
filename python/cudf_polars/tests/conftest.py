@@ -19,6 +19,7 @@ from cudf_polars.testing.engine_utils import (
     create_streaming_options,
     merge_streaming_options,
 )
+from cudf_polars.utils.config import MemoryResourceConfig
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Generator
@@ -28,6 +29,14 @@ if TYPE_CHECKING:
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.engine.ray import RayEngine
     from cudf_polars.engine.spmd import SPMDEngine
+
+
+# Keep unused pool memory from accumulating in long-lived test engines
+# if multiple engines are created in the same test worker process.
+_TEST_MEMORY_RESOURCE_CONFIG = MemoryResourceConfig(
+    qualname="rmm.mr.CudaAsyncMemoryResource",
+    options={"release_threshold": 256 * 1024**2},
+)
 
 
 @pytest.fixture(scope="session")

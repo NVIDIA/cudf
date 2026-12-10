@@ -498,4 +498,21 @@ TYPED_TEST(MinMaxNaNTotallyOrderedTest, SegmentedReduce)
     cudf::segmented_reduce(input, d_offsets, *min_agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(wrapper({T{1}, T{0}, NaN, T{0}, T{0}}, {1, 0, 1, 0, 0}),
                                       include->view());
+
+  // An init value takes part in each segment's MIN: a non-NaN init is less than NaN, and a NaN
+  // init is greater than every other value. segments: [NaN, NaN], [NaN, 2]
+  auto const init_input     = wrapper{NaN, NaN, NaN, T{2}};
+  auto const init_offsets   = cudf::test::fixed_width_column_wrapper<cudf::size_type>{0, 2, 4};
+  auto const d_init_offsets = cudf::device_span<cudf::size_type const>(
+    cudf::column_view(init_offsets).data<cudf::size_type>(),
+    cudf::column_view(init_offsets).size());
+  auto const two_init = cudf::numeric_scalar<T>(T{2});
+  auto const with_two = cudf::segmented_reduce(
+    init_input, d_init_offsets, *min_agg, output_type, cudf::null_policy::EXCLUDE, two_init);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(wrapper{T{2}, T{2}}, with_two->view());
+
+  auto const nan_init = cudf::numeric_scalar<T>(NaN);
+  auto const with_nan = cudf::segmented_reduce(
+    init_input, d_init_offsets, *min_agg, output_type, cudf::null_policy::EXCLUDE, nan_init);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(wrapper{NaN, T{2}}, with_nan->view());
 }

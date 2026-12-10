@@ -20,6 +20,7 @@
 #include <cmath>
 #include <cstdint>
 #include <limits>
+#include <memory>
 #include <numeric>
 #include <type_traits>
 #include <vector>
@@ -252,6 +253,54 @@ TEST_F(ArgMinMaxNullTest, IntegerLimits)
   auto constexpr min    = std::numeric_limits<T>::min();
   EXPECT_EQ(reduce_index(wrapper({0, max}, {0, 1}), *argmin_agg), 1);
   EXPECT_EQ(reduce_index(wrapper({0, min}, {0, 1}), *argmax_agg), 1);
+}
+
+namespace {
+// A MIN aggregation not created by `make_min_aggregation`
+struct caller_defined_min final : cudf::reduce_aggregation,
+                                  cudf::scan_aggregation,
+                                  cudf::segmented_reduce_aggregation {
+  caller_defined_min() : cudf::aggregation(cudf::aggregation::MIN) {}
+  [[nodiscard]] std::unique_ptr<cudf::aggregation> clone() const override
+  {
+    return std::make_unique<caller_defined_min>(*this);
+  }
+};
+}  // namespace
+
+struct CallerDefinedMinTest : public cudf::test::BaseFixture {};
+
+TEST_F(CallerDefinedMinTest, UsesUnordered)
+{
+  // A MIN aggregation of another class uses UNORDERED semantics, as before nan_semantics existed
+  auto constexpr NaN = std::numeric_limits<double>::quiet_NaN();
+  using wrapper      = cudf::test::fixed_width_column_wrapper<double>;
+  auto const agg     = caller_defined_min{};
+  auto const type    = cudf::data_type{cudf::type_id::FLOAT64};
+
+  auto const ints       = cudf::test::fixed_width_column_wrapper<int32_t>{3, 1, 2};
+  auto const int_result = cudf::reduce(
+    ints, static_cast<cudf::reduce_aggregation const&>(agg), cudf::column_view(ints).type());
+  EXPECT_EQ(static_cast<cudf::numeric_scalar<int32_t> const*>(int_result.get())->value(), 1);
+
+  auto const input  = wrapper{2.0, NaN, 1.0};
+  auto const result = cudf::reduce(input, static_cast<cudf::reduce_aggregation const&>(agg), type);
+  EXPECT_TRUE(std::isnan(static_cast<cudf::numeric_scalar<double> const*>(result.get())->value()));
+
+  auto const scan =
+    cudf::scan(input, static_cast<cudf::scan_aggregation const&>(agg), cudf::scan_type::INCLUSIVE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(wrapper{2.0, NaN, NaN}, scan->view());
+
+  auto const offsets   = cudf::test::fixed_width_column_wrapper<cudf::size_type>{0, 2, 3};
+  auto const d_offsets = cudf::device_span<cudf::size_type const>(
+    cudf::column_view(offsets).data<cudf::size_type>(), cudf::column_view(offsets).size());
+  auto const segmented =
+    cudf::segmented_reduce(input,
+                           d_offsets,
+                           static_cast<cudf::segmented_reduce_aggregation const&>(agg),
+                           type,
+                           cudf::null_policy::EXCLUDE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(wrapper{NaN, 1.0}, segmented->view());
 }
 
 TYPED_TEST(MinMaxNaNTest, Scan)

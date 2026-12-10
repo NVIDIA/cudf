@@ -2241,4 +2241,11 @@ TEST_F(StreamingGroupbyTest, TotallyOrderedNotSupported)
     cudf::make_min_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
   EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
                std::invalid_argument);
+
+  reqs.clear();
+  reqs.push_back(make_req(
+    1,
+    cudf::make_max_aggregation<cudf::groupby_aggregation>(cudf::nan_semantics::TOTALLY_ORDERED)));
+  EXPECT_THROW(cudf::groupby::streaming_groupby(KEY_COL, reqs, DEFAULT_MAX_DISTINCT_KEYS),
+               std::invalid_argument);
 }

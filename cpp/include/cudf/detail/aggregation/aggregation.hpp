@@ -7,6 +7,7 @@
 
 #include <cudf/aggregation.hpp>
 #include <cudf/detail/utilities/assert.cuh>
+#include <cudf/hashing/detail/hashing.hpp>
 #include <cudf/strings/string_view.hpp>
 #include <cudf/structs/struct_view.hpp>
 #include <cudf/types.hpp>
@@ -106,6 +107,20 @@ class product_aggregation final
 };
 
 /**
+ * @brief Resolves `nan_semantics::DEFAULT` to the semantics it currently selects
+ *
+ * The MIN, MAX, ARGMIN, and ARGMAX aggregations store the resolved value, so aggregations created
+ * with `DEFAULT` and with the semantics it selects compare and hash equal.
+ *
+ * @param semantics The requested semantics
+ * @return `semantics`, or `nan_semantics::UNORDERED` if `semantics` is `DEFAULT`
+ */
+[[nodiscard]] constexpr nan_semantics resolve_nan_semantics(nan_semantics semantics)
+{
+  return semantics == nan_semantics::DEFAULT ? nan_semantics::UNORDERED : semantics;
+}
+
+/**
  * @brief Derived class for specifying a min aggregation
  */
 class min_aggregation final
@@ -117,8 +132,7 @@ class min_aggregation final
                                                    segmented_reduce_aggregation> {
  public:
   explicit min_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
-    : aggregation(MIN),
-      _semantics{semantics == nan_semantics::DEFAULT ? nan_semantics::UNORDERED : semantics}
+    : aggregation(MIN), _semantics{resolve_nan_semantics(semantics)}
   {
   }
 
@@ -133,7 +147,8 @@ class min_aggregation final
 
   [[nodiscard]] size_t do_hash() const override
   {
-    return this->aggregation::do_hash() ^ std::hash<int>{}(static_cast<int>(_semantics));
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
   }
 };
 
@@ -149,8 +164,7 @@ class max_aggregation final
                                                    segmented_reduce_aggregation> {
  public:
   explicit max_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
-    : aggregation(MAX),
-      _semantics{semantics == nan_semantics::DEFAULT ? nan_semantics::UNORDERED : semantics}
+    : aggregation(MAX), _semantics{resolve_nan_semantics(semantics)}
   {
   }
 
@@ -165,7 +179,8 @@ class max_aggregation final
 
   [[nodiscard]] size_t do_hash() const override
   {
-    return this->aggregation::do_hash() ^ std::hash<int>{}(static_cast<int>(_semantics));
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
   }
 };
 
@@ -354,8 +369,7 @@ class argmax_aggregation final
       derived_from<rolling_aggregation, groupby_aggregation, reduce_aggregation> {
  public:
   explicit argmax_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
-    : aggregation(ARGMAX),
-      _semantics{semantics == nan_semantics::DEFAULT ? nan_semantics::UNORDERED : semantics}
+    : aggregation(ARGMAX), _semantics{resolve_nan_semantics(semantics)}
   {
   }
 
@@ -370,7 +384,8 @@ class argmax_aggregation final
 
   [[nodiscard]] size_t do_hash() const override
   {
-    return this->aggregation::do_hash() ^ std::hash<int>{}(static_cast<int>(_semantics));
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
   }
 };
 
@@ -382,8 +397,7 @@ class argmin_aggregation final
       derived_from<rolling_aggregation, groupby_aggregation, reduce_aggregation> {
  public:
   explicit argmin_aggregation(nan_semantics semantics = nan_semantics::DEFAULT)
-    : aggregation(ARGMIN),
-      _semantics{semantics == nan_semantics::DEFAULT ? nan_semantics::UNORDERED : semantics}
+    : aggregation(ARGMIN), _semantics{resolve_nan_semantics(semantics)}
   {
   }
 
@@ -398,7 +412,8 @@ class argmin_aggregation final
 
   [[nodiscard]] size_t do_hash() const override
   {
-    return this->aggregation::do_hash() ^ std::hash<int>{}(static_cast<int>(_semantics));
+    return static_cast<size_t>(cudf::hashing::detail::hash_combine(
+      static_cast<uint64_t>(this->aggregation::do_hash()), static_cast<uint64_t>(_semantics)));
   }
 };
 

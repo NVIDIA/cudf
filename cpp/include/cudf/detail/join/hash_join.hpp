@@ -4,17 +4,12 @@
  */
 #pragma once
 
-#include <cudf/column/column.hpp>
-#include <cudf/detail/join/join.hpp>
-#include <cudf/hashing.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
-#include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <cuda/std/cstdint>
@@ -23,6 +18,7 @@
 #include <cstddef>
 #include <memory>
 #include <optional>
+#include <utility>
 
 // Forward declaration
 namespace cudf::detail::row::equality {

@@ -4,6 +4,18 @@
  */
 #include "join_match_state.hpp"
 
+#include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
+#include <cudf/utilities/span.hpp>
+
+#include <rmm/device_uvector.hpp>
+
+#include <memory>
+#include <stdexcept>
+#include <utility>
+
 namespace cudf {
 join_match_context::join_match_context(table_view left_table,
                                        std::unique_ptr<rmm::device_uvector<size_type>> match_counts,

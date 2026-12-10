@@ -4,38 +4,59 @@
  */
 
 #include "join_common_utils.cuh"
+#include "join_common_utils.hpp"
 #include "mark_join.cuh"
 
+#include <cudf/column/column_device_view_base.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/row_operator/preprocessed_table.cuh>
+#include <cudf/detail/row_operator/primitive_common.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/hashing.hpp>
+#include <cudf/join/join.hpp>
 #include <cudf/join/mark_join.hpp>
+#include <cudf/null_mask.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
+#include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <cub/device/device_transform.cuh>
 #include <cuco/detail/open_addressing/kernels.cuh>
+#include <cuco/detail/utility/cuda.hpp>
+#include <cuco/extent.cuh>
+#include <cuco/operator.hpp>
 #include <cuco/static_multiset_ref.cuh>
+#include <cuco/utility/cuda_thread_scope.cuh>
 #include <cuda/atomic>
 #include <cuda/buffer>
 #include <cuda/cmath>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.max.h>
+#include <cuda/stream>
 #include <thrust/copy.h>
 #include <thrust/sequence.h>
+
+#include <cstddef>
+#include <cstdint>
+#include <memory>
+#include <type_traits>
+#include <utility>
 
 namespace cg = cooperative_groups;
 

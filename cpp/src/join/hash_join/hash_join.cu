@@ -5,31 +5,37 @@
 
 #include "common.cuh"
 #include "dispatch.cuh"
+#include "hash_csr.cuh"
 #include "hash_csr_kernels.cuh"
+#include "hash_join_impl.cuh"
+#include "join/join_common_utils.hpp"
 
+#include <cudf/column/column_view.hpp>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
-#include <cudf/detail/row_operator/hashing.cuh>
-#include <cudf/hashing/detail/murmurhash3_x86_32.cuh>
+#include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/join/hash_join.hpp>
+#include <cudf/join/join.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-#include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/device_uvector.hpp>
 
 #include <cub/device/device_scan.cuh>
 #include <cuda/buffer>
 #include <cuda/std/cstdint>
+#include <cuda/stream>
 
 #include <algorithm>
 #include <cmath>
-#include <cstdint>
+#include <cstddef>
 #include <limits>
 #include <memory>
+#include <optional>
 #include <stdexcept>
 #include <utility>
 

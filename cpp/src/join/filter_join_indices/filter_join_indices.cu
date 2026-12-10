@@ -15,11 +15,9 @@
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/device_scalar.hpp>
-#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/join/join.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
-#include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/dispatchers.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/join/join.hpp>
@@ -36,18 +34,23 @@
 
 #include <cub/device/device_reduce.cuh>
 #include <cub/device/device_transform.cuh>
+#include <cuco/extent.cuh>
+#include <cuco/operator.hpp>
+#include <cuco/types.cuh>
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
-#include <cuda/std/functional>
 #include <cuda/std/tuple>
 #include <cuda/stream>
 #include <thrust/reduce.h>
 #include <thrust/transform.h>
 
+#include <algorithm>
+#include <cstddef>
 #include <limits>
 #include <memory>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 namespace cudf {

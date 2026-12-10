@@ -18,6 +18,8 @@
 
 #include <cuda/stream>
 
+#include <cstddef>
+#include <memory>
 #include <optional>
 #include <utility>
 

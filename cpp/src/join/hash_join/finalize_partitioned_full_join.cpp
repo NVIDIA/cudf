@@ -7,7 +7,6 @@
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/join/hash_join.hpp>
-#include <cudf/join/join.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
@@ -15,6 +14,9 @@
 #include <rmm/device_uvector.hpp>
 
 #include <cuda/stream>
+
+#include <memory>
+#include <utility>
 
 namespace cudf {
 

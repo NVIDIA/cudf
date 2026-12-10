@@ -4,16 +4,20 @@
  */
 #pragma once
 
-#include "join_common_utils.hpp"
-
 #include <cudf/ast/expressions.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+
+#include <rmm/device_uvector.hpp>
 
 #include <cuda/stream>
 
+#include <cstddef>
+#include <memory>
 #include <optional>
+#include <utility>
 
 namespace cudf {
 namespace detail {

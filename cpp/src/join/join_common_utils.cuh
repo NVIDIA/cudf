@@ -6,6 +6,7 @@
 
 #include "join_common_utils.hpp"
 
+#include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 
 namespace cudf::detail {

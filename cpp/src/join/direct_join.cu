@@ -21,8 +21,10 @@
 #include <cuda/std/iterator>
 #include <cuda/stream>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
+#include <stdexcept>
 #include <utility>
 
 namespace cudf {

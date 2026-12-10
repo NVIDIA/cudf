@@ -20,9 +20,11 @@
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
 #include <thrust/uninitialized_fill.h>
 
+#include <cstddef>
 #include <memory>
 #include <optional>
 #include <utility>

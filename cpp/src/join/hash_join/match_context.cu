@@ -6,16 +6,32 @@
 #include "common.cuh"
 #include "dispatch.cuh"
 #include "hash_csr_kernels.cuh"
+#include "hash_join_impl.cuh"
+#include "join/join_common_utils.hpp"
 #include "join/join_match_state.hpp"
 
+#include <cudf/detail/join/hash_join.hpp>
 #include <cudf/detail/null_mask.hpp>
+#include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/utilities/dispatchers.hpp>
+#include <cudf/join/join.hpp>
+#include <cudf/table/table_view.hpp>
+#include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
+#include <cuda/std/cstdint>
+#include <cuda/stream>
 #include <thrust/fill.h>
+
+#include <cstddef>
+#include <memory>
+#include <utility>
 
 namespace cudf::detail {
 

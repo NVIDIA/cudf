@@ -8,26 +8,30 @@
 #include "dispatch.cuh"
 #include "hash_csr.cuh"
 
+#include <cudf/column/column_device_view_base.cuh>
+#include <cudf/detail/cuco_helpers.hpp>
+#include <cudf/detail/row_operator/primitive_hashing.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
-#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/dispatchers.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/hashing/detail/default_hash.cuh>
+#include <cudf/types.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/resource_ref.hpp>
 
 #include <cub/block/block_reduce.cuh>
+#include <cuda/atomic>
 #include <cuda/buffer>
 #include <cuda/std/algorithm.max.h>
 #include <cuda/std/cstdint>
 #include <cuda/std/utility>
 #include <cuda/stream>
 
+#include <cstddef>
 #include <memory>
 #include <utility>
 

@@ -20,9 +20,14 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/device_uvector.hpp>
+
 #include <cuda/stream>
 
+#include <cstddef>
+#include <memory>
 #include <optional>
+#include <utility>
 
 namespace cudf {
 namespace detail {

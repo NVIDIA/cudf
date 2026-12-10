@@ -11,11 +11,14 @@ import java.nio.ByteBuffer;
 import java.util.ArrayList;
 import java.util.Arrays;
 import java.util.List;
+import java.util.Random;
+import java.util.concurrent.CyclicBarrier;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
 import java.util.concurrent.Future;
 import java.util.concurrent.SynchronousQueue;
 import java.util.concurrent.TimeUnit;
+import java.util.concurrent.atomic.AtomicInteger;
 import org.junit.jupiter.api.AfterEach;
 import org.junit.jupiter.api.Test;
 import org.slf4j.Logger;
@@ -243,78 +246,87 @@ class PinnedMemoryPoolTest extends CudfTestBase {
     final int size = 4 * 1024 * 1024;
     final long poolSize = ((size + 255L) & ~255L) + 4096L;
     final int iterations = 10;
-    PinnedMemoryPool.initialize(poolSize, 0, true, 4);
-    try (Scalar warmup = Scalar.fromString("warmup")) {
-      warmup.getUTF8();
-    }
-    ExecutorService executor = Executors.newFixedThreadPool(2);
-    SynchronousQueue<Scalar> toConsumer = new SynchronousQueue<>();
-    SynchronousQueue<Object> writeDone = new SynchronousQueue<>();
-    SynchronousQueue<Object> validated = new SynchronousQueue<>();
-    try {
-      Future<?> producer = executor.submit(() -> {
-        Cuda.setDevice(0);
-        byte[] expected = new byte[size];
-        for (int i = 0; i < iterations; i++) {
-          byte old = (byte) ('A' + i % 26);
-          Arrays.fill(expected, old);
-          try (Scalar s = Scalar.fromUTF8String(expected)) {
-            assertTrue(toConsumer.offer(s, 60, TimeUnit.SECONDS),
-                "consumer did not accept scalar");
-            assertNotNull(writeDone.poll(60, TimeUnit.SECONDS),
-                "consumer did not finish host writes");
-            assertArrayEquals(expected, s.getUTF8());
-            assertTrue(validated.offer(new Object(), 60, TimeUnit.SECONDS),
-                "consumer did not accept validation");
-          }
-        }
-        return null;
-      });
-      Future<?> consumer = executor.submit(() -> {
-        Cuda.setDevice(0);
-        for (int i = 0; i < iterations; i++) {
-          Scalar s = toConsumer.poll(60, TimeUnit.SECONDS);
-          assertNotNull(s, "producer did not deliver scalar");
-          byte replacement = (byte) ('a' + i % 26);
-          HostMemoryBuffer buf = null;
-          long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
-          while (buf == null && System.nanoTime() < deadline) {
-            buf = PinnedMemoryPool.tryAllocate(size);
-            if (buf == null) {
-              try {
-                Thread.sleep(1);
-              } catch (InterruptedException e) {
-                Thread.currentThread().interrupt();
-                return null;
-              }
+    for (int workers : new int[]{1, 4}) {
+      PinnedMemoryPool.initialize(poolSize, 0, true, workers);
+      try (Scalar warmup = Scalar.fromString("warmup")) {
+        warmup.getUTF8();
+      }
+      ExecutorService executor = Executors.newFixedThreadPool(2);
+      SynchronousQueue<Scalar> toConsumer = new SynchronousQueue<>();
+      SynchronousQueue<Object> writeDone = new SynchronousQueue<>();
+      SynchronousQueue<Object> validated = new SynchronousQueue<>();
+      try {
+        Future<?> producer = executor.submit(() -> {
+          Cuda.setDevice(0);
+          byte[] expected = new byte[size];
+          for (int i = 0; i < iterations; i++) {
+            byte old = (byte) ('A' + i % 26);
+            Arrays.fill(expected, old);
+            try (Scalar s = Scalar.fromUTF8String(expected)) {
+              assertTrue(toConsumer.offer(s, 60, TimeUnit.SECONDS),
+                  "consumer did not accept scalar");
+              assertNotNull(writeDone.poll(60, TimeUnit.SECONDS),
+                  "consumer did not finish host writes");
+              assertArrayEquals(expected, s.getUTF8());
+              assertTrue(validated.offer(new Object(), 60, TimeUnit.SECONDS),
+                  "consumer did not accept validation");
             }
           }
-          assertNotNull(buf, "timed out waiting for pinned pool buffer");
-          try (HostMemoryBuffer b = buf) {
-            b.setMemory(size - 4096, 4096, replacement);
-            b.setMemory(0, size, replacement);
-            assertTrue(writeDone.offer(new Object(), 60, TimeUnit.SECONDS),
-                "producer did not accept write completion");
-            assertNotNull(validated.poll(60, TimeUnit.SECONDS),
-                "producer did not validate scalar");
+          return null;
+        });
+        Future<?> consumer = executor.submit(() -> {
+          Cuda.setDevice(0);
+          for (int i = 0; i < iterations; i++) {
+            Scalar s = toConsumer.poll(60, TimeUnit.SECONDS);
+            assertNotNull(s, "producer did not deliver scalar");
+            byte replacement = (byte) ('a' + i % 26);
+            HostMemoryBuffer buf = null;
+            long deadline = System.nanoTime() + TimeUnit.SECONDS.toNanos(60);
+            while (buf == null && System.nanoTime() < deadline) {
+              buf = PinnedMemoryPool.tryAllocate(size);
+              if (buf == null) {
+                try {
+                  Thread.sleep(1);
+                } catch (InterruptedException e) {
+                  Thread.currentThread().interrupt();
+                  return null;
+                }
+              }
+            }
+            assertNotNull(buf, "timed out waiting for pinned pool buffer");
+            try (HostMemoryBuffer b = buf) {
+              b.setMemory(size - 4096, 4096, replacement);
+              b.setMemory(0, size, replacement);
+              assertTrue(writeDone.offer(new Object(), 60, TimeUnit.SECONDS),
+                  "producer did not accept write completion");
+              assertNotNull(validated.poll(60, TimeUnit.SECONDS),
+                  "producer did not validate scalar");
+            }
           }
-        }
-        return null;
-      });
-      producer.get();
-      consumer.get();
-    } finally {
-      executor.shutdownNow();
-      executor.awaitTermination(60, TimeUnit.SECONDS);
+          return null;
+        });
+        producer.get();
+        consumer.get();
+      } finally {
+        executor.shutdownNow();
+        assertTrue(executor.awaitTermination(60, TimeUnit.SECONDS),
+            "workers did not terminate before pool teardown");
+      }
+      PinnedMemoryPool.shutdown();
     }
   }
 
   @Test
   void testConcurrentAllocateAndFree() throws Exception {
-    final long poolSize = 16L * 1024 * 1024;
+    final long poolSize = 2L * 1024 * 1024;
+    final long contentionSize = 1L * 1024 * 1024;
     PinnedMemoryPool.initialize(poolSize, 0, true, 4);
     final int threads = 4;
     final int rounds = 50;
+    final CyclicBarrier readyToAlloc = new CyclicBarrier(threads);
+    final CyclicBarrier afterAlloc = new CyclicBarrier(threads);
+    final AtomicInteger allocSuccessCount = new AtomicInteger(0);
+    final AtomicInteger nullCount = new AtomicInteger(0);
     ExecutorService executor = Executors.newFixedThreadPool(threads);
     try {
       List<Future<?>> futures = new ArrayList<>();
@@ -322,13 +334,30 @@ class PinnedMemoryPoolTest extends CudfTestBase {
         final int id = t;
         futures.add(executor.submit(() -> {
           Cuda.setDevice(0);
+          byte marker = (byte) (id + 1);
+          readyToAlloc.await(60, TimeUnit.SECONDS);
+          try (HostMemoryBuffer held = PinnedMemoryPool.tryAllocate(contentionSize)) {
+            if (held != null) {
+              allocSuccessCount.incrementAndGet();
+              held.setByte(0, marker);
+              held.setByte(contentionSize - 1, marker);
+            } else {
+              nullCount.incrementAndGet();
+            }
+            afterAlloc.await(60, TimeUnit.SECONDS);
+            if (held != null) {
+              assertEquals(marker, held.getByte(0));
+              assertEquals(marker, held.getByte(contentionSize - 1));
+            }
+          }
+          Random rng = new Random(0x5EEDL + id);
           for (int r = 0; r < rounds; r++) {
-            long size = 64L * 1024 * (1L << (r % 6));
+            long size = 64L * 1024 * (1L << rng.nextInt(6));
             try (HostMemoryBuffer buf = PinnedMemoryPool.tryAllocate(size)) {
               if (buf == null) {
+                nullCount.incrementAndGet();
                 continue;
               }
-              byte marker = (byte) (id + 1);
               buf.setByte(0, marker);
               buf.setByte(size - 1, marker);
               assertEquals(marker, buf.getByte(0));
@@ -343,8 +372,13 @@ class PinnedMemoryPoolTest extends CudfTestBase {
       }
     } finally {
       executor.shutdownNow();
-      executor.awaitTermination(60, TimeUnit.SECONDS);
+      assertTrue(executor.awaitTermination(60, TimeUnit.SECONDS),
+          "workers did not terminate before pool teardown");
     }
+    assertTrue(allocSuccessCount.get() > 0,
+        "expected at least one successful allocation during contention");
+    assertTrue(nullCount.get() >= 2,
+        "expected pool exhaustion (buf == null) during concurrent contention");
     try (HostMemoryBuffer buf = PinnedMemoryPool.tryAllocate(poolSize)) {
       assertNotNull(buf);
     }

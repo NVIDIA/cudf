@@ -143,7 +143,6 @@ std::unique_ptr<scalar> reduce_to_scalar(column_view const& col,
 
   auto const valid_count = col.size() - col.null_count();
   if (not algebra::is_valid(aggregation, valid_count)) {
-    // Default-constructed scalars are invalid (null).
     return make_default_constructed_scalar(output_dtype, stream, mr);
   }
 
@@ -159,7 +158,6 @@ std::unique_ptr<scalar> reduce_to_scalar(column_view const& col,
     return leaf.identity();
   }();
 
-  // A valid scalar of `Result`, whose value is assigned on the device
   auto const make_result = [&] {
     if constexpr (cudf::is_fixed_point<Result>()) {
       CUDF_EXPECTS(output_dtype == element_type, "Output type must be same as input column type.");

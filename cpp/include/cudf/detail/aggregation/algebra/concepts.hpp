@@ -162,12 +162,6 @@ concept prefers_raking_block_reduce =
 
 /**
  * @brief Unary functor: lifts a value to state, or a missing value to the identity.
- *
- * It accepts what the iterators over a column yield, so a consumer chooses the iterator
- * and not the functor: a value (`begin`), a value and its validity (`pair_begin`), or an
- * optional value (`optional_begin`). A value may be given as anything that converts to
- * one, such as the tuple of references that a zip iterator yields for a leaf that lifts
- * tuples.
  */
 template <monoid Leaf>
 struct lift_fn {
@@ -273,8 +267,7 @@ template <typename Aggregation>
  * @brief An aggregation: a leaf, and a projection from the state of that leaf (and the
  * number of valid elements combined into it) to a result that may be null.
  *
- * Every leaf is an aggregation. No aggregation has more than one leaf yet, so this
- * requires exactly one.
+ * Every leaf is an aggregation.
  */
 template <typename Aggregation>
 concept aggregation =
@@ -326,8 +319,7 @@ template <aggregation Aggregation>
  * @brief The struct `Algebra` for a requested aggregation.
  *
  * The parameters of an aggregation kind are members of its struct, which has a static
- * member `from` to read them from the request. A struct without parameters is default
- * constructed.
+ * member `from` to read them from the request.
  */
 template <typename Algebra>
 [[nodiscard]] Algebra from_request(cudf::aggregation const& request)

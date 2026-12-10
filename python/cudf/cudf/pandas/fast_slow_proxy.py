@@ -87,6 +87,7 @@ class _BlockState(IntEnum):
     TO_SLOW = 0
     TO_FAST = 1
     TO_FAST_ON_MIXED_TYPE_ERROR = 2
+    TO_FAST_DUE_TO_MIXED_TYPE_ERROR = 3
 
 
 class _Unusable:
@@ -852,21 +853,25 @@ class _FastSlowProxy:
         type, replaces it with the corresponding "fast" object before
         returning it.
         """
-        # Check for transfer blocking before attempting conversion
+        transfer_block = self._fsproxy_transfer_block
         if (
-            self._fsproxy_transfer_block is _BlockState.TO_FAST
-            and self._fsproxy_state is _State.SLOW  # type: ignore[attr-defined]
+            transfer_block is not None and self._fsproxy_state is _State.SLOW  # type: ignore[attr-defined]
         ):
-            raise RuntimeError("Slow-to-fast transfer is blocked")
+            if transfer_block is _BlockState.TO_FAST:
+                raise RuntimeError("Slow-to-fast transfer is blocked")
+            if transfer_block is _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR:
+                # Dispatch keeps results from mixed-type failures on pandas.
+                raise cudf.errors.MixedTypeError(
+                    "Slow-to-fast transfer is blocked due to mixed types"
+                )
 
         try:
             self._fsproxy_wrapped = self._fsproxy_slow_to_fast()
         except cudf.errors.MixedTypeError:
-            if (
-                self._fsproxy_transfer_block
-                is _BlockState.TO_FAST_ON_MIXED_TYPE_ERROR
-            ):
-                self.set_transfer_block_state(_BlockState.TO_FAST)
+            if transfer_block is _BlockState.TO_FAST_ON_MIXED_TYPE_ERROR:
+                self.set_transfer_block_state(
+                    _BlockState.TO_FAST_DUE_TO_MIXED_TYPE_ERROR
+                )
             raise
         return self._fsproxy_wrapped
 

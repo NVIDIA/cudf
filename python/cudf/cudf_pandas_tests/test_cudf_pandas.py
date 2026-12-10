@@ -31,6 +31,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
     AttributeFallbackError,
@@ -301,6 +302,15 @@ def test_groupby_rolling(dataframe):
     pdf, df = dataframe
     expected = pdf.groupby("a").rolling(2).sum()
     got = df.groupby("a").rolling(2).sum()
+    tm.assert_frame_equal(expected, got)
+
+
+@pytest.mark.parametrize("window", ["expanding", "ewm"])
+def test_groupby_window_types(dataframe, window):
+    pdf, df = dataframe
+    kwargs = {"com": 0.5} if window == "ewm" else {}
+    expected = getattr(pdf.groupby("a"), window)(**kwargs).mean()
+    got = getattr(df.groupby("a"), window)(**kwargs).mean()
     tm.assert_frame_equal(expected, got)
 
 
@@ -607,6 +617,18 @@ def test_array_ufunc(series):
     got = np.subtract(sr, sr)
     assert isinstance(got, sr.__class__)
     tm.assert_equal(expect, got)
+
+
+@pytest.mark.parametrize("function", [np.add, np.where])
+def test_numpy_callable_dispatch(series, function):
+    psr, sr = series
+    if function is np.add:
+        expected = function(psr, 1)
+        got = function(sr, 1)
+    else:
+        expected = function(psr > 1, psr, 0)
+        got = function(sr > 1, sr, 0)
+    tm.assert_equal(expected, got)
 
 
 @pytest.mark.xfail(strict=False, reason="Fails in CI, passes locally.")
@@ -1834,6 +1856,23 @@ def test_fallback_raises_error(monkeypatch):
         monkeycontext.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
         with pytest.raises(FallbackError):
             pd.Series(range(2)).astype(object)
+
+
+def test_unavailable_function_reports_argument_conversion_error(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    buffer = BytesIO(pickle.dumps([1, 2]))
+    with pytest.raises(FallbackError) as exc_info:
+        xpd.read_pickle(buffer)
+    assert exc_info.type is FallbackError
+
+
+def test_early_fallback_result_blocks_repeated_mixed_type_transfers():
+    series = as_proxy_object(pd.Series([1, "a"], dtype=object))
+    result = series.infer_objects()
+    with pytest.raises(MixedTypeError):
+        _ = result._fsproxy_fast
+    with pytest.raises(MixedTypeError, match="transfer is blocked"):
+        _ = result._fsproxy_fast
 
 
 def mock_mean_memory_error(self, *args, **kwargs):

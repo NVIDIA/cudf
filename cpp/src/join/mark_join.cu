@@ -42,23 +42,6 @@ namespace cudf {
 namespace detail {
 namespace {
 
-std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_row_bitmask(
-  table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)
-{
-  auto const nullable_columns = get_nullable_columns(input);
-  CUDF_EXPECTS(nullable_columns.size() > 0,
-               "The input table has nulls thus it should have nullable columns.");
-
-  if (nullable_columns.size() > 1) {
-    auto row_bitmask = cudf::detail::bitmask_and(table_view{nullable_columns}, stream, mr).first;
-    auto const row_bitmask_ptr = row_bitmask.data();
-    return std::pair(std::move(row_bitmask), row_bitmask_ptr);
-  }
-
-  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
-                   nullable_columns.front().null_mask());
-}
-
 struct row_is_null {
   bitmask_type const* _row_bitmask;
   __device__ bool operator()(size_type i) const noexcept
@@ -618,18 +601,17 @@ mark_join::mark_join(cudf::table_view const& left,
   // know if the right has nulls apriori, we set nullate::DYNAMIC{true} (in the case of primitive
   // row operators) and nullate::YES (in the case of non-primitive row operators) to ensure both
   // left and right row operators use consistent null handling.
-  auto const has_null_left_keys =
-    cudf::has_nested_nulls(_left) && _nulls_equal == null_equality::UNEQUAL;
-
   auto const temp_mr = _mr.get_temporary_mr();
   auto row_bitmask_buffer =
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
   bitmask_type const* row_bitmask_ptr = nullptr;
-  if (has_null_left_keys) {
+  if (cudf::has_nested_nulls(_left) && _nulls_equal == null_equality::UNEQUAL) {
     auto bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, _mr.as_temporary());
     row_bitmask_buffer          = std::move(bitmask_buffer_and_ptr.first);
     row_bitmask_ptr             = bitmask_buffer_and_ptr.second;
   }
+  // Nulls inside lists are not in the row bitmask: those rows are inserted and match nothing
+  auto const has_null_left_keys = row_bitmask_ptr != nullptr;
 
   auto do_bloom_filter_insert = [&](auto const& hashes) {
     if (_bloom_filter == nullptr) return;

@@ -260,15 +260,15 @@ async def shutdown_on_error(
             unbound_quent_ir_execution_state=None,
         )
         runtime = quent_execution.query_worker_state.runtime
-        started = (
+        runtime.session._actors[actor_id] = (
             runtime.session.binding_context.actor_observer()
             .handle(actor_id)
             .started(
                 operator=quent_execution.operator_id,
                 worker=runtime.worker_resources.worker_id,
             )
+            .running()
         )
-        runtime.session._actors[actor_id] = started.running()
 
     actor_error: BaseException | None = None
     try:
@@ -329,23 +329,26 @@ async def shutdown_on_error(
                 )
             try:
                 await ir_context.to_thread(runtime.drain_memory_events)
+            except asyncio.CancelledError as caught:
+                if actor_error is None:
+                    actor_error = caught
+                raise
             except Exception:  # pragma: no cover
                 _logger.warning(
                     "Quent actor memory event drain failed",
                     exc_info=True,
                 )
-            if actor_error is None:
-                runtime.session._actors.pop(
-                    quent_ir_execution_state.actor_id
-                ).completed(
-                    values=values,
-                )
-            else:
-                runtime.session._actors.pop(quent_ir_execution_state.actor_id).failed(
-                    error=str(actor_error),
-                    values=values,
-                )
-            operator.statistics(values=values)
+            finally:
+                actor = runtime.session._actors.pop(quent_ir_execution_state.actor_id)
+                try:
+                    if actor_error is None:
+                        actor.completed(values=values)
+                    else:
+                        actor.failed(error=str(actor_error), values=values)
+                    operator.statistics(values=values)
+                finally:
+                    # A retained cancellation traceback must not keep streams open.
+                    del actor, operator
 
 
 async def send_metadata(

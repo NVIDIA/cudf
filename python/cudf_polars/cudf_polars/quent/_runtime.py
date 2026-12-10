@@ -333,7 +333,11 @@ class QuentWorkerRuntime:
         for state in self._active_queries.values():
             if (attribution := state.resolve_reservation_context(token)) is not None:
                 return attribution
-        return None
+        # This is a "late" ingestion: we got back some token from rapidsmpf, but
+        # don't know who it belongs to, presumably because our query has
+        # completed and cleared all of its attribution state. This shouldn't
+        # happen.
+        return None  # pragma: no cover
 
     def _drain_memory_events_unsafe(self) -> None:
         # The lock is unfortunately necessary for this block, despite
@@ -379,7 +383,9 @@ class QuentWorkerRuntime:
                         exc_info=True,
                     )
 
-    def _record_current_memory_limits(self, buffer_resource: BufferResource) -> None:
+    def _record_current_memory_limits(
+        self, buffer_resource: BufferResource
+    ) -> None:  # pragma: no cover
         """Seed a new recording session with the resource's current limits."""
         from rapidsmpf.memory.buffer import MemoryType
 

@@ -6,16 +6,10 @@
 
 #include "join_common_utils.hpp"
 
-#include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
-#include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
-
-#include <cuco/pair.cuh>
-#include <cuda/stream>
-
-#include <memory>
+#include <cudf/utilities/bit.hpp>
 
 namespace cudf::detail {
 /**

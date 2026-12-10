@@ -23,7 +23,6 @@
 #include <cuda/stream>
 
 #include <optional>
-#include <vector>
 
 namespace cudf {
 namespace detail {

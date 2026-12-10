@@ -16,7 +16,6 @@
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/hashing.hpp>
 #include <cudf/join/key_remapping.hpp>
 #include <cudf/table/table_view.hpp>

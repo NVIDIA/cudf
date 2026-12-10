@@ -15,8 +15,6 @@
 #include <cuda/std/cstdint>
 
 #include <cstddef>
-#include <cstdint>
-#include <utility>
 
 namespace cudf::detail {
 

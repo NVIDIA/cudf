@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from contextlib import AsyncExitStack
 from dataclasses import replace
 from typing import TYPE_CHECKING, Any
 
@@ -19,6 +20,7 @@ from cudf_polars.streaming.actor_graph.repartition import concatenate_actor
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
     ChunkSampler,
+    ChunkStore,
     gather_in_task_group,
     process_children,
     recv_metadata,
@@ -58,9 +60,12 @@ async def cartesian_join_actor(
     TODO: Retain separate build chunks and emit adaptively sized output chunks.
     Related cross join work: https://github.com/NVIDIA/cudf/issues/25728.
     """
-    async with shutdown_on_error(
-        context, chs_in=chs_in, chs_out=(ch_out,), ir_context=ir_context
-    ) as actor_scope:
+    async with (
+        AsyncExitStack() as buffers_scope,
+        shutdown_on_error(
+            context, chs_in=chs_in, chs_out=(ch_out,), ir_context=ir_context
+        ) as actor_scope,
+    ):
         ir_context = actor_scope.require_ir_context()
         input_channels = chs_in
         replay_channels: tuple[Channel[TableChunk], ...] = ()
@@ -70,28 +75,38 @@ async def cartesian_join_actor(
             metadatas = await gather_in_task_group(
                 *(recv_metadata(ch, context) for ch in chs_in)
             )
-            samples = await sample_inputs(
-                context,
-                comm,
-                tuple(
-                    ChunkSampler(context, ch, sample_byte_count, metadata.local_count)
-                    for ch, metadata in zip(chs_in, metadatas, strict=True)
-                ),
-                collective_ids[0],
-            )
-            sizes = [
-                sample.total_size // (comm.nranks if metadata.duplicated else 1)
-                for sample, metadata in zip(samples, metadatas, strict=True)
-            ]
-            build = 0 if sizes[0] < sizes[1] else 1
-            replay_channels = tuple(context.create_channel() for _ in chs_in)
-            input_channels = replay_channels
-            replay_tasks = [
-                replay_buffered_channel(
-                    context, replay, source, sample.local_sample.chunks, metadata
+            if any(metadata.duplicated for metadata in metadatas):
+                # Keep sharded rows on their original ranks and avoid sampling
+                # collectives when the complete build is already available.
+                build = 1 if metadatas[1].duplicated else 0
+                buffers = [ChunkStore(context) for _ in chs_in]
+            else:
+                samples = await sample_inputs(
+                    context,
+                    comm,
+                    tuple(
+                        ChunkSampler(
+                            context, ch, sample_byte_count, metadata.local_count
+                        )
+                        for ch, metadata in zip(chs_in, metadatas, strict=True)
+                    ),
+                    collective_ids[0],
                 )
-                for replay, source, sample, metadata in zip(
-                    replay_channels, chs_in, samples, metadatas, strict=True
+                buffers = [sample.local_sample.chunks for sample in samples]
+                # Fewer build rows reduce the Cartesian expansion of each probe.
+                build = min(
+                    (1, 0),
+                    key=lambda i: (samples[i].total_rows, samples[i].total_size),
+                )
+            for buffer in buffers:
+                buffers_scope.enter_context(buffer)
+            input_channels = replay_channels = tuple(
+                context.create_channel() for _ in chs_in
+            )
+            replay_tasks = [
+                replay_buffered_channel(context, replay, source, buffer, metadata)
+                for replay, source, buffer, metadata in zip(
+                    replay_channels, chs_in, buffers, metadatas, strict=True
                 )
             ]
         else:
@@ -102,8 +117,10 @@ async def cartesian_join_actor(
             )
 
         assembled: Channel[TableChunk] = context.create_channel()
-        inputs = tuple(
-            assembled if i == build else ch for i, ch in enumerate(input_channels)
+        inputs = (
+            (assembled, input_channels[1])
+            if build == 0
+            else (input_channels[0], assembled)
         )
         async with shutdown_on_error(
             context,

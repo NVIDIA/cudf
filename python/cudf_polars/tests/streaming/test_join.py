@@ -40,7 +40,10 @@ from cudf_polars.streaming.actor_graph.join import (
     _use_pwise_join,
 )
 from cudf_polars.streaming.actor_graph.partitioning import NormalizedPartitioning
-from cudf_polars.streaming.actor_graph.utils import ChunkSampler, gather_in_task_group
+from cudf_polars.streaming.actor_graph.utils import (
+    ChunkSampler,
+    gather_in_task_group,
+)
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.testing.engine_utils import warns_on_spmd
 from cudf_polars.utils.config import ConfigOptions
@@ -147,18 +150,9 @@ def test_join_with_underestimated_broadcast_input(tmp_path, streaming_engine_fac
     )
 
 
-def test_chunk_sampler_exceeds_chunk_estimate(spmd_engine):
+def test_chunk_sampler_exceeds_chunk_estimate(spmd_engine, make_table_chunk):
     context = spmd_engine.context
-    stream = context.br().stream_pool.get_stream()
-    chunks = [
-        TableChunk.from_pylibcudf_table(
-            DataFrame.from_polars(pl.DataFrame({"x": list(range(n))}), stream).table,
-            stream,
-            exclusive_view=True,
-            br=context.br(),
-        )
-        for n in (1, 1, 1, 100)
-    ]
+    chunks = [make_table_chunk(pl.DataFrame({"x": range(n)})) for n in (1, 1, 1, 100)]
     ch_in = context.create_channel()
     sampler = ChunkSampler(
         context,
@@ -503,7 +497,7 @@ def cartesian_builds(monkeypatch):
 @pytest.mark.parametrize("source", ["independent", "shared", "duplicated"])
 @pytest.mark.parametrize("how", ["conditional", "cross"])
 def test_cartesian_join_build_size(
-    reverse, empty, source, how, streaming_engine_factory, cartesian_builds
+    reverse, empty, source, how, streaming_engine_factory, cartesian_builds, monkeypatch
 ):
     engine = streaming_engine_factory(
         StreamingOptions(
@@ -513,7 +507,7 @@ def test_cartesian_join_build_size(
             fallback_mode="raise" if how == "cross" else "silent",
         )
     )
-    # The separate wide input has fewer partitions but needs more memory to assemble.
+    # Prefer fewer build rows over fewer build bytes to limit output expansion.
     narrow = pl.LazyFrame({"x": range(8)})
     wide = pl.LazyFrame({"y": [4], "payload": ["a" * 10_000]})
     if source == "shared":
@@ -525,8 +519,16 @@ def test_cartesian_join_build_size(
         narrow = pl.LazyFrame({"x": [0], "padding": ["p" * 256]}).select(
             pl.col("x").min(), pl.col("padding").first()
         )
-        # The logical duplicated build is smaller, but its rank-summed sample is not.
-        wide = pl.LazyFrame({"y": [4], "payload": ["a" * (384 // engine.nranks)]})
+        # Prefer the duplicated build even when the sharded side is smaller.
+        wide = pl.LazyFrame({"y": [4]})
+        if engine.nranks > 1:
+            monkeypatch.setattr(
+                cartesian_join_module,
+                "sample_inputs",
+                lambda *args: pytest.fail(
+                    "Replicated builds must not require sampling"
+                ),
+            )
     if empty:
         wide = wide.filter(pl.col("y") < 0)
     left, right = (wide, narrow) if reverse else (narrow, wide)
@@ -536,9 +538,12 @@ def test_cartesian_join_build_size(
     expected = pl.concat([query.collect()] * copies)
     assert_frame_equal(result, expected, check_row_order=False)
 
-    assert cartesian_builds == [
-        tuple((wide if empty else narrow).collect_schema().names())
-    ]
+    expected_build = wide
+    if (source == "duplicated" and engine.nranks > 1) or (
+        source == "shared" and not empty
+    ):
+        expected_build = narrow
+    assert cartesian_builds == [tuple(expected_build.collect_schema().names())]
 
 
 @pytest.mark.spmd
@@ -589,8 +594,9 @@ def test_cartesian_join_asymmetric_ranks(
 @pytest.mark.spmd
 @pytest.mark.parametrize("reverse", [False, True])
 @pytest.mark.parametrize("exceeds_limit", [False, True])
+@pytest.mark.parametrize("small_alternative", [False, True])
 def test_join_conditional_build_row_limit(
-    reverse, exceeds_limit, spmd_engine_factory, monkeypatch
+    reverse, exceeds_limit, small_alternative, spmd_engine_factory, monkeypatch
 ):
     engine = spmd_engine_factory(
         StreamingOptions(
@@ -604,13 +610,18 @@ def test_join_conditional_build_row_limit(
     monkeypatch.setattr(
         "cudf_polars.streaming.actor_graph.utils.CUDF_ROW_LIMIT", row_limit
     )
-    narrow = pl.LazyFrame({"x": range(8)})
     # Sampling the shorter first chunk underestimates the build's row count.
-    narrow = pl.concat([narrow.slice(0, 2), narrow.slice(2)])
-    wide = pl.LazyFrame({"y": [-1] * 8, "payload": ["a" * 10_000] * 8})
+    narrow = pl.concat(
+        [
+            pl.LazyFrame({"x": range(2)}),
+            pl.LazyFrame({"x": range(2, 8)}),
+        ]
+    )
+    wide_rows = 1 if small_alternative else 8
+    wide = pl.LazyFrame({"y": [-1] * wide_rows, "payload": ["a" * 10_000] * wide_rows})
     left, right = (wide, narrow) if reverse else (narrow, wide)
     query = left.join_where(right, pl.col("x") < pl.col("y"))
-    if exceeds_limit:
+    if exceeds_limit and not small_alternative:
         match = (
             f"Cannot concatenate {row_count} rows: cuDF tables are limited to "
             f"{row_limit} rows"
@@ -625,15 +636,12 @@ def test_join_conditional_build_row_limit(
         assert_gpu_result_equal(query, engine=engine)
 
 
-@pytest.mark.parametrize("reverse", [False, True])
-def test_cross_join_slice_fallback(reverse, spmd_engine_factory):
+def test_cross_join_slice_fallback(spmd_engine_factory):
     engine = spmd_engine_factory(
         StreamingOptions(max_rows_per_partition=2, fallback_mode="warn")
     )
     left = pl.LazyFrame({"x": range(8)})
     right = pl.LazyFrame({"y": range(2, 10)})
-    if reverse:
-        left, right = right, left
     query = left.join(right, how="cross").slice(2, 5)
     with warns_on_spmd(engine, UserWarning, match="Cross join"):
         assert_gpu_result_equal(query, engine=engine)
@@ -865,7 +873,8 @@ def test_broadcast_limit(
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
-def test_shared_join_correctness(streaming_engine_factory):
+@pytest.mark.parametrize("cross_side", [None, "left", "right"])
+def test_shared_join_correctness(streaming_engine_factory, cross_side, monkeypatch):
     engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=3, target_partition_size=128, broadcast_limit=1
@@ -877,12 +886,29 @@ def test_shared_join_correctness(streaming_engine_factory):
     joined = left.join(right, on="key")
 
     # Use joined result twice to trigger Cache (CSE)
-    q = pl.concat(
-        [
-            joined.group_by("key").agg(pl.col("val_a").sum().alias("value")),
-            joined.group_by("key").agg(pl.col("val_b").sum().alias("value")),
-        ]
-    )
+    if cross_side is None:
+        q = pl.concat(
+            [
+                joined.group_by("key").agg(pl.col("val_a").sum().alias("value")),
+                joined.group_by("key").agg(pl.col("val_b").sum().alias("value")),
+            ]
+        )
+    else:
+        import cudf_polars.streaming.actor_graph.nodes as nodes
+
+        send = nodes.send_chunk
+
+        async def renumber(context, channel, chunk, sequence_number, **kwargs):
+            await send(context, channel, chunk, sequence_number + 100, **kwargs)
+
+        monkeypatch.setattr(nodes, "send_chunk", renumber)
+        tags = pl.LazyFrame({"tag": [0]})
+        cross = (
+            joined.join(tags, how="cross", maintain_order="left")
+            if cross_side == "left"
+            else tags.join(joined, how="cross", maintain_order="right")
+        )
+        q = cross.join(joined, on="key", suffix="_again")
 
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 

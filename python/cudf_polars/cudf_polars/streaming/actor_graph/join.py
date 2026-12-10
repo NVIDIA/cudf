@@ -792,10 +792,6 @@ async def _join_chunks(
                 f"Seq num: {right_msg.sequence_number}"
             )
             break
-        assert left_msg.sequence_number == right_msg.sequence_number, (
-            "Mismatched chunk sequence numbers in shuffle join. "
-            f"Left: {left_msg.sequence_number}, Right: {right_msg.sequence_number}"
-        )
 
         # Unknown: both chunks are freed but the join output replaces them,
         # and its size depends on selectivity we cannot estimate here.

@@ -120,22 +120,18 @@ with ThreadPoolExecutor() as pool:
 result = await ir_context.to_thread(ir.do_evaluate, *args, context=ir_context)
 ```
 
-### Keep message sequence numbers
+### Preserve emission order and partition alignment
 
-Actors that buffer or replay messages must keep the input
-`sequence_number`; use `replay_buffered_channel`. Two-input chunkwise
-actors must assert that both channels end together and that paired
-sequence numbers match. More than one producer into a channel needs a
-`Lineariser`.
+Message sequence numbers have no global meaning in cudf-polars. Consumers
+process chunks in emission order, and paired inputs do not need equal sequence
+numbers. Actors that buffer or replay data must preserve emission order.
+Forwarding partitioning metadata requires preserving the corresponding partition
+boundaries and order. Rechunking may require updating that metadata.
 
-```python
-# Bad: renumbers, so downstream order-sensitive actors reorder rows
-for i, msg in enumerate(buffered):
-    await ch_out.send(Message(i, msg.payload))
-
-# Good
-assert left.sequence_number == right.sequence_number
-```
+Paired chunkwise actors must receive corresponding partitions in the same order
+and check that both channels end together. Multiple concurrent producers need a
+`Lineariser` to establish emission order. Its sequence numbers serve that local
+ordering protocol, not a global partition identity.
 
 ### Reuse shared streaming helpers
 
@@ -403,8 +399,8 @@ operation needs it:
   empty output chunk would lose the scalar result. `chunkwise_evaluate`
   supports this through `handle_empty_input=True`.
 - **A protocol requires a data item for a partition, sequence slot, or
-  completion result.** For example, paired chunkwise joins require matching
-  partition sequence numbers, and sink actors emit an empty result chunk on
+  completion result.** For example, paired chunkwise joins require corresponding
+  partitions in matching emission order, and sink actors emit an empty result chunk on
   completion. Preserve the specific protocol; do not apply its requirement
   to unrelated channels.
 - **Materialization needs the schema after receiving no data.** An AllGather

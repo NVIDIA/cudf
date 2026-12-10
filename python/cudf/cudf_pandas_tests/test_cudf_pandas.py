@@ -304,6 +304,15 @@ def test_groupby_rolling(dataframe):
     tm.assert_frame_equal(expected, got)
 
 
+@pytest.mark.parametrize("window", ["expanding", "ewm"])
+def test_groupby_window_types(dataframe, window):
+    pdf, df = dataframe
+    kwargs = {"com": 0.5} if window == "ewm" else {}
+    expected = getattr(pdf.groupby("a"), window)(**kwargs).mean()
+    got = getattr(df.groupby("a"), window)(**kwargs).mean()
+    tm.assert_frame_equal(expected, got)
+
+
 def test_groupby_rolling_window(dataframe):
     pdf, df = dataframe
     expected = pdf.groupby("a").rolling(2, win_type="triang").mean()
@@ -606,6 +615,18 @@ def test_array_ufunc(series):
     got = np.subtract(sr, sr)
     assert isinstance(got, sr.__class__)
     tm.assert_equal(expect, got)
+
+
+@pytest.mark.parametrize("function", [np.add, np.where])
+def test_numpy_callable_dispatch(series, function):
+    psr, sr = series
+    if function is np.add:
+        expected = function(psr, 1)
+        got = function(sr, 1)
+    else:
+        expected = function(psr > 1, psr, 0)
+        got = function(sr > 1, sr, 0)
+    tm.assert_equal(expected, got)
 
 
 @pytest.mark.xfail(strict=False, reason="Fails in CI, passes locally.")

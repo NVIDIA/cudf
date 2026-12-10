@@ -417,6 +417,7 @@ void decode_stream_data(int64_t num_dicts,
     stream, cudf::get_current_device_resource_ref(), num_dicts, cuda::no_init);
 
   chunks.host_to_device_async(stream);
+  kernel_error error_status(stream, mr.as_temporary());
   decode_nulls_and_string_dictionaries(chunks.base_device_ptr(),
                                        global_dict.data(),
                                        num_columns,
@@ -424,6 +425,7 @@ void decode_stream_data(int64_t num_dicts,
                                        skip_rows,
                                        row_groups,
                                        level,
+                                       error_status.data(),
                                        stream);
 
   if (level > 0) {
@@ -431,7 +433,6 @@ void decode_stream_data(int64_t num_dicts,
     update_null_mask(chunks, out_buffers, stream, mr);
   }
 
-  kernel_error error_status(stream, mr.as_temporary());
   decode_column_data(chunks.base_device_ptr(),
                      global_dict.data(),
                      row_groups,

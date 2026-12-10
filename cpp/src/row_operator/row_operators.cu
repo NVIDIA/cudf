@@ -419,16 +419,20 @@ auto replace_child(column_view const& input,
                    cuda::stream_ref stream,
                    cudf::memory_resources mr)
 {
-  auto const make_output =
-    [&input](auto const& offsets_cv, auto const& child_cv, bitmask_type const* null_mask) {
-      return column_view{data_type{type_id::LIST},
-                         input.size(),
-                         nullptr,
-                         null_mask,
-                         input.null_count(),
-                         0,
-                         {offsets_cv, child_cv}};
-    };
+  // A view without rows can still carry the null count of the column it was sliced from.
+  auto const null_count = input.is_empty() ? 0 : input.null_count();
+
+  auto const make_output = [&input, null_count](auto const& offsets_cv,
+                                                auto const& child_cv,
+                                                bitmask_type const* null_mask) {
+    return column_view{data_type{type_id::LIST},
+                       input.size(),
+                       nullptr,
+                       null_mask,
+                       null_count,
+                       0,
+                       {offsets_cv, child_cv}};
+  };
 
   if (input.offset() == 0) {
     return make_output(
@@ -444,7 +448,7 @@ auto replace_child(column_view const& input,
                                input.size(),
                                cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
                                cudf::detail::copy_bitmask(input, stream, mr.get_output_mr()),
-                               input.null_count()));
+                               null_count));
     null_mask = out_cols.back()->view().null_mask();
   }
 

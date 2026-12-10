@@ -27,8 +27,9 @@ from cudf_polars.testing.asserts import (
         (pl.UInt64, 64),
     ],
 )
-def test_bitwise_count_ones(
-    engine: pl.GPUEngine, dtype: pl.DataType, bits: int
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_integer(
+    engine: pl.GPUEngine, dtype: pl.DataType, bits: int, operation: str
 ) -> None:
     if dtype.is_signed_integer():
         lo, hi = -(1 << (bits - 1)), (1 << (bits - 1)) - 1
@@ -43,13 +44,42 @@ def test_bitwise_count_ones(
     masked = tuple(pattern & ((1 << bits) - 1) for pattern in patterns)
     values = tuple(value - (1 << bits) if value > hi else value for value in masked)
     lf = pl.LazyFrame({"a": pl.Series([0, 1, 6, lo, hi, *values, None], dtype=dtype)})
-    q = lf.select(pl.col("a").bitwise_count_ones())
+    q = lf.select(getattr(pl.col("a"), operation)())
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_bitwise_count_ones_boolean(engine: pl.GPUEngine) -> None:
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_boolean(engine: pl.GPUEngine, operation: str) -> None:
     lf = pl.LazyFrame({"a": [True, False, None]})
-    q = lf.select(pl.col("a").bitwise_count_ones())
+    q = lf.select(getattr(pl.col("a"), operation)())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_all_null(engine: pl.GPUEngine, operation: str) -> None:
+    lf = pl.LazyFrame({"a": pl.Series([None, None], dtype=pl.UInt64)})
+    q = lf.select(getattr(pl.col("a"), operation)())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_literal(engine: pl.GPUEngine, operation: str) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    q = lf.with_columns(getattr(pl.lit(-1, dtype=pl.Int16), operation)().alias("b"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_all_scalar(engine: pl.GPUEngine, operation: str) -> None:
+    lf = pl.LazyFrame({"a": [1, 2, 3]})
+    q = lf.select(getattr(pl.lit(-1, dtype=pl.Int8), operation)())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("operation", ["bitwise_count_ones", "bitwise_count_zeros"])
+def test_bitwise_count_empty(engine: pl.GPUEngine, operation: str) -> None:
+    lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.Int32)})
+    q = lf.select(getattr(pl.col("a"), operation)())
     assert_gpu_result_equal(q, engine=engine)
 
 
@@ -59,28 +89,9 @@ def test_bitwise_count_ones_sql(engine: pl.GPUEngine) -> None:
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_bitwise_count_ones_literal(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3]})
-    q = lf.with_columns(pl.lit(-1, dtype=pl.Int16).bitwise_count_ones().alias("b"))
-    assert_gpu_result_equal(q, engine=engine)
-
-
-def test_bitwise_count_ones_all_scalar(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": [1, 2, 3]})
-    q = lf.select(pl.lit(-1, dtype=pl.Int8).bitwise_count_ones())
-    assert_gpu_result_equal(q, engine=engine)
-
-
-def test_bitwise_count_ones_empty(engine: pl.GPUEngine) -> None:
-    lf = pl.LazyFrame({"a": pl.Series([], dtype=pl.Int32)})
-    q = lf.select(pl.col("a").bitwise_count_ones())
-    assert_gpu_result_equal(q, engine=engine)
-
-
 @pytest.mark.parametrize(
     "func",
     [
-        "bitwise_count_zeros",
         "bitwise_leading_ones",
         "bitwise_leading_zeros",
         "bitwise_trailing_ones",
@@ -98,9 +109,10 @@ def test_bitwise_function_not_supported(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
-def test_bitwise_count_ones_dtype_not_supported() -> None:
+@pytest.mark.parametrize(
+    "name", [expr.BitwiseFunction.Name.CountOnes, expr.BitwiseFunction.Name.CountZeros]
+)
+def test_bitwise_count_dtype_not_supported(name: expr.BitwiseFunction.Name) -> None:
     child = expr.Col(DataType(pl.Float64()), "a")
     with pytest.raises(NotImplementedError, match="Float64"):
-        expr.BitwiseFunction(
-            DataType(pl.UInt32()), expr.BitwiseFunction.Name.CountOnes, (), child
-        )
+        expr.BitwiseFunction(DataType(pl.UInt32()), name, (), child)

@@ -208,3 +208,27 @@ def test_tpc_fixture_raise_on_fail(
     request = SimpleNamespace(config=Config())
     options = tpc_streaming_options.__wrapped__(request)  # type: ignore[attr-defined]
     assert options.to_engine_options()["raise_on_fail"] is expected
+
+
+def test_serialize_does_not_apply_unknown_rapidsmpf_env_mode(
+    clean_rapidsmpf_env: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_NOT_A_REAL_OPTION", "x")
+    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "raise")
+    args = parse_args(
+        [
+            "1",
+            "--path",
+            str(tmp_path),
+            "--scale",
+            "1",
+            "--frontend",
+            "duckdb",
+        ],
+        num_queries=PDSDSPolarsQueries.num_queries,
+    )
+    vars(args).update({"query_set": PDSDSPolarsQueries.name})
+    run_config = RunConfig.from_args(args)
+    result = run_config.serialize(engine=None, quent_archive=None)
+    rapidsmpf = result["streaming_options"]["rapidsmpf"]
+    assert rapidsmpf["not_a_real_option"] == "x"

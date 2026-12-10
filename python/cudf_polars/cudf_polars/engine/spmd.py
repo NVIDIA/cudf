@@ -1051,6 +1051,8 @@ class SPMDEngine(StreamingEngine):
         if self._ctx is None:
             raise RuntimeError("Cannot reset a shut-down engine")
         assert self._comm is not None
+        # Resolve first: it can raise, and a failed reset must leave the engine unchanged.
+        rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         existing_executor_options = self.config.get("executor_options", {})
         if not isinstance(existing_executor_options, dict):
             existing_executor_options = {}
@@ -1085,7 +1087,6 @@ class SPMDEngine(StreamingEngine):
             new_context=new_quent_context,
         )
         quent_changing = new_quent_context != existing_quent_context
-        rapidsmpf_options = resolve_rapidsmpf_options(rapidsmpf_options)
         self.rapidsmpf_options = rapidsmpf_options
 
         if quent_changing:

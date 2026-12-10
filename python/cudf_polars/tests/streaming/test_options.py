@@ -26,6 +26,12 @@ from cudf_polars.utils.config import (
     StreamingExecutor,
 )
 
+
+@pytest.fixture(autouse=True)
+def _clean_rapidsmpf_env(clean_rapidsmpf_env: pytest.MonkeyPatch) -> None:
+    """Keep ``RAPIDSMPF_*`` variables from the calling shell out of these tests."""
+
+
 # ---------------------------------------------------------------------------
 # Sentinel
 # ---------------------------------------------------------------------------
@@ -552,6 +558,189 @@ def test_rapidsmpf_options_spill_host_limit_cli() -> None:
         parser.parse_args(["--spill-host-limit", "64GiB"])
     )
     assert opts.spill_host_limit == "64GiB"
+
+
+# ---------------------------------------------------------------------------
+# RAPIDSMPF_* environment variables without a field
+# ---------------------------------------------------------------------------
+
+UNKNOWN_VAR = "RAPIDSMPF_NOT_A_REAL_OPTION"
+
+
+def test_rapidsmpf_env_without_field_is_forwarded(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    strings = StreamingOptions().to_rapidsmpf_options().get_strings()
+    assert strings == {"max_reservation_events": "42"}
+
+
+def test_rapidsmpf_env_field_name_is_case_insensitive(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_log", "TRACE")
+    opts = StreamingOptions()
+    assert opts.log == "TRACE"
+    assert opts.to_rapidsmpf_options().get_strings() == {"log": "TRACE"}
+
+
+@pytest.mark.parametrize(
+    "var", ["RAPIDSMPF_NUM_STREAMING_THREADS", "RAPIDSMPF_num_streaming_threads"]
+)
+def test_rapidsmpf_env_explicit_unspecified_field_is_omitted(
+    clean_rapidsmpf_env: pytest.MonkeyPatch, var: str
+) -> None:
+    clean_rapidsmpf_env.setenv(var, "8")
+    opts = StreamingOptions.from_dict({"num_streaming_threads": None})
+    assert isinstance(opts.num_streaming_threads, Unspecified)
+    assert opts.to_rapidsmpf_options().get_strings() == {}
+
+
+def test_rapidsmpf_env_duplicate_names_raise(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_LOG", "TRACE")
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_log", "DEBUG")
+    with pytest.raises(ValueError, match="both set the rapidsmpf option 'log'"):
+        StreamingOptions()
+
+
+def test_rapidsmpf_env_is_snapshot_at_construction(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    opts = StreamingOptions()
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    assert opts.to_rapidsmpf_options().get_strings() == {}
+
+
+def test_rapidsmpf_env_snapshot_not_in_dict_or_eq(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    without_env = StreamingOptions(fallback_mode="silent")
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    with_env = StreamingOptions(fallback_mode="silent")
+    assert with_env == without_env
+    assert with_env.to_dict() == {"fallback_mode": "silent"}
+    assert StreamingOptions.from_dict(with_env.to_dict()) == with_env
+
+
+@pytest.mark.parametrize(
+    "mode,source",
+    [
+        ("warn", "default"),
+        ("warn", "explicit"),
+        ("forward", "explicit"),
+        ("raise", "explicit"),
+        ("drop", "explicit"),
+        ("drop", "env"),
+    ],
+)
+def test_unknown_rapidsmpf_env_mode(
+    clean_rapidsmpf_env: pytest.MonkeyPatch, mode: str, source: str
+) -> None:
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    if source == "explicit":
+        opts = StreamingOptions(unknown_rapidsmpf_env_mode=mode)  # type: ignore[arg-type]
+    else:
+        if source == "env":
+            clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", mode)
+        opts = StreamingOptions()
+    if mode == "raise":
+        with pytest.raises(ValueError, match=UNKNOWN_VAR):
+            opts.to_rapidsmpf_options()
+    elif mode == "drop":
+        strings = opts.to_rapidsmpf_options().get_strings()
+        assert strings == {"max_reservation_events": "42"}
+    elif mode == "forward":
+        # No warning: pytest turns warnings into errors.
+        strings = opts.to_rapidsmpf_options().get_strings()
+        assert strings == {"max_reservation_events": "42", "not_a_real_option": "x"}
+    else:
+        with pytest.warns(UserWarning, match=UNKNOWN_VAR):
+            strings = opts.to_rapidsmpf_options().get_strings()
+        assert strings == {"max_reservation_events": "42", "not_a_real_option": "x"}
+
+
+def test_to_rapidsmpf_options_mode_override(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    opts = StreamingOptions(unknown_rapidsmpf_env_mode="raise")
+    strings = opts.to_rapidsmpf_options(
+        unknown_rapidsmpf_env_mode="forward"
+    ).get_strings()
+    assert strings == {"not_a_real_option": "x"}
+    with pytest.raises(ValueError, match=UNKNOWN_VAR):
+        opts.to_rapidsmpf_options()
+
+
+def test_unknown_rapidsmpf_env_mode_invalid(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    with pytest.raises(ValueError, match="unknown_rapidsmpf_env_mode"):
+        StreamingOptions(unknown_rapidsmpf_env_mode="bogus").to_rapidsmpf_options()  # type: ignore[arg-type]
+
+
+def test_unknown_rapidsmpf_env_mode_cli(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    opts = StreamingOptions._from_argparse(
+        parser.parse_args(["--unknown-rapidsmpf-env-mode", "drop"])
+    )
+    assert opts.unknown_rapidsmpf_env_mode == "drop"
+    assert opts.to_rapidsmpf_options().get_strings() == {}
+
+
+def test_resolve_rapidsmpf_options_does_not_modify_input() -> None:
+    from rapidsmpf.config import Options
+
+    from cudf_polars.engine.core import resolve_rapidsmpf_options
+
+    options = Options({"log": "WARN"})
+    resolved = resolve_rapidsmpf_options(options).get_strings()
+    assert resolved["log"] == "WARN"
+    assert "num_streaming_threads" in resolved
+    assert options.get_strings() == {"log": "WARN"}
+
+
+def test_rapidsmpf_env_prefixed_name_of_non_rapidsmpf_field_is_forwarded(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    # The field reads CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE, so the
+    # RAPIDSMPF_ variable with the same option name goes through the policy.
+    clean_rapidsmpf_env.setenv(
+        "RAPIDSMPF_EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE", "host"
+    )
+    opts = StreamingOptions(unknown_rapidsmpf_env_mode="forward")
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings == {"experimental_unbounded_file_read_cache": "host"}
+
+
+def test_resolve_rapidsmpf_options_none_warns(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    from cudf_polars.engine.core import resolve_rapidsmpf_options
+
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    clean_rapidsmpf_env.setenv("RAPIDSMPF_MAX_RESERVATION_EVENTS", "42")
+    with pytest.warns(UserWarning, match=UNKNOWN_VAR):
+        strings = resolve_rapidsmpf_options(None).get_strings()
+    assert strings["not_a_real_option"] == "x"
+    assert strings["max_reservation_events"] == "42"
+
+
+def test_resolve_rapidsmpf_options_none_reads_mode_from_env(
+    clean_rapidsmpf_env: pytest.MonkeyPatch,
+) -> None:
+    from cudf_polars.engine.core import resolve_rapidsmpf_options
+
+    clean_rapidsmpf_env.setenv(UNKNOWN_VAR, "x")
+    clean_rapidsmpf_env.setenv("CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE", "raise")
+    with pytest.raises(ValueError, match=UNKNOWN_VAR):
+        resolve_rapidsmpf_options(None)
 
 
 @pytest.mark.parametrize("value", ["0", "false", "1", "true", "unused"])

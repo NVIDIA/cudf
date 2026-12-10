@@ -22,7 +22,7 @@ import polars as pl
 import pylibcudf as plc
 from cudf_streaming.table_chunk import TableChunk
 from rapidsmpf.coll import AllGather
-from rapidsmpf.config import Options, get_environment_variables
+from rapidsmpf.config import Options
 from rapidsmpf.memory.packed_data import PackedData
 from rapidsmpf.memory.pinned_memory_resource import (
     is_pinned_memory_resources_supported,
@@ -36,6 +36,7 @@ from cudf_polars.dsl.utils.io import (
     attach_cached_parquet_metadata,
     prefetch_parquet_file_metadata_for_ir,
 )
+from cudf_polars.engine.options import _forward_rapidsmpf_env, _read_rapidsmpf_env
 from cudf_polars.quent._plan import build_quent_operator_map, emit_plan
 from cudf_polars.streaming.actor_graph.collectives import (
     ReserveOpIDs,
@@ -206,9 +207,11 @@ def resolve_rapidsmpf_options(rapidsmpf_options: Options | None) -> Options:
     """
     Resolve ``rapidsmpf_options`` and apply cross-frontend defaults.
 
-    If ``None`` is passed, constructs an ``Options`` instance from
-    environment variables. Then applies defaults that should be consistent
-    across SPMD, Ray, and Dask. Defaults are set via
+    If ``None`` is passed, constructs an ``Options`` instance from the
+    ``RAPIDSMPF_*`` environment variables. Variables that rapidsmpf does not
+    recognize are handled as ``CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE`` says,
+    see ``StreamingOptions.unknown_rapidsmpf_env_mode``. Then applies defaults
+    that should be consistent across SPMD, Ray, and Dask. Defaults are set via
     ``Options.insert_if_absent``, so explicit values or environment
     variables always take precedence.
 
@@ -229,10 +232,13 @@ def resolve_rapidsmpf_options(rapidsmpf_options: Options | None) -> Options:
     Returns
     -------
     Options
-        Resolved options with cross-frontend defaults applied.
+        New options with cross-frontend defaults applied. The passed
+        ``rapidsmpf_options`` is not modified.
     """
     if rapidsmpf_options is None:
-        rapidsmpf_options = Options(get_environment_variables())
+        rapidsmpf_options = Options(_forward_rapidsmpf_env(_read_rapidsmpf_env()))
+    else:
+        rapidsmpf_options = Options(rapidsmpf_options.get_strings())
 
     pinned_memory_default = (
         "true" if is_pinned_memory_resources_supported() else "false"

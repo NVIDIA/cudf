@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import os
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -75,6 +76,18 @@ def pytest_generate_tests(metafunc: pytest.Metafunc) -> None:
         range(1, num_queries + 1),
         ids=[f"q{i:02d}" for i in range(1, num_queries + 1)],
     )
+
+
+@pytest.fixture
+def clean_rapidsmpf_env(monkeypatch: pytest.MonkeyPatch) -> pytest.MonkeyPatch:
+    """Remove ``RAPIDSMPF_*`` variables and the unknown-variable policy."""
+    for key in list(os.environ):
+        if (
+            key.startswith("RAPIDSMPF_")
+            or key == "CUDF_POLARS__UNKNOWN_RAPIDSMPF_ENV_MODE"
+        ):
+            monkeypatch.delenv(key)
+    return monkeypatch
 
 
 @pytest.fixture(scope="session")

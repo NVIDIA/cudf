@@ -13,6 +13,8 @@ package ai.rapids.cudf;
  * from zero.
  * HALF_EVEN : Round towards the nearest neighbor. If both neighbors are equidistant, round
  * towards the even neighbor.
+ *
+ * NOTE: This must be kept in sync with `cudf::rounding_method` in cudf/round.hpp!
  */
 public enum RoundMode {
   HALF_UP(0),

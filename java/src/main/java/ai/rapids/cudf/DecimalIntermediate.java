@@ -13,6 +13,9 @@ package ai.rapids.cudf;
  * fails if the magnitude of its rescaled dividend overflows this width.
  * WIDE : 256 bits. A row fails only if the divisor is zero or the quotient doesn't fit in the
  * output type.
+ *
+ * NOTE: This must be kept in sync with `cudf::decimal_intermediate` in
+ * cudf/fixed_point/math_ops.hpp!
  */
 public enum DecimalIntermediate {
   STANDARD(0),

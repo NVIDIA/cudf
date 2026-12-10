@@ -8,10 +8,13 @@
 #include <cudf_test/column_utilities.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/repeat_strings.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/utilities/default_stream.hpp>
+
+#include <vector>
 
 struct RepeatTest : public cudf::test::StringsLargeTest {};
 
@@ -63,6 +66,7 @@ TEST_F(RepeatTest, ScalarRepeatTimesLargeRow)
 
   // Comparing a single large row as strings is done serially by one thread
   // so compare the chars data as a fixed-width column instead.
+  // The chars are compared in slices to limit the comparison's temporary memory.
   auto const chars_type     = cudf::data_type{cudf::type_id::INT8};
   auto const result_chars   = cudf::column_view(chars_type,
                                               static_cast<cudf::size_type>(result_size),
@@ -74,5 +78,15 @@ TEST_F(RepeatTest, ScalarRepeatTimesLargeRow)
                                                 expected_sv.chars_begin(stream),
                                                 nullptr,
                                                 0);
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_chars, result_chars);
+
+  constexpr cudf::size_type slice_size = 128 * 1024 * 1024;
+  std::vector<cudf::size_type> splits;
+  for (auto split = slice_size; split < expected_chars.size(); split += slice_size) {
+    splits.push_back(split);
+  }
+  auto const expected_slices = cudf::split(expected_chars, splits);
+  auto const result_slices   = cudf::split(result_chars, splits);
+  for (std::size_t i = 0; i < expected_slices.size(); ++i) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_slices[i], result_slices[i]);
+  }
 }

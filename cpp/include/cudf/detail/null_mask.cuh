@@ -8,6 +8,7 @@
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -16,8 +17,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cooperative_groups.h>
 #include <cub/block/block_reduce.cuh>
@@ -440,13 +439,14 @@ cuda::device_buffer<size_type> inplace_segmented_bitmask_binop(
     cudf::detail::div_rounding_up_safe<int>(dest_mask_size, block_size);
 
   // The number of waves was chosen empirically based on Parquet and segmented bitmask benchmarks.
-  auto constexpr target_waves    = 8;
-  auto blocks_per_multiprocessor = int{};
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &blocks_per_multiprocessor, segmented_offset_bitmask_binop<block_size, Binop>, block_size, 0));
+  auto constexpr target_waves = 8;
   auto const block_budget_per_segment =
-    target_waves * blocks_per_multiprocessor * cudf::detail::num_multiprocessors() / num_segments;
-  auto const blocks_per_segment = std::clamp(block_budget_per_segment, 1, blocks_to_cover_segment);
+    target_waves *
+    cudf::detail::max_resident_blocks(segmented_offset_bitmask_binop<block_size, Binop>,
+                                      block_size) /
+    num_segments;
+  auto const blocks_per_segment = static_cast<int>(
+    std::clamp<thread_index_type>(block_budget_per_segment, 1, blocks_to_cover_segment));
 
   segmented_offset_bitmask_binop<block_size>
     <<<num_segments * blocks_per_segment, block_size, 0, stream.get()>>>(op,
@@ -607,7 +607,7 @@ cuda::device_buffer<size_type> segmented_count_bits(bitmask_type const* bitmask,
         auto const end   = cuda::std::get<1>(segment);
         return end - begin;
       }));
-    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       segment_length_iterator,
                       segment_length_iterator + num_ranges,
                       d_bit_counts.data(),

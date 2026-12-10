@@ -411,6 +411,59 @@ TEST_F(NestedListTest, SimpleListsOfStructsWithNulls)
   }
 }
 
+TEST_F(NestedListTest, SlicedListsOfStructsWithNulls)
+{
+  // The first 3 rows are sliced off: NULL, [ {1} ], NULL.
+  // [ {3} ]                                    | 0
+  // NULL                                       | 1
+  // [ {2} ]                                    | 2
+  // [ {1}, {0} ]                               | 3
+  // []                                         | 4
+  auto const make_lists_of_structs = [] {
+    auto child                   = int32s_col{1, 3, 2, 1, 0};
+    auto const validity          = nulls_at({0, 2, 4});
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(validity, validity + 8);
+    return cudf::make_lists_column(8,
+                                   int32s_col{0, 0, 1, 1, 2, 2, 3, 5, 5}.release(),
+                                   structs_col{{child}}.release(),
+                                   null_count,
+                                   std::move(null_mask));
+  };
+
+  // The same rows, each one wrapped in a struct and in a list.
+  auto const lists_of_structs = make_lists_of_structs();
+  auto const structs_of_lists = [&] {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.emplace_back(make_lists_of_structs());
+    return cudf::make_structs_column(
+      8, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }();
+  auto const lists_of_lists =
+    cudf::make_lists_column(8,
+                            int32s_col{0, 1, 2, 3, 4, 5, 6, 7, 8}.release(),
+                            make_lists_of_structs(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+
+  for (auto const& input_original :
+       {lists_of_structs->view(), structs_of_lists->view(), lists_of_lists->view()}) {
+    auto const input = cudf::slice(input_original, {3, 8})[0];
+
+    {
+      auto const expected_order = int32s_col{1, 4, 3, 2, 0};
+      auto const order          = cudf::stable_sorted_order(cudf::table_view{{input}});
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_order, order->view());
+    }
+
+    {
+      auto const expected_order = int32s_col{0, 2, 3, 4, 1};
+      auto const order =
+        cudf::stable_sorted_order(cudf::table_view{{input}}, {cudf::order::DESCENDING});
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_order, order->view());
+    }
+  }
+}
+
 TEST_F(NestedListTest, ListsOfListsOfStructsNoNulls)
 {
   auto const input = [] {

@@ -993,6 +993,48 @@ TEST_F(MergeTest, SlicedListsofStructsWithNulls)
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl, *result);
 }
 
+TEST_F(MergeTest, SlicedStructsAndListsOfListsOfStructsWithNulls)
+{
+  // NULL, [], [ {5} ], NULL, NULL, [ {3} ]
+  auto const make_lists_of_structs = [] {
+    auto child0                  = cudf::test::fixed_width_column_wrapper<int32_t>{5, 3};
+    auto const validity          = nulls_at({0, 3, 4});
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(validity, validity + 6);
+    return cudf::make_lists_column(
+      6,
+      cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 1, 1, 1, 2}.release(),
+      cudf::test::structs_column_wrapper{{child0}}.release(),
+      null_count,
+      std::move(null_mask));
+  };
+
+  // These rows, each one wrapped in a struct and in a list.
+  auto const structs_of_lists = [&] {
+    std::vector<std::unique_ptr<cudf::column>> children;
+    children.emplace_back(make_lists_of_structs());
+    return cudf::make_structs_column(
+      6, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  }();
+  auto const lists_of_lists = cudf::make_lists_column(
+    6,
+    cudf::test::fixed_width_column_wrapper<int32_t>{0, 1, 2, 3, 4, 5, 6}.release(),
+    make_lists_of_structs(),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+
+  std::vector<cudf::order> column_order{cudf::order::ASCENDING};
+  std::vector<cudf::null_order> null_precedence{cudf::null_order::BEFORE};
+
+  for (auto const& col : {structs_of_lists->view(), lists_of_lists->view()}) {
+    auto const tbl = cudf::table_view{{col}};
+
+    // Both halves are sorted, and the second one has a non-zero offset.
+    auto const result   = cudf::merge(cudf::split(tbl, {3}), {0}, column_order, null_precedence);
+    auto const expected = cudf::sort(tbl, column_order, null_precedence);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected, *result);
+  }
+}
+
 template <typename T>
 struct FixedPointTestAllReps : public cudf::test::BaseFixture {};
 

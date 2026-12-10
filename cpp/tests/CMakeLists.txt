@@ -301,7 +301,10 @@ ConfigureTest(CLAMP_TEST replace/clamp_test.cpp)
 
 # ##################################################################################################
 # * fixed_point tests -----------------------------------------------------------------------------
-ConfigureTest(FIXED_POINT_TEST fixed_point/fixed_point_tests.cpp fixed_point/fixed_point_tests.cu)
+ConfigureTest(
+  FIXED_POINT_TEST fixed_point/fixed_point_tests.cpp fixed_point/fixed_point_tests.cu
+  fixed_point/math_ops_tests.cpp
+)
 
 # ##################################################################################################
 # * unary tests -----------------------------------------------------------------------------------
@@ -496,6 +499,13 @@ ConfigureTest(
   utilities_tests/stream_pool_tests.cpp
   utilities_tests/type_check_tests.cpp
   utilities_tests/type_list_tests.cpp
+)
+
+# ##################################################################################################
+# * memory resources tests ------------------------------------------------------------------------
+ConfigureTest(
+  MEMORY_RESOURCES_TEST memory_resources/bitmask_tests.cpp memory_resources/column_tests.cpp
+  memory_resources/operations_tests.cpp memory_resources/strings_tests.cpp
 )
 
 # ##################################################################################################
@@ -864,6 +874,7 @@ ConfigureTest(STREAM_COPYING_TEST streams/copying_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_DATETIME_TEST streams/datetime_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_DICTIONARY_TEST streams/dictionary_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_FILLING_TEST streams/filling_test.cpp STREAM_MODE testing)
+ConfigureTest(STREAM_FIXED_POINT_TEST streams/fixed_point_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_GROUPBY_TEST streams/groupby_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_HASHING_TEST streams/hash_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_INTEROP streams/interop_test.cpp STREAM_MODE testing)

@@ -66,7 +66,7 @@ using ParquetDecompressionTest = DecompressionTest<ParquetReaderTest>;
 
 namespace {
 
-// Selects the nz map decode path. Removed once the feature is on by default.
+// Turns the nz map decode path off ("0") or on ("1").
 constexpr char const* nz_map_env_var = "LIBCUDF_PARQUET_NZ_MAP";
 
 // Strings per batch in `decode_delta_byte_array_kernel_with_nz_map`; keep the two equal.
@@ -319,13 +319,9 @@ TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
   }
 }
 
-// TODO: delete this test once the nz map is on by default.
+// TODO: delete this test once `LIBCUDF_PARQUET_NZ_MAP` is removed.
 //
-// This test reads one file twice, with the nz map producer and its delta binary consumer off and
-// then on, and requires the two to agree. Those kernels are gated by an environment variable that
-// will be removed once the full set of kernels has been merged and the end result benchmarked.
-// Once the default flips, the rest of the suite covers those paths and this has nothing left to
-// add.
+// This test reads one file twice, with the nz map off and then on, and requires the two to agree.
 TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
 {
   // The nz map is a second decode path selected by an env var: the same file must read
@@ -513,7 +509,7 @@ TEST_F(ParquetReaderTest, NzMapMatchesLevelDecoder)
   }
 }
 
-// TODO: delete the NzMapTypes tests and these helpers once the nz map is on by default.
+// TODO: delete the NzMapTypes tests and these helpers once `LIBCUDF_PARQUET_NZ_MAP` is removed.
 namespace {
 
 constexpr cudf::size_type nz_map_types_num_rows  = 20'000;

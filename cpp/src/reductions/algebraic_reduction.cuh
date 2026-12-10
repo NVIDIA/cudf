@@ -10,6 +10,7 @@
 #include <cudf/detail/aggregation/algebra/compose.hpp>
 #include <cudf/detail/aggregation/algebra/concepts.hpp>
 #include <cudf/detail/device_scalar.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction/detail/reduction.cuh>
 #include <cudf/reduction/detail/reduction_functions.hpp>
@@ -19,8 +20,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/concepts>
@@ -110,7 +109,7 @@ void cast_state_scalar(State const* d_state,
                        cudf::memory_resources mr)
 {
   thrust::for_each_n(
-    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     d_state,
     1,
     [d_result] __device__(State const& state) { *d_result = static_cast<Result>(state); });
@@ -196,7 +195,7 @@ std::unique_ptr<scalar> reduce_to_scalar(column_view const& col,
       reduce_column_states(col, leaf, initial_state, state.data(), stream, mr);
       auto result = make_result();
       thrust::for_each_n(
-        rmm::exec_policy_nosync(stream, temp_mr),
+        cudf::detail::exec_policy_nosync(stream, mr),
         state.data(),
         1,
         [d_result = result->data(), aggregation, valid_count] __device__(State const& state) {

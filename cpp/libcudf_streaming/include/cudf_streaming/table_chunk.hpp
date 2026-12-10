@@ -163,6 +163,10 @@ class table_chunk {
    * As part of the move, a copy or unpack may be performed, the associated CUDA
    * stream is used.
    *
+   * When rapidsmpf event recording is enabled, this method records a spill
+   * event if the table chunk is moved to device memory (i.e. if it's not
+   * already available).
+   *
    * @param reservation Memory reservation for allocations if needed.
    * @return A new table_chunk with data available on device.
    *
@@ -178,6 +182,10 @@ class table_chunk {
    * of making the data available on device. The full reservation is considered
    * used, even if the actual allocation requires fewer bytes.
    *
+   * When rapidsmpf event recording is enabled, this method records a spill
+   * event if the table chunk is moved to device memory (i.e. if it's not
+   * already available).
+   *
    * @param reservation Memory reservation to be consumed for allocations.
    * @return A new table_chunk with data available on device.
    *
@@ -191,6 +199,10 @@ class table_chunk {
    *
    * This variant of make_available() is a coroutine that may suspend if device
    * memory is not immediately available.
+   *
+   * When rapidsmpf event recording is enabled, this method records a spill
+   * event if the table chunk is moved to device memory (i.e. if it's not
+   * already available).
    *
    * @note After this call, the current object is in a moved-from state; only
    * reassignment, movement, or destruction are valid.

@@ -26,7 +26,7 @@ flatbuffers_version:
   - "=24.3.25"
 
 nvcomp_version:
-  - "=6.0.0.12"
+  - "=6.1.0.15"
 
 xxhash_version:
   - "=0.8.3"

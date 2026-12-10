@@ -1868,7 +1868,7 @@ def test_early_fallback_result_blocks_repeated_mixed_type_transfers():
     result = series.infer_objects()
     with pytest.raises(MixedTypeError):
         _ = result._fsproxy_fast
-    with pytest.raises(RuntimeError, match="Slow-to-fast transfer is blocked"):
+    with pytest.raises(MixedTypeError, match="transfer is blocked"):
         _ = result._fsproxy_fast
 
 

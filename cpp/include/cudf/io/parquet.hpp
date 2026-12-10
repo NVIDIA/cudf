@@ -113,6 +113,8 @@ class parquet_reader_options {
   type_id _decimal_width{type_id::EMPTY};
   // Whether to use JIT compilation for filtering
   bool _use_jit_filter = false;
+  // How NaN values compare in the filter
+  nan_semantics _nan_semantics = nan_semantics::UNORDERED;
   // Whether to output flat string columns as DICT32 encoded columns
   bool _output_dict_columns = false;
   // Whether column name matching is case sensitive. In case of multiple
@@ -310,6 +312,13 @@ class parquet_reader_options {
    * @return `true` if JIT compilation should be used for filtering
    */
   [[nodiscard]] bool is_enabled_use_jit_filter() const { return _use_jit_filter; }
+
+  /**
+   * @brief Returns how NaN values compare in the filter.
+   *
+   * @return How NaN values compare in the filter
+   */
+  [[nodiscard]] nan_semantics get_nan_semantics() const { return _nan_semantics; }
 
   /**
    * @brief Returns whether column name matching is case sensitive.
@@ -662,6 +671,23 @@ class parquet_reader_options {
   void enable_use_jit_filter(bool val) { _use_jit_filter = val; }
 
   /**
+   * @brief Sets how NaN values compare in the filter.
+   *
+   * The setting applies to the row filter and to the pruning of row groups and pages. The filter
+   * expression may also set its own NaN semantics, which must then match this setting.
+   *
+   * @param semantics `UNORDERED` (the default) or `TOTALLY_ORDERED`
+   * @throws std::invalid_argument if `semantics` is `DEFAULT`
+   */
+  void set_nan_semantics(nan_semantics semantics)
+  {
+    CUDF_EXPECTS(semantics != nan_semantics::DEFAULT,
+                 "nan_semantics must be UNORDERED or TOTALLY_ORDERED",
+                 std::invalid_argument);
+    _nan_semantics = semantics;
+  }
+
+  /**
    * @brief Sets whether column name matching is case sensitive.
    *
    * @note When disabled, if there are multiple case-insensitive matches, the first
@@ -956,6 +982,17 @@ class parquet_reader_options_builder {
   parquet_reader_options_builder& use_jit_filter(bool val)
   {
     options.enable_use_jit_filter(val);
+    return *this;
+  }
+
+  /**
+   * @copydoc parquet_reader_options::set_nan_semantics
+   *
+   * @return this for chaining
+   */
+  parquet_reader_options_builder& nan_semantics(cudf::nan_semantics semantics)
+  {
+    options.set_nan_semantics(semantics);
     return *this;
   }
 

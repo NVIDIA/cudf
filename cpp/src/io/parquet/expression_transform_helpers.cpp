@@ -183,7 +183,8 @@ binary_operands extract_binary_operands(ast::operation const& expr)
 parquet_filter_normalizer::parquet_filter_normalizer(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   table_metadata const& metadata,
-  bool case_sensitive_names)
+  bool case_sensitive_names,
+  nan_semantics semantics)
   : _column_name_to_index(make_column_path_map<size_type>(case_sensitive_names))
 {
   if (!expr.has_value()) { return; }
@@ -195,10 +196,20 @@ parquet_filter_normalizer::parquet_filter_normalizer(
     [](auto const& sch, auto index) { return std::make_pair(sch.name, index); });
 
   expr.value().get().accept(*this);
+  set_nan_semantics(expr.value().get(), semantics);
+}
+
+void parquet_filter_normalizer::set_nan_semantics(ast::expression const& expr,
+                                                  nan_semantics semantics)
+{
+  auto const expr_semantics = expr.get_nan_semantics();
+  CUDF_EXPECTS(expr_semantics == nan_semantics::DEFAULT or expr_semantics == semantics,
+               "The NaN semantics of the filter expression must match the reader options",
+               std::invalid_argument);
   // The setting of the root expression applies to the whole tree. Copy it to every operation so the
   // converted root has it, whichever operation that is.
   for (auto& op : _operators) {
-    op.set_nan_semantics(expr.value().get().get_nan_semantics());
+    op.set_nan_semantics(semantics);
   }
 }
 
@@ -615,18 +626,27 @@ simplified_expression_opt parquet_expression_simplifier::simplify_negation(
 
   // Binary operation
   auto const [op, lhs_kind, rhs_kind, col_ref, literal] = extract_binary_operands(*operation);
-  if (lhs_kind != operand_kind::COLUMN_REF or rhs_kind != operand_kind::LITERAL or
-      not is_nan_safe_comparison(*col_ref)) {
+  if (lhs_kind != operand_kind::COLUMN_REF or rhs_kind != operand_kind::LITERAL) {
     return std::nullopt;
   }
   return simplify_negated_comparison(op, *col_ref, *literal);
 }
 
-bool parquet_expression_simplifier::is_nan_safe_comparison(
-  ast::column_reference const& col_ref) const
+ast::expression const& parquet_expression_simplifier::push_nan_equality_guard(
+  ast::column_reference const& col_ref,
+  ast::literal const& literal,
+  ast::expression const& membership)
 {
-  return _nan_semantics != nan_semantics::TOTALLY_ORDERED or
-         not cudf::is_floating_point(_output_dtypes[col_ref.get_column_index()]);
+  using cudf::ast::ast_operator;
+
+  if (_nan_semantics != nan_semantics::TOTALLY_ORDERED or
+      not cudf::is_floating_point(_output_dtypes[col_ref.get_column_index()])) {
+    return membership;
+  }
+  // `literal != literal` is true only for a `NaN` literal, as the tree is evaluated per IEEE-754
+  auto const& lit        = _tree.push(literal);
+  auto const& is_nan_lit = _tree.push(ast::operation{ast_operator::NOT_EQUAL, lit, lit});
+  return _tree.push(ast::operation{ast_operator::NULL_LOGICAL_OR, membership, is_nan_lit});
 }
 
 simplified_expression_opt parquet_expression_simplifier::combine_logical_operands(
@@ -711,7 +731,6 @@ simplified_expression_opt parquet_expression_simplifier::simplify_expr_impl(
   auto const [op, lhs_kind, rhs_kind, col_ref, literal] = extract_binary_operands(*operation);
 
   if (lhs_kind == operand_kind::COLUMN_REF and rhs_kind == operand_kind::LITERAL) {
-    if (not is_nan_safe_comparison(*col_ref)) { return std::nullopt; }
     return simplify_comparison(op, *col_ref, *literal);
   }
 

@@ -5313,19 +5313,81 @@ TEST_F(ParquetReaderTest, FilterFloatNaNSemanticsTotallyOrdered)
   auto big_value   = cudf::numeric_scalar<double>(20000.0, true);
   auto big_literal = cudf::ast::literal(big_value);
 
-  // With TOTALLY_ORDERED, only the NaN rows match these filters, so the setting must reach the row
-  // filter
+  // With TOTALLY_ORDERED, the NaN rows match all these filters, so the setting must reach the row
+  // filter. The first two of the five row groups hold no NaN, so they are pruned unless `!=` keeps
+  // them.
   auto expr_eq = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, filter_col0, nan_literal);
   auto expr_gt = cudf::ast::operation(cudf::ast::ast_operator::GREATER, filter_col1, big_literal);
-  for (auto* expr : {&expr_eq, &expr_gt}) {
+  auto expr_ge =
+    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, filter_col1, big_literal);
+  auto expr_ne = cudf::ast::operation(cudf::ast::ast_operator::NOT_EQUAL, filter_col1, big_literal);
+  auto const cases = std::array{std::tuple{&expr_eq, num_rows / 2 - 1, 3},
+                                std::tuple{&expr_gt, num_rows / 2 - 1, 3},
+                                std::tuple{&expr_ge, num_rows / 2 - 1, 3},
+                                std::tuple{&expr_ne, num_rows, 5}};
+  for (auto const& [expr, expected_num_rows, expected_num_row_groups] : cases) {
     expr->set_nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED);
     auto const predicate = cudf::compute_column(written_table, *expr);
     auto const expected  = cudf::apply_retention_mask(written_table, *predicate);
-    EXPECT_EQ(expected->num_rows(), num_rows / 2 - 1);
+    EXPECT_EQ(expected->num_rows(), expected_num_rows);
 
-    auto const result =
-      cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(si).filter(*expr));
-    CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+    for (auto const use_jit : {false, true}) {
+      auto const result =
+        cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(si)
+                                 .filter(*expr)
+                                 .nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED)
+                                 .use_jit_filter(use_jit));
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+      EXPECT_EQ(result.metadata.num_row_groups_after_stats_filter.value(), expected_num_row_groups);
+    }
+  }
+}
+
+// Filter a NaN-free file using nan_semantics::TOTALLY_ORDERED
+TEST_F(ParquetReaderTest, FilterNaNFreeTotallyOrdered)
+{
+  constexpr auto num_rows = 15000;
+  auto elements           = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return static_cast<double>(i); });
+  auto col0 = cudf::test::fixed_width_column_wrapper<double>(elements, elements + num_rows);
+
+  // Three row groups, each with a NaN count of 0
+  auto const written_table = table_view{{col0}};
+  auto const filepath      = temp_env->get_temp_filepath("FilterNaNFreeTotallyOrdered.parquet");
+  {
+    cudf::io::parquet_writer_options const out_opts =
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, written_table)
+        .row_group_size_rows(5000);
+    cudf::io::write_parquet(out_opts);
+  }
+  auto si          = cudf::io::source_info(filepath);
+  auto filter_col0 = cudf::ast::column_reference(0);
+  auto nan_value   = cudf::numeric_scalar<double>(NAN, true);
+  auto nan_literal = cudf::ast::literal(nan_value);
+  auto big_value   = cudf::numeric_scalar<double>(12000.0, true);
+  auto big_literal = cudf::ast::literal(big_value);
+
+  // Comparisons that a NaN satisfies still prune by the statistics, and every value is less than
+  // NaN. The filters are left at `nan_semantics::DEFAULT`, so the option alone sets the semantics.
+  auto expr_gt = cudf::ast::operation(cudf::ast::ast_operator::GREATER, filter_col0, big_literal);
+  auto expr_ge =
+    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, filter_col0, big_literal);
+  auto expr_eq = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, filter_col0, nan_literal);
+  auto expr_lt = cudf::ast::operation(cudf::ast::ast_operator::LESS, filter_col0, nan_literal);
+  auto expr_le =
+    cudf::ast::operation(cudf::ast::ast_operator::LESS_EQUAL, filter_col0, nan_literal);
+  auto const cases = std::array{std::tuple{&expr_gt, 12001, 1},
+                                std::tuple{&expr_ge, 12000, 1},
+                                std::tuple{&expr_eq, num_rows, 0},
+                                std::tuple{&expr_lt, 0, 3},
+                                std::tuple{&expr_le, 0, 3}};
+  for (auto const& [expr, first_row, expected_num_row_groups] : cases) {
+    auto const result = cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(si).filter(*expr).nan_semantics(
+        cudf::nan_semantics::TOTALLY_ORDERED));
+    auto const expected = cudf::slice(written_table, {first_row, num_rows}).front();
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+    EXPECT_EQ(result.metadata.num_row_groups_after_stats_filter.value(), expected_num_row_groups);
   }
 }
 
@@ -5333,8 +5395,8 @@ TEST_F(ParquetReaderTest, FilterFloatNaNSemanticsTotallyOrdered)
 TEST_F(ParquetReaderTest, FilterNaNStatisticsTotallyOrdered)
 {
   // Written by pyarrow with two row groups, [1.0, 2.0] and [3.0, NaN]. The min/max statistics of
-  // the second row group are 3.0/3.0 since pyarrow excludes NaN from them. (The libcudf writer
-  // omits min/max for a row group with NaN.)
+  // the second row group are 3.0/3.0 since pyarrow excludes NaN from them, and pyarrow writes no
+  // NaN count. (The libcudf writer omits min/max for a row group with NaN.)
   constexpr std::array<unsigned char, 459> nan_stats_bytes{
     0x50, 0x41, 0x52, 0x31, 0x15, 0x00, 0x15, 0x2c, 0x15, 0x2c, 0x2c, 0x15, 0x04, 0x15, 0x00, 0x15,
     0x06, 0x15, 0x06, 0x1c, 0x18, 0x08, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x00, 0x40, 0x18, 0x08,
@@ -5376,17 +5438,61 @@ TEST_F(ParquetReaderTest, FilterNaNStatisticsTotallyOrdered)
   auto nan_literal   = cudf::ast::literal(nan_value);
 
   // With TOTALLY_ORDERED, the NaN row matches both filters even though the statistics of its row
-  // group (max 3.0) would exclude it
+  // group (max 3.0) would exclude it. Without NaN counts, both row groups are kept. With UNORDERED,
+  // the statistics prune both row groups.
   auto expr_gt = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, five_literal);
   auto expr_eq = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, nan_literal);
   auto const expected = cudf::test::fixed_width_column_wrapper<double>{NaN};
   for (auto* expr : {&expr_gt, &expr_eq}) {
-    expr->set_nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED);
-    auto const result =
-      cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source).filter(*expr));
+    auto const result = cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(source).filter(*expr).nan_semantics(
+        cudf::nan_semantics::TOTALLY_ORDERED));
     ASSERT_EQ(result.tbl->num_columns(), 1);
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.tbl->get_column(0));
+    EXPECT_EQ(result.metadata.num_row_groups_after_stats_filter.value(), 2);
+
+    auto const unordered_result =
+      cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(source).filter(*expr));
+    EXPECT_EQ(unordered_result.tbl->num_rows(), 0);
+    EXPECT_EQ(unordered_result.metadata.num_row_groups_after_stats_filter.value(), 0);
   }
+}
+
+TEST_F(ParquetReaderTest, NaNSemanticsOption)
+{
+  auto options = cudf::io::parquet_reader_options::builder().build();
+  EXPECT_EQ(options.get_nan_semantics(), cudf::nan_semantics::UNORDERED);
+  options.set_nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED);
+  EXPECT_EQ(options.get_nan_semantics(), cudf::nan_semantics::TOTALLY_ORDERED);
+  EXPECT_THROW(options.set_nan_semantics(cudf::nan_semantics::DEFAULT), std::invalid_argument);
+  EXPECT_THROW(
+    cudf::io::parquet_reader_options::builder().nan_semantics(cudf::nan_semantics::DEFAULT),
+    std::invalid_argument);
+
+  auto col0                = cudf::test::fixed_width_column_wrapper<double>{1.0, 2.0};
+  auto const written_table = table_view{{col0}};
+  auto const filepath      = temp_env->get_temp_filepath("NaNSemanticsOption.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, written_table));
+
+  // The filter may set its own NaN semantics only if they match the option
+  auto col_ref       = cudf::ast::column_reference(0);
+  auto one_value     = cudf::numeric_scalar<double>(1.0);
+  auto one_literal   = cudf::ast::literal(one_value);
+  auto filter        = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, one_literal);
+  auto const builder = [&] {
+    return cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+      .filter(filter);
+  };
+  filter.set_nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED);
+  EXPECT_THROW(cudf::io::read_parquet(builder()), std::invalid_argument);
+  EXPECT_NO_THROW(
+    cudf::io::read_parquet(builder().nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED)));
+  filter.set_nan_semantics(cudf::nan_semantics::UNORDERED);
+  EXPECT_THROW(
+    cudf::io::read_parquet(builder().nan_semantics(cudf::nan_semantics::TOTALLY_ORDERED)),
+    std::invalid_argument);
+  EXPECT_NO_THROW(cudf::io::read_parquet(builder()));
 }
 
 TEST_F(ParquetReaderTest, RepeatedNoAnnotations)

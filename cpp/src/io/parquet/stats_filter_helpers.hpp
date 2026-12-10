@@ -619,24 +619,28 @@ class stats_expression_converter final : public parquet_expression_simplifier {
                                                            ast::expression const& stats_expr);
 
   /**
-   * @brief Wraps `stats_expr` so that a chunk that may hold a `NaN` is never pruned
+   * @brief Wraps `stats_expr` so that a chunk is kept if a `NaN` may satisfy the comparison
    *
-   * Min/max statistics exclude `NaN`s, but a `NaN` satisfies `col != x` and `NOT(col < x)`.
-   * For a floating-point column, this function wraps `stats_expr` as
-   * `(literal != literal OR has_nan) OR stats_expr`, where:
-   * - `literal != literal` is true only for a `NaN` literal
-   * - `has_nan` is true if the NaN count is > 0, false if 0, and null if absent, which keeps the
-   * chunk
+   * Min/max statistics exclude `NaN`s, and the statistics expression compares per IEEE-754. For a
+   * floating-point column, this function wraps `stats_expr` as `nan_matches OR stats_expr`, where
+   * `nan_matches` depends on the comparison and the NaN semantics, and is built from:
+   * - `literal != literal`, which is true only for a `NaN` literal
+   * - `has_nan`, which is true if the NaN count is > 0, false if 0, and null if absent, which
+   * keeps the chunk
    *
    * Returns `stats_expr` unchanged for other column types. An all-null chunk holds no `NaN`, so
    * the caller's non-null guard around the result still prunes it.
    *
+   * @param op Prunable comparison operator
+   * @param negated Whether the comparison is the negation of another comparison
    * @param col_index Index of the column in the input table
    * @param literal Literal the column is compared against, already pushed onto the tree
    * @param stats_expr Statistics expression to guard, already pushed onto the tree
    * @return The guarded statistics expression
    */
-  [[nodiscard]] ast::expression const& push_nan_guard(size_type col_index,
+  [[nodiscard]] ast::expression const& push_nan_guard(ast::ast_operator op,
+                                                      bool negated,
+                                                      size_type col_index,
                                                       ast::expression const& literal,
                                                       ast::expression const& stats_expr);
 
@@ -644,7 +648,7 @@ class stats_expression_converter final : public parquet_expression_simplifier {
    * @brief Converts a prunable comparison to its statistics expression
    *
    * Returns `not_all_null AND (nan_matches OR stats_expr)`, where `nan_matches` is only included
-   * if `nan_satisfies` is true. For example:
+   * if a `NaN` may satisfy the comparison. For example, with `nan_semantics::UNORDERED`:
    * - `col < 5`      --> `stats_expr = vmin < 5`
    * - `col != 5`     --> `stats_expr = vmin != vmax OR vmax != 5`, with `nan_matches`
    * - `NOT(col < 5)` --> `stats_expr = vmax >= 5` (`op` is `>=`), with `nan_matches`
@@ -652,13 +656,13 @@ class stats_expression_converter final : public parquet_expression_simplifier {
    * @param op Prunable comparison operator
    * @param col_index Input table column index
    * @param literal_ref Reference to the literal
-   * @param nan_satisfies Whether a `NaN` value or literal satisfies the comparison
+   * @param negated Whether the comparison is the negation of another comparison
    * @return Converted statistics expression
    */
   [[nodiscard]] ast::expression const& push_comparison(ast::ast_operator op,
                                                        size_type col_index,
                                                        ast::literal const& literal_ref,
-                                                       bool nan_satisfies);
+                                                       bool negated);
 
   simplified_expression_opt _stats_expr;
 };

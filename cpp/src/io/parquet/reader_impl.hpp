@@ -562,7 +562,8 @@ class reader_impl {
   } _options;
 
   // Converts the input filter to AST output filter.
-  parquet_filter_normalizer _expr_conv{std::nullopt, table_metadata{}, true};
+  parquet_filter_normalizer _expr_conv{
+    std::nullopt, table_metadata{}, true, nan_semantics::UNORDERED};
 
   std::vector<std::unique_ptr<datasource>> _sources;
   std::shared_ptr<aggregate_reader_metadata> _metadata;

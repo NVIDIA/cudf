@@ -31,6 +31,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
     AttributeFallbackError,
@@ -1852,6 +1853,23 @@ def test_fallback_raises_error(monkeypatch):
         monkeycontext.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
         with pytest.raises(FallbackError):
             pd.Series(range(2)).astype(object)
+
+
+def test_unavailable_function_reports_argument_conversion_error(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    buffer = BytesIO(pickle.dumps([1, 2]))
+    with pytest.raises(FallbackError) as exc_info:
+        xpd.read_pickle(buffer)
+    assert exc_info.type is FallbackError
+
+
+def test_early_fallback_result_blocks_repeated_mixed_type_transfers():
+    series = as_proxy_object(pd.Series([1, "a"], dtype=object))
+    result = series.infer_objects()
+    with pytest.raises(MixedTypeError):
+        _ = result._fsproxy_fast
+    with pytest.raises(MixedTypeError, match="transfer is blocked"):
+        _ = result._fsproxy_fast
 
 
 def mock_mean_memory_error(self, *args, **kwargs):

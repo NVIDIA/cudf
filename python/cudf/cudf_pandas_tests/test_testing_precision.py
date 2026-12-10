@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import pickle
+
 import pandas as xpd
 import pytest
 
@@ -35,11 +37,18 @@ def test_explicit_tolerance_preserves_integer_precision(kind, dtype, atol):
 
 
 @pytest.mark.parametrize("kind", ["Series", "Index", "DataFrame"])
-def test_float_tolerance_keeps_gpu_execution(monkeypatch, kind):
+@pytest.mark.parametrize(
+    "pickle_roundtrip", [False, True], ids=["direct", "pickled"]
+)
+def test_float_tolerance_keeps_gpu_execution(
+    monkeypatch, kind, pickle_roundtrip
+):
     left = getattr(xpd, kind)([1.0, 2.0])
     right = getattr(xpd, kind)([1.0, 2.0 + 1e-8])
     name = "frame" if kind == "DataFrame" else kind.lower()
     compare = getattr(xpd.testing, f"assert_{name}_equal")
+    if pickle_roundtrip:
+        compare = pickle.loads(pickle.dumps(compare))
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         compare(left, right, check_exact=False, rtol=1e-6, atol=0)

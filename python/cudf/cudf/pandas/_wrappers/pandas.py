@@ -1706,7 +1706,7 @@ def _register_index_accessor(name):
     return pd.core.accessor._register_accessor(name, Index)
 
 
-def _assertion_has_integer_dtype(obj):
+def _has_integer_dtype(obj):
     if isinstance(obj, (cudf.Series, cudf.Index)):
         return obj.dtype.kind in "iu"
     if isinstance(obj, cudf.DataFrame):
@@ -1714,24 +1714,18 @@ def _assertion_has_integer_dtype(obj):
     return False
 
 
-def _assertion_with_integer_precision(fast_function, slow_function):
-    def fast_assert(left, right, *args, **kwargs):
-        if (
-            PANDAS_GE_31
-            and ("rtol" in kwargs or "atol" in kwargs)
-            and (
-                _assertion_has_integer_dtype(left)
-                or _assertion_has_integer_dtype(right)
-            )
-        ):
-            # pandas 3.1 preserves integer precision when applying an explicit
-            # tolerance, including comparisons with floating-point values.
-            raise NotImplementedError(
-                "Integer assertion tolerances require pandas precision"
-            )
-        return fast_function(left, right, *args, **kwargs)
-
-    return _FunctionProxy(fast_assert, slow_function)
+def _assert_equal_fast(fast_function, left, right, *args, **kwargs):
+    if (
+        PANDAS_GE_31
+        and ("rtol" in kwargs or "atol" in kwargs)
+        and (_has_integer_dtype(left) or _has_integer_dtype(right))
+    ):
+        # pandas 3.1 preserves integer precision when applying an explicit
+        # tolerance, including comparisons with floating-point values.
+        raise NotImplementedError(
+            "Integer assertion tolerances require pandas precision"
+        )
+    return fast_function(left, right, *args, **kwargs)
 
 
 for _assertion_name in (
@@ -1740,10 +1734,11 @@ for _assertion_name in (
     "assert_series_equal",
 ):
     _slow_assertion = getattr(pd._testing, _assertion_name)
+    _fast_assertion = functools.partial(
+        _assert_equal_fast, getattr(cudf_testing, _assertion_name)
+    )
     register_proxy_func(_slow_assertion)(
-        _assertion_with_integer_precision(
-            getattr(cudf_testing, _assertion_name), _slow_assertion
-        )
+        _FunctionProxy(_fast_assertion, _slow_assertion)
     )
 
 

@@ -22,6 +22,7 @@ from pylibcudf.expressions import (
     Operation,
 )
 from pylibcudf.io.experimental import (
+    HybridScanMetadata,
     HybridScanMultiFile,
     ReadColumnsMode,
     RowGroupIndices,
@@ -186,6 +187,41 @@ def test_hybrid_scan_multifile_metadata(
         byte_range.size > 0
         for byte_range in hybrid_scan_multifile_reader_without_page_index.page_index_byte_ranges()
     )
+
+
+def test_hybrid_scan_multifile_from_shared_metadata(
+    parquet_bytes: list[bytes],
+    parquet_options: plc.io.parquet.ParquetReaderOptions,
+    num_rows: int,
+) -> None:
+    """Test readers built from combined, sliced and selected shared metadata."""
+    footers = [footer_bytes(source) for source in parquet_bytes]
+    metadata = HybridScanMetadata.combine(
+        [
+            HybridScanMetadata.from_footers(footers),
+            HybridScanMetadata.from_footer_bytes(footers[0]),
+        ]
+    )
+    assert metadata.num_sources() == 3
+    assert metadata.slice(1, 3).num_sources() == 2
+    selected = metadata.select([2, 0])
+    assert selected.num_sources() == 2
+
+    # Setting up the page index through one reader updates all readers sharing the source
+    sources = [*parquet_bytes, parquet_bytes[0]]
+    full_reader = HybridScanMultiFile.from_metadata(metadata, parquet_options)
+    full_reader.setup_page_indexes(
+        [
+            memoryview(source)[r.offset : r.offset + r.size]
+            for source, r in zip(
+                sources, full_reader.page_index_byte_ranges(), strict=True
+            )
+        ]
+    )
+
+    reader = HybridScanMultiFile.from_metadata(selected, parquet_options)
+    assert [m.num_rows for m in reader.parquet_metadatas()] == [num_rows] * 2
+    assert all(r.size == 0 for r in reader.page_index_byte_ranges())
 
 
 def test_hybrid_scan_multifile_construct_row_group_passes(

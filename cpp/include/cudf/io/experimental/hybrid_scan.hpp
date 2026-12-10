@@ -15,6 +15,7 @@
 
 #include <cuda/stream>
 
+#include <cstddef>
 #include <cstdint>
 #include <memory>
 #include <optional>
@@ -27,18 +28,22 @@
  * @brief Experimental Hybrid Scan Parquet reader optimized for highly selective filters.
  */
 
-namespace cudf::io::parquet::hybrid_scan::detail {
+namespace cudf::io::parquet {
+namespace detail {
 /**
- * @brief Internal experimental Parquet reader optimized for highly selective filters, called a
- *        Hybrid Scan operation.
+ * @brief Internal parsed Parquet file metadata
+ */
+struct metadata;
+}  // namespace detail
+
+namespace hybrid_scan::detail {
+/**
+ * @brief Internal experimental hybrid scan reader
  */
 class hybrid_scan_reader_impl;
 
-/**
- * @brief Internal parsed Parquet file metadata for the Hybrid Scan reader.
- */
-class aggregate_reader_metadata;
-}  // namespace cudf::io::parquet::hybrid_scan::detail
+}  // namespace hybrid_scan::detail
+}  // namespace cudf::io::parquet
 
 //! Using `byte_range_info` from cudf::io::text
 using cudf::io::text::byte_range_info;
@@ -90,86 +95,118 @@ struct dictionary_byte_range {
 [[nodiscard]] std::optional<int64_t> dictionary_page_length(std::span<uint8_t const> page_bytes);
 
 /**
- * @brief Shareable, pre-parsed Parquet file metadata for the Hybrid Scan reader.
+ * @brief Pre-parsed Parquet metadatas, shareable by hybrid scan readers
  *
- * Parses the Parquet file metadata once so that multiple `hybrid_scan_reader` instances reading
- * the same file can share it rather than each re-parsing and copying the row group metadata.
- * The intended use is to read disjoint row-group ranges of a single file: construct one
- * `hybrid_scan_metadata` per file and pass it to as many readers as there are ranges.
+ * Parses each Parquet source's metadata once, without any post-processing or validation, so that
+ * multiple hybrid scan readers can share them without re-parsing or deep copying. Each hybrid scan
+ * reader can be constructed from any subset of the sources, and validates and interprets their
+ * metadata with its own options.
  *
  * @code{.cpp}
- * // Parse the metadata once
- * auto metadata = parquet::experimental::hybrid_scan_metadata{*footer_buffer, options};
- * // Construct lightweight readers that share it
- * auto reader_a = std::make_unique<parquet::experimental::hybrid_scan_reader>(metadata);
- * auto reader_b = std::make_unique<parquet::experimental::hybrid_scan_reader>(metadata);
+ * // Parse metadatas of all Parquet sources once
+ * auto const metadata = parquet::experimental::hybrid_scan_metadata{footer_spans};
+ *
+ * // Readers over subsets of the sources share the same pre-parsed metadata
+ * auto reader_a = parquet::experimental::hybrid_scan_reader{metadata.slice(0, 1), options};
+ * auto reader_b = parquet::experimental::hybrid_scan_multifile{
+ *   metadata.select(std::vector<std::size_t>{7, 2, 9}), options};
  * @endcode
  *
- * @note The metadata is immutable after `setup_page_index()` has been called (or immediately after
- * construction if page index setup is skipped). Concurrent usage by multiple readers is thread
- * safe. This handle does not support multi-source (multi-file) metadata.
+ * @note Hybrid scan readers may modify a shared metadata when setting up its page index. Therefore,
+ * the caller must ensure thread safety across readers sharing the metadata while its page index is
+ * being set up.
  */
 class hybrid_scan_metadata {
  public:
   /**
-   * @brief Parse and own Parquet file metadata from a span of footer bytes
+   * @brief Parse the Parquet file metadata of one file from its footer bytes
    *
-   * @param footer_bytes Host span of Parquet file footer bytes
-   * @param options Parquet reader options
+   * @param footer_bytes Parquet file footer bytes
    */
-  hybrid_scan_metadata(std::span<uint8_t const> footer_bytes,
-                       parquet_reader_options const& options);
+  explicit hybrid_scan_metadata(std::span<uint8_t const> footer_bytes);
 
   /**
-   * @brief Own Parquet file metadata from a pre-populated `FileMetaData`
+   * @brief Parse Parquet metadatas from footer bytes
    *
-   * @param parquet_metadata Pre-populated Parquet file metadata
-   * @param options Parquet reader options
+   * @param footer_bytes Span of Parquet file footer byte spans, one per source
    */
-  hybrid_scan_metadata(FileMetaData const& parquet_metadata, parquet_reader_options const& options);
+  explicit hybrid_scan_metadata(std::span<std::span<uint8_t const> const> footer_bytes);
 
   /**
-   * @brief Take ownership of pre-populated Parquet file metadata
+   * @brief Take ownership of pre-populated Parquet file metadata of one file
    *
-   * @param parquet_metadata Pre-populated Parquet file metadata
-   * @param options Parquet reader options
+   * @param parquet_metadata Pre-populated Parquet file metadata, as returned by
+   *        `read_parquet_footers()` or a reader (i.e. already parsed and sanitized)
    */
-  hybrid_scan_metadata(FileMetaData&& parquet_metadata, parquet_reader_options const& options);
+  explicit hybrid_scan_metadata(FileMetaData&& parquet_metadata);
 
   /**
-   * @brief Destructor for the shared Parquet metadata
-   */
-  ~hybrid_scan_metadata();
-
-  hybrid_scan_metadata(hybrid_scan_metadata const&) = default;  ///< Copy constructor
-  hybrid_scan_metadata(hybrid_scan_metadata&&)      = default;  ///< Move constructor
-
-  /**
-   * @brief Copy assignment operator
-   * @return Reference to this object
-   */
-  hybrid_scan_metadata& operator=(hybrid_scan_metadata const&) = default;
-
-  /**
-   * @brief Move assignment operator
-   * @return Reference to this object
-   */
-  hybrid_scan_metadata& operator=(hybrid_scan_metadata&&) = default;
-
-  /**
-   * @brief Get the parsed Parquet file metadata without copying it
+   * @brief Take ownership of pre-populated Parquet metadatas
    *
-   * The metadata contains the materialized page index once `setup_page_index()` has been called
-   * on a reader sharing this handle, which updates it in place.
-   *
-   * @return Reference to the Parquet file metadata, valid while this handle or any reader
-   *         constructed from it is alive
+   * @param parquet_metadatas Pre-populated Parquet file metadata, one per source, as returned by
+   *        `read_parquet_footers()` or a reader (i.e. already parsed and sanitized)
    */
-  [[nodiscard]] FileMetaData const& parquet_metadata() const;
+  explicit hybrid_scan_metadata(std::vector<FileMetaData>&& parquet_metadatas);
+
+  /**
+   * @brief Combine several metadatas, in order, without copying
+   *
+   * @param metadatas Metadatas to combine
+   */
+  explicit hybrid_scan_metadata(std::span<hybrid_scan_metadata const> metadatas);
+
+  /**
+   * @brief Get the number of sources (files)
+   *
+   * @return Number of sources
+   */
+  [[nodiscard]] std::size_t num_sources() const;
+
+  /**
+   * @brief Get the Parquet file metadata of a source without copying it
+   *
+   * @throws std::out_of_range if `source_index` is not less than `num_sources()`
+   *
+   * @param source_index Index of the source
+   * @return Shared Parquet file metadata
+   */
+  [[nodiscard]] std::shared_ptr<FileMetaData const> parquet_metadata(
+    std::size_t source_index) const;
+
+  /**
+   * @brief Get the Parquet file metadata of all sources without copying it
+   *
+   * @return Shared Parquet file metadata, one per source
+   */
+  [[nodiscard]] std::vector<std::shared_ptr<FileMetaData const>> parquet_metadatas() const;
+
+  /**
+   * @brief Get the metadata of sources in the range [begin, end)
+   *
+   * @throws std::out_of_range if `begin > end` or `end > num_sources()`
+   *
+   * @param begin Index of the first source
+   * @param end Index past the last source
+   * @return Metadata of the selected sources
+   */
+  [[nodiscard]] hybrid_scan_metadata slice(std::size_t begin, std::size_t end) const;
+
+  /**
+   * @brief Get the metadata of the specified sources, in order
+   *
+   * @throws std::out_of_range if any index is not less than `num_sources()`
+   *
+   * @param source_indices Indices of the sources to share
+   * @return Metadata of the selected sources
+   */
+  [[nodiscard]] hybrid_scan_metadata select(std::span<std::size_t const> source_indices) const;
 
  private:
-  std::shared_ptr<hybrid_scan::detail::aggregate_reader_metadata> _metadata;
+  explicit hybrid_scan_metadata(std::vector<std::shared_ptr<parquet::detail::metadata>>&& sources);
+
+  std::vector<std::shared_ptr<parquet::detail::metadata>> _sources;
   friend class hybrid_scan_reader;
+  friend class hybrid_scan_multifile;
 };
 
 /**
@@ -452,13 +489,18 @@ class hybrid_scan_reader {
                               parquet_reader_options const& options);
 
   /**
-   * @brief Constructor that takes shared ownership of pre-parsed Parquet file metadata
+   * @brief Constructor that shares pre-parsed Parquet file metadata
    *
-   * Constructs a reader that shares the pre-parsed metadata object.
+   * The reader shares the pre-parsed metadata instead of copying it, and validates and interprets
+   * it with the given options. See `hybrid_scan_metadata` for thread safety when setting up the
+   * page index after construction.
    *
-   * @param metadata Shared, pre-parsed Parquet file metadata
+   * @throws std::invalid_argument if `metadata` does not have exactly one source
+   *
+   * @param metadata Shared, pre-parsed Parquet file metadata of the file to read
+   * @param options Parquet reader options
    */
-  explicit hybrid_scan_reader(hybrid_scan_metadata metadata);
+  explicit hybrid_scan_reader(hybrid_scan_metadata metadata, parquet_reader_options const& options);
 
   /**
    * @brief Destructor for the experimental parquet reader class

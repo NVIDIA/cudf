@@ -205,17 +205,17 @@ __device__ int compute_url_component_sizes(int32_t* protocol_size,
 // Builds the output UDF from the same parser so both CUDA passes use identical ranges.
 std::string const url_component_output_udf = std::string{R"***(
 // Copies the six parsed URL components into their preallocated string buffers.
-__device__ int write_url_components(cuda::std::span<char>* protocol,
-                                    cuda::std::span<char>* host,
-                                    cuda::std::span<char>* port,
-                                    cuda::std::span<char>* path,
-                                    cuda::std::span<char>* query,
-                                    cuda::std::span<char>* fragment,
+__device__ int write_url_components(cudf::mutable_string_view* protocol,
+                                    cudf::mutable_string_view* host,
+                                    cudf::mutable_string_view* port,
+                                    cudf::mutable_string_view* path,
+                                    cudf::mutable_string_view* query,
+                                    cudf::mutable_string_view* fragment,
                                     cudf::string_view input) {
 )***"} + parse_url_udf + R"***(
   url_ranges ranges;
   if (!parse_url(&ranges)) { return 0; }
-  cuda::std::span<char>* outputs[] = {protocol, host, port, path, query, fragment};
+  cudf::mutable_string_view* outputs[] = {protocol, host, port, path, query, fragment};
   range32 components[]     = {
     ranges.protocol, ranges.host, ranges.port, ranges.path, ranges.query, ranges.fragment};
   for (auto component = 0; component < 6; ++component) {
@@ -234,7 +234,7 @@ constexpr std::string_view usage =
   "       url_log_transforms <usage|--help>\n";
 
 // warmup the PCH cache
-void warmup_pch(cudf::column_view input, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+void warmup_pch(cudf::column_view input, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   constexpr char udf[]           = R"***(
 __device__ int transform(int32_t* output, cudf::string_view input) {
@@ -262,7 +262,7 @@ __device__ int transform(int32_t* output, cudf::string_view input) {
 // Extracts RFC 3986-style hierarchical URI components from unstructured log lines.
 [[nodiscard]] std::unique_ptr<cudf::table> run_regex(cudf::column_view input,
                                                      cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     cudf::memory_resources mr)
 {
   // Derived from RFC 3986 Appendix B (https://www.rfc-editor.org/info/rfc3986/#page-50). The
   // authority capture is expanded into optional userinfo plus host and port, and Appendix C
@@ -281,7 +281,7 @@ __device__ int transform(int32_t* output, cudf::string_view input) {
 // Decomposes key-value URL tokens using only precompiled libcudf string primitives.
 [[nodiscard]] std::unique_ptr<cudf::table> run_precompiled(cudf::column_view input,
                                                            cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           cudf::memory_resources mr)
 {
   // Materialize the delimiters used by each partitioning stage.
   auto empty            = cudf::string_scalar{"", true, stream, mr};
@@ -409,7 +409,7 @@ __device__ int transform(int32_t* output, cudf::string_view input) {
 [[nodiscard]] std::unique_ptr<cudf::table> run_jit(cudf::column_view input,
                                                    bool use_lto,
                                                    cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   cudf::memory_resources mr)
 {
   cudf::transform_output const size_spec{cudf::data_type{cudf::type_id::INT32},
                                          cudf::output_nullability::ALL_VALID};
@@ -418,15 +418,13 @@ __device__ int transform(int32_t* output, cudf::string_view input) {
   std::unique_ptr<cudf::table> sizes;
 
   if (use_lto) {
-    auto range    = url_log_fragments::file_ranges[url_log_fragments::url_component_sizes];
-    auto fragment = url_log_fragments::files.subspan(range[0], range[1]);
-    sizes         = cudf::transform_lto(fragment,
+    sizes = cudf::transform_lto(url_log_fragments::get(url_log_fragments::url_component_sizes),
                                 cudf::lto_binary_type::FATBIN,
                                 cudf::null_aware::NO,
                                 std::nullopt,
                                 inputs,
                                 size_outputs,
-                                        {},
+                                {},
                                 std::nullopt,
                                 stream,
                                 mr);
@@ -462,9 +460,7 @@ __device__ int transform(int32_t* output, cudf::string_view input) {
                                            cudf::output_nullability::ALL_VALID};
   std::vector<cudf::transform_output> const outputs(output_count, output_spec);
   if (use_lto) {
-    auto range    = url_log_fragments::file_ranges[url_log_fragments::url_component_output];
-    auto fragment = url_log_fragments::files.subspan(range[0], range[1]);
-    return cudf::transform_lto(fragment,
+    return cudf::transform_lto(url_log_fragments::get(url_log_fragments::url_component_output),
                                cudf::lto_binary_type::FATBIN,
                                cudf::null_aware::NO,
                                std::nullopt,
@@ -551,7 +547,7 @@ try {
   // Tracks measured work; nested allocations also update whole_stats.
   rmm::mr::statistics_resource_adaptor measured_stats{whole_mr};
   auto measured_mr   = rmm::device_async_resource_ref{measured_stats};
-  auto run_transform = [&](rmm::device_async_resource_ref mr) {
+  auto run_transform = [&](cudf::memory_resources mr) {
     if (impl == "regex") {
       return run_regex(input_view, stream, mr);
     } else if (impl == "precompiled") {

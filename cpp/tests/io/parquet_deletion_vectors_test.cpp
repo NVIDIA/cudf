@@ -70,16 +70,20 @@ template <typename T>
 auto build_column_from_host_data(cudf::host_span<T const> host_data,
                                  cudf::type_id data_type,
                                  cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
+                                 cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not host_data.empty(), "Host data vector must not be empty");
 
   auto const num_rows = host_data.size();
-  rmm::device_buffer buffer{num_rows * sizeof(T), stream, mr};
+  cuda::device_buffer<std::byte> buffer{
+    stream, mr.get_output_mr(), num_rows * sizeof(T), cuda::no_init};
   cudf::detail::cuda_memcpy<T>(
-    cudf::device_span<T>{static_cast<T*>(buffer.data()), num_rows}, host_data, stream);
-  return std::make_unique<cudf::column>(
-    cudf::data_type{data_type}, num_rows, std::move(buffer), rmm::device_buffer{}, 0);
+    cudf::device_span<T>{reinterpret_cast<T*>(buffer.data()), num_rows}, host_data, stream);
+  return std::make_unique<cudf::column>(cudf::data_type{data_type},
+                                        num_rows,
+                                        std::move(buffer),
+                                        cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                        0);
 }
 
 /**
@@ -144,7 +148,7 @@ auto build_roaring_bitmap_and_expected_row_mask(cudf::size_type num_rows,
                                                 float deletion_probability,
                                                 cudf::host_span<std::size_t const> row_indices,
                                                 cuda::stream_ref stream,
-                                                rmm::device_async_resource_ref mr,
+                                                cudf::memory_resources mr,
                                                 bool are_retention_vectors = false)
 {
   static constexpr auto seed = 0xbaLL;
@@ -200,7 +204,7 @@ std::unique_ptr<cudf::table> build_expected_table(
   cudf::column_view const& expected_row_index_column,
   cudf::column_view const& row_mask_column,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto const num_rows = input_table_view.num_rows();
 
@@ -233,7 +237,7 @@ void test_read_parquet_and_apply_mask(
   cudf::column_view const& expected_row_mask_column,
   cudf::column_view const& expected_row_index_column,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   static_assert(std::cmp_greater_equal(num_concat, 1),
                 "num_concat must be greater than or equal to 1");
@@ -358,7 +362,9 @@ void test_read_parquet_and_apply_mask(
   };
 
   test_chunked_table_with_deletion_vector(512, 2048);
-  test_chunked_table_with_deletion_vector(1024, 10240);
+  // Both small limit pairs split these fixtures at row-group boundaries. Cover the
+  // second pair once rather than repeating the same splits for every source count.
+  if constexpr (num_concat == 1) { test_chunked_table_with_deletion_vector(1024, 10240); }
   test_chunked_table_with_deletion_vector(10240, 102400);
   test_chunked_table_with_deletion_vector(102400, 0);
   test_chunked_table_with_deletion_vector(0, 0);

@@ -26,6 +26,7 @@
 #include <cudf/io/data_sink.hpp>
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/io/parquet_metadata.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
@@ -42,6 +43,7 @@
 #include <fstream>
 #include <numeric>
 #include <optional>
+#include <random>
 #include <ranges>
 #include <type_traits>
 
@@ -72,7 +74,7 @@ auto write_file(std::vector<std::unique_ptr<cudf::column>>& input_columns,
       auto const [null_mask, null_count] =
         cudf::test::detail::make_null_mask(valid_iter + offset, valid_iter + col->size() + offset);
       col = cudf::structs::detail::superimpose_and_sanitize_nulls(
-        static_cast<cudf::bitmask_type const*>(null_mask.data()),
+        null_mask.data(),
         null_count,
         std::move(col),
         cudf::get_default_stream(),
@@ -514,6 +516,39 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithString)
   }
 }
 
+TEST_F(ParquetChunkedReaderTest, TestChunkedReadDeltaByteArrayMidPage)
+{
+  auto constexpr num_rows = 100'000;
+
+  // Short strings sharing a prefix, so that a DELTA_BYTE_ARRAY page holds thousands of rows
+  auto const dba_values = std::views::iota(int32_t{0}) | std::views::transform([](int32_t i) {
+                            return "shared_prefix_" + std::to_string(i);
+                          });
+  // Wide strings, so that a page holds a few hundred rows. Output chunks end at the page
+  // boundaries of any column, so most of them start in the middle of a DELTA_BYTE_ARRAY page.
+  auto const wide_values =
+    std::views::iota(int32_t{0}) | std::views::transform([](int32_t i) {
+      return std::string(100, static_cast<char>('a' + i % 26)) + std::to_string(i);
+    });
+  auto const dba_strings  = strings_col(dba_values.begin(), dba_values.begin() + num_rows);
+  auto const wide_strings = strings_col(wide_values.begin(), wide_values.begin() + num_rows);
+  auto const expected     = cudf::table_view{{dba_strings, wide_strings}};
+
+  auto input_metadata = cudf::io::table_input_metadata{expected};
+  input_metadata.column_metadata[0].set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
+  auto const filepath = temp_env->get_temp_filepath("chunked_read_dba_mid_page.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .metadata(input_metadata)
+      .max_page_size_bytes(32 * 1024)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .build());
+
+  auto const [result, num_chunks] = chunked_read(filepath, 200'000);
+  EXPECT_GT(num_chunks, 1);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result->view());
+}
+
 // Regression test for an out-of-bounds write in the Parquet string-offset preprocessing
 // (preprocess_string_offsets_kernel / compute_page_offset_count). For plain-encoded (non-
 // dictionary) list<string> columns, a single list row can span multiple data pages, producing
@@ -549,8 +584,11 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithPlainListOfStringSpanningPag
 
   auto child_col   = strings_col(child_strings.begin(), child_strings.end()).release();
   auto offsets_col = int32s_col(offsets.begin(), offsets.end()).release();
-  auto list_col    = cudf::make_lists_column(
-    num_rows, std::move(offsets_col), std::move(child_col), 0, rmm::device_buffer{});
+  auto list_col    = cudf::make_lists_column(num_rows,
+                                          std::move(offsets_col),
+                                          std::move(child_col),
+                                          0,
+                                          cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.push_back(std::move(list_col));
@@ -746,8 +784,7 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithListsNoNulls)
     // 20001 offsets :   80004  bytes
     // 30000 ints    :   120000 bytes
     // total         :   200004 bytes
-    auto const template_lists = int32s_lists_col{
-      int32s_lists_col{}, int32s_lists_col{0}, int32s_lists_col{1, 2}, int32s_lists_col{3, 4, 5}};
+    auto const template_lists = int32s_lists_col{{}, {0}, {1, 2}, {3, 4, 5}};
 
     auto const gather_values =
       std::views::iota(int32_t{0}) | std::views::transform([&](int32_t i) { return i % 4; });
@@ -756,10 +793,7 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithListsNoNulls)
     input_columns.emplace_back(
       std::move(cudf::gather(cudf::table_view{{template_lists}}, gather_map)->release().front()));
 
-    auto const bools_lists = bools_lists_col{bools_lists_col{},
-                                             bools_lists_col{false},
-                                             bools_lists_col{false, true},
-                                             bools_lists_col{true, true, false}};
+    auto const bools_lists = bools_lists_col{{}, {false}, {false, true}, {true, true, false}};
     input_columns.emplace_back(
       std::move(cudf::gather(cudf::table_view{{bools_lists}}, gather_map)->release().front()));
 
@@ -836,10 +870,10 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithListsHavingNulls)
     // total              :   142504 bytes
     auto const template_lists =
       int32s_lists_col{// these will all be null
-                       int32s_lists_col{},
-                       int32s_lists_col{0},
-                       int32s_lists_col{1, 2},
-                       int32s_lists_col{3, 4, 5, 6, 7, 8, 9} /* this list will be nullified out */};
+                       {},
+                       {0},
+                       {1, 2},
+                       {3, 4, 5, 6, 7, 8, 9} /* this list will be nullified out */};
     auto const gather_values =
       std::views::iota(int32_t{0}) | std::views::transform([&](int32_t i) { return i % 4; });
     auto const gather_iter = gather_values.begin();
@@ -849,11 +883,10 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithListsHavingNulls)
 
     auto const bools_lists = bools_lists_col{
       // these will all be null
-      bools_lists_col{},
-      bools_lists_col{false},
-      bools_lists_col{false, true},
-      bools_lists_col{
-        true, true, false, true, true, false, false} /* this list will be nullified out */};
+      {},
+      {false},
+      {false, true},
+      {true, true, false, true, true, false, false} /* this list will be nullified out */};
     input_columns.emplace_back(
       std::move(cudf::gather(cudf::table_view{{bools_lists}}, gather_map)->release().front()));
 
@@ -937,8 +970,7 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithStructsOfLists)
       auto const str_iter = str_values.begin();
       child_columns.emplace_back(strings_col{str_iter, str_iter + num_rows}.release());
 
-      auto const template_lists = int32s_lists_col{
-        int32s_lists_col{}, int32s_lists_col{0}, int32s_lists_col{0, 1}, int32s_lists_col{0, 1, 2}};
+      auto const template_lists = int32s_lists_col{{}, {0}, {0, 1}, {0, 1, 2}};
       auto const gather_values =
         std::views::iota(int32_t{0}) | std::views::transform([&](int32_t i) { return i % 4; });
       auto const gather_iter = gather_values.begin();
@@ -1090,7 +1122,7 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithListsOfStructs)
                               int32s_col(offsets.begin(), offsets.end()).release(),
                               make_structs_col(),
                               0,
-                              rmm::device_buffer{}));
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
 
     return write_file(input_columns,
                       "chunked_read_with_lists_of_structs",
@@ -1347,6 +1379,185 @@ TEST_F(ParquetChunkedReaderInputLimitConstrainedTest, MixedColumns)
 
 struct ParquetChunkedReaderInputLimitTest : public cudf::test::BaseFixture {};
 
+TEST_F(ParquetChunkedReaderInputLimitTest, V2PagesWithLevels)
+{
+  tmp_env_var const nvcomp{nvcomp_policy_env_var, "ALWAYS"};
+  tmp_env_var const host_decomp{host_decomp_env_var, "OFF"};
+  constexpr cudf::size_type num_rows    = 20'000;
+  constexpr cudf::size_type page_rows   = 5'000;
+  constexpr cudf::size_type rows_per_rg = 10'000;
+  auto values = cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 25; });
+  auto valid =
+    cudf::detail::make_counting_transform_iterator(0, [](auto i) { return i % 10 != 0; });
+  auto const mixed_valid = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
+    auto const page = i / page_rows;
+    return (page % 2 == 1) && (i % 10 != 0);
+  });
+  int64s_col mixed(values, values + num_rows, mixed_valid);
+  int64s_col flat(values, values + num_rows, valid);
+  int64s_col all_null(values, values + num_rows, cuda::make_constant_iterator(false));
+  int32s_col child(values, values + 2 * num_rows, valid);
+  auto offsets = cudf::detail::make_counting_transform_iterator(0, [](auto i) { return 2 * i; });
+  int32s_col list_offsets(offsets, offsets + num_rows + 1);
+  auto const lists =
+    cudf::make_lists_column(num_rows,
+                            list_offsets.release(),
+                            child.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto const expected = cudf::table_view{{flat, all_null, mixed, lists->view()}};
+  auto const filepath = temp_env->get_temp_filepath("ScratchLevels.parquet");
+  auto const options =
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .compression(cudf::io::compression_type::ZSTD)
+      .write_v2_headers(true)
+      // Per-page compression decisions: lets an all-null page in a ZSTD chunk stay uncompressed.
+      .page_level_compression(true)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .max_page_size_rows(page_rows)
+      .max_page_fragment_size(page_rows)
+      .row_group_size_rows(rows_per_rg)
+      .build();
+  cudf::io::write_parquet(options);
+
+  auto const [result, num_chunks] = chunked_read(filepath, 0, 32'768);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, result->view());
+  // With a 32 KiB input pass limit and two row groups of mixed-compression V2 pages, the reader
+  // must break the file into more than one limited pass; a single chunk would mean the pass
+  // limit was ignored (previously masked by the scratch-cost bug).
+  EXPECT_GT(num_chunks, 1);
+}
+
+TEST_F(ParquetChunkedReaderInputLimitTest, ScratchIncludedForEveryPage)
+{
+  // A subpass allocates level and string offset buffers for all of its pages, so the input limit
+  // must include them for every page, not just the last one.
+  constexpr cudf::size_type num_rows  = 100'000;
+  constexpr cudf::size_type page_rows = 5'000;
+  auto const values                   = cuda::counting_iterator<int32_t>{0};
+  auto const valids =
+    std::views::iota(int32_t{0}) | std::views::transform([](int32_t i) { return i % 7 != 0; });
+  auto const strs = std::views::iota(int32_t{0}) | std::views::transform([](int32_t i) {
+                      return std::string(1 + (i % 3), static_cast<char>('a' + (i % 26)));
+                    });
+  int32s_col const ints(values, values + num_rows, valids.begin());
+  strings_col const strings(strs.begin(), strs.begin() + num_rows, valids.begin());
+  // Two strings per row; the repetition levels add level scratch on top of the definition levels.
+  strings_col list_child(strs.begin(), strs.begin() + 2 * num_rows);
+  auto const list_offsets =
+    std::views::iota(int32_t{0}) | std::views::transform([](int32_t i) { return 2 * i; });
+  int32s_col list_offsets_col(list_offsets.begin(), list_offsets.begin() + num_rows + 1);
+  auto const string_lists =
+    cudf::make_lists_column(num_rows,
+                            list_offsets_col.release(),
+                            list_child.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto const expected = cudf::table_view{{ints, strings, string_lists->view()}};
+  auto const filepath = temp_env->get_temp_filepath("ScratchIncludedForEveryPage.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .compression(cudf::io::compression_type::SNAPPY)
+      .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+      .max_page_size_rows(page_rows)
+      .build());
+
+  // Reading the file allocates about 1.2 MB of string offsets (4 B per string) plus the level
+  // buffers of all three columns. Summed per column, that scratch splits the read into three
+  // chunks under a 2 MiB input limit; counted one page at a time, it splits into two.
+  constexpr std::size_t input_limit = 2 * 1024 * 1024;
+  auto const [result, num_chunks]   = chunked_read(filepath, 0, input_limit);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, result->view());
+  EXPECT_GT(num_chunks, 2);
+}
+
+namespace {
+constexpr char const* nz_map_env_var = "LIBCUDF_PARQUET_NZ_MAP";
+}  // namespace
+
+TEST_F(ParquetChunkedReaderInputLimitTest, NzMapScratchIncludedInReadLimit)
+{
+  // With the nz map on, the reader allocates a 4-byte rank map per value of each nullable flat
+  // DELTA page. The input limit includes it, so the same read splits into more chunks.
+  constexpr cudf::size_type num_rows = 100'000;
+  auto const values                  = cuda::counting_iterator<int32_t>{0};
+  auto const strs = std::views::iota(int32_t{0}) | std::views::transform([](int32_t i) {
+                      return std::string(1 + (i % 3), static_cast<char>('a' + (i % 26)));
+                    });
+  std::vector<std::unique_ptr<cudf::column>> input_columns;
+  input_columns.emplace_back(int32s_col(values, values + num_rows).release());
+  input_columns.emplace_back(strings_col(strs.begin(), strs.begin() + num_rows).release());
+  // Nullable, so every page gets a rank map. With `delta_encoding` the columns are written as
+  // DELTA_BINARY_PACKED and DELTA_LENGTH_BYTE_ARRAY, in 5'000-row SNAPPY pages.
+  auto const [expected, filepath] = write_file(input_columns,
+                                               "nz_map_scratch_read_limit",
+                                               true,
+                                               true,
+                                               cudf::io::default_max_page_size_bytes,
+                                               5'000);
+
+  // Each column's rank maps take 100'000 rows * 4 B = 400 KB, 20 KB per page.
+  constexpr std::size_t input_limit = 512 * 1024;
+  int num_chunks_map_off            = 0;
+  int num_chunks_map_on             = 0;
+  {
+    tmp_env_var const env{nz_map_env_var, "0"};
+    auto const [result, num_chunks] = chunked_read(filepath, 0, input_limit);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(*expected, *result);
+    num_chunks_map_off = num_chunks;
+  }
+  {
+    tmp_env_var const env{nz_map_env_var, "1"};
+    auto const [result, num_chunks] = chunked_read(filepath, 0, input_limit);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(*expected, *result);
+    num_chunks_map_on = num_chunks;
+  }
+  EXPECT_GT(num_chunks_map_on, num_chunks_map_off);
+}
+
+TEST_F(ParquetChunkedReaderInputLimitTest, NzMapOutputLimitedAndSkipRows)
+{
+  // Output-limited reads, where a page's rows span two output chunks, with and without an input
+  // limit and from a row inside the first page, with the nz map off and on.
+  constexpr cudf::size_type num_rows = 100'000;
+  auto const values                  = cuda::counting_iterator<int32_t>{0};
+  auto const strs = std::views::iota(int32_t{0}) | std::views::transform([](int32_t i) {
+                      return std::string(1 + (i % 3), static_cast<char>('a' + (i % 26)));
+                    });
+  std::vector<std::unique_ptr<cudf::column>> input_columns;
+  input_columns.emplace_back(int32s_col(values, values + num_rows).release());
+  input_columns.emplace_back(strings_col(strs.begin(), strs.begin() + num_rows).release());
+  auto const [expected, filepath] = write_file(input_columns,
+                                               "nz_map_output_limited",
+                                               true,
+                                               true,
+                                               cudf::io::default_max_page_size_bytes,
+                                               5'000);
+
+  constexpr std::size_t output_limit      = 64 * 1024;
+  constexpr std::size_t input_limit       = 512 * 1024;
+  constexpr cudf::size_type mid_page_skip = 1'234;  // inside the first 5'000-row page
+  auto const skip_options =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+      .skip_rows(mid_page_skip)
+      .build();
+  auto const expected_skipped = cudf::slice(expected->view(), {mid_page_skip, num_rows})[0];
+  for (auto const* const nz_map : {"0", "1"}) {
+    SCOPED_TRACE(std::string{"nz map "} + nz_map);
+    tmp_env_var const env{nz_map_env_var, nz_map};
+    {
+      auto const [result, num_chunks] = chunked_read(filepath, output_limit);
+      CUDF_TEST_EXPECT_TABLES_EQUAL(*expected, *result);
+      EXPECT_GT(num_chunks, 1);
+    }
+    {
+      auto const [result, num_chunks] = chunked_read(skip_options, output_limit, input_limit);
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected_skipped, result->view());
+      EXPECT_GT(num_chunks, 1);
+    }
+  }
+}
+
 TEST_F(ParquetChunkedReaderInputLimitTest, ProjectedColumnsReducePasses)
 {
   constexpr int num_columns        = 16;
@@ -1439,18 +1650,23 @@ TEST_F(ParquetChunkedReaderInputLimitTest, ListSpanningPagesAtPassEnd)
   auto const make_offsets = [&] { return int32s_col(offsets.begin(), offsets.end()).release(); };
 
   // array<string>
-  auto list_of_string = cudf::make_lists_column(num_rows,
-                                                make_offsets(),
-                                                strings_col(keys.begin(), keys.end()).release(),
-                                                0,
-                                                rmm::device_buffer{});
+  auto list_of_string =
+    cudf::make_lists_column(num_rows,
+                            make_offsets(),
+                            strings_col(keys.begin(), keys.end()).release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   // map<string, string>, modeled as list<struct<string, string>>
   std::vector<std::unique_ptr<cudf::column>> key_value;
   key_value.emplace_back(strings_col(keys.begin(), keys.end()).release());
   key_value.emplace_back(strings_col(values.begin(), values.end(), value_valid.begin()).release());
-  auto list_of_struct = cudf::make_lists_column(
-    num_rows, make_offsets(), structs_col{std::move(key_value)}.release(), 0, rmm::device_buffer{});
+  auto list_of_struct =
+    cudf::make_lists_column(num_rows,
+                            make_offsets(),
+                            structs_col{std::move(key_value)}.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   std::vector<std::unique_ptr<cudf::column>> cols;
   cols.emplace_back(std::move(list_of_string));
@@ -1524,7 +1740,7 @@ struct bool_gen {
 TEST_F(ParquetChunkedReaderInputLimitTest, List)
 {
   // this test runs over 1 hour when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
 
   auto base_path      = temp_env->get_temp_filepath("list");
   auto test_filenames = input_limit_get_test_names(base_path);
@@ -1606,7 +1822,12 @@ void tiny_list_rowgroup_test(bool just_list_col)
     // write out the single-row list column as it's own file
     cudf::test::fixed_width_column_wrapper<int> values(iter, iter + row_sizes[idx]);
     cudf::test::fixed_width_column_wrapper<int> offsets({0, row_sizes[idx]});
-    cols.push_back(cudf::make_lists_column(1, offsets.release(), values.release(), 0, {}));
+    cols.push_back(
+      cudf::make_lists_column(1,
+                              offsets.release(),
+                              values.release(),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED)));
 
     // add a column after the list
     if (!just_list_col) {
@@ -1671,7 +1892,7 @@ struct char_values {
 TEST_F(ParquetChunkedReaderInputLimitTest, Mixed)
 {
   // this test runs over 1 hour when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 1 hour under racecheck"; }
 
   auto base_path      = temp_env->get_temp_filepath("mixed_types");
   auto test_filenames = input_limit_get_test_names(base_path);
@@ -1716,11 +1937,12 @@ TEST_F(ParquetChunkedReaderInputLimitTest, Mixed)
                str_offset_iter + num_rows + 1,
                str_offset_col->mutable_view().begin<int>());
   auto str_iter = cudf::detail::make_counting_transform_iterator(0, char_values{});
-  rmm::device_buffer str_chars(num_chars, stream);
+  cuda::device_buffer<char> str_chars(
+    stream, cudf::get_current_device_resource_ref(), num_chars, cuda::no_init);
   thrust::copy(rmm::exec_policy_nosync(stream),
                str_iter,
                str_iter + num_chars,
-               static_cast<int8_t*>(str_chars.data()));
+               reinterpret_cast<int8_t*>(str_chars.data()));
   auto col2 =
     cudf::make_strings_column(num_rows,
                               std::move(str_offset_col),
@@ -2517,7 +2739,7 @@ TEST_F(ParquetReaderTest, BooleanList)
 TEST_F(ParquetReaderTest, ManyLargeLists)
 {
   // this test runs over 3 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Takes over 3 hours under racecheck"; }
 
   auto const stream = cudf::get_default_stream();
 
@@ -2549,8 +2771,12 @@ TEST_F(ParquetReaderTest, ManyLargeLists)
     stream.sync();
 
     // list<bool> column
-    auto list_col = cudf::make_lists_column(
-      num_rows, std::move(offsets_col), std::move(bools_col), 0, rmm::device_buffer{});
+    auto list_col =
+      cudf::make_lists_column(num_rows,
+                              std::move(offsets_col),
+                              std::move(bools_col),
+                              0,
+                              cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
     auto const table    = cudf::table_view({*list_col});
     auto const filepath = temp_env->get_temp_filepath("ManyLargeLists.parquet");
@@ -2691,20 +2917,11 @@ TEST_F(ParquetChunkedReaderTest, ReadStringsWithRowBounds)
                          .skip_rows(rows_to_skip)
                          .num_rows(rows_to_read)
                          .build();
-  auto reader = cudf::io::chunked_parquet_reader(output_read_limit, pass_read_limit, options);
-
-  auto num_chunks = 0;
-  auto out_tables = std::vector<std::unique_ptr<cudf::table>>{};
-  while (reader.has_next()) {
-    out_tables.emplace_back(reader.read_chunk().tbl);
-    ++num_chunks;
+  // Without a pass limit, the subpass also holds the pages before and after the row bounds, whose
+  // levels are not decoded
+  for (auto const pass_limit : {pass_read_limit, std::size_t{0}}) {
+    auto const [result, num_chunks] = chunked_read(options, output_read_limit, pass_limit);
+    EXPECT_GT(num_chunks, 1);
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected[0], result->view());
   }
-  auto out_tviews = std::vector<cudf::table_view>{};
-  for (auto const& tbl : out_tables) {
-    out_tviews.emplace_back(tbl->view());
-  }
-  auto const chunked_result = cudf::concatenate(out_tviews);
-
-  EXPECT_GT(num_chunks, 1);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected[0], chunked_result->view());
 }

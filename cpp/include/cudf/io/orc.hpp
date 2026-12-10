@@ -6,9 +6,11 @@
 #pragma once
 
 #include <cudf/io/detail/orc.hpp>
+#include <cudf/io/orc_types.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/error.hpp>
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -82,7 +84,8 @@ class orc_reader_options {
   bool _use_index = true;
 
   // Whether to use numpy-compatible dtypes
-  bool _use_np_dtypes = true;
+  bool _use_np_dtypes              = true;
+  bool _convert_dates_to_proleptic = false;
   // Cast timestamp columns to a specific type
   data_type _timestamp_type{type_id::EMPTY};
 
@@ -168,6 +171,15 @@ class orc_reader_options {
   [[nodiscard]] bool is_enabled_use_np_dtypes() const { return _use_np_dtypes; }
 
   /**
+   * @brief Whether explicitly marked hybrid DATE values are converted to proleptic Gregorian.
+   * @return Whether DATE conversion is enabled
+   */
+  [[nodiscard]] bool is_enabled_convert_dates_to_proleptic() const
+  {
+    return _convert_dates_to_proleptic;
+  }
+
+  /**
    * @brief Returns timestamp type to which timestamp column will be cast.
    *
    * @return Timestamp type to which timestamp column will be cast
@@ -188,6 +200,8 @@ class orc_reader_options {
    * @brief Returns whether to ignore writer timezone in the stripe footer.
    *
    * @return `true` if the writer timezone in the stripe footer is ignored.
+   *
+   * @see enable_ignore_timezone_in_stripe_footer for what "ignored" covers
    */
   [[nodiscard]] bool get_ignore_timezone_in_stripe_footer() const
   {
@@ -273,11 +287,26 @@ class orc_reader_options {
   void enable_use_np_dtypes(bool use) { _use_np_dtypes = use; }
 
   /**
+   * @brief Convert DATE values from explicitly marked JULIAN_GREGORIAN files to proleptic
+   * Gregorian.
+   *
+   * Disabled by default. Only DATE columns, including nested ones, are converted. Dates with no
+   * proleptic Gregorian equivalent cause a read error. Conversion precedes numpy dtype promotion.
+   *
+   * @param convert Whether to convert explicitly marked hybrid DATE values
+   */
+  void enable_convert_dates_to_proleptic(bool convert) { _convert_dates_to_proleptic = convert; }
+
+  /**
    * @brief Sets timestamp type to which timestamp column will be cast.
+   *
+   * TIMESTAMP_DAYS resolution is not supported; cast the output column to get it.
+   *
+   * @throw std::invalid_argument if `type` is TIMESTAMP_DAYS or neither EMPTY nor a timestamp type
    *
    * @param type Type of timestamp
    */
-  void set_timestamp_type(data_type type) { _timestamp_type = type; }
+  void set_timestamp_type(data_type type);
 
   /**
    * @brief Set columns that should be read as 128-bit Decimal
@@ -291,6 +320,11 @@ class orc_reader_options {
 
   /**
    * @brief Sets whether to ignore writer timezone in the stripe footer.
+   *
+   * Timestamps are returned on the wall clock the file declares, without converting them to UTC.
+   * The writer timezone is still resolved, because ORC encodes negative timestamps relative to the
+   * ORC epoch as it occurs in that timezone; an unresolvable name is warned about and leaves
+   * timestamps within the timezone's offset of 1970-01-01 up to one second off.
    *
    * @param val Boolean value to enable/disable ignoring writer timezone
    */
@@ -394,7 +428,19 @@ class orc_reader_options_builder {
   }
 
   /**
+   * @copydoc orc_reader_options::enable_convert_dates_to_proleptic
+   * @return this for chaining
+   */
+  orc_reader_options_builder& convert_dates_to_proleptic(bool convert)
+  {
+    options.enable_convert_dates_to_proleptic(convert);
+    return *this;
+  }
+
+  /**
    * @brief Sets timestamp type to which timestamp column will be cast.
+   *
+   * @throw std::invalid_argument if `type` is TIMESTAMP_DAYS or neither EMPTY nor a timestamp type
    *
    * @param type Type of timestamp
    * @return this for chaining
@@ -422,6 +468,8 @@ class orc_reader_options_builder {
    *
    * @param ignore Boolean value to enable/disable ignoring writer timezone
    * @return this for chaining
+   *
+   * @see orc_reader_options::enable_ignore_timezone_in_stripe_footer for what "ignored" covers
    */
   orc_reader_options_builder& ignore_timezone_in_stripe_footer(bool ignore)
   {
@@ -461,10 +509,9 @@ class orc_reader_options_builder {
  *
  * @return The set of columns
  */
-table_with_metadata read_orc(
-  orc_reader_options const& options,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+table_with_metadata read_orc(orc_reader_options const& options,
+                             cuda::stream_ref stream   = cudf::get_default_stream(),
+                             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief The chunked orc reader class to read an ORC file iteratively into a series of
@@ -528,13 +575,12 @@ class chunked_orc_reader {
    *
    * @throw cudf::logic_error if `output_row_granularity` is non-positive
    */
-  explicit chunked_orc_reader(
-    std::size_t chunk_read_limit,
-    std::size_t pass_read_limit,
-    size_type output_row_granularity,
-    orc_reader_options const& options,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  explicit chunked_orc_reader(std::size_t chunk_read_limit,
+                              std::size_t pass_read_limit,
+                              size_type output_row_granularity,
+                              orc_reader_options const& options,
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Construct the reader from input/output size limits along with other ORC reader options.
@@ -550,12 +596,11 @@ class chunked_orc_reader {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource to use for device memory allocation
    */
-  explicit chunked_orc_reader(
-    std::size_t chunk_read_limit,
-    std::size_t pass_read_limit,
-    orc_reader_options const& options,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  explicit chunked_orc_reader(std::size_t chunk_read_limit,
+                              std::size_t pass_read_limit,
+                              orc_reader_options const& options,
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Construct the reader from output size limits along with other ORC reader options.
@@ -569,11 +614,10 @@ class chunked_orc_reader {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource to use for device memory allocation
    */
-  explicit chunked_orc_reader(
-    std::size_t chunk_read_limit,
-    orc_reader_options const& options,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  explicit chunked_orc_reader(std::size_t chunk_read_limit,
+                              orc_reader_options const& options,
+                              cuda::stream_ref stream   = cudf::get_default_stream(),
+                              cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Destructor, destroying the internal reader instance.
@@ -653,6 +697,10 @@ class orc_writer_options {
   std::shared_ptr<writer_compression_statistics> _compression_stats;
   // Specify whether string dictionaries should be alphabetically sorted
   bool _enable_dictionary_sort = true;
+  // Timezone that the written timestamps are relative to, recorded in the stripe footers
+  std::string _writer_timezone = "UTC";
+  // UNKNOWN_CALENDAR means the caller did not specify a calendar.
+  orc::CalendarKind _calendar_kind = orc::CalendarKind::UNKNOWN_CALENDAR;
 
   friend orc_writer_options_builder;
 
@@ -782,6 +830,19 @@ class orc_writer_options {
    */
   [[nodiscard]] bool get_enable_dictionary_sort() const { return _enable_dictionary_sort; }
 
+  /**
+   * @brief Returns the timezone the written timestamps are relative to.
+   *
+   * @return Timezone name
+   */
+  [[nodiscard]] std::string const& get_writer_timezone() const { return _writer_timezone; }
+
+  /**
+   * @brief Returns the requested writer calendar.
+   * @return Calendar kind, or UNKNOWN_CALENDAR if no calendar was specified
+   */
+  [[nodiscard]] orc::CalendarKind get_calendar_kind() const { return _calendar_kind; }
+
   // Setters
 
   /**
@@ -891,6 +952,56 @@ class orc_writer_options {
    * @param val Boolean value to enable/disable
    */
   void set_enable_dictionary_sort(bool val) { _enable_dictionary_sort = val; }
+
+  /**
+   * @brief Sets the timezone that the written timestamps are relative to.
+   *
+   * ORC timestamps are wall-clock values: readers shift them by the difference between the writer's
+   * timezone, recorded in the stripe footers, and their own. libcudf timestamps are UTC instants,
+   * so the default of "UTC" writes them unshifted. Set this to the timezone that gave the values
+   * their meaning to interoperate with writers that record a local timezone, such as Hive and
+   * Spark.
+   *
+   * A non-UTC file is meant for a reader whose timezone matches; it does not round-trip through
+   * the libcudf reader, which has no session timezone and returns the writer's wall clock.
+   *
+   * Timestamp statistics hold the wall-clock values that a reader materializes from the data
+   * stream, so that the bounds and the data agree. Apache's writer records them the same way. In a
+   * non-UTC file, the pre-ORC-135 `minimum` and `maximum` fields are omitted, as Apache omits them,
+   * leaving only `minimumUtc` and `maximumUtc`.
+   *
+   * An empty name, or one that does not resolve to a timezone file, is rejected by the writer,
+   * not by this setter.
+   *
+   * @param timezone Timezone name, for example "America/Los_Angeles"
+   */
+  void set_writer_timezone(std::string timezone) { _writer_timezone = std::move(timezone); }
+
+  /**
+   * @brief Sets the calendar recorded in the ORC file footer.
+   *
+   * `PROLEPTIC_GREGORIAN` is the default and retains libcudf's DATE and TIMESTAMP values.
+   * Legacy mode rebases DATE values, including nested values, before encoding and computing
+   * statistics. TIMESTAMP columns, dates in 1582-10-05 through 1582-10-14, and dates outside
+   * the int32 hybrid domain are rejected. Use convert_dates_to_proleptic when reading legacy
+   * output back into libcudf.
+   *
+   * By default, files without TIMESTAMP columns declare PROLEPTIC_GREGORIAN. For files with
+   * TIMESTAMP columns, the default omits the calendar field so readers retain their previous
+   * interpretation of the timestamps. An explicit PROLEPTIC_GREGORIAN requires any TIMESTAMP
+   * values to already be proleptic. A single calendar applies to the entire file, including DATE
+   * columns in a file that also contains TIMESTAMP columns.
+   *
+   * @param calendar_kind Calendar kind
+   * @throw cudf::logic_error if the calendar kind is unknown or invalid
+   */
+  void set_calendar_kind(orc::CalendarKind calendar_kind)
+  {
+    CUDF_EXPECTS(calendar_kind == orc::CalendarKind::PROLEPTIC_GREGORIAN or
+                   calendar_kind == orc::CalendarKind::JULIAN_GREGORIAN,
+                 "Unsupported ORC calendar kind");
+    _calendar_kind = calendar_kind;
+  }
 };
 
 /**
@@ -1044,6 +1155,26 @@ class orc_writer_options_builder {
   }
 
   /**
+   * @copydoc orc_writer_options::set_writer_timezone
+   * @return this for chaining
+   */
+  orc_writer_options_builder& writer_timezone(std::string timezone)
+  {
+    options.set_writer_timezone(std::move(timezone));
+    return *this;
+  }
+
+  /**
+   * @copydoc orc_writer_options::set_calendar_kind
+   * @return this for chaining
+   */
+  orc_writer_options_builder& calendar_kind(orc::CalendarKind calendar_kind)
+  {
+    options.set_calendar_kind(calendar_kind);
+    return *this;
+  }
+
+  /**
    * @brief move orc_writer_options member once it's built.
    */
   operator orc_writer_options&&() { return std::move(options); }
@@ -1075,6 +1206,8 @@ class orc_writer_options_builder {
  *
  * @param options Settings for controlling reading behavior
  * @param stream CUDA stream used for device memory operations and kernel launches
+ *
+ * @throw cudf::logic_error if the writer timezone is empty or does not resolve to a timezone file
  */
 void write_orc(orc_writer_options const& options,
                cuda::stream_ref stream = cudf::get_default_stream());
@@ -1108,6 +1241,10 @@ class chunked_orc_writer_options {
   std::shared_ptr<writer_compression_statistics> _compression_stats;
   // Specify whether string dictionaries should be alphabetically sorted
   bool _enable_dictionary_sort = true;
+  // Timezone that the written timestamps are relative to, recorded in the stripe footers
+  std::string _writer_timezone = "UTC";
+  // UNKNOWN_CALENDAR means the caller did not specify a calendar.
+  orc::CalendarKind _calendar_kind = orc::CalendarKind::UNKNOWN_CALENDAR;
 
   friend chunked_orc_writer_options_builder;
 
@@ -1215,6 +1352,18 @@ class chunked_orc_writer_options {
    */
   [[nodiscard]] bool get_enable_dictionary_sort() const { return _enable_dictionary_sort; }
 
+  /**
+   * @brief Returns the timezone the written timestamps are relative to.
+   *
+   * @return Timezone name
+   */
+  [[nodiscard]] std::string const& get_writer_timezone() const { return _writer_timezone; }
+
+  /**
+   * @copydoc orc_writer_options::get_calendar_kind
+   */
+  [[nodiscard]] orc::CalendarKind get_calendar_kind() const { return _calendar_kind; }
+
   // Setters
 
   /**
@@ -1317,6 +1466,22 @@ class chunked_orc_writer_options {
    * @param val Boolean value to enable/disable
    */
   void set_enable_dictionary_sort(bool val) { _enable_dictionary_sort = val; }
+
+  /**
+   * @copydoc orc_writer_options::set_writer_timezone
+   */
+  void set_writer_timezone(std::string timezone) { _writer_timezone = std::move(timezone); }
+
+  /**
+   * @copydoc orc_writer_options::set_calendar_kind
+   */
+  void set_calendar_kind(orc::CalendarKind calendar_kind)
+  {
+    CUDF_EXPECTS(calendar_kind == orc::CalendarKind::PROLEPTIC_GREGORIAN or
+                   calendar_kind == orc::CalendarKind::JULIAN_GREGORIAN,
+                 "Unsupported ORC calendar kind");
+    _calendar_kind = calendar_kind;
+  }
 };
 
 /**
@@ -1456,6 +1621,26 @@ class chunked_orc_writer_options_builder {
   }
 
   /**
+   * @copydoc chunked_orc_writer_options::set_writer_timezone
+   * @return this for chaining
+   */
+  chunked_orc_writer_options_builder& writer_timezone(std::string timezone)
+  {
+    options.set_writer_timezone(std::move(timezone));
+    return *this;
+  }
+
+  /**
+   * @copydoc chunked_orc_writer_options::set_calendar_kind
+   * @return this for chaining
+   */
+  chunked_orc_writer_options_builder& calendar_kind(orc::CalendarKind calendar_kind)
+  {
+    options.set_calendar_kind(calendar_kind);
+    return *this;
+  }
+
+  /**
    * @brief move chunked_orc_writer_options member once it's built.
    */
   operator chunked_orc_writer_options&&() { return std::move(options); }
@@ -1512,6 +1697,9 @@ class orc_chunked_writer {
    *
    * @param[in] options options used to write table
    * @param[in] stream CUDA stream used for device memory operations and kernel launches
+   *
+   * @throw cudf::logic_error if the writer timezone is empty or does not resolve to a timezone
+   * file
    */
   orc_chunked_writer(chunked_orc_writer_options const& options,
                      cuda::stream_ref stream = cudf::get_default_stream());
@@ -1519,8 +1707,8 @@ class orc_chunked_writer {
   /**
    * @brief Writes table to output.
    *
-   * @note If an exception is thrown during encoding or compression, the data from the failing call
-   * is not written to the sink. Data from previous successful calls is unaffected.
+   * @note A call that fails before writing to the sink (e.g. out of memory) may be retried. If it
+   * fails while writing to the sink, the output must be discarded and further writes are rejected.
    *
    * @param[in] table Table that needs to be written
    * @return returns reference of the class object
@@ -1529,6 +1717,9 @@ class orc_chunked_writer {
 
   /**
    * @brief Finishes the chunked/streamed write process.
+   *
+   * Like `write()`, may be retried if it fails before writing to the sink. A failed writer is not
+   * finalized.
    */
   void close();
 

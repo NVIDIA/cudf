@@ -63,11 +63,16 @@ class sort_merge_join {
    * @param is_right_sorted Enum to indicate if right table is pre-sorted
    * @param compare_nulls Controls whether null join-key values should match or not
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used by the join object. The output resource backs allocations that
+   * live as long as the join object, such as the preprocessed right table; the temporary resource
+   * backs scratch used during construction. Both are non-owning references, so the resources they
+   * refer to must outlive the join object.
    */
   sort_merge_join(table_view const& right,
                   sorted is_right_sorted,
                   null_equality compare_nulls = null_equality::EQUAL,
-                  cuda::stream_ref stream     = cudf::get_default_stream());
+                  cuda::stream_ref stream     = cudf::get_default_stream(),
+                  cudf::memory_resources mr   = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Returns the row indices that can be used to construct the result of performing
@@ -88,33 +93,8 @@ class sort_merge_join {
   std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
             std::unique_ptr<rmm::device_uvector<size_type>>>
   inner_join(table_view const& left,
-             cuda::stream_ref stream           = cudf::get_default_stream(),
-             rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
-
-  /**
-   * @brief Returns the row indices that can be used to construct the result of performing
-   * an inner join between the right table passed while creating the sort_merge_join object, and the
-   * left table.
-   *
-   * @deprecated in release 26.10. The `is_left_sorted` parameter is ignored. Use the overload
-   * without `is_left_sorted` instead.
-   *
-   * @param left The left table
-   * @param is_left_sorted Ignored
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource used to allocate the join indices' device memory
-   *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] that can be used to
-   * construct the result of performing an inner join between two tables
-   */
-  [[deprecated(
-    "The is_left_sorted parameter is ignored; use inner_join(left, stream, mr) "
-    "instead.")]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                            std::unique_ptr<rmm::device_uvector<size_type>>>
-  inner_join(table_view const& left,
-             sorted is_left_sorted,
-             cuda::stream_ref stream           = cudf::get_default_stream(),
-             rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
+             cuda::stream_ref stream   = cudf::get_default_stream(),
+             cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
 
   /**
    * @brief Returns the row indices that can be used to construct the result of performing
@@ -134,33 +114,8 @@ class sort_merge_join {
   std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
             std::unique_ptr<rmm::device_uvector<size_type>>>
   left_join(table_view const& left,
-            cuda::stream_ref stream           = cudf::get_default_stream(),
-            rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
-
-  /**
-   * @brief Returns the row indices that can be used to construct the result of performing
-   * a left join between the right table passed while creating the sort_merge_join object, and the
-   * left table.
-   *
-   * @deprecated in release 26.10. The `is_left_sorted` parameter is ignored. Use the overload
-   * without `is_left_sorted` instead.
-   *
-   * @param left The left table
-   * @param is_left_sorted Ignored
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource used to allocate the join indices' device memory
-   *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] that can be used to
-   * construct the result of performing a left join between two tables
-   */
-  [[deprecated(
-    "The is_left_sorted parameter is ignored; use left_join(left, stream, mr) "
-    "instead.")]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                            std::unique_ptr<rmm::device_uvector<size_type>>>
-  left_join(table_view const& left,
-            sorted is_left_sorted,
-            cuda::stream_ref stream           = cudf::get_default_stream(),
-            rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
+            cuda::stream_ref stream   = cudf::get_default_stream(),
+            cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
 
   /**
    * @brief Returns context information about matches between the left and right tables.
@@ -175,7 +130,7 @@ class sort_merge_join {
    * - Determining the total size of a potential join result without materializing it
    * - Planning partitioned join operations for large datasets
    *
-   * The returned sort_merge_join_match_context can be used directly with partitioned_inner_join()
+   * The returned join_match_context can be used directly with partitioned_inner_join()
    * to process large joins in manageable chunks.
    *
    * @param left The left table to join with the pre-processed right table
@@ -188,30 +143,8 @@ class sort_merge_join {
    */
   std::unique_ptr<join_match_context> inner_join_match_context(
     table_view const& left,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
-
-  /**
-   * @brief Returns context information about matches between the left and right tables.
-   *
-   * @deprecated in release 26.10. The `is_left_sorted` parameter is ignored. Use the overload
-   * without `is_left_sorted` instead.
-   *
-   * @param left The left table to join with the pre-processed right table
-   * @param is_left_sorted Ignored
-   * @param stream CUDA stream used for device memory operations and kernel launches
-   * @param mr Device memory resource used to allocate the result device memory
-   *
-   * @return A unique_ptr to join_match_context
-   */
-  [[deprecated(
-    "The is_left_sorted parameter is ignored; use inner_join_match_context(left, "
-    "stream, mr) instead.")]] std::unique_ptr<join_match_context>
-  inner_join_match_context(
-    table_view const& left,
-    sorted is_left_sorted,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
+    cuda::stream_ref stream   = cudf::get_default_stream(),
+    cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
 
   /**
    * @brief Performs an inner join between a partition of the left table and the right table.
@@ -231,6 +164,9 @@ class sort_merge_join {
    * The returned indices can be used to construct the join result for this partition. The
    * left_indices are relative to the original complete left table (not just the partition), so they
    * can be used directly with the original left table to extract matching rows.
+   *
+   * @throw std::invalid_argument If `context.left_table_context` was not created by this object's
+   * inner_join_match_context().
    *
    * @param context The partition context containing match information and partition bounds
    * @param stream CUDA stream used for device memory operations and kernel launches
@@ -267,10 +203,9 @@ class sort_merge_join {
    */
   std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
             std::unique_ptr<rmm::device_uvector<size_type>>>
-  partitioned_inner_join(
-    cudf::join_partition_context const& context,
-    cuda::stream_ref stream           = cudf::get_default_stream(),
-    rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) const;
+  partitioned_inner_join(cudf::join_partition_context const& context,
+                         cuda::stream_ref stream   = cudf::get_default_stream(),
+                         cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
 
  private:
   using impl_type = cudf::detail::sort_merge_join;  ///< Implementation type

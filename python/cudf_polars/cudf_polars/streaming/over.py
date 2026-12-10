@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Over IR node for streaming window expressions."""
 
@@ -22,7 +22,6 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.ir import IRExecutionContext
     from cudf_polars.streaming.base import PartitionInfo
     from cudf_polars.typing import Schema
-    from cudf_polars.utils.config import ConfigOptions
 
 
 # Aggregations whose partial results can be combined.
@@ -137,6 +136,7 @@ class Over(IR):
     """Window over() IR node for the streaming runtime."""
 
     __slots__ = ("exprs", "is_scalar", "key_indices")
+    _preserves_output_order: ClassVar[bool] = True
     _non_child: ClassVar[tuple[str, ...]] = (
         "schema",
         "key_indices",
@@ -213,7 +213,6 @@ def _decompose_grouped_window_node(
     expr: GroupedWindow,
     input_ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
-    config_options: ConfigOptions,
     *,
     names: Generator[str, None, None],
 ) -> tuple[Expr, IR, MutableMapping[IR, PartitionInfo]]:

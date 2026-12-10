@@ -1757,9 +1757,7 @@ TEST_F(CastVariantTest, ApachePrimitiveBooleans)
     CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
   }
 
-  // A 512-row sliced window at a non-zero offset, covering the row-to-blob mapping the bool path
-  // shares with the cast kernels. The bool path itself is a thrust::for_each, so it has no
-  // grid-stride loop of its own.
+  // A 512-row sliced window at a non-zero offset, covering the row-to-blob mapping of the decode
   {
     constexpr int num_rows  = 516;
     constexpr int slice_beg = 3;
@@ -2325,6 +2323,30 @@ TEST_F(CastVariantTest, LongStringPayloadExceedsDeclaredLength)
     values, cudf::data_type{cudf::type_id::STRING}, std::nullopt, stream);
   cudf::test::strings_column_wrapper expected({"abc"});
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, expected);
+}
+
+TEST_F(CastVariantTest, SlicedStrings)
+{
+  // Short and long strings of varied lengths, Variant nulls and non-strings, so that each row's
+  // characters are copied from its own offset in a window that starts mid-column
+  auto const stream = cudf::test::get_default_stream();
+  std::vector<std::vector<uint8_t>> vals;
+  for (int i = 0; i < 516; ++i) {
+    auto const str = std::string(i % 70, static_cast<char>('a' + i % 26));
+    if (i % 4 == 0) { vals.push_back(enc_short_string(str.substr(0, 63))); }
+    if (i % 4 == 1) { vals.push_back(enc_long_string(str)); }
+    if (i % 4 == 2) { vals.push_back(enc_null()); }
+    if (i % 4 == 3) { vals.push_back(enc_int32(i)); }
+  }
+  auto const col = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(vals.size(), build_metadata({})), vals);
+  auto const values = cudf::structs_column_view{col}.get_sliced_child(1, stream);
+  auto const cast   = [&](cudf::column_view const& v) {
+    return expns::cast_variant(v, cudf::data_type{cudf::type_id::STRING}, std::nullopt, stream);
+  };
+  auto const got      = cast(cudf::slice(values, {3, 515}).front());
+  auto const expected = cast(values);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*got, cudf::slice(*expected, {3, 515}).front());
 }
 
 struct InvalidInputShapeTest : public cudf::test::BaseFixture {};
@@ -3477,6 +3499,92 @@ TEST_F(ExtractVariantFieldsStatusTest, CastStatusReachesBatchedOutput)
                        {{ST_SUCCESS, ST_SUCCESS, ST_MISSING},
                         {ST_MISMATCH, ST_MISSING, ST_MISMATCH},
                         {ST_MISSING, ST_MISSING, ST_MISSING}});
+}
+
+TEST_F(ExtractVariantFieldsStatusTest, MatchesGetThenCastForEveryType)
+{
+  auto const stream    = cudf::test::get_default_stream();
+  auto const enc_fixed = [](variant_primitive_type type, uint64_t bits, int width) {
+    std::vector<uint8_t> out{make_variant_primitive(type)};
+    append_le(out, bits, width);
+    return out;
+  };
+  // Every kind of value a decode can meet, each one decoding into some of the types below
+  std::vector<std::vector<uint8_t>> const leaves{
+    enc_int8(-7),
+    enc_int16(-300),
+    enc_int32(70'000),
+    enc_int64(int64_t{1} << 40),
+    enc_fixed(variant_primitive_type::FLOAT32, std::bit_cast<uint32_t>(1.5f), 4),
+    enc_float64(2.25),
+    enc_fixed(variant_primitive_type::TIMESTAMP_MICROS, 123, 8),
+    enc_fixed(variant_primitive_type::TIMESTAMP_NANOS, 789, 8),
+    enc_bool(true),
+    enc_bool(false),
+    enc_decimal4(12'345, 2),
+    enc_decimal8(-987'654'321, 3),
+    enc_decimal16(static_cast<__int128_t>(1'000'000'000'000'000'000) * 1'000'000'000'000, 0),
+    enc_short_string("hi"),
+    enc_long_string("a longer string"),
+    enc_null(),
+    build_single_field_object(1, enc_int32(1)),
+    {make_variant_primitive(variant_primitive_type::INT32), 0x01},
+    {make_variant_primitive(variant_primitive_type::LONG_STRING), 0x05, 0x00, 0x00, 0x00, 'a'}};
+
+  // `{k00: leaf}` rows, plus a row without k00 and an empty value, repeated so that the decode
+  // spans many blocks and bitmask words. Every fifth row is null, which lands on each kind of row
+  // in turn
+  auto const meta = build_metadata(make_numeric_keys(2), /*sorted=*/true);
+  std::vector<std::vector<uint8_t>> val_rows;
+  for (int rep = 0; rep < 50; ++rep) {
+    for (auto const& leaf : leaves) {
+      val_rows.push_back(build_single_field_object(0, leaf));
+    }
+    val_rows.push_back(build_single_field_object(1, enc_int32(rep)));
+    val_rows.emplace_back();
+  }
+  std::vector<bool> row_valid(val_rows.size());
+  for (std::size_t i = 0; i < row_valid.size(); ++i) {
+    row_valid[i] = i % 5 != 0;
+  }
+  auto const col = wrap_multi_row_variant(
+    std::vector<std::vector<uint8_t>>(val_rows.size(), meta), val_rows, row_valid);
+  auto const num_rows = cudf::column_view{col}.size();
+
+  std::vector<cudf::data_type> const types{cudf::data_type{cudf::type_id::INT8},
+                                           cudf::data_type{cudf::type_id::INT16},
+                                           cudf::data_type{cudf::type_id::INT32},
+                                           cudf::data_type{cudf::type_id::INT64},
+                                           cudf::data_type{cudf::type_id::FLOAT32},
+                                           cudf::data_type{cudf::type_id::FLOAT64},
+                                           cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS},
+                                           cudf::data_type{cudf::type_id::TIMESTAMP_NANOSECONDS},
+                                           cudf::data_type{cudf::type_id::BOOL8},
+                                           cudf::data_type{cudf::type_id::DECIMAL32, -2},
+                                           cudf::data_type{cudf::type_id::DECIMAL64, -1},
+                                           cudf::data_type{cudf::type_id::DECIMAL128, 0},
+                                           cudf::data_type{cudf::type_id::STRING}};
+  std::vector<std::string_view> const paths(types.size(), "k00");
+
+  status_buffers status{paths.size(), num_rows};
+  auto const got = expns::extract_variant_fields(col, paths, types, status.views, stream, cmr());
+  auto const got_without_status =
+    expns::extract_variant_fields(col, paths, types, {}, stream, cmr());
+  ASSERT_EQ(got->num_columns(), static_cast<cudf::size_type>(types.size()));
+
+  for (cudf::size_type i = 0; i < got->num_columns(); ++i) {
+    SCOPED_TRACE("type: " + cudf::type_to_name(types[i]));
+    auto const expected_status = make_status_buffer(num_rows);
+    auto const value =
+      expns::get_variant_field(col, "k00", expected_status->mutable_view(), stream, cmr());
+    auto const expected =
+      expns::cast_variant(value->view(), types[i], expected_status->mutable_view(), stream, cmr());
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(got->get_column(i), *expected);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(got_without_status->get_column(i), *expected);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*status.columns[i], *expected_status);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+      *expns::extract_variant_field(col, "k00", types[i], std::nullopt, stream, cmr()), *expected);
+  }
 }
 
 CUDF_TEST_PROGRAM_MAIN()

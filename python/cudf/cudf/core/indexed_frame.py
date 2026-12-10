@@ -2284,6 +2284,10 @@ class IndexedFrame(Frame):
                 # An all-null column cannot make any row valid.
                 continue
             mask = col.notnull()
+            if mask.has_nulls():
+                # A categorical mask can carry nulls (null rows compared
+                # against the NaN category code); a null row is not valid.
+                mask = mask.fillna(False)
             is_valid = mask if is_valid is None else is_valid | mask
         if is_valid is None:
             return None

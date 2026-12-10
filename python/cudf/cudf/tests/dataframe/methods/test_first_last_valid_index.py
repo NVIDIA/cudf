@@ -70,3 +70,24 @@ def test_dataframe_first_last_valid_index_categorical_nan_category(method):
     result = getattr(gdf, method)()
     assert result == expected
     assert type(result) is type(expected)
+
+
+@pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])
+def test_dataframe_first_last_valid_index_categorical_nan_and_null(method):
+    # A null in the categorical column must not hide a row that is valid
+    # through another column.
+    gdf = cudf.DataFrame(
+        {
+            "a": cudf.Series([np.nan, None, np.nan], nan_as_null=False).astype(
+                "category"
+            ),
+            "b": cudf.Series([None, 5, None], dtype="int64"),
+        }
+    )
+    pdf = pd.DataFrame(
+        {"a": [np.nan, None, np.nan], "b": pd.array([None, 5, None], "Int64")}
+    )
+    expected = getattr(pdf, method)()
+    result = getattr(gdf, method)()
+    assert result == expected
+    assert type(result) is type(expected)

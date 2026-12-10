@@ -40,7 +40,14 @@ def test_series_first_last_valid_index(psr, method, nan_as_null):
 
 
 @pytest.mark.parametrize(
-    "values", [[np.nan, 1.0, np.nan], [np.nan, np.nan], [1.0, np.nan]]
+    "values",
+    [
+        [np.nan, 1.0, np.nan],
+        [np.nan, np.nan],
+        [1.0, np.nan],
+        [np.nan, None, 1.0, np.nan],
+        [np.nan, None],
+    ],
 )
 @pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])
 def test_series_first_last_valid_index_categorical_nan_category(

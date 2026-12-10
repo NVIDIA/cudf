@@ -2270,7 +2270,13 @@ class IndexedFrame(Frame):
         # A row is valid if any of its values is not NA.
         is_valid = None
         for col in self._columns:
-            if not col.has_nulls(include_nan=True):
+            # Categorical columns are excluded from the shortcut: their
+            # ``has_nulls`` ignores ``include_nan``, but ``notnull`` also
+            # treats NaN categories as missing (e.g. a float column built with
+            # ``nan_as_null=False`` and then cast to ``category``).
+            if not isinstance(
+                col.dtype, cudf.CategoricalDtype
+            ) and not col.has_nulls(include_nan=True):
                 # Every row of this column is valid, so every row of the
                 # frame is: the answer is the first or last label.
                 return self.index[0 if how == "first" else -1]

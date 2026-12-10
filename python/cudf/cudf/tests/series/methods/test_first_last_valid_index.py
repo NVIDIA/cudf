@@ -37,3 +37,19 @@ def test_series_first_last_valid_index(psr, method, nan_as_null):
     expected = getattr(psr, method)()
     assert result == expected
     assert type(result) is type(expected)
+
+
+@pytest.mark.parametrize(
+    "values", [[np.nan, 1.0, np.nan], [np.nan, np.nan], [1.0, np.nan]]
+)
+@pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])
+def test_series_first_last_valid_index_categorical_nan_category(
+    values, method
+):
+    # With nan_as_null=False, NaN becomes a category (not a null), and
+    # notnull() treats it as missing; pandas returns the first/last non-NaN.
+    gsr = cudf.Series(values, nan_as_null=False).astype("category")
+    expected = getattr(pd.Series(values), method)()
+    result = getattr(gsr, method)()
+    assert result == expected
+    assert type(result) is type(expected)

@@ -54,3 +54,19 @@ def test_dataframe_first_last_valid_index(pdf, method, nan_as_null):
     expected = getattr(pdf, method)()
     assert result == expected
     assert type(result) is type(expected)
+
+
+@pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])
+def test_dataframe_first_last_valid_index_categorical_nan_category(method):
+    # NaN category with no nulls must not take the "no nulls" shortcut.
+    gdf = cudf.DataFrame(
+        {
+            "a": cudf.Series([np.nan, 1.0, np.nan], nan_as_null=False).astype(
+                "category"
+            )
+        }
+    )
+    expected = getattr(pd.DataFrame({"a": [np.nan, 1.0, np.nan]}), method)()
+    result = getattr(gdf, method)()
+    assert result == expected
+    assert type(result) is type(expected)

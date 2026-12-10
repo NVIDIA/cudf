@@ -16,6 +16,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <limits>
+#include <set>
 #include <utility>
 #include <vector>
 
@@ -939,6 +940,76 @@ TEST_F(SegmentedReductionTestUntyped, NUnique)
 
   result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, cudf::null_policy::INCLUDE);
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*result, expected);
+}
+
+TEST_F(SegmentedReductionTestUntyped, NUniqueNonzeroOffsets)
+{
+  std::vector<int32_t> const values{1, 2, 3, 3, 4, 4, 5};
+  cudf::test::fixed_width_column_wrapper<int32_t> input(values.begin(), values.end());
+  auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
+  auto const output_type = cudf::data_type{cudf::type_id::INT32};
+  for (auto const& offsets : std::vector<std::vector<cudf::size_type>>{
+         {2, 5}, {2, 2, 5}, {2, 3, 3, 5}, {2, 2}, {7, 7}, {2}, {0, 0, 3, 5, 5}}) {
+    auto const d_offsets = cudf::detail::make_device_buffer_async(
+      offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+    std::vector<int32_t> counts;
+    std::vector<bool> valid;
+    for (std::size_t i = 1; i < offsets.size(); ++i) {
+      auto const begin         = values.begin() + offsets[i - 1];
+      auto const end           = values.begin() + offsets[i];
+      auto const unique_values = std::set<int32_t>(begin, end);
+      counts.push_back(static_cast<int32_t>(unique_values.size()));
+      valid.push_back(begin != end);
+    }
+    cudf::test::fixed_width_column_wrapper<int32_t> expected(
+      counts.begin(), counts.end(), valid.begin());
+    for (auto const policy : {cudf::null_policy::INCLUDE, cudf::null_policy::EXCLUDE}) {
+      auto const result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, policy);
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+    }
+  }
+}
+
+TEST_F(SegmentedReductionTestUntyped, NUniqueNullsNonzeroOffsets)
+{
+  // values are grouped within each segment as required by nunique
+  std::vector<int32_t> const values{1, 2, 2, 0, 3, 3, 0, 0, 4, 4, 5};
+  std::vector<bool> const validity{1, 1, 1, 0, 1, 1, 0, 0, 1, 1, 1};
+  cudf::test::fixed_width_column_wrapper<int32_t> input(
+    values.begin(), values.end(), validity.begin());
+  auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
+  auto const output_type = cudf::data_type{cudf::type_id::INT32};
+  for (auto const& offsets : std::vector<std::vector<cudf::size_type>>{
+         {1, 4, 7, 9},     // trailing rows excluded; segment ending with nulls
+         {3, 5, 8},        // segments starting with a null; all-null segment
+         {5, 5, 7, 11},    // empty and all-null segments; null before a new value
+         {3, 3, 3, 6}}) {  // repeated start offsets
+    auto const d_offsets = cudf::detail::make_device_buffer_async(
+      offsets, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
+    for (auto const policy : {cudf::null_policy::INCLUDE, cudf::null_policy::EXCLUDE}) {
+      std::vector<int32_t> counts;
+      std::vector<bool> valid;
+      for (std::size_t i = 1; i < offsets.size(); ++i) {
+        std::set<int32_t> unique_values;
+        bool has_nulls = false;
+        for (auto r = offsets[i - 1]; r < offsets[i]; ++r) {
+          if (validity[r]) {
+            unique_values.insert(values[r]);
+          } else {
+            has_nulls = true;
+          }
+        }
+        auto const include_null = has_nulls && policy == cudf::null_policy::INCLUDE;
+        counts.push_back(static_cast<int32_t>(unique_values.size()) + include_null);
+        valid.push_back(policy == cudf::null_policy::INCLUDE ? offsets[i] > offsets[i - 1]
+                                                             : !unique_values.empty());
+      }
+      cudf::test::fixed_width_column_wrapper<int32_t> expected(
+        counts.begin(), counts.end(), valid.begin());
+      auto const result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, policy);
+      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+    }
+  }
 }
 
 TEST_F(SegmentedReductionTestUntyped, NUniqueNulls)

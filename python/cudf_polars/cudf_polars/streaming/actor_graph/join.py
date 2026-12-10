@@ -70,11 +70,13 @@ from cudf_polars.streaming.actor_graph.utils import (
     TableSizeStats,
     allgather_reduce,
     chunk_to_frame,
+    concat_batch,
     empty_table_chunk,
     gather_in_task_group,
     process_children,
     recv_metadata,
     replay_buffered_channel,
+    run_with_reservation,
     sample_inputs,
     send_metadata,
     shutdown_on_error,
@@ -320,21 +322,8 @@ async def _collect_small_side_for_broadcast(
             raise RuntimeError(
                 "Broadcast join selected but broadcast side cannot be constructed"
             )
-        if can_concatenate:
-            available, extra = await make_table_chunks_available_or_wait(
-                context,
-                chunks,
-                reserve_extra=0 if len(chunks) == 1 else size,
-                net_memory_delta=0,
-            )
-            with opaque_memory_usage(extra):
-                dfs = [
-                    _concat(
-                        *[chunk_to_frame(chunk, ir) for chunk in available],
-                        context=ir_context,
-                    )
-                ]
-        else:
+        groups = [chunks]
+        if not can_concatenate:
             # Group greedily ensuring that only single-chunk groups can be
             # above MAX_ROWS_PER_PARTITION.
             groups = []
@@ -350,22 +339,12 @@ async def _collect_small_side_for_broadcast(
                 rows += chunk_rows
             if group:
                 groups.append(group)
-            for group in groups:
-                group_size = sum(chunk.data_alloc_size() for chunk in group)
-                available, extra = await make_table_chunks_available_or_wait(
-                    context,
-                    group,
-                    reserve_extra=0 if len(group) == 1 else group_size,
-                    net_memory_delta=0,
-                )
-                with opaque_memory_usage(extra):
-                    dfs.append(
-                        _concat(
-                            *[chunk_to_frame(chunk, ir) for chunk in available],
-                            context=ir_context,
-                        )
-                    )
-                del group, available
+        dfs = [
+            chunk_to_frame(
+                await concat_batch(group, context, ir.schema, ir_context), ir
+            )
+            for group in groups
+        ]
 
     return dfs, size
 
@@ -834,19 +813,17 @@ async def _join_chunks(
                 *right_chunk.table_view().columns(),
             )
         )
-        with opaque_memory_usage(
-            await reserve_memory(context, size=input_bytes, net_memory_delta=0)
-        ):
-            df = await ir_context.to_thread(
-                partial(
-                    evaluate_ir,
-                    ir,
-                    chunk_to_frame(left_chunk, left),
-                    chunk_to_frame(right_chunk, right),
-                    context=ir_context,
-                )
-            )
-            del left_chunk, right_chunk
+        df = await run_with_reservation(
+            context,
+            ir_context,
+            input_bytes,
+            evaluate_ir,
+            ir,
+            chunk_to_frame(left_chunk, left),
+            chunk_to_frame(right_chunk, right),
+            context=ir_context,
+        )
+        del left_chunk, right_chunk
 
         output_chunk = TableChunk.from_pylibcudf_table(
             df.table, df.stream, exclusive_view=True, br=context.br()

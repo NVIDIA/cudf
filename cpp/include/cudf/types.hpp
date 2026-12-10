@@ -410,5 +410,18 @@ inline bool operator!=(data_type const& lhs, data_type const& rhs) { return !(lh
  */
 std::size_t size_of(data_type t);
 
+/**
+ * @brief Returns the alignment in bytes of elements of the specified `data_type`
+ *
+ * @note Only fixed-width types are supported. For fixed-point types, this is the alignment of
+ * the underlying representation type stored in a column.
+ *
+ * @throws cudf::logic_error if `is_fixed_width(t) == false`
+ *
+ * @param t The `data_type` to get the alignment of
+ * @return Alignment in bytes of an element of the specified `data_type`
+ */
+std::size_t align_of(data_type t);
+
 /** @} */
 }  // namespace CUDF_EXPORT cudf

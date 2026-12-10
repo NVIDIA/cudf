@@ -155,6 +155,13 @@ struct moments_state {
   Result mean;
   Result m2;
   size_type count;
+
+  // Without this ctor, NVCC emits additional byte permutes when Result = double for
+  // aggregate initialisation, increasing register usage.
+  CUDF_HOST_DEVICE constexpr moments_state(Result mean = 0, Result m2 = 0, size_type count = 0)
+    : mean(mean), m2(m2), count(count)
+  {
+  }
 };
 
 template <typename Source, typename Result>

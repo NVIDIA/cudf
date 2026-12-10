@@ -8,6 +8,7 @@ import hashlib
 import math
 import os
 import pathlib
+import shutil
 import string
 from contextlib import contextmanager
 from io import BytesIO
@@ -22,7 +23,7 @@ from packaging import version
 from pyarrow import parquet as pq
 
 import cudf
-from cudf.core._compat import PYARROW_GE_26
+from cudf.core._compat import PYARROW_GE_22, PYARROW_GE_26
 from cudf.io.parquet import (
     ParquetDatasetWriter,
     ParquetWriter,
@@ -790,6 +791,35 @@ def test_parquet_file_logical_type(datadir):
         },
     )
     assert_eq(cudf.read_parquet(buffer), got)
+
+
+@pytest.mark.skipif(
+    not PYARROW_GE_22,
+    reason="pyarrow < 22 reads a footer to discover a dataset",
+)
+def test_parquet_file_logical_type_by_path(datadir, tmp_path):
+    # pyarrow cannot open FILE groups, so listing the files and finding
+    # their hive keys must not make it read a footer
+    fname = datadir / "file_logical_type.parquet"
+    expect = cudf.read_parquet(BytesIO(fname.read_bytes()))
+    assert_eq(cudf.read_parquet(fname), expect)
+
+    (tmp_path / "part=a").mkdir()
+    shutil.copy(fname, tmp_path / "part=a")
+    (tmp_path / "part=b").mkdir()
+    os.symlink(fname, tmp_path / "part=b" / fname.name)
+    partitioned = cudf.read_parquet(tmp_path)
+    parts = partitioned["part"].to_pandas().tolist()
+    assert parts == ["a"] * len(expect) + ["b"] * len(expect)
+    assert_eq(
+        partitioned.drop(columns="part").head(len(expect)),
+        expect,
+    )
+
+    one_file = cudf.read_parquet(
+        tmp_path / "part=a" / fname.name, row_groups=[0]
+    )
+    assert_eq(one_file.drop(columns="part"), expect)
 
 
 @pytest.mark.parametrize(

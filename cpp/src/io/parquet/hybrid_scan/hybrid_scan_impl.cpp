@@ -13,7 +13,6 @@
 
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/null_mask.hpp>
-#include <cudf/detail/stream_compaction.hpp>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/filling.hpp>
@@ -982,6 +981,7 @@ void hybrid_scan_reader_impl::reset_internal_state()
   _options.case_sensitive_names        = true;
   _options.prepend_source_index_column = false;
   _options.prepend_row_index_column    = false;
+  _options.output_dict_columns         = false;
 
   _num_sources             = 0;
   _input_pass_read_limit   = 0;
@@ -1006,6 +1006,7 @@ void hybrid_scan_reader_impl::initialize_reader_config(parquet_reader_options co
   _options.case_sensitive_names        = options.is_enabled_case_sensitive_names();
   _options.prepend_source_index_column = options.is_enabled_prepend_source_index_column();
   _options.prepend_row_index_column    = options.is_enabled_prepend_row_index_column();
+  _options.output_dict_columns         = options.is_enabled_output_dict_columns();
 }
 
 void hybrid_scan_reader_impl::initialize_options(parquet_reader_options const& options,
@@ -1239,14 +1240,14 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
     }
   }
 
-  // Create a table from the output columns.
-  auto read_table = std::make_unique<table>(std::move(out_columns));
-
   // If the input row mask is empty, all rows are pruned anyway.
   if (row_mask.is_empty()) {
     _output_chunk_produced = true;
-    return {std::move(read_table), std::move(out_metadata)};
+    return {make_output_table(std::move(out_columns)), std::move(out_metadata)};
   }
+
+  // Keep strings unencoded until after evaluating the filter and applying the row mask.
+  auto read_table = std::make_unique<table>(std::move(out_columns));
 
   CUDF_EXPECTS(row_mask.type().id() == type_id::BOOL8, "Input row mask must be a boolean column");
 
@@ -1280,13 +1281,10 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   // Apply the corresponding range of the row mask to the table
   auto const effective_row_mask = cudf::detail::slice(
     cudf::column_view{row_mask}, mask_offset, mask_offset + read_table->num_rows(), _stream);
-  auto output_table = cudf::detail::apply_mask(read_table->view(),
-                                               effective_row_mask,
-                                               cudf::detail::mask_type::RETENTION,
-                                               cudf::null_policy::EXCLUDE,
-                                               _stream,
-                                               _mr);
-  return {std::move(output_table), std::move(out_metadata)};
+  auto filtered_columns = filter_output_columns(read_table->view(), effective_row_mask);
+  // Release the decoded input before allocating dictionary output.
+  read_table.reset();
+  return {make_output_table(std::move(filtered_columns)), std::move(out_metadata)};
 }
 
 void hybrid_scan_reader_impl::set_pass_page_mask(std::span<bool const> data_page_mask)

@@ -963,8 +963,8 @@ std::optional<std::vector<std::string>> reader_impl::get_column_projection(
   return std::nullopt;
 }
 
-bool reader_impl::is_intermediate_column(cudf::io::detail::inline_column_buffer const& buffer,
-                                         std::optional<size_t> top_level_index) const
+bool reader_impl::will_dict_encode_strings(cudf::io::detail::inline_column_buffer const& buffer,
+                                           std::optional<size_t> top_level_index) const
 {
   auto const is_string = buffer.type.id() == type_id::STRING;
   // Check if a top-level STRING buffer is returned as binary (LIST<UINT8>). See
@@ -974,9 +974,8 @@ bool reader_impl::is_intermediate_column(cudf::io::detail::inline_column_buffer 
                                                            .value_or(reader_column_schema{})
                                                            .is_enabled_convert_binary_to_strings());
   // Check if we need to encode strings as dictionaries
-  auto const will_dict_encode_strings =
-    is_string and not is_binary and _options.output_dict_columns and top_level_index.has_value();
-  return will_dict_encode_strings;
+  return is_string and not is_binary and _options.output_dict_columns and
+         top_level_index.has_value();
 }
 
 std::optional<reader_column_schema> reader_impl::output_column_schema(size_t index) const
@@ -1082,11 +1081,6 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     }
   }
 
-  // Check if a column is to be dictionary encoded
-  auto const is_dict_encoded = [&](column_view const& col) {
-    return _options.output_dict_columns and col.type().id() == type_id::STRING;
-  };
-
   if (!_output_metadata) {
     populate_metadata(out_metadata);
     // Finally, save the output table metadata into `_output_metadata` for reuse next time.
@@ -1146,74 +1140,82 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
     CUDF_EXPECTS(predicate->view().type().id() == type_id::BOOL8,
                  "Predicate filter should return a boolean");
 
-    // Check if a STRING column is to be dictionary encoded
-    auto const is_dict_encoded_index = [&](size_type index) {
-      return is_dict_encoded(only_output.column(index));
-    };
-
-    // Separate the STRING columns to be dictionary encoded from the other columns
-    auto const column_indices = std::views::iota(0, only_output.num_columns());
-    auto dict_indices         = column_indices | std::views::filter(is_dict_encoded_index);
-    auto non_dict_indices = column_indices | std::views::filter(std::not_fn(is_dict_encoded_index));
-
-    // No STRING columns are to be dictionary encoded
-    if (std::ranges::empty(dict_indices)) {
-      out_columns = cudf::detail::apply_mask(only_output,
-                                             *predicate,
-                                             cudf::detail::mask_type::RETENTION,
-                                             cudf::null_policy::EXCLUDE,
-                                             _stream,
-                                             _mr)
-                      ->release();
-    } else {
-      // Gather map of the surviving rows, computed once for both subsets
-      auto const row_indices =
-        cudf::detail::sequence(read_table->num_rows(),
-                               numeric_scalar<size_type>(0, true, _stream, _mr.as_temporary()),
-                               _stream,
-                               _mr.get_temporary_mr());
-      auto const gather_map =
-        cudf::detail::apply_mask(table_view{std::vector<column_view>{row_indices->view()}},
-                                 *predicate,
-                                 cudf::detail::mask_type::RETENTION,
-                                 cudf::null_policy::EXCLUDE,
-                                 _stream,
-                                 _mr.as_temporary());
-
-      // Helper to gather a subset of columns
-      auto const gather_rows = [&](auto&& indices, cudf::memory_resources gather_mr) {
-        return cudf::detail::gather(only_output.select(indices.begin(), indices.end()),
-                                    gather_map->get_column(0).view(),
-                                    out_of_bounds_policy::DONT_CHECK,
-                                    negative_index_policy::NOT_ALLOWED,
-                                    _stream,
-                                    gather_mr)
-          ->release();
-      };
-
-      // STRING columns to be dictionary encoded go to the temporary resource
-      auto dict_columns     = gather_rows(dict_indices, _mr.as_temporary());
-      auto non_dict_columns = gather_rows(non_dict_indices, _mr);
-
-      // Restore the column order
-      out_columns.clear();
-      std::ranges::transform(
-        column_indices,
-        std::back_inserter(out_columns),
-        [&, dict = dict_columns.begin(), non_dict = non_dict_columns.begin()](
-          size_type index) mutable {
-          return std::move(is_dict_encoded_index(index) ? *dict++ : *non_dict++);
-        });
-    }
+    out_columns = filter_output_columns(only_output, predicate->view());
   }
 
-  // Encode STRING columns to DICTIONARY32
-  std::ranges::for_each(out_columns, [&](auto& col) {
-    if (is_dict_encoded(col->view())) {
-      col = cudf::dictionary::detail::encode(col->view(), data_type{type_id::INT32}, _stream, _mr);
+  return {make_output_table(std::move(out_columns)), std::move(out_metadata)};
+}
+
+std::vector<std::unique_ptr<column>> reader_impl::filter_output_columns(table_view input,
+                                                                        column_view mask) const
+{
+  // Separate strings that will be encoded from columns already in their output format.
+  auto const is_dict_encoded_index = [&](size_type index) {
+    return _options.output_dict_columns and input.column(index).type().id() == type_id::STRING;
+  };
+  auto const column_indices = std::views::iota(0, input.num_columns());
+  auto dict_indices         = column_indices | std::views::filter(is_dict_encoded_index);
+  auto non_dict_indices = column_indices | std::views::filter(std::not_fn(is_dict_encoded_index));
+
+  if (std::ranges::empty(dict_indices)) {
+    return cudf::detail::apply_mask(input,
+                                    mask,
+                                    cudf::detail::mask_type::RETENTION,
+                                    cudf::null_policy::EXCLUDE,
+                                    _stream,
+                                    _mr)
+      ->release();
+  }
+
+  // Compute the gather map once for both subsets.
+  auto const row_indices =
+    cudf::detail::sequence(input.num_rows(),
+                           numeric_scalar<size_type>(0, true, _stream, _mr.as_temporary()),
+                           _stream,
+                           _mr.as_temporary());
+  auto const gather_map =
+    cudf::detail::apply_mask(table_view{std::vector<column_view>{row_indices->view()}},
+                             mask,
+                             cudf::detail::mask_type::RETENTION,
+                             cudf::null_policy::EXCLUDE,
+                             _stream,
+                             _mr.as_temporary());
+  auto const gather_rows = [&](auto&& indices, cudf::memory_resources gather_mr) {
+    return cudf::detail::gather(input.select(indices.begin(), indices.end()),
+                                gather_map->get_column(0).view(),
+                                out_of_bounds_policy::DONT_CHECK,
+                                negative_index_policy::NOT_ALLOWED,
+                                _stream,
+                                gather_mr)
+      ->release();
+  };
+
+  // Gathered strings are intermediate until dictionary encoding. Other columns are final outputs.
+  auto dict_columns     = gather_rows(dict_indices, _mr.as_temporary());
+  auto non_dict_columns = gather_rows(non_dict_indices, _mr);
+  std::vector<std::unique_ptr<column>> columns;
+  std::ranges::transform(
+    column_indices,
+    std::back_inserter(columns),
+    [&, dict = dict_columns.begin(), non_dict = non_dict_columns.begin()](size_type index) mutable {
+      return std::move(is_dict_encoded_index(index) ? *dict++ : *non_dict++);
+    });
+  return columns;
+}
+
+std::unique_ptr<table> reader_impl::make_output_table(
+  std::vector<std::unique_ptr<column>> columns) const
+{
+  // Preserve already encoded columns, binary columns and nested strings.
+  if (_options.output_dict_columns) {
+    for (auto& col : columns) {
+      if (col->type().id() == type_id::STRING) {
+        col =
+          cudf::dictionary::detail::encode(col->view(), data_type{type_id::INT32}, _stream, _mr);
+      }
     }
-  });
-  return {std::make_unique<table>(std::move(out_columns)), std::move(out_metadata)};
+  }
+  return std::make_unique<table>(std::move(columns));
 }
 
 table_with_metadata reader_impl::read()

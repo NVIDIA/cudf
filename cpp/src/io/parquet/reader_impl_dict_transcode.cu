@@ -97,11 +97,14 @@ void update_from_chunk(column_eligibility& e, ColumnChunkDesc const& chunk)
 /**
  * @brief Compute per-input-column eligibility for Parquet-dict → DICTIONARY32 transcode.
  *
- * A column is eligible iff
+ * The encoding conditions for eligibility are:
  *  - the corresponding output buffer is currently typed as STRING (i.e. a flat string column),
  *  - every chunk of that column is a BYTE_ARRAY string chunk with a dictionary page,
  *  - every data page of every chunk of that column uses DICTIONARY encoding,
  *  - the chunk has a flat (non-list, non-nested) schema.
+ *
+ * `prepare_dict_transcode` additionally requires dictionary output to be enabled, excludes columns
+ * requested as binary (LIST<UINT8>), and excludes columns referenced by the filter.
  *
  * @param pass The pass intermediate data holding host-side chunks and pages
  * @param input_columns The reader's input column descriptors
@@ -302,8 +305,11 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
                  _input_columns.begin(),
                  _dict_transcode_eligible.begin(),
                  [&](column_eligibility const& e, input_column_info const& input) {
+                   auto const index = static_cast<size_t>(input.nesting[0]);
+                   // Respect binary output overrides before changing the buffer to INT32.
                    return e.is_eligible() and
-                          not filter_columns[static_cast<size_t>(input.nesting[0])];
+                          will_dict_encode_strings(_output_buffers[index], index) and
+                          not filter_columns[index];
                  });
 
   auto const num_eligible =

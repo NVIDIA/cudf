@@ -86,6 +86,7 @@ class _BlockState(IntEnum):
 
     TO_SLOW = 0
     TO_FAST = 1
+    TO_FAST_ON_MIXED_TYPE_ERROR = 2
 
 
 class _Unusable:
@@ -858,7 +859,15 @@ class _FastSlowProxy:
         ):
             raise RuntimeError("Slow-to-fast transfer is blocked")
 
-        self._fsproxy_wrapped = self._fsproxy_slow_to_fast()
+        try:
+            self._fsproxy_wrapped = self._fsproxy_slow_to_fast()
+        except cudf.errors.MixedTypeError:
+            if (
+                self._fsproxy_transfer_block
+                is _BlockState.TO_FAST_ON_MIXED_TYPE_ERROR
+            ):
+                self.set_transfer_block_state(_BlockState.TO_FAST)
+            raise
         return self._fsproxy_wrapped
 
     @property
@@ -1499,10 +1508,16 @@ def _fast_slow_function_call(
 
     fast = False
     block_transfer_to_fast = False
+    skipped_fast = False
     try:
-        if func is call_operator and type(args[0]._fsproxy_fast) is _Unusable:
-            # Argument conversion can transfer data even when no GPU
-            # implementation exists. Keep the usual fallback diagnostics.
+        if (
+            func is call_operator
+            and type(args[0]._fsproxy_fast) is _Unusable
+            and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+            and not _env_get_bool("LOG_FAST_FALLBACK", False)
+        ):
+            # Diagnostic modes still try conversion to report its original error.
+            skipped_fast = True
             args[0]._fsproxy_fast()
         with nvtx.annotate(
             "EXECUTE_FAST",
@@ -1566,8 +1581,16 @@ def _fast_slow_function_call(
             with disable_module_accelerator():
                 result = func(*slow_args, **slow_kwargs)
     result = _maybe_wrap_result(result, func, *args, **kwargs)
-    if block_transfer_to_fast and isinstance(result, _FastSlowProxy):
-        result.force_state(_State.SLOW)
+    if (block_transfer_to_fast or skipped_fast) and isinstance(
+        result, _FastSlowProxy
+    ):
+        if block_transfer_to_fast:
+            result.force_state(_State.SLOW)
+        else:
+            # Defer checking the result until a later operation needs it on GPU.
+            result.set_transfer_block_state(
+                _BlockState.TO_FAST_ON_MIXED_TYPE_ERROR
+            )
     return result, fast
 
 

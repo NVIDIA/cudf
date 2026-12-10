@@ -11,6 +11,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/join/mark_join.hpp>
@@ -389,12 +390,8 @@ cudf::size_type mark_join::mark_probe_without_prefilter(storage_ref_type storage
   cudf::detail::device_scalar<cudf::size_type> d_mark_counter(0, stream, mr.get_temporary_mr());
 
   if (num_right_rows > 0) {
-    int grid_size = 0;
-    CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &grid_size, mark_probe_kernel<mark_block_size, Comparator>, mark_block_size, 0));
-    int num_sms = 0;
-    CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-    grid_size *= num_sms;
+    auto const grid_size = static_cast<int>(cudf::detail::max_resident_blocks(
+      mark_probe_kernel<mark_block_size, Comparator>, mark_block_size));
 
     mark_probe_kernel<mark_block_size><<<grid_size, mark_block_size, 0, stream.get()>>>(
       storage_ref,
@@ -432,15 +429,9 @@ cudf::size_type mark_join::mark_probe_with_prefilter(storage_ref_type storage_re
   auto const prefilter_op =
     prefilter_operator_type{right_rows, filter_ref, num_right_rows, right_row_bitmask};
 
-  int filter_grid_size = 0;
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &filter_grid_size,
+  auto const filter_grid_size = static_cast<int>(cudf::detail::max_resident_blocks(
     compact_if_kernel<mark_block_size, right_key_type, right_key_type, prefilter_operator_type>,
-    mark_block_size,
-    0));
-  int num_sms = 0;
-  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-  filter_grid_size *= num_sms;
+    mark_block_size));
 
   compact_if_kernel<mark_block_size, right_key_type, right_key_type, prefilter_operator_type>
     <<<filter_grid_size, mark_block_size, 0, stream.get()>>>(
@@ -496,10 +487,10 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
 
   auto const right_has_nulls = has_nested_nulls(right);
   auto right_bitmask_buffer =
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr);
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr.as_temporary());
   bitmask_type const* right_bitmask_ptr = nullptr;
   if (right_has_nulls && _nulls_equal == null_equality::UNEQUAL) {
-    auto bitmask_buffer_and_ptr = build_row_bitmask(right, stream, temp_mr);
+    auto bitmask_buffer_and_ptr = build_row_bitmask(right, stream, mr.as_temporary());
     right_bitmask_buffer        = std::move(bitmask_buffer_and_ptr.first);
     right_bitmask_ptr           = bitmask_buffer_and_ptr.second;
   }
@@ -537,17 +528,12 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
   cudf::detail::device_scalar<cudf::size_type> d_scan_offset(0, stream, temp_mr);
 
   {
-    int grid_size = 0;
-    if (kind == join_kind::LEFT_SEMI_JOIN) {
-      CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &grid_size, mark_retrieve_kernel<mark_block_size, false>, mark_block_size, 0));
-    } else {
-      CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &grid_size, mark_retrieve_kernel<mark_block_size, true>, mark_block_size, 0));
-    }
-    int num_sms = 0;
-    CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-    grid_size *= num_sms;
+    auto const grid_size =
+      static_cast<int>(kind == join_kind::LEFT_SEMI_JOIN
+                         ? cudf::detail::max_resident_blocks(
+                             mark_retrieve_kernel<mark_block_size, false>, mark_block_size)
+                         : cudf::detail::max_resident_blocks(
+                             mark_retrieve_kernel<mark_block_size, true>, mark_block_size));
 
     if (kind == join_kind::LEFT_SEMI_JOIN) {
       mark_retrieve_kernel<mark_block_size, false><<<grid_size, mark_block_size, 0, stream.get()>>>(
@@ -569,7 +555,7 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
   }
 
   if (null_contribution > 0) {
-    auto const bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, temp_mr);
+    auto const bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, mr.as_temporary());
     auto const row_bitmask_ptr        = bitmask_buffer_and_ptr.second;
     thrust::copy_if(rmm::exec_policy_nosync(stream, temp_mr),
                     cuda::counting_iterator<size_type>{0},
@@ -586,16 +572,16 @@ mark_join::mark_join(cudf::table_view const& left,
                      double load_factor,
                      cudf::join_prefilter prefilter,
                      cuda::stream_ref stream,
-                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                     cudf::memory_resources mr)
   : _has_nested_columns{cudf::has_nested_columns(left)},
     _left{left},
     _nulls_equal{compare_nulls},
     _prefilter{prefilter},
-    _preprocessed_left{cudf::detail::row::equality::preprocessed_table::create(
-      left, stream, cudf::get_current_device_resource_ref())},
+    _mr{mr},
+    _preprocessed_left{cudf::detail::row::equality::preprocessed_table::create(left, stream, _mr)},
     _bucket_storage{
       cuco::extent<std::size_t>{compute_mark_join_capacity(left, checked_load_factor(load_factor))},
-      rmm::mr::polymorphic_allocator<char>{mr},
+      rmm::mr::polymorphic_allocator<char>{_mr.get_output_mr()},
       stream.get()}
 {
   cudf::scoped_range range{"mark_join::mark_join"};
@@ -606,7 +592,7 @@ mark_join::mark_join(cudf::table_view const& left,
       get_bloom_filter_blocks<bloom_filter_type>(_left.num_rows()),
       cuco::cuda_thread_scope<cuda::thread_scope_device>{},
       bloom_filter_policy_type{},
-      bloom_filter_allocator_type{std::move(mr)},
+      bloom_filter_allocator_type{_mr.get_output_mr()},
       stream.get());
   }
 
@@ -615,12 +601,12 @@ mark_join::mark_join(cudf::table_view const& left,
   // know if the right has nulls apriori, we set nullate::DYNAMIC{true} (in the case of primitive
   // row operators) and nullate::YES (in the case of non-primitive row operators) to ensure both
   // left and right row operators use consistent null handling.
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = _mr.get_temporary_mr();
   auto row_bitmask_buffer =
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr);
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
   bitmask_type const* row_bitmask_ptr = nullptr;
   if (cudf::has_nested_nulls(_left) && _nulls_equal == null_equality::UNEQUAL) {
-    auto bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, temp_mr);
+    auto bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, _mr.as_temporary());
     row_bitmask_buffer          = std::move(bitmask_buffer_and_ptr.first);
     row_bitmask_ptr             = bitmask_buffer_and_ptr.second;
   }
@@ -724,7 +710,8 @@ mark_join::mark_join(cudf::table_view const& left,
   }
 
   if (has_null_left_keys) {
-    _num_left_inserted = cudf::detail::count_set_bits(row_bitmask_ptr, 0, _left.num_rows(), stream);
+    _num_left_inserted = cudf::detail::count_set_bits(
+      row_bitmask_ptr, 0, _left.num_rows(), stream, _mr.as_temporary());
   } else {
     _num_left_inserted = _left.num_rows();
   }
@@ -813,9 +800,9 @@ mark_join::mark_join(cudf::table_view const& left,
                      cudf::null_equality compare_nulls,
                      cudf::join_prefilter prefilter,
                      cuda::stream_ref stream,
-                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                     cudf::memory_resources mr)
   : _impl{std::make_unique<detail::mark_join>(
-      left, compare_nulls, detail::CUCO_DESIRED_LOAD_FACTOR, prefilter, stream, std::move(mr))}
+      left, compare_nulls, detail::CUCO_DESIRED_LOAD_FACTOR, prefilter, stream, mr)}
 {
 }
 
@@ -824,9 +811,9 @@ mark_join::mark_join(cudf::table_view const& left,
                      cudf::null_equality compare_nulls,
                      cudf::join_prefilter prefilter,
                      cuda::stream_ref stream,
-                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
-  : _impl{std::make_unique<detail::mark_join>(
-      left, compare_nulls, load_factor, prefilter, stream, std::move(mr))}
+                     cudf::memory_resources mr)
+  : _impl{
+      std::make_unique<detail::mark_join>(left, compare_nulls, load_factor, prefilter, stream, mr)}
 {
 }
 

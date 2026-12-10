@@ -148,7 +148,7 @@ PR CI selects upstream tests from `ci/cudf_polars/gpu_test_run_list.json`, which
 below it in the same PR. After the `pyproject.toml` regeneration above, run from the repo root:
 
 ```bash
-python .agents/skills/update-cudf-polars-polars-tests-selection/prune-run-list.py
+python .agents/skills/update-cudf-polars-polars-tests-selection/scripts/prune-run-list.py
 ```
 
 The script reads the minimum supported version from the `polars` requirement in
@@ -195,7 +195,7 @@ file and use it for every later `pip install`:
 Run from the repo root with the target polars installed. Mirror CI (`ci/test_python_cudf_polars.sh`):
 
 ```bash
-./ci/run_cudf_polars_pytests.sh -x --numprocesses=4 --dist=worksteal \
+./ci/run_cudf_polars_pytests.sh --numprocesses=4 --dist=worksteal \
     --cov-config=./pyproject.toml --cov=cudf_polars --cov-fail-under=100 \
     --cov-report=term-missing:skip-covered
 ```
@@ -232,7 +232,7 @@ POLARS_DIR=<dir>/polars ./ci/run_cudf_polars_polars_tests.sh --engine spmd
 POLARS_DIR=<dir>/polars ./ci/run_cudf_polars_polars_tests.sh --engine spmd --inject-gpu-engine-blocksize small
 ```
 
-The script hardcodes `-x` (fail fast) because failures pollute state. To triage the whole suite locally pass `--maxfail=100000`
+To triage the whole suite locally pass `--maxfail=100000`
 (a later option wins, and the deselection files and warning filters are kept), then rerun without it at the end to confirm a clean
 pass. Install the requirements with the constraints file from Step 4 (`pip install -c constraints.txt -r ...`) or the resolver can
 move polars/pandas/pytest. Check whether each `sed` pin in the CI script is still needed (for example `duckdb<2` once polars

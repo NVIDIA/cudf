@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import math
+import platform
 from datetime import date
 from decimal import Decimal
 
@@ -436,6 +438,17 @@ def test_arg_max_min(engine: pl.GPUEngine, agg: str) -> None:
     ],
 )
 def test_arg_max_min_nan(engine: pl.GPUEngine, agg: str, data: list) -> None:
+    # https://github.com/jvdd/argminmax/pull/102
+    if (
+        POLARS_VERSION_LT_21
+        and platform.machine() in {"aarch64", "arm64"}
+        and len(data) == 2
+        and data[0] is not None
+        and math.isnan(data[0])
+        and (agg, data[1]) in {("arg_min", float("inf")), ("arg_max", float("-inf"))}
+    ):
+        pytest.skip("Polars 2.0 on ARM64 incorrectly returns the NaN index")
+
     # NaN is ignored unless every non-null value is NaN
     df = pl.LazyFrame({"a": pl.Series(data, dtype=pl.Float64)})
     q = df.select(getattr(pl.col("a"), agg)())

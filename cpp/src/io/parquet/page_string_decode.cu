@@ -938,9 +938,14 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
           dict_size = col.dict_page->uncompressed_page_size;
         }
 
-        // FIXME: need to return an error condition...this won't actually do anything
         if (s->stream.dict_bits > 32 || (!dict_base && col.dict_page->num_input_values > 0)) {
-          CUDF_UNREACHABLE("invalid dictionary bit size");
+          if (t == 0) {
+            set_error(static_cast<kernel_error::value_type>(decode_error::INVALID_DICT_WIDTH),
+                      error_code);
+            pp->str_bytes        = 0;
+            pp->temp_string_size = 0;
+          }
+          return;
         }
 
         str_bytes = totalDictEntriesSize(

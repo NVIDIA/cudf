@@ -7998,6 +7998,34 @@ TEST_F(ParquetReaderTest, DictionaryPageStringSizeOverflowThrows)
   }
 }
 
+TEST_F(ParquetReaderTest, DictionaryIndexWidthTooLargeThrows)
+{
+  namespace pq = cudf::io::parquet;
+
+  auto constexpr num_rows   = 4;
+  auto constexpr string_len = int32_t{3};
+
+  // PLAIN dictionary page with one entry: [4-byte length][string bytes]
+  std::vector<uint8_t> dict_body(sizeof(int32_t) + string_len, 'x');
+  std::memcpy(dict_body.data(), &string_len, sizeof(string_len));
+
+  // RLE_DICTIONARY data page whose index width byte exceeds the 32-bit maximum
+  std::vector<uint8_t> data_body{33};
+  append_uleb128(data_body, num_rows << 1);
+  data_body.insert(data_body.end(), 5, 0);
+
+  auto const file = wrap_single_page_parquet(
+    data_body, num_rows, pq::Type::BYTE_ARRAY, pq::Encoding::RLE_DICTIONARY, true, dict_body, 1);
+  auto const read_opts = delta_fixture_reader_options(file, 0, std::nullopt);
+  EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+
+  // The chunked reader computes string sizes while preparing the first chunk, before decoding, so
+  // the width must be rejected there rather than by the decode kernel
+  auto reader =
+    cudf::io::chunked_parquet_reader(std::size_t{1} << 30, std::size_t{1} << 30, read_opts);
+  EXPECT_THROW(std::ignore = reader.has_next(), cudf::logic_error);
+}
+
 template <typename T>
 struct ParquetReaderDecimalWidthTest : public ParquetReaderTest {
   static constexpr auto scale = numeric::scale_type{-2};

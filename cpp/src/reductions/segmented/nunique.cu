@@ -86,7 +86,8 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
                           algebra::sum<size_type, size_type>{},
                           size_type{0},
                           result->mutable_view().data<size_type>(),
-                          stream);
+                          stream,
+                          mr);
 
   // Compute the output null mask
   // - only empty segments are tagged as null

@@ -28,6 +28,21 @@ namespace detail {
 
 /**
  * @brief Combine each segment of lifted states of a commutative leaf into one state per segment.
+ *
+ * @tparam Leaf           The leaf of `cudf::detail::algebra` whose states are combined
+ * @tparam InputIterator  Input iterator yielding lifted states
+ * @tparam OffsetIterator Iterator over segment boundary indices
+ * @tparam OutputIterator Output iterator to which one combined state per segment is assigned
+ *
+ * @param d_in           Begin iterator of lifted input states
+ * @param d_offset_begin Begin iterator to segment boundary indices
+ * @param d_offset_end   End iterator to segment boundary indices (`d_offset_end - d_offset_begin -
+ * 1` segments)
+ * @param leaf           The leaf monoid
+ * @param initial_value  Initial state combined into each segment
+ * @param d_result       Device iterator to write each segment's combined state to
+ * @param stream         CUDA stream used for device memory operations and kernel launches
+ * @param mr             Memory resources whose temporary resource is used for scratch allocations
  */
 template <algebra::commutative_monoid Leaf,
           typename InputIterator,
@@ -39,7 +54,8 @@ void segmented_reduce_states(InputIterator d_in,
                              Leaf const& leaf,
                              typename Leaf::state_type const& initial_value,
                              OutputIterator d_result,
-                             cuda::stream_ref stream)
+                             cuda::stream_ref stream,
+                             cudf::memory_resources mr)
 {
   auto const num_segments =
     static_cast<size_type>(cuda::std::distance(d_offset_begin, d_offset_end)) - 1;
@@ -49,13 +65,13 @@ void segmented_reduce_states(InputIterator d_in,
     if constexpr (algebra::prefers_raking_block_reduce<Leaf>) {
       return cudf::detail::make_env(
         stream,
-        cudf::get_current_device_resource_ref(),
+        mr.get_temporary_mr(),
         cuda::execution::tune(segmented_block_reduce_policy<typename Leaf::state_type,
                                                                   cuda::std::iter_value_t<OffsetIterator>,
                                                                   BinaryOp,
                                                                   cub::BLOCK_REDUCE_RAKING>{}));
     } else {
-      return cudf::detail::make_env(stream, cudf::get_current_device_resource_ref());
+      return cudf::detail::make_env(stream, mr.get_temporary_mr());
     }
   }();
   CUDF_CUDA_TRY(cub::DeviceSegmentedReduce::Reduce(d_in,

@@ -45,24 +45,21 @@ std::unique_ptr<column> string_segmented_minmax(column_view const& col,
                                                 cuda::stream_ref stream,
                                                 cudf::memory_resources mr)
 {
-  auto device_col         = cudf::column_device_view::create(col, stream);
+  auto device_col         = cudf::column_device_view::create(col, stream, mr.get_temporary_mr());
   auto it                 = cuda::counting_iterator<cudf::size_type>{0};
   auto const num_segments = static_cast<size_type>(offsets.size()) - 1;
   auto string_comparator  = reduce_string_argminmax_fn{*device_col, is_argmin, null_handling};
   auto const identity = is_argmin ? cudf::detail::ARGMIN_SENTINEL : cudf::detail::ARGMAX_SENTINEL;
 
-  auto gather_map = make_fixed_width_column(
-    data_type{type_to_id<size_type>()}, num_segments, mask_state::UNALLOCATED, stream, mr);
+  auto gather_map    = make_fixed_width_column(data_type{type_to_id<size_type>()},
+                                            num_segments,
+                                            mask_state::UNALLOCATED,
+                                            stream,
+                                            mr.as_temporary());
   auto gather_map_it = gather_map->mutable_view().begin<size_type>();
 
-  segmented_reduce(it,
-                   offsets.begin(),
-                   offsets.end(),
-                   gather_map_it,
-                   string_comparator,
-                   identity,
-                   stream,
-                   cudf::get_current_device_resource_ref());
+  segmented_reduce(
+    it, offsets.begin(), offsets.end(), gather_map_it, string_comparator, identity, stream, mr);
 
   auto result = std::move(cudf::detail::gather(table_view{{col}},
                                                *gather_map,

@@ -49,9 +49,9 @@ struct row_state_fn {
   column_device_view col;
   void const* indices;  ///< The indices of the rows of a dictionary column
   void const* keys;     ///< The keys of a dictionary column whose keys have fixed width
-  type_id index_type;   ///< The type of `indices`, EMPTY if `col` is not a dictionary column
-  bool has_nulls;       ///< Whether any row of `col` is null
   Leaf leaf;
+  type_id index_type;  ///< The type of `indices`, EMPTY if `col` is not a dictionary column
+  bool has_nulls;      ///< Whether any row of `col` is null
 
   __device__ typename Leaf::state_type operator()(size_type row) const
   {
@@ -105,10 +105,12 @@ auto make_row_state_iterator(column_view const& col,
                              column_device_view const& d_col,
                              Leaf const& leaf)
 {
+  CUDF_EXPECTS(col.has_nulls() or cudf::is_dictionary(col.type()),
+               "make_row_state_iterator requires a nullable or dictionary column");
   if (not cudf::is_dictionary(col.type())) {
     return cudf::detail::make_counting_transform_iterator(
       size_type{0},
-      row_state_fn<Leaf>{d_col, nullptr, nullptr, type_id::EMPTY, col.has_nulls(), leaf});
+      row_state_fn<Leaf>{d_col, nullptr, nullptr, leaf, type_id::EMPTY, col.has_nulls()});
   }
   auto const dictionary = dictionary_column_view(col);
   auto const indices    = dictionary.get_indices_annotated();  // sliced as `col` is
@@ -120,9 +122,9 @@ auto make_row_state_iterator(column_view const& col,
                        cudf::is_fixed_width(keys.type())
                          ? keys.head<uint8_t>() + keys.offset() * cudf::size_of(keys.type())
                          : nullptr,
+                       leaf,
                        indices.type().id(),
-                       col.has_nulls(),
-                       leaf});
+                       col.has_nulls()});
 }
 
 /**
@@ -140,6 +142,7 @@ auto make_row_state_iterator(column_view const& col,
  * @param initial_value the state to start from
  * @param d_result      device iterator to write the resulting state to
  * @param stream        CUDA stream used for device memory operations and kernel launches
+ * @param mr            Memory resources whose temporary resource is used for scratch allocations
  */
 template <algebra::commutative_monoid Leaf, typename InputIterator, typename OutputIterator>
 void reduce_states(InputIterator d_in,
@@ -147,7 +150,8 @@ void reduce_states(InputIterator d_in,
                    Leaf const& leaf,
                    typename Leaf::state_type const& initial_value,
                    OutputIterator d_result,
-                   cuda::stream_ref stream)
+                   cuda::stream_ref stream,
+                   cudf::memory_resources mr)
 {
   using BinaryOp       = algebra::combine_fn<Leaf>;
   auto const binary_op = BinaryOp{leaf};
@@ -155,11 +159,11 @@ void reduce_states(InputIterator d_in,
     if constexpr (algebra::prefers_raking_block_reduce<Leaf>) {
       return cudf::detail::make_env(
         stream,
-        cudf::get_current_device_resource_ref(),
+        mr.get_temporary_mr(),
         cuda::execution::tune(
           block_reduce_policy<typename Leaf::state_type, BinaryOp, cub::BLOCK_REDUCE_RAKING>{}));
     } else {
-      return cudf::detail::make_env(stream, cudf::get_current_device_resource_ref());
+      return cudf::detail::make_env(stream, mr.get_temporary_mr());
     }
   }();
   CUDF_CUDA_TRY(

@@ -41,7 +41,7 @@ struct segmented_minmax_special_case {
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
   {
-    if (not cudf::is_compound(col.type()) or col.type().id() != type_id::STRING) { return nullptr; }
+    if (col.type().id() != type_id::STRING) { return nullptr; }
     CUDF_EXPECTS(col.type() == output_dtype,
                  "segmented_min/max() operation requires matching output type");
     CUDF_EXPECTS(!init.has_value(), "Initial value not supported for strings");

@@ -11,6 +11,7 @@
 #include <cudf/detail/aggregation/algebra/compose.hpp>
 #include <cudf/detail/aggregation/algebra/concepts.hpp>
 #include <cudf/detail/aggregation/algebra/monoids.hpp>
+#include <cudf/reduction/detail/reduction_functions.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -30,34 +31,6 @@
 namespace cudf {
 namespace reduction::detail {
 
-namespace segmented_impl {
-template <typename T>
-using rep_t = device_storage_type_t<T>;
-
-template <cudf::concepts::arithmetic S>
-using wide_t = cuda::std::conditional_t<cuda::std::is_integral_v<S>, int64_t, double>;
-
-template <template <typename, typename> typename Monoid,
-          cudf::concepts::arithmetic S,
-          cudf::concepts::arithmetic R>
-struct numeric_reduction {
-  using type = cudf::detail::algebra::cast_result<Monoid<S, wide_t<S>>, R>;
-};
-
-template <template <typename, typename> typename Monoid,
-          cudf::concepts::arithmetic S,
-          cudf::concepts::arithmetic R>
-  requires(cuda::std::same_as<S, R> or cuda::std::same_as<wide_t<S>, R>)
-struct numeric_reduction<Monoid, S, R> {
-  using type = Monoid<S, R>;
-};
-
-template <template <typename, typename> typename Monoid,
-          cudf::concepts::arithmetic S,
-          cudf::concepts::arithmetic R>
-using numeric_reduction_t = typename numeric_reduction<Monoid, S, R>::type;
-}  // namespace segmented_impl
-
 /**
  * @brief Standalone admission table mapping `(K, Source, Result)` to its `cudf::detail::algebra`
  * implementation for `segmented_reduce`.
@@ -74,45 +47,45 @@ struct segmented_reduce_algebra {};
 
 template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
 struct segmented_reduce_algebra<aggregation::SUM, S, R> {
-  using type = segmented_impl::numeric_reduction_t<cudf::detail::algebra::sum, S, R>;
+  using type                         = impl::numeric_reduction_t<cudf::detail::algebra::sum, S, R>;
   static constexpr bool accepts_init = true;
 };
 template <typename T>
   requires(cudf::concepts::fixed_point<T> or cudf::concepts::duration<T>)
 struct segmented_reduce_algebra<aggregation::SUM, T, T> {
-  using type = cudf::detail::algebra::sum<segmented_impl::rep_t<T>, segmented_impl::rep_t<T>>;
+  using type = cudf::detail::algebra::sum<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 
 template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
 struct segmented_reduce_algebra<aggregation::PRODUCT, S, R> {
-  using type = segmented_impl::numeric_reduction_t<cudf::detail::algebra::product, S, R>;
+  using type = impl::numeric_reduction_t<cudf::detail::algebra::product, S, R>;
   static constexpr bool accepts_init = true;
 };
 template <cudf::concepts::fixed_point T>
 struct segmented_reduce_algebra<aggregation::PRODUCT, T, T> {
-  using type = cudf::detail::algebra::product<segmented_impl::rep_t<T>, segmented_impl::rep_t<T>>;
+  using type = cudf::detail::algebra::product<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 
 template <cudf::concepts::arithmetic S, cudf::concepts::arithmetic R>
 struct segmented_reduce_algebra<aggregation::SUM_OF_SQUARES, S, R> {
-  using type = segmented_impl::numeric_reduction_t<cudf::detail::algebra::sum_of_squares, S, R>;
+  using type = impl::numeric_reduction_t<cudf::detail::algebra::sum_of_squares, S, R>;
 };
 template <cudf::concepts::fixed_point T>
 struct segmented_reduce_algebra<aggregation::SUM_OF_SQUARES, T, T> {
   using type =
-    cudf::detail::algebra::sum_of_squares<segmented_impl::rep_t<T>, segmented_impl::rep_t<T>>;
+    cudf::detail::algebra::sum_of_squares<device_storage_type_t<T>, device_storage_type_t<T>>;
 };
 
 template <cudf::concepts::fixed_width T>
 struct segmented_reduce_algebra<aggregation::MIN, T, T> {
-  using type = cudf::detail::algebra::min<segmented_impl::rep_t<T>, segmented_impl::rep_t<T>>;
+  using type = cudf::detail::algebra::min<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 template <cudf::concepts::fixed_width T>
 struct segmented_reduce_algebra<aggregation::MAX, T, T> {
-  using type = cudf::detail::algebra::max<segmented_impl::rep_t<T>, segmented_impl::rep_t<T>>;
+  using type = cudf::detail::algebra::max<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 
@@ -153,9 +126,6 @@ concept segmented_reduces_with_init = segmented_reduces<K, Source, Result> and r
 };
 
 namespace segmented_impl {
-inline constexpr auto all_type_ids =
-  cuda::std::make_index_sequence<static_cast<std::size_t>(type_id::NUM_TYPE_IDS)>{};
-
 template <aggregation::Kind K, typename Source, std::size_t... Result>
 constexpr bool reduces_from(cuda::std::index_sequence<Result...>)
 {
@@ -171,30 +141,48 @@ constexpr bool reduces_from_with_init(cuda::std::index_sequence<Result...>)
 template <aggregation::Kind K, std::size_t... Source>
 constexpr bool reduces_any(cuda::std::index_sequence<Source...>)
 {
-  return (reduces_from<K, id_to_type<static_cast<type_id>(Source)>>(all_type_ids) or ...);
+  return (reduces_from<K, id_to_type<static_cast<type_id>(Source)>>(impl::all_type_ids) or ...);
 }
 
 template <aggregation::Kind K, std::size_t... Source>
 constexpr bool reduces_any_with_init(cuda::std::index_sequence<Source...>)
 {
-  return (reduces_from_with_init<K, id_to_type<static_cast<type_id>(Source)>>(all_type_ids) or ...);
+  return (reduces_from_with_init<K, id_to_type<static_cast<type_id>(Source)>>(impl::all_type_ids) or
+          ...);
 }
 }  // namespace segmented_impl
 
 template <aggregation::Kind K, typename Source>
-concept segmented_reduces_from =
-  segmented_impl::reduces_from<K, Source>(segmented_impl::all_type_ids);
+concept segmented_reduces_from = segmented_impl::reduces_from<K, Source>(impl::all_type_ids);
 
 template <aggregation::Kind K>
-concept segmented_reduces_any = segmented_impl::reduces_any<K>(segmented_impl::all_type_ids);
+concept segmented_reduces_any = segmented_impl::reduces_any<K>(impl::all_type_ids);
 
 template <aggregation::Kind K>
 concept segmented_reduces_any_with_init =
-  segmented_impl::reduces_any_with_init<K>(segmented_impl::all_type_ids);
+  segmented_impl::reduces_any_with_init<K>(impl::all_type_ids);
 
 /**
  * @brief Reduces each segment of `col` with the aggregation that `segmented_reduce_algebra` has
  * for kind `K`.
+ *
+ * The definition is in `reductions/segmented/algebraic_segmented_reduction.cuh`. Each kind is
+ * instantiated in a translation unit of its own.
+ *
+ * @throw cudf::logic_error if `segmented_reduce` does not compute the kind for the column type and
+ * `output_dtype` (see `segmented_reduces`)
+ *
+ * @tparam K The aggregation kind
+ * @param col The column of elements to reduce per segment
+ * @param offsets Indices identifying segment boundaries (`offsets.size() - 1` segments)
+ * @param output_dtype Requested data type of the output column. Numbers reduced to another type of
+ * number are accumulated in `int64_t` or `double` and cast to this type
+ * @param null_handling Specifies how null elements are processed within each segment
+ * @param init Optional initial value to combine with each segment's elements
+ * @param agg The requested aggregation, holding any parameters of the kind
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resources used for temporary allocations and the returned column
+ * @return Column of `output_dtype` containing one reduced value per segment
  */
 template <aggregation::Kind K>
 std::unique_ptr<column> algebraic_segmented_reduce(

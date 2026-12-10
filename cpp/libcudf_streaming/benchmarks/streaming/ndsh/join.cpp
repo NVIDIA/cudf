@@ -58,7 +58,7 @@ coro::task<streaming::Message> broadcast(std::shared_ptr<streaming::Context> ctx
   if (comm->nranks() == 1) {
     std::vector<cudf_streaming::table_chunk> chunks;
     std::vector<cudf::table_view> views;
-    cuda::stream_ref gather_stream = ctx->br()->stream_pool()->get_stream();
+    auto gather_stream = ctx->br()->stream_pool()->get_stream();
     while (true) {
       auto msg = co_await ch_in->receive();
       if (msg.empty()) { break; }
@@ -491,7 +491,8 @@ streaming::Actor shuffle(std::shared_ptr<streaming::Context> ctx,
                                      ctx->br().get());
     shuffler.insert(std::move(packed));
   }
-  co_await shuffler.insert_finished();
+  shuffler.insert_finished();
+  co_await shuffler.wait();
   for (auto pid : shuffler.local_partitions()) {
     auto packed_data = shuffler.extract(pid);
     auto stream      = ctx->br()->stream_pool()->get_stream();

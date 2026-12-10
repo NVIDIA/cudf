@@ -6,8 +6,7 @@
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet_io_utils.hpp>
 #include <cudf/io/text/byte_range_info.hpp>
-
-#include <rmm/resource_ref.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/stream>
 
@@ -29,14 +28,15 @@ std::unique_ptr<cudf::io::datasource::buffer> fetch_page_index_bytes(
   return cudf::io::parquet::fetch_page_index_to_host(datasource, page_index_bytes);
 }
 
-std::tuple<std::vector<rmm::device_buffer>,
+std::tuple<std::vector<cuda::device_buffer<uint8_t>>,
            std::vector<cudf::device_span<uint8_t const>>,
            std::future<void>>
 fetch_byte_ranges_async(cudf::io::datasource& datasource,
                         cudf::host_span<cudf::io::text::byte_range_info const> byte_ranges,
                         cuda::stream_ref stream,
-                        rmm::device_async_resource_ref mr)
+                        cudf::memory_resources mr)
 {
   // Using libcudf utility but may have custom implementation in the future
-  return cudf::io::parquet::fetch_byte_ranges_to_device_async(datasource, byte_ranges, stream, mr);
+  return cudf::io::parquet::fetch_byte_ranges_to_device_async(
+    datasource, byte_ranges, cudf::io::parquet::io_submission_policy::SERIALIZE, stream, mr);
 }

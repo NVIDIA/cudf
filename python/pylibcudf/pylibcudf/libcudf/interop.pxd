@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2020-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from libc.stdint cimport int32_t
 from libcpp.memory cimport shared_ptr, unique_ptr
@@ -175,7 +175,7 @@ cdef extern from *:
     ArrowDeviceArray* to_arrow_device_raw(
       ViewType const& obj,
       PyObject* owner,
-      cudaStream_t stream       = cudf::get_default_stream(),
+      cuda::stream_ref stream       = cudf::get_default_stream(),
       rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref()) {
       auto tmp = cudf::to_arrow_device(obj, stream, mr);
 
@@ -227,6 +227,11 @@ cdef extern from *:
     cdef ArrowArray* to_arrow_host_raw(
         const column_view& tbl,
         cudaStream_t stream,
+    ) except +libcudf_exception_handler nogil
+    cdef ArrowArray* to_arrow_host_raw(
+        const column_view& tbl,
+        cudaStream_t stream,
+        device_async_resource_ref mr,
     ) except +libcudf_exception_handler nogil
     cdef void release_arrow_array_raw(
         ArrowArray *

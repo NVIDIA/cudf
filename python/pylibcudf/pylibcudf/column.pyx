@@ -49,7 +49,7 @@ from ._interop_helpers cimport (
     _release_schema,
 )
 from .filling cimport sequence
-from .gpumemoryview cimport gpumemoryview
+from .gpumemoryview cimport gpumemoryview, _from_cuda_device_buffer
 from .scalar cimport Scalar
 from .span import Span, is_span as py_is_span
 from .traits cimport (
@@ -57,7 +57,7 @@ from .traits cimport (
     is_nested,
 )
 from .types cimport DataType, size_of, type_id
-from pylibcudf.types import TypeId
+from pylibcudf.types import SIZE_TYPE, TypeId
 from .utils cimport _get_stream, _get_memory_resource
 from pylibcudf.typing import SupportsArrayInterface, SupportsCudaArrayInterface
 from typing import TYPE_CHECKING
@@ -104,6 +104,25 @@ cdef class _ArrowColumnHolder:
     cdef DeviceMemoryResource mr
 
 
+cdef Column _column_from_device_uvector(
+    unique_ptr[device_uvector[size_type]] data,
+    object stream,
+    DeviceMemoryResource mr,
+):
+    cdef Stream _stream = _get_stream(stream)
+    if data.get().size() > <size_t>numeric_limits[size_type].max():
+        raise OverflowError("The device_buffer size exceeds the column size limit")
+    cdef size_type size = data.get().size()
+    return Column.from_rmm_buffer(
+        DeviceBuffer.c_from_unique_ptr(
+            make_unique[device_buffer](data.get().release()), _stream, mr
+        ),
+        SIZE_TYPE,
+        size,
+        [],
+    )
+
+
 cdef class _OwnerWithCAI:
     """An interface for column view's data with gpumemoryview via CAI."""
     @staticmethod
@@ -119,7 +138,7 @@ cdef class _OwnerWithCAI:
             # Cast to Python integers before multiplying to avoid overflow.
             size = int(cv.size()) * int(cpp_size_of(cv.type()))
         elif cv.type().id() == type_id.STRING:
-            size = strings_column_view(cv).chars_size((<Stream>stream).view().value())
+            size = strings_column_view(cv).chars_size((<Stream>stream).view().get())
 
         obj.cai = {
             "shape": (size,),
@@ -474,7 +493,7 @@ cdef class Column:
         cdef unique_ptr[arrow_column] c_result
 
         cdef Stream _stream = _get_stream(stream)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
 
         if hasattr(obj, "__arrow_c_device_array__"):
@@ -686,14 +705,14 @@ cdef class Column:
 
         # Note that when converting to cudf Column objects we'll need to pull
         # out the base object.
-        cdef gpumemoryview data = gpumemoryview(
-            DeviceBuffer.c_from_unique_ptr(move(contents.data), _stream, mr)
+        cdef gpumemoryview data = _from_cuda_device_buffer(
+            move(contents.data), _stream, mr
         )
 
         cdef gpumemoryview mask = None
         if null_count > 0:
-            mask = gpumemoryview(
-                DeviceBuffer.c_from_unique_ptr(move(contents.null_mask), _stream, mr)
+            mask = _from_cuda_device_buffer(
+                move(contents.null_mask), _stream, mr
             )
 
         children = []
@@ -855,7 +874,7 @@ cdef class Column:
         cdef const cpp_scalar* c_scalar = slr.get()
         cdef unique_ptr[cpp_column] c_result
         cdef Stream _stream = _get_stream(stream)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
         with nogil:
             c_result = make_column_from_scalar(
@@ -890,7 +909,7 @@ cdef class Column:
         cdef column_view cv = self.view()
         cdef unique_ptr[cpp_scalar] result
         cdef Stream _stream = _get_stream(stream)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
 
         with nogil:
@@ -922,7 +941,7 @@ cdef class Column:
             An all-null column of `size` rows and type matching `like`.
         """
         cdef Stream _stream = _get_stream(stream)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
         mr = _get_memory_resource(mr)
         cdef Scalar slr = Scalar.empty_like(like, _stream, mr)
         cdef unique_ptr[cpp_column] c_result
@@ -1281,11 +1300,22 @@ cdef class Column:
 
         return Column.from_array_interface(_ArrayInterfaceWrapper(iface), stream)
 
-    cpdef list to_pylist(self):
+    cpdef list to_pylist(
+        self,
+        object stream: CudaStreamLike | None = None,
+        DeviceMemoryResource mr=None,
+    ):
         """
         Convert the Column to a Python list.
 
         Only supports fixed-width and string columns.
+
+        Parameters
+        ----------
+        stream : CudaStreamLike | None
+            CUDA stream on which to copy the column to host memory.
+        mr : DeviceMemoryResource | None
+            Device memory resource used for the conversion.
 
         Returns
         -------
@@ -1305,12 +1335,13 @@ cdef class Column:
             and self.num_children() > 0
             and self.child(0).type().id() == type_id.INT64
         )
-        cdef Stream _stream = _get_stream(None)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef Stream _stream = _get_stream(stream)
+        cdef cudaStream_t _cs = _stream.view().get()
         cdef ArrowArray* raw_host_array_ptr = NULL
         c_self = self.view()
+        mr = _get_memory_resource(mr)
         with nogil:
-            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs)
+            raw_host_array_ptr = to_arrow_host_raw(c_self, _cs, mr.get_mr())
         try:
             return _arrow_to_pylist_impl(dtype, raw_host_array_ptr, large_offsets)
         finally:
@@ -1436,7 +1467,7 @@ cdef class Column:
         """Create a copy of the column."""
         cdef unique_ptr[cpp_column] c_result
         cdef Stream _stream = _get_stream(stream)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
 
         mr = _get_memory_resource(mr)
         cdef column_view c_self = self.view()
@@ -1497,7 +1528,7 @@ cdef class Column:
     def _to_host_array(self, object stream: CudaStreamLike):
         cdef ArrowArray* raw_host_array_ptr
         cdef Stream _stream = _get_stream(stream)
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
 
         cdef column_view c_self = self.view()
         with nogil:
@@ -1581,7 +1612,7 @@ cdef class ListsColumnView:
         """
         cdef Stream _stream = _get_stream(stream)
 
-        cdef column_view c_child = self.view().get_sliced_child(_stream.view().value())
+        cdef column_view c_child = self.view().get_sliced_child(_stream.view().get())
         return Column.from_column_view(c_child, self._column.child(1))
 
 
@@ -1621,7 +1652,7 @@ cdef class StructsColumnView:
         """
         cdef Stream _stream = _get_stream(stream)
 
-        cdef cudaStream_t _cs = _stream.view().value()
+        cdef cudaStream_t _cs = _stream.view().get()
         cdef column_view c_child = self.view().get_sliced_child(index, _cs)
         return Column.from_column_view(c_child, self._column.child(index))
 

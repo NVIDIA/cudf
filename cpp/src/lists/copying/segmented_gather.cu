@@ -9,6 +9,7 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/lists/detail/gather.cuh>
 #include <cudf/lists/gather.hpp>
 #include <cudf/utilities/default_stream.hpp>
@@ -18,6 +19,7 @@
 #include <cuda/stream>
 #include <thrust/binary_search.h>
 #include <thrust/execution_policy.h>
+#include <thrust/transform.h>
 
 namespace cudf {
 namespace lists {
@@ -27,7 +29,7 @@ std::unique_ptr<column> segmented_gather(lists_column_view const& value_column,
                                          lists_column_view const& gather_map,
                                          out_of_bounds_policy bounds_policy,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   CUDF_EXPECTS(is_index_type(gather_map.child().type()),
                "Gather map should be list column of index type");
@@ -94,7 +96,19 @@ std::unique_ptr<column> segmented_gather(lists_column_view const& value_column,
                                     gather_map.offset(),
                                     gather_map.offset() + output_offset_view.size(),
                                     0,
-                                    stream);
+                                    stream,
+                                    mr.as_temporary());
+  // When gather_map is a sliced view, the copied offsets start at a nonzero base.
+  // Subtract it so that output_offset[0] == 0.
+  if (gather_map.offset() > 0) {
+    auto* output_data    = output_offset_view.data<int32_t>();
+    auto const* base_ptr = gather_map.offsets_begin();
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
+                      output_data,
+                      output_data + output_offset_view.size(),
+                      output_data,
+                      [base_ptr] __device__(int32_t val) { return val - *base_ptr; });
+  }
   // Assemble list column & return
   auto null_mask       = cudf::detail::copy_bitmask(value_column.parent(), stream, mr);
   size_type null_count = value_column.null_count();
@@ -111,7 +125,7 @@ std::unique_ptr<column> segmented_gather(lists_column_view const& source_column,
                                          lists_column_view const& gather_map_list,
                                          out_of_bounds_policy bounds_policy,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::segmented_gather(source_column, gather_map_list, bounds_policy, stream, mr);

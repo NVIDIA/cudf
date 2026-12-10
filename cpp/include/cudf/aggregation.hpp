@@ -9,8 +9,11 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/export.hpp>
 
+#include <cstddef>
+#include <cstdint>
 #include <functional>
 #include <memory>
+#include <string>
 #include <vector>
 
 /**
@@ -103,8 +106,6 @@ class aggregation {
     COLLECT_SET,      ///< collect values into a list without duplicate entries
     LEAD,             ///< window function, accesses row at specified offset following current row
     LAG,              ///< window function, accesses row at specified offset preceding current row
-    PTX,              ///< PTX  based UDF aggregation
-    CUDA,             ///< CUDA based UDF aggregation
     HOST_UDF,         ///< host based UDF aggregation
     MERGE_LISTS,      ///< merge multiple lists values into one list
     MERGE_SETS,       ///< merge multiple lists values into one list then drop duplicate entries
@@ -221,13 +222,27 @@ std::unique_ptr<Base> make_sum_overflow_aggregation();
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_product_aggregation();
 
-/// Factory to create a MIN aggregation
-/// @return A MIN aggregation object
+/**
+ * @brief Factory to create a MIN aggregation
+ *
+ * For floating-point values, MIN follows the IEEE 754-2019 `minimum` operation: the result is NaN
+ * if any value is NaN, and -0.0 is less than +0.0. The sign and payload of a NaN result are not
+ * specified and may differ from those of the input NaNs.
+ *
+ * @return A MIN aggregation object
+ */
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_min_aggregation();
 
-/// Factory to create a MAX aggregation
-/// @return A MAX aggregation object
+/**
+ * @brief Factory to create a MAX aggregation
+ *
+ * For floating-point values, MAX follows the IEEE 754-2019 `maximum` operation: the result is NaN
+ * if any value is NaN, and +0.0 is greater than -0.0. The sign and payload of a NaN result are not
+ * specified and may differ from those of the input NaNs.
+ *
+ * @return A MAX aggregation object
+ */
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_max_aggregation();
 
@@ -323,7 +338,11 @@ std::unique_ptr<Base> make_quantile_aggregation(std::vector<double> const& quant
 /**
  * @brief Factory to create an ARGMAX aggregation
  *
- * ARGMAX returns the index of the maximum element.
+ * ARGMAX returns the index of the maximum element. For reductions and groupby, equal elements
+ * select the smallest index; a rolling window may select any of the equal elements. For
+ * floating-point values, ARGMAX selects the row holding the MAX result: the first NaN if any value
+ * is NaN, and a +0.0 rather than a -0.0.
+ *
  * @return A ARGMAX aggregation object
  */
 template <typename Base = aggregation>
@@ -332,7 +351,11 @@ std::unique_ptr<Base> make_argmax_aggregation();
 /**
  * @brief Factory to create an ARGMIN aggregation
  *
- * `argmin` returns the index of the minimum element.
+ * `argmin` returns the index of the minimum element. For reductions and groupby, equal elements
+ * select the smallest index; a rolling window may select any of the equal elements. For
+ * floating-point values, ARGMIN selects the row holding the MIN result: the first NaN if any value
+ * is NaN, and a -0.0 rather than a +0.0.
+ *
  * @return A ARGMIN aggregation object
  */
 template <typename Base = aggregation>
@@ -540,20 +563,6 @@ std::unique_ptr<Base> make_lag_aggregation(size_type offset);
  */
 template <typename Base = aggregation>
 std::unique_ptr<Base> make_lead_aggregation(size_type offset);
-
-/**
- * @brief Factory to create an aggregation base on UDF for PTX or CUDA
- *
- * @param[in] type The source type of the UDF aggregation
- * @param[in] user_defined_aggregator A string containing the aggregator code
- * @param[in] output_type expected output type
- *
- * @return An aggregation containing a user-defined aggregator string
- */
-template <typename Base = aggregation>
-std::unique_ptr<Base> make_udf_aggregation(udf_source_type type,
-                                           std::string const& user_defined_aggregator,
-                                           data_type output_type);
 
 // Forward declaration of `host_udf_base` for the factory function of `HOST_UDF` aggregation.
 class host_udf_base;

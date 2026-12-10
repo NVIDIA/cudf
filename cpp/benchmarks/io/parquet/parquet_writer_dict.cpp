@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -177,7 +177,7 @@ void BM_parq_write_dict_encoding(nvbench::state& state)
   }();
 
   auto const mem_stats_logger = cudf::memory_stats_logger();
-  state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().value()));
+  state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
   state.exec(
     nvbench::exec_tag::timer | nvbench::exec_tag::sync, [&](nvbench::launch&, auto& timer) {
       timer.start();
@@ -214,7 +214,7 @@ void BM_parq_write_dict_encoding(nvbench::state& state)
     reader.setup_page_index(*page_index_buffer);
 
     auto const metadata       = reader.parquet_metadata();
-    auto const page_dict_bits = compute_page_dict_bits(datasource_ref, metadata);
+    auto const page_dict_bits = compute_page_dict_bits(datasource_ref, *metadata);
 
     CUDF_EXPECTS(not page_dict_bits.empty(), "No dictionary-encoded pages found");
 

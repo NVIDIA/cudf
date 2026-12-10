@@ -27,7 +27,8 @@ import functools
 import importlib.util
 import json
 import os
-from typing import TYPE_CHECKING, Any, Generic, Literal, TypeVar
+from pathlib import Path
+from typing import TYPE_CHECKING, Any, Literal, TypeVar
 
 import kvikio
 import kvikio.defaults
@@ -49,8 +50,11 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.context import Context
 
     from cudf_polars.engine.ray import RankActor
-    from cudf_polars.quent._context import QuentContext
-    from cudf_polars.quent._logging import QuentLogger
+    from cudf_polars.quent._context import QuentConfig
+    from cudf_polars.quent._runtime import (
+        QuentControllerRuntime,
+        QuentWorkerRuntime,
+    )
 
 
 __all__ = [
@@ -61,12 +65,16 @@ __all__ = [
     "DynamicPlanningOptions",
     "InMemoryExecutor",
     "JoinFilterPushdownOptions",
+    "MaxConcurrentIOTasks",
     "ParquetOptions",
+    "RankLocalCPUComputeMode",
     "RayContext",
     "SPMDContext",
     "StreamingExecutor",
     "StreamingFallbackMode",
     "Unspecified",
+    "resolve_quent_context",
+    "resolve_quent_output_root",
 ]
 
 
@@ -103,6 +111,47 @@ A field set to ``UNSPECIFIED`` after construction means no explicit value and no
 matching environment variable was found; the consuming component decides on the
 semantics.
 """
+
+
+@dataclasses.dataclass(frozen=True)
+class MaxConcurrentIOTasks:
+    """Concurrent IO task defaults for local and remote scan paths."""
+
+    local: int = 2
+    remote: int = 8
+
+    @staticmethod
+    def parse_env(raw: str) -> int | dict[str, int] | None:
+        """Parse an environment-variable value."""
+        raw = raw.strip()
+        try:
+            return int(raw)
+        except ValueError:
+            value = json.loads(raw)
+            MaxConcurrentIOTasks.from_config(value)
+            return value
+
+    @classmethod
+    def from_config(
+        cls, value: int | dict[str, int] | MaxConcurrentIOTasks | None
+    ) -> MaxConcurrentIOTasks:
+        """Construct from the supported configuration shapes."""
+        if value is None:
+            return cls()
+        if isinstance(value, int):
+            return cls(local=value, remote=value)
+        if isinstance(value, MaxConcurrentIOTasks):
+            return value
+        if not isinstance(value, dict):
+            raise TypeError("max_concurrent_io_tasks must be an int, dict, or None")
+        return cls(**value)
+
+    def __post_init__(self) -> None:
+        """Validate local and remote values."""
+        if type(self.local) is not int or type(self.remote) is not int:
+            raise TypeError("max_concurrent_io_tasks values must be ints")
+        if self.local < 1 or self.remote < 1:
+            raise ValueError("max_concurrent_io_tasks values must be positive")
 
 
 def _env_get_int(name: str, default: int) -> int:
@@ -171,6 +220,26 @@ class StreamingFallbackMode(enum.StrEnum):
     SILENT = "silent"
 
 
+class RankLocalCPUComputeMode(enum.StrEnum):
+    """
+    When the streaming executor evaluates an operation on the CPU with Polars.
+
+    * ``RankLocalCPUComputeMode.NEVER`` : Always evaluate on the GPU.
+    * ``RankLocalCPUComputeMode.ON_OOM`` : Evaluate on the GPU. If that raises
+      ``MemoryError`` and the operation is supported, evaluate it again on the
+      CPU with Polars. If the memory reservation for an evaluation overbooks
+      the device memory limit, evaluate the supported operations on the CPU
+      without a GPU attempt. These reservations may overbook even when
+      ``allow_overbooking_by_default`` is off.
+    * ``RankLocalCPUComputeMode.ALWAYS`` : Evaluate every supported operation
+      on the CPU with Polars. Unsupported operations are evaluated on the GPU.
+    """
+
+    NEVER = "never"
+    ON_OOM = "on_oom"
+    ALWAYS = "always"
+
+
 class Cluster(enum.StrEnum):
     """
     The cluster configuration for the streaming executor.
@@ -191,7 +260,7 @@ T = TypeVar("T")
 DefaultT = TypeVar("DefaultT")
 
 
-def _make_default_factory(
+def _make_default_factory[T, DefaultT](
     key: str, converter: Callable[[str], T], *, default: DefaultT
 ) -> Callable[[], T | DefaultT]:
     def default_factory() -> T | DefaultT:
@@ -213,33 +282,255 @@ def resolve_kvikio_statistics(executor_options: dict[str, Any]) -> bool:
     return value if isinstance(value, bool) else _bool_converter(value)
 
 
-def resolve_kvikio_nthreads(executor_options: dict[str, Any]) -> int:
-    """Resolve kvikio thread count from executor options with env var fallback."""
+def resolve_kvikio_nthreads(
+    executor_options: dict[str, Any],
+    *,
+    remote_io_backend: kvikio.RemoteIOBackend | None = None,
+) -> int:
+    """
+    Resolve kvikio thread count from executor options with env var fallback.
+
+    Defaults to 256 for the ``EASY_THREADPOOL`` backend (tuned for cloud
+    object-store IO). Under ``MULTI_POLL``, this pool is only used for local
+    (non-remote) I/O and defaults to 16, enough to keep a local NVMe drive
+    busy. Either default can be overridden with the ``KVIKIO_NTHREADS``
+    environment variable. ``remote_io_backend`` should be the already-resolved
+    backend (e.g. via :func:`resolve_kvikio_remote_io_backend`); if omitted, it
+    is resolved from ``executor_options`` with the same env var fallback.
+    """
+    value = executor_options.get(
+        "kvikio_nthreads", os.environ.get("CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS")
+    )
+    if value is not None:
+        return int(value)
+    if remote_io_backend is None:
+        remote_io_backend = resolve_kvikio_remote_io_backend(executor_options)
+    # kvikio has one thread pool for local and remote reads. MULTI_POLL does
+    # remote reads on its own threads, so the pool only serves local reads and
+    # 16 keeps a local NVMe drive busy. EASY_THREADPOOL runs remote reads on the
+    # pool too, so local reads share its 256 threads.
+    default = 16 if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL else 256
+    return int(os.environ.get("KVIKIO_NTHREADS", default))
+
+
+def resolve_kvikio_remote_io_backend(
+    executor_options: dict[str, Any],
+) -> kvikio.RemoteIOBackend:
+    """Resolve the kvikio remote I/O backend from executor options with env var fallback."""
+    value = executor_options.get(
+        "kvikio_remote_io_backend",
+        os.environ.get(
+            "CUDF_POLARS__EXECUTOR__KVIKIO_REMOTE_IO_BACKEND",
+            os.environ.get("KVIKIO_REMOTE_IO_BACKEND", "MULTI_POLL"),
+        ),
+    )
+    if isinstance(value, kvikio.RemoteIOBackend):
+        return value
+    return kvikio.RemoteIOBackend[str(value).upper()]
+
+
+def resolve_kvikio_bounce_buffer_bytes(executor_options: dict[str, Any]) -> int:
+    """
+    Resolve the kvikio bounce buffer size, in bytes, with env var fallback.
+
+    Unlike ``kvikio_task_size``, this setting is not specific to the
+    ``MULTI_POLL`` backend: it sizes the host-memory staging buffer used for
+    any device-memory transfer (local file I/O, mmap I/O, and remote reads
+    under both ``MULTI_POLL`` and ``EASY_THREADPOOL``), so it applies
+    regardless of the active remote I/O backend.
+    """
     return int(
         executor_options.get(
-            "kvikio_nthreads",
+            "kvikio_bounce_buffer_bytes",
             os.environ.get(
-                "CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS",
-                os.environ.get("KVIKIO_NTHREADS", "256"),
+                "CUDF_POLARS__EXECUTOR__KVIKIO_BOUNCE_BUFFER_BYTES",
+                os.environ.get("KVIKIO_BOUNCE_BUFFER_SIZE", str(16 * 1024 * 1024)),
             ),
         )
     )
 
 
-def configure_kvikio(nthreads: int) -> None:
-    """Set the remote I/O backend to ``EASY_THREADPOOL`` with ``nthreads`` threads."""
+def resolve_kvikio_task_size(
+    executor_options: dict[str, Any],
+    *,
+    remote_io_backend: kvikio.RemoteIOBackend | None = None,
+) -> int:
+    """
+    Resolve the kvikio task size, in bytes, with env var fallback.
+
+    Defaults to 16 MiB for the ``MULTI_POLL`` remote I/O backend and 64 MiB for
+    ``EASY_THREADPOOL``, unless overridden via ``executor_options`` or an
+    environment variable. ``remote_io_backend`` should be the already-resolved
+    backend (e.g. via :func:`resolve_kvikio_remote_io_backend`); if omitted, it
+    is resolved from ``executor_options`` with the same env var fallback.
+    """
+    if remote_io_backend is None:
+        remote_io_backend = resolve_kvikio_remote_io_backend(executor_options)
+    default = (
+        16 * 1024 * 1024
+        if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL
+        else 64 * 1024 * 1024
+    )
+    return int(
+        executor_options.get(
+            "kvikio_task_size",
+            os.environ.get(
+                "CUDF_POLARS__EXECUTOR__KVIKIO_TASK_SIZE",
+                os.environ.get("KVIKIO_TASK_SIZE", str(default)),
+            ),
+        )
+    )
+
+
+def resolve_kvikio_reactor_count(executor_options: dict[str, Any]) -> int:
+    """Resolve the number of MULTI_POLL reactor threads, with env var fallback."""
+    return int(
+        executor_options.get(
+            "kvikio_reactor_count",
+            os.environ.get(
+                "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT",
+                os.environ.get("KVIKIO_REMOTE_IO_NUM_REACTORS", "24"),
+            ),
+        )
+    )
+
+
+def resolve_kvikio_request_ceiling(executor_options: dict[str, Any]) -> int:
+    """Resolve the MULTI_POLL concurrent-request ceiling, with env var fallback."""
+    return int(
+        executor_options.get(
+            "kvikio_request_ceiling",
+            os.environ.get(
+                "CUDF_POLARS__EXECUTOR__KVIKIO_REQUEST_CEILING",
+                os.environ.get("KVIKIO_REMOTE_IO_MAX_CONCURRENT_REQUESTS", "256"),
+            ),
+        )
+    )
+
+
+def resolve_kvikio_executor_options(executor_options: dict[str, Any]) -> dict[str, Any]:
+    """
+    Resolve every ``kvikio_*`` executor option in place, via ``setdefault``.
+
+    Existing keys (already resolved, e.g. carried over across a ``_reset``) are
+    left untouched. ``kvikio_remote_io_backend`` is resolved first since
+    ``kvikio_nthreads`` and ``kvikio_task_size`` default differently depending
+    on it; the shared, single source of truth for that ordering lives here so
+    the dask/ray/spmd engines don't each re-implement it.
+    """
+    executor_options.setdefault(
+        "kvikio_statistics", resolve_kvikio_statistics(executor_options)
+    )
+    executor_options.setdefault(
+        "kvikio_remote_io_backend",
+        resolve_kvikio_remote_io_backend(executor_options),
+    )
+    executor_options.setdefault(
+        "kvikio_nthreads",
+        resolve_kvikio_nthreads(
+            executor_options,
+            remote_io_backend=executor_options["kvikio_remote_io_backend"],
+        ),
+    )
+    executor_options.setdefault(
+        "kvikio_task_size",
+        resolve_kvikio_task_size(
+            executor_options,
+            remote_io_backend=executor_options["kvikio_remote_io_backend"],
+        ),
+    )
+    executor_options.setdefault(
+        "kvikio_bounce_buffer_bytes",
+        resolve_kvikio_bounce_buffer_bytes(executor_options),
+    )
+    executor_options.setdefault(
+        "kvikio_reactor_count", resolve_kvikio_reactor_count(executor_options)
+    )
+    executor_options.setdefault(
+        "kvikio_request_ceiling",
+        resolve_kvikio_request_ceiling(executor_options),
+    )
+    return executor_options
+
+
+# kvikio.defaults property names that configure_kvikio may pass to
+# kvikio.defaults.set (checked at the end of configure_kvikio). Also used by
+# callers (e.g. tests that need to snapshot/restore kvikio's process-global
+# defaults) so they don't have to duplicate this list by hand.
+KVIKIO_CONFIGURABLE_PROPERTIES = (
+    "remote_io_backend",
+    "task_size",
+    "bounce_buffer_size",
+    "remote_io_num_reactors",
+    "remote_io_max_concurrent_requests",
+    "num_threads",
+)
+
+# Process-lifetime settings that govern kvikio's MULTI_POLL reactor pool.
+# KvikIO fixes these once the pool starts (i.e. after the first MULTI_POLL
+# remote I/O), so they must be configured through the individual-setter API.
+# Re-applying an already-active value is skipped; a conflicting value is left
+# for KvikIO to reject with its lifecycle error.
+KVIKIO_REACTOR_POOL_PROPERTIES = frozenset(
+    {
+        "remote_io_num_reactors",
+        "remote_io_max_concurrent_requests",
+    }
+)
+
+
+def configure_kvikio(
+    nthreads: int | None,
+    *,
+    remote_io_backend: kvikio.RemoteIOBackend = kvikio.RemoteIOBackend.MULTI_POLL,
+    task_size: int | None = None,
+    bounce_buffer_bytes: int = 16 * 1024 * 1024,
+    reactor_count: int = 24,
+    request_ceiling: int = 256,
+) -> None:
+    """
+    Configure kvikio for cudf-polars I/O.
+
+    ``nthreads=None`` resolves the size of kvikio's thread pool with
+    :func:`resolve_kvikio_nthreads` for ``remote_io_backend``.
+    """
+    if nthreads is None:
+        nthreads = resolve_kvikio_nthreads({}, remote_io_backend=remote_io_backend)
     # HACK: libcudf calls set_up_kvikio() on the first IO op and that resets the thread
     # pool (default is 4 if KVIKIO_NTHREADS is unset), undoing anything we set via
     # kvikio.defaults. We call it here with our nthreads so later when it's called in
     # libcudf it's a no-op. The explicit kvikio.defaults.set below handles subsequent
     # calls to configure_kvikio (call_once only fires once).
     pylibcudf.utils._set_up_kvikio(nthreads)
-    kvikio.defaults.set(
-        {
-            "num_threads": nthreads,
-            "remote_io_backend": kvikio.RemoteIOBackend.EASY_THREADPOOL,
+    if task_size is None:
+        task_size = resolve_kvikio_task_size({}, remote_io_backend=remote_io_backend)
+    settings: dict[str, Any] = {
+        "remote_io_backend": remote_io_backend,
+        "task_size": task_size,
+        # Sizes the host staging buffer for device-memory transfers. This applies
+        # to local and remote I/O under both backends, so it is always set.
+        "bounce_buffer_size": bounce_buffer_bytes,
+        # Local I/O uses this pool under both backends, and remote I/O uses it
+        # under EASY_THREADPOOL.
+        "num_threads": nthreads,
+    }
+    reactor_settings: dict[str, Any] = {}
+    if remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL:
+        # The reactor settings are ignored by kvikio when EASY_THREADPOOL is
+        # active, so they are left unset in that case.
+        reactor_settings = {
+            "remote_io_num_reactors": reactor_count,
+            "remote_io_max_concurrent_requests": request_ceiling,
         }
-    )
+    assert set(settings).isdisjoint(KVIKIO_REACTOR_POOL_PROPERTIES)
+    assert set(settings) | set(reactor_settings) <= set(KVIKIO_CONFIGURABLE_PROPERTIES)
+    kvikio.defaults.set(settings)
+    # KvikIO does not permit reactor-pool settings in the dict form. Avoid a
+    # no-op individual setter after the pool has started, because KvikIO
+    # correctly rejects all setters at that point.
+    for key, value in reactor_settings.items():
+        if kvikio.defaults.get(key) != value:
+            kvikio.defaults.set(key, value)
 
 
 def _bool_converter(v: str) -> bool:
@@ -252,8 +543,8 @@ def _bool_converter(v: str) -> bool:
         raise ValueError(f"Invalid boolean value: '{v}'")
 
 
-def _quent_context_converter(v: str) -> QuentContext | None:
-    from cudf_polars.quent._context import QuentContext
+def _quent_context_converter(v: str) -> QuentConfig | None:
+    from cudf_polars.quent._context import QuentConfig
 
     try:
         enabled = _bool_converter(v)
@@ -261,9 +552,35 @@ def _quent_context_converter(v: str) -> QuentContext | None:
         raise ValueError(f"Invalid value for quent_context: '{v}'") from e
     else:
         if enabled:
-            return QuentContext()
+            return QuentConfig()
         else:
             return None
+
+
+def resolve_quent_context(
+    executor_options: dict[str, Any],
+) -> QuentConfig | None:
+    """Resolve the Quent context, preserving an explicitly supplied value."""
+    if "quent_context" in executor_options:
+        return executor_options["quent_context"]
+    value = os.environ.get("CUDF_POLARS__EXECUTOR__QUENT_CONTEXT")
+    return None if value is None else _quent_context_converter(value)
+
+
+def resolve_quent_output_root(output_root: str | os.PathLike[str] | None = None) -> str:
+    """
+    Resolve the controller-local staging root for collected Quent events.
+
+    An explicit value takes precedence over
+    ``CUDF_POLARS__EXECUTOR__QUENT_OUTPUT_ROOT``, which in turn defaults to
+    ``logs/.quent-events``. Relative paths are resolved in the process creating
+    the Quent configuration before its Collector is started.
+    """
+    if output_root is None:
+        output_root = os.environ.get(
+            "CUDF_POLARS__EXECUTOR__QUENT_OUTPUT_ROOT", "logs/.quent-events"
+        )
+    return str(Path(output_root).resolve())
 
 
 @dataclasses.dataclass(frozen=True)
@@ -292,7 +609,8 @@ class ParquetOptions:
         Maximum number of file footers to sample for metadata. This
         option is currently used by the streaming executor to gather
         datasource statistics before generating a physical plan. Set to
-        0 to avoid metadata sampling. Default is 3.
+        0 to avoid metadata sampling. By default, metadata sampling is disabled
+        for remote scans and samples 3 footers for local-only scans.
     max_row_group_samples
         Maximum number of row-groups to sample for unique-value statistics.
         This option may be used by the streaming executor to optimize
@@ -303,16 +621,15 @@ class ParquetOptions:
     prefetch_file_metadata
         Whether to prefetch parquet file metadata and pass it through
         `parquet_metadatas` to avoid rereading file footers. Not supported
-        by the in-memory executor, where it defaults to disabled. For the
-        streaming executor, it defaults to being enabled for remote URIs
-        (e.g. ``s3://``) only; pass ``True`` to also prefetch local files.
+        by the in-memory executor. It defaults to disabled; enabling
+        ``use_hybrid_scan`` implicitly enables it.
     use_jit_filter
         Whether to use JIT compilation for post-read filtering in Parquet scans.
         When enabled, filter predicates are JIT-compiled to CUDA kernels for
         improved performance on large datasets with complex filters.
         Default is False.
     use_hybrid_scan
-        Whether to use the two-pass ``HybridScanReader`` for ``SplitScan``
+        Whether to use the two-pass ``HybridScanReader`` for split parquet
         tasks when a predicate can be pushed down to a parquet filter.
         Default is False.
     """
@@ -339,9 +656,9 @@ class ParquetOptions:
             f"{_env_prefix}__PASS_READ_LIMIT", int, default=0
         )
     )
-    max_footer_samples: int = dataclasses.field(
+    max_footer_samples: int | None = dataclasses.field(
         default_factory=_make_default_factory(
-            f"{_env_prefix}__MAX_FOOTER_SAMPLES", int, default=3
+            f"{_env_prefix}__MAX_FOOTER_SAMPLES", int, default=None
         )
     )
     max_row_group_samples: int = dataclasses.field(
@@ -392,14 +709,16 @@ class ParquetOptions:
             raise TypeError("chunk_read_limit must be an int")
         if not isinstance(self.pass_read_limit, int):
             raise TypeError("pass_read_limit must be an int")
-        if not isinstance(self.max_footer_samples, int):
-            raise TypeError("max_footer_samples must be an int")
+        if not isinstance(self.max_footer_samples, (int, type(None))):
+            raise TypeError("max_footer_samples must be an int or None")
         if not isinstance(self.max_row_group_samples, int):
             raise TypeError("max_row_group_samples must be an int")
         if not isinstance(self.prefetch_file_metadata, (bool, Unspecified)):
             raise TypeError("prefetch_file_metadata must be a bool when specified")
         if not isinstance(self.use_hybrid_scan, bool):
             raise TypeError("use_hybrid_scan must be a bool")
+        if isinstance(self.prefetch_file_metadata, Unspecified):
+            object.__setattr__(self, "prefetch_file_metadata", self.use_hybrid_scan)
         if self.use_hybrid_scan and self.prefetch_file_metadata is False:
             raise ValueError(
                 "use_hybrid_scan requires prefetch_file_metadata to be enabled"
@@ -430,44 +749,57 @@ def default_broadcast_limit(min_device_size: int | None) -> int:
 @dataclasses.dataclass(frozen=True)
 class DynamicPlanningOptions:
     """
-    Configuration for dynamic shuffle planning.
+    Configuration for runtime planning decisions.
 
-    When enabled, shuffle decisions for GroupBy/Join/Unique operations
-    are made at runtime by sampling real chunks.
+    The streaming executor makes selected planning decisions
+    at runtime using metadata or sampled chunks.
 
-    To enable dynamic planning, pass a ``DynamicPlanningOptions`` instance
-    to ``StreamingExecutor(dynamic_planning=...)``. To disable it, pass
-    ``None`` (the default).
+    To tune dynamic planning, pass a ``DynamicPlanningOptions`` instance
+    to ``StreamingExecutor(dynamic_planning=...)``.
 
     These options can be configured via environment variables
     with the prefix ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__``.
 
     Parameters
     ----------
-    sample_chunk_count
-        The maximum number of chunks to sample before making
-        dynamic-planning decisions. Default is 2.
+    sample_byte_count
+        The maximum number of bytes to sample before making
+        dynamic-planning decisions. The default of 0 uses
+        ``target_partition_size``.
+    infer_ordering
+        Whether to infer scan ordering from input metadata. Parquet scans use
+        footer min/max statistics. For floating-point columns, this assumes row
+        groups containing NaN values lack usable min/max statistics. Disable
+        this to skip footer decoding and collective communication, or to isolate
+        ordering inference in tests and benchmarks. Default is True.
     """
 
     _env_prefix = "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING"
 
-    sample_chunk_count: int = dataclasses.field(
+    sample_byte_count: int = dataclasses.field(
         default_factory=_make_default_factory(
-            f"{_env_prefix}__SAMPLE_CHUNK_COUNT", int, default=2
+            f"{_env_prefix}__SAMPLE_BYTE_COUNT", int, default=0
+        )
+    )
+    infer_ordering: bool = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__INFER_ORDERING", _bool_converter, default=True
         )
     )
 
     def __post_init__(self) -> None:  # noqa: D105
-        if not isinstance(self.sample_chunk_count, int):
-            raise TypeError("sample_chunk_count must be an int")
-        if self.sample_chunk_count < 1:
-            raise ValueError("sample_chunk_count must be at least 1")
+        if type(self.sample_byte_count) is not int:
+            raise TypeError("sample_byte_count must be an int if specified")
+        if self.sample_byte_count < 0:
+            raise ValueError("sample_byte_count must be at least 0")
+        if not isinstance(self.infer_ordering, bool):
+            raise TypeError("infer_ordering must be a bool")
 
 
 @dataclasses.dataclass(frozen=True)
 class JoinFilterPushdownOptions:
     """
-    Configuration options for join filter pushdown in the logical plan.
+    Configuration options for join filter pushdown.
 
     When performing a join between two tables, it is often favourable
     to pre-filter one side of the join with the keys (full or partial) of
@@ -475,7 +807,8 @@ class JoinFilterPushdownOptions:
     participate in the join.
 
     cudf-polars supports a form of this where we can rewrite inner joins by
-    selecting a side to be filtered by the keys of the other side.
+    selecting a side to be filtered by the keys of the other side. At execution
+    time, these options also control how optional filters are applied.
 
     Pass ``None`` to ``StreamingExecutor(join_filter_pushdown=...)`` to
     disable the rewrite.
@@ -488,8 +821,10 @@ class JoinFilterPushdownOptions:
     threshold
         Row-count ratio (key-provider-rows / to-be-filtered-table-rows) below which a
         filter on is inserted on the to-be-filtered table. Default is 0.5.
-    trace
-        Whether to emit plan-time trace decisions for filter decisions. Default is False.
+    bloom_filter_max_size
+        Maximum Bloom-filter size in bytes. If the estimated Bloom filter exceeds
+        this size, an exact semi-join is preferred when its projected keys fit the
+        broadcast limit. Set to 0 to disable Bloom filters. Default is 32 MiB.
     """
 
     _env_prefix = "CUDF_POLARS__EXECUTOR__JOIN_FILTER_PUSHDOWN"
@@ -499,9 +834,11 @@ class JoinFilterPushdownOptions:
             f"{_env_prefix}__THRESHOLD", float, default=0.5
         )
     )
-    trace: bool = dataclasses.field(
+    bloom_filter_max_size: int = dataclasses.field(
         default_factory=_make_default_factory(
-            f"{_env_prefix}__TRACE", _bool_converter, default=False
+            f"{_env_prefix}__BLOOM_FILTER_MAX_SIZE",
+            int,
+            default=32 * 1024 * 1024,
         )
     )
 
@@ -513,8 +850,12 @@ class JoinFilterPushdownOptions:
         object.__setattr__(self, "threshold", threshold)
         if not 0.0 <= threshold <= 1.0:
             raise ValueError("threshold must be between 0 and 1")
-        if not isinstance(self.trace, bool):
-            raise TypeError("trace must be a bool")
+        if isinstance(self.bloom_filter_max_size, bool) or not isinstance(
+            self.bloom_filter_max_size, int
+        ):
+            raise TypeError("bloom_filter_max_size must be an int")
+        if self.bloom_filter_max_size < 0:
+            raise ValueError("bloom_filter_max_size must be non-negative")
 
 
 @dataclasses.dataclass(frozen=True, eq=True)
@@ -659,6 +1000,8 @@ class SPMDContext:
         The active RapidsMPF context.
     py_executor
         Thread-pool executor used to drive the actor network on each rank.
+    quent_controller_runtime, quent_worker_runtime
+        Process-local Quent role state. ``None`` when Quent is disabled.
     """
 
     comm: Communicator
@@ -666,7 +1009,8 @@ class SPMDContext:
     py_executor: ThreadPoolExecutor
     engine_id: uuid.UUID
     worker_id: uuid.UUID
-    quent_logger: QuentLogger | None
+    quent_controller_runtime: QuentControllerRuntime | None
+    quent_worker_runtime: QuentWorkerRuntime | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -689,7 +1033,7 @@ class RayContext:
     """
 
     rank_actors: list[ActorHandle[RankActor]]
-    quent_logger: QuentLogger | None
+    quent_controller_runtime: QuentControllerRuntime | None
 
 
 @dataclasses.dataclass(frozen=True)
@@ -719,7 +1063,7 @@ class DaskContext:
 
     client: distributed.Client
     rapidsmpf_id: str
-    quent_logger: QuentLogger | None
+    quent_controller_runtime: QuentControllerRuntime | None
     owned_client: distributed.Client | None = None
     owned_cluster: Any | None = None
 
@@ -749,6 +1093,11 @@ class StreamingExecutor:
 
         This can be set using the ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``
         environment variable.
+    rank_local_cpu_compute
+        When to evaluate operations on the CPU with Polars instead of on the GPU.
+        ``RankLocalCPUComputeMode.NEVER`` by default. Only applies inside streaming
+        actors. This can be set using the
+        ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE`` environment variable.
     max_rows_per_partition
         The maximum number of rows to process per partition. 1_000_000 by default.
         When the number of rows exceeds this value, the query will be split into
@@ -779,28 +1128,46 @@ class StreamingExecutor:
         Whether multi-partition sink operations write to a directory rather
         than a single file. For the spmd, ray, and dask clusters this is
         always True; setting it to False raises a ValueError.
+    parallel_sink_batches
+        Run ``sink_batches`` callbacks on each rank when ``maintain_order=False``.
+        Enable only when all callbacks are safe to invoke concurrently across
+        ranks. Disabled by default.
     dynamic_planning
-        Options controlling dynamic shuffle planning. See
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` for more.
+        Runtime planning configuration, as a dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions` instance.
     join_filter_pushdown
         Options controlling the logical join-domain prefilter rewrite. See
-        :class:`~cudf_polars.utils.config.JoinFilterPushdownOptions` for more.
-        ``None`` disables the rewrite.
+        :class:`~cudf_polars.utils.config.JoinFilterPushdownOptions` for
+        more. Disabled by default (or by explicitly providing ``None``).
 
         Enable through environment variables with
         ``CUDF_POLARS__EXECUTOR__JOIN_FILTER_PUSHDOWN=1``.
     max_concurrent_io_tasks
-        Maximum number of concurrent IO tasks for each scan node. Default is 2.
-        This can be set via
+        Maximum number of concurrent IO tasks for each scan node. The default
+        uses ``2`` for local paths and ``8`` for scans with remote URIs.
+        Passing an ``int`` uses the same value for all scans. Passing a dict
+        with ``local`` and/or ``remote`` keys tunes local and remote paths
+        separately. Omit the option, or pass ``None``, to use the default
+        policy. This can be set via
 
         - ``executor_options`` passed to ``polars.GPUEngine``
-        - the ``CUDF_POLARS__EXECUTOR__MAX_CONCURRENT_IO_TASKS`` environment variable
+        - the ``CUDF_POLARS__EXECUTOR__MAX_CONCURRENT_IO_TASKS`` environment
+          variable, as an int or JSON dict
     num_py_executors
         Maximum number of workers for the Python ThreadPoolExecutor.
         Default is 8.
     kvikio_nthreads
-        Number of threads in the kvikio ``EASY_THREADPOOL`` thread pool.
-        Defaults to 256, which is tuned for cloud object-store IO. This can be
+        Number of threads in kvikio's local-I/O thread pool (used for local
+        file I/O under both backends, and for remote I/O under
+        ``EASY_THREADPOOL``; ``MULTI_POLL`` remote I/O uses the reactor threads
+        instead, controlled separately by ``kvikio_reactor_count``). Defaults
+        to 256 (tuned for cloud object-store IO) when
+        ``kvikio_remote_io_backend`` is ``EASY_THREADPOOL``, and to 16 under
+        ``MULTI_POLL``, where the pool only serves local file I/O. If you use
+        ``EASY_THREADPOOL`` and read local files, consider setting this too:
+        the default of 256 is sized for cloud object stores, where each thread
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point. This can be
         set via
 
         - ``executor_options`` passed to ``polars.GPUEngine``
@@ -820,12 +1187,58 @@ class StreamingExecutor:
               engine creation will be overridden. Use the ``kvikio_nthreads``
               executor option or ``KVIKIO_NTHREADS`` environment variable
               instead.
+    kvikio_remote_io_backend
+        The kvikio remote I/O backend. ``kvikio.RemoteIOBackend.MULTI_POLL`` by
+        default. This can be set via
+
+        - ``executor_options`` passed to ``polars.GPUEngine``
+        - the ``CUDF_POLARS__EXECUTOR__KVIKIO_REMOTE_IO_BACKEND`` environment variable
+        - the ``KVIKIO_REMOTE_IO_BACKEND`` environment variable (lower precedence)
+    kvikio_task_size
+        Size, in bytes, of the chunks kvikio splits reads into for parallel
+        dispatch. Defaults to 16 MiB for the ``MULTI_POLL`` backend and 64 MiB
+        for ``EASY_THREADPOOL``. Applies to local and remote I/O under both
+        backends. This can be set via
+
+        - ``executor_options`` passed to ``polars.GPUEngine``
+        - the ``CUDF_POLARS__EXECUTOR__KVIKIO_TASK_SIZE`` environment variable
+        - the ``KVIKIO_TASK_SIZE`` environment variable (lower precedence)
+    kvikio_bounce_buffer_bytes
+        Size, in bytes, of the kvikio bounce buffer used to stage host memory
+        for device-memory transfers. Defaults to 16 MiB. Applies to local and
+        remote I/O under both backends (not specific to ``MULTI_POLL``), and
+        under ``MULTI_POLL`` must be at least ``kvikio_task_size`` for
+        device-buffer reads. This can be set via
+
+        - ``executor_options`` passed to ``polars.GPUEngine``
+        - the ``CUDF_POLARS__EXECUTOR__KVIKIO_BOUNCE_BUFFER_BYTES`` environment variable
+        - the ``KVIKIO_BOUNCE_BUFFER_SIZE`` environment variable (lower precedence)
+    kvikio_reactor_count
+        Number of reactor threads used by the ``MULTI_POLL`` remote I/O backend.
+        Ignored when ``kvikio_remote_io_backend`` is not ``MULTI_POLL``. Defaults
+        to 24. This can be set via
+
+        - ``executor_options`` passed to ``polars.GPUEngine``
+        - the ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT`` environment variable
+        - the ``KVIKIO_REMOTE_IO_NUM_REACTORS`` environment variable (lower precedence)
+    kvikio_request_ceiling
+        Maximum number of concurrent in-flight requests across all reactor
+        threads under the ``MULTI_POLL`` remote I/O backend. 0 means unlimited.
+        Ignored when ``kvikio_remote_io_backend`` is not ``MULTI_POLL``. Defaults
+        to 256. This can be set via
+
+        - ``executor_options`` passed to ``polars.GPUEngine``
+        - the ``CUDF_POLARS__EXECUTOR__KVIKIO_REQUEST_CEILING`` environment variable
+        - the ``KVIKIO_REMOTE_IO_MAX_CONCURRENT_REQUESTS`` environment variable
+          (lower precedence)
     quent_context
         Quent tracing context. When ``None`` (default), Quent tracing is disabled.
-        Pass a :class:`~cudf_polars.quent.QuentContext` instance to enable tracing.
+        Pass a :class:`~cudf_polars.quent.QuentConfig` instance to enable tracing.
         Can be set via the ``CUDF_POLARS__EXECUTOR__QUENT_CONTEXT`` environment
         variable (``true`` enables tracing with a default context, ``false``
-        disables it).
+        disables it). The controller-local Collector staging path can be set
+        with ``CUDF_POLARS__EXECUTOR__QUENT_OUTPUT_ROOT``; workers do not access
+        this path.
 
     Notes
     -----
@@ -848,6 +1261,13 @@ class StreamingExecutor:
             f"{_env_prefix}__FALLBACK_MODE",
             StreamingFallbackMode.__call__,
             default=StreamingFallbackMode.WARN,
+        )
+    )
+    rank_local_cpu_compute: RankLocalCPUComputeMode = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__RANK_LOCAL_CPU_COMPUTE",
+            RankLocalCPUComputeMode.__call__,
+            default=RankLocalCPUComputeMode.NEVER,
         )
     )
     max_rows_per_partition: int = dataclasses.field(
@@ -875,15 +1295,24 @@ class StreamingExecutor:
             f"{_env_prefix}__SINK_TO_DIRECTORY", _bool_converter, default=None
         )
     )
-    dynamic_planning: DynamicPlanningOptions | None = dataclasses.field(
+    parallel_sink_batches: bool = dataclasses.field(
+        default_factory=_make_default_factory(
+            f"{_env_prefix}__PARALLEL_SINK_BATCHES", _bool_converter, default=False
+        )
+    )
+    dynamic_planning: DynamicPlanningOptions = dataclasses.field(
         default_factory=DynamicPlanningOptions
     )
     join_filter_pushdown: JoinFilterPushdownOptions | None = dataclasses.field(
-        default_factory=JoinFilterPushdownOptions
+        default=None
     )
-    max_concurrent_io_tasks: int = dataclasses.field(
+    max_concurrent_io_tasks: MaxConcurrentIOTasks = dataclasses.field(
         default_factory=_make_default_factory(
-            f"{_env_prefix}__MAX_CONCURRENT_IO_TASKS", int, default=2
+            f"{_env_prefix}__MAX_CONCURRENT_IO_TASKS",
+            lambda raw: MaxConcurrentIOTasks.from_config(
+                MaxConcurrentIOTasks.parse_env(raw)
+            ),
+            default=MaxConcurrentIOTasks(),
         )
     )
     num_py_executors: int = dataclasses.field(
@@ -891,20 +1320,38 @@ class StreamingExecutor:
             f"{_env_prefix}__NUM_PY_EXECUTORS", int, default=8
         )
     )
-    kvikio_nthreads: int = dataclasses.field(
-        default_factory=lambda: resolve_kvikio_nthreads({})
-    )
+    # `None` is resolved in `__post_init__`, once `kvikio_remote_io_backend` (an
+    # explicit constructor argument, if any) is known, since the default value
+    # depends on the backend. The resolved value may itself remain `None`
+    # (deferring to kvikio's own built-in default) under `MULTI_POLL`.
+    kvikio_nthreads: int | None = None
     kvikio_statistics: bool = dataclasses.field(
         default_factory=_make_default_factory(
             f"{_env_prefix}__KVIKIO_STATISTICS", _bool_converter, default=False
         )
+    )
+    kvikio_remote_io_backend: kvikio.RemoteIOBackend = dataclasses.field(
+        default_factory=lambda: resolve_kvikio_remote_io_backend({})
+    )
+    # `None` is resolved in `__post_init__`, once `kvikio_remote_io_backend` (an
+    # explicit constructor argument, if any) is known, since the default value
+    # depends on the backend.
+    kvikio_task_size: int | None = None
+    kvikio_bounce_buffer_bytes: int = dataclasses.field(
+        default_factory=lambda: resolve_kvikio_bounce_buffer_bytes({})
+    )
+    kvikio_reactor_count: int = dataclasses.field(
+        default_factory=lambda: resolve_kvikio_reactor_count({})
+    )
+    kvikio_request_ceiling: int = dataclasses.field(
+        default_factory=lambda: resolve_kvikio_request_ceiling({})
     )
 
     min_device_size: int | None = None
     spmd_context: SPMDContext | None = None
     ray_context: RayContext | None = None
     dask_context: DaskContext | None = None
-    quent_context: QuentContext | None = dataclasses.field(
+    quent_context: QuentConfig | None = dataclasses.field(
         default_factory=_make_default_factory(
             f"{_env_prefix}__QUENT_CONTEXT", _quent_context_converter, default=None
         )
@@ -918,6 +1365,11 @@ class StreamingExecutor:
         # frozen dataclass, so use object.__setattr__
         object.__setattr__(
             self, "fallback_mode", StreamingFallbackMode(self.fallback_mode)
+        )
+        object.__setattr__(
+            self,
+            "rank_local_cpu_compute",
+            RankLocalCPUComputeMode(self.rank_local_cpu_compute),
         )
         if (
             isinstance(self.target_partition_size, int)
@@ -936,15 +1388,27 @@ class StreamingExecutor:
             )
         object.__setattr__(self, "cluster", Cluster(self.cluster))
 
-        # Handle dynamic_planning.
-        # Can be None, dict, or DynamicPlanningOptions
         if isinstance(self.dynamic_planning, dict):
             object.__setattr__(
                 self,
                 "dynamic_planning",
                 DynamicPlanningOptions(**self.dynamic_planning),
             )
-
+        elif not isinstance(self.dynamic_planning, DynamicPlanningOptions):
+            raise TypeError(
+                "dynamic_planning must be a DynamicPlanningOptions instance or dict, "
+                f"got {type(self.dynamic_planning).__name__}"
+            )
+        if (planning := self.dynamic_planning).sample_byte_count == 0 and isinstance(
+            self.target_partition_size, int
+        ):
+            object.__setattr__(
+                self,
+                "dynamic_planning",
+                dataclasses.replace(
+                    planning, sample_byte_count=self.target_partition_size
+                ),
+            )
         if isinstance(self.join_filter_pushdown, dict):
             object.__setattr__(
                 self,
@@ -967,7 +1431,6 @@ class StreamingExecutor:
             object.__setattr__(self, "sink_to_directory", True)
         elif self.sink_to_directory is None:
             object.__setattr__(self, "sink_to_directory", False)
-
         # Type / value check everything else
         if not isinstance(self.max_rows_per_partition, int):
             raise TypeError("max_rows_per_partition must be an int")
@@ -977,30 +1440,83 @@ class StreamingExecutor:
             raise TypeError("broadcast_limit must be an int")
         if not isinstance(self.sink_to_directory, bool):
             raise TypeError("sink_to_directory must be bool")
+        if not isinstance(self.parallel_sink_batches, bool):
+            raise TypeError("parallel_sink_batches must be bool")
         if not isinstance(self.client_device_threshold, float):
             raise TypeError("client_device_threshold must be a float")
-        if not isinstance(self.max_concurrent_io_tasks, int):
-            raise TypeError("max_concurrent_io_tasks must be an int")
         if not isinstance(self.num_py_executors, int):
             raise TypeError("num_py_executors must be an int")
+        if not isinstance(self.kvikio_remote_io_backend, kvikio.RemoteIOBackend):
+            object.__setattr__(
+                self,
+                "kvikio_remote_io_backend",
+                kvikio.RemoteIOBackend[str(self.kvikio_remote_io_backend).upper()],
+            )
+        if self.kvikio_nthreads is None:
+            object.__setattr__(
+                self,
+                "kvikio_nthreads",
+                resolve_kvikio_nthreads(
+                    {}, remote_io_backend=self.kvikio_remote_io_backend
+                ),
+            )
         if not isinstance(self.kvikio_nthreads, int):
             raise TypeError("kvikio_nthreads must be an int")
         if self.kvikio_nthreads <= 0:
             raise ValueError("kvikio_nthreads must be positive")
+        if self.kvikio_task_size is None:
+            object.__setattr__(
+                self,
+                "kvikio_task_size",
+                resolve_kvikio_task_size(
+                    {}, remote_io_backend=self.kvikio_remote_io_backend
+                ),
+            )
+        if not isinstance(self.kvikio_task_size, int):
+            raise TypeError("kvikio_task_size must be an int")
+        if self.kvikio_task_size <= 0:
+            raise ValueError("kvikio_task_size must be positive")
+        if not isinstance(self.kvikio_bounce_buffer_bytes, int):
+            raise TypeError("kvikio_bounce_buffer_bytes must be an int")
+        if self.kvikio_bounce_buffer_bytes <= 0:
+            raise ValueError("kvikio_bounce_buffer_bytes must be positive")
+        if (
+            self.kvikio_remote_io_backend == kvikio.RemoteIOBackend.MULTI_POLL
+            and self.kvikio_bounce_buffer_bytes < self.kvikio_task_size
+        ):
+            raise ValueError(
+                "kvikio_bounce_buffer_bytes must be at least kvikio_task_size "
+                "for the MULTI_POLL backend"
+            )
+        if not isinstance(self.kvikio_reactor_count, int):
+            raise TypeError("kvikio_reactor_count must be an int")
+        if self.kvikio_reactor_count <= 0:
+            raise ValueError("kvikio_reactor_count must be positive")
+        if not isinstance(self.kvikio_request_ceiling, int):
+            raise TypeError("kvikio_request_ceiling must be an int")
+        if self.kvikio_request_ceiling < 0:
+            raise ValueError("kvikio_request_ceiling must be non-negative")
 
     def __hash__(self) -> int:  # noqa: D105
         # dynamic_planning factory, a dataclass, isn't natively hashable. We'll dump it
         # to json and hash that.
-        d = dataclasses.asdict(self)
+        # Cluster contexts contain live process-local objects (including thread
+        # locks) that cannot be deep-copied. They do not describe executor
+        # behavior, so exclude them from the hash just as we do for transport.
+        d = dataclasses.asdict(self.drop_unserializable())
         d["dynamic_planning"] = json.dumps(d["dynamic_planning"])
         d["join_filter_pushdown"] = json.dumps(d["join_filter_pushdown"])
+        d["max_concurrent_io_tasks"] = json.dumps(
+            d["max_concurrent_io_tasks"], sort_keys=True
+        )
 
         # Hash the quent context UUIDs as ints
         quent_context = d["quent_context"]
         if quent_context is not None:
-            for key in ["engine", "query_group", "query"]:
-                quent_context[key]["id"] = int(quent_context[key]["id"])
-            d["quent_context"] = json.dumps(quent_context)
+            quent_context["engine_id"] = int(quent_context["engine_id"])
+            query_config = quent_context["query"]
+            query_config["query_group_id"] = int(query_config["query_group_id"])
+            d["quent_context"] = json.dumps(quent_context, sort_keys=True)
         return hash(tuple(sorted(d.items())))
 
     def drop_unserializable(self) -> StreamingExecutor:
@@ -1038,7 +1554,7 @@ ExecutorType = TypeVar("ExecutorType", StreamingExecutor, InMemoryExecutor)
 
 
 @dataclasses.dataclass(frozen=True, eq=True)
-class ConfigOptions(Generic[ExecutorType]):
+class ConfigOptions[ExecutorType: (StreamingExecutor, InMemoryExecutor)]:
     """
     Configuration for the polars GPUEngine.
 
@@ -1128,31 +1644,10 @@ class ConfigOptions(Generic[ExecutorType]):
         if user_parquet_options is None:
             user_parquet_options = {}
 
-        # Engine-dependent default: only prefetch for the streaming executor.
-        # Skipped if the user or the environment has already set a value.
-        prefetch_default = UNSPECIFIED if user_executor == "streaming" else False
-        prefetch_env_set = (
-            os.environ.get(f"{ParquetOptions._env_prefix}__PREFETCH_FILE_METADATA")
-            is not None
-        )
-
         if isinstance(user_parquet_options, dict):
             user_parquet_options = dict(user_parquet_options)
-            if (
-                "prefetch_file_metadata" not in user_parquet_options
-                and not prefetch_env_set
-            ):
-                user_parquet_options["prefetch_file_metadata"] = prefetch_default
             parquet_options = ParquetOptions(**user_parquet_options)
         else:
-            if (
-                isinstance(user_parquet_options.prefetch_file_metadata, Unspecified)
-                and not prefetch_env_set
-            ):
-                user_parquet_options = dataclasses.replace(
-                    user_parquet_options,
-                    prefetch_file_metadata=prefetch_default,
-                )
             parquet_options = user_parquet_options
         # This is set in polars, and so can't be overridden by the environment
         user_raise_on_fail = engine.config.get("raise_on_fail", False)
@@ -1189,28 +1684,22 @@ class ConfigOptions(Generic[ExecutorType]):
                 user_executor_options = user_executor_options.copy()
                 if "min_device_size" not in user_executor_options:
                     user_executor_options["min_device_size"] = get_total_device_memory()
-
-                # Handle dynamic_planning: check user config, then env var
-                user_dynamic_planning = user_executor_options.get(
-                    "dynamic_planning", None
-                )
-                if user_dynamic_planning is None:
-                    env_dynamic_planning = os.environ.get(
-                        "CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", "1"
+                if "max_concurrent_io_tasks" in user_executor_options:
+                    user_executor_options["max_concurrent_io_tasks"] = (
+                        MaxConcurrentIOTasks.from_config(
+                            user_executor_options["max_concurrent_io_tasks"]
+                        )
                     )
-                    if not _bool_converter(env_dynamic_planning):
-                        user_executor_options["dynamic_planning"] = None
 
                 # Handle join_filter_pushdown: check user config, then env var
-                user_join_filter_pushdown = user_executor_options.get(
-                    "join_filter_pushdown", None
-                )
-                if user_join_filter_pushdown is None:
+                if "join_filter_pushdown" not in user_executor_options:
                     env_join_filter_pushdown = os.environ.get(
                         "CUDF_POLARS__EXECUTOR__JOIN_FILTER_PUSHDOWN", "0"
                     )
-                    if not _bool_converter(env_join_filter_pushdown):
-                        user_executor_options["join_filter_pushdown"] = None
+                    if _bool_converter(env_join_filter_pushdown):
+                        user_executor_options["join_filter_pushdown"] = (
+                            JoinFilterPushdownOptions()
+                        )
 
                 executor = StreamingExecutor(**user_executor_options)
             case _:  # pragma: no cover; Unreachable

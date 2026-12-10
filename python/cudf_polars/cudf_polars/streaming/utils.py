@@ -29,6 +29,21 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.dispatch import LowerIRTransformer
     from cudf_polars.utils.config import ConfigOptions, StreamingExecutor
 
+PartitionRange = tuple[int, int]
+
+
+def partition_range(rank: int, nranks: int, npartitions: int) -> PartitionRange:
+    """Return the half-open contiguous partition range owned by *rank*."""
+    return (
+        (rank * npartitions + nranks - 1) // nranks,
+        ((rank + 1) * npartitions + nranks - 1) // nranks,
+    )
+
+
+def partition_owner(partition: int, nranks: int, npartitions: int) -> int:
+    """Return the rank owning *partition* under contiguous partition assignment."""
+    return partition * nranks // npartitions
+
 
 def _concat(*dfs: DataFrame, context: IRExecutionContext) -> DataFrame:
     # Concatenate a sequence of DataFrames vertically
@@ -51,11 +66,6 @@ def _fallback_inform(
                 f"{fallback_mode} is not a supported 'fallback_mode' "
                 "option. Please use 'warn', 'raise', or 'silent'."
             )
-
-
-def _dynamic_planning_on(config_options: ConfigOptions[StreamingExecutor]) -> bool:
-    """Check if dynamic planning is enabled."""
-    return config_options.executor.dynamic_planning is not None
 
 
 def _lower_ir_fallback(
@@ -130,7 +140,9 @@ def _contains_unsupported_fill_strategy(exprs: Sequence[Expr]) -> bool:
     return False
 
 
-_INPUT_ORDER_WINDOW_OPS = frozenset({"cum_sum", "diff", "shift", "shift_and_fill"})
+_INPUT_ORDER_WINDOW_OPS = frozenset(
+    {"cum_max", "cum_sum", "diff", "shift", "shift_and_fill"}
+)
 
 
 def _contains_input_order_window_without_order_by(exprs: Sequence[Expr]) -> bool:

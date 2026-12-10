@@ -14,8 +14,8 @@
 
 #include <cuco/bloom_filter_ref.cuh>
 #include <cuco/extent.cuh>
-#include <cuco/hash_functions.cuh>
 #include <cuco/utility/cuda_thread_scope.cuh>
+#include <cuda/std/functional>
 
 #include <cstddef>
 #include <cstdint>
@@ -24,8 +24,7 @@
 
 namespace {
 
-using policy_type =
-  cudf::arrow_bloom_filter_policy<std::uint64_t, cuco::identity_hash<std::uint64_t>>;
+using policy_type = cudf::arrow_bloom_filter_policy<std::uint64_t, cuda::std::identity>;
 
 __global__ void block_index_kernel(std::uint32_t upper_hash,
                                    std::size_t num_blocks,
@@ -42,8 +41,8 @@ TEST(BloomFilterPolicyTest, UsesBlocksBeyondFormerArrowLimit)
   auto const stream               = cudf::get_default_stream();
   cudf::detail::device_scalar<std::uint32_t> index{0, stream};
 
-  block_index_kernel<<<1, 1, 0, stream.value()>>>(upper_hash, num_blocks, index.data());
-  CUDF_CHECK_CUDA(stream.value());
+  block_index_kernel<<<1, 1, 0, stream.get()>>>(upper_hash, num_blocks, index.data());
+  CUDF_CHECK_CUDA(stream.get());
 
   EXPECT_EQ(index.value(stream), arrow_max_blocks);
 }

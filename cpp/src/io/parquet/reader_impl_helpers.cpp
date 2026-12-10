@@ -24,6 +24,7 @@
 #include <cudf/logger.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
@@ -31,14 +32,19 @@
 #include <cuda/numeric>
 #include <cuda/std/tuple>
 
+#include <algorithm>
+#include <array>
+#include <bitset>
 #include <cmath>
 #include <cstdint>
 #include <format>
 #include <functional>
 #include <future>
 #include <iterator>
+#include <limits>
 #include <numeric>
 #include <optional>
+#include <ranges>
 #include <regex>
 #include <span>
 #include <string_view>
@@ -74,10 +80,8 @@ size_type find_colchunk_iter_offset(RowGroup const& row_group,
       row_group.columns[cached_offset.value()].schema_idx == schema_idx) {
     return cached_offset.value();
   }
-  auto const& colchunk_iter =
-    std::find_if(row_group.columns.begin(), row_group.columns.end(), [schema_idx](auto const& col) {
-      return col.schema_idx == schema_idx;
-    });
+  auto const& colchunk_iter = std::ranges::find_if(
+    row_group.columns, [schema_idx](auto const& col) { return col.schema_idx == schema_idx; });
   CUDF_EXPECTS(colchunk_iter != row_group.columns.end(),
                std::format("Column chunk with schema index {} not found in row group", schema_idx),
                std::invalid_argument);
@@ -108,9 +112,11 @@ namespace {
   return found.value();
 }
 
-[[nodiscard]] data_type statistics_dtype(SchemaElement const& schema)
+[[nodiscard]] data_type statistics_dtype(SchemaElement const& schema,
+                                         std::optional<type_id> arrow_type)
 {
   auto const dtype = to_data_type(to_type_id(schema,
+                                             arrow_type,
                                              false,           // strings_to_categorical
                                              type_id::EMPTY,  // timestamp_type_id
                                              type_id::EMPTY),
@@ -129,7 +135,7 @@ namespace {
  * @brief Computes the total number of row groups in input span of row group indices
  */
 [[nodiscard]] size_type compute_total_row_groups(
-  host_span<std::vector<size_type> const> row_group_indices)
+  std::span<std::vector<size_type> const> row_group_indices)
 {
   auto const total_row_groups =
     std::accumulate(row_group_indices.begin(),
@@ -177,6 +183,66 @@ cuda::std::optional<LogicalType> converted_to_logical_type(SchemaElement const& 
   }
   return cuda::std::nullopt;
 }
+
+namespace {
+
+/**
+ * @brief Check if two logical types match in type, time unit, integer bit width and signedness.
+ *
+ * ENUM and STRING are treated as equal. `isAdjustedToUTC` is not compared as the reader returns
+ * the same timestamp type either way.
+ */
+[[nodiscard]] bool compare_logical_types(LogicalType const& lhs, LogicalType const& rhs)
+{
+  // A converted-only ENUM is backfilled as STRING and both are read as strings
+  auto const type = [](LogicalType const& t) {
+    return t.type == LogicalType::ENUM ? LogicalType::STRING : t.type;
+  };
+  auto const unit = [](auto const& t) {
+    return t.has_value() ? t->unit.type : TimeUnit::UNDEFINED;
+  };
+  return type(lhs) == type(rhs) and unit(lhs.time_type) == unit(rhs.time_type) and
+         unit(lhs.timestamp_type) == unit(rhs.timestamp_type) and
+         lhs.bit_width() == rhs.bit_width() and lhs.is_signed() == rhs.is_signed();
+}
+
+/**
+ * @brief Check if two schema elements have the same physical and annotated type.
+ *
+ * Both elements must either have a logical type or not. Compare logical types if they do, else
+ * fall back to (deprecated) converted types. Also compare arrow:schema types if
+ * `compare_arrow_types` is true.
+ */
+[[nodiscard]] bool compare_schema_types(SchemaElement const& lhs,
+                                        SchemaElement const& rhs,
+                                        bool compare_arrow_types)
+{
+  // Physical type, fixed length and decimal parameters must match
+  if (lhs.type != rhs.type or lhs.type_length != rhs.type_length or
+      lhs.decimal_scale != rhs.decimal_scale or lhs.decimal_precision != rhs.decimal_precision) {
+    return false;
+  }
+  // ARROW:schema types must match if both sources have one
+  if (compare_arrow_types and lhs.arrow_type != rhs.arrow_type) { return false; }
+  // If either element has a logical type, both must have one and they must match
+  if (lhs.logical_type.has_value() or rhs.logical_type.has_value()) {
+    return lhs.logical_type.has_value() and rhs.logical_type.has_value() and
+           compare_logical_types(*lhs.logical_type, *rhs.logical_type);
+  }
+  // Fall back to the deprecated converted types
+  return lhs.converted_type == rhs.converted_type;
+}
+
+/**
+ * @brief Check if a Parquet file has an arrow:schema in its key value metadata
+ */
+[[nodiscard]] bool has_arrow_schema(FileMetaData const& file_metadata)
+{
+  return std::ranges::any_of(file_metadata.key_value_metadata,
+                             [](auto const& kv) { return kv.key == ARROW_SCHEMA_KEY; });
+}
+
+}  // namespace
 
 /**
  * @brief Lookup schema children by name or field ID across multiple sources.
@@ -290,15 +356,61 @@ struct schema_child_lookup {
   std::unordered_map<std::uint64_t, schema_idx_cache> schema_idx_caches;
 };
 
+/**
+ * @brief Checks if a schema element is a FILE group whose children follow the FILE spec: each is a
+ * unique, OPTIONAL `uri`, `offset`, `size`, `content_type`, `checksum` or `inline` leaf of the
+ * expected physical and logical type
+ *
+ * @param group Schema element to check
+ * @param children Child schema elements of `group`
+ * @return Boolean indicating if `group` is a valid FILE group
+ */
+[[nodiscard]] bool is_valid_file_group(SchemaElement const& group,
+                                       std::ranges::input_range auto&& children)
+{
+  if (not group.logical_type.has_value() or group.logical_type->type != LogicalType::FILE) {
+    return false;
+  }
+
+  struct file_field {
+    std::string_view name;
+    Type type;
+    LogicalType::Type logical_type;
+  };
+  static constexpr std::array file_fields{
+    file_field{"uri", Type::BYTE_ARRAY, LogicalType::STRING},
+    file_field{"offset", Type::INT64, LogicalType::UNDEFINED},
+    file_field{"size", Type::INT64, LogicalType::UNDEFINED},
+    file_field{"content_type", Type::BYTE_ARRAY, LogicalType::STRING},
+    file_field{"checksum", Type::BYTE_ARRAY, LogicalType::STRING},
+    file_field{"inline", Type::BYTE_ARRAY, LogicalType::UNDEFINED}};
+
+  std::bitset<file_fields.size()> seen;
+  return std::ranges::all_of(children, [&](SchemaElement const& child) {
+    auto const field =
+      std::ranges::find(file_fields, std::string_view{child.name}, &file_field::name);
+    if (field == file_fields.end()) { return false; }
+    auto const field_idx = std::distance(file_fields.begin(), field);
+    if (seen.test(field_idx)) { return false; }
+    seen.set(field_idx);
+    auto const child_logical_type = child.logical_type.value_or(LogicalType{});
+    // INT64 fields may also carry an equivalent signed 64-bit INTEGER (or legacy INT_64) annotation
+    auto const is_signed_int64 = child.type == Type::INT64 and child_logical_type.is_signed() and
+                                 child_logical_type.bit_width() == 64;
+    return child.repetition_type == FieldRepetitionType::OPTIONAL and child.type == field->type and
+           (child_logical_type.type == field->logical_type or is_signed_int64);
+  });
+}
+
 }  // namespace
 
 type_id to_type_id(SchemaElement const& schema,
+                   std::optional<type_id> arrow_type,
                    bool strings_to_categorical,
                    type_id timestamp_type_id,
                    type_id decimal_type_id)
 {
   auto const physical_type = schema.type;
-  auto const arrow_type    = schema.arrow_type;
   auto logical_type        = schema.logical_type;
 
   // sanity check, but not worth failing over
@@ -355,26 +467,30 @@ type_id to_type_id(SchemaElement const& schema,
 
       case LogicalType::DECIMAL: {
         int32_t const decimal_precision = logical_type->precision();
+        // Use the requested decimal type (`decimal_type_id`) if any, otherwise use the native type.
+        auto const decimal_type = [&](type_id native_type) {
+          return decimal_type_id != type_id::EMPTY ? decimal_type_id : native_type;
+        };
         if (physical_type == Type::INT32) {
-          return type_id::DECIMAL32;
+          return decimal_type(type_id::DECIMAL32);
         } else if (physical_type == Type::INT64) {
-          return type_id::DECIMAL64;
+          return decimal_type(type_id::DECIMAL64);
         } else if (physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
           if (std::cmp_less_equal(schema.type_length, sizeof(int32_t))) {
-            return type_id::DECIMAL32;
+            return decimal_type(type_id::DECIMAL32);
           } else if (std::cmp_less_equal(schema.type_length, sizeof(int64_t))) {
-            return type_id::DECIMAL64;
+            return decimal_type(type_id::DECIMAL64);
           } else if (std::cmp_less_equal(schema.type_length, sizeof(__int128_t))) {
-            return type_id::DECIMAL128;
+            return decimal_type(type_id::DECIMAL128);
           }
         } else if (physical_type == Type::BYTE_ARRAY) {
           CUDF_EXPECTS(decimal_precision <= MAX_DECIMAL128_PRECISION, "Invalid decimal precision");
           if (decimal_precision <= MAX_DECIMAL32_PRECISION) {
-            return type_id::DECIMAL32;
+            return decimal_type(type_id::DECIMAL32);
           } else if (decimal_precision <= MAX_DECIMAL64_PRECISION) {
-            return type_id::DECIMAL64;
+            return decimal_type(type_id::DECIMAL64);
           } else {
-            return type_id::DECIMAL128;
+            return decimal_type(type_id::DECIMAL128);
           }
         } else {
           CUDF_FAIL("Invalid representation of decimal type");
@@ -480,6 +596,14 @@ void metadata::sanitize_schema()
           schema[child_idx].parent_idx = struct_node_idx;
         }
 
+        // Move a non-nested annotation of the repeated group (e.g. FILE) to its struct element
+        if (schema_elem.logical_type.has_value() and
+            schema_elem.logical_type->type != LogicalType::LIST and
+            schema_elem.logical_type->type != LogicalType::MAP) {
+          struct_elem.logical_type         = schema_elem.logical_type;
+          struct_elem.logical_type_payload = schema_elem.logical_type_payload;
+        }
+
         schema_elem.converted_type  = ConvertedType::LIST;
         schema_elem.logical_type    = LogicalType::LIST;
         schema_elem.repetition_type = FieldRepetitionType::OPTIONAL;
@@ -510,15 +634,46 @@ void metadata::sanitize_schema()
   process(0);
 }
 
-metadata::metadata(FileMetaData&& other) : FileMetaData(std::move(other)) {}
+namespace {
+
+/**
+ * @brief Check if the schema tree of a Parquet footer has been initialized
+ */
+[[nodiscard]] bool is_schema_initialized(std::vector<SchemaElement> const& schema)
+{
+  return std::ranges::none_of(schema, [](auto const& schema_elem) {
+    return std::cmp_not_equal(schema_elem.num_children, schema_elem.children_idx.size());
+  });
+}
+
+}  // namespace
+
+metadata::metadata(FileMetaData&& other) : FileMetaData(std::move(other))
+{
+  // Check if the footer does not its schema tree initialized
+  if (not is_schema_initialized(schema)) {
+    // Clear any existing children indices
+    std::ranges::for_each(schema, [](auto& schema_elem) { schema_elem.children_idx.clear(); });
+    // Build from scratch and sanitize
+    init_schema(this);
+    sanitize_schema();
+  }
+
+  // Since page index is set up for all or no row groups, just check if any column chunk has it set.
+  // Update this check if this behavior changes in the future.
+  is_page_index_setup_ = std::ranges::any_of(row_groups, [](auto const& row_group) {
+    return std::any_of(row_group.columns.cbegin(), row_group.columns.cend(), [](auto const& col) {
+      return col.column_index.has_value() or col.offset_index.has_value();
+    });
+  });
+
+  apply_arrow_schema();
+}
 
 metadata::metadata(datasource* source, bool read_page_indexes)
 {
   auto const buffer = cudf::io::parquet::fetch_footer_to_host(*source);
-  CompactProtocolReader cp(buffer->data(), buffer->size());
-  cp.read(this);
-  auto const is_schema_initialized = cp.InitSchema(this);
-  CUDF_EXPECTS(is_schema_initialized, "Cannot initialize schema");
+  decode_footer_and_init_schema({buffer->data(), buffer->size()}, this);
 
   // Reading the page indexes is somewhat expensive, so skip if there are no byte array columns.
   // Currently the indexes are only used for the string size calculations.
@@ -526,30 +681,75 @@ metadata::metadata(datasource* source, bool read_page_indexes)
   // where we're trying to determine if we have the indexes or not.
   // Note: This will have to be modified if there are other uses in the future (e.g. calculating
   // chunk/pass boundaries).
-  auto const has_strings = std::any_of(
-    schema.begin(), schema.end(), [](auto const& elem) { return elem.type == Type::BYTE_ARRAY; });
+  auto const has_strings =
+    std::ranges::any_of(schema, [](auto const& elem) { return elem.type == Type::BYTE_ARRAY; });
 
-  if (read_page_indexes and has_strings and not row_groups.empty() and
-      not row_groups.front().columns.empty()) {
-    // column index and offset index are encoded back to back.
-    // the first column of the first row group will have the first column index, the last
-    // column of the last row group will have the final offset index.
-    int64_t const min_offset = row_groups.front().columns.front().column_index_offset;
-    auto const& last_col     = row_groups.back().columns.back();
-    int64_t const max_offset = last_col.offset_index_offset + last_col.offset_index_length;
+  // Column indexes are only used alongside offset indexes, skip if there are no offset indexes
+  auto const has_offset_index = [this] {
+    return std::ranges::any_of(
+      row_groups | std::views::transform(&RowGroup::columns) | std::views::join,
+      [](auto const& col) { return col.offset_index_offset > 0 and col.offset_index_length > 0; });
+  };
 
-    if (max_offset > min_offset) {
-      size_t const length     = max_offset - min_offset;
-      auto const page_idx_buf = source->host_read(min_offset, length);
-      setup_page_index({page_idx_buf->data(), length}, min_offset);
+  // Gather page index byte range info
+  auto const page_index_range = [&]() -> text::byte_range_info {
+    // Don't read page index if not required or if we don't have strings or only have column indexes
+    if (not read_page_indexes or not has_strings or not has_offset_index()) { return {}; }
+    try {
+      auto const range = page_index_byte_range();
+      if (std::cmp_less_equal(range.offset() + range.size(), source->size())) { return range; }
+    } catch (std::overflow_error const&) {
+      // Page indexes are optional so skip them if their byte range is invalid
     }
+    return {};
+  }();
+
+  // Setup page indexes if available
+  if (not page_index_range.is_empty()) {
+    auto const page_idx_buf = source->host_read(page_index_range.offset(), page_index_range.size());
+    setup_page_index({page_idx_buf->data(), page_idx_buf->size()}, page_index_range.offset());
   }
 
   sanitize_schema();
+  apply_arrow_schema();
 }
 
-void metadata::setup_page_index(cudf::host_span<uint8_t const> page_index_bytes, int64_t min_offset)
+text::byte_range_info metadata::page_index_byte_range() const
 {
+  if (is_page_index_setup_) { return {}; }
+
+  if (row_groups.empty() or row_groups.front().columns.empty()) { return {}; }
+
+  // Scan all column chunks to compute the page index extent
+  int64_t min_offset = std::numeric_limits<int64_t>::max();
+  int64_t max_offset = 0;
+
+  // Helper to update the current page index extent
+  auto const update_extent = [&](int64_t offset, int32_t length) {
+    if (offset <= 0 or length <= 0) { return; }
+    auto const sum = cuda::add_overflow<int64_t>(offset, length);
+    CUDF_EXPECTS(not sum.overflow,
+                 "Encountered an invalid Parquet page index byte range",
+                 std::overflow_error);
+    min_offset = std::min(min_offset, offset);
+    max_offset = std::max(max_offset, sum.value);
+  };
+
+  for (auto const& row_group : row_groups) {
+    for (auto const& column : row_group.columns) {
+      update_extent(column.column_index_offset, column.column_index_length);
+      update_extent(column.offset_index_offset, column.offset_index_length);
+    }
+  }
+
+  if (max_offset <= min_offset) { return {}; }
+  return {min_offset, max_offset - min_offset};
+}
+
+void metadata::setup_page_index(std::span<uint8_t const> page_index_bytes, int64_t min_offset)
+{
+  if (is_page_index_setup_) { return; }
+
   CUDF_FUNC_RANGE();
 
   // Flatten all columns into a single vector for easier task distribution
@@ -594,6 +794,7 @@ void metadata::setup_page_index(cudf::host_span<uint8_t const> page_index_bytes,
     auto const remainder              = total_column_chunks % num_tasks;
 
     std::vector<std::future<void>> tasks;
+    cudf::detail::futures_wait_guard tasks_guard{tasks};
     tasks.reserve(num_tasks);
 
     std::size_t start_idx = 0;
@@ -625,6 +826,8 @@ void metadata::setup_page_index(cudf::host_span<uint8_t const> page_index_bytes,
       read_column_indexes(cp, col_ref.get());
     }
   }
+
+  is_page_index_setup_ = true;
 }
 
 metadata::~metadata()
@@ -642,46 +845,26 @@ metadata::~metadata()
   }
 }
 
-std::vector<metadata> aggregate_reader_metadata::metadatas_from_sources(
-  host_span<std::unique_ptr<datasource> const> sources, bool read_page_indexes)
+std::vector<std::shared_ptr<metadata>> aggregate_reader_metadata::metadatas_from_sources(
+  std::span<std::unique_ptr<datasource> const> sources, bool read_page_indexes)
 {
-  // Avoid using the thread pool for a single source
-  if (sources.size() == 1) {
-    std::vector<metadata> result;
-    result.emplace_back(sources[0].get(), read_page_indexes);
-    return result;
-  }
-
-  std::vector<std::future<metadata>> metadata_ctor_tasks;
-  metadata_ctor_tasks.reserve(sources.size());
-  for (auto const& source : sources) {
-    metadata_ctor_tasks.emplace_back(cudf::detail::host_worker_pool().submit_task(
-      [source = source.get(), read_page_indexes] { return metadata{source, read_page_indexes}; }));
-  }
-  std::vector<metadata> metadatas;
-  metadatas.reserve(sources.size());
-  std::transform(metadata_ctor_tasks.begin(),
-                 metadata_ctor_tasks.end(),
-                 std::back_inserter(metadatas),
-                 [](std::future<metadata>& task) { return std::move(task).get(); });
-  return metadatas;
+  return parallel_construct_metadatas(sources, [read_page_indexes](auto const& source) {
+    return std::make_shared<metadata>(source.get(), read_page_indexes);
+  });
 }
 
 std::vector<std::unordered_map<std::string, std::string>>
 aggregate_reader_metadata::collect_keyval_metadata() const
 {
   std::vector<std::unordered_map<std::string, std::string>> kv_maps;
-  std::transform(per_file_metadata.cbegin(),
-                 per_file_metadata.cend(),
-                 std::back_inserter(kv_maps),
-                 [](auto const& pfm) {
-                   std::unordered_map<std::string, std::string> kv_map;
-                   std::transform(pfm.key_value_metadata.cbegin(),
-                                  pfm.key_value_metadata.cend(),
-                                  std::inserter(kv_map, kv_map.end()),
-                                  [](auto const& kv) { return std::pair{kv.key, kv.value}; });
-                   return kv_map;
-                 });
+  std::ranges::transform(per_file_metadata, std::back_inserter(kv_maps), [](auto const& pfm) {
+    std::unordered_map<std::string, std::string> kv_map;
+    std::transform(pfm->key_value_metadata.cbegin(),
+                   pfm->key_value_metadata.cend(),
+                   std::inserter(kv_map, kv_map.end()),
+                   [](auto const& kv) { return std::pair{kv.key, kv.value.value_or("")}; });
+    return kv_map;
+  });
 
   return kv_maps;
 }
@@ -702,12 +885,12 @@ int64_t aggregate_reader_metadata::calc_num_rows() const
   return std::accumulate(
     per_file_metadata.cbegin(), per_file_metadata.cend(), int64_t{0}, [](auto sum, auto& pfm) {
       auto const rowgroup_rows = std::accumulate(
-        pfm.row_groups.cbegin(), pfm.row_groups.cend(), int64_t{0}, [](auto rg_sum, auto& rg) {
+        pfm->row_groups.cbegin(), pfm->row_groups.cend(), int64_t{0}, [](auto rg_sum, auto& rg) {
           return rg_sum + rg.num_rows;
         });
-      CUDF_EXPECTS(pfm.num_rows == 0 || pfm.num_rows == rowgroup_rows,
+      CUDF_EXPECTS(pfm->num_rows == 0 || pfm->num_rows == rowgroup_rows,
                    "Header and row groups disagree about number of rows in file!");
-      return sum + (pfm.num_rows == 0 && rowgroup_rows > 0 ? rowgroup_rows : pfm.num_rows);
+      return sum + (pfm->num_rows == 0 && rowgroup_rows > 0 ? rowgroup_rows : pfm->num_rows);
     });
 }
 
@@ -715,7 +898,7 @@ size_type aggregate_reader_metadata::calc_num_row_groups() const
 {
   auto const total_row_groups = std::accumulate(
     per_file_metadata.cbegin(), per_file_metadata.cend(), size_t{0}, [](size_t sum, auto& pfm) {
-      return sum + pfm.row_groups.size();
+      return sum + pfm->row_groups.size();
     });
 
   // Check if we have less than 2B total row groups.
@@ -728,10 +911,9 @@ size_type aggregate_reader_metadata::calc_num_row_groups() const
 std::vector<size_type> aggregate_reader_metadata::get_num_row_groups_per_file() const
 {
   std::vector<size_type> per_file_num_row_groups(per_file_metadata.size());
-  std::transform(per_file_metadata.begin(),
-                 per_file_metadata.end(),
-                 per_file_num_row_groups.begin(),
-                 [](auto const& pfm) { return pfm.row_groups.size(); });
+  std::ranges::transform(per_file_metadata, per_file_num_row_groups.begin(), [](auto const& pfm) {
+    return pfm->row_groups.size();
+  });
   return per_file_num_row_groups;
 }
 
@@ -740,7 +922,7 @@ std::vector<size_t> aggregate_reader_metadata::compute_source_row_group_offsets(
 {
   CUDF_EXPECTS(src_idx >= 0 && std::cmp_less(src_idx, per_file_metadata.size()),
                "invalid source index");
-  auto const& row_groups = per_file_metadata[src_idx].row_groups;
+  auto const& row_groups = per_file_metadata[src_idx]->row_groups;
   std::vector<size_t> source_row_offsets(row_groups.size());
   std::transform_exclusive_scan(row_groups.cbegin(),
                                 row_groups.cend(),
@@ -755,7 +937,7 @@ std::vector<size_t> aggregate_reader_metadata::compute_source_row_group_offsets(
 void aggregate_reader_metadata::column_info_for_row_group(row_group_info& rg_info,
                                                           size_t chunk_start_row) const
 {
-  auto const& fmd = per_file_metadata[rg_info.source_index];
+  auto const& fmd = *per_file_metadata[rg_info.source_index];
   auto const& rg  = fmd.row_groups[rg_info.index];
 
   std::vector<column_chunk_info> chunks(rg.columns.size());
@@ -891,7 +1073,7 @@ bool aggregate_reader_metadata::has_offset_index(
   std::span<input_column_info const> input_columns) const
 {
   for (auto const& rg_info : row_groups) {
-    auto const& row_group = per_file_metadata[rg_info.source_index].row_groups[rg_info.index];
+    auto const& row_group = per_file_metadata[rg_info.source_index]->row_groups[rg_info.index];
     for (auto const& input_column : input_columns) {
       auto const schema_idx      = map_schema_index(input_column.schema_idx, rg_info.source_index);
       auto const colchunk_offset = find_colchunk_iter_offset(row_group, schema_idx);
@@ -901,67 +1083,118 @@ bool aggregate_reader_metadata::has_offset_index(
   return true;
 }
 
+void aggregate_reader_metadata::propagate_optional_field(int schema_idx, SchemaElement const& src)
+{
+  if (per_file_metadata.front()->schema[schema_idx].repetition_type ==
+        FieldRepetitionType::REQUIRED and
+      src.repetition_type != FieldRepetitionType::REQUIRED) {
+    nullable_across_sources.insert(schema_idx);
+  }
+}
+
 void aggregate_reader_metadata::initialize_internals(bool use_arrow_schema,
                                                      bool has_cols_from_mismatched_srcs)
 {
   if (per_file_metadata.size() > 1) {
-    auto& first_meta = per_file_metadata.front();
-    auto const first_nonempty_source_iter =
-      std::find_if(per_file_metadata.begin(), per_file_metadata.end(), [&](auto const& pfm) {
-        return pfm.row_groups.size() > 0;
-      });
+    auto const& first_meta                = *per_file_metadata.front();
+    auto const first_nonempty_source_iter = std::ranges::find_if(
+      per_file_metadata, [&](auto const& pfm) { return pfm->row_groups.size() > 0; });
     auto const num_cols = first_nonempty_source_iter != per_file_metadata.end()
-                            ? first_nonempty_source_iter->row_groups.front().columns.size()
+                            ? (*first_nonempty_source_iter)->row_groups.front().columns.size()
                             : 0;
-    auto& schema        = first_meta.schema;
+    auto const& schema  = first_meta.schema;
 
     // Validate that all sources have the same schema unless we are reading select columns
     // from mismatched sources, in which case, we will only check the projected columns later.
     if (not has_cols_from_mismatched_srcs) {
+      // `SchemaElement::operator==` ignores logical types, so compare FILE groups and binary
+      // leaves of logical groups (FILE, VARIANT) separately
+      auto const is_file_group = [](std::vector<SchemaElement> const& tree, size_t idx) {
+        return is_valid_file_group(
+          tree[idx],
+          tree[idx].children_idx |
+            std::views::transform([&](int child) -> SchemaElement const& { return tree[child]; }));
+      };
+      auto const same_logical_groups = [&](std::shared_ptr<metadata> const& pfm) {
+        auto const pfm_idx = static_cast<int>(&pfm - per_file_metadata.data());
+        return std::ranges::all_of(std::views::iota(size_t{0}, schema.size()), [&](size_t idx) {
+          return is_file_group(schema, idx) == is_file_group(pfm->schema, idx) and
+                 is_binary_leaf(idx) == is_binary_leaf(idx, pfm_idx);
+        });
+      };
+
       // Verify that the input files have matching numbers of columns and schema.
       for (auto const& pfm : per_file_metadata) {
-        if (pfm.row_groups.size() > 0) {
-          CUDF_EXPECTS(pfm.row_groups.empty() or num_cols == pfm.row_groups.front().columns.size(),
-                       "All non-empty sources must have the same number of columns");
+        if (pfm->row_groups.size() > 0) {
+          CUDF_EXPECTS(
+            pfm->row_groups.empty() or num_cols == pfm->row_groups.front().columns.size(),
+            "All non-empty sources must have the same number of columns");
         }
-        CUDF_EXPECTS(schema == pfm.schema, "All sources must have the same schema");
-      }
-    }
 
-    // Mark the column schema in the first (default) source as nullable if it is nullable in any of
-    // the input sources. This avoids recomputing this within build_column() and
-    // populate_metadata().
-    std::for_each(
-      cuda::counting_iterator{static_cast<size_t>(1)},
-      cuda::counting_iterator{schema.size()},
-      [&](auto const schema_idx) {
-        if (schema[schema_idx].repetition_type == FieldRepetitionType::REQUIRED and
-            std::any_of(
-              per_file_metadata.begin() + 1, per_file_metadata.end(), [&](auto const& pfm) {
-                return pfm.schema[schema_idx].repetition_type != FieldRepetitionType::REQUIRED;
-              })) {
-          schema[schema_idx].repetition_type = FieldRepetitionType::OPTIONAL;
-        }
-      });
+        // Compare schemas element-wise, skipping the root element's name. Sources without an
+        // arrow:schema follow the zeroth source's arrow types.
+        auto const compare_arrow_types =
+          use_arrow_schema and has_arrow_schema(first_meta) and has_arrow_schema(*pfm);
+        auto const schemas_match =
+          schema.front().num_children == pfm->schema.front().num_children and
+          std::ranges::equal(schema | std::views::drop(1),
+                             pfm->schema | std::views::drop(1),
+                             [compare_arrow_types](auto const& lhs, auto const& rhs) {
+                               return lhs.name == rhs.name and
+                                      lhs.num_children == rhs.num_children and
+                                      lhs.field_id == rhs.field_id and
+                                      compare_schema_types(lhs, rhs, compare_arrow_types);
+                             });
+        CUDF_EXPECTS(schemas_match and same_logical_groups(pfm),
+                     "All sources must have the same schema");
+      }
+
+      // Record fields that are nullable in any source other than the first one
+      std::for_each(
+        cuda::counting_iterator{static_cast<size_t>(1)},
+        cuda::counting_iterator{schema.size()},
+        [&](auto const schema_idx) {
+          std::for_each(
+            per_file_metadata.begin() + 1, per_file_metadata.end(), [&](auto const& pfm) {
+              propagate_optional_field(static_cast<int>(schema_idx), pfm->schema[schema_idx]);
+            });
+        });
+    }
   }
 
-  // Collect and apply arrow:schema from Parquet's key value metadata section
-  if (use_arrow_schema) { apply_arrow_schema(); }
+  // Use arrow:schema types, filled into each source's schema at parse time, if requested
+  this->use_arrow_schema = use_arrow_schema;
 
   // Erase ARROW_SCHEMA_KEY from the output pfm if exists
-  std::for_each(
-    keyval_maps.begin(), keyval_maps.end(), [](auto& pfm) { pfm.erase(ARROW_SCHEMA_KEY); });
+  std::ranges::for_each(keyval_maps, [](auto& pfm) { pfm.erase(ARROW_SCHEMA_KEY); });
 }
 
 aggregate_reader_metadata::aggregate_reader_metadata(std::vector<FileMetaData>&& parquet_metadatas,
                                                      bool use_arrow_schema,
                                                      bool has_cols_from_mismatched_srcs)
+  : aggregate_reader_metadata(
+      [&] {
+        std::vector<std::shared_ptr<metadata>> metadatas;
+        metadatas.reserve(parquet_metadatas.size());
+        std::ranges::transform(parquet_metadatas, std::back_inserter(metadatas), [](auto& meta) {
+          return std::make_shared<metadata>(std::move(meta));
+        });
+        return metadatas;
+      }(),
+      use_arrow_schema,
+      has_cols_from_mismatched_srcs)
 {
-  per_file_metadata.reserve(parquet_metadatas.size());
-  std::transform(std::make_move_iterator(parquet_metadatas.begin()),
-                 std::make_move_iterator(parquet_metadatas.end()),
-                 std::back_inserter(per_file_metadata),
-                 [](FileMetaData&& meta) { return metadata{std::move(meta)}; });
+}
+
+aggregate_reader_metadata::aggregate_reader_metadata(
+  std::vector<std::shared_ptr<metadata>>&& parquet_metadatas,
+  bool use_arrow_schema,
+  bool has_cols_from_mismatched_srcs)
+  : per_file_metadata(std::move(parquet_metadatas))
+{
+  CUDF_EXPECTS(not per_file_metadata.empty(),
+               "Cannot construct aggregate Parquet reader metadata without source metadata",
+               std::invalid_argument);
 
   keyval_maps     = collect_keyval_metadata();
   schema_idx_maps = init_schema_idx_maps(has_cols_from_mismatched_srcs);
@@ -972,7 +1205,7 @@ aggregate_reader_metadata::aggregate_reader_metadata(std::vector<FileMetaData>&&
 }
 
 aggregate_reader_metadata::aggregate_reader_metadata(
-  host_span<std::unique_ptr<datasource> const> sources,
+  std::span<std::unique_ptr<datasource> const> sources,
   bool use_arrow_schema,
   bool has_cols_from_mismatched_srcs,
   bool read_page_indexes)
@@ -982,16 +1215,100 @@ aggregate_reader_metadata::aggregate_reader_metadata(
     num_rows(calc_num_rows()),
     num_row_groups(calc_num_row_groups())
 {
+  CUDF_EXPECTS(not per_file_metadata.empty(),
+               "Encountered an empty vector of parquet sources",
+               std::invalid_argument);
+
   initialize_internals(use_arrow_schema, has_cols_from_mismatched_srcs);
 }
 
-arrow_schema_data_types aggregate_reader_metadata::collect_arrow_schema() const
+namespace {
+
+/**
+ * @brief Decodes an arrow:IPC message and returns an optional string_view of its metadata header
+ */
+std::optional<std::string_view> decode_ipc_message(std::string_view const serialized_message)
+{
+  // message buffer
+  auto message_buf = serialized_message.data();
+  // current message (buffer) size
+  auto message_size = static_cast<int32_t>(serialized_message.size());
+
+  // Lambda function to read and return 4 bytes as int32_t from the ipc message buffer and update
+  // buffer pointer and size
+  auto read_int32_from_ipc_message = [&]() {
+    int32_t bytes = 0;
+    std::memcpy(&bytes, message_buf, sizeof(int32_t));
+    // Offset the message buf and reduce remaining size
+    message_buf += sizeof(int32_t);
+    message_size -= sizeof(int32_t);
+    return bytes;
+  };
+
+  // Check for empty message
+  if (message_size == 0) {
+    CUDF_LOG_WARN("Parquet reader encountered zero length arrow:schema.",
+                  "arrow:schema not processed.");
+    return std::nullopt;
+  }
+
+  // Check for improper message size.
+  if (message_size < MESSAGE_DECODER_NEXT_REQUIRED_SIZE_INITIAL) {
+    CUDF_LOG_WARN("Parquet reader encountered unexpected arrow:schema message length.",
+                  "arrow:schema not processed.");
+    return std::nullopt;
+  }
+
+  // Get the first 4 bytes (continuation) of the ipc message
+  // and check if it matches the expected token
+  if (read_int32_from_ipc_message() != IPC_CONTINUATION_TOKEN) {
+    CUDF_LOG_WARN("Parquet reader encountered unexpected IPC continuation token.",
+                  "arrow:schema not processed.");
+    return std::nullopt;
+  }
+
+  // Check for improper message size after the continuation bytes.
+  if (message_size < MESSAGE_DECODER_NEXT_REQUIRED_SIZE_METADATA_LENGTH) {
+    CUDF_LOG_WARN("Parquet reader encountered unexpected arrow:schema message length.",
+                  "arrow:schema not processed.");
+    return std::nullopt;
+  }
+
+  // Get the next 4 bytes (metadata_len) of the ipc message
+  // and check if invalid metadata length read
+  auto const metadata_len = read_int32_from_ipc_message();
+
+  // Check if the read metadata (header) length is > zero
+  if (metadata_len <= 0) {
+    CUDF_LOG_WARN("Parquet reader encountered unexpected metadata length.",
+                  "arrow:schema not processed.");
+    return std::nullopt;
+  }
+
+  // The message has no body, but trailing bytes are allowed: Arrow Go appends an end-of-stream
+  // marker after the schema
+  if (message_size < metadata_len) {
+    CUDF_LOG_WARN("Parquet reader encountered unexpected arrow:schema message length.",
+                  "arrow:schema not processed.");
+    return std::nullopt;
+  }
+
+  // All good, return the metadata (without any trailing bytes) as string_view
+  return std::string_view{message_buf,
+                          static_cast<std::basic_string_view<char>::size_type>(metadata_len)};
+}
+
+/**
+ * @brief Decodes and constructs the arrow schema from the base64 encoded ARROW_SCHEMA_KEY IPC
+ * message
+ */
+arrow_schema_data_types decode_arrow_schema(std::string_view serialized_schema)
 {
   // Check the key_value metadata for arrow schema, decode and walk it
   // Function to convert from flatbuf::duration type to cudf::type_id
   auto const duration_from_flatbuffer = [](flatbuf::Duration const* duration) {
-    // TODO: we only need this for arrow::DurationType for now. Else, we can take in a
-    // void ptr and typecast it to the corresponding type based on the type_id.
+    // Durations are the only type read from the arrow schema, so only `flatbuf::Duration` is
+    // handled
     auto fb_unit = duration->unit();
     switch (fb_unit) {
       case flatbuf::TimeUnit::TimeUnit_SECOND:
@@ -1052,22 +1369,19 @@ arrow_schema_data_types aggregate_reader_metadata::collect_arrow_schema() const
           schema_elem.type = duration_from_flatbuffer(type_data);
           arrow_type_col_seen |= (schema_elem.type.id() != type_id::EMPTY);
         } else {
-          CUDF_LOG_ERROR("Parquet reader encountered an invalid type_data pointer.",
-                         "arrow:schema not processed.");
+          CUDF_LOG_WARN("Parquet reader encountered an invalid type_data pointer.",
+                        "arrow:schema not processed.");
           return false;
         }
       }
       return true;
     };
 
-  auto const it = keyval_maps[0].find(ARROW_SCHEMA_KEY);
-  if (it == keyval_maps[0].end()) { return {}; }
-
   // Decode the base64 encoded ipc message string
   // Note: Store the output from base64_decode in the lvalue here and then pass
   // it to decode_ipc_message. Directly passing rvalue from base64_decode to
   // decode_ipc_message can lead to unintended nullptr dereferences.
-  auto const decoded_message = cudf::io::detail::base64_decode(it->second);
+  auto const decoded_message = cudf::io::detail::base64_decode(serialized_schema);
 
   // Decode the ipc message to get an optional string_view of the ipc:Message flatbuffer
   auto const metadata_buf = decode_ipc_message(decoded_message);
@@ -1078,26 +1392,31 @@ arrow_schema_data_types aggregate_reader_metadata::collect_arrow_schema() const
     return {};
   }
 
-  // Check if the decoded Message flatbuffer is valid
-  if (flatbuf::GetMessage(metadata_buf.value().data()) == nullptr) {
-    CUDF_LOG_ERROR("Parquet reader encountered an invalid ipc:Message flatbuffer pointer.",
-                   "arrow:schema not processed.");
+  // Verify the decoded Message flatbuffer before any accessor reads it
+  auto verifier_options            = ::flatbuffers::Verifier::Options{};
+  verifier_options.check_alignment = false;
+  verifier_options.max_depth       = 1024;
+  auto verifier                    = ::flatbuffers::Verifier{
+    reinterpret_cast<uint8_t const*>(metadata_buf->data()), metadata_buf->size(), verifier_options};
+  if (not flatbuf::VerifyMessageBuffer(verifier)) {
+    CUDF_LOG_WARN("Parquet reader encountered an invalid ipc:Message flatbuffer.",
+                  "arrow:schema not processed.");
     return {};
   }
 
   // Check if the Message flatbuffer has a valid arrow:schema in its header
-  if (flatbuf::GetMessage(metadata_buf.value().data())->header_as_Schema() == nullptr) {
-    CUDF_LOG_ERROR("Parquet reader encountered an invalid arrow:schema flatbuffer pointer.",
-                   "arrow:schema not processed.");
+  auto const arrow_schema = flatbuf::GetMessage(metadata_buf->data())->header_as_Schema();
+  if (arrow_schema == nullptr) {
+    CUDF_LOG_WARN("Parquet reader encountered an invalid arrow:schema flatbuffer pointer.",
+                  "arrow:schema not processed.");
     return {};
   }
 
   // Get the vector of fields from arrow:schema flatbuffer object
-  auto const fields =
-    flatbuf::GetMessage(metadata_buf.value().data())->header_as_Schema()->fields();
+  auto const fields = arrow_schema->fields();
   if (fields == nullptr) {
-    CUDF_LOG_ERROR("Parquet reader encountered an invalid fields pointer.",
-                   "arrow:schema not processed.");
+    CUDF_LOG_WARN("Parquet reader encountered an invalid fields pointer.",
+                  "arrow:schema not processed.");
     return {};
   }
 
@@ -1122,10 +1441,25 @@ arrow_schema_data_types aggregate_reader_metadata::collect_arrow_schema() const
   return schema;
 }
 
-void aggregate_reader_metadata::apply_arrow_schema()
+}  // namespace
+
+void metadata::apply_arrow_schema()
 {
+  // Reset any previously filled arrow types so this is idempotent
+  std::ranges::for_each(schema, [](auto& schema_elem) { schema_elem.arrow_type.reset(); });
+
+  if (schema.empty()) { return; }
+
+  CUDF_EXPECTS(is_schema_initialized(schema),
+               "Cannot apply arrow:schema to an uninitialized Parquet schema");
+
   // Collect the arrow schema from the key value section of Parquet metadata
-  auto arrow_schema_root = collect_arrow_schema();
+  auto const arrow_schema_kv =
+    std::ranges::find(key_value_metadata, ARROW_SCHEMA_KEY, &KeyValue::key);
+  if (arrow_schema_kv == key_value_metadata.end() or not arrow_schema_kv->value.has_value()) {
+    return;
+  }
+  auto const arrow_schema_root = decode_arrow_schema(arrow_schema_kv->value.value());
 
   // Check if empty arrow schema collected
   if (arrow_schema_root.type.id() == type_id::EMPTY and arrow_schema_root.children.size() == 0) {
@@ -1135,7 +1469,7 @@ void aggregate_reader_metadata::apply_arrow_schema()
   // Function to verify equal num_children at each level in Parquet and arrow schemas.
   std::function<bool(arrow_schema_data_types const&, int const)> validate_schemas =
     [&](arrow_schema_data_types const& arrow_schema, int const schema_idx) {
-      auto& pq_schema_elem = per_file_metadata[0].schema[schema_idx];
+      auto const& pq_schema_elem = schema[schema_idx];
 
       // ensure equal number of children first to avoid any segfaults in children
       if (std::cmp_equal(pq_schema_elem.num_children, arrow_schema.children.size())) {
@@ -1156,7 +1490,7 @@ void aggregate_reader_metadata::apply_arrow_schema()
   // Function to co-walk arrow and parquet schemas
   std::function<void(arrow_schema_data_types const&, int const)> co_walk_schemas =
     [&](arrow_schema_data_types const& arrow_schema, int const schema_idx) {
-      auto& pq_schema_elem = per_file_metadata[0].schema[schema_idx];
+      auto const& pq_schema_elem = schema[schema_idx];
       std::for_each(cuda::make_zip_iterator(cuda::std::make_tuple(
                       arrow_schema.children.begin(), pq_schema_elem.children_idx.begin())),
                     cuda::make_zip_iterator(cuda::std::make_tuple(
@@ -1167,17 +1501,17 @@ void aggregate_reader_metadata::apply_arrow_schema()
 
       // true for DurationType columns only for now.
       if (arrow_schema.type.id() != type_id::EMPTY) {
-        pq_schema_elem.arrow_type = arrow_schema.type.id();
+        schema[schema_idx].arrow_type = arrow_schema.type.id();
       }
     };
 
   // Get Parquet schema root
-  auto pq_schema_root = get_schema(0);
+  auto const& pq_schema_root = schema[0];
 
   // verify equal number of children for both schemas at root level
   if (std::cmp_not_equal(pq_schema_root.num_children, arrow_schema_root.children.size())) {
-    CUDF_LOG_ERROR("Parquet reader encountered a mismatch between Parquet and arrow schema.",
-                   "arrow:schema not processed.");
+    CUDF_LOG_WARN("Parquet reader encountered a mismatch between Parquet and arrow schema.",
+                  "arrow:schema not processed.");
     return;
   }
 
@@ -1189,8 +1523,8 @@ void aggregate_reader_metadata::apply_arrow_schema()
   if (not std::all_of(schemas, schemas + pq_schema_root.num_children, [&](auto const& elem) {
         return validate_schemas(cuda::std::get<0>(elem), cuda::std::get<1>(elem));
       })) {
-    CUDF_LOG_ERROR("Parquet reader encountered a mismatch between Parquet and arrow schema.",
-                   "arrow:schema not processed.");
+    CUDF_LOG_WARN("Parquet reader encountered a mismatch between Parquet and arrow schema.",
+                  "arrow:schema not processed.");
     return;
   }
 
@@ -1200,85 +1534,12 @@ void aggregate_reader_metadata::apply_arrow_schema()
   });
 }
 
-std::optional<std::string_view> aggregate_reader_metadata::decode_ipc_message(
-  std::string_view const serialized_message) const
-{
-  // message buffer
-  auto message_buf = serialized_message.data();
-  // current message (buffer) size
-  auto message_size = static_cast<int32_t>(serialized_message.size());
-
-  // Lambda function to read and return 4 bytes as int32_t from the ipc message buffer and update
-  // buffer pointer and size
-  auto read_int32_from_ipc_message = [&]() {
-    int32_t bytes = 0;
-    std::memcpy(&bytes, message_buf, sizeof(int32_t));
-    // Offset the message buf and reduce remaining size
-    message_buf += sizeof(int32_t);
-    message_size -= sizeof(int32_t);
-    return bytes;
-  };
-
-  // Check for empty message
-  if (message_size == 0) {
-    CUDF_LOG_ERROR("Parquet reader encountered zero length arrow:schema.",
-                   "arrow:schema not processed.");
-    return std::nullopt;
-  }
-
-  // Check for improper message size.
-  if (message_size < MESSAGE_DECODER_NEXT_REQUIRED_SIZE_INITIAL) {
-    CUDF_LOG_ERROR("Parquet reader encountered unexpected arrow:schema message length.",
-                   "arrow:schema not processed.");
-    return std::nullopt;
-  }
-
-  // Get the first 4 bytes (continuation) of the ipc message
-  // and check if it matches the expected token
-  if (read_int32_from_ipc_message() != IPC_CONTINUATION_TOKEN) {
-    CUDF_LOG_ERROR("Parquet reader encountered unexpected IPC continuation token.",
-                   "arrow:schema not processed.");
-    return std::nullopt;
-  }
-
-  // Check for improper message size after the continuation bytes.
-  if (message_size < MESSAGE_DECODER_NEXT_REQUIRED_SIZE_METADATA_LENGTH) {
-    CUDF_LOG_ERROR("Parquet reader encountered unexpected arrow:schema message length.",
-                   "arrow:schema not processed.");
-    return std::nullopt;
-  }
-
-  // Get the next 4 bytes (metadata_len) of the ipc message
-  // and check if invalid metadata length read
-  auto const metadata_len = read_int32_from_ipc_message();
-
-  // Check if the read metadata (header) length is > zero
-  if (metadata_len <= 0) {
-    CUDF_LOG_ERROR("Parquet reader encountered unexpected metadata length.",
-                   "arrow:schema not processed.");
-    return std::nullopt;
-  }
-
-  // Check if the remaining message size is smaller than the expected metadata length
-  // TODO: Since the arrow:schema message doesn't have a body,
-  // the following check may be made tighter from < to ==
-  if (message_size < metadata_len) {
-    CUDF_LOG_ERROR("Parquet reader encountered unexpected arrow:schema message length.",
-                   "arrow:schema not processed.");
-    return std::nullopt;
-  }
-
-  // All good, return the current message_buf as string_view
-  return std::string_view{message_buf,
-                          static_cast<std::basic_string_view<char>::size_type>(message_size)};
-}
-
 RowGroup const& aggregate_reader_metadata::get_row_group(size_type row_group_index,
                                                          size_type src_idx) const
 {
   CUDF_EXPECTS(src_idx >= 0 && std::cmp_less(src_idx, per_file_metadata.size()),
                "invalid source index");
-  return per_file_metadata[src_idx].row_groups[row_group_index];
+  return per_file_metadata[src_idx]->row_groups[row_group_index];
 }
 
 row_group_size_info aggregate_reader_metadata::get_row_group_size_info(
@@ -1331,7 +1592,7 @@ ColumnChunkMetaData const& aggregate_reader_metadata::get_column_metadata(size_t
   // Map schema index to the provided source file index
   schema_idx = map_schema_index(schema_idx, src_idx);
 
-  auto const& row_group      = per_file_metadata[src_idx].row_groups[row_group_index];
+  auto const& row_group      = per_file_metadata[src_idx]->row_groups[row_group_index];
   auto const colchunk_offset = find_colchunk_iter_offset(row_group, schema_idx);
   return row_group.columns[colchunk_offset].meta_data;
 }
@@ -1341,18 +1602,17 @@ aggregate_reader_metadata::get_rowgroup_metadata() const
 {
   std::vector<std::unordered_map<std::string, int64_t>> rg_metadata;
 
-  std::for_each(
-    per_file_metadata.cbegin(), per_file_metadata.cend(), [&rg_metadata](auto const& pfm) {
-      std::transform(pfm.row_groups.cbegin(),
-                     pfm.row_groups.cend(),
-                     std::back_inserter(rg_metadata),
-                     [](auto const& rg) {
-                       std::unordered_map<std::string, int64_t> rg_meta_map;
-                       rg_meta_map["num_rows"]        = rg.num_rows;
-                       rg_meta_map["total_byte_size"] = rg.total_byte_size;
-                       return rg_meta_map;
-                     });
-    });
+  std::ranges::for_each(per_file_metadata, [&rg_metadata](auto const& pfm) {
+    std::transform(pfm->row_groups.cbegin(),
+                   pfm->row_groups.cend(),
+                   std::back_inserter(rg_metadata),
+                   [](auto const& rg) {
+                     std::unordered_map<std::string, int64_t> rg_meta_map;
+                     rg_meta_map["num_rows"]        = rg.num_rows;
+                     rg_meta_map["total_byte_size"] = rg.total_byte_size;
+                     return rg_meta_map;
+                   });
+  });
   return rg_metadata;
 }
 
@@ -1383,7 +1643,7 @@ aggregate_reader_metadata::get_column_chunk_metadata() const
       std::for_each(cuda::counting_iterator<size_t>{0},
                     cuda::counting_iterator{per_file_metadata.size()},
                     [&](auto const& src_idx) {
-                      auto const& file_metadata = per_file_metadata[src_idx];
+                      auto const& file_metadata = *per_file_metadata[src_idx];
                       // For each row group in this source
                       std::transform(cuda::counting_iterator<size_t>{0},
                                      cuda::counting_iterator{file_metadata.row_groups.size()},
@@ -1415,7 +1675,7 @@ aggregate_reader_metadata::get_column_chunk_metadata() const
 std::unique_ptr<table> aggregate_reader_metadata::read_column_chunk_bounds(
   std::span<std::string const> column_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr) const
+  cudf::memory_resources mr) const
 {
   CUDF_EXPECTS(column_names.empty() or not per_file_metadata.empty(),
                "Cannot decode parquet column-chunk bounds without source metadata",
@@ -1425,10 +1685,9 @@ std::unique_ptr<table> aggregate_reader_metadata::read_column_chunk_bounds(
   auto const num_row_groups_per_file = get_num_row_groups_per_file();
   auto num_row_groups_per_source     = std::vector<std::size_t>{};
   num_row_groups_per_source.reserve(num_row_groups_per_file.size());
-  std::transform(num_row_groups_per_file.begin(),
-                 num_row_groups_per_file.end(),
-                 std::back_inserter(num_row_groups_per_source),
-                 [](auto count) { return static_cast<std::size_t>(count); });
+  std::ranges::transform(num_row_groups_per_file,
+                         std::back_inserter(num_row_groups_per_source),
+                         [](auto count) { return static_cast<std::size_t>(count); });
 
   auto input_row_group_indices = std::vector<std::vector<size_type>>(per_file_metadata.size());
   for (auto src_idx = size_type{0}; std::cmp_less(src_idx, per_file_metadata.size()); ++src_idx) {
@@ -1444,19 +1703,27 @@ std::unique_ptr<table> aggregate_reader_metadata::read_column_chunk_bounds(
   columns.push_back(std::move(file_indices));
   columns.push_back(std::move(row_group_indices));
 
-  row_group_stats_caster const stats_col{.total_row_groups     = total_row_groups,
-                                         .per_file_metadata    = per_file_metadata,
-                                         .row_group_indices    = input_row_group_indices,
-                                         .has_is_null_operator = false};
+  row_group_stats_caster const stats_col{.total_row_groups        = total_row_groups,
+                                         .per_file_metadata       = per_file_metadata,
+                                         .row_group_indices       = input_row_group_indices,
+                                         .with_null_and_nan_stats = false};
 
   for (auto const& column_name : column_names) {
-    auto per_source_schema_indices = std::vector<int>(per_file_metadata.size());
+    auto schema_indices_per_source = std::vector<int>(per_file_metadata.size());
     auto dtype                     = data_type{type_id::EMPTY};
+    auto col_arrow_type            = std::optional<type_id>{};
 
     for (auto src_idx = size_type{0}; std::cmp_less(src_idx, per_file_metadata.size()); ++src_idx) {
       auto const& schema_tree = get_schema_tree(src_idx);
       auto const schema_idx   = find_leaf_schema_index(schema_tree, column_name);
-      auto const source_dtype = statistics_dtype(schema_tree[schema_idx]);
+      // Use a source's own arrow type only if both it and the zeroth source have an arrow:schema,
+      // the same as when reading the sources, else follow the zeroth source's arrow type
+      auto const source_arrow_type = has_arrow_schema(*per_file_metadata.front()) and
+                                         has_arrow_schema(*per_file_metadata[src_idx])
+                                       ? arrow_type(schema_idx, src_idx)
+                                       : col_arrow_type;
+      if (src_idx == 0) { col_arrow_type = source_arrow_type; }
+      auto const source_dtype = statistics_dtype(schema_tree[schema_idx], source_arrow_type);
 
       if (src_idx == 0) {
         dtype = source_dtype;
@@ -1467,16 +1734,34 @@ std::unique_ptr<table> aggregate_reader_metadata::read_column_chunk_bounds(
             column_name,
           std::invalid_argument);
       }
-      per_source_schema_indices[src_idx] = schema_idx;
+      schema_indices_per_source[src_idx] = schema_idx;
     }
 
-    auto [min_col, max_col, _] = cudf::type_dispatcher<dispatch_storage_type>(
-      dtype, stats_col, per_source_schema_indices, dtype, stream, mr);
-    columns.push_back(std::move(min_col));
-    columns.push_back(std::move(max_col));
+    std::ranges::move(cudf::type_dispatcher<dispatch_storage_type>(
+                        dtype, stats_col, schema_indices_per_source, dtype, stream, mr),
+                      std::back_inserter(columns));
   }
 
   return std::make_unique<table>(std::move(columns));
+}
+
+bool aggregate_reader_metadata::is_binary_leaf(int schema_idx, int pfm_idx) const
+{
+  auto const& schema_elem = get_schema(schema_idx, pfm_idx);
+  if (schema_elem.type != Type::BYTE_ARRAY or schema_elem.num_children != 0) { return false; }
+  auto const& parent = get_schema(schema_elem.parent_idx, pfm_idx);
+  if (not parent.logical_type.has_value()) { return false; }
+  switch (parent.logical_type->type) {
+    case LogicalType::VARIANT: return schema_elem.name == "metadata" or schema_elem.name == "value";
+    case LogicalType::FILE:
+      return schema_elem.name == "inline" and
+             is_valid_file_group(
+               parent,
+               parent.children_idx | std::views::transform([&](int idx) -> SchemaElement const& {
+                 return get_schema(idx, pfm_idx);
+               }));
+    default: return false;
+  }
 }
 
 bool aggregate_reader_metadata::is_schema_index_mapped(int schema_idx, int src_idx) const
@@ -1519,10 +1804,18 @@ int aggregate_reader_metadata::map_schema_index(int schema_idx, int src_idx) con
   return schema_idx_map.at(schema_idx);
 }
 
+std::vector<int> aggregate_reader_metadata::map_schema_index_to_sources(int schema_idx) const
+{
+  auto schema_indices_per_source = std::vector<int>(per_file_metadata.size());
+  std::ranges::transform(std::views::iota(0, static_cast<int>(per_file_metadata.size())),
+                         schema_indices_per_source.begin(),
+                         [&](auto const src_idx) { return map_schema_index(schema_idx, src_idx); });
+  return schema_indices_per_source;
+}
+
 std::string aggregate_reader_metadata::get_pandas_index() const
 {
-  // Assumes that all input files have the same metadata
-  // TODO: verify this assumption
+  // Only the first file's pandas metadata is used
   auto it = keyval_maps[0].find("pandas");
   if (it != keyval_maps[0].end()) {
     // Captures a list of quoted strings found inside square brackets after `"index_columns":`
@@ -1556,7 +1849,7 @@ std::vector<std::string> aggregate_reader_metadata::get_pandas_index_names() con
     std::smatch sm;
     while (std::regex_search(str, sm, index_name_expr)) {
       if (sm.size() == 2) {  // 2 = whole match, first item
-        if (std::find(names.begin(), names.end(), sm[1].str()) == names.end()) {
+        if (std::ranges::find(names, sm[1].str()) == names.end()) {
           std::regex const esc_quote{R"(\\")"};
           names.emplace_back(std::regex_replace(sm[1].str(), esc_quote, R"(")"));
         }
@@ -1572,7 +1865,7 @@ std::tuple<int64_t,
            std::vector<std::vector<size_t>>,
            std::vector<std::vector<size_t>>>
 aggregate_reader_metadata::apply_row_bounds_filter(
-  host_span<std::vector<size_type> const> input_row_group_indices,
+  std::span<std::vector<size_type> const> input_row_group_indices,
   int64_t rows_to_skip,
   int64_t rows_to_read) const
 {
@@ -1594,7 +1887,7 @@ aggregate_reader_metadata::apply_row_bounds_filter(
     cuda::counting_iterator<size_t>{0},
     cuda::counting_iterator{num_sources},
     [&](auto const& src_idx) {
-      auto const& file_metadata = per_file_metadata[src_idx];
+      auto const& file_metadata = *per_file_metadata[src_idx];
       auto const num_row_groups = input_row_group_indices[src_idx].size();
 
       // Fill row group rows counts and row offsets with zeros
@@ -1644,7 +1937,7 @@ aggregate_reader_metadata::apply_row_bounds_filter(
 }
 
 std::vector<std::vector<size_type>> aggregate_reader_metadata::apply_byte_bounds_filter(
-  host_span<std::vector<size_type> const> input_row_group_indices,
+  std::span<std::vector<size_type> const> input_row_group_indices,
   size_t bytes_to_skip,
   std::optional<size_t> const& bytes_to_read) const
 {
@@ -1660,7 +1953,7 @@ std::vector<std::vector<size_type>> aggregate_reader_metadata::apply_byte_bounds
                 [&](auto const& rg_idx) {
                   // Get the file offset of this row group
                   auto const row_group_file_offset = [&]() {
-                    auto const& rg = per_file_metadata.front().row_groups[rg_idx];
+                    auto const& rg = per_file_metadata.front()->row_groups[rg_idx];
                     if (rg.file_offset.has_value()) {
                       return rg.file_offset.value();
                     } else if (rg.columns.front().file_offset != 0) {
@@ -1698,14 +1991,14 @@ std::tuple<int64_t,
            size_type,
            surviving_row_group_metrics>
 aggregate_reader_metadata::select_row_groups(
-  host_span<std::unique_ptr<datasource> const> sources,
-  host_span<std::vector<size_type> const> row_group_indices,
+  std::span<std::unique_ptr<datasource> const> sources,
+  std::span<std::vector<size_type> const> row_group_indices,
   int64_t skip_rows_opt,
   std::optional<int64_t> const& num_rows_opt,
   size_t skip_bytes_opt,
   std::optional<size_t> const& byte_count_opt,
-  host_span<data_type const> output_dtypes,
-  host_span<int const> output_column_schemas,
+  std::span<data_type const> output_dtypes,
+  std::span<int const> output_column_schemas,
   std::optional<std::reference_wrapper<ast::expression const>> filter,
   cuda::stream_ref stream) const
 {
@@ -1747,22 +2040,20 @@ aggregate_reader_metadata::select_row_groups(
   std::vector<std::vector<size_type>> all_row_group_indices;
 
   // Span to track the current row group indices
-  host_span<std::vector<size_type> const> current_row_group_indices;
+  std::span<std::vector<size_type> const> current_row_group_indices;
 
   // If input row group indices are not specified, populate the vector of all row group indices
   if (row_group_indices.empty()) {
     all_row_group_indices.reserve(per_file_metadata.size());
-    std::transform(per_file_metadata.cbegin(),
-                   per_file_metadata.cend(),
-                   std::back_inserter(all_row_group_indices),
-                   [](auto const& file_meta) {
-                     std::vector<size_type> rg_idx(file_meta.row_groups.size());
-                     std::iota(rg_idx.begin(), rg_idx.end(), 0);
-                     return rg_idx;
-                   });
+    std::ranges::transform(
+      per_file_metadata, std::back_inserter(all_row_group_indices), [](auto const& file_meta) {
+        std::vector<size_type> rg_idx(file_meta->row_groups.size());
+        std::iota(rg_idx.begin(), rg_idx.end(), 0);
+        return rg_idx;
+      });
 
     // Set the current span of row group indices to the vector of all row group indices
-    current_row_group_indices = host_span<std::vector<size_type> const>(all_row_group_indices);
+    current_row_group_indices = std::span<std::vector<size_type> const>(all_row_group_indices);
   }
   // Otherwise, set the current span of row group indices to the specified input row group indices
   else {
@@ -1791,7 +2082,7 @@ aggregate_reader_metadata::select_row_groups(
       apply_row_bounds_filter(current_row_group_indices, rows_to_skip, rows_to_read);
 
     // Update the current span of row group indices
-    current_row_group_indices = host_span<std::vector<size_type> const>(trimmed_row_group_indices);
+    current_row_group_indices = std::span<std::vector<size_type> const>(trimmed_row_group_indices);
   }
 
   // Flag to check if the row groups will be filtered using byte bounds
@@ -1810,7 +2101,7 @@ aggregate_reader_metadata::select_row_groups(
       apply_byte_bounds_filter(current_row_group_indices, skip_bytes_opt, byte_count_opt);
 
     // Update the current span of row group indices
-    current_row_group_indices = host_span<std::vector<size_type> const>(trimmed_row_group_indices);
+    current_row_group_indices = std::span<std::vector<size_type> const>(trimmed_row_group_indices);
   }
 
   // Compute number of input row groups after row or byte bounds trimming
@@ -1839,17 +2130,16 @@ aggregate_reader_metadata::select_row_groups(
     if (filtered_row_group_indices.has_value()) {
       // Update the current span of row group indices
       current_row_group_indices =
-        host_span<std::vector<size_type> const>(filtered_row_group_indices.value());
+        std::span<std::vector<size_type> const>(filtered_row_group_indices.value());
 
       // Only need to update the rows to skip relative to the first surviving row group
       // if row bounds were previously applied
       if (is_row_bounded_row_groups) {
         // Find the source index of the first non-empty row group
-        auto const first_non_empty_source_idx =
-          std::distance(current_row_group_indices.begin(),
-                        std::find_if(current_row_group_indices.begin(),
-                                     current_row_group_indices.end(),
-                                     [](auto const& indices) { return not indices.empty(); }));
+        auto const first_non_empty_source_idx = std::distance(
+          current_row_group_indices.begin(),
+          std::ranges::find_if(current_row_group_indices,
+                               [](auto const& indices) { return not indices.empty(); }));
 
         // Update the rows to skip relative to the first surviving row group
         if (std::cmp_less(first_non_empty_source_idx, current_row_group_indices.size())) {
@@ -1884,7 +2174,7 @@ aggregate_reader_metadata::select_row_groups(
     cuda::counting_iterator<size_t>{0},
     cuda::counting_iterator{current_row_group_indices.size()},
     [&](auto const& src_idx) {
-      auto const& file_metadata = per_file_metadata[src_idx];
+      auto const& file_metadata = *per_file_metadata[src_idx];
 
       // File-local row group row offsets
       auto const source_row_offsets =
@@ -1967,6 +2257,8 @@ aggregate_reader_metadata::select_columns(
   auto const case_sensitive_names   = selection_options.case_sensitive_names;
   auto const selection_mode         = selection_options.selection_mode;
 
+  auto constexpr root_idx = 0;
+
   // Setup schema lookup helper
   auto schema_lookup =
     schema_child_lookup{[&](int const schema_idx, int const src_idx) -> SchemaElement const& {
@@ -2002,20 +2294,34 @@ aggregate_reader_metadata::select_columns(
 
       auto const& parent_schema = get_schema(schema_elem.parent_idx);
       auto const one_level_list = schema_elem.is_one_level_list(parent_schema);
+      // Binary leaves of logical groups (FILE, VARIANT) are never converted to categories
+      auto const binary_leaf         = is_binary_leaf(schema_idx);
+      auto const leaf_to_categorical = strings_to_categorical and not binary_leaf;
 
       // if we're at the root, this is a new output column
-      auto const col_type =
-        one_level_list
-          ? type_id::LIST
-          : to_type_id(schema_elem, strings_to_categorical, timestamp_type_id, decimal_type_id);
-      auto const dtype = to_data_type(col_type, schema_elem);
+      auto const col_type = one_level_list ? type_id::LIST
+                                           : to_type_id(schema_elem,
+                                                        arrow_type(schema_idx),
+                                                        leaf_to_categorical,
+                                                        timestamp_type_id,
+                                                        decimal_type_id);
+      auto const dtype    = to_data_type(col_type, schema_elem);
 
       cudf::io::detail::inline_column_buffer output_col(
-        dtype, schema_elem.repetition_type == FieldRepetitionType::OPTIONAL);
+        dtype,
+        schema_elem.repetition_type == FieldRepetitionType::OPTIONAL or
+          is_nullable_across_sources(schema_idx));
       if (has_list_parent) { output_col.user_data |= PARQUET_COLUMN_BUFFER_FLAG_HAS_LIST_PARENT; }
       // store the index of this element if inserted in out_col_array
       nesting.push_back(static_cast<int>(out_col_array.size()));
       output_col.name = schema_elem.name;
+      output_col.is_file =
+        col_type == type_id::STRUCT and
+        is_valid_file_group(
+          schema_elem,
+          schema_elem.children_idx | std::views::transform([&](int idx) -> SchemaElement const& {
+            return get_schema(idx);
+          }));
 
       // build each child
       bool path_is_valid = false;
@@ -2047,35 +2353,37 @@ aggregate_reader_metadata::select_columns(
         // set up child output column for one-level encoding list
         if (one_level_list) {
           // determine the element data type
-          auto const element_type =
-            to_type_id(schema_elem, strings_to_categorical, timestamp_type_id, decimal_type_id);
+          auto const element_type  = to_type_id(schema_elem,
+                                               arrow_type(schema_idx),
+                                               leaf_to_categorical,
+                                               timestamp_type_id,
+                                               decimal_type_id);
           auto const element_dtype = to_data_type(element_type, schema_elem);
 
           cudf::io::detail::inline_column_buffer element_col(
-            element_dtype, schema_elem.repetition_type == FieldRepetitionType::OPTIONAL);
+            element_dtype,
+            schema_elem.repetition_type == FieldRepetitionType::OPTIONAL or
+              is_nullable_across_sources(schema_idx));
           if (has_list_parent || col_type == type_id::LIST) {
             element_col.user_data |= PARQUET_COLUMN_BUFFER_FLAG_HAS_LIST_PARENT;
           }
           // store the index of this element
           nesting.push_back(static_cast<int>(output_col.children.size()));
-          // TODO: not sure if we should assign a name or leave it blank
+          // One-level lists have no element node in the schema; use the conventional name
           element_col.name = "element";
 
           output_col.children.push_back(std::move(element_col));
         }
 
-        std::copy(nesting.cbegin(), nesting.cend(), std::back_inserter(input_col.nesting));
+        std::ranges::copy(nesting, std::back_inserter(input_col.nesting));
 
         // pop off the extra nesting element.
         if (one_level_list) { nesting.pop_back(); }
 
-        // Flag the `metadata` / `value` BYTE_ARRAY children of a VARIANT group so that
-        // `make_column` materializes them as `list<uint8>` instead of strings.
-        if (schema_elem.type == Type::BYTE_ARRAY && parent_schema.logical_type.has_value() &&
-            parent_schema.logical_type->type == LogicalType::VARIANT &&
-            (schema_elem.name == "metadata" || schema_elem.name == "value")) {
-          output_col.string_as_binary = true;
-        }
+        // Flag binary leaves of logical groups (the `inline` child of a valid FILE group and the
+        // `metadata` / `value` children of a VARIANT group) so that `make_column` materializes
+        // them as `list<uint8>` instead of strings.
+        if (binary_leaf) { output_col.string_as_binary = true; }
 
         path_is_valid = true;  // If we're able to reach leaf then path is valid
       }
@@ -2087,19 +2395,18 @@ aggregate_reader_metadata::select_columns(
     };
 
   // Compares two schema elements to be equal except their number of children
-  auto const equal_to_except_num_children = [selection_mode](SchemaElement const& lhs,
-                                                             SchemaElement const& rhs) {
-    // Match by field ID if enabled, otherwise match by name
-    auto const match_schema_by_field_id = selection_mode == column_selection_mode::BY_FIELD_ID;
-    auto const names_match =
-      (match_schema_by_field_id and lhs.field_id.has_value() and rhs.field_id.has_value())
-        ? lhs.field_id == rhs.field_id
-        : lhs.name == rhs.name;
-    return lhs.type == rhs.type and lhs.converted_type == rhs.converted_type and
-           lhs.type_length == rhs.type_length and names_match and
-           lhs.decimal_scale == rhs.decimal_scale and
-           lhs.decimal_precision == rhs.decimal_precision and lhs.field_id == rhs.field_id;
-  };
+  auto const equal_to_except_num_children =
+    [selection_mode, case_sensitive_names](
+      SchemaElement const& lhs, SchemaElement const& rhs, bool compare_arrow_types) {
+      // Match by field ID only when it is the selection method, otherwise match by name. Field IDs
+      // are optional in Parquet and may not be present in all sources.
+      auto const match_schema_by_field_id = selection_mode == column_selection_mode::BY_FIELD_ID;
+      auto const identities_match =
+        (match_schema_by_field_id and lhs.field_id.has_value() and rhs.field_id.has_value())
+          ? lhs.field_id == rhs.field_id
+          : are_column_paths_equal(lhs.name, rhs.name, case_sensitive_names);
+      return identities_match and compare_schema_types(lhs, rhs, compare_arrow_types);
+    };
 
   // Maps a projected column's schema_idx in the zeroth per_file_metadata (source) to the
   // corresponding schema_idx in src_idx'th per_file_metadata (destination). The projected
@@ -2115,17 +2422,49 @@ aggregate_reader_metadata::select_columns(
       // Check the schema elements to be equal except their number of children as we only care about
       // the specific column paths in the schema trees. Raise an invalid_argument error if the
       // schema elements don't match.
+      // Sources without an arrow:schema follow the zeroth source's arrow types
+      auto const compare_arrow_types = use_arrow_schema and
+                                       has_arrow_schema(*per_file_metadata.front()) and
+                                       has_arrow_schema(*per_file_metadata[src_idx]);
       CUDF_EXPECTS(
-        equal_to_except_num_children(src_schema_elem, dst_schema_elem),
+        equal_to_except_num_children(src_schema_elem, dst_schema_elem, compare_arrow_types),
         std::format(
           "Encountered mismatching data type or schema across the Parquet sources for column '{}'",
           src_schema_elem.name),
+        std::invalid_argument);
+
+      // A valid FILE group must be a valid FILE group in all sources so that its children are read
+      // in the same representation
+      auto const is_file_group = [&](SchemaElement const& schema_elem, int const pfm_idx) {
+        return is_valid_file_group(
+          schema_elem,
+          schema_elem.children_idx | std::views::transform([&](int idx) -> SchemaElement const& {
+            return get_schema(idx, pfm_idx);
+          }));
+      };
+      CUDF_EXPECTS(
+        is_file_group(src_schema_elem, 0) == is_file_group(dst_schema_elem, src_idx),
+        std::format("Encountered mismatching FILE logical type across the Parquet sources for "
+                    "column '{}'",
+                    src_schema_elem.name),
+        std::invalid_argument);
+
+      // Binary leaves of logical groups (FILE, VARIANT) are read as binary, so they must be
+      // binary leaves in all sources
+      CUDF_EXPECTS(
+        is_binary_leaf(src_schema_idx) == is_binary_leaf(dst_schema_idx, src_idx),
+        std::format("Encountered mismatching binary leaf of a logical group across the Parquet "
+                    "sources for column '{}'",
+                    src_schema_elem.name),
         std::invalid_argument);
 
       // Get the schema_idx_map for this data source (pfm)
       auto& schema_idx_map = schema_idx_maps[src_idx - 1];
       // Map the schema index from 0th tree (src) to the one in the current (dst) tree.
       schema_idx_map[src_schema_idx] = dst_schema_idx;
+
+      // Mark the field as nullable if it is nullable in the current tree.
+      propagate_optional_field(src_schema_idx, dst_schema_elem);
 
       // If src_schema_elem is a stub, it does not exist in the column_name_info and column_buffer
       // hierarchy. So continue on with mapping.
@@ -2191,6 +2530,29 @@ aggregate_reader_metadata::select_columns(
       }
     };
 
+  // Maps a top-level column's schema_idx across the rest of the data sources if we are reading from
+  // mismatched Parquet sources. `col_name_info` is null when all of the column's children are
+  // selected.
+  auto map_column_across_sources = [&](column_name_info const* col_name_info,
+                                       std::string const& col_name,
+                                       int const src_schema_idx) {
+    if (per_file_metadata.size() == 1 or schema_idx_maps.empty()) { return; }
+
+    std::for_each(
+      cuda::counting_iterator{static_cast<size_t>(1)},
+      cuda::counting_iterator{per_file_metadata.size()},
+      [&](auto const src_idx) {
+        // Ensure that each top level column exists in the destination schema tree.
+        auto const dst_schema_idx =
+          schema_lookup.find_target_schema_child(root_idx, root_idx, col_name, src_idx);
+        CUDF_EXPECTS(
+          dst_schema_idx != -1,
+          std::format("Encountered missing top-level column '{}' across Parquet sources", col_name),
+          std::invalid_argument);
+        map_column(col_name_info, src_schema_idx, dst_schema_idx, src_idx);
+      });
+  };
+
   std::vector<int> output_column_schemas;
 
   //
@@ -2215,6 +2577,7 @@ aggregate_reader_metadata::select_columns(
   auto const& root = get_schema(0);
   if (not use_names.has_value()) {
     for (auto const& schema_idx : root.children_idx) {
+      map_column_across_sources(nullptr, get_schema(schema_idx).name, schema_idx);
       build_column(nullptr, schema_idx, output_columns, false);
       output_column_schemas.push_back(schema_idx);
     }
@@ -2248,11 +2611,9 @@ aggregate_reader_metadata::select_columns(
       *use_names, filter_columns_names.has_value() ? *filter_columns_names : empty_names};
     for (auto const& used_column_names : column_names) {
       for (auto const& selected_path : used_column_names.get()) {
-        auto found_path =
-          std::find_if(all_paths.begin(), all_paths.end(), [&](path_info& valid_path) {
-            return are_column_paths_equal(
-              valid_path.full_path, selected_path, case_sensitive_names);
-          });
+        auto found_path = std::ranges::find_if(all_paths, [&](path_info& valid_path) {
+          return are_column_paths_equal(valid_path.full_path, selected_path, case_sensitive_names);
+        });
         // Ensure that selected path matches a path in all_paths
         CUDF_EXPECTS(
           found_path != all_paths.end() or ignore_missing_columns,
@@ -2267,27 +2628,25 @@ aggregate_reader_metadata::select_columns(
 
     // Now construct paths as vector of strings for further consumption
     std::vector<std::vector<std::string>> use_names3;
-    std::transform(valid_selected_paths.cbegin(),
-                   valid_selected_paths.cend(),
-                   std::back_inserter(use_names3),
-                   [&](path_info const& valid_path) {
-                     auto schema_idx = valid_path.schema_idx;
-                     std::vector<std::string> result_path;
-                     do {
-                       SchemaElement const& elem = get_schema(schema_idx);
-                       result_path.push_back(elem.name);
-                       schema_idx = elem.parent_idx;
-                     } while (schema_idx > 0);
-                     return std::vector<std::string>(result_path.rbegin(), result_path.rend());
-                   });
+    std::ranges::transform(
+      valid_selected_paths, std::back_inserter(use_names3), [&](path_info const& valid_path) {
+        auto schema_idx = valid_path.schema_idx;
+        std::vector<std::string> result_path;
+        do {
+          SchemaElement const& elem = get_schema(schema_idx);
+          result_path.push_back(elem.name);
+          schema_idx = elem.parent_idx;
+        } while (schema_idx > 0);
+        return std::vector<std::string>(result_path.rbegin(), result_path.rend());
+      });
 
     std::vector<column_name_info> selected_columns;
     if (include_index) {
       std::vector<std::string> const index_names = get_pandas_index_names();
-      std::transform(index_names.cbegin(),
-                     index_names.cend(),
-                     std::back_inserter(selected_columns),
-                     [](std::string const& name) { return column_name_info{.name = name}; });
+      std::ranges::transform(
+        index_names, std::back_inserter(selected_columns), [](std::string const& name) {
+          return column_name_info{.name = name};
+        });
     }
     // Merge the vector use_names into a set of hierarchical column_name_info objects
     /* This is because if we have columns like this:
@@ -2317,9 +2676,8 @@ aggregate_reader_metadata::select_columns(
       auto array_to_find_in = &selected_columns;
       for (auto const& name_to_find : path) {
         // Check if the path exists in our selected_columns and if not, add it.
-        auto found_col = std::find_if(
-          array_to_find_in->begin(),
-          array_to_find_in->end(),
+        auto found_col = std::ranges::find_if(
+          *array_to_find_in,
           [&name_to_find](column_name_info const& col) { return col.name == name_to_find; });
         if (found_col == array_to_find_in->end()) {
           auto& col        = array_to_find_in->emplace_back(name_to_find);
@@ -2330,31 +2688,14 @@ aggregate_reader_metadata::select_columns(
         }
       }
     }
-    for (auto& col : selected_columns) {
-      auto constexpr root_idx = 0;
-      auto const& top_level_col_schema_idx =
-        schema_lookup.find_schema_child_by_name(root_idx, col.name);
-      bool const valid_column = build_column(&col, top_level_col_schema_idx, output_columns, false);
-      if (valid_column) {
-        output_column_schemas.push_back(top_level_col_schema_idx);
 
-        // Map the column's schema_idx across the rest of the data sources if required.
-        if (per_file_metadata.size() > 1 and not schema_idx_maps.empty()) {
-          std::for_each(
-            cuda::counting_iterator{static_cast<size_t>(1)},
-            cuda::counting_iterator{per_file_metadata.size()},
-            [&](auto const src_idx) {
-              // Ensure that each top level column exists in the destination schema tree.
-              auto const dst_col_schema_idx =
-                schema_lookup.find_target_schema_child(root_idx, root_idx, col.name, src_idx);
-              CUDF_EXPECTS(
-                dst_col_schema_idx != -1,
-                std::format("Encountered missing top-level column '{}' across Parquet sources",
-                            col.name),
-                std::invalid_argument);
-              map_column(&col, top_level_col_schema_idx, dst_col_schema_idx, src_idx);
-            });
-        }
+    // Map the column's schema_idx across the rest of the data sources and propagate nullability.
+    for (auto& col : selected_columns) {
+      auto const top_level_col_schema_idx =
+        schema_lookup.find_schema_child_by_name(root_idx, col.name);
+      map_column_across_sources(&col, col.name, top_level_col_schema_idx);
+      if (build_column(&col, top_level_col_schema_idx, output_columns, false)) {
+        output_column_schemas.push_back(top_level_col_schema_idx);
       }
     }
   }
@@ -2364,28 +2705,12 @@ aggregate_reader_metadata::select_columns(
 }
 
 std::vector<Type> aggregate_reader_metadata::get_parquet_types(
-  host_span<std::vector<size_type> const> row_group_indices,
-  host_span<int const> column_schemas) const
+  std::span<int const> column_schemas) const
 {
   std::vector<Type> parquet_types(column_schemas.size());
-  // Find a source with at least one row group
-  auto const src_iter = std::find_if(row_group_indices.begin(),
-                                     row_group_indices.end(),
-                                     [](auto const& rg) { return rg.size() > 0; });
-  CUDF_EXPECTS(src_iter != row_group_indices.end(),
-               "Cannot determine Parquet types as no source has any selected row groups.",
-               std::invalid_argument);
-
-  // Source index
-  auto const src_index = std::distance(row_group_indices.begin(), src_iter);
-  // Use the first row group in this source
-  auto const first_row_group_index = row_group_indices[src_index].front();
-  std::transform(column_schemas.begin(),
-                 column_schemas.end(),
-                 parquet_types.begin(),
-                 [&](auto const schema_idx) {
-                   return get_column_metadata(first_row_group_index, src_index, schema_idx).type;
-                 });
+  std::ranges::transform(column_schemas, parquet_types.begin(), [&](auto const schema_idx) {
+    return get_schema(schema_idx).type;
+  });
 
   return parquet_types;
 }

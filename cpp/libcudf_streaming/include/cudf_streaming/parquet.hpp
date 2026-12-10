@@ -8,6 +8,8 @@
 #include <cudf/io/parquet.hpp>
 #include <cudf/types.hpp>
 
+#include <cuda/stream>
+
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/owning_wrapper.hpp>
 #include <rapidsmpf/streaming/core/actor.hpp>
@@ -15,6 +17,7 @@
 #include <rapidsmpf/streaming/core/context.hpp>
 
 #include <cstddef>
+#include <cstdint>
 #include <memory>
 
 namespace cudf_streaming {
@@ -23,9 +26,10 @@ namespace cudf_streaming {
  * @brief Filter ast expression with lifetime/stream management.
  */
 struct filter {
-  cuda::stream_ref stream;           ///< Stream the filter's scalars are valid on.
-  cudf::ast::expression& filter;     ///< Filter expression.
-  rapidsmpf::OwningWrapper owner{};  ///< Owner of all objects in the filter.
+  cuda::stream_ref stream{
+    cudaStream_t{cudaStreamDefault}};  ///< Stream the filter's scalars are valid on.
+  cudf::ast::expression& filter;       ///< Filter expression.
+  rapidsmpf::OwningWrapper owner{};    ///< Owner of all objects in the filter.
 };
 
 namespace actor {
@@ -47,6 +51,8 @@ namespace actor {
  * @param num_rows_per_chunk Target (maximum) number of rows any sent `table_chunk` should
  * have.
  * @param filter Optional filter expression to apply to the read.
+ * @param reservation_context Opaque telemetry context attached to file-cache memory reservation
+ * requests.
  *
  * @return Streaming actor representing the asynchronous read.
  */
@@ -57,6 +63,7 @@ rapidsmpf::streaming::Actor read_parquet(std::shared_ptr<rapidsmpf::streaming::C
                                          cudf::io::parquet_reader_options options,
                                          // TODO: use byte count, not row count?
                                          cudf::size_type num_rows_per_chunk,
-                                         std::unique_ptr<filter> filter = nullptr);
+                                         std::unique_ptr<filter> filter = nullptr,
+                                         rapidsmpf::ReservationContext reservation_context = {});
 }  // namespace actor
 }  // namespace cudf_streaming

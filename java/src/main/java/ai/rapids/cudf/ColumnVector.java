@@ -52,7 +52,6 @@ public final class ColumnVector extends ColumnView {
     NativeDepsLoader.loadNativeDeps();
   }
 
-  private Optional<Long> nullCount = Optional.empty();
   private int refCount;
   private EventHandler eventHandler;
 
@@ -104,7 +103,6 @@ public final class ColumnVector extends ColumnView {
     assert (nullCount.isPresent() && nullCount.get() <= Integer.MAX_VALUE)
         || !nullCount.isPresent();
     MemoryCleaner.register(this, offHeap);
-    this.nullCount = nullCount;
     this.refCount = 0;
     incRefCountInternal(true);
   }
@@ -163,8 +161,6 @@ public final class ColumnVector extends ColumnView {
   private ColumnVector(long viewAddress, DeviceMemoryBuffer contiguousBuffer) {
     super(new OffHeapState(viewAddress, contiguousBuffer));
     MemoryCleaner.register(this, offHeap);
-    // TODO we may want to ask for the null count anyways...
-    this.nullCount = Optional.empty();
 
     this.refCount = 0;
     incRefCountInternal(true);
@@ -303,18 +299,6 @@ public final class ColumnVector extends ColumnView {
   }
 
   /**
-   * Returns the number of nulls in the data. Note that this might end up
-   * being a very expensive operation because if the null count is not
-   * known it will be calculated.
-   */
-  public long getNullCount() {
-    if (!nullCount.isPresent()) {
-      nullCount = Optional.of(offHeap.getNativeNullCount());
-    }
-    return nullCount.get();
-  }
-
-  /**
    * Returns this column's current refcount
    */
   public synchronized int getRefCount() {
@@ -325,7 +309,7 @@ public final class ColumnVector extends ColumnView {
    * Returns if the vector has a validity vector allocated or not.
    */
   public boolean hasValidityVector() {
-    return (offHeap.getValid() != null);
+    return ColumnView.getNativeValidityAddress(getNativeView()) != 0;
   }
 
   /**
@@ -819,42 +803,6 @@ public final class ColumnVector extends ColumnView {
     return super.castTo(type);
   }
 
-  /**
-   * Replace the null mask of a column. The resultant null mask is the bitwise {@code mergeOp} of
-   * null masks in the columns given as arguments, AND-ed with this column's existing null mask.
-   *
-   * If applying the null mask would be a no-op, the original column is returned with incremented
-   * refcount. Otherwise, a deep copy of the column is made.
-   *
-   * For STRUCT columns the new mask is also pushed down into every descendant column, to
-   * stay consistent with the parent. For LIST/STRING columns the resultant offsets are
-   * sanitized to not contain any non-empty nulls.
-   *
-   * If {@code columns} is empty, the column is returned unchanged (no-op).
-   *
-   * @param mergeOp binary operator (either BITWISE_AND or BITWISE_OR)
-   * @param columns array of columns whose null masks are merged, must have identical number of rows.
-   * @return the new ColumnVector with merged null mask.
-   */
-  @Override
-  public ColumnVector mergeAndSetValidity(BinaryOp mergeOp, ColumnView... columns) {
-    assert mergeOp == BinaryOp.BITWISE_AND || mergeOp == BinaryOp.BITWISE_OR : "Only BITWISE_AND and BITWISE_OR supported right now";
-    long[] columnViews = new long[columns.length];
-    long size = getRowCount();
-
-    for (int i = 0; i < columns.length; i++) {
-      assert columns[i] != null : "Column vectors passed may not be null";
-      assert columns[i].getRowCount() == size : "Row count mismatch, all columns must be the same size";
-      columnViews[i] = columns[i].getNativeView();
-    }
-
-    long mergeOutput = bitwiseMergeAndSetValidity(getNativeView(), columnViews, mergeOp.nativeId);
-    if (mergeOutput == 0) {  // no-op, the current column is unchanged
-      return incRefCount();
-    }
-    return new ColumnVector(mergeOutput);
-  }
-
   /////////////////////////////////////////////////////////////////////////////
   // NATIVE METHODS
   /////////////////////////////////////////////////////////////////////////////
@@ -877,19 +825,6 @@ public final class ColumnVector extends ColumnView {
       throws CudfException;
 
   private static native long concatenate(long[] viewHandles) throws CudfException;
-
-  /**
-   * Native method to replace a column's null mask. The null mask is the
-   * bitwise merge of the null masks in the columns given as arguments.
-   *
-   * @param baseHandle column view of the column whose null mask is being replaced.
-   * @param viewHandles array of views whose null masks are merged, must have identical row counts.
-   * @param mergeOp native id of the binary op (BITWISE_AND or BITWISE_OR) used to merge the null masks.
-   * @return native handle of the resulting column, or 0 when the original is unchanged
-   *         (a no-op) and no copied column was produced.
-   */
-  private static native long bitwiseMergeAndSetValidity(long baseHandle, long[] viewHandles,
-                                                        int mergeOp) throws CudfException;
 
   /**
    * Native method to concatenate columns of lists horizontally (row by row), combining a row
@@ -974,8 +909,6 @@ public final class ColumnVector extends ColumnView {
    */
   static native void deleteCudfColumn(long cudfColumnHandle) throws CudfException;
 
-  private static native int getNativeNullCountColumn(long cudfColumnHandle) throws CudfException;
-
   private static native void setNativeNullCountColumn(long cudfColumnHandle, int nullCount) throws CudfException;
 
   /**
@@ -1000,7 +933,8 @@ public final class ColumnVector extends ColumnView {
     public static final long UNKNOWN_NULL_COUNT = -1;
     private long columnHandle;
     private long viewHandle = 0;
-    private List<MemoryBuffer> toClose = new ArrayList<>();
+    private volatile MemoryBuffer singleToClose;
+    private volatile List<MemoryBuffer> toClose;
 
 
     /**
@@ -1008,9 +942,6 @@ public final class ColumnVector extends ColumnView {
      */
     public OffHeapState(long columnHandle) {
       this.columnHandle = columnHandle;
-      this.toClose.add(getData());
-      this.toClose.add(getValid());
-      this.toClose.add(getOffsets());
     }
 
     /**
@@ -1020,17 +951,33 @@ public final class ColumnVector extends ColumnView {
                         List<DeviceMemoryBuffer> buffers,
                         long viewHandle) {
       assert(viewHandle != 0);
-      if (data != null) {
-        this.toClose.add(data);
-      }
-      if (valid != null) {
-        this.toClose.add(valid);
-      }
-      if (offsets != null) {
-        this.toClose.add(offsets);
-      }
-      if (buffers != null) {
-        toClose.addAll(buffers);
+      int count = (data != null ? 1 : 0) + (valid != null ? 1 : 0) + (offsets != null ? 1 : 0)
+          + (buffers != null ? buffers.size() : 0);
+      if (count == 1) {
+        if (data != null) {
+          this.singleToClose = data;
+        } else if (valid != null) {
+          this.singleToClose = valid;
+        } else if (offsets != null) {
+          this.singleToClose = offsets;
+        } else {
+          this.singleToClose = buffers.get(0);
+        }
+      } else if (count > 1) {
+        List<MemoryBuffer> list = new ArrayList<>(count);
+        if (data != null) {
+          list.add(data);
+        }
+        if (valid != null) {
+          list.add(valid);
+        }
+        if (offsets != null) {
+          list.add(offsets);
+        }
+        if (buffers != null) {
+          list.addAll(buffers);
+        }
+        this.toClose = list;
       }
       this.viewHandle = viewHandle;
     }
@@ -1041,14 +988,8 @@ public final class ColumnVector extends ColumnView {
     public OffHeapState(long viewHandle, DeviceMemoryBuffer contiguousBuffer) {
       assert viewHandle != 0;
       this.viewHandle = viewHandle;
-      BaseDeviceMemoryBuffer valid = getValid();
-      BaseDeviceMemoryBuffer data = getData();
-      BaseDeviceMemoryBuffer offsets = getOffsets();
-      toClose.add(data);
-      toClose.add(valid);
-      toClose.add(offsets);
       contiguousBuffer.incRefCount();
-      toClose.add(contiguousBuffer);
+      this.singleToClose = contiguousBuffer;
     }
 
     public long getViewHandle() {
@@ -1056,13 +997,6 @@ public final class ColumnVector extends ColumnView {
         viewHandle = ColumnVector.getNativeColumnView(columnHandle);
       }
       return viewHandle;
-    }
-
-    public long getNativeNullCount() {
-      if (viewHandle != 0) {
-        return ColumnView.getNativeNullCount(getViewHandle());
-      }
-      return getNativeNullCountColumn(columnHandle);
     }
 
     private void setNativeNullCount(int nullCount) throws CudfException {
@@ -1086,18 +1020,18 @@ public final class ColumnVector extends ColumnView {
     @Override
     public void noWarnLeakExpected() {
       super.noWarnLeakExpected();
-
-      BaseDeviceMemoryBuffer valid = getValid();
-      BaseDeviceMemoryBuffer data = getData();
-      BaseDeviceMemoryBuffer offsets = getOffsets();
-      if (valid != null) {
-        valid.noWarnLeakExpected();
+      MemoryBuffer single = singleToClose;
+      if (single != null) {
+        single.noWarnLeakExpected();
       }
-      if (data != null) {
-        data.noWarnLeakExpected();
-      }
-      if(offsets != null) {
-        offsets.noWarnLeakExpected();
+      List<MemoryBuffer> list = toClose;
+      if (list != null) {
+        for (int i = 0; i < list.size(); i++) {
+          MemoryBuffer buff = list.get(i);
+          if (buff != null) {
+            buff.noWarnLeakExpected();
+          }
+        }
       }
     }
 
@@ -1143,9 +1077,25 @@ public final class ColumnVector extends ColumnView {
         }
         neededCleanup = true;
       }
-      if (!toClose.isEmpty()) {
+      MemoryBuffer single = singleToClose;
+      if (single != null) {
         try {
-          for (MemoryBuffer toCloseBuff : toClose) {
+          single.close();
+        } catch (Throwable t) {
+          if (toThrow != null) {
+            toThrow.addSuppressed(t);
+          } else {
+            toThrow = t;
+          }
+        } finally {
+          singleToClose = null;
+        }
+        neededCleanup = true;
+      }
+      List<MemoryBuffer> list = toClose;
+      if (list != null) {
+        try {
+          for (MemoryBuffer toCloseBuff : list) {
             if (toCloseBuff != null) {
               try {
                 toCloseBuff.close();
@@ -1159,7 +1109,7 @@ public final class ColumnVector extends ColumnView {
             }
           }
         } finally {
-          toClose.clear();
+          toClose = null;
         }
         neededCleanup = true;
       }
@@ -1177,7 +1127,7 @@ public final class ColumnVector extends ColumnView {
 
     @Override
     public boolean isClean() {
-      return viewHandle == 0 && columnHandle == 0 && toClose.isEmpty();
+      return viewHandle == 0 && columnHandle == 0 && singleToClose == null && toClose == null;
     }
   }
 
@@ -1420,7 +1370,8 @@ public final class ColumnVector extends ColumnView {
   /**
    * Create a new decimal vector from unscaled values (int array) and scale.
    * The created vector is of type DType.DECIMAL32, whose max precision is 9.
-   * Compared with scale of [[java.math.BigDecimal]], the scale here represents the opposite meaning.
+   * Compared with scale of {@link java.math.BigDecimal}, the scale here represents the opposite
+   * meaning.
    */
   public static ColumnVector decimalFromInts(int scale, int... values) {
     try (HostColumnVector host = HostColumnVector.decimalFromInts(scale, values)) {
@@ -1431,7 +1382,8 @@ public final class ColumnVector extends ColumnView {
   /**
    * Create a new decimal vector from boxed unscaled values (Integer array) and scale.
    * The created vector is of type DType.DECIMAL32, whose max precision is 9.
-   * Compared with scale of [[java.math.BigDecimal]], the scale here represents the opposite meaning.
+   * Compared with scale of {@link java.math.BigDecimal}, the scale here represents the opposite
+   * meaning.
    */
   public static ColumnVector decimalFromBoxedInts(int scale, Integer... values) {
     try (HostColumnVector host = HostColumnVector.decimalFromBoxedInts(scale, values)) {
@@ -1442,7 +1394,8 @@ public final class ColumnVector extends ColumnView {
   /**
    * Create a new decimal vector from unscaled values (long array) and scale.
    * The created vector is of type DType.DECIMAL64, whose max precision is 18.
-   * Compared with scale of [[java.math.BigDecimal]], the scale here represents the opposite meaning.
+   * Compared with scale of {@link java.math.BigDecimal}, the scale here represents the opposite
+   * meaning.
    */
   public static ColumnVector decimalFromLongs(int scale, long... values) {
     try (HostColumnVector host = HostColumnVector.decimalFromLongs(scale, values)) {
@@ -1453,7 +1406,8 @@ public final class ColumnVector extends ColumnView {
   /**
    * Create a new decimal vector from boxed unscaled values (Long array) and scale.
    * The created vector is of type DType.DECIMAL64, whose max precision is 18.
-   * Compared with scale of [[java.math.BigDecimal]], the scale here represents the opposite meaning.
+   * Compared with scale of {@link java.math.BigDecimal}, the scale here represents the opposite
+   * meaning.
    */
   public static ColumnVector decimalFromBoxedLongs(int scale, Long... values) {
     try (HostColumnVector host = HostColumnVector.decimalFromBoxedLongs(scale, values)) {
@@ -1466,7 +1420,8 @@ public final class ColumnVector extends ColumnView {
    * All doubles will be rescaled if necessary, according to scale of input DecimalType and RoundingMode.
    * If any overflow occurs in extracting integral part, an IllegalArgumentException will be thrown.
    * This API is inefficient because of slow double -> decimal conversion, so it is mainly for testing.
-   * Compared with scale of [[java.math.BigDecimal]], the scale here represents the opposite meaning.
+   * Compared with scale of {@link java.math.BigDecimal}, the scale here represents the opposite
+   * meaning.
    */
   public static ColumnVector decimalFromDoubles(DType type, RoundingMode mode, double... values) {
     try (HostColumnVector host = HostColumnVector.decimalFromDoubles(type, mode, values)) {
@@ -1477,7 +1432,8 @@ public final class ColumnVector extends ColumnView {
 
   /**
    * Create a new decimal vector from BigIntegers
-   * Compared with scale of [[java.math.BigDecimal]], the scale here represents the opposite meaning.
+   * Compared with scale of {@link java.math.BigDecimal}, the scale here represents the opposite
+   * meaning.
    */
   public static ColumnVector decimalFromBigInt(int scale, BigInteger... values) {
     try (HostColumnVector host = HostColumnVector.decimalFromBigIntegers(scale, values)) {

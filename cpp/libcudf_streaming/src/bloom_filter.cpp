@@ -9,6 +9,7 @@
 #include <cudf_streaming/detail/device_bloom_filter.hpp>
 #include <cudf_streaming/table_chunk.hpp>
 
+#include <cuda/stream>
 #include <cuda_runtime_api.h>
 
 #include <rapidsmpf/cuda_stream.hpp>
@@ -42,15 +43,16 @@ bloom_filter::bloom_filter(std::shared_ptr<rapidsmpf::streaming::Context> ctx,
 rapidsmpf::streaming::Actor bloom_filter::build(
   std::shared_ptr<rapidsmpf::streaming::Channel> ch_in,
   std::shared_ptr<rapidsmpf::streaming::Channel> ch_out,
-  rapidsmpf::OpID tag)
+  rapidsmpf::OpID tag,
+  rapidsmpf::ReservationContext reservation_context)
 {
   rapidsmpf::streaming::ShutdownAtExit c{ch_in, ch_out};
   co_await ctx_->executor()->schedule();
   co_await ch_in->shutdown_metadata();
   co_await ch_out->shutdown_metadata();
-  auto const& br                       = ctx_->br();
-  auto mr                              = br->device_mr();
-  cuda::stream_ref const filter_stream = br->stream_pool()->get_stream();
+  auto const& br     = ctx_->br();
+  auto mr            = br->device_mr();
+  auto filter_stream = br->stream_pool()->get_stream();
   rapidsmpf::CudaEvent event;
   auto storage =
     cudf_streaming::detail::device_bloom_filter::storage(filter_size_, filter_stream, mr);
@@ -64,7 +66,8 @@ rapidsmpf::streaming::Actor bloom_filter::build(
     auto chunk = msg.release<table_chunk>();
     chunk      = co_await chunk.make_available(
       ctx_,
-      -rapidsmpf::safe_cast<std::int64_t>(chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE)));
+      -rapidsmpf::safe_cast<std::int64_t>(chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE)),
+      reservation_context);
 
     // Reservation for the hash values in add.
     auto res = co_await ctx_->memory(rapidsmpf::MemoryType::DEVICE)
@@ -72,7 +75,8 @@ rapidsmpf::streaming::Actor bloom_filter::build(
                                      // TODO: no magic numbers: the hashing algorithm in
                                      // `add` below returns an int64 column.
                                      * sizeof(std::int64_t),
-                                   0);
+                                   0,
+                                   reservation_context);
     // Filter is allocated on `filter_stream`, but we run the additions on the chunk's
     // stream. The addition modifies global memory but we can safely launch two
     // kernels doing that concurrently because the updates are atomic.
@@ -99,10 +103,14 @@ rapidsmpf::streaming::Actor bloom_filter::build(
         });
       });
     auto result   = co_await reducer.extract();
-    auto [res, _] = br->reserve(rapidsmpf::MemoryType::DEVICE, 0, rapidsmpf::AllowOverbooking::YES);
-    storage       = br->move_to_device_buffer(std::move(result.second), res);
+    auto [res, _] = br->reserve(
+      rapidsmpf::MemoryType::DEVICE, 0, rapidsmpf::AllowOverbooking::YES, reservation_context);
+    storage = br->move_to_device_buffer(std::move(result.second), res);
   }
-  co_await ch_out->send(rapidsmpf::streaming::Message{0, std::move(storage), {}, {}});
+  co_await ch_out->send(rapidsmpf::streaming::Message{0,
+                                                      std::move(storage),
+                                                      rapidsmpf::ContentDescription{},
+                                                      rapidsmpf::streaming::Message::Callbacks{}});
   co_await ch_out->drain(ctx_->executor());
 }
 
@@ -110,14 +118,15 @@ rapidsmpf::streaming::Actor bloom_filter::apply(
   std::shared_ptr<rapidsmpf::streaming::Channel> bloom_filter,
   std::shared_ptr<rapidsmpf::streaming::Channel> ch_in,
   std::shared_ptr<rapidsmpf::streaming::Channel> ch_out,
-  std::vector<cudf::size_type> keys)
+  std::vector<cudf::size_type> keys,
+  rapidsmpf::ReservationContext reservation_context)
 {
   rapidsmpf::streaming::ShutdownAtExit c{bloom_filter, ch_in, ch_out};
   co_await ctx_->executor()->schedule();
   auto storage = (co_await bloom_filter->receive()).release<rmm::device_buffer>();
   RAPIDSMPF_EXPECTS((co_await bloom_filter->receive()).empty(),
                     "Bloom filter channel contained more than one message");
-  cuda::stream_ref const stream = storage.stream();
+  auto stream = storage.stream();
   rapidsmpf::CudaEvent event;
   auto filter = cudf_streaming::detail::device_bloom_filter(filter_size_, seed_, storage.data());
   auto meta   = co_await ch_in->receive_metadata();
@@ -128,7 +137,8 @@ rapidsmpf::streaming::Actor bloom_filter::apply(
     auto chunk = msg.release<table_chunk>();
     chunk      = co_await chunk.make_available(
       ctx_,
-      -rapidsmpf::safe_cast<std::int64_t>(chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE)));
+      -rapidsmpf::safe_cast<std::int64_t>(chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE)),
+      reservation_context);
     auto chunk_stream = chunk.stream();
     rapidsmpf::cuda_stream_join(chunk_stream, stream, &event);
     // Reservation for the mask construction and guess at output size.
@@ -139,7 +149,8 @@ rapidsmpf::streaming::Actor bloom_filter::apply(
                                        * (1 + sizeof(std::int64_t))
                                      // Guess at how selective the filter is.
                                      + chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE) / 2,
-                                   0);
+                                   0,
+                                   reservation_context);
     auto mask =
       filter.contains(chunk.table_view().select(keys), chunk_stream, ctx_->br()->device_mr());
     rapidsmpf::cuda_stream_join(stream, chunk_stream, &event);

@@ -24,7 +24,6 @@ from cudf_polars.dsl.utils.windows import (
     offsets_to_windows,
     range_window_bounds,
 )
-from cudf_polars.utils.versions import POLARS_VERSION_LT_136, POLARS_VERSION_LT_139
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
@@ -60,7 +59,7 @@ class FillNullWithStrategyOp(UnaryOp):
 
 
 @dataclass(frozen=True)
-class CumSumOp(UnaryOp):
+class CumulativeOp(UnaryOp):
     pass
 
 
@@ -77,6 +76,21 @@ class FixedSizeRollingOp(UnaryOp):
 @dataclass(frozen=True)
 class RollingWindowOp(UnaryOp):
     pass
+
+
+def grouped_cumulative_expr(value: Expr) -> expr.UnaryFunction | None:
+    """Find the cumulative expression for a supported grouped scan."""
+    if isinstance(value, expr.UnaryFunction):
+        if value.name == "cum_sum":
+            return value
+        if value.name == "fill_null_with_strategy":
+            (child,) = value.children
+            if isinstance(child, expr.UnaryFunction) and child.name in {
+                "cum_sum",
+                "cum_max",
+            }:
+                return child
+    return None
 
 
 def to_request(
@@ -106,14 +120,11 @@ def to_request(
     elif isinstance(value, expr.Agg):
         child = value.children[0]
         col_obj = child.evaluate(df, context=ExecutionContext.ROLLING).obj
-        if (POLARS_VERSION_LT_136 or not POLARS_VERSION_LT_139) and value.name == "var":
+        if value.name == "var":
             # Polars variance produces null if nvalues <= ddof
             # libcudf produces NaN. However, we can get the polars
             # behaviour by setting the minimum window size to ddof +
             # 1.
-            # In polars 1.36-1.38 this code path is not hit because
-            # rolling goes through the IR path (not RollingWindow).
-            # See https://github.com/pola-rs/polars/pull/25117
             min_periods = value.options + 1
     else:
         col_obj = value.evaluate(
@@ -132,7 +143,7 @@ def to_request(
     return plc.rolling.RollingRequest(col_obj, min_periods, value.agg_request)
 
 
-class RollingWindow(Expr):  # pragma: no cover; polars >1.36 uses AExpr::Rolling now
+class RollingWindow(Expr):  # pragma: no cover; polars uses AExpr::Rolling now
     __slots__ = (
         "closed_window",
         "following_ordinal",
@@ -182,9 +193,7 @@ class RollingWindow(Expr):  # pragma: no cover; polars >1.36 uses AExpr::Rolling
             raise NotImplementedError(
                 "Incorrect handling of empty groups for list collection"
             )
-        if (
-            POLARS_VERSION_LT_136 or not POLARS_VERSION_LT_139
-        ) and not plc.rolling.is_valid_rolling_aggregation(
+        if not plc.rolling.is_valid_rolling_aggregation(
             agg.dtype.plc_type, agg.agg_request
         ):
             raise NotImplementedError(f"Unsupported rolling aggregation {agg}")
@@ -408,22 +417,16 @@ class GroupedWindow(Expr):
             raise NotImplementedError(
                 f"Unsupported over(...) only expression: {kinds}="
             )
-        if has_order_by:
-            ob = self._order_by_expr
-            is_multi_order_by = (
-                isinstance(ob, expr.UnaryFunction)
-                and ob.name == "as_struct"
-                and len(ob.children) > 1
+        if any(
+            isinstance(ne.value, expr.UnaryFunction)
+            and ne.value.name == "fill_null_with_strategy"
+            and not ne.value.children[0].is_pointwise
+            and grouped_cumulative_expr(ne.value) is None
+            for ne in self.named_aggs
+        ):
+            raise NotImplementedError(
+                "fill_null over(...) of an unsupported non-pointwise expression"
             )
-            has_order_sensitive_agg = any(
-                isinstance(ne.value, expr.Agg)
-                and ne.value.agg_request.kind() == plc.aggregation.Kind.NTH_ELEMENT
-                for ne in self.named_aggs
-            )
-            if is_multi_order_by and has_order_sensitive_agg:
-                raise NotImplementedError(
-                    "Multiple order_by keys with order-sensitive aggregations"
-                )
 
     @staticmethod
     def _sorted_grouper(by_cols_for_scan: list[Column]) -> plc.groupby.GroupBy:
@@ -506,9 +509,9 @@ class GroupedWindow(Expr):
             # order_by expressions require us order each group
             lg = op.local_grouper
             assert isinstance(lg, plc.groupby.GroupBy)
-            _, rank_tables = lg.scan(rank_requests)
+            _, rank_tables = lg.scan(rank_requests, stream=df.stream)
         else:
-            _, rank_tables = grouper.scan(rank_requests)
+            _, rank_tables = grouper.scan(rank_requests, stream=df.stream)
         return rank_out_names, rank_out_dtypes, rank_tables
 
     @_apply_unary_op.register
@@ -538,6 +541,7 @@ class GroupedWindow(Expr):
         _, filled_tbl = local_grouper.replace_nulls(
             vals_tbl,
             [op.policy] * len(plc_cols),
+            stream=df.stream,
         )
 
         tables = [plc.Table([column]) for column in filled_tbl.columns()]
@@ -546,68 +550,103 @@ class GroupedWindow(Expr):
         return names, dtypes, tables
 
     @_apply_unary_op.register
-    def _(  # type: ignore[no-untyped-def]
+    def _(
         self,
-        op: CumSumOp,
+        op: CumulativeOp,
         df: DataFrame,
-        _,
+        _grouper: plc.groupby.GroupBy,
     ) -> tuple[list[str], list[DataType], list[plc.Table]]:
         cum_named = op.named_exprs
-        order_index = op.order_index
 
-        data_exprs: list[expr.Expr] = []
+        input_cols: list[plc.Column] = []
+        max_scans: list[bool] = []
         fill_policies: list[plc.replace.ReplacePolicy | None] = []
         for ne in cum_named:
-            v = ne.value
-            if (
-                isinstance(v, expr.UnaryFunction)
-                and v.name == "fill_null_with_strategy"
-            ):
-                data_exprs.append(v.children[0].children[0])
-                fill_policies.append(_REPLACE_POLICY[v.options[0]])
-            else:
-                data_exprs.append(v.children[0])
-                fill_policies.append(None)
+            value = ne.value
+            cumulative = grouped_cumulative_expr(value)
+            assert isinstance(value, expr.UnaryFunction)
+            assert cumulative is not None
+            column = cumulative.children[0].evaluate(df, context=ExecutionContext.FRAME)
+            is_max = cumulative.name == "cum_max"
+            if is_max:
+                (column,) = broadcast(
+                    column, target_length=df.num_rows, stream=df.stream
+                )
+            input_cols.append(column.obj)
+            max_scans.append(is_max)
 
-        # Instead of calling self._gather_columns, let's call plc.copying.gather directly
-        # since we need plc.Column objects, not cudf_polars Column objects
-        val_cols: Sequence[plc.Column]
-        if order_index is not None:
-            plc_cols = [
-                e.evaluate(df, context=ExecutionContext.FRAME).obj for e in data_exprs
-            ]
+            policy = None
+            if value is not cumulative and value.options[1] != 0:
+                # Reverse scans also reverse the direction of the subsequent fill.
+                forward = value.options[0] == "forward"
+                policy = (
+                    plc.replace.ReplacePolicy.PRECEDING
+                    if forward != cumulative.options[0]
+                    else plc.replace.ReplacePolicy.FOLLOWING
+                )
+            fill_policies.append(policy)
+
+        val_cols: Sequence[plc.Column] = input_cols
+        if op.order_index is not None:
             val_cols = plc.copying.gather(
-                plc.Table(plc_cols),
-                order_index,
+                plc.Table(input_cols),
+                op.order_index,
                 plc.copying.OutOfBoundsPolicy.NULLIFY,
                 stream=df.stream,
             ).columns()
-        else:
-            val_cols = [
-                e.evaluate(df, context=ExecutionContext.FRAME).obj for e in data_exprs
-            ]
-        agg = plc.aggregation.sum()
 
+        restore_nans = [
+            is_max and plc.traits.is_floating_point(col.type())
+            for col, is_max in zip(val_cols, max_scans, strict=True)
+        ]
         requests: list[plc.groupby.GroupByRequest] = []
-        out_names: list[str] = []
-        out_dtypes: list[DataType] = []
-        for ne, val_col in zip(cum_named, val_cols, strict=True):
-            requests.append(plc.groupby.GroupByRequest(val_col, [agg]))
-            out_names.append(ne.name)
-            out_dtypes.append(ne.value.dtype)
+        for col, is_max, restore in zip(val_cols, max_scans, restore_nans, strict=True):
+            agg = plc.aggregation.max() if is_max else plc.aggregation.sum()
+            scan_input = (
+                plc.transform.column_nans_to_nulls(col, stream=df.stream)
+                if restore
+                else col
+            )
+            requests.append(plc.groupby.GroupByRequest(scan_input, [agg]))
 
         local_grouper = op.local_grouper
         assert isinstance(local_grouper, plc.groupby.GroupBy)
-        _, tables = local_grouper.scan(requests)
+        _, tables = local_grouper.scan(requests, stream=df.stream)
 
         result_tables: list[plc.Table] = []
-        for tbl, policy in zip(tables, fill_policies, strict=True):
-            if policy is None:
-                result_tables.append(tbl)
-            else:
-                _, filled = local_grouper.replace_nulls(tbl, [policy])
-                result_tables.append(filled)
-        return out_names, out_dtypes, result_tables
+        for table, col, restore, policy in zip(
+            tables, val_cols, restore_nans, fill_policies, strict=True
+        ):
+            result = table
+            if restore:
+                # Polars keeps leading NaNs, skips later NaNs, and preserves
+                # input nulls in the scan result before applying the requested fill.
+                _, filled = local_grouper.replace_nulls(
+                    result, [plc.replace.ReplacePolicy.PRECEDING], stream=df.stream
+                )
+                scanned = plc.replace.replace_nulls(
+                    filled.columns()[0], col, stream=df.stream
+                )
+                result = plc.Table(
+                    [
+                        plc.copying.copy_if_else(
+                            scanned,
+                            col,
+                            plc.unary.is_valid(col, stream=df.stream),
+                            stream=df.stream,
+                        )
+                    ]
+                )
+            if policy is not None:
+                _, result = local_grouper.replace_nulls(
+                    result, [policy], stream=df.stream
+                )
+            result_tables.append(result)
+        return (
+            [ne.name for ne in cum_named],
+            [ne.value.dtype for ne in cum_named],
+            result_tables,
+        )
 
     @_apply_unary_op.register
     def _(
@@ -869,7 +908,7 @@ class GroupedWindow(Expr):
     def _reorder_to_input(
         self,
         row_id: plc.Column,
-        by_cols: list[Column],
+        grouper: plc.groupby.GroupBy,
         n_rows: int,
         rank_tables: list[plc.Table],
         rank_out_names: list[str],
@@ -880,14 +919,13 @@ class GroupedWindow(Expr):
     ) -> list[Column]:
         # Reorder scan results from grouped-order back to input row order
         if order_index is None:
-            key_orders = [k.order for k in by_cols]
-            key_nulls = [k.null_order for k in by_cols]
-            order_index = plc.sorting.stable_sorted_order(
-                plc.Table([*(c.obj for c in by_cols), row_id]),
-                [*key_orders, plc.types.Order.ASCENDING],
-                [*key_nulls, plc.types.NullOrder.AFTER],
-                stream=stream,
+            # The grouper keeps input order within each group but places the
+            # groups in an unspecified order, so ask it for the row ids in
+            # the order it produced the results rather than sorting the keys.
+            _, _, grouped_row_ids = grouper.get_groups(
+                plc.Table([row_id]), stream=stream
             )
+            order_index = grouped_row_ids.columns()[0]
 
         return [
             Column(
@@ -923,7 +961,7 @@ class GroupedWindow(Expr):
         unary_window_ops: dict[str, list[expr.NamedExpr]] = {
             "rank": [],
             "fill_null_with_strategy": [],
-            "cum_sum": [],
+            "cumulative": [],
             "shift": [],
             "fixed_size_rolling": [],
             "range_rolling": [],
@@ -931,13 +969,8 @@ class GroupedWindow(Expr):
 
         for ne in self.named_aggs:
             v = ne.value
-            if (
-                isinstance(v, expr.UnaryFunction)
-                and v.name == "fill_null_with_strategy"
-                and isinstance(v.children[0], expr.UnaryFunction)
-                and v.children[0].name == "cum_sum"
-            ):
-                unary_window_ops["cum_sum"].append(ne)
+            if grouped_cumulative_expr(v) is not None:
+                unary_window_ops["cumulative"].append(ne)
             elif isinstance(v, expr.UnaryFunction) and v.name in {
                 "diff",
                 "shift_and_fill",
@@ -1158,7 +1191,7 @@ class GroupedWindow(Expr):
         )
         return self._reorder_to_input(
             row_id,
-            by_cols,
+            grouper,
             df.num_rows,
             tables,
             names,
@@ -1275,7 +1308,7 @@ class GroupedWindow(Expr):
             other_scalars, df, by_cols=by_cols
         )
 
-        group_keys_tbl, value_tables = grouper.aggregate(gb_requests)
+        group_keys_tbl, value_tables = grouper.aggregate(gb_requests, stream=df.stream)
         broadcasted_cols = self._broadcast_agg_results(
             by_tbl,
             group_keys_tbl,
@@ -1308,7 +1341,9 @@ class GroupedWindow(Expr):
                 order_sensitive, df, order_index=order_index, by_cols=by_cols
             )
 
-            group_keys_tbl_local, value_tables_local = local.aggregate(gb_requests)
+            group_keys_tbl_local, value_tables_local = local.aggregate(
+                gb_requests, stream=df.stream
+            )
             broadcasted_cols.extend(
                 self._broadcast_agg_results(
                     by_tbl,
@@ -1373,7 +1408,7 @@ class GroupedWindow(Expr):
                     broadcasted_cols.extend(
                         self._reorder_to_input(
                             row_id,
-                            by_cols,
+                            grouper,
                             df.num_rows,
                             tables,
                             names,
@@ -1393,7 +1428,7 @@ class GroupedWindow(Expr):
                 broadcasted_cols.extend(
                     self._reorder_to_input(
                         row_id,
-                        by_cols,
+                        grouper,
                         df.num_rows,
                         tables,
                         names,
@@ -1442,7 +1477,7 @@ class GroupedWindow(Expr):
                 broadcasted_cols.extend(
                     self._reorder_to_input(
                         row_id,
-                        by_cols,
+                        grouper,
                         df.num_rows,
                         tables,
                         names,
@@ -1452,17 +1487,12 @@ class GroupedWindow(Expr):
                     )
                 )
 
-        if cum_named := unary_window_ops["cum_sum"]:
+        if cum_named := unary_window_ops["cumulative"]:
             cum_reverse = []
             for ne in cum_named:
-                v = ne.value
-                assert isinstance(v, expr.UnaryFunction)
-                if v.name == "fill_null_with_strategy":
-                    cum_sum_expr = v.children[0]
-                    assert isinstance(cum_sum_expr, expr.UnaryFunction)
-                    cum_reverse.append(bool(cum_sum_expr.options[0]))
-                else:
-                    cum_reverse.append(bool(v.options[0]))
+                cumulative = grouped_cumulative_expr(ne.value)
+                assert cumulative is not None
+                cum_reverse.append(bool(cumulative.options[0]))
             for is_reverse in (False, True):
                 subset = [
                     ne
@@ -1481,7 +1511,7 @@ class GroupedWindow(Expr):
                 )
                 broadcasted_cols.extend(
                     self._apply_ordered_unary_op(
-                        CumSumOp(named_exprs=subset),
+                        CumulativeOp(named_exprs=subset),
                         df,
                         grouper,
                         by_cols,

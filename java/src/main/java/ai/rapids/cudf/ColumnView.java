@@ -883,9 +883,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * Replace the null mask of a column. The resultant null mask is the bitwise {@code mergeOp} of
    * null masks in the columns given as arguments, AND-ed with this column's existing null mask.
    *
-   * If applying the null mask would be a no-op, the original column is returned with incremented
-   * refcount. Otherwise, a deep copy of the column is made (for a non-owning ColumnView, a deep copy
-   * must be made in either case).
+   * If applying the null mask would be a no-op and this is a {@link ColumnVector}, the original
+   * column is returned with incremented refcount. Otherwise, a deep copy of the column is made.
+   * For a non-owning ColumnView, a deep copy must be made in either case.
    *
    * For STRUCT columns the new mask is also pushed down into every descendant column, to
    * stay consistent with the parent. For LIST/STRING columns the resultant offsets are
@@ -896,10 +896,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param mergeOp binary operator (either BITWISE_AND or BITWISE_OR)
    * @param columns array of columns whose null masks are merged, must have identical number of rows.
    * @return the new ColumnVector with merged null mask.
-   * @deprecated Use {@link ColumnVector#mergeAndSetValidity(BinaryOp, ColumnView...)} instead.
    */
-  @Deprecated
-  public ColumnVector mergeAndSetValidity(BinaryOp mergeOp, ColumnView... columns) {
+  public final ColumnVector mergeAndSetValidity(BinaryOp mergeOp, ColumnView... columns) {
     assert mergeOp == BinaryOp.BITWISE_AND || mergeOp == BinaryOp.BITWISE_OR : "Only BITWISE_AND and BITWISE_OR supported right now";
     long[] columnViews = new long[columns.length];
     long size = getRowCount();
@@ -912,6 +910,8 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
     long mergeOutput = bitwiseMergeAndSetValidity(getNativeView(), columnViews, mergeOp.nativeId);
     if (mergeOutput == 0) {  // no-op, the current column is unchanged
+      // For a ColumnVector, copyToColumnVector() is simply an incRefCount(), making this
+      // zero-copy. Otherwise for a ColumnView, we must materialize an owning column.
       return copyToColumnVector();
     }
     return new ColumnVector(mergeOutput);
@@ -1123,7 +1123,106 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * @param isPtx is the code of the function ptx? true or C/C++ false.
    */
   public final ColumnVector transform(String udf, boolean isPtx) {
-    return new ColumnVector(transform(getNativeView(), udf, isPtx));
+    return transform(udf, isPtx, DType.INT32);
+  }
+
+  /**
+   * Transform a vector using a custom function, producing a column of the given type.  Be careful
+   * this is not simple to do.  You need to be positive you know what type of data you are
+   * processing and how the data is laid out.  Only fixed-width and STRING output types are
+   * supported.
+   * The type is not checked against the UDF; with PTX, a fixed-width store must be exactly the
+   * width of outputType.  For DECIMAL outputs the CUDA output parameter is a
+   * {@code numeric::decimal32/64/128} pointer; only its unscaled value is stored, so the UDF must
+   * produce it at outputType's scale.
+   * For STRING outputs the output parameter is a {@code cudf::string_view} pointer to device
+   * memory, e.g. a slice of a STRING input; its characters are copied into the result column.
+   * @param udf This function will be applied to every element in the vector
+   * @param isPtx is the code of the function ptx? true or C/C++ false.
+   * @param outputType the type of the output column. The type of the UDF's output parameter
+   *                   must match it.
+   * @throws IllegalArgumentException if outputType is neither a fixed-width type nor STRING
+   */
+  public final ColumnVector transform(String udf, boolean isPtx, DType outputType) {
+    if (outputType.getSizeInBytes() == 0 && !outputType.equals(DType.STRING)) {
+      throw new IllegalArgumentException(
+          "transform only supports fixed-width and STRING output types, got " + outputType);
+    }
+    return new ColumnVector(transform(getNativeView(), udf, isPtx,
+        outputType.getTypeId().getNativeId(), outputType.getScale(), false, 0, 0));
+  }
+
+  /**
+   * Transform a vector using a custom function, as {@link #transform(String, boolean, DType)},
+   * optionally passing user data to the UDF, and optionally writing STRING output into
+   * preallocated offsets.
+   * <p>
+   * For STRING output without {@code stringOffsets}, the output parameter is a
+   * {@code cudf::string_view} pointer.  The string_view must point to device memory that stays
+   * valid until this method returns, such as the characters of a STRING input or the user data;
+   * the characters are copied into the result column.
+   * <p>
+   * With {@code userData}, the UDF takes two extra leading parameters:
+   * {@code (void* user_data, cudf::size_type row, <output>* output, <input> input)}.  The buffer
+   * is passed as is; its size is not passed, and the UDF must stay within it.  A UDF producing
+   * STRING output can use it as scratch space: write the characters of each row into that row's
+   * slot of the buffer, for example at {@code row * maxBytesPerRow}, and set the
+   * {@code cudf::string_view} output to point at them.  The characters are copied into a
+   * compacted result column on the default stream, so the buffer can be closed once this method
+   * returns if it is freed on the default stream; a buffer on another stream must stay valid
+   * until the default stream completes the work queued by this method.  The user data can also
+   * hold read-only inputs of the UDF, such as lookup tables or parameters, also together
+   * with {@code stringOffsets}.
+   * <p>
+   * With {@code stringOffsets}, the UDF writes the characters of each row directly into the
+   * result column.  The output parameter is a {@code cudf::mutable_string_view} pointer, set to
+   * the row's slot in the result's characters, sized according to the offsets.  The characters
+   * are uninitialized; the UDF must write all of them.  The offsets are typically computed by a
+   * preceding transform producing the output size of each row.  The offsets must start at 0 and
+   * be non-decreasing; this is not checked, and invalid offsets make the UDF write out of bounds.
+   * Null rows must have zero-length slots: the UDF is not called for them, so any characters
+   * there stay uninitialized.
+   * @param udf This function will be applied to every element in the vector
+   * @param isPtx is the code of the function ptx? true or C/C++ false.
+   * @param outputType the type of the output column. The type of the UDF's output parameter
+   *                   must match it.
+   * @param userData device memory passed to the UDF, or null to pass none
+   * @param stringOffsets the offsets of the STRING output: INT32, without nulls, with one more
+   *                      row than this column.  Copied, not retained.  Null to let the UDF
+   *                      produce cudf::string_view values instead.
+   * @throws IllegalArgumentException if outputType is neither a fixed-width type nor STRING, or
+   *                                  if stringOffsets is given for a non-STRING output, or has
+   *                                  the wrong type, nulls, or the wrong number of rows
+   */
+  public final ColumnVector transform(String udf, boolean isPtx, DType outputType,
+      BaseDeviceMemoryBuffer userData, ColumnView stringOffsets) {
+    if (outputType.getSizeInBytes() == 0 && !outputType.equals(DType.STRING)) {
+      throw new IllegalArgumentException(
+          "transform only supports fixed-width and STRING output types, got " + outputType);
+    }
+    if (stringOffsets != null) {
+      if (!outputType.equals(DType.STRING)) {
+        throw new IllegalArgumentException(
+            "string offsets are only supported for STRING output, got " + outputType);
+      }
+      // TODO accept INT64 offsets once the Java layer supports them; it reads string offsets as
+      // INT32, e.g. when copying to host.
+      if (!stringOffsets.getType().equals(DType.INT32)) {
+        throw new IllegalArgumentException(
+            "string offsets must be INT32, got " + stringOffsets.getType());
+      }
+      if (stringOffsets.getRowCount() != getRowCount() + 1) {
+        throw new IllegalArgumentException("string offsets must have " + (getRowCount() + 1)
+            + " rows, got " + stringOffsets.getRowCount());
+      }
+      if (stringOffsets.getNullCount() != 0) {
+        throw new IllegalArgumentException("string offsets must not have nulls");
+      }
+    }
+    return new ColumnVector(transform(getNativeView(), udf, isPtx,
+        outputType.getTypeId().getNativeId(), outputType.getScale(),
+        userData != null, userData == null ? 0 : userData.getAddress(),
+        stringOffsets == null ? 0 : stringOffsets.getNativeView()));
   }
 
   /**
@@ -3023,7 +3122,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert regexProg != null : "regex program is null";
     assert limit != 0 && limit != 1 : "split limit == 0 and limit == 1 are not supported";
-    return new Table(stringSplitRe(this.getNativeView(), regexProg.pattern(), regexProg.combinedFlags(),
+    return Table.fromRowCountAndColumns(stringSplitRe(this.getNativeView(), regexProg.pattern(), regexProg.combinedFlags(),
                                    regexProg.capture().nativeId, limit));
   }
 
@@ -3059,7 +3158,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert delimiter != null : "delimiter is null";
     assert limit != 0 && limit != 1 : "split limit == 0 and limit == 1 are not supported";
-    return new Table(stringSplit(this.getNativeView(), delimiter, limit));
+    return Table.fromRowCountAndColumns(stringSplit(this.getNativeView(), delimiter, limit));
   }
 
   /**
@@ -3876,7 +3975,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * ```
    * Any null string entries return corresponding null output column entries.
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    *
    * @param pattern Regex pattern to match to each string.
    * @return New ColumnVector of boolean results for each string.
@@ -3898,7 +3997,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * ```
    * Any null string entries return corresponding null output column entries.
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    *
    * @param regexProg Regex program to match to each string.
    * @return New ColumnVector of boolean results for each string.
@@ -3922,7 +4021,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * ```
    * Any null string entries return corresponding null output column entries.
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    *
    * @param pattern Regex pattern to match to each string.
    * @return New ColumnVector of boolean results for each string.
@@ -3944,7 +4043,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * ```
    * Any null string entries return corresponding null output column entries.
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    *
    * @param regexProg Regex program to match to each string.
    * @return New ColumnVector of boolean results for each string.
@@ -3963,7 +4062,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * does not match. Any null inputs also result in null output entries.
    *
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    * @param pattern the pattern to use
    * @return the table of extracted matches
    * @throws CudfException if any error happens including if the RE does
@@ -3980,7 +4079,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * does not match. Any null inputs also result in null output entries.
    *
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    * @param regexProg the regex program to use
    * @return the table of extracted matches
    * @throws CudfException if any error happens including if the regex
@@ -3989,7 +4088,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   public final Table extractRe(RegexProgram regexProg) throws CudfException {
     assert type.equals(DType.STRING) : "column type must be a String";
     assert regexProg != null : "regex program may not be null";
-    return new Table(extractRe(this.getNativeView(), regexProg.pattern(),
+    return Table.fromRowCountAndColumns(extractRe(this.getNativeView(), regexProg.pattern(),
                                regexProg.combinedFlags(), regexProg.capture().nativeId));
   }
 
@@ -3998,7 +4097,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * regular expression group index. Any null inputs also result in null output entries.
    *
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    * @param pattern The regex pattern
    * @param idx The regex group index
    * @return A new column vector of extracted matches
@@ -4016,7 +4115,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
    * regular expression group index. Any null inputs also result in null output entries.
    *
    * For supported regex patterns refer to:
-   * @link https://docs.rapids.ai/api/libcudf/nightly/md_regex.html
+   * @link https://docs.nvidia.com/cudf/latest/libcudf/md_regex/
    * @param regexProg The regex program
    * @param idx The regex group index
    * @return A new column vector of extracted matches
@@ -5178,7 +5277,9 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
 
   private static native long containsVector(long valuesHandle, long searchSpaceHandle) throws CudfException;
 
-  private static native long transform(long viewHandle, String udf, boolean isPtx);
+  private static native long transform(long viewHandle, String udf, boolean isPtx,
+      int outputTypeId, int outputScale, boolean hasUserData, long userDataAddress,
+      long stringOffsetsViewHandle);
 
   private static native long clamper(long nativeView, long loScalarHandle, long loScalarReplaceHandle,
                                      long hiScalarHandle, long hiScalarReplaceHandle);
@@ -5237,7 +5338,7 @@ public class ColumnView implements AutoCloseable, BinaryOperable {
   private static native long getNativeOffsetsAddress(long viewHandle) throws CudfException;
   private static native long getNativeOffsetsLength(long viewHandle) throws CudfException;
 
-  private static native long getNativeValidityAddress(long viewHandle) throws CudfException;
+  static native long getNativeValidityAddress(long viewHandle) throws CudfException;
   private static native long getNativeValidityLength(long viewHandle) throws CudfException;
 
   static native long makeCudfColumnView(int type, int scale, long data, long dataSize, long offsets,

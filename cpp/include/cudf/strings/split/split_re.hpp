@@ -39,8 +39,9 @@ struct regex_program;
  * The `pattern` is used to identify the delimiters within a string
  * and splitting stops when either `maxsplit` or the end of the string is reached.
  *
- * An empty input string will produce a corresponding empty string in the
- * corresponding row of the first column.
+ * An empty input string will produce an empty string in the corresponding row
+ * of the first column, and also of the second column if the pattern matches
+ * an empty string.
  * A null row will produce corresponding null rows in the output table.
  *
  * The regex_program's regex_flags are ignored.
@@ -61,8 +62,6 @@ struct regex_program;
  *       ["bc def_g", "_bc", "ab cd", "cd "] ]
  * @endcode
  *
- * @throw cudf::logic_error if `pattern` is empty.
- *
  * @param input A column of string elements to be split
  * @param prog Regex program instance
  * @param maxsplit Maximum number of splits to perform.
@@ -74,9 +73,9 @@ struct regex_program;
 std::unique_ptr<table> split_re(
   strings_column_view const& input,
   regex_program const& prog,
-  size_type maxsplit                = -1,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  size_type maxsplit        = -1,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Splits strings elements into a table of strings columns using a
@@ -95,8 +94,9 @@ std::unique_ptr<table> split_re(
  * and splitting stops when either `maxsplit` or the beginning of the string
  * is reached.
  *
- * An empty input string will produce a corresponding empty string in the
- * corresponding row of the first column.
+ * An empty input string will produce an empty string in the corresponding row
+ * of the first column, and also of the second column if the pattern matches
+ * an empty string.
  * A null row will produce corresponding null rows in the output table.
  *
  * The regex_program's regex_flags are ignored.
@@ -117,8 +117,6 @@ std::unique_ptr<table> split_re(
  *       ["g", "bc", "cd", "cd "] ]
  * @endcode
  *
- * @throw cudf::logic_error if `pattern` is empty.
- *
  * @param input A column of string elements to be split
  * @param prog Regex program instance
  * @param maxsplit Maximum number of splits to perform.
@@ -130,9 +128,9 @@ std::unique_ptr<table> split_re(
 std::unique_ptr<table> rsplit_re(
   strings_column_view const& input,
   regex_program const& prog,
-  size_type maxsplit                = -1,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  size_type maxsplit        = -1,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Splits strings elements into a list column of strings
@@ -150,7 +148,8 @@ std::unique_ptr<table> rsplit_re(
  * The `pattern` is used to identify the delimiters within a string
  * and splitting stops when either `maxsplit` or the end of the string is reached.
  *
- * An empty input string will produce a corresponding empty list item output row.
+ * An empty input string will produce an output row with one empty string,
+ * or two if the pattern matches an empty string.
  * A null row will produce a corresponding null output row.
  *
  * The regex_program's regex_flags are ignored.
@@ -173,8 +172,6 @@ std::unique_ptr<table> rsplit_re(
  *       ["ab", "cd "] ]
  * @endcode
  *
- * @throw cudf::logic_error if `pattern` is empty.
- *
  * See the @ref md_regex "Regex Features" page for details on patterns supported by this API.
  *
  * @param input A column of string elements to be split
@@ -188,9 +185,9 @@ std::unique_ptr<table> rsplit_re(
 std::unique_ptr<column> split_record_re(
   strings_column_view const& input,
   regex_program const& prog,
-  size_type maxsplit                = -1,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  size_type maxsplit        = -1,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Splits strings elements into a list column of strings using the given
@@ -210,7 +207,8 @@ std::unique_ptr<column> split_record_re(
  * and splitting stops when either `maxsplit` or the beginning of the string
  * is reached.
  *
- * An empty input string will produce a corresponding empty list item output row.
+ * An empty input string will produce an output row with one empty string,
+ * or two if the pattern matches an empty string.
  * A null row will produce a corresponding null output row.
  *
  * The regex_program's regex_flags are ignored.
@@ -235,8 +233,6 @@ std::unique_ptr<column> split_record_re(
  *
  * See the @ref md_regex "Regex Features" page for details on patterns supported by this API.
  *
- * @throw cudf::logic_error if `pattern` is empty.
- *
  * @param input A column of string elements to be split
  * @param prog Regex program instance
  * @param maxsplit Maximum number of splits to perform.
@@ -248,9 +244,9 @@ std::unique_ptr<column> split_record_re(
 std::unique_ptr<column> rsplit_record_re(
   strings_column_view const& input,
   regex_program const& prog,
-  size_type maxsplit                = -1,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref());
+  size_type maxsplit        = -1,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /** @} */  // end of doxygen group
 }  // namespace strings

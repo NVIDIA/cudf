@@ -15,10 +15,13 @@
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cuda/iterator>
 
 #include <algorithm>
+#include <iterator>
+#include <ranges>
 #include <string>
 #include <utility>
 
@@ -48,6 +51,7 @@ namespace {
 }  // namespace
 
 template <operator_transform mode>
+  requires(mode == operator_transform::INVERT or mode == operator_transform::NEGATE)
 std::optional<ast::ast_operator> transform_operator(ast::ast_operator op)
 {
   if constexpr (mode == operator_transform::INVERT) {
@@ -120,6 +124,20 @@ bool is_boolean_valued(ast::expression const& expr)
   }
 }
 
+bool is_membership_queryable(cudf::data_type column_type, ast::literal const& literal)
+{
+  CUDF_EXPECTS(column_type.id() == literal.get_data_type().id(),
+               "Mismatched predicate column and literal types");
+  // Booleans and non-comparable compound types cannot be queried
+  if (column_type.id() == cudf::type_id::BOOL8 or
+      (cudf::is_compound(column_type) and column_type.id() != cudf::type_id::STRING)) {
+    return false;
+  }
+  // A decimal literal with a different scale cannot be queried
+  return not cudf::is_fixed_point(column_type) or
+         column_type.scale() == literal.get_data_type().scale();
+}
+
 unary_operand extract_unary_operand(ast::operation const& expr)
 {
   auto const& operands = expr.get_operands();
@@ -170,11 +188,11 @@ parquet_filter_normalizer::parquet_filter_normalizer(
 {
   if (!expr.has_value()) { return; }
   // create map for column name.
-  std::transform(metadata.schema_info.cbegin(),
-                 metadata.schema_info.cend(),
-                 cuda::counting_iterator<std::size_t>{0},
-                 std::inserter(_column_name_to_index, _column_name_to_index.end()),
-                 [](auto const& sch, auto index) { return std::make_pair(sch.name, index); });
+  std::ranges::transform(
+    metadata.schema_info,
+    std::views::iota(std::size_t{0}, metadata.schema_info.size()),
+    std::inserter(_column_name_to_index, _column_name_to_index.end()),
+    [](auto const& sch, auto index) { return std::make_pair(sch.name, index); });
 
   expr.value().get().accept(*this);
 }
@@ -281,7 +299,11 @@ std::reference_wrapper<ast::expression const> parquet_filter_normalizer::visit(
   if (operator_arity == 2) {
     _operators.emplace_back(op, new_operands.front(), new_operands.back());
   } else if (operator_arity == 1) {
-    _operators.emplace_back(op, new_operands.front());
+    if (expr.get_target_scale().has_value()) {
+      _operators.emplace_back(op, new_operands.front(), expr.get_target_scale().value());
+    } else {
+      _operators.emplace_back(op, new_operands.front());
+    }
   }
   _converted_expr = std::reference_wrapper<ast::expression const>(_operators.back());
   return std::reference_wrapper<ast::expression const>(_operators.back());
@@ -351,16 +373,14 @@ std::vector<std::string> names_from_expression::to_vector() &&
           std::make_move_iterator(_column_names.end())};
 }
 
-offset_column_references::offset_column_references(
-  std::optional<std::reference_wrapper<ast::expression const>> expr, size_type offset)
-  : _offset{offset}
+row_filter_expression_converter::row_filter_expression_converter(
+  ast::expression const& expr, size_type offset, std::span<data_type const> col_types)
+  : _offset{offset}, _col_types{col_types}, _converted_expr{expr}
 {
-  if (not expr.has_value()) { return; }
-  if (offset == 0) {
-    _converted_expr = expr;
-    return;
-  }
-  _converted_expr = expr.value().get().accept(*this);
+  CUDF_EXPECTS(std::cmp_less_equal(offset, col_types.size()),
+               "Number of prepended columns exceeds the number of input columns",
+               std::invalid_argument);
+  _converted_expr = expr.accept(*this);
 }
 
 std::optional<std::reference_wrapper<ast::expression const>>
@@ -369,38 +389,60 @@ parquet_filter_normalizer::get_converted_expr() const
   return _converted_expr;
 }
 
-std::optional<std::reference_wrapper<ast::expression const>>
-offset_column_references::get_converted_expr() const
-{
-  return _converted_expr;
-}
-
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::literal const& expr)
 {
   return expr;
 }
 
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::column_reference const& expr)
 {
   return _tree.push(
     ast::column_reference{expr.get_column_index() + _offset, expr.get_table_source()});
 }
 
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::operation const& expr)
 {
+  if (expr.get_operator() == ast::ast_operator::IS_NULL) {
+    auto const operand = extract_unary_operand(expr);
+    if (operand.operand_type == operand_kind::COLUMN_REF) {
+      auto const col_idx = operand.col_ref->get_column_index() + _offset;
+      CUDF_EXPECTS(std::cmp_less(col_idx, _col_types.size()),
+                   "Column index in the filter expression is out of range",
+                   std::out_of_range);
+      if (cudf::is_nested(_col_types[col_idx])) {
+        // Reference the null check column of `col_idx`, appended after the input columns
+        auto const it   = std::ranges::find(_null_check_cols, col_idx);
+        auto const slot = std::distance(_null_check_cols.begin(), it);
+        if (it == _null_check_cols.end()) { _null_check_cols.push_back(col_idx); }
+        return _tree.push(ast::column_reference{static_cast<size_type>(_col_types.size() + slot)});
+      }
+    }
+  }
+
   auto const new_operands = visit_operands(expr.get_operands());
   auto const arity        = cudf::ast::detail::ast_operator_arity(expr.get_operator());
-  if (arity == 1) { return _tree.push(ast::operation{expr.get_operator(), new_operands.front()}); }
+  if (arity == 1) {
+    return expr.get_target_scale().has_value()
+             ? _tree.push(ast::operation{
+                 expr.get_operator(), new_operands.front(), expr.get_target_scale().value()})
+             : _tree.push(ast::operation{expr.get_operator(), new_operands.front()});
+  }
   return _tree.push(ast::operation{expr.get_operator(), new_operands.front(), new_operands.back()});
 }
 
-std::reference_wrapper<ast::expression const> offset_column_references::visit(
+std::reference_wrapper<ast::expression const> row_filter_expression_converter::visit(
   ast::column_name_reference const&)
 {
-  CUDF_FAIL("Column name references are not supported in column reference offsetter");
+  CUDF_FAIL("Column name references are not supported in the normalized Parquet filter");
+}
+
+std::tuple<ast::tree, std::reference_wrapper<ast::expression const>, std::vector<size_type>>
+row_filter_expression_converter::get_converted_expr() &&
+{
+  return {std::move(_tree), _converted_expr, std::move(_null_check_cols)};
 }
 
 [[nodiscard]] std::unordered_map<cudf::size_type, std::string> map_column_indices_to_names(
@@ -483,6 +525,178 @@ std::reference_wrapper<ast::expression const> offset_column_references::visit(
   return column_indices_to_names;
 }
 
+parquet_expression_simplifier::parquet_expression_simplifier(
+  std::span<cudf::data_type const> output_dtypes)
+  : _output_dtypes{output_dtypes}
+{
+}
+
+simplified_expression_opt parquet_expression_simplifier::simplify_unary_op(
+  ast::ast_operator, ast::column_reference const&)
+{
+  return std::nullopt;
+}
+
+simplified_expression_opt parquet_expression_simplifier::simplify_negated_unary_op(
+  ast::ast_operator, ast::column_reference const&)
+{
+  return std::nullopt;
+}
+
+simplified_expression_opt parquet_expression_simplifier::simplify_negated_comparison(
+  ast::ast_operator, ast::column_reference const&, ast::literal const&)
+{
+  return std::nullopt;
+}
+
+void parquet_expression_simplifier::validate_column_reference(
+  ast::column_reference const& col_ref) const
+{
+  CUDF_EXPECTS(col_ref.get_table_source() == ast::table_reference::LEFT,
+               "Parquet filter expressions only support left-table column references",
+               std::invalid_argument);
+  auto const col_index = col_ref.get_column_index();
+  CUDF_EXPECTS(col_index >= 0 and std::cmp_less(col_index, _output_dtypes.size()),
+               std::format("Parquet filter column index {} is out of range of {} output columns",
+                           col_index,
+                           _output_dtypes.size()),
+               std::out_of_range);
+}
+
+void parquet_expression_simplifier::validate_operands(ast::expression const& expr) const
+{
+  // Validate column references and traverse operations. Literals don't really need validation.
+  if (auto const* col_ref = dynamic_cast<ast::column_reference const*>(&expr); col_ref != nullptr) {
+    validate_column_reference(*col_ref);
+    CUDF_EXPECTS(not cudf::is_nested(_output_dtypes[col_ref->get_column_index()]),
+                 "Nested columns are only supported as operands of `IS_NULL` in Parquet filters",
+                 std::invalid_argument);
+  } else if (auto const* operation = dynamic_cast<ast::operation const*>(&expr);
+             operation != nullptr) {
+    auto const is_null = operation->get_operator() == ast::ast_operator::IS_NULL;
+    for (auto const& operand : operation->get_operands()) {
+      // Nested columns are only valid directly under IS_NULL as only their validity is known
+      auto const* ref = dynamic_cast<ast::column_reference const*>(&operand.get());
+      if (is_null and ref != nullptr) {
+        validate_column_reference(*ref);
+      } else {
+        validate_operands(operand.get());
+      }
+    }
+  } else if (dynamic_cast<ast::column_name_reference const*>(&expr) != nullptr) {
+    // Column name references must not exist in the normalized filter expression
+    CUDF_FAIL("Column name references are not supported in normalized Parquet filter expressions");
+  }
+}
+
+simplified_expression_opt parquet_expression_simplifier::simplify_negation(
+  ast::expression const& operand)
+{
+  auto const* operation = dynamic_cast<ast::operation const*>(&operand);
+  if (operation == nullptr) { return std::nullopt; }
+
+  // Unary operation
+  if (cudf::ast::detail::ast_operator_arity(operation->get_operator()) == 1) {
+    auto const [kind, col_ref] = extract_unary_operand(*operation);
+    if (kind != operand_kind::COLUMN_REF) { return std::nullopt; }
+    return simplify_negated_unary_op(operation->get_operator(), *col_ref);
+  }
+
+  // Binary operation
+  auto const [op, lhs_kind, rhs_kind, col_ref, literal] = extract_binary_operands(*operation);
+  if (lhs_kind != operand_kind::COLUMN_REF or rhs_kind != operand_kind::LITERAL) {
+    return std::nullopt;
+  }
+  return simplify_negated_comparison(op, *col_ref, *literal);
+}
+
+simplified_expression_opt parquet_expression_simplifier::combine_logical_operands(
+  ast::ast_operator op, simplified_expression_opt lhs, simplified_expression_opt rhs)
+{
+  using cudf::ast::ast_operator;
+
+  switch (op) {
+    // An AND operand that cannot filter can be dropped. The remaining expression still keeps every
+    // row the filter might match.
+    case ast_operator::LOGICAL_AND: [[fallthrough]];
+    case ast_operator::NULL_LOGICAL_AND:
+      if (lhs.has_value() and rhs.has_value()) {
+        return _tree.push(ast::operation{ast_operator::NULL_LOGICAL_AND, lhs.value(), rhs.value()});
+      }
+      return lhs.has_value() ? lhs : rhs;
+
+    // An OR operand that cannot filter must return std::nullopt.
+    case ast_operator::LOGICAL_OR: [[fallthrough]];
+    case ast_operator::NULL_LOGICAL_OR:
+      if (lhs.has_value() and rhs.has_value()) {
+        return _tree.push(ast::operation{ast_operator::NULL_LOGICAL_OR, lhs.value(), rhs.value()});
+      }
+      return std::nullopt;
+
+    default: CUDF_UNREACHABLE("Invalid operator for expression combination");
+  }
+}
+
+simplified_expression_opt parquet_expression_simplifier::simplify_expr(ast::expression const& expr)
+{
+  // Validate operands and simplify the expression
+  validate_operands(expr);
+  return simplify_expr_impl(expr);
+}
+
+simplified_expression_opt parquet_expression_simplifier::simplify_expr_impl(
+  ast::expression const& expr)
+{
+  using cudf::ast::ast_operator;
+
+  auto const* operation = dynamic_cast<ast::operation const*>(&expr);
+
+  // A column reference or literal cannot be simplified
+  if (operation == nullptr) { return std::nullopt; }
+
+  auto const input_op = operation->get_operator();
+
+  // Unary operation
+  if (cudf::ast::detail::ast_operator_arity(input_op) == 1) {
+    auto const [kind, col_ref] = extract_unary_operand(*operation);
+
+    if (kind == operand_kind::COLUMN_REF) { return simplify_unary_op(input_op, *col_ref); }
+
+    // `parquet_filter_normalizer` has already pushed negations to the leaves, but only where an
+    // exact rewrite exists, so `NOT` over an operation still reaches here.
+    if (input_op == ast_operator::NOT) {
+      return simplify_negation(operation->get_operands().front().get());
+    }
+
+    return std::nullopt;
+  }
+
+  auto const& operands = operation->get_operands();
+
+  // Combine simplified logical operands.
+  switch (input_op) {
+    case ast_operator::LOGICAL_AND: [[fallthrough]];
+    case ast_operator::NULL_LOGICAL_AND: [[fallthrough]];
+    case ast_operator::LOGICAL_OR: [[fallthrough]];
+    case ast_operator::NULL_LOGICAL_OR: {
+      auto lhs = simplify_expr_impl(operands.front().get());
+      auto rhs = simplify_expr_impl(operands.back().get());
+      return combine_logical_operands(input_op, lhs, rhs);
+    }
+    default: break;
+  }
+
+  // Binary operation, with `lit op col` normalized to `col op lit`
+  auto const [op, lhs_kind, rhs_kind, col_ref, literal] = extract_binary_operands(*operation);
+
+  if (lhs_kind == operand_kind::COLUMN_REF and rhs_kind == operand_kind::LITERAL) {
+    return simplify_comparison(op, *col_ref, *literal);
+  }
+
+  // Other binary expressions cannot be evaluated against chunk summaries.
+  return std::nullopt;
+}
+
 [[nodiscard]] std::vector<std::string> get_column_names_in_expression(
   std::optional<std::reference_wrapper<ast::expression const>> expr,
   std::vector<std::string> const& skip_names,
@@ -495,12 +709,13 @@ std::reference_wrapper<ast::expression const> offset_column_references::visit(
 std::optional<std::vector<std::vector<size_type>>> collect_filtered_row_group_indices(
   cudf::table_view table,
   std::reference_wrapper<ast::expression const> ast_expr,
-  host_span<std::vector<size_type> const> input_row_group_indices,
-  cuda::stream_ref stream)
+  std::span<std::vector<size_type> const> input_row_group_indices,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   // Filter the input table using AST expression
-  auto predicate_col = cudf::detail::compute_column(
-    table, ast_expr.get(), stream, cudf::get_current_device_resource_ref());
+  auto predicate_col =
+    cudf::detail::compute_column(table, ast_expr.get(), stream, mr.as_temporary());
   auto predicate = predicate_col->view();
   CUDF_EXPECTS(predicate.type().id() == cudf::type_id::BOOL8,
                "Filter expression must return a boolean column");
@@ -512,7 +727,7 @@ std::optional<std::vector<std::vector<size_type>>> collect_filtered_row_group_in
         cudf::device_span<bitmask_type const>{predicate.null_mask(), num_bitmasks}, stream);
     } else {
       auto bitmask = cudf::detail::make_pinned_vector<bitmask_type>(num_bitmasks, stream);
-      std::fill(bitmask.begin(), bitmask.end(), ~bitmask_type{0});
+      std::ranges::fill(bitmask, ~bitmask_type{0});
       return bitmask;
     }
   }();
@@ -527,9 +742,8 @@ std::optional<std::vector<std::vector<size_type>>> collect_filtered_row_group_in
     stream);
 
   // Return if all are required, or all are nulls.
-  if (predicate.null_count() == predicate.size() or std::all_of(is_row_group_required.cbegin(),
-                                                                is_row_group_required.cend(),
-                                                                [](auto i) { return bool(i); })) {
+  if (predicate.null_count() == predicate.size() or
+      std::ranges::all_of(is_row_group_required, [](auto i) { return bool(i); })) {
     return std::nullopt;
   }
 

@@ -43,6 +43,8 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         bool is_enabled_ignore_missing_columns() except +libcudf_exception_handler
         bool is_enabled_use_jit_filter() noexcept
         bool is_enabled_case_sensitive_names() noexcept
+        bool is_enabled_prepend_source_index_column() noexcept
+        bool is_enabled_output_dict_columns() noexcept
         # setter
 
         void set_source(source_info src) except +libcudf_exception_handler
@@ -70,8 +72,10 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         ) except +libcudf_exception_handler
         void enable_use_pandas_metadata(bool val) except +libcudf_exception_handler
         void set_timestamp_type(data_type type) except +libcudf_exception_handler
-        void set_decimal_width(type_id width) noexcept
+        void set_decimal_width(type_id width) except +libcudf_exception_handler
         void enable_case_sensitive_names(bool val) noexcept
+        void enable_prepend_source_index_column(bool val) noexcept
+        void enable_output_dict_columns(bool val) noexcept
 
         @staticmethod
         parquet_reader_options_builder builder(
@@ -118,7 +122,7 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         ) except +libcudf_exception_handler
         parquet_reader_options_builder& decimal_width(
             type_id width
-        ) noexcept
+        ) except +libcudf_exception_handler
         parquet_reader_options_builder& filter(
             const expression & f
         ) except +libcudf_exception_handler
@@ -126,6 +130,12 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
             bool use_jit_filter
         ) noexcept
         parquet_reader_options_builder& case_sensitive_names(
+            bool val
+        ) noexcept
+        parquet_reader_options_builder& prepend_source_index_column(
+            bool val
+        ) noexcept
+        parquet_reader_options_builder& output_dict_columns(
             bool val
         ) noexcept
         parquet_reader_options build() except +libcudf_exception_handler

@@ -17,11 +17,13 @@
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/dictionary/encode.hpp>
 #include <cudf/io/parquet.hpp>
+#include <cudf/reduction/distinct_count.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/transform.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/bit.hpp>
 
 #include <rmm/device_buffer.hpp>
 
@@ -57,9 +59,9 @@ std::string make_value_string(int value)
   return std::string{utf8_prefixes[value % utf8_prefixes.size()]} + "_" + std::to_string(value);
 }
 
-cudf::test::strings_column_wrapper make_low_cardinality_strings()
+cudf::test::strings_column_wrapper make_low_cardinality_strings(unsigned int col_seed = seed)
 {
-  std::mt19937 engine(seed);
+  std::mt19937 engine(col_seed);
   std::uniform_int_distribution<int> value_dist(0, cardinality - 1);
   std::bernoulli_distribution null_dist(null_probability);
 
@@ -95,8 +97,11 @@ std::unique_ptr<cudf::column> make_low_cardinality_lists_of_strings()
   auto offsets_col =
     cudf::test::fixed_width_column_wrapper<int32_t>(offsets.begin(), offsets.end()).release();
 
-  return cudf::make_lists_column(
-    num_rows, std::move(offsets_col), child.release(), 0, rmm::device_buffer{});
+  return cudf::make_lists_column(num_rows,
+                                 std::move(offsets_col),
+                                 child.release(),
+                                 0,
+                                 cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 void write_parquet(cudf::table_view const& input, std::string const& filepath)
@@ -167,6 +172,24 @@ void write_parquet_adaptive(cudf::table_view const& input,
   cudf::io::write_parquet(options);
 }
 
+// Build a  flat, low-cardinality string column in which one entire row group is all-null while
+// every other row group is normal low-cardinality data. The column is returned as a DICTIONARY32
+// column when `output_dict_columns` is enabled.
+cudf::test::strings_column_wrapper make_strings_with_null_row_group()
+{
+  std::mt19937 engine(seed);
+  std::uniform_int_distribution<int> value_dist(0, cardinality - 1);
+
+  auto const null_row_group = 2;  // every row in this row group is null
+  std::vector<std::string> strings(num_rows);
+  std::vector<bool> valids(num_rows);
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    strings[i] = make_value_string(value_dist(engine));
+    valids[i]  = (i / row_group_size) != null_row_group;
+  }
+  return cudf::test::strings_column_wrapper(strings.begin(), strings.end(), valids.begin());
+}
+
 }  // namespace
 
 struct ParquetReaderDictTest : public cudf::test::BaseFixture {};
@@ -176,18 +199,25 @@ struct ParquetReaderDictTest : public cudf::test::BaseFixture {};
 // should match the original input.
 TEST_F(ParquetReaderDictTest, FlatStringDictTranscode)
 {
-  auto input_col = make_low_cardinality_strings();
+  auto const short_strings = make_low_cardinality_strings();
+  // Append a final row group whose dictionary entries all exceed the 4 KiB parser window.
+  // Each length prefix advances the cursor beyond the window, requiring another refill.
+  auto const long_strings = cudf::test::strings_column_wrapper{
+    std::string(4097, 'a'), std::string(8193, 'b'), std::string(12289, 'c')};
+  auto const input_col =
+    cudf::concatenate(std::vector<cudf::column_view>{short_strings, long_strings});
+  auto const input_view = input_col->view();
 
-  auto const input_tbl = cudf::table_view{{input_col}};
+  auto const input_tbl = cudf::table_view{{input_view}};
   auto const filepath  = temp_env->get_temp_filepath("FlatStringDictTranscode.parquet");
   write_parquet(input_tbl, filepath);
 
-  auto const dict_input      = cudf::dictionary::encode(input_col);
+  auto const dict_input      = cudf::dictionary::encode(input_view);
   auto const dict_input_view = cudf::dictionary_column_view(dict_input->view());
   auto const decoded_input   = cudf::dictionary::decode(dict_input_view);
 
   auto const read_table = read_parquet_as_dict(filepath).tbl;
-  ASSERT_EQ(read_table->num_rows(), num_rows);
+  ASSERT_EQ(read_table->num_rows(), input_view.size());
   ASSERT_EQ(read_table->num_columns(), 1);
 
   auto const read_col = read_table->view().column(0);
@@ -197,7 +227,7 @@ TEST_F(ParquetReaderDictTest, FlatStringDictTranscode)
   cudf::dictionary_column_view dict_read_view(read_col);
   auto const decoded_read = cudf::dictionary::decode(dict_read_view);
 
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(input_col, decoded_read->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(input_view, decoded_read->view());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(decoded_input->view(), decoded_read->view());
 }
 
@@ -309,28 +339,71 @@ TEST_F(ParquetReaderDictTest, SlicedFlatStringDictTranscode)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(sliced, decoded_read->view());
 }
 
-// Non-happy test (Fast path ineligible): a filter combined with `output_dict_columns`. A filter
-// forces the direct transcode fast path off (predicates evaluate on materialized STRING columns);
-// `finalize_output` still encodes the surviving rows to DICTIONARY32 after the filter is applied.
-// The key column is projected through unchanged.
+namespace {
+
+// A low-cardinality string column whose rows dropped by `predicate` (false or null) take values
+// that no surviving row has. Under a filter, the direct transcode fast path keeps every Parquet
+// dictionary entry of the surviving row groups as a key, while the post-filter fallback encode
+// keeps only the surviving values, so the two paths are told apart by the key count.
+cudf::test::strings_column_wrapper make_carried_strings(cudf::column_view const& predicate,
+                                                        unsigned int col_seed = seed + 1)
+{
+  auto const [kept, kept_mask] = cudf::test::to_host<bool>(predicate);
+
+  std::mt19937 engine(col_seed);
+  std::uniform_int_distribution<int> value_dist(0, cardinality - 1);
+  std::bernoulli_distribution null_dist(null_probability);
+
+  std::vector<std::string> strings(num_rows);
+  std::vector<bool> valids(num_rows);
+  for (cudf::size_type i = 0; i < num_rows; ++i) {
+    bool const is_kept = kept[i] and (kept_mask.empty() or cudf::bit_is_set(kept_mask.data(), i));
+    strings[i]         = make_value_string(value_dist(engine) + (is_kept ? 0 : cardinality));
+    valids[i]          = not null_dist(engine);
+  }
+
+  return cudf::test::strings_column_wrapper(strings.begin(), strings.end(), valids.begin());
+}
+
+void expect_dictionary_of(cudf::column_view const& expected, cudf::column_view const& read)
+{
+  ASSERT_EQ(read.type().id(), cudf::type_id::DICTIONARY32);
+  auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view(read));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, decoded->view());
+}
+
+// Checks that a `make_carried_strings` column took the direct transcode fast path.
+void expect_fast_path_keys(cudf::column_view const& expected, cudf::column_view const& read)
+{
+  auto const num_keys = cudf::dictionary_column_view(read).keys_size();
+  auto const num_surviving_values =
+    cudf::distinct_count(expected, cudf::null_policy::EXCLUDE, cudf::nan_policy::NAN_IS_VALID);
+  EXPECT_GT(num_keys, num_surviving_values)
+    << "Expected the Parquet dictionary entries of dropped rows among the keys";
+}
+
+}  // namespace
+
+// A filter combined with `output_dict_columns`. The filter references only the key column, so the
+// string column still takes the direct transcode fast path and the filter is applied to its
+// DICTIONARY32 column. The key column is projected through unchanged.
 TEST_F(ParquetReaderDictTest, FilterWithOutputDictColumns)
 {
-  auto key_col = make_int_key_column();
-  auto str_col = make_low_cardinality_strings();
-
-  auto const input_tbl = cudf::table_view{{key_col, str_col}};
-  auto const filepath  = temp_env->get_temp_filepath("FilterWithOutputDictColumns.parquet");
-  write_parquet(input_tbl, filepath);
-
   // Filter: key column (col 0) >= num_rows / 2.
   auto literal_value = cudf::numeric_scalar<int32_t>(num_rows / 2);
   auto literal       = cudf::ast::literal(literal_value);
   auto col_ref       = cudf::ast::column_reference(0);
   auto filter_expr = cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
 
-  // Expected result: apply the same predicate to the input table on host-visible data.
-  auto const predicate = cudf::compute_column(input_tbl, filter_expr);
-  auto const expected  = cudf::apply_retention_mask(input_tbl, predicate->view());
+  auto key_col         = make_int_key_column();
+  auto const predicate = cudf::compute_column(cudf::table_view{{key_col}}, filter_expr);
+  auto str_col         = make_carried_strings(predicate->view());
+
+  auto const input_tbl = cudf::table_view{{key_col, str_col}};
+  auto const filepath  = temp_env->get_temp_filepath("FilterWithOutputDictColumns.parquet");
+  write_parquet(input_tbl, filepath);
+
+  auto const expected = cudf::apply_retention_mask(input_tbl, predicate->view());
   ASSERT_LT(expected->num_rows(), num_rows) << "filter must remove some rows to be meaningful";
 
   auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
@@ -344,11 +417,47 @@ TEST_F(ParquetReaderDictTest, FilterWithOutputDictColumns)
   // Key column: unchanged INT32.
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(0), read_table->view().column(0));
 
-  // String column: DICTIONARY32 via the post-filter fallback encode; decodes to the surviving rows.
+  // String column: DICTIONARY32 via the direct transcode fast path; decodes to the surviving rows.
   auto const read_str = read_table->view().column(1);
-  ASSERT_EQ(read_str.type().id(), cudf::type_id::DICTIONARY32);
-  auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view(read_str));
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(1), decoded->view());
+  expect_dictionary_of(expected->view().column(1), read_str);
+  expect_fast_path_keys(expected->view().column(1), read_str);
+}
+
+// A filter on one string column: that column is materialized as STRING for the filter and encoded
+// after it, while the unreferenced string column takes the direct transcode fast path.
+TEST_F(ParquetReaderDictTest, FilterOnStringColumnWithOutputDictColumns)
+{
+  auto literal_value = cudf::string_scalar(make_value_string(1));
+  auto literal       = cudf::ast::literal(literal_value);
+  auto col_ref       = cudf::ast::column_reference(1);
+  auto filter_expr   = cudf::ast::operation(cudf::ast::ast_operator::NOT_EQUAL, col_ref, literal);
+
+  auto key_col      = make_int_key_column();
+  auto filtered_col = make_low_cardinality_strings();
+  auto const predicate =
+    cudf::compute_column(cudf::table_view{{key_col, filtered_col}}, filter_expr);
+  auto carried_col = make_carried_strings(predicate->view());
+
+  auto const input_tbl = cudf::table_view{{key_col, filtered_col, carried_col}};
+  auto const filepath =
+    temp_env->get_temp_filepath("FilterOnStringColumnWithOutputDictColumns.parquet");
+  write_parquet(input_tbl, filepath);
+
+  auto const expected = cudf::apply_retention_mask(input_tbl, predicate->view());
+  ASSERT_LT(expected->num_rows(), num_rows) << "filter must remove some rows to be meaningful";
+
+  auto const read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                           .output_dict_columns(true)
+                           .filter(filter_expr)
+                           .build();
+  auto const read_table = cudf::io::read_parquet(read_opts).tbl;
+  ASSERT_EQ(read_table->num_columns(), 3);
+  ASSERT_EQ(read_table->num_rows(), expected->num_rows());
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view().column(0), read_table->view().column(0));
+  expect_dictionary_of(expected->view().column(1), read_table->view().column(1));
+  expect_dictionary_of(expected->view().column(2), read_table->view().column(2));
+  expect_fast_path_keys(expected->view().column(2), read_table->view().column(2));
 }
 
 // Non-happy test (Fast path ineligible): a column whose chunks mix dictionary and PLAIN data pages.
@@ -484,4 +593,99 @@ TEST_F(ParquetReaderDictTest, MultiColumnMixedEligibility)
   auto const read_key = read_table->view().column(2);
   ASSERT_EQ(read_key.type().id(), cudf::type_id::INT32);
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(key_col, read_key);
+}
+
+// Test to check if keys across multiple row groups are unique.
+TEST_F(ParquetReaderDictTest, MultiRowGroupKeysAreUnique)
+{
+  auto input_col = make_low_cardinality_strings();
+
+  auto const input_tbl = cudf::table_view{{input_col}};
+  auto const filepath  = temp_env->get_temp_filepath("MultiRowGroupKeysAreUnique.parquet");
+  write_parquet(input_tbl, filepath);
+
+  auto const read_table = read_parquet_as_dict(filepath).tbl;
+  ASSERT_EQ(read_table->num_columns(), 1);
+  auto const read_col = read_table->view().column(0);
+  ASSERT_EQ(read_col.type().id(), cudf::type_id::DICTIONARY32);
+
+  cudf::dictionary_column_view const dict_view(read_col);
+  auto const keys = dict_view.keys();
+
+  // Keys must be unique and no larger than the source cardinality; a stacked-but-not-deduplicated
+  // dictionary would carry up to (number of row groups) times more keys.
+  auto const num_distinct =
+    cudf::distinct_count(keys, cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID);
+  EXPECT_EQ(num_distinct, keys.size());
+  EXPECT_LE(keys.size(), cardinality);
+
+  // Check if the decoded column is equal to the original input.
+  auto const decoded = cudf::dictionary::decode(dict_view);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(input_col, decoded->view());
+}
+
+// Test to check if keys across multiple string columns are unique.
+TEST_F(ParquetReaderDictTest, MultiStringColumnsDictTranscode)
+{
+  auto col_a = make_low_cardinality_strings();  // default seed
+  auto col_b = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
+
+  auto const input_tbl = cudf::table_view{{col_a, col_b}};
+  auto const filepath  = temp_env->get_temp_filepath("MultiStringColumnsDictTranscode.parquet");
+  write_parquet(input_tbl, filepath);  // row_group_size rows/group -> multiple row groups
+
+  auto const read_table = read_parquet_as_dict(filepath).tbl;
+  ASSERT_EQ(read_table->num_rows(), num_rows);
+  ASSERT_EQ(read_table->num_columns(), 2);
+
+  auto const read_a = read_table->view().column(0);
+  auto const read_b = read_table->view().column(1);
+  ASSERT_EQ(read_a.type().id(), cudf::type_id::DICTIONARY32);
+  ASSERT_EQ(read_b.type().id(), cudf::type_id::DICTIONARY32);
+
+  // Keys must be deduplicated in both columns -- the strided multi-column branch must produce
+  // unique keys (no larger than the cardinality) just like the contiguous single-column path.
+  for (auto const& read_col : {read_a, read_b}) {
+    auto const keys = cudf::dictionary_column_view(read_col).keys();
+    auto const num_distinct =
+      cudf::distinct_count(keys, cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID);
+    EXPECT_EQ(num_distinct, keys.size());
+    EXPECT_LE(keys.size(), cardinality);
+  }
+
+  auto const decoded_a = cudf::dictionary::decode(cudf::dictionary_column_view(read_a));
+  auto const decoded_b = cudf::dictionary::decode(cudf::dictionary_column_view(read_b));
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_a, decoded_a->view());
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(col_b, decoded_b->view());
+}
+
+// An otherwise-eligible flat string column with one entirely-null row group. That row group has no
+// dictionary entries, so its chunk contributes rows but zero keys.The reader must return a
+// DICTIONARY32 column with deduplicated keys that decodes back to the original input.
+TEST_F(ParquetReaderDictTest, NullRowGroupDictTranscode)
+{
+  auto input_col = make_strings_with_null_row_group();
+
+  auto const input_tbl = cudf::table_view{{input_col}};
+  auto const filepath  = temp_env->get_temp_filepath("NullRowGroupDictTranscode.parquet");
+  write_parquet(input_tbl, filepath);  // row_group_size rows/group -> one group is fully null
+
+  auto const read_table = read_parquet_as_dict(filepath).tbl;
+  ASSERT_EQ(read_table->num_rows(), num_rows);
+  ASSERT_EQ(read_table->num_columns(), 1);
+
+  auto const read_col = read_table->view().column(0);
+  ASSERT_EQ(read_col.type().id(), cudf::type_id::DICTIONARY32);
+
+  cudf::dictionary_column_view const dict_view(read_col);
+  auto const keys = dict_view.keys();
+
+  // The all-null row group adds no keys; keys stay deduplicated across the surviving row groups.
+  auto const num_distinct =
+    cudf::distinct_count(keys, cudf::null_policy::INCLUDE, cudf::nan_policy::NAN_IS_VALID);
+  EXPECT_EQ(num_distinct, keys.size());
+  EXPECT_LE(keys.size(), cardinality);
+
+  auto const decoded = cudf::dictionary::decode(dict_view);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(input_col, decoded->view());
 }

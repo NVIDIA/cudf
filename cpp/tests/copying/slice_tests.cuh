@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -221,15 +221,20 @@ inline std::unique_ptr<cudf::column> make_long_offsets_string_column()
   std::transform(iter, iter + num_chars, chars.begin(), [](cudf::size_type i) {
     return static_cast<int8_t>('a' + (i % 26));
   });
-  rmm::device_buffer d_chars(num_chars, cudf::get_default_stream());
+  cuda::device_buffer<char> d_chars(
+    cudf::get_default_stream(), cudf::get_current_device_resource_ref(), num_chars, cuda::no_init);
   cudf::detail::cuda_memcpy(
-    cudf::device_span<int8_t>{static_cast<int8_t*>(d_chars.data()), d_chars.size()},
+    cudf::device_span<int8_t>{reinterpret_cast<int8_t*>(d_chars.data()), d_chars.size()},
     cudf::host_span<int8_t const>{chars.data(), chars.size()},
     cudf::get_default_stream());
 
   cudf::test::fixed_width_column_wrapper<int64_t> long_offsets{
     0, 20, 40, 60, 80, 100, 500, 600, 700, 1000, 1010};
-  auto str = cudf::make_strings_column(10, long_offsets.release(), std::move(d_chars), 0, {});
+  auto str = cudf::make_strings_column(10,
+                                       long_offsets.release(),
+                                       std::move(d_chars),
+                                       0,
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   cudf::strings_column_view scv(*str);
   CUDF_EXPECTS(scv.offsets().type().id() == cudf::type_id::INT64, "Unexpected short offset type");
 
@@ -238,20 +243,26 @@ inline std::unique_ptr<cudf::column> make_long_offsets_string_column()
 
 inline std::unique_ptr<cudf::column> make_long_offsets_and_chars_string_column()
 {
-  rmm::device_buffer d_chars{size_t{3} * 1024 * 1024 * 1024, cudf::get_default_stream()};
+  cuda::device_buffer<char> d_chars{cudf::get_default_stream(),
+                                    cudf::get_current_device_resource_ref(),
+                                    size_t{3} * 1024 * 1024 * 1024,
+                                    cuda::no_init};
 
   int8_t* charp         = reinterpret_cast<int8_t*>(d_chars.data());
   auto const block_size = 100 * 1024 * 1024;
   // memset a few blocks to known values, leave the rest uninitialized
   int64_t const block_a = 0;
-  cudaMemsetAsync(charp + block_a, 'a', block_size, cudf::get_default_stream());  // first 100 MB
+  cudaMemsetAsync(charp + block_a, 'a', block_size, cudf::get_default_stream().get());
+  // first 100 MB
   int64_t const block_b = block_size;
-  cudaMemsetAsync(charp + block_b, 'b', block_size, cudf::get_default_stream());  // second 100 MB
+  cudaMemsetAsync(charp + block_b, 'b', block_size, cudf::get_default_stream().get());
+  // second 100 MB
   int64_t const block_c = d_chars.size() - (block_size * 2);
-  cudaMemsetAsync(
-    charp + block_c, 'c', block_size, cudf::get_default_stream());  // second-to-last 100 MB
+  cudaMemsetAsync(charp + block_c, 'c', block_size, cudf::get_default_stream().get());
+  // second-to-last 100 MB
   int64_t const block_d = d_chars.size() - block_size;
-  cudaMemsetAsync(charp + block_d, 'd', block_size, cudf::get_default_stream());  // last 100 MB
+  cudaMemsetAsync(charp + block_d, 'd', block_size, cudf::get_default_stream().get());
+  // last 100 MB
 
   // choose some rows that span various boundaries of the blocks
   cudf::test::fixed_width_column_wrapper<int64_t> long_offsets{
@@ -266,7 +277,11 @@ inline std::unique_ptr<cudf::column> make_long_offsets_and_chars_string_column()
     block_d - 1000,
     block_d + (block_size / 2),
     static_cast<int64_t>(d_chars.size())};
-  auto str = cudf::make_strings_column(10, long_offsets.release(), std::move(d_chars), 0, {});
+  auto str = cudf::make_strings_column(10,
+                                       long_offsets.release(),
+                                       std::move(d_chars),
+                                       0,
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   cudf::strings_column_view scv(*str);
   CUDF_EXPECTS(scv.offsets().type().id() == cudf::type_id::INT64, "Unexpected short offset type");
 

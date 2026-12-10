@@ -34,7 +34,7 @@ std::tuple<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> hybrid_sc
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Read parquet sources with the hybrid scan multifile reader in a single step
@@ -54,13 +54,13 @@ std::unique_ptr<cudf::table> hybrid_scan_multifile_single_step(
   std::optional<std::vector<std::string>> const& column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Read parquet sources with the hybrid scan multifile reader using chunked materialization
  *
- * Splits the filtered row groups into read passes via `construct_row_group_passes` and chunks the
- * filter and payload column materialization within each pass.
+ * Splits the filtered row groups into read passes and chunks filter and payload column
+ * materialization within each pass.
  *
  * @param source_info Input source info containing one or more Parquet sources
  * @param filter_expression Filter expression
@@ -77,7 +77,7 @@ chunked_hybrid_scan_multifile(cudf::io::source_info const& source_info,
                               std::optional<std::vector<std::string>> const& payload_column_names,
                               bool case_sensitive_names,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr);
+                              cudf::memory_resources mr);
 
 /**
  * @brief Read parquet sources using chunked materialization and page-level payload I/O
@@ -101,7 +101,7 @@ chunked_sparse_hybrid_scan_multifile(
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Read parquet sources with the hybrid scan multifile reader in a single step using chunked
@@ -122,4 +122,4 @@ std::unique_ptr<cudf::table> chunked_hybrid_scan_multifile_single_step(
   std::optional<std::vector<std::string>> const& column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);

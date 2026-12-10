@@ -13,10 +13,8 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
 #include <cub/device/device_transform.cuh>
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/functional>
 #include <cuda/stream>
@@ -29,13 +27,15 @@ template <bool has_nested_columns>
 [[nodiscard]] bool tables_equal(table_view const& left,
                                 table_view const& right,
                                 null_equality nulls_equal,
-                                cuda::stream_ref stream)
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
 {
-  auto const temp_mr    = cudf::get_current_device_resource_ref();
-  auto const comparator = detail::row::equality::two_table_comparator{left, right, stream, temp_mr};
+  auto const comparator =
+    detail::row::equality::two_table_comparator{left, right, stream, mr.get_temporary_mr()};
   auto const rows_equal = comparator.equal_to<has_nested_columns>(
     nullate::DYNAMIC{has_nested_nulls(left) or has_nested_nulls(right)}, nulls_equal);
-  rmm::device_uvector<bool> eq_rows{static_cast<std::size_t>(left.num_rows()), stream, temp_mr};
+  cuda::device_buffer<bool> eq_rows(
+    stream, mr.get_temporary_mr(), static_cast<std::size_t>(left.num_rows()), cuda::no_init);
   CUDF_CUDA_TRY(cub::DeviceTransform::Transform(
     cuda::counting_iterator<size_type>{0},
     eq_rows.begin(),
@@ -44,8 +44,12 @@ template <bool has_nested_columns>
       return rows_equal(detail::row::lhs_index_type{i}, detail::row::rhs_index_type{i});
     },
     stream.get()));
-  return cudf::detail::reduce(
-    eq_rows.begin(), eq_rows.end(), true, cuda::std::logical_and<bool>{}, stream);
+  return cudf::detail::reduce(eq_rows.begin(),
+                              eq_rows.end(),
+                              true,
+                              cuda::std::logical_and<bool>{},
+                              stream,
+                              mr.as_temporary());
 }
 
 }  // namespace
@@ -53,7 +57,8 @@ template <bool has_nested_columns>
 [[nodiscard]] bool tables_equal(table_view const& left,
                                 table_view const& right,
                                 null_equality nulls_equal,
-                                cuda::stream_ref stream)
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
 {
   if (left.num_rows() != right.num_rows() || left.num_columns() != right.num_columns() ||
       !have_same_types(left, right)) {
@@ -63,18 +68,19 @@ template <bool has_nested_columns>
   }
 
   return cudf::has_nested_columns(left) || cudf::has_nested_columns(right)
-           ? tables_equal<true>(left, right, nulls_equal, stream)
-           : tables_equal<false>(left, right, nulls_equal, stream);
+           ? tables_equal<true>(left, right, nulls_equal, stream, mr)
+           : tables_equal<false>(left, right, nulls_equal, stream, mr);
 }
 }  // namespace detail
 
 bool tables_equal(table_view const& left,
                   table_view const& right,
                   null_equality nulls_equal,
-                  cuda::stream_ref stream)
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::tables_equal(left, right, nulls_equal, stream);
+  return detail::tables_equal(left, right, nulls_equal, stream, mr);
 }
 
 }  // namespace cudf

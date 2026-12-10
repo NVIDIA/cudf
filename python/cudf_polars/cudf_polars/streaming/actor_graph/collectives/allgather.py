@@ -6,12 +6,15 @@ from __future__ import annotations
 
 from typing import TYPE_CHECKING
 
-from cudf_streaming.partition_utils import unpack_and_concat
+from cudf_streaming.partition_utils import unpack_and_concat, unpack_and_concat_cost
+from cudf_streaming.table_chunk import TableChunk, make_table_chunks_available_or_wait
 from rapidsmpf.streaming.coll.allgather import AllGather
+from rapidsmpf.streaming.core.memory_reserve_or_wait import reserve_memory
 
 if TYPE_CHECKING:
+    from types import TracebackType
+
     import pylibcudf as plc
-    from cudf_streaming.table_chunk import TableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
@@ -22,6 +25,8 @@ if TYPE_CHECKING:
 class AllGatherManager:
     """
     AllGather manager.
+
+    Use as an async context manager, which releases the AllGather on exit.
 
     Parameters
     ----------
@@ -49,7 +54,7 @@ class AllGatherManager:
         def __init__(self, manager: AllGatherManager):
             self._manager = manager
 
-        def insert(self, sequence_number: int, chunk: TableChunk) -> None:
+        async def insert(self, sequence_number: int, chunk: TableChunk) -> None:
             """
             Insert a chunk into the AllGather.
 
@@ -61,14 +66,18 @@ class AllGatherManager:
                 The table chunk to insert. Need not be GPU-resident; if spilled,
                 it will be made available internally.
             """
-            chunk = chunk.make_available_and_spill(
-                self._manager.context.br(), allow_overbooking=True
+            # The chunk's data moves into AllGather-owned packed buffers, so
+            # nothing lasting is added. into_packed_data() packs the chunk
+            # unless it already arrived packed, hence the extra.
+            chunk, extra = await make_table_chunks_available_or_wait(
+                self._manager.context,
+                chunk,
+                reserve_extra=chunk.into_packed_data_cost(),
+                net_memory_delta=0,
             )
             self._manager.allgather.insert(
-                sequence_number,
-                chunk.into_packed_data(self._manager.context.br()),
+                sequence_number, chunk.into_packed_data(extra)
             )
-            del chunk
 
         def __enter__(self) -> AllGatherManager.Inserter:
             """Enter the context manager."""
@@ -82,9 +91,34 @@ class AllGatherManager:
         self.context = context
         self.allgather = AllGather(self.context, comm, op_id)
 
+    async def __aenter__(self) -> AllGatherManager:
+        """Enter the context manager."""
+        return self
+
+    async def __aexit__(
+        self,
+        exc_type: type[BaseException] | None,
+        exc: BaseException | None,
+        tb: TracebackType | None,
+    ) -> None:
+        """Exit the context manager, releasing the AllGather."""
+        try:
+            await self.allgather.aclose()
+        except RuntimeError:
+            if exc_type is None:
+                raise
+
     def inserting(self) -> AllGatherManager.Inserter:
         """Return a context manager for the insert phase."""
         return AllGatherManager.Inserter(self)
+
+    async def extract_chunks(self, *, ordered: bool = True) -> list[TableChunk]:
+        """Extract packed chunks, which callers can register for spilling."""
+        partitions = await self.allgather.extract_all(self.context, ordered=ordered)
+        return [
+            TableChunk.from_packed_data(partition, self.context.br())
+            for partition in partitions
+        ]
 
     async def extract_concatenated(
         self, stream: Stream, *, ordered: bool = True, ir_context: IRExecutionContext
@@ -105,9 +139,20 @@ class AllGatherManager:
         -------
         The concatenated AllGather result.
         """
+        partitions = await self.allgather.extract_all(ordered=ordered)
+        # The cost covers the concatenated output plus moving any
+        # host-resident partitions to device. The packed inputs stay live
+        # until the concat finishes and are released after, so the net
+        # change is about zero.
+        reservation = await reserve_memory(
+            self.context,
+            unpack_and_concat_cost(partitions),
+            net_memory_delta=0,
+        )
         return await ir_context.to_thread(
             unpack_and_concat,
-            partitions=await self.allgather.extract_all(self.context, ordered=ordered),
+            partitions=partitions,
             stream=stream,
             br=self.context.br(),
+            reservation=reservation,
         )

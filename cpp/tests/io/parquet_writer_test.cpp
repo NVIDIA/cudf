@@ -13,8 +13,10 @@
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
+#include <cudf/ast/expressions.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/io/data_sink.hpp>
 #include <cudf/io/detail/codec.hpp>
@@ -23,9 +25,8 @@
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/io/types.hpp>
 #include <cudf/unary.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-
-#include <rmm/device_buffer.hpp>
 
 #include <cuda/iterator>
 
@@ -38,9 +39,12 @@
 #include <functional>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <random>
 #include <ranges>
+#include <span>
 #include <stdexcept>
+#include <string>
 
 using cudf::test::iterators::no_nulls;
 
@@ -49,10 +53,9 @@ namespace {
 /**
  * @brief Create a list column with `num_rows` rows of `rows_per_row` values each.
  */
-template <typename T>
+template <cudf::concepts::integral_not_bool T>
 std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
                                                     cudf::size_type rows_per_row)
-  requires(cudf::is_integral_not_bool<T>())
 {
   // Compute in int64_t and validate before narrowing to cudf::size_type to avoid overflow
   auto const total_values = static_cast<int64_t>(num_rows) * static_cast<int64_t>(rows_per_row);
@@ -72,7 +75,7 @@ std::unique_ptr<cudf::column> make_wide_list_column(cudf::size_type num_rows,
       .release(),
     std::move(child),
     0,
-    rmm::device_buffer{});
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 // Only the `Nvcomp` instantiation requires device GZIP support (nvCOMP 5.3+). The host
@@ -244,7 +247,7 @@ TEST_F(ParquetWriterTest, BufferSource)
 
   // device buffer
   {
-    auto const d_input = cudf::detail::make_device_uvector(
+    auto const d_input = cudf::detail::make_device_buffer(
       cudf::host_span<uint8_t const>{reinterpret_cast<uint8_t const*>(out_buffer.data()),
                                      out_buffer.size()},
       cudf::get_default_stream(),
@@ -332,7 +335,9 @@ TEST_F(ParquetWriterTest, Struct)
 
   cudf::io::parquet_reader_options read_args =
     cudf::io::parquet_reader_options::builder(cudf::io::source_info(filepath));
-  cudf::io::read_parquet(read_args);
+  auto const result = cudf::io::read_parquet(read_args);
+
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
 }
 
 // custom data sink that supports device writes. uses plain file io.
@@ -640,9 +645,13 @@ TEST_F(ParquetWriterTest, EmptyList)
                                     cudf::make_empty_column(cudf::data_type(cudf::type_id::INT32)),
                                     cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}),
                                     0,
-                                    {});
-  auto L0 = cudf::make_lists_column(
-    3, cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 0}.release(), std::move(L1), 0, {});
+                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto L0 =
+    cudf::make_lists_column(3,
+                            cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 0}.release(),
+                            std::move(L1),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto filepath = temp_env->get_temp_filepath("EmptyList.parquet");
   cudf::io::write_parquet(cudf::io::parquet_writer_options_builder(cudf::io::sink_info(filepath),
@@ -663,11 +672,18 @@ TEST_F(ParquetWriterTest, DeepEmptyList)
                                     cudf::make_empty_column(cudf::data_type(cudf::type_id::INT32)),
                                     cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}),
                                     0,
-                                    {});
-  auto L1 = cudf::make_lists_column(
-    0, cudf::make_empty_column(cudf::data_type(cudf::type_id::INT32)), std::move(L2), 0, {});
-  auto L0 = cudf::make_lists_column(
-    3, cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 0}.release(), std::move(L1), 0, {});
+                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto L1 = cudf::make_lists_column(0,
+                                    cudf::make_empty_column(cudf::data_type(cudf::type_id::INT32)),
+                                    std::move(L2),
+                                    0,
+                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto L0 =
+    cudf::make_lists_column(3,
+                            cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 0}.release(),
+                            std::move(L1),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto filepath = temp_env->get_temp_filepath("DeepEmptyList.parquet");
   cudf::io::write_parquet(cudf::io::parquet_writer_options_builder(cudf::io::sink_info(filepath),
@@ -685,15 +701,23 @@ TEST_F(ParquetWriterTest, EmptyListWithStruct)
                                     cudf::make_empty_column(cudf::data_type(cudf::type_id::INT32)),
                                     cudf::make_empty_column(cudf::data_type{cudf::type_id::INT64}),
                                     0,
-                                    {});
+                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto children = std::vector<std::unique_ptr<cudf::column>>{};
   children.push_back(std::move(L2));
-  auto S2 = cudf::make_structs_column(0, std::move(children), 0, {});
-  auto L1 = cudf::make_lists_column(
-    0, cudf::make_empty_column(cudf::data_type(cudf::type_id::INT32)), std::move(S2), 0, {});
-  auto L0 = cudf::make_lists_column(
-    3, cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 0}.release(), std::move(L1), 0, {});
+  auto S2 = cudf::make_structs_column(
+    0, std::move(children), 0, cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto L1 = cudf::make_lists_column(0,
+                                    cudf::make_empty_column(cudf::data_type(cudf::type_id::INT32)),
+                                    std::move(S2),
+                                    0,
+                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto L0 =
+    cudf::make_lists_column(3,
+                            cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 0, 0}.release(),
+                            std::move(L1),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto filepath = temp_env->get_temp_filepath("EmptyListWithStruct.parquet");
   cudf::io::write_parquet(cudf::io::parquet_writer_options_builder(cudf::io::sink_info(filepath),
@@ -921,7 +945,8 @@ TEST_F(ParquetWriterTest, FloatingPointWithNaNStatsOmitted)
 
   auto const filepath = temp_env->get_temp_filepath("FloatingPointWithNaNStats.parquet");
   cudf::io::parquet_writer_options const out_opts =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected);
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN);
   cudf::io::write_parquet(out_opts);
 
   auto const source = cudf::io::datasource::create(filepath);
@@ -949,6 +974,37 @@ TEST_F(ParquetWriterTest, FloatingPointWithNaNStatsOmitted)
   // a null alongside the NaN does not interfere with NaN detection
   EXPECT_FALSE(stats_f_nan_null.min_value.has_value());
   EXPECT_FALSE(stats_f_nan_null.max_value.has_value());
+
+  // NaNs are counted, and chunks with NaNs have no column index
+  std::array<int64_t, 5> const expected_nan_counts{1, 1, 4, 0, 1};
+  for (std::size_t c = 0; c < expected_nan_counts.size(); ++c) {
+    auto const& chunk = fmd.row_groups[0].columns[c];
+    EXPECT_EQ(get_statistics(chunk).nan_count, expected_nan_counts[c]);
+    if (expected_nan_counts[c] == 0) {
+      EXPECT_EQ(read_column_index(source, chunk).nan_counts, std::vector<int64_t>{0});
+    } else {
+      EXPECT_EQ(chunk.column_index_length, 0);
+    }
+  }
+
+  // Round trip: `col != 1` prunes the NaN-free constant row group, keeping only the one with a NaN
+  column_wrapper<float> col_rt{{1.0f, 1.0f, 1.0f, 1.0f, 1.0f, nanf, 3.0f, 2.0f}};
+  auto const rt_filepath =
+    temp_env->get_temp_filepath("FloatingPointWithNaNStatsRoundTrip.parquet");
+  cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(
+                            cudf::io::sink_info{rt_filepath}, table_view{{col_rt}})
+                            .row_group_size_rows(4)
+                            .max_page_size_rows(4)
+                            .max_page_fragment_size(4));
+  auto one_value     = cudf::numeric_scalar<float>(1.0f);
+  auto const one     = cudf::ast::literal(one_value);
+  auto const col_ref = cudf::ast::column_reference(0);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::NOT_EQUAL, col_ref, one);
+  auto const result  = cudf::io::read_parquet(
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{rt_filepath}).filter(filter));
+  EXPECT_EQ(result.metadata.num_row_groups_after_stats_filter.value(), 1);
+  column_wrapper<float> expected_rt{{nanf, 3.0f, 2.0f}};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(table_view{{expected_rt}}, result.tbl->view());
 }
 
 TEST_F(ParquetWriterTest, FloatingPointWithNaNStatsOmittedAcrossFragments)
@@ -1005,101 +1061,236 @@ TEST_F(ParquetWriterTest, FloatingPointWithNaNStatsOmittedNested)
 
 TEST_F(ParquetWriterTest, CheckColumnIndexTruncation)
 {
-  std::array coldata{// in-range 7 bit.  should truncate to "yyyyyyyz"
-                     "yyyyyyyyy",
-                     // max 7 bit. should truncate to "x7fx7fx7fx7fx7fx7fx7fx80", since it's
-                     // considered binary, not UTF-8.  If UTF-8 it should not truncate.
-                     "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f",
-                     // max binary.  this should not truncate
-                     "\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-                     // in-range 2-byte UTF8 (U+00E9). should truncate to "éééê"
-                     "ééééé",
-                     // max 2-byte UTF8 (U+07FF). should not truncate
-                     "߿߿߿߿߿",
-                     // in-range 3-byte UTF8 (U+0800). should truncate to "ࠀࠁ"
-                     "ࠀࠀࠀ",
-                     // max 3-byte UTF8 (U+FFFF). should not truncate
-                     "\xef\xbf\xbf\xef\xbf\xbf\xef\xbf\xbf",
-                     // in-range 4-byte UTF8 (U+10000). should truncate to "𐀀𐀁"
-                     "𐀀𐀀𐀀",
-                     // max unicode (U+10FFFF). should truncate to \xf4\x8f\xbf\xbf\xf4\x90\x80\x80,
-                     // which is no longer valid unicode, but is still ok UTF-8???
-                     "\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf",
-                     // max 4-byte UTF8 (U+1FFFFF). should not truncate
-                     "\xf7\xbf\xbf\xbf\xf7\xbf\xbf\xbf\xf7\xbf\xbf\xbf"};
+  struct truncation_case {
+    char const* value;
+    char const* min;
+    char const* max;  // nullptr: the max is dropped and the chunk has no column index
+    bool is_exact;    // whether the min (and max if any) are not truncated
+  };
 
   // NOTE: UTF8 min is initialized with 0xf7bfbfbf. Binary values larger
   // than that will not become minimum value (when written as UTF-8).
-  std::array truncated_min{"yyyyyyyy",
-                           "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f",
-                           "\xf7\xbf\xbf\xbf",
-                           "éééé",
-                           "߿߿߿߿",
-                           "ࠀࠀ",
-                           "\xef\xbf\xbf\xef\xbf\xbf",
-                           "𐀀𐀀",
-                           "\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf",
-                           "\xf7\xbf\xbf\xbf"};
+  constexpr auto cases = std::to_array<truncation_case>(
+    {// in-range 7 bit
+     {"yyyyyyyyy", "yyyyyyyy", "yyyyyyyz", false},
+     // max 7 bit. no valid max, since a byte past 0x7f would not be UTF-8
+     {"\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f", "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x7f", nullptr, false},
+     // 0x7e is the largest 7 bit byte that can be incremented
+     {"~~~~~~~~~", "~~~~~~~~", "~~~~~~~\x7f", false},
+     // max binary. no valid max, and the min is the sentinel so is not exact
+     {"\xff\xff\xff\xff\xff\xff\xff\xff\xff", "\xf7\xbf\xbf\xbf", nullptr, false},
+     // in-range 2-byte UTF8 (U+00E9)
+     {"ééééé", "éééé", "éééê", false},
+     // exactly the truncate length, so not truncated
+     {"éééé", "éééé", "éééé", true},
+     // max 2-byte UTF8 (U+07FF). no valid max
+     {"߿߿߿߿߿", "߿߿߿߿", nullptr, false},
+     // U+00BF carries into its 2-byte lead, keeping the reset continuation byte
+     {"aaaaa\xc2\xbf\xc2\xbf", "aaaaa\xc2\xbf", "aaaaa\xc3\x80", false},
+     // in-range 3-byte UTF8 (U+0800)
+     {"ࠀࠀࠀ", "ࠀࠀ", "ࠀࠁ", false},
+     // U+0FFF carries into its 3-byte lead
+     {"aa\xe0\xbf\xbf\xe0\xbf\xbfx",
+      "aa\xe0\xbf\xbf\xe0\xbf\xbf",
+      "aa\xe0\xbf\xbf\xe1\x80\x80",
+      false},
+     // U+CFFF carries into its 3-byte lead, giving the valid U+D000
+     {"aa\xec\xbf\xbf\xec\xbf\xbfx",
+      "aa\xec\xbf\xbf\xec\xbf\xbf",
+      "aa\xec\xbf\xbf\xed\x80\x80",
+      false},
+     // max 3-byte UTF8 (U+FFFF). no valid max
+     {"\xef\xbf\xbf\xef\xbf\xbf\xef\xbf\xbf", "\xef\xbf\xbf\xef\xbf\xbf", nullptr, false},
+     // in-range 4-byte UTF8 (U+10000)
+     {"𐀀𐀀𐀀", "𐀀𐀀", "𐀀𐀁", false},
+     // U+FFFFF carries into its 4-byte lead, giving the valid U+100000
+     {"\xf3\xbf\xbf\xbf\xf3\xbf\xbf\xbfx",
+      "\xf3\xbf\xbf\xbf\xf3\xbf\xbf\xbf",
+      "\xf3\xbf\xbf\xbf\xf4\x80\x80\x80",
+      false},
+     // max unicode (U+10FFFF). no valid max, since incrementing goes past U+10FFFF
+     {"\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf",
+      "\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf",
+      nullptr,
+      false},
+     // U+10FFFF after ASCII. the character that goes past U+10FFFF is dropped
+     {"ab\xf4\x8f\xbf\xbf\xf4\x8f\xbf\xbf", "ab\xf4\x8f\xbf\xbf", "ac", false},
+     // max 4-byte UTF8 (U+1FFFFF). no valid max, and the min is the sentinel so is not exact
+     {"\xf7\xbf\xbf\xbf\xf7\xbf\xbf\xbf\xf7\xbf\xbf\xbf", "\xf7\xbf\xbf\xbf", nullptr, false},
+     // max 2-byte UTF8 (U+07FF) after ASCII. the overflowed character is dropped rather than left
+     // as overlong "\xc0\x80"
+     {"aaaaaa\xdf\xbf\xdf\xbf", "aaaaaa\xdf\xbf", "aaaaab", false},
+     // several overflowed characters dropped, then a carry into a 2-byte character
+     {"a\xc3\xa9\xdf\xbf\xdf\xbf\xdf\xbf", "a\xc3\xa9\xdf\xbf\xdf\xbf", "a\xc3\xaa", false},
+     // U+D7FF after ASCII. incrementing skips the surrogates U+D800-U+DFFF to U+E000
+     {"aaaaa\xed\x9f\xbf\xed\x9f\xbf", "aaaaa\xed\x9f\xbf", "aaaaa\xee\x80\x80", false},
+     // U+D7FF with no ASCII byte to fall back on
+     {"\xc3\xa9\xed\x9f\xbf\xed\x9f\xbf\xed\x9f\xbf",
+      "\xc3\xa9\xed\x9f\xbf\xed\x9f\xbf",
+      "\xc3\xa9\xed\x9f\xbf\xee\x80\x80",
+      false},
+     // a surrogate already in the input falls back to incrementing the last ASCII byte
+     {"a\xed\xa0\x80x\xc3\xa9\xc3\xa9", "a\xed\xa0\x80x\xc3\xa9", "a\xed\xa0\x80y", false}});
 
-  std::array truncated_max{"yyyyyyyz",
-                           "\x7f\x7f\x7f\x7f\x7f\x7f\x7f\x80",
-                           "\xff\xff\xff\xff\xff\xff\xff\xff\xff",
-                           "éééê",
-                           "߿߿߿߿߿",
-                           "ࠀࠁ",
-                           "\xef\xbf\xbf\xef\xbf\xbf\xef\xbf\xbf",
-                           "𐀀𐀁",
-                           "\xf4\x8f\xbf\xbf\xf4\x90\x80\x80",
-                           "\xf7\xbf\xbf\xbf\xf7\xbf\xbf\xbf\xf7\xbf\xbf\xbf"};
+  // truncate length shorter than the first character. the min is empty and there is no valid max
+  constexpr auto short_cases = std::to_array<truncation_case>({{"𐀀𐀀", "", nullptr, false}});
 
-  auto cols = [&]() {
-    using string_wrapper = column_wrapper<cudf::string_view>;
+  auto const as_string = [](auto const& bytes) { return std::string(bytes.begin(), bytes.end()); };
+  auto const check     = [&](std::span<truncation_case const> test_cases,
+                         int32_t truncate_length,
+                         cudf::io::statistics_freq stats_level) {
+    SCOPED_TRACE("truncate_length=" + std::to_string(truncate_length) +
+                 ", stats_level=" + std::to_string(static_cast<int>(stats_level)));
     std::vector<std::unique_ptr<column>> cols;
-    for (auto const str : coldata) {
-      cols.push_back(string_wrapper{str}.release());
+    for (auto const& tc : test_cases) {
+      cols.push_back(column_wrapper<cudf::string_view>{tc.value}.release());
     }
-    return cols;
-  }();
-  auto expected = std::make_unique<table>(std::move(cols));
+    auto const expected = std::make_unique<table>(std::move(cols));
 
-  auto const filepath = temp_env->get_temp_filepath("CheckColumnIndexTruncation.parquet");
-  cudf::io::parquet_writer_options out_opts =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected->view())
+    auto const filepath = temp_env->get_temp_filepath("CheckColumnIndexTruncation.parquet");
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected->view())
+        .stats_level(stats_level)
+        .column_index_truncate_length(truncate_length)
+        .statistics_truncate_length(truncate_length));
+
+    // A round trip read checks that no chunk or page statistics overflowed their reserved space
+    auto const result = cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected->view(), result.tbl->view());
+
+    auto const source = cudf::io::datasource::create(filepath);
+    cudf::io::parquet::FileMetaData fmd;
+    read_footer(source, &fmd);
+    ASSERT_EQ(fmd.row_groups.size(), 1);
+
+    auto const& rg = fmd.row_groups[0];
+    for (size_t c = 0; c < rg.columns.size(); c++) {
+      SCOPED_TRACE("column=" + std::to_string(c));
+      auto const& tc    = test_cases[c];
+      auto const& chunk = rg.columns[c];
+      auto const stats  = get_statistics(chunk);
+
+      // the chunk statistics are truncated the same way as the column index
+      ASSERT_TRUE(stats.min_value.has_value());
+      EXPECT_EQ(as_string(stats.min_value.value()), tc.min);
+      ASSERT_TRUE(stats.is_min_value_exact.has_value());
+      EXPECT_EQ(stats.is_min_value_exact.value(), tc.is_exact);
+
+      if (tc.max == nullptr) {
+        EXPECT_FALSE(stats.max_value.has_value());
+        EXPECT_FALSE(stats.is_max_value_exact.has_value());
+        EXPECT_EQ(chunk.column_index_length, 0);
+        continue;
+      }
+      ASSERT_TRUE(stats.max_value.has_value());
+      EXPECT_EQ(as_string(stats.max_value.value()), tc.max);
+      ASSERT_TRUE(stats.is_max_value_exact.has_value());
+      EXPECT_EQ(stats.is_max_value_exact.value(), tc.is_exact);
+
+      // check that truncated values == expected
+      if (stats_level == cudf::io::statistics_freq::STATISTICS_COLUMN) {
+        auto const ci = read_column_index(source, chunk);
+        EXPECT_EQ(as_string(ci.min_values[0]), tc.min);
+        EXPECT_EQ(as_string(ci.max_values[0]), tc.max);
+      }
+    }
+  };
+
+  for (auto const stats_level :
+       {cudf::io::statistics_freq::STATISTICS_COLUMN, cudf::io::statistics_freq::STATISTICS_PAGE}) {
+    check(cases, 8, stats_level);
+    check(short_cases, 2, stats_level);
+  }
+}
+
+TEST_F(ParquetWriterTest, TruncatedColumnIndexBoundaryOrder)
+{
+  // Page maxes "a\u07FF\u07FF" and "a\u0800x" ascend but are truncated to "b" and "a\u0801", which
+  // do not, so the column index must not be marked ascending
+  column_wrapper<cudf::string_view> col{"a\xdf\xbf\xdf\xbf", "a\xe0\xa0\x80x"};
+  auto const expected = table_view{{col}};
+
+  auto const filepath = temp_env->get_temp_filepath("TruncatedColumnIndexBoundaryOrder.parquet");
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
       .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
-      .column_index_truncate_length(8);
-  cudf::io::write_parquet(out_opts);
+      .column_index_truncate_length(4)
+      .max_page_size_rows(1)
+      .max_page_fragment_size(1));
 
   auto const source = cudf::io::datasource::create(filepath);
   cudf::io::parquet::FileMetaData fmd;
-
   read_footer(source, &fmd);
+  auto const ci = read_column_index(source, fmd.row_groups[0].columns[0]);
+  ASSERT_EQ(ci.max_values.size(), 2);
+  EXPECT_EQ(ci.boundary_order, cudf::io::parquet::BoundaryOrder::UNORDERED);
+}
 
-  for (size_t r = 0; r < fmd.row_groups.size(); r++) {
-    auto const& rg = fmd.row_groups[r];
-    for (size_t c = 0; c < rg.columns.size(); c++) {
-      auto const& chunk = rg.columns[c];
+TEST_F(ParquetWriterTest, TruncatedStatisticsLengths)
+{
+  // Long strings with two rows per page and four per row group, written with various statistics
+  // and column index truncate lengths. The second row group's max ("\x7f"s) cannot be truncated to
+  // a valid upper bound, so it is dropped from the chunk statistics when truncated, and the column
+  // index keeps it in full if it fits `statistics_truncate_length`, else is omitted for the chunk.
+  auto constexpr str_bytes = 100;
+  std::vector<std::string> strings;
+  for (auto const c : {'a', 'b', 'c', 'd', 'e', 'f', '\x7f', '\x7f'}) {
+    strings.emplace_back(str_bytes, c);
+  }
+  column_wrapper<cudf::string_view> col(strings.begin(), strings.end());
+  auto const expected = table_view{{col}};
 
-      auto const ci    = read_column_index(source, chunk);
-      auto const stats = get_statistics(chunk);
+  struct config {
+    cudf::io::statistics_freq stats_level;
+    int32_t stats_length;
+    int32_t column_index_length;
+    bool has_column_index;  // whether the second row group has a column index
+  };
+  auto constexpr page   = cudf::io::statistics_freq::STATISTICS_PAGE;
+  auto constexpr column = cudf::io::statistics_freq::STATISTICS_COLUMN;
+  for (auto const& [stats_level, stats_length, column_index_length, has_column_index] :
+       {config{page, 64, 64, false},
+        config{page, 0, 64, false},
+        config{column, cudf::io::default_statistics_truncate_length, 8, true},
+        config{column, 8, 64, false}}) {
+    SCOPED_TRACE("stats_level=" + std::to_string(static_cast<int>(stats_level)) +
+                 ", stats_length=" + std::to_string(stats_length) +
+                 ", column_index_length=" + std::to_string(column_index_length));
+    auto const filepath = temp_env->get_temp_filepath("TruncatedStatisticsLengths.parquet");
+    cudf::io::write_parquet(
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+        .stats_level(stats_level)
+        .statistics_truncate_length(stats_length)
+        .column_index_truncate_length(column_index_length)
+        .row_group_size_rows(4)
+        .max_page_size_rows(2)
+        .max_page_fragment_size(2));
 
-      ASSERT_TRUE(stats.min_value.has_value());
-      ASSERT_TRUE(stats.max_value.has_value());
+    // A round trip read checks that no statistics overflowed the space reserved for them
+    auto const result = cudf::io::read_parquet(
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
 
-      // check that min and max for the column chunk are exact (i.e. not truncated)
-      ASSERT_TRUE(stats.is_max_value_exact.has_value());
-      EXPECT_TRUE(stats.is_max_value_exact.value());
-      ASSERT_TRUE(stats.is_min_value_exact.has_value());
-      EXPECT_TRUE(stats.is_min_value_exact.value());
+    // Chunk min/max are truncated to `stats_length` (0 = no truncation) and exact if not truncated
+    auto const source = cudf::io::datasource::create(filepath);
+    cudf::io::parquet::FileMetaData fmd;
+    read_footer(source, &fmd);
+    auto const is_truncated = stats_length != 0 and stats_length < str_bytes;
+    auto const stats_bytes  = is_truncated ? stats_length : str_bytes;
+    for (auto const& rg : fmd.row_groups) {
+      auto const& stats = get_statistics(rg.columns[0]);
+      EXPECT_EQ(stats.min_value->size(), stats_bytes);
+      EXPECT_EQ(stats.is_min_value_exact.value(), not is_truncated);
+    }
+    EXPECT_EQ(get_statistics(fmd.row_groups[0].columns[0]).max_value->size(), stats_bytes);
+    EXPECT_EQ(get_statistics(fmd.row_groups[1].columns[0]).max_value.has_value(), not is_truncated);
 
-      // check trunc(page.min) <= stats.min && trun(page.max) >= stats.max
-      auto const ptype = fmd.schema[c + 1].type;
-      auto const ctype = fmd.schema[c + 1].converted_type;
-      EXPECT_TRUE(compare_binary(ci.min_values[0], stats.min_value.value(), ptype, ctype) <= 0);
-      EXPECT_TRUE(compare_binary(ci.max_values[0], stats.max_value.value(), ptype, ctype) >= 0);
-
-      // check that truncated values == expected
-      EXPECT_EQ(memcmp(ci.min_values[0].data(), truncated_min[c], ci.min_values[0].size()), 0);
-      EXPECT_EQ(memcmp(ci.max_values[0].data(), truncated_max[c], ci.max_values[0].size()), 0);
+    // Column index bounds are truncated to `column_index_length`
+    if (stats_level == column) {
+      auto const ci = read_column_index(source, fmd.row_groups[0].columns[0]);
+      EXPECT_EQ(ci.min_values[0].size(), column_index_length);
+      EXPECT_EQ(fmd.row_groups[1].columns[0].column_index_length > 0, has_column_index);
     }
   }
 }
@@ -1111,10 +1302,11 @@ TEST_F(ParquetWriterTest, BinaryColumnIndexTruncation)
      {0xfe, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff},
      {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}};
 
-  std::array<std::vector<uint8_t>, 3> truncated_max{
-    {{0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xff},
-     {0xff},
-     {0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff, 0xff}}};
+  // nullopt: the max is dropped from the chunk statistics and the chunk has no column index
+  std::array<std::optional<std::vector<uint8_t>>, 3> truncated_max{
+    {std::vector<uint8_t>{0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xff},
+     std::vector<uint8_t>{0xff},
+     std::nullopt}};
 
   cudf::test::lists_column_wrapper<uint8_t> col0{
     {0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe, 0xfe}};
@@ -1135,7 +1327,8 @@ TEST_F(ParquetWriterTest, BinaryColumnIndexTruncation)
     cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
       .metadata(std::move(output_metadata))
       .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
-      .column_index_truncate_length(8);
+      .column_index_truncate_length(8)
+      .statistics_truncate_length(8);
   cudf::io::write_parquet(out_opts);
 
   auto const source = cudf::io::datasource::create(filepath);
@@ -1147,21 +1340,24 @@ TEST_F(ParquetWriterTest, BinaryColumnIndexTruncation)
     auto const& rg = fmd.row_groups[r];
     for (size_t c = 0; c < rg.columns.size(); c++) {
       auto const& chunk = rg.columns[c];
+      auto const stats  = get_statistics(chunk);
 
-      auto const ci    = read_column_index(source, chunk);
-      auto const stats = get_statistics(chunk);
-
-      // check trunc(page.min) <= stats.min && trun(page.max) >= stats.max
-      auto const ptype = fmd.schema[c + 1].type;
-      auto const ctype = fmd.schema[c + 1].converted_type;
+      // the chunk statistics are truncated the same way as the column index
       ASSERT_TRUE(stats.min_value.has_value());
-      ASSERT_TRUE(stats.max_value.has_value());
-      EXPECT_TRUE(compare_binary(ci.min_values[0], stats.min_value.value(), ptype, ctype) <= 0);
-      EXPECT_TRUE(compare_binary(ci.max_values[0], stats.max_value.value(), ptype, ctype) >= 0);
+      EXPECT_EQ(stats.min_value.value(), truncated_min[c]);
+      EXPECT_FALSE(stats.is_min_value_exact.value());
+      EXPECT_EQ(stats.max_value, truncated_max[c]);
+      if (not truncated_max[c].has_value()) {
+        EXPECT_FALSE(stats.is_max_value_exact.has_value());
+        EXPECT_EQ(chunk.column_index_length, 0);
+        continue;
+      }
+      EXPECT_FALSE(stats.is_max_value_exact.value());
 
       // check that truncated values == expected
+      auto const ci = read_column_index(source, chunk);
       EXPECT_EQ(ci.min_values[0], truncated_min[c]);
-      EXPECT_EQ(ci.max_values[0], truncated_max[c]);
+      EXPECT_EQ(ci.max_values[0], truncated_max[c].value());
     }
   }
 }
@@ -1417,8 +1613,11 @@ TEST_F(ParquetWriterTest, DictionaryEntryLimitListTest)
       0, [vals_per_row](auto i) { return static_cast<cudf::size_type>(i * vals_per_row); });
     cudf::test::fixed_width_column_wrapper<cudf::size_type> offsets(offset_values,
                                                                     offset_values + num_rows + 1);
-    return cudf::make_lists_column(
-      num_rows, offsets.release(), leaves.release(), 0, rmm::device_buffer{});
+    return cudf::make_lists_column(num_rows,
+                                   offsets.release(),
+                                   leaves.release(),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   };
 
   constexpr cudf::size_type max_dict_entries = max_dict_size / sizeof(int32_t);
@@ -1591,6 +1790,27 @@ TEST_F(ParquetWriterTest, DictionaryAlwaysTest)
   };
   EXPECT_TRUE(used_dict(0));
   EXPECT_TRUE(used_dict(1));
+}
+
+TEST_F(ParquetWriterTest, DISABLED_DictionaryMoreColumnsThanMaxGridY)
+{
+  // More columns than the CUDA grid y-dimension limit (65535)
+  constexpr cudf::size_type num_cols = 70'000;
+
+  auto const col      = cudf::test::strings_column_wrapper({"a", "b", "a", "c"});
+  auto const expected = table_view{std::vector<cudf::column_view>(num_cols, col)};
+
+  auto const filepath = temp_env->get_temp_filepath("DictionaryMoreColumnsThanMaxGridY.parquet");
+  cudf::io::parquet_writer_options out_opts =
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .dictionary_policy(cudf::io::dictionary_policy::ALWAYS);
+  cudf::io::write_parquet(out_opts);
+
+  cudf::io::parquet_reader_options in_opts =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath});
+  auto const result = cudf::io::read_parquet(in_opts);
+
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
 }
 
 TEST_F(ParquetWriterTest, DictionaryPageSizeEst)
@@ -1811,6 +2031,41 @@ TEST_P(ParquetCompressionTest, SkipCompression)
             cudf::io::parquet::Compression::UNCOMPRESSED);
   EXPECT_NE(fmd.row_groups[0].columns[1].meta_data.codec,
             cudf::io::parquet::Compression::UNCOMPRESSED);
+}
+
+TEST_P(ParquetCompressionTest, V2AllNullPages)
+{
+  auto const compression_type = std::get<1>(GetParam());
+  SKIP_IF_NVCOMP_GZIP_UNSUPPORTED();
+
+  // One-row V2 pages, so that pages with no data to compress are followed by pages of the same
+  // column chunk and of the next one
+  column_wrapper<double> all_nulls_col({1., 2.}, cudf::test::iterators::all_nulls());
+  column_wrapper<double> first_null_col({1., 2.}, cudf::test::iterators::null_at(0));
+  // A repeated value, so that ALWAYS writes a dictionary page
+  column_wrapper<double> repeated_col({3., 3.});
+  table_view expected({all_nulls_col, first_null_col, repeated_col});
+
+  for (auto const dict_policy :
+       {cudf::io::dictionary_policy::NEVER, cudf::io::dictionary_policy::ALWAYS}) {
+    SCOPED_TRACE(dict_policy == cudf::io::dictionary_policy::NEVER ? "NEVER" : "ALWAYS");
+    std::vector<char> buffer;
+    cudf::io::parquet_writer_options out_opts =
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+        .compression(compression_type)
+        .write_v2_headers(true)
+        .dictionary_policy(dict_policy)
+        .max_page_size_rows(1)
+        .max_page_fragment_size(1);
+    cudf::io::write_parquet(out_opts);
+
+    cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
+      cudf::io::source_info{cudf::host_span<std::byte const>{
+        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
+    auto result = cudf::io::read_parquet(in_opts);
+
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+  }
 }
 
 INSTANTIATE_TEST_CASE_P(Nvcomp,
@@ -2198,20 +2453,38 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   nested_list.list.element              -> id=4
   //   nested_list.list.element.list         -> synthetic repeated group, no id
   //   nested_list.list.element.list.element -> id=5
+  //
+  //   list                                  -> user struct named `list`, id=6
+  //   list.list                             -> user leaf named `list`, id=7
   auto simple_values  = cudf::test::fixed_width_column_wrapper<int64_t>{1, 2, 3};
   auto simple_offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 3};
   auto simple_list =
-    cudf::make_lists_column(2, simple_offsets.release(), simple_values.release(), 0, {});
+    cudf::make_lists_column(2,
+                            simple_offsets.release(),
+                            simple_values.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
   auto nested_values  = cudf::test::fixed_width_column_wrapper<int32_t>{10, 11, 12, 13};
   auto nested_offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 3, 4};
   auto inner_list =
-    cudf::make_lists_column(3, nested_offsets.release(), nested_values.release(), 0, {});
+    cudf::make_lists_column(3,
+                            nested_offsets.release(),
+                            nested_values.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   auto outer_offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 3};
   auto nested_list =
-    cudf::make_lists_column(2, outer_offsets.release(), std::move(inner_list), 0, {});
+    cudf::make_lists_column(2,
+                            outer_offsets.release(),
+                            std::move(inner_list),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
-  auto const expected = cudf::table_view{{*simple_list, *nested_list}};
+  auto list_leaf   = cudf::test::fixed_width_column_wrapper<int64_t>{7, 8};
+  auto list_struct = cudf::test::structs_column_wrapper{{list_leaf}};
+
+  auto const expected = cudf::table_view{{*simple_list, *nested_list, list_struct}};
 
   cudf::io::table_input_metadata expected_metadata(expected);
   expected_metadata.column_metadata[0].set_name("simple_list").set_parquet_field_id(1);
@@ -2220,6 +2493,12 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   expected_metadata.column_metadata[1].child(1).set_name("element").set_parquet_field_id(4);
   expected_metadata.column_metadata[1].child(1).child(1).set_name("element").set_parquet_field_id(
     5);
+  expected_metadata.column_metadata[2].set_name("list").set_parquet_field_id(6);
+  expected_metadata.column_metadata[2]
+    .child(0)
+    .set_name("list")
+    .set_parquet_field_id(7)
+    .set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
 
   auto const filepath = temp_env->get_temp_filepath("ListElementFieldIds.parquet");
   cudf::io::parquet_writer_options out_opts =
@@ -2235,7 +2514,8 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   [1] simple_list(id=1), [2] list(no id), [3] element(id=2)
   //   [4] nested_list(id=3), [5] list(no id), [6] element(id=4),
   //   [7] list(no id), [8] element(id=5)
-  ASSERT_GE(fmd.schema.size(), 9);
+  //   [9] list(id=6), [10] list(id=7)
+  ASSERT_GE(fmd.schema.size(), 11);
 
   ASSERT_TRUE(fmd.schema[1].field_id.has_value());
   EXPECT_EQ(fmd.schema[1].name, "simple_list");
@@ -2265,6 +2545,18 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   ASSERT_TRUE(fmd.schema[8].field_id.has_value());
   EXPECT_EQ(fmd.schema[8].name, "element");
   EXPECT_EQ(fmd.schema[8].field_id.value(), 5);
+
+  // User columns named `list` keep their names, field ids and encodings
+  ASSERT_TRUE(fmd.schema[9].field_id.has_value());
+  EXPECT_EQ(fmd.schema[9].name, "list");
+  EXPECT_EQ(fmd.schema[9].field_id.value(), 6);
+
+  ASSERT_TRUE(fmd.schema[10].field_id.has_value());
+  EXPECT_EQ(fmd.schema[10].name, "list");
+  EXPECT_EQ(fmd.schema[10].field_id.value(), 7);
+  auto const& encodings = fmd.row_groups[0].columns[2].meta_data.encodings;
+  EXPECT_NE(std::ranges::find(encodings, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
+            encodings.end());
 }
 
 TEST_F(ParquetWriterTest, Decimal128DeltaByteArray)
@@ -2350,6 +2642,40 @@ TEST_F(ParquetWriterTest, DeltaBinaryNzIdxTailIteration33)
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
 }
 
+TEST_F(ParquetWriterTest, DeltaBinaryMixedMiniBlockWidths)
+{
+  constexpr int num_rows   = 100'000;
+  constexpr int run_length = 96;
+
+  // Runs of small steps separated by jumps wider than 32 bits, so that each block mixes
+  // mini-blocks of at most 32 bits and of more than 32 bits
+  std::mt19937_64 engine{31337};
+  std::uniform_int_distribution<int64_t> jump{int64_t{1} << 40, int64_t{1} << 50};
+  std::uniform_int_distribution<int64_t> step{0, (int64_t{1} << 10) - 1};
+  std::vector<int64_t> values(num_rows);
+  int64_t value = 0;
+  for (int i = 0; i < num_rows; ++i) {
+    value += (i % run_length == 0) ? jump(engine) : step(engine);
+    values[i] = value;
+  }
+  auto const col      = column_wrapper<int64_t>{values.begin(), values.end(), no_nulls()};
+  auto const expected = table_view({col});
+
+  cudf::io::table_input_metadata expected_metadata(expected);
+  expected_metadata.column_metadata[0].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
+
+  auto const filepath = temp_env->get_temp_filepath("DeltaBinaryMixedMiniBlockWidths.parquet");
+  cudf::io::parquet_writer_options out_opts =
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+      .metadata(expected_metadata);
+  cudf::io::write_parquet(out_opts);
+
+  cudf::io::parquet_reader_options in_opts =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath});
+  auto result = cudf::io::read_parquet(in_opts);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+}
+
 std::pair<std::unique_ptr<cudf::table>, cudf::io::table_input_metadata>
 make_byte_stream_split_table(bool as_struct)
 {
@@ -2359,22 +2685,35 @@ make_byte_stream_split_table(bool as_struct)
   auto col1_data = random_values<int64_t>(num_rows);
   auto col2_data = random_values<float>(num_rows);
   auto col3_data = random_values<double>(num_rows);
+  auto col4_data = random_values<int8_t>(num_rows);
+  auto col5_data = random_values<int16_t>(num_rows);
+  auto col6_data = random_values<uint8_t>(num_rows);
+  auto col7_data = random_values<uint16_t>(num_rows);
 
   column_wrapper<int32_t> col0{col0_data.begin(), col0_data.end(), no_nulls()};
   column_wrapper<int64_t> col1{col1_data.begin(), col1_data.end(), no_nulls()};
   column_wrapper<float> col2{col2_data.begin(), col2_data.end(), no_nulls()};
   column_wrapper<double> col3{col3_data.begin(), col3_data.end(), no_nulls()};
+  // 8- and 16-bit integers are stored as INT32
+  column_wrapper<int8_t> col4{col4_data.begin(), col4_data.end(), no_nulls()};
+  column_wrapper<int16_t> col5{col5_data.begin(), col5_data.end(), no_nulls()};
+  column_wrapper<uint8_t> col6{col6_data.begin(), col6_data.end(), no_nulls()};
+  column_wrapper<uint16_t> col7{col7_data.begin(), col7_data.end(), no_nulls()};
 
   // throw in a list to make sure both decoders are working
-  auto col4 = make_parquet_list_col<int32_t>(engine, num_rows, 5, true);
+  auto col8 = make_parquet_list_col<int32_t>(engine, num_rows, 5, true);
 
   std::vector<std::unique_ptr<cudf::column>> columns;
-  columns.reserve(5);
+  columns.reserve(9);
   columns.push_back(col0.release());
   columns.push_back(col1.release());
   columns.push_back(col2.release());
   columns.push_back(col3.release());
-  columns.push_back(std::move(col4));
+  columns.push_back(col4.release());
+  columns.push_back(col5.release());
+  columns.push_back(col6.release());
+  columns.push_back(col7.release());
+  columns.push_back(std::move(col8));
 
   return [&]() -> std::pair<std::unique_ptr<cudf::table>, cudf::io::table_input_metadata> {
     auto const encoding = cudf::io::column_encoding::BYTE_STREAM_SPLIT;
@@ -2399,11 +2738,15 @@ make_byte_stream_split_table(bool as_struct)
       expected_metadata.column_metadata[0].child(1).set_name("int64s");
       expected_metadata.column_metadata[0].child(2).set_name("floats");
       expected_metadata.column_metadata[0].child(3).set_name("doubles");
-      expected_metadata.column_metadata[0].child(4).set_name("int32list");
-      for (int idx = 0; idx <= 3; idx++) {
+      expected_metadata.column_metadata[0].child(4).set_name("int8s");
+      expected_metadata.column_metadata[0].child(5).set_name("int16s");
+      expected_metadata.column_metadata[0].child(6).set_name("uint8s");
+      expected_metadata.column_metadata[0].child(7).set_name("uint16s");
+      expected_metadata.column_metadata[0].child(8).set_name("int32list");
+      for (int idx = 0; idx <= 7; idx++) {
         expected_metadata.column_metadata[0].child(idx).set_encoding(encoding);
       }
-      expected_metadata.column_metadata[0].child(4).child(1).set_encoding(encoding);
+      expected_metadata.column_metadata[0].child(8).child(1).set_encoding(encoding);
 
       return {std::move(tbl), expected_metadata};
     }
@@ -2417,12 +2760,16 @@ make_byte_stream_split_table(bool as_struct)
     expected_metadata.column_metadata[1].set_name("int64s");
     expected_metadata.column_metadata[2].set_name("floats");
     expected_metadata.column_metadata[3].set_name("doubles");
-    expected_metadata.column_metadata[4].set_name("int32list");
-    for (int idx = 0; idx <= 3; idx++) {
+    expected_metadata.column_metadata[4].set_name("int8s");
+    expected_metadata.column_metadata[5].set_name("int16s");
+    expected_metadata.column_metadata[6].set_name("uint8s");
+    expected_metadata.column_metadata[7].set_name("uint16s");
+    expected_metadata.column_metadata[8].set_name("int32list");
+    for (int idx = 0; idx <= 7; idx++) {
       expected_metadata.column_metadata[idx].set_encoding(encoding);
     }
 
-    expected_metadata.column_metadata[4].child(1).set_encoding(encoding);
+    expected_metadata.column_metadata[8].child(1).set_encoding(encoding);
     return {std::move(tbl), expected_metadata};
   }();
 }
@@ -2514,26 +2861,36 @@ TEST_F(ParquetWriterTest, WriteFixedLenByteArray)
 {
   srand(31337);
   using cudf::io::parquet::Encoding;
-  constexpr int fixed_width          = 16;
+  constexpr int fixed_width          = 64;
+  constexpr int narrow_width         = sizeof(__int128_t);
   constexpr cudf::size_type num_rows = 200;
-  std::vector<uint8_t> data(num_rows * fixed_width);
-  std::vector<cudf::size_type> offsets(num_rows + 1);
 
-  // fill a num_rows X fixed_width array with random numbers and populate offsets array
-  int cur_offset = 0;
-  for (int i = 0; i < num_rows; i++) {
-    offsets[i] = cur_offset;
-    for (int j = 0; j < fixed_width; j++, cur_offset++) {
-      data[cur_offset] = rand() & 0xff;
+  // a num_rows X width list column of random bytes
+  auto const make_fixed_len_column = [&](int width) {
+    std::vector<uint8_t> data(num_rows * width);
+    std::vector<cudf::size_type> offsets(num_rows + 1);
+    int cur_offset = 0;
+    for (int i = 0; i < num_rows; i++) {
+      offsets[i] = cur_offset;
+      for (int j = 0; j < width; j++, cur_offset++) {
+        data[cur_offset] = rand() & 0xff;
+      }
     }
-  }
-  offsets[num_rows] = cur_offset;
+    offsets[num_rows] = cur_offset;
 
-  auto data_child = cudf::test::fixed_width_column_wrapper<uint8_t>(data.begin(), data.end());
-  auto off_child  = cudf::test::fixed_width_column_wrapper<int32_t>(offsets.begin(), offsets.end());
-  auto col = cudf::make_lists_column(num_rows, off_child.release(), data_child.release(), 0, {});
+    auto data_child = cudf::test::fixed_width_column_wrapper<uint8_t>(data.begin(), data.end());
+    auto off_child =
+      cudf::test::fixed_width_column_wrapper<int32_t>(offsets.begin(), offsets.end());
+    return cudf::make_lists_column(num_rows,
+                                   off_child.release(),
+                                   data_child.release(),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  };
+  auto const col        = make_fixed_len_column(fixed_width);
+  auto const narrow_col = make_fixed_len_column(narrow_width);
 
-  auto expected = table_view{{*col, *col, *col, *col}};
+  auto expected = table_view{{*col, *col, *col, *col, *narrow_col}};
   cudf::io::table_input_metadata expected_metadata(expected);
 
   expected_metadata.column_metadata[0]
@@ -2556,44 +2913,81 @@ TEST_F(ParquetWriterTest, WriteFixedLenByteArray)
     .set_type_length(fixed_width)
     .set_encoding(cudf::io::column_encoding::DICTIONARY)
     .set_output_as_binary(true);
+  expected_metadata.column_metadata[4]
+    .set_name("flba_narrow")
+    .set_type_length(narrow_width)
+    .set_encoding(cudf::io::column_encoding::PLAIN)
+    .set_output_as_binary(true);
 
-  auto filepath = temp_env->get_temp_filepath("WriteFixedLenByteArray.parquet");
-  cudf::io::parquet_writer_options out_opts =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
-      .metadata(expected_metadata);
-  cudf::io::write_parquet(out_opts);
+  // Fixed-length min/max values are never truncated. They are omitted, along with the column
+  // index, if wider than both the truncate length and `__int128_t` (0 = no truncation)
+  for (auto const truncate_length : {8, fixed_width / 2, fixed_width, 0}) {
+    SCOPED_TRACE("truncate_length=" + std::to_string(truncate_length));
+    auto filepath = temp_env->get_temp_filepath("WriteFixedLenByteArray.parquet");
+    cudf::io::parquet_writer_options out_opts =
+      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, expected)
+        .metadata(expected_metadata)
+        .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+        .statistics_truncate_length(truncate_length);
+    cudf::io::write_parquet(out_opts);
 
-  cudf::io::parquet_reader_options in_opts =
-    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath});
-  auto result = cudf::io::read_parquet(in_opts);
+    cudf::io::parquet_reader_options in_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath});
+    auto result = cudf::io::read_parquet(in_opts);
 
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
+    CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
 
-  // check page headers to make sure each column is encoded with the appropriate encoder
-  auto const source = cudf::io::datasource::create(filepath);
-  cudf::io::parquet::FileMetaData fmd;
-  read_footer(source, &fmd);
+    // check page headers to make sure each column is encoded with the appropriate encoder
+    auto const source = cudf::io::datasource::create(filepath);
+    cudf::io::parquet::FileMetaData fmd;
+    read_footer(source, &fmd);
 
-  // check that the schema retains the FIXED_LEN_BYTE_ARRAY type
-  for (int i = 1; i <= 4; i++) {
-    EXPECT_EQ(fmd.schema[i].type, cudf::io::parquet::Type::FIXED_LEN_BYTE_ARRAY);
-    EXPECT_EQ(fmd.schema[i].type_length, fixed_width);
+    // check that the schema retains the FIXED_LEN_BYTE_ARRAY type
+    for (int i = 1; i <= 5; i++) {
+      EXPECT_EQ(fmd.schema[i].type, cudf::io::parquet::Type::FIXED_LEN_BYTE_ARRAY);
+      EXPECT_EQ(fmd.schema[i].type_length, i == 5 ? narrow_width : fixed_width);
+    }
+
+    auto const& columns = fmd.row_groups[0].columns;
+    for (size_t c = 0; c < columns.size(); c++) {
+      SCOPED_TRACE("column=" + std::to_string(c));
+      auto const& chunk = columns[c];
+      auto const& stats = get_statistics(chunk);
+      auto const width  = fmd.schema[c + 1].type_length;
+      auto const is_omitted =
+        truncate_length != 0 and width > std::max(truncate_length, narrow_width);
+      if (is_omitted) {
+        EXPECT_FALSE(stats.min_value.has_value());
+        EXPECT_FALSE(stats.max_value.has_value());
+        EXPECT_FALSE(stats.is_min_value_exact.has_value());
+        EXPECT_FALSE(stats.is_max_value_exact.has_value());
+        EXPECT_EQ(chunk.column_index_length, 0);
+        continue;
+      }
+      EXPECT_EQ(stats.min_value->size(), width);
+      EXPECT_EQ(stats.max_value->size(), width);
+      EXPECT_TRUE(stats.is_min_value_exact.value());
+      EXPECT_TRUE(stats.is_max_value_exact.value());
+      auto const ci = read_column_index(source, chunk);
+      EXPECT_EQ(ci.min_values[0].size(), width);
+      EXPECT_EQ(ci.max_values[0].size(), width);
+    }
+
+    // no nulls and no repetition, so the only encoding used should be for the data.
+    auto const expect_enc = [&fmd](int idx, cudf::io::parquet::Encoding enc) {
+      EXPECT_EQ(fmd.row_groups[0].columns[idx].meta_data.encodings[0], enc);
+    };
+
+    // requested plain
+    expect_enc(0, Encoding::PLAIN);
+    // requested byte_stream_split
+    expect_enc(1, Encoding::BYTE_STREAM_SPLIT);
+    // requested delta_byte_array
+    expect_enc(2, Encoding::DELTA_BYTE_ARRAY);
+    // requested dictionary, but should fall back to plain
+    // TODO: update if we get FLBA working with dictionary encoding
+    expect_enc(3, Encoding::PLAIN);
   }
-
-  // no nulls and no repetition, so the only encoding used should be for the data.
-  auto const expect_enc = [&fmd](int idx, cudf::io::parquet::Encoding enc) {
-    EXPECT_EQ(fmd.row_groups[0].columns[idx].meta_data.encodings[0], enc);
-  };
-
-  // requested plain
-  expect_enc(0, Encoding::PLAIN);
-  // requested byte_stream_split
-  expect_enc(1, Encoding::BYTE_STREAM_SPLIT);
-  // requested delta_byte_array
-  expect_enc(2, Encoding::DELTA_BYTE_ARRAY);
-  // requested dictionary, but should fall back to plain
-  // TODO: update if we get FLBA working with dictionary encoding
-  expect_enc(3, Encoding::PLAIN);
 }
 
 /////////////////////////////////////////////////////////////
@@ -2814,136 +3208,69 @@ TYPED_TEST(ParquetWriterTimestampTypeTest, TimestampsByteStreamSplit)
 // Base test fixture for "stress" tests
 struct ParquetWriterStressTest : public cudf::test::BaseFixture {};
 
-TEST_F(ParquetWriterStressTest, LargeTableWeakCompression)
+// Keep row groups aligned with the default 5,000-row page-fragment size.
+constexpr cudf::size_type stress_rows_per_row_group = 65'000;
+constexpr cudf::size_type stress_num_row_groups     = 4;
+constexpr cudf::size_type stress_num_rows = stress_rows_per_row_group * stress_num_row_groups;
+
+template <bool supports_device_writes>
+void write_stress_table(std::unique_ptr<cudf::table> const& expected)
 {
   std::vector<char> mm_buf;
   mm_buf.reserve(4 * 1024 * 1024 * 16);
-  custom_test_memmap_sink<false> custom_sink(&mm_buf);
+  custom_test_memmap_sink<supports_device_writes> custom_sink(&mm_buf);
 
-  // exercises multiple rowgroups
-  srand(31337);
-  auto expected = create_random_fixed_table<int>(16, 4 * 1024 * 1024, false);
-
-  // write out using the custom sink (which uses device writes)
+  // Exercise multiple row groups without depending on the default row-group size.
   cudf::io::parquet_writer_options args =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&custom_sink}, *expected);
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&custom_sink}, *expected)
+      .row_group_size_rows(stress_rows_per_row_group);
   cudf::io::write_parquet(args);
 
-  cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}});
-  auto custom_tbl = cudf::io::read_parquet(custom_args);
+  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}};
+  EXPECT_EQ(cudf::io::read_parquet_metadata(source).num_rowgroups(), stress_num_row_groups);
+
+  cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(source);
+  auto custom_tbl                              = cudf::io::read_parquet(custom_args);
   CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
+}
+
+TEST_F(ParquetWriterStressTest, LargeTableWeakCompression)
+{
+  srand(31337);
+  write_stress_table<false>(create_random_fixed_table<int>(16, stress_num_rows, false));
 }
 
 TEST_F(ParquetWriterStressTest, LargeTableGoodCompression)
 {
-  std::vector<char> mm_buf;
-  mm_buf.reserve(4 * 1024 * 1024 * 16);
-  custom_test_memmap_sink<false> custom_sink(&mm_buf);
-
-  // exercises multiple rowgroups
   srand(31337);
-  auto expected = create_compressible_fixed_table<int>(16, 4 * 1024 * 1024, 128 * 1024, false);
-
-  // write out using the custom sink (which uses device writes)
-  cudf::io::parquet_writer_options args =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&custom_sink}, *expected);
-  cudf::io::write_parquet(args);
-
-  cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}});
-  auto custom_tbl = cudf::io::read_parquet(custom_args);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
+  write_stress_table<false>(
+    create_compressible_fixed_table<int>(16, stress_num_rows, 128 * 1024, false));
 }
 
 TEST_F(ParquetWriterStressTest, LargeTableWithValids)
 {
-  std::vector<char> mm_buf;
-  mm_buf.reserve(4 * 1024 * 1024 * 16);
-  custom_test_memmap_sink<false> custom_sink(&mm_buf);
-
-  // exercises multiple rowgroups
   srand(31337);
-  auto expected = create_compressible_fixed_table<int>(16, 4 * 1024 * 1024, 6, true);
-
-  // write out using the custom sink (which uses device writes)
-  cudf::io::parquet_writer_options args =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&custom_sink}, *expected);
-  cudf::io::write_parquet(args);
-
-  cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}});
-  auto custom_tbl = cudf::io::read_parquet(custom_args);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
+  write_stress_table<false>(create_compressible_fixed_table<int>(16, stress_num_rows, 6, true));
 }
 
 TEST_F(ParquetWriterStressTest, DeviceWriteLargeTableWeakCompression)
 {
-  std::vector<char> mm_buf;
-  mm_buf.reserve(4 * 1024 * 1024 * 16);
-  custom_test_memmap_sink<true> custom_sink(&mm_buf);
-
-  // exercises multiple rowgroups
   srand(31337);
-  auto expected = create_random_fixed_table<int>(16, 4 * 1024 * 1024, false);
-
-  // write out using the custom sink (which uses device writes)
-  cudf::io::parquet_writer_options args =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&custom_sink}, *expected);
-  cudf::io::write_parquet(args);
-
-  cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}});
-  auto custom_tbl = cudf::io::read_parquet(custom_args);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
+  write_stress_table<true>(create_random_fixed_table<int>(16, stress_num_rows, false));
 }
 
 TEST_F(ParquetWriterStressTest, DeviceWriteLargeTableGoodCompression)
 {
-  std::vector<char> mm_buf;
-  mm_buf.reserve(4 * 1024 * 1024 * 16);
-  custom_test_memmap_sink<true> custom_sink(&mm_buf);
-
-  // exercises multiple rowgroups
   srand(31337);
-  auto expected = create_compressible_fixed_table<int>(16, 4 * 1024 * 1024, 128 * 1024, false);
-
-  // write out using the custom sink (which uses device writes)
-  cudf::io::parquet_writer_options args =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&custom_sink}, *expected);
-  cudf::io::write_parquet(args);
-
-  cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}});
-  auto custom_tbl = cudf::io::read_parquet(custom_args);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
+  write_stress_table<true>(
+    create_compressible_fixed_table<int>(16, stress_num_rows, 128 * 1024, false));
 }
 
 TEST_F(ParquetWriterStressTest, DeviceWriteLargeTableWithValids)
 {
-  std::vector<char> mm_buf;
-  mm_buf.reserve(4 * 1024 * 1024 * 16);
-  custom_test_memmap_sink<true> custom_sink(&mm_buf);
-
-  // exercises multiple rowgroups
   srand(31337);
-  auto expected = create_compressible_fixed_table<int>(16, 4 * 1024 * 1024, 6, true);
-
-  // write out using the custom sink (which uses device writes)
-  cudf::io::parquet_writer_options args =
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&custom_sink}, *expected);
-  cudf::io::write_parquet(args);
-
-  cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}});
-  auto custom_tbl = cudf::io::read_parquet(custom_args);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
+  write_stress_table<true>(create_compressible_fixed_table<int>(16, stress_num_rows, 6, true));
 }
 
 TEST_F(ParquetWriterTest, ReturnedFooterMetadata)

@@ -17,8 +17,8 @@
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
+#include <cuda/std/random>
 #include <cuda/std/tuple>
-#include <thrust/random.h>
 #include <thrust/transform.h>
 
 #include <string>
@@ -30,8 +30,8 @@ namespace {
 // Functor for generating random strings
 struct random_string_generator {
   char* chars;
-  thrust::default_random_engine engine;
-  thrust::uniform_int_distribution<unsigned char> char_dist;
+  cuda::std::philox4x32 engine;
+  cuda::std::uniform_int_distribution<unsigned char> char_dist;
 
   CUDF_HOST_DEVICE random_string_generator(char* c) : chars(c), char_dist(44, 122) {}
 
@@ -61,13 +61,13 @@ struct random_number_generator {
   __device__ T operator()(int64_t const idx) const
   {
     if constexpr (cudf::is_integral<T>()) {
-      thrust::default_random_engine engine;
-      thrust::uniform_int_distribution<T> dist(lower, upper);
+      cuda::std::philox4x32 engine;
+      cuda::std::uniform_int_distribution<T> dist(lower, upper);
       engine.discard(idx);
       return dist(engine);
     } else {
-      thrust::default_random_engine engine;
-      thrust::uniform_real_distribution<T> dist(lower, upper);
+      cuda::std::philox4x32 engine;
+      cuda::std::uniform_real_distribution<T> dist(lower, upper);
       engine.discard(idx);
       return dist(engine);
     }
@@ -80,14 +80,14 @@ std::unique_ptr<cudf::column> generate_random_string_column(cudf::size_type lowe
                                                             cudf::size_type upper,
                                                             cudf::size_type num_rows,
                                                             cuda::stream_ref stream,
-                                                            rmm::device_async_resource_ref mr)
+                                                            cudf::memory_resources mr)
 {
   CUDF_BENCHMARK_RANGE();
   auto offsets_begin = cudf::detail::make_counting_transform_iterator(
     0, random_number_generator<cudf::size_type>(lower, upper));
   auto [offsets_column, computed_bytes] = cudf::strings::detail::make_offsets_child_column(
     offsets_begin, offsets_begin + num_rows, stream, mr);
-  rmm::device_uvector<char> chars(computed_bytes, stream);
+  cuda::device_buffer<char> chars(stream, mr.get_output_mr(), computed_bytes, cuda::no_init);
 
   auto const offset_itr =
     cudf::detail::offsetalator_factory::make_input_iterator(offsets_column->view());
@@ -99,16 +99,16 @@ std::unique_ptr<cudf::column> generate_random_string_column(cudf::size_type lowe
                      num_rows,
                      random_string_generator(chars.data()));
 
-  return cudf::make_strings_column(
-    num_rows, std::move(offsets_column), chars.release(), 0, rmm::device_buffer{});
+  return cudf::make_strings_column(num_rows,
+                                   std::move(offsets_column),
+                                   std::move(chars),
+                                   0,
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
 
 template <typename T>
-std::unique_ptr<cudf::column> generate_random_numeric_column(T lower,
-                                                             T upper,
-                                                             cudf::size_type num_rows,
-                                                             cuda::stream_ref stream,
-                                                             rmm::device_async_resource_ref mr)
+std::unique_ptr<cudf::column> generate_random_numeric_column(
+  T lower, T upper, cudf::size_type num_rows, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_BENCHMARK_RANGE();
   auto col = cudf::make_numeric_column(
@@ -128,33 +128,33 @@ template std::unique_ptr<cudf::column> generate_random_numeric_column<int8_t>(
   int8_t upper,
   cudf::size_type num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 template std::unique_ptr<cudf::column> generate_random_numeric_column<int16_t>(
   int16_t lower,
   int16_t upper,
   cudf::size_type num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 template std::unique_ptr<cudf::column> generate_random_numeric_column<cudf::size_type>(
   cudf::size_type lower,
   cudf::size_type upper,
   cudf::size_type num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 template std::unique_ptr<cudf::column> generate_random_numeric_column<double>(
   double lower,
   double upper,
   cudf::size_type num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 std::unique_ptr<cudf::column> generate_primary_key_column(cudf::scalar const& start,
                                                           cudf::size_type num_rows,
                                                           cuda::stream_ref stream,
-                                                          rmm::device_async_resource_ref mr)
+                                                          cudf::memory_resources mr)
 {
   CUDF_BENCHMARK_RANGE();
   return cudf::sequence(num_rows, start, stream, mr);
@@ -163,7 +163,7 @@ std::unique_ptr<cudf::column> generate_primary_key_column(cudf::scalar const& st
 std::unique_ptr<cudf::column> generate_repeat_string_column(std::string const& value,
                                                             cudf::size_type num_rows,
                                                             cuda::stream_ref stream,
-                                                            rmm::device_async_resource_ref mr)
+                                                            cudf::memory_resources mr)
 {
   CUDF_BENCHMARK_RANGE();
   auto const scalar = cudf::string_scalar(value);
@@ -174,7 +174,7 @@ std::unique_ptr<cudf::column> generate_random_string_column_from_set(
   cudf::host_span<char const* const> set,
   cudf::size_type num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_BENCHMARK_RANGE();
   // Build a gather map of random strings to choose from
@@ -200,7 +200,7 @@ std::unique_ptr<cudf::column> generate_repeat_sequence_column(T seq_length,
                                                               bool zero_indexed,
                                                               cudf::size_type num_rows,
                                                               cuda::stream_ref stream,
-                                                              rmm::device_async_resource_ref mr)
+                                                              cudf::memory_resources mr)
 {
   CUDF_BENCHMARK_RANGE();
   auto pkey =
@@ -225,13 +225,13 @@ template std::unique_ptr<cudf::column> generate_repeat_sequence_column<int8_t>(
   bool zero_indexed,
   cudf::size_type num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 template std::unique_ptr<cudf::column> generate_repeat_sequence_column<cudf::size_type>(
   cudf::size_type seq_length,
   bool zero_indexed,
   cudf::size_type num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 }  // namespace cudf::datagen

@@ -357,7 +357,8 @@ size_type inplace_bitmask_binop(Binop op,
   CUDF_EXPECTS(
     std::all_of(masks_begin_bits.begin(), masks_begin_bits.end(), [](auto b) { return b >= 0; }),
     "Invalid range.");
-  CUDF_EXPECTS(mask_size_bits > 0, "Invalid bit range.");
+  CUDF_EXPECTS(mask_size_bits >= 0, "Invalid bit range.");
+  if (mask_size_bits == 0) { return 0; }
   CUDF_EXPECTS(std::all_of(masks.begin(), masks.end(), [](auto p) { return p != nullptr; }),
                "Mask pointer cannot be null");
 

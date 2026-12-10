@@ -13,6 +13,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_factories.hpp>
+#include <cudf/copying.hpp>
 #include <cudf/merge.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
@@ -954,6 +955,40 @@ TEST_F(MergeTest, NestedListsofStructs)
       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
   }();
   auto expected_tbl = cudf::table_view{{*expected_col}};
+
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl, *result);
+}
+
+TEST_F(MergeTest, SlicedListsofStructsWithNulls)
+{
+  // https://github.com/rapidsai/cudf/issues/25965
+  // [ null, null, [{1}], null, [{5}], [{7}] ] sliced into two sorted runs
+  auto const make_lists_of_structs = [](std::vector<int32_t> const& values,
+                                        std::vector<int32_t> const& offsets,
+                                        std::vector<bool> const& valids) {
+    auto child   = cudf::test::fixed_width_column_wrapper<int32_t>(values.begin(), values.end());
+    auto structs = cudf::test::structs_column_wrapper{{child}};
+    auto [null_mask, null_count] = cudf::test::detail::make_null_mask(valids.begin(), valids.end());
+    return cudf::make_lists_column(
+      static_cast<cudf::size_type>(valids.size()),
+      cudf::test::fixed_width_column_wrapper<int32_t>(offsets.begin(), offsets.end()).release(),
+      structs.release(),
+      null_count,
+      std::move(null_mask));
+  };
+
+  auto const full = make_lists_of_structs(
+    {1, 5, 7}, {0, 0, 0, 1, 1, 2, 3}, {false, false, true, false, true, true});
+  auto const runs = cudf::slice(full->view(), {0, 3, 3, 6});
+  auto const tbl1 = cudf::table_view{{runs[0]}};
+  auto const tbl2 = cudf::table_view{{runs[1]}};
+
+  auto result =
+    cudf::merge({tbl1, tbl2}, {0}, {cudf::order::ASCENDING}, {cudf::null_order::BEFORE});
+
+  auto const expected_col = make_lists_of_structs(
+    {1, 5, 7}, {0, 0, 0, 0, 1, 2, 3}, {false, false, false, true, true, true});
+  auto const expected_tbl = cudf::table_view{{*expected_col}};
 
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl, *result);
 }

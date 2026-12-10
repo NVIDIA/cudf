@@ -202,16 +202,8 @@ __device__ size_t decode_strings(auto* s,
 
   auto const& ni = s->nesting.nesting_info[leaf_level_index];
 
-  auto const split_stream_length = [&]() -> size_t {
-    if constexpr (split_decode_t) {
-      return (s->output_cvt.dtype_len_in > 0 && s->stream.dict_size > 0)
-               ? static_cast<size_t>(s->stream.dict_size) /
-                   static_cast<size_t>(s->output_cvt.dtype_len_in)
-               : 0;
-    } else {
-      return 0;
-    }
-  }();
+  size_t const split_stream_length =
+    split_decode_t ? static_cast<size_t>(s->stream.dict_size) / s->output_cvt.dtype_len_in : 0;
 
   // decode values
   int pos = start;
@@ -253,18 +245,13 @@ __device__ size_t decode_strings(auto* s,
         size_t input_thread_string_offset;
         int string_length;
         if (s->setup.col.physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
-          if (s->output_cvt.dtype_len_in == 0) { return string_index_pair{nullptr, 0}; }
-          if (s->stream.dict_size < 0 or s->output_cvt.dtype_len_in < 0) {
-            s->set_error_code(decode_error::STRING_DATA_OVERRUN);
-            return string_index_pair{nullptr, 0};
-          }
           auto const width     = static_cast<size_t>(s->output_cvt.dtype_len_in);
           auto const available = static_cast<size_t>(s->stream.dict_size);
           if constexpr (split_decode_t) {
             // Split pages concatenate `width` equal streams of `available / width` bytes.
             if (split_stream_length * width != available ||
                 static_cast<size_t>(src_pos) >= split_stream_length) {
-              s->set_error_code(decode_error::STRING_DATA_OVERRUN);
+              s->set_error_code(decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE);
               return string_index_pair{nullptr, 0};
             }
             input_thread_string_offset = static_cast<size_t>(src_pos);

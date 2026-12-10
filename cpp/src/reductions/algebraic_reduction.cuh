@@ -78,13 +78,19 @@ void reduce_column_states(column_view const& col,
                           Leaf const& leaf,
                           typename Leaf::state_type const& initial_state,
                           typename Leaf::state_type* d_state,
-                          cuda::stream_ref stream)
+                          cuda::stream_ref stream,
+                          cudf::memory_resources mr)
 {
   using ElementType = typename Leaf::value_type;
-  auto const dcol   = cudf::column_device_view::create(col, stream);
+  auto const dcol   = cudf::column_device_view::create(col, stream, mr.get_temporary_mr());
   if (col.has_nulls() or cudf::is_dictionary(col.type())) {
-    reduce_states(
-      make_row_state_iterator(col, *dcol, leaf), col.size(), leaf, initial_state, d_state, stream);
+    reduce_states(make_row_state_iterator(col, *dcol, leaf),
+                  col.size(),
+                  leaf,
+                  initial_state,
+                  d_state,
+                  stream,
+                  mr);
   } else {
     reduce_states(
       cuda::transform_iterator(dcol->begin<ElementType>(), algebra::lift_fn<Leaf>{leaf}),
@@ -92,15 +98,19 @@ void reduce_column_states(column_view const& col,
       leaf,
       initial_state,
       d_state,
-      stream);
+      stream,
+      mr);
   }
 }
 
 template <typename State, typename Result>
-void cast_state_scalar(State const* d_state, Result* d_result, cuda::stream_ref stream)
+void cast_state_scalar(State const* d_state,
+                       Result* d_result,
+                       cuda::stream_ref stream,
+                       cudf::memory_resources mr)
 {
   thrust::for_each_n(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
     d_state,
     1,
     [d_result] __device__(State const& state) { *d_result = static_cast<Result>(state); });
@@ -114,6 +124,10 @@ void cast_state_scalar(State const* d_state, Result* d_result, cuda::stream_ref 
  * The states are combined, and the aggregation finalizes the combined state.
  */
 template <typename Source, typename Result, bool AcceptsInit, algebra::aggregation Aggregation>
+  requires(algebra::commutative_monoid<algebra::single_leaf_t<Aggregation>> and
+           cuda::std::same_as<typename algebra::single_leaf_t<Aggregation>::value_type,
+                              device_storage_type_t<Source>> and
+           cuda::std::same_as<algebra::result_t<Aggregation>, device_storage_type_t<Result>>)
 std::unique_ptr<scalar> reduce_to_scalar(column_view const& col,
                                          data_type element_type,
                                          data_type output_dtype,
@@ -122,18 +136,15 @@ std::unique_ptr<scalar> reduce_to_scalar(column_view const& col,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr)
 {
-  using Leaf        = algebra::single_leaf_t<Aggregation>;
-  using ElementType = typename Leaf::value_type;
-  using State       = typename Leaf::state_type;
-  static_assert(algebra::commutative_monoid<Leaf>);
-  static_assert(cuda::std::same_as<ElementType, device_storage_type_t<Source>>);
-  static_assert(cuda::std::same_as<algebra::result_t<Aggregation>, device_storage_type_t<Result>>);
+  using Leaf  = algebra::single_leaf_t<Aggregation>;
+  using State = typename Leaf::state_type;
 
   CUDF_EXPECTS(!init.has_value() or !cudf::is_dictionary(col.type()),
                "Initial value not supported for dictionary reductions");
 
   auto const valid_count = col.size() - col.null_count();
   if (not algebra::is_valid(aggregation, valid_count)) {
+    // Default-constructed scalars are invalid (null).
     return make_default_constructed_scalar(output_dtype, stream, mr);
   }
 
@@ -163,31 +174,29 @@ std::unique_ptr<scalar> reduce_to_scalar(column_view const& col,
     }
   };
 
-  auto result = [&]() -> std::unique_ptr<scalar> {
+  auto const temp_mr = mr.get_temporary_mr();
+  auto result        = [&]() -> std::unique_ptr<scalar> {
     if constexpr (cudf::concepts::string_view<Result>) {
       // The combined state is a view of a row. The scalar copies the string.
-      cudf::detail::device_scalar<State> state{
-        initial_state, stream, cudf::get_current_device_resource_ref()};
-      reduce_column_states(col, leaf, initial_state, state.data(), stream);
+      cudf::detail::device_scalar<State> state{initial_state, stream, temp_mr};
+      reduce_column_states(col, leaf, initial_state, state.data(), stream, mr);
       return std::make_unique<cudf::string_scalar>(state.value(stream), true, stream, mr);
     } else if constexpr (algebra::result_is_state<Aggregation>) {
       auto result = make_result();
-      reduce_column_states(col, leaf, initial_state, result->data(), stream);
+      reduce_column_states(col, leaf, initial_state, result->data(), stream, mr);
       return result;
     } else if constexpr (algebra::casts_state<Aggregation>) {
-      cudf::detail::device_scalar<State> state{
-        initial_state, stream, cudf::get_current_device_resource_ref()};
-      reduce_column_states(col, leaf, initial_state, state.data(), stream);
+      cudf::detail::device_scalar<State> state{initial_state, stream, temp_mr};
+      reduce_column_states(col, leaf, initial_state, state.data(), stream, mr);
       auto result = make_result();
-      cast_state_scalar(state.data(), result->data(), stream);
+      cast_state_scalar(state.data(), result->data(), stream, mr);
       return result;
     } else {
-      cudf::detail::device_scalar<State> state{
-        initial_state, stream, cudf::get_current_device_resource_ref()};
-      reduce_column_states(col, leaf, initial_state, state.data(), stream);
+      cudf::detail::device_scalar<State> state{initial_state, stream, temp_mr};
+      reduce_column_states(col, leaf, initial_state, state.data(), stream, mr);
       auto result = make_result();
       thrust::for_each_n(
-        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        rmm::exec_policy_nosync(stream, temp_mr),
         state.data(),
         1,
         [d_result = result->data(), aggregation, valid_count] __device__(State const& state) {

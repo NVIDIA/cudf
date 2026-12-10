@@ -32,6 +32,8 @@ namespace cudf::detail::algebra {
  *
  * The tuple state type must be ordered so that there is no padding between elements
  * (checked for at compile time).
+ *
+ * @tparam Leaves The leaf monoids to combine componentwise
  */
 template <monoid... Leaves>
   requires(sizeof...(Leaves) >= 2)
@@ -90,6 +92,9 @@ struct direct_product {
  *
  * Used when elements are accumulated in a wider state (such as `int64_t` or `double`) and
  * converted to the requested output type at finalization.
+ *
+ * @tparam Leaf The leaf monoid whose state is cast
+ * @tparam Result The target output type
  */
 template <monoid Leaf, typename Result>
   requires(not cuda::std::same_as<typename Leaf::state_type, Result> and

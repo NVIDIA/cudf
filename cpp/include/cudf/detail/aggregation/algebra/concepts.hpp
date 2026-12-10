@@ -62,7 +62,6 @@
 
 #include <cuda/std/concepts>
 #include <cuda/std/optional>
-#include <cuda/std/utility>
 
 namespace cudf::detail {
 template <typename T>
@@ -75,7 +74,7 @@ namespace cudf::detail::algebra {
  * @brief The leaves of an aggregation.
  */
 template <typename... Leaves>
-struct leaf_list {};
+struct leaf_list;
 
 namespace impl {
 template <typename Aggregation>
@@ -165,10 +164,10 @@ concept prefers_raking_block_reduce =
  * @brief Unary functor: lifts a value to state, or a missing value to the identity.
  *
  * It accepts what the iterators over a column yield, so a consumer chooses the iterator
- * and not the functor: a value (`begin`), a value and its validity (`pair_begin`, the
- * dictionary pair iterator) or an optional value (`optional_begin`). A value may be given
- * as anything that converts to one, such as the tuple of references that a zip iterator
- * yields for a leaf that lifts tuples.
+ * and not the functor: a value (`begin`), a value and its validity (`pair_begin`), or an
+ * optional value (`optional_begin`). A value may be given as anything that converts to
+ * one, such as the tuple of references that a zip iterator yields for a leaf that lifts
+ * tuples.
  */
 template <monoid Leaf>
 struct lift_fn {
@@ -178,24 +177,18 @@ struct lift_fn {
   Leaf leaf;
 
   template <cuda::std::convertible_to<value_type> Value>
-  CUDF_HOST_DEVICE constexpr state_type operator()(Value const& value) const
+  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type operator()(Value const& value) const
   {
     return leaf.lift(value);
   }
 
-  CUDF_HOST_DEVICE constexpr state_type operator()(
+  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type operator()(
     value_and_validity<value_type> const& input) const
   {
     return input.is_valid ? leaf.lift(input.value) : leaf.identity();
   }
 
-  CUDF_HOST_DEVICE constexpr state_type operator()(
-    cuda::std::pair<value_type, bool> const& input) const
-  {
-    return input.second ? leaf.lift(input.first) : leaf.identity();
-  }
-
-  CUDF_HOST_DEVICE constexpr state_type operator()(
+  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type operator()(
     cuda::std::optional<value_type> const& input) const
   {
     return input.has_value() ? leaf.lift(*input) : leaf.identity();
@@ -209,8 +202,8 @@ template <monoid Leaf>
 struct combine_fn {
   Leaf leaf;
 
-  CUDF_HOST_DEVICE typename Leaf::state_type operator()(typename Leaf::state_type const& lhs,
-                                                        typename Leaf::state_type const& rhs) const
+  [[nodiscard]] CUDF_HOST_DEVICE typename Leaf::state_type operator()(
+    typename Leaf::state_type const& lhs, typename Leaf::state_type const& rhs) const
   {
     return leaf.combine(lhs, rhs);
   }
@@ -219,9 +212,6 @@ struct combine_fn {
 /**
  * @brief Whether the decimal scale of a state of `Leaf` depends on how many elements were
  * combined into it: the leaf has a member `result_scale(scale, count)`.
- *
- * A product does. Its consumer must then know the count to give the result a scale, and
- * states that combine different numbers of elements have different scales.
  */
 template <typename Leaf>
 concept scale_depends_on_count = requires(Leaf const& leaf, int32_t scale, size_type count) {
@@ -231,14 +221,9 @@ concept scale_depends_on_count = requires(Leaf const& leaf, int32_t scale, size_
 /**
  * @brief The decimal scale of a state that combines `count` lifted elements of scale
  * `scale`.
- *
- * It is the scale of the elements, unless the leaf says otherwise with a member
- * `result_scale(scale)` (a sum of squares has twice the scale) or, if the scale depends
- * on the count, `result_scale(scale, count)` (a product of `count` elements has `count`
- * times the scale).
  */
 template <monoid Leaf>
-constexpr int32_t result_scale(Leaf const& leaf, int32_t scale, size_type count)
+[[nodiscard]] constexpr int32_t result_scale(Leaf const& leaf, int32_t scale, size_type count)
 {
   if constexpr (scale_depends_on_count<Leaf>) {
     return leaf.result_scale(scale, count);
@@ -257,9 +242,9 @@ constexpr int32_t result_scale(Leaf const& leaf, int32_t scale, size_type count)
  * @param valid_count The number of valid elements that were combined into `state`
  */
 template <typename Aggregation, typename State>
-CUDF_HOST_DEVICE constexpr auto finalize(Aggregation const& aggregation,
-                                         State const& state,
-                                         size_type valid_count)
+[[nodiscard]] CUDF_HOST_DEVICE constexpr auto finalize(Aggregation const& aggregation,
+                                                       State const& state,
+                                                       size_type valid_count)
 {
   if constexpr (requires { aggregation.finalize(state, valid_count); }) {
     return aggregation.finalize(state, valid_count);
@@ -274,7 +259,8 @@ CUDF_HOST_DEVICE constexpr auto finalize(Aggregation const& aggregation,
  * @brief Whether the result of an aggregation over `valid_count` valid elements is valid.
  */
 template <typename Aggregation>
-CUDF_HOST_DEVICE constexpr bool is_valid(Aggregation const& aggregation, size_type valid_count)
+[[nodiscard]] CUDF_HOST_DEVICE constexpr bool is_valid(Aggregation const& aggregation,
+                                                       size_type valid_count)
 {
   if constexpr (requires { aggregation.is_valid(valid_count); }) {
     return aggregation.is_valid(valid_count);
@@ -344,7 +330,7 @@ template <aggregation Aggregation>
  * constructed.
  */
 template <typename Algebra>
-Algebra from_request(cudf::aggregation const& request)
+[[nodiscard]] Algebra from_request(cudf::aggregation const& request)
 {
   if constexpr (requires { Algebra::from(request); }) {
     return Algebra::from(request);

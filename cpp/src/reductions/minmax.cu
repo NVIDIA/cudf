@@ -41,20 +41,21 @@ using minmax_leaf = algebra::direct_product<algebra::min<T, T>, algebra::max<T, 
 
 /// Reduces a column, or the keys of a dictionary column, to its minimum and maximum
 template <typename T>
-auto reduce_minmax(column_view const& col, cuda::stream_ref stream)
+auto reduce_minmax(column_view const& col, cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  using State     = typename minmax_leaf<T>::state_type;
-  auto const leaf = minmax_leaf<T>{};
-  auto d_col      = column_device_view::create(col, stream);
-  cudf::detail::device_scalar<State> result{
-    leaf.identity(), stream, cudf::get_current_device_resource_ref()};
+  using State        = typename minmax_leaf<T>::state_type;
+  auto const leaf    = minmax_leaf<T>{};
+  auto const temp_mr = mr.get_temporary_mr();
+  auto d_col         = column_device_view::create(col, stream, temp_mr);
+  cudf::detail::device_scalar<State> result{leaf.identity(), stream, temp_mr};
   if (col.has_nulls() or cudf::is_dictionary(col.type())) {
     reduce_states(make_row_state_iterator(col, *d_col, leaf),
                   col.size(),
                   leaf,
                   leaf.identity(),
                   result.data(),
-                  stream);
+                  stream,
+                  mr);
   } else {
     reduce_states(
       cuda::transform_iterator(d_col->begin<T>(), algebra::lift_fn<minmax_leaf<T>>{leaf}),
@@ -62,7 +63,8 @@ auto reduce_minmax(column_view const& col, cuda::stream_ref stream)
       leaf,
       leaf.identity(),
       result.data(),
-      stream);
+      stream,
+      mr);
   }
   return result;
 }
@@ -103,7 +105,7 @@ struct minmax_functor {
     cudf::memory_resources mr)
   {
     using storage_type = device_storage_type_t<T>;
-    auto dev_result    = reduce_minmax<storage_type>(col, stream);
+    auto dev_result    = reduce_minmax<storage_type>(col, stream, mr);
     auto minimum       = make_minmax_scalar<T>(element_type, stream, mr);
     auto maximum       = make_minmax_scalar<T>(element_type, stream, mr);
     cudf::detail::device_single_thread(
@@ -115,7 +117,7 @@ struct minmax_functor {
   std::pair<std::unique_ptr<scalar>, std::unique_ptr<scalar>> operator()(
     cudf::column_view const& col, data_type, cuda::stream_ref stream, cudf::memory_resources mr)
   {
-    auto dev_result = reduce_minmax<cudf::string_view>(col, stream);
+    auto dev_result = reduce_minmax<cudf::string_view>(col, stream, mr);
     // copy the state to the host; does not copy the strings
     auto const host_result = dev_result.value(stream);
     // strings are copied to create the scalars here

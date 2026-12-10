@@ -30,9 +30,9 @@ namespace cudf {
 namespace reduction::detail {
 
 namespace impl {
-template <typename T>
-using rep_t = device_storage_type_t<T>;
-
+// NOTE: Widening all integral types to `int64_t` preserves legacy `reduce` and
+// `segmented_reduce` behavior, but may do the wrong thing for unsigned types (in
+// particular `uint64_t` values >= 2^63 wrap negative before casting to the output type).
 template <cudf::concepts::arithmetic S>
 using wide_t = cuda::std::conditional_t<cuda::std::is_integral_v<S>, int64_t, double>;
 
@@ -79,7 +79,7 @@ struct reduce_algebra<aggregation::SUM, S, R> {
 template <typename T>
   requires(cudf::concepts::fixed_point<T> or cudf::concepts::duration<T>)
 struct reduce_algebra<aggregation::SUM, T, T> {
-  using type                         = cudf::detail::algebra::sum<impl::rep_t<T>, impl::rep_t<T>>;
+  using type = cudf::detail::algebra::sum<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 
@@ -90,7 +90,7 @@ struct reduce_algebra<aggregation::PRODUCT, S, R> {
 };
 template <cudf::concepts::fixed_point T>
 struct reduce_algebra<aggregation::PRODUCT, T, T> {
-  using type = cudf::detail::algebra::product<impl::rep_t<T>, impl::rep_t<T>>;
+  using type = cudf::detail::algebra::product<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 
@@ -100,19 +100,20 @@ struct reduce_algebra<aggregation::SUM_OF_SQUARES, S, R> {
 };
 template <cudf::concepts::fixed_point T>
 struct reduce_algebra<aggregation::SUM_OF_SQUARES, T, T> {
-  using type = cudf::detail::algebra::sum_of_squares<impl::rep_t<T>, impl::rep_t<T>>;
+  using type =
+    cudf::detail::algebra::sum_of_squares<device_storage_type_t<T>, device_storage_type_t<T>>;
 };
 
 template <typename T>
   requires(cudf::concepts::fixed_width<T> or cudf::concepts::string_view<T>)
 struct reduce_algebra<aggregation::MIN, T, T> {
-  using type                         = cudf::detail::algebra::min<impl::rep_t<T>, impl::rep_t<T>>;
+  using type = cudf::detail::algebra::min<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 template <typename T>
   requires(cudf::concepts::fixed_width<T> or cudf::concepts::string_view<T>)
 struct reduce_algebra<aggregation::MAX, T, T> {
-  using type                         = cudf::detail::algebra::max<impl::rep_t<T>, impl::rep_t<T>>;
+  using type = cudf::detail::algebra::max<device_storage_type_t<T>, device_storage_type_t<T>>;
   static constexpr bool accepts_init = true;
 };
 

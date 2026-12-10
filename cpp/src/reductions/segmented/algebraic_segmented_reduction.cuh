@@ -39,6 +39,14 @@
 
 namespace cudf::reduction::detail {
 
+/**
+ * @brief The columns that kind `K` segmented-reduces by other means than its struct in the algebra.
+ *
+ * `algebraic_segmented_reduce<K>` calls `reduce` first, and dispatches through
+ * `segmented_reduce_algebra` only if that returns `nullptr`. A kind with such columns (string
+ * columns for MIN and MAX, which reduce row indices) specializes this in its translation unit
+ * before instantiating `algebraic_segmented_reduce<K>`.
+ */
 template <aggregation::Kind K>
 struct segmented_reduce_special_case {
   static std::unique_ptr<column> reduce(column_view const&,
@@ -54,25 +62,32 @@ struct segmented_reduce_special_case {
   }
 };
 
+/**
+ * @brief Reduce each segment of `col` into a `Leaf` state on the device.
+ *
+ * Parameterized only on `Leaf` so that multiple requested output types sharing the same
+ * intermediate leaf share one CUB segmented-reduction instantiation.
+ */
 template <algebra::commutative_monoid Leaf>
 void segmented_reduce_column_states(column_view const& col,
                                     device_span<size_type const> offsets,
                                     Leaf const& leaf,
                                     typename Leaf::state_type const& initial_state,
                                     typename Leaf::state_type* d_states,
-                                    cuda::stream_ref stream)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
   using ElementType = typename Leaf::value_type;
-  auto const dcol   = cudf::column_device_view::create(col, stream);
+  auto const dcol   = cudf::column_device_view::create(col, stream, mr.get_temporary_mr());
   if (col.has_nulls()) {
     auto it =
       cuda::transform_iterator(dcol->pair_begin<ElementType, true>(), algebra::lift_fn<Leaf>{leaf});
     segmented_reduce_states(
-      it, offsets.begin(), offsets.end(), leaf, initial_state, d_states, stream);
+      it, offsets.begin(), offsets.end(), leaf, initial_state, d_states, stream, mr);
   } else {
     auto it = cuda::transform_iterator(dcol->begin<ElementType>(), algebra::lift_fn<Leaf>{leaf});
     segmented_reduce_states(
-      it, offsets.begin(), offsets.end(), leaf, initial_state, d_states, stream);
+      it, offsets.begin(), offsets.end(), leaf, initial_state, d_states, stream, mr);
   }
 }
 
@@ -80,10 +95,11 @@ template <typename State, typename Result>
 void cast_state_column(State const* d_states,
                        size_type num_segments,
                        Result* d_out,
-                       cuda::stream_ref stream)
+                       cuda::stream_ref stream,
+                       cudf::memory_resources mr)
 {
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
     d_states,
     d_states + num_segments,
     d_out,
@@ -91,6 +107,10 @@ void cast_state_column(State const* d_states,
 }
 
 template <typename Source, typename Result, bool AcceptsInit, algebra::aggregation Aggregation>
+  requires(algebra::commutative_monoid<algebra::single_leaf_t<Aggregation>> and
+           cuda::std::same_as<typename algebra::single_leaf_t<Aggregation>::value_type,
+                              device_storage_type_t<Source>> and
+           cuda::std::same_as<algebra::result_t<Aggregation>, device_storage_type_t<Result>>)
 std::unique_ptr<column> segmented_reduce_to_column(
   column_view const& col,
   device_span<size_type const> offsets,
@@ -101,13 +121,9 @@ std::unique_ptr<column> segmented_reduce_to_column(
   cuda::stream_ref stream,
   cudf::memory_resources mr)
 {
-  using Leaf        = algebra::single_leaf_t<Aggregation>;
-  using ElementType = typename Leaf::value_type;
-  using State       = typename Leaf::state_type;
-  using ResultRep   = device_storage_type_t<Result>;
-  static_assert(algebra::commutative_monoid<Leaf>);
-  static_assert(cuda::std::same_as<ElementType, device_storage_type_t<Source>>);
-  static_assert(cuda::std::same_as<algebra::result_t<Aggregation>, ResultRep>);
+  using Leaf      = algebra::single_leaf_t<Aggregation>;
+  using State     = typename Leaf::state_type;
+  using ResultRep = device_storage_type_t<Result>;
 
   if constexpr (cudf::concepts::fixed_point<Result>) {
     CUDF_EXPECTS(output_dtype == col.type(), "Output type must be same as input column type.");
@@ -125,23 +141,19 @@ std::unique_ptr<column> segmented_reduce_to_column(
     return leaf.identity();
   }();
 
+  auto const temp_mr      = mr.get_temporary_mr();
   auto const num_segments = static_cast<size_type>(offsets.size()) - 1;
   auto const out_dtype    = [&] {
     if constexpr (cudf::concepts::fixed_point<Result>) {
       auto const max_count = [&]() -> size_type {
         if constexpr (algebra::scale_depends_on_count<Leaf>) {
-          auto const counts = segmented_counts(col.null_mask(),
-                                               col.has_nulls(),
-                                               offsets,
-                                               null_policy::EXCLUDE,
-                                               stream,
-                                               cudf::get_current_device_resource_ref());
-          return thrust::reduce(
-            rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-            counts.begin(),
-            counts.end(),
-            size_type{0},
-            cuda::maximum<size_type>{});
+          auto const counts = segmented_counts(
+            col.null_mask(), col.has_nulls(), offsets, null_policy::EXCLUDE, stream, temp_mr);
+          return thrust::reduce(rmm::exec_policy_nosync(stream, temp_mr),
+                                counts.begin(),
+                                counts.end(),
+                                size_type{0},
+                                cuda::maximum<size_type>{});
         } else {
           return 0;
         }
@@ -158,27 +170,19 @@ std::unique_ptr<column> segmented_reduce_to_column(
   auto* d_out = result->mutable_view().template data<ResultRep>();
 
   if constexpr (algebra::result_is_state<Aggregation>) {
-    segmented_reduce_column_states(col, offsets, leaf, initial_state, d_out, stream);
+    segmented_reduce_column_states(col, offsets, leaf, initial_state, d_out, stream, mr);
   } else if constexpr (algebra::casts_state<Aggregation>) {
-    cuda::device_buffer<State> states{stream,
-                                      cudf::get_current_device_resource_ref(),
-                                      static_cast<std::size_t>(num_segments),
-                                      cuda::no_init};
-    segmented_reduce_column_states(col, offsets, leaf, initial_state, states.data(), stream);
-    cast_state_column(states.data(), num_segments, d_out, stream);
+    cuda::device_buffer<State> states{
+      stream, temp_mr, static_cast<std::size_t>(num_segments), cuda::no_init};
+    segmented_reduce_column_states(col, offsets, leaf, initial_state, states.data(), stream, mr);
+    cast_state_column(states.data(), num_segments, d_out, stream, mr);
   } else {
-    auto const counts = segmented_counts(col.null_mask(),
-                                         col.has_nulls(),
-                                         offsets,
-                                         null_handling,
-                                         stream,
-                                         cudf::get_current_device_resource_ref());
-    cuda::device_buffer<State> states{stream,
-                                      cudf::get_current_device_resource_ref(),
-                                      static_cast<std::size_t>(num_segments),
-                                      cuda::no_init};
-    segmented_reduce_column_states(col, offsets, leaf, initial_state, states.data(), stream);
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    auto const counts =
+      segmented_counts(col.null_mask(), col.has_nulls(), offsets, null_handling, stream, temp_mr);
+    cuda::device_buffer<State> states{
+      stream, temp_mr, static_cast<std::size_t>(num_segments), cuda::no_init};
+    segmented_reduce_column_states(col, offsets, leaf, initial_state, states.data(), stream, mr);
+    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{num_segments},
                       d_out,

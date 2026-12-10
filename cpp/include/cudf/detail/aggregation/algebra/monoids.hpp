@@ -20,7 +20,6 @@
 #include <cuda/std/concepts>
 #include <cuda/std/limits>
 #include <cuda/std/type_traits>
-#include <cuda/std/utility>
 
 #include <nv/target>
 #include <stdexcept>
@@ -33,8 +32,8 @@ namespace cudf::detail::algebra {
  */
 template <typename Operator, typename Source, typename State>
 concept device_operator_for =
-  not cudf::concepts::fixed_point<Source> and not cudf::concepts::fixed_point<State> and
-  not cudf::concepts::dictionary<Source> and not cudf::concepts::dictionary<State> and
+  not(cudf::concepts::fixed_point<Source> or cudf::concepts::fixed_point<State> or
+      cudf::concepts::dictionary<Source> or cudf::concepts::dictionary<State>) and
   cuda::std::is_invocable_v<Operator, State, State> and
   requires(Source const& value) { static_cast<State>(value); };
 
@@ -69,24 +68,23 @@ struct device_operator_monoid {
   }
 };
 
-/// SUM
 template <typename Source, typename State>
   requires device_operator_for<DeviceSum, Source, State>
 struct sum : device_operator_monoid<DeviceSum, Source, State> {};
 
-/// PRODUCT
 template <typename Source, typename State>
   requires device_operator_for<DeviceProduct, Source, State>
 struct product : device_operator_monoid<DeviceProduct, Source, State> {
-  static constexpr int32_t result_scale(int32_t scale, size_type count) { return scale * count; }
+  [[nodiscard]] static constexpr int32_t result_scale(int32_t scale, size_type count)
+  {
+    return scale * count;
+  }
 };
 
-/// MIN. ALL is `min<Source, bool>`.
 template <typename Source, typename State>
   requires device_operator_for<DeviceMin, Source, State>
 struct min : device_operator_monoid<DeviceMin, Source, State> {};
 
-/// MAX. ANY is `max<Source, bool>`.
 template <typename Source, typename State>
   requires device_operator_for<DeviceMax, Source, State>
 struct max : device_operator_monoid<DeviceMax, Source, State> {};
@@ -95,7 +93,10 @@ struct max : device_operator_monoid<DeviceMax, Source, State> {};
  * @brief BITWISE_AGG: the bitwise AND, OR or XOR of the elements.
  *
  * This is the one kind whose operation is a parameter of the aggregation (`bitwise_op`)
- * and not part of the kind, so the leaf holds the operation and selects on it.
+ * and not part of the kind, so the leaf holds the operation and selects on it. Splitting
+ * this into per-op leaves backed by `cuda::std::bit_and` / `bit_or` / `bit_xor` would
+ * compile three kernels per type instead of one, but would hit CUB's known-operator
+ * pattern matching (e.g. hardware `redux.sync` reductions).
  */
 template <cuda::std::integral Source, cuda::std::integral State>
 struct bitwise {
@@ -132,7 +133,6 @@ struct bitwise {
   }
 };
 
-/// SUM_OF_SQUARES
 template <typename Source, typename State>
   requires device_operator_for<DeviceSum, Source, State> and
            requires(State const& x) { static_cast<State>(x * x); }
@@ -303,76 +303,6 @@ struct standard_deviation {
   [[nodiscard]] CUDF_HOST_DEVICE constexpr bool is_valid(size_type valid_count) const
   {
     return variance<Source, Result>{ddof}.is_valid(valid_count);
-  }
-};
-
-/**
- * @brief A leaf over the row indices of a column: the state is the index of the row
- * selected so far. MIN and MAX on types whose elements are not fixed-size states use it,
- * and gather the selected rows afterwards.
- *
- * `Precedes` closes over the column and decides between two of its rows: `precedes(later,
- * earlier)` is true when row `later` replaces row `earlier` as the selection, where
- * `earlier` was combined first. Any index outside `[0, num_rows)` is treated as an
- * identity. A consumer lifts a null row to `identity()`, or leaves the ordering of null
- * rows to `Precedes`.
- *
- * Which of two rows that `Precedes` does not distinguish is selected depends on the order
- * of combination, so the leaf is not commutative.
- */
-template <typename Precedes>
-struct arg_extremum {
-  using value_type = size_type;
-  using state_type = size_type;
-
-  static constexpr bool commutative = false;
-
-  size_type num_rows;
-  Precedes precedes;
-
-  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type identity() const { return num_rows; }
-  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type lift(value_type const& row) const
-  {
-    return row;
-  }
-  [[nodiscard]] CUDF_HOST_DEVICE state_type combine(state_type const& lhs,
-                                                    state_type const& rhs) const
-  {
-    // We must mask these updates to avoid out of bounds reads of uninitialised values
-    // (https://github.com/NVIDIA/cccl/issues/789)
-    if (lhs < 0 || lhs >= num_rows) { return rhs; }
-    if (rhs < 0 || rhs >= num_rows) { return lhs; }
-    return precedes(rhs, lhs) ? rhs : lhs;
-  }
-};
-
-/**
- * @brief The monoid of affine maps under composition: the leaf of EWMA.
- *
- * The state `(a, b)` is the map `x -> a * x + b`, and `combine(f, g)` is "f, then g". It
- * is not commutative. A recurrence `y[i] = a[i] * y[i - 1] + b[i]` is solved by a scan of
- * the maps `(a[i], b[i])` (G. E. Blelloch, _Prefix sums and their applications_, Technical
- * Report CMU-CS-90-190, Nov. 1990, section 1.4).
- *
- * An element is already a map, so `lift` returns it unchanged. How a row becomes a map is
- * up to the aggregation.
- */
-template <typename T>
-struct affine {
-  using state_type = cuda::std::pair<T, T>;
-  using value_type = state_type;
-
-  static constexpr bool commutative = false;
-
-  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type identity() const { return {T{1}, T{0}}; }
-  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type lift(value_type const& map) const
-  {
-    return map;
-  }
-  [[nodiscard]] CUDF_HOST_DEVICE constexpr state_type combine(state_type const& lhs,
-                                                              state_type const& rhs) const
-  {
-    return {lhs.first * rhs.first, lhs.second * rhs.first + rhs.second};
   }
 };
 

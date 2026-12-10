@@ -21,7 +21,8 @@ TEST_F(StringsCompareTest, Alignments)
   // String comparison loads whole words when both strings have at least 8 bytes in common.
   // Compare pairs of strings at every combination of starting byte offsets (mod 4) with lengths
   // around that threshold. Each pair is equal, one is a prefix of the other, or the pair differs
-  // at a single byte position. Filler rows place each tested string at the intended offset.
+  // at one byte position, optionally followed by a second difference in the opposite direction.
+  // Filler rows place each tested string at the intended offset.
   std::string const base = "abcdefghijklmnopqrstuvwxyz";
   std::vector<std::string> lhs;
   std::vector<std::string> rhs;
@@ -49,6 +50,13 @@ TEST_F(StringsCompareTest, Alignments)
             auto other = str;
             other[pos] = static_cast<char>(static_cast<unsigned char>(other[pos]) + delta);
             add_pair(lhs_offset, rhs_offset, str, other);
+            // a later mismatch in the opposite direction must not change the result
+            for (std::size_t pos2 = pos + 1; pos2 < size; ++pos2) {
+              auto other2 = other;
+              other2[pos2] =
+                static_cast<char>(static_cast<unsigned char>(other2[pos2]) + (delta > 0 ? -1 : 1));
+              add_pair(lhs_offset, rhs_offset, str, other2);
+            }
           }
         }
       }

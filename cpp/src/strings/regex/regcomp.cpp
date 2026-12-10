@@ -630,8 +630,12 @@ class regex_parser {
           }
           return NCCLASS;
         }
-        case 'b': return BOW;
-        case 'B': return NBOW;
+        case 'b':
+        case 'B': {
+          // non-zero indicates only ASCII characters are word characters
+          _chr = is_ascii(_flags) ? 1 : 0;
+          return chr == 'b' ? BOW : NBOW;
+        }
         case 'A': {
           _chr = chr;
           return BOL;
@@ -1128,7 +1132,7 @@ class regex_compiler {
       _prog.inst_at(inst_id).u1.cls_id = class_id;
     } else if (token == CHAR) {
       _prog.inst_at(inst_id).u1.c = yy;
-    } else if (token == BOL || token == EOL || token == ANY) {
+    } else if (token == BOL || token == EOL || token == ANY || token == BOW || token == NBOW) {
       _prog.inst_at(inst_id).u1.c = yy;
     }
     push_and(inst_id, inst_id);
@@ -1484,8 +1488,8 @@ void reprog::print() const
       }
       case CCLASS: printf(" CCLASS cls=%d , next=%d", inst.u1.cls_id, inst.u2.next_id); break;
       case NCCLASS: printf("NCCLASS cls=%d, next=%d", inst.u1.cls_id, inst.u2.next_id); break;
-      case BOW: printf("    BOW next=%d", inst.u2.next_id); break;
-      case NBOW: printf("   NBOW next=%d", inst.u2.next_id); break;
+      case BOW: printf("    BOW%s next=%d", inst.u1.c ? " (ascii)" : "", inst.u2.next_id); break;
+      case NBOW: printf("   NBOW%s next=%d", inst.u1.c ? " (ascii)" : "", inst.u2.next_id); break;
       case END: printf("    END"); break;
     }
     printf("\n");

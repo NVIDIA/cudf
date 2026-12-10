@@ -73,22 +73,6 @@ struct key_hasher {
 };
 
 /**
- * @brief Device functor to determine if a row has no top-level nulls.
- */
-class row_is_valid {
- public:
-  row_is_valid(cudf::bitmask_type const* row_bitmask) : _row_bitmask{row_bitmask} {}
-
-  __device__ bool operator()(cudf::size_type const& i) const noexcept
-  {
-    return cudf::bit_is_set(_row_bitmask, i);
-  }
-
- private:
-  cudf::bitmask_type const* _row_bitmask;
-};
-
-/**
  * @brief Device functor to create a pair of {hash_value, row_index}.
  */
 template <typename T, typename Hasher>

@@ -143,7 +143,7 @@ UNARY_OPS: dict[str, Callable[[pl.Expr], pl.Expr]] = {
     "not": operator.invert,
     "negate": operator.neg,
     # Not a Polars function, only built by cudf-polars.
-    "rint": lambda e: e.round(0, mode="half_to_even"),
+    "rint": functools.partial(pl.Expr.round, decimals=0, mode="half_to_even"),
 }
 
 
@@ -404,7 +404,8 @@ _UNARY_NO_OPTIONS = frozenset(
 )
 
 
-def _unary_function(e: expr.UnaryFunction, children: list[pl.Expr]) -> pl.Expr:
+@expr_to_polars.register
+def _unary_function(e: expr.UnaryFunction) -> pl.Expr:
     """
     Convert a unary function to a Polars expression.
 
@@ -412,8 +413,6 @@ def _unary_function(e: expr.UnaryFunction, children: list[pl.Expr]) -> pl.Expr:
     ----------
     e
         The unary function.
-    children
-        The Polars expressions of the children of ``e``.
 
     Returns
     -------
@@ -426,6 +425,7 @@ def _unary_function(e: expr.UnaryFunction, children: list[pl.Expr]) -> pl.Expr:
         ``do_evaluate``.
     """
     name = e.name
+    children = [expr_to_polars(c) for c in e.children]
     if name == "mask_nans":
         return children[0].fill_nan(None)
     if name == "set_sorted":
@@ -556,11 +556,6 @@ def _unary_function(e: expr.UnaryFunction, children: list[pl.Expr]) -> pl.Expr:
         value, needle = children
         return value.index_of(needle)
     raise NotImplementedError(f"Unary function {name}")
-
-
-@expr_to_polars.register
-def _(e: expr.UnaryFunction) -> pl.Expr:
-    return _unary_function(e, [expr_to_polars(c) for c in e.children])
 
 
 @expr_to_polars.register

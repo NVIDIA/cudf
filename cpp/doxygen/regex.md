@@ -94,6 +94,7 @@ Repeating a group that can match an empty string with an unbounded quantifier (`
 | Line anchor | `$` (dollar) | When [cudf::strings::regex_flags::MULTILINE](@ref cudf::strings::regex_flags) is specified: Matches before each line break in addition to matching at the end of the string, thus matching at the end of each line in the string. | `.$` matches `c` and `f` in `abc\ndef` and in `abc\ndef\n`　|
 | String anchor | `\A` | Matches at the start of the string | `\A\w` matches only `a` in `abc` |
 | String anchor | `\Z` | Matches at the end of the string | `\w\Z` matches `f` in `abc\ndef` but fails to match `abc\ndef\n` |
+| String anchor | `\z` | Same as `\Z` | `\w\z` matches `f` in `abc\ndef` but fails to match `abc\ndef\n` |
 
 ### Word Boundaries
 

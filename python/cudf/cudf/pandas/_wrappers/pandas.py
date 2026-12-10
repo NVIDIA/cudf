@@ -38,6 +38,7 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
@@ -368,6 +369,18 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
+def _slow_to_fast_series(slow):
+    # Series.array would wrap ordinary NumPy storage just to check this flag.
+    if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
+        # Even a read can replace the proxy's backing Series with a writable
+        # device copy. A later assignment would then succeed where pandas
+        # rejects writes to the array shared with the Index.
+        raise NotImplementedError(
+            "Read-only Series must remain on the slow side"
+        )
+    return cudf.from_pandas(slow)
+
+
 _SeriesAtIndexer = make_intermediate_proxy_type(
     "_SeriesAtIndexer",
     cudf.core.series._SeriesAtIndexer,
@@ -387,7 +400,7 @@ Series = make_final_proxy_type(
     cudf.Series,
     pd.Series,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_series,
     additional_attributes={
         "__array__": array_method,
         "__array_function__": array_function_method,
@@ -561,6 +574,8 @@ SparseArray = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array__": _FastSlowAttribute("__array__"),
+        "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
         "_readonly": _FastSlowAttribute("_readonly", private=True),
     },
 )
@@ -677,6 +692,36 @@ TimedeltaIndex = make_final_proxy_type(
     },
 )
 
+
+def _NumpyExtensionArray_astype(self, dtype, copy=True):
+    result, _ = _fast_slow_function_call(
+        lambda array, dtype, copy: array.astype(dtype, copy=copy),
+        self,
+        dtype,
+        copy,
+    )
+    if (
+        is_proxy_object(result)
+        and result._fsproxy_wrapped is self._fsproxy_wrapped
+    ):
+        return self
+    return result
+
+
+NumpyEADtype = make_final_proxy_type(
+    "NumpyEADtype",
+    _Unusable,
+    pd.core.dtypes.dtypes.NumpyEADtype,
+    fast_to_slow=_Unusable(),
+    slow_to_fast=_Unusable(),
+    bases=(pd.api.extensions.ExtensionDtype,),
+    additional_attributes={
+        "__hash__": _FastSlowAttribute("__hash__"),
+        "_dtype": _FastSlowAttribute("_dtype", private=True),
+    },
+)
+
+
 try:
     from pandas.arrays import NumpyExtensionArray as pd_NumpyExtensionArray
 
@@ -686,8 +731,12 @@ try:
         pd_NumpyExtensionArray,
         fast_to_slow=_Unusable(),
         slow_to_fast=_Unusable(),
+        bases=(pd.api.extensions.ExtensionArray,),
         additional_attributes={
+            "__array__": _FastSlowAttribute("__array__"),
+            "__array_priority__": 1000,
             "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
+            "astype": _NumpyExtensionArray_astype,
             "_ndarray": _FastSlowAttribute("_ndarray"),
             "_dtype": _FastSlowAttribute("_dtype"),
             "_readonly": _FastSlowAttribute("_readonly", private=True),
@@ -703,8 +752,12 @@ except ImportError:
         pd_PandasArray,
         fast_to_slow=_Unusable(),
         slow_to_fast=_Unusable(),
+        bases=(pd.api.extensions.ExtensionArray,),
         additional_attributes={
+            "__array__": _FastSlowAttribute("__array__"),
+            "__array_priority__": 1000,
             "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
+            "astype": _NumpyExtensionArray_astype,
             "_ndarray": _FastSlowAttribute("_ndarray"),
             "_dtype": _FastSlowAttribute("_dtype"),
             "_readonly": _FastSlowAttribute("_readonly", private=True),
@@ -1089,6 +1142,7 @@ IntervalArray = make_final_proxy_type(
     slow_to_fast=_Unusable(),
     bases=(pd.api.extensions.ExtensionArray,),
     additional_attributes={
+        "__arrow_array__": arrow_array_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),

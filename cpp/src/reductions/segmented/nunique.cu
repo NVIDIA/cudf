@@ -48,15 +48,16 @@ struct is_unique_fn {
 struct mark_segment_start_fn {
   column_device_view const d_col;
   null_policy null_handling;
+  size_type const* offsets;
   size_type* identifiers;
 
-  __device__ void operator()(size_type offset) const
+  __device__ void operator()(size_type segment) const
   {
-    // an empty trailing segment may start at the end of the column
-    if (offset >= d_col.size()) { return; }
-    if (null_handling == null_policy::EXCLUDE && d_col.is_null(offset)) { return; }
-    // empty segments may share a start offset; every writer stores the same value
-    identifiers[offset] = 1;
+    auto const start = offsets[segment];
+    // skipping empty segments ensures each start row has a single writer
+    if (start >= offsets[segment + 1]) { return; }
+    if (null_handling == null_policy::EXCLUDE && d_col.is_null(start)) { return; }
+    identifiers[start] = 1;
   }
 };
 }  // namespace
@@ -89,10 +90,11 @@ std::unique_ptr<cudf::column> segmented_nunique(column_view const& col,
                       is_unique_fn{*d_col, row_equal, null_handling});
     // The first row of each segment is always unique within that segment.
     // Rows outside of the given segments are never included in the reduction below.
-    thrust::for_each(rmm::exec_policy_nosync(stream, temp_mr),
-                     offsets.begin(),
-                     offsets.end() - 1,
-                     mark_segment_start_fn{*d_col, null_handling, identifiers.data()});
+    thrust::for_each(
+      rmm::exec_policy_nosync(stream, temp_mr),
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{static_cast<size_type>(offsets.size() - 1)},
+      mark_segment_start_fn{*d_col, null_handling, offsets.data(), identifiers.data()});
     return identifiers;
   }();
 

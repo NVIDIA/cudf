@@ -8,10 +8,12 @@ from __future__ import annotations
 
 import functools
 import re
+import unicodedata
 from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
+import polars as pl
 from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
 from polars.exceptions import InvalidOperationError
 
@@ -50,6 +52,30 @@ def _dtypes_for_json_decode(dtype: DataType) -> JsonDecodeType:
         ]
     else:
         return []
+
+
+@functools.lru_cache(maxsize=1)
+def _get_unicode_data() -> pl.DataFrame:
+    """Build and cache the UnicodeData table from Python's unicodedata."""
+    cp_hex: list[str] = []
+    ccc_list: list[int] = []
+    decomp_list: list[str] = []
+    for cp in range(0x0080, 0x110000):
+        char = chr(cp)
+        ccc = unicodedata.combining(char)
+        decomp = unicodedata.decomposition(char)
+        if ccc != 0 or decomp:
+            cp_hex.append(f"{cp:04X}")
+            ccc_list.append(ccc)
+            decomp_list.append(decomp)
+    return pl.DataFrame(
+        {"cp_hex": cp_hex, "ccc": ccc_list, "decomp": decomp_list},
+        schema={
+            "cp_hex": pl.String(),
+            "ccc": pl.Int32(),
+            "decomp": pl.String(),
+        },
+    )
 
 
 class StringFunction(Expr):
@@ -134,6 +160,7 @@ class StringFunction(Expr):
         Name.LenBytes,
         Name.LenChars,
         Name.Lowercase,
+        Name.Normalize,
         Name.PadEnd,
         Name.PadStart,
         Name.Replace,
@@ -162,6 +189,14 @@ class StringFunction(Expr):
     # backslash via a back-reference replacement template.
     _ESCAPE_REGEX_PATTERN: ClassVar[str] = r"([#$&()*+\-.?\[\\\]\^{|}~])"
     _ESCAPE_REGEX_REPLACEMENT: ClassVar[str] = r"\\1"
+    _NORMALIZE_FORMS: ClassVar[
+        dict[str, plc.nvtext.unicode_normalize.UnicodeNormalizationForm]
+    ] = {
+        "nfc": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFC,
+        "nfd": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFD,
+        "nfkc": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFKC,
+        "nfkd": plc.nvtext.unicode_normalize.UnicodeNormalizationForm.NFKD,
+    }
     __slots__ = ("_empty_regex", "_invalid_regex", "_regex_program", "name", "options")
     _non_child = ("dtype", "name", "options")
 
@@ -1215,6 +1250,22 @@ class StringFunction(Expr):
                     self._regex_program,
                     self._ESCAPE_REGEX_REPLACEMENT,
                     stream=df.stream,
+                ),
+                dtype=self.dtype,
+            )
+        elif self.name is StringFunction.Name.Normalize:
+            (column,) = columns
+            if column.size == 0 or column.null_count == column.size:
+                return column
+            (form,) = self.options
+            normalizer = plc.nvtext.unicode_normalize.UnicodeNormalizer(
+                plc.Table.from_arrow(_get_unicode_data(), stream=df.stream),
+                self._NORMALIZE_FORMS[form.lower()],
+                stream=df.stream,
+            )
+            return Column(
+                plc.nvtext.unicode_normalize.normalize_unicode(
+                    column.obj, normalizer, stream=df.stream
                 ),
                 dtype=self.dtype,
             )

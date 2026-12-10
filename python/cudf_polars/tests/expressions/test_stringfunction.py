@@ -1146,3 +1146,56 @@ def test_sliced_input_with_nulls(engine: pl.GPUEngine, expr):
     )
     q = ldf.sort("k").slice(3, 6).select(expr)
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize("form", ["NFC", "NFD", "NFKC", "NFKD"])
+def test_normalize(engine: pl.GPUEngine, form):
+    lf = pl.LazyFrame(
+        {
+            "a": [
+                "caf\u00e9",
+                "cafe\u0301",
+                "\ufb01",
+                "2\u00b2",
+                "\uff21\uff22\uff23",
+                "\u212b",
+                "a\u0302\u0323",
+                "a\u0323\u0302",
+                "\uac00",
+                "\u1100\u1161",
+                "plain ascii",
+                "",
+                None,
+            ]
+        }
+    )
+    q = lf.select(pl.col("a").str.normalize(form))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "values",
+    [
+        [],
+        [None, None],
+        ["", ""],
+    ],
+    ids=["empty", "all-null", "empty-strings"],
+)
+def test_normalize_edge_cases(engine: pl.GPUEngine, values):
+    lf = pl.LazyFrame({"a": pl.Series(values, dtype=pl.String)})
+    q = lf.select(pl.col("a").str.normalize("NFC"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_normalize_sliced_with_nulls(engine: pl.GPUEngine):
+    # Non-ASCII values in the retained slice bypass libcudf's NFC/NFKC
+    # quick-check copy path and exercise sliced-offset reconstruction.
+    ldf = pl.LazyFrame(
+        {
+            "s": ["0", None, "\ufb01", "cafe\u0301", None, "2\u00b2", "9"],
+            "k": range(7),
+        }
+    )
+    q = ldf.sort("k").slice(2, 4).select(pl.col("s").str.normalize("NFKC"))
+    assert_gpu_result_equal(q, engine=engine)

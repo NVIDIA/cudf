@@ -1252,7 +1252,9 @@ DataFrameGroupBy = make_intermediate_proxy_type(
 RollingGroupBy = make_intermediate_proxy_type(
     "RollingGroupBy",
     cudf.core.window.rolling.RollingGroupby,
-    pd.core.window.rolling.RollingGroupby,
+    pd.core.window.rolling.RollingGroupBy
+    if PANDAS_GE_31
+    else pd.core.window.rolling.RollingGroupby,
 )
 
 _SeriesIlocIndexer = make_intermediate_proxy_type(
@@ -1342,9 +1344,13 @@ ExponentialMovingWindow = make_intermediate_proxy_type(
 )
 
 ExponentialMovingWindowGroupby = make_intermediate_proxy_type(
-    "ExponentialMovingWindowGroupby",
+    "ExponentialMovingWindowGroupBy"
+    if PANDAS_GE_31
+    else "ExponentialMovingWindowGroupby",
     _Unusable,
-    pd.core.window.ewm.ExponentialMovingWindowGroupby,
+    pd.core.window.ewm.ExponentialMovingWindowGroupBy
+    if PANDAS_GE_31
+    else pd.core.window.ewm.ExponentialMovingWindowGroupby,
 )
 
 OnlineExponentialMovingWindow = make_intermediate_proxy_type(
@@ -1366,9 +1372,11 @@ Expanding = make_intermediate_proxy_type(
 )
 
 ExpandingGroupby = make_intermediate_proxy_type(
-    "ExpandingGroupby",
+    "ExpandingGroupBy" if PANDAS_GE_31 else "ExpandingGroupby",
     _Unusable,
-    pd.core.window.expanding.ExpandingGroupby,
+    pd.core.window.expanding.ExpandingGroupBy
+    if PANDAS_GE_31
+    else pd.core.window.expanding.ExpandingGroupby,
 )
 
 Resampler = make_intermediate_proxy_type(
@@ -1406,21 +1414,33 @@ TimedeltaIndexResampler = make_intermediate_proxy_type(
 )
 
 DatetimeIndexResamplerGroupby = make_intermediate_proxy_type(
-    "DatetimeIndexResamplerGroupby",
+    "DatetimeIndexResamplerGroupBy"
+    if PANDAS_GE_31
+    else "DatetimeIndexResamplerGroupby",
     _Unusable,
-    pd.core.resample.DatetimeIndexResamplerGroupby,
+    pd.core.resample.DatetimeIndexResamplerGroupBy
+    if PANDAS_GE_31
+    else pd.core.resample.DatetimeIndexResamplerGroupby,
 )
 
 PeriodIndexResamplerGroupby = make_intermediate_proxy_type(
-    "PeriodIndexResamplerGroupby",
+    "PeriodIndexResamplerGroupBy"
+    if PANDAS_GE_31
+    else "PeriodIndexResamplerGroupby",
     _Unusable,
-    pd.core.resample.PeriodIndexResamplerGroupby,
+    pd.core.resample.PeriodIndexResamplerGroupBy
+    if PANDAS_GE_31
+    else pd.core.resample.PeriodIndexResamplerGroupby,
 )
 
 TimedeltaIndexResamplerGroupby = make_intermediate_proxy_type(
-    "TimedeltaIndexResamplerGroupby",
+    "TimedeltaIndexResamplerGroupBy"
+    if PANDAS_GE_31
+    else "TimedeltaIndexResamplerGroupby",
     _Unusable,
-    pd.core.resample.TimedeltaIndexResamplerGroupby,
+    pd.core.resample.TimedeltaIndexResamplerGroupBy
+    if PANDAS_GE_31
+    else pd.core.resample.TimedeltaIndexResamplerGroupby,
 )
 
 StataReader = make_final_proxy_type(

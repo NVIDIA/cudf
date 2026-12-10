@@ -7,7 +7,10 @@ import pytest
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
-from cudf.testing._utils import expect_warning_if
+from cudf.testing._utils import (
+    expect_warning_if,
+    ignore_convert_dtypes_warning,
+)
 
 
 def _compare_to_pandas(column_specs, kwargs):
@@ -105,9 +108,7 @@ def test_convert_dtypes_dataframe_backend(dtype_backend):
     _compare_to_pandas(column_specs, {"dtype_backend": dtype_backend})
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The (infer_objects|convert_string|convert_integer|convert_boolean|convert_floating) keyword in DataFrame\\.convert_dtypes is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_convert_dtypes_warning("DataFrame")
 def test_convert_dtypes_dataframe_param_combinations(
     infer_objects,
     convert_string,

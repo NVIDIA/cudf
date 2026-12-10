@@ -7,11 +7,10 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.sort_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.sort_index")
 @pytest.mark.parametrize(
     "index",
     [

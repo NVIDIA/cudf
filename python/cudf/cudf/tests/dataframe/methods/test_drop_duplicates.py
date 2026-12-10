@@ -9,7 +9,7 @@ import pytest
 import cudf
 from cudf import concat
 from cudf.testing import assert_eq
-from cudf.testing._utils import assert_exceptions_equal
+from cudf.testing._utils import assert_exceptions_equal, ignore_inplace_warning
 
 
 @pytest.mark.parametrize("subset", ["a", ["a"], ["a", "B"]])
@@ -40,9 +40,7 @@ def test_drop_duplicates_with_duplicate_column_names():
     assert_eq(result1, expected1)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.drop_duplicates is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 def test_drop_duplicates():
     pdf = pd.DataFrame(
         {
@@ -211,9 +209,7 @@ def test_drop_duplicates_tuple():
     assert_eq(result, expected)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.drop_duplicates is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 @pytest.mark.parametrize(
     "df",
     [
@@ -270,9 +266,7 @@ def test_dataframe_drop_duplicates_numeric_method():
     )
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.drop_duplicates is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 def test_dataframe_drop_duplicates_method():
     pdf = pd.DataFrame(
         [(1, 2, "a"), (2, 3, "b"), (3, 4, "c"), (2, 3, "d"), (3, 5, "c")],
@@ -471,9 +465,7 @@ def test_drop_duplicates_NA_for_take_all():
     assert_eq(result, expected)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.drop_duplicates is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.drop_duplicates")
 def test_drop_duplicates_inplace():
     orig = pd.DataFrame(
         {

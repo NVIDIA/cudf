@@ -9,7 +9,11 @@ import pytest
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
-from cudf.testing._utils import assert_exceptions_equal, expect_warning_if
+from cudf.testing._utils import (
+    assert_exceptions_equal,
+    expect_warning_if,
+    ignore_inplace_warning,
+)
 
 
 @pytest.fixture(
@@ -612,9 +616,7 @@ def test_reset_index_inplace_raises_when_flags_false():
         )
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame.set_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.set_index")
 def test_set_index_inplace_ok_when_flags_true():
     pdf = pd.DataFrame({"A": [0, 1], "B": [1, 2]})
     gdf = cudf.DataFrame({"A": [0, 1], "B": [1, 2]})

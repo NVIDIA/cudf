@@ -185,25 +185,12 @@ def is_na_like(obj: Any) -> bool:
 
 
 def _warn_pandas_31_numeric_only(numeric_only, op: str) -> None:
+    # all() and any() can forward numeric_only through **kwargs even though
+    # pandas only defines bool_only for those reductions.
     if (
         PANDAS_GE_31
         and not isinstance(numeric_only, (bool, np.bool_))
-        and op
-        in {
-            "mean",
-            "min",
-            "max",
-            "median",
-            "skew",
-            "kurt",
-            "kurtosis",
-            "std",
-            "var",
-            "sem",
-            "sum",
-            "prod",
-            "product",
-        }
+        and op not in {"all", "any"}
     ):
         _warn_pandas_31_deprecation(
             "Passing non-boolean values for 'numeric_only' is deprecated and "

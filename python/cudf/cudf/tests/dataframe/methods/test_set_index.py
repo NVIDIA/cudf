@@ -8,11 +8,10 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.set_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.set_index")
 @pytest.mark.parametrize(
     "index",
     [

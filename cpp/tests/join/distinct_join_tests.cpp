@@ -7,6 +7,7 @@
 #include <cudf_test/byte_literals.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/large_memory.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
@@ -141,6 +142,24 @@ TEST_F(DistinctJoinTest, MemoryResource)
   Table gold(std::move(cols_gold));
 
   this->compare_to_reference(right.view(), left.view(), result, gold.view());
+}
+
+TEST_F(DistinctJoinTest, MemoryResources)
+{
+  column_wrapper<int32_t> right_0{{1, 2, 3, 4}, {true, true, false, true}};
+  column_wrapper<int32_t> right_1{{5, 6, 7, 8}, {true, false, true, true}};
+  auto const right = cudf::table_view{{right_0, right_1}};
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard         = resources.fail_on_current_device_resource_use();
+    auto distinct_join = cudf::distinct_hash_join{
+      right, cudf::null_equality::UNEQUAL, 0.5, cudf::get_default_stream(), resources.resources()};
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+  }
 }
 
 TEST_F(DistinctJoinTest, InnerJoinNoNulls)

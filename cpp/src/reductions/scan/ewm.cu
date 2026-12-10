@@ -9,11 +9,11 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
 #include <cuda/functional>
@@ -148,7 +148,7 @@ cuda::device_buffer<cudf::size_type> null_roll_up(column_view const& input,
     cuda::proclaim_return_type<int>([] __device__(int valid) -> int { return 1 - valid; }));
 
   // valid mask {1, 0, 1, 0, 0, 1} leads to output array {0, 0, 1, 0, 1, 2}
-  thrust::inclusive_scan_by_key(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::inclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
                                 invalid_it,
                                 invalid_it + input.size() - 1,
                                 invalid_it,
@@ -167,26 +167,25 @@ cuda::device_buffer<T> compute_ewma_adjust(column_view const& input,
     stream, mr.get_temporary_mr(), input.size(), cuda::no_init);
 
   if (input.has_nulls()) {
-    cuda::device_buffer<cudf::size_type> nullcnt =
-      null_roll_up(input, stream, mr.get_temporary_mr());
-    auto device_view = column_device_view::create(input, stream);
-    auto valid_it    = cudf::detail::make_validity_iterator(*device_view);
+    cuda::device_buffer<cudf::size_type> nullcnt = null_roll_up(input, stream, mr.as_temporary());
+    auto device_view                             = column_device_view::create(input, stream);
+    auto valid_it = cudf::detail::make_validity_iterator(*device_view);
     auto data =
       cuda::make_zip_iterator(cuda::std::make_tuple(valid_it, nullcnt.begin(), input.begin<T>()));
 
-    thrust::transform_inclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      data,
                                      data + input.size(),
                                      pairs.begin(),
                                      ewma_adjust_nulls_functor<T, true>{beta},
                                      recurrence_functor<T>{});
-    thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       pairs.begin(),
                       pairs.end(),
                       output.begin(),
                       [] __device__(pair_type<T> pair) -> T { return pair.second; });
 
-    thrust::transform_inclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      data,
                                      data + input.size(),
                                      pairs.begin(),
@@ -194,20 +193,20 @@ cuda::device_buffer<T> compute_ewma_adjust(column_view const& input,
                                      recurrence_functor<T>{});
 
   } else {
-    thrust::transform_inclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      input.begin<T>(),
                                      input.end<T>(),
                                      pairs.begin(),
                                      ewma_adjust_no_nulls_functor<T, true>{beta},
                                      recurrence_functor<T>{});
-    thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       pairs.begin(),
                       pairs.end(),
                       output.begin(),
                       [] __device__(pair_type<T> pair) -> T { return pair.second; });
     auto itr = cuda::counting_iterator<size_type>{0};
 
-    thrust::transform_inclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      itr,
                                      itr + input.size(),
                                      pairs.begin(),
@@ -216,7 +215,7 @@ cuda::device_buffer<T> compute_ewma_adjust(column_view const& input,
   }
 
   thrust::transform(
-    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     pairs.begin(),
     pairs.end(),
     output.begin(),
@@ -250,7 +249,7 @@ cuda::device_buffer<T> compute_ewma_noadjust(column_view const& input,
   if (!input.has_nulls()) {
     auto data = cuda::make_zip_iterator(
       cuda::std::make_tuple(input.begin<T>(), cuda::counting_iterator<size_type>{0}));
-    thrust::transform_inclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      data,
                                      data + input.size(),
                                      pairs.begin(),
@@ -264,7 +263,7 @@ cuda::device_buffer<T> compute_ewma_noadjust(column_view const& input,
     auto data = cuda::make_zip_iterator(cuda::std::make_tuple(
       input.begin<T>(), cuda::counting_iterator<size_type>{0}, valid_it, nullcnt.begin()));
 
-    thrust::transform_inclusive_scan(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform_inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                                      data,
                                      data + input.size(),
                                      pairs.begin(),
@@ -273,7 +272,7 @@ cuda::device_buffer<T> compute_ewma_noadjust(column_view const& input,
   }
 
   // copy the second elements to the output for now
-  thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     pairs.begin(),
                     pairs.end(),
                     output.begin(),

@@ -126,7 +126,8 @@ struct compute_size_and_repeat_fn {
         is_valid ? repeat_times * strings_dv.element<string_view>(str_idx).size_bytes() : 0;
     }
 
-    // Each input string will be copied by `repeat_times` threads into the output string.
+    // Each input string is copied `repeat_times` times into the output string by
+    // `threads_per_row` threads with each thread copying every `threads_per_row`-th repetition.
     if (d_chars && is_valid) {
       auto const d_str    = strings_dv.element<string_view>(str_idx);
       auto const str_size = d_str.size_bytes();

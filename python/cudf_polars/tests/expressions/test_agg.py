@@ -442,11 +442,10 @@ def test_arg_max_min_nan(engine: pl.GPUEngine, agg: str, data: list) -> None:
     if (
         POLARS_VERSION_LT_21
         and platform.machine() in {"aarch64", "arm64"}
-        and agg == "arg_min"
         and len(data) == 2
         and data[0] is not None
         and math.isnan(data[0])
-        and data[1] == float("inf")
+        and (agg, data[1]) in {("arg_min", float("inf")), ("arg_max", float("-inf"))}
     ):
         pytest.skip("Polars 2.0 on ARM64 incorrectly returns the NaN index")
 

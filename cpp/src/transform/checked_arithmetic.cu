@@ -163,9 +163,9 @@ struct binary_launcher {
   {
     if constexpr (is_supported_type<T>) {
       auto const temp_mr = mr.get_temporary_mr();
-      auto lhs_device    = column_device_view::create(lhs, stream, temp_mr);
-      auto rhs_device    = column_device_view::create(rhs, stream, temp_mr);
-      auto out_device    = mutable_column_device_view::create(out, stream, temp_mr);
+      auto lhs_device    = column_device_view::create(lhs, stream, mr.as_temporary());
+      auto rhs_device    = column_device_view::create(rhs, stream, mr.as_temporary());
+      auto out_device    = mutable_column_device_view::create(out, stream, mr.as_temporary());
       device_scalar<packed_evaluation_status> status{evaluation_status::success, stream, temp_mr};
 
       cudf::detail::grid_1d config(out.size(), 256);
@@ -193,8 +193,8 @@ struct unary_launcher {
   {
     if constexpr (is_supported_type<T>) {
       auto const temp_mr = mr.get_temporary_mr();
-      auto input_device  = column_device_view::create(input, stream, temp_mr);
-      auto out_device    = mutable_column_device_view::create(out, stream, temp_mr);
+      auto input_device  = column_device_view::create(input, stream, mr.as_temporary());
+      auto out_device    = mutable_column_device_view::create(out, stream, mr.as_temporary());
       device_scalar<packed_evaluation_status> status{evaluation_status::success, stream, temp_mr};
 
       cudf::detail::grid_1d config(out.size(), 256);

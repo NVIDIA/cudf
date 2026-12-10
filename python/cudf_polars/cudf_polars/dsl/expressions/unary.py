@@ -262,6 +262,7 @@ class UnaryFunction(Expr):
             "approx_n_unique",
             "argwhere",
             "as_struct",
+            "as_list",
             "arg_max",
             "arg_min",
             "arg_sort",
@@ -347,6 +348,7 @@ class UnaryFunction(Expr):
     _pointwise_fns = frozenset(
         {
             "as_struct",
+            "as_list",
             "clip",
             "fill_null",
             "fill_null_with_strategy",
@@ -1668,6 +1670,46 @@ class UnaryFunction(Expr):
                 ).astype(self.dtype, stream=df.stream)
             return Column(
                 plc.replace.replace_nulls(column.obj, replacement, stream=df.stream),
+                dtype=self.dtype,
+            )
+        elif self.name == "as_list":
+            children = [child.evaluate(df, context=context) for child in self.children]
+            inner_dtype = self.dtype.children[0]
+            children = [
+                child.astype(inner_dtype, stream=df.stream)
+                if child.dtype != inner_dtype
+                else child
+                for child in children
+            ]
+            non_unit_sizes = [c.size for c in children if c.size != 1]
+            broadcasted = broadcast(
+                *children,
+                target_length=max(non_unit_sizes) if non_unit_sizes else None,
+                stream=df.stream,
+            )
+            row_count = broadcasted[0].size
+            element_count = len(broadcasted)
+            offsets = plc.filling.sequence(
+                row_count + 1,
+                plc.Scalar.from_py(0, plc.DataType(plc.TypeId.INT32), stream=df.stream),
+                plc.Scalar.from_py(
+                    element_count, plc.DataType(plc.TypeId.INT32), stream=df.stream
+                ),
+                stream=df.stream,
+            )
+            elements = plc.reshape.interleave_columns(
+                plc.Table([child.obj for child in broadcasted]), stream=df.stream
+            )
+            return Column(
+                plc.Column(
+                    data_type=self.dtype.plc_type,
+                    size=row_count,
+                    data=None,
+                    mask=None,
+                    null_count=0,
+                    offset=0,
+                    children=[offsets, elements],
+                ),
                 dtype=self.dtype,
             )
         elif self.name == "as_struct":

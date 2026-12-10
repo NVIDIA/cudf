@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2020, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -53,6 +53,8 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
   /**
    * Copy a subset of src to this buffer starting at destOffset using the specified CUDA stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param destOffset the offset in this to start copying from.
    * @param src what to copy from
    * @param srcOffset offset into src to start out
@@ -70,6 +72,8 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
   /**
    * Copy a subset of src to this buffer starting at destOffset using the specified CUDA stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param destOffset the offset in this to start copying from.
    * @param src what to copy from
    * @param srcOffset offset into src to start out
@@ -116,6 +120,8 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
   /**
    * Copy entire host buffer starting at the beginning of this buffer using a CUDA stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param src host buffer to copy from
    * @param stream CUDA stream to use
    */

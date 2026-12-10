@@ -5,11 +5,13 @@
 
 #include "multi_host_buffer_source.hpp"
 
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/buffer>
 
 #include <algorithm>
+#include <cstddef>
 #include <cstring>
 #include <sstream>
 #include <vector>
@@ -112,18 +114,34 @@ size_t multi_host_buffer_source::device_read(size_t offset,
   if (offset < 0 || offset >= offsets_.back()) { throw std::runtime_error("bad offset"); }
   if (offset + size > offsets_.back()) { throw std::runtime_error("read past end of file"); }
   auto buffer_index = locate_offset_index(offset);
-  auto bytes_left   = size;
+  if (offset + size <= offsets_[buffer_index + 1]) {
+    auto const src = addrs_[buffer_index] + (offset - offsets_[buffer_index]);
+    CUDF_CUDA_TRY(cudf::detail::memcpy_async(dst, src, size, stream));
+    return size;
+  }
+  std::vector<void*> dsts;
+  std::vector<void const*> srcs;
+  std::vector<std::size_t> sizes;
+  auto bytes_left = size;
   while (bytes_left > 0) {
-    auto next_offset   = offsets_[buffer_index + 1];
-    auto buffer_left   = next_offset - offset;
-    auto buffer_offset = offset - offsets_[buffer_index];
-    auto src           = addrs_[buffer_index] + buffer_offset;
-    auto copy_size     = std::min(buffer_left, bytes_left);
-    CUDF_CUDA_TRY(cudaMemcpyAsync(dst, src, copy_size, cudaMemcpyDefault, stream.get()));
+    auto const next_offset   = offsets_[buffer_index + 1];
+    auto const buffer_left   = next_offset - offset;
+    auto const buffer_offset = offset - offsets_[buffer_index];
+    auto const src           = addrs_[buffer_index] + buffer_offset;
+    auto const copy_size     = std::min(buffer_left, bytes_left);
+    if (copy_size > 0) {
+      dsts.push_back(dst);
+      srcs.push_back(src);
+      sizes.push_back(copy_size);
+    }
     offset += copy_size;
     dst += copy_size;
     bytes_left -= copy_size;
     ++buffer_index;
+  }
+  if (!dsts.empty()) {
+    CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
+      dsts.data(), srcs.data(), sizes.data(), dsts.size(), stream));
   }
   return size;
 }

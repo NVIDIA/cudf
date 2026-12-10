@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2025, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -599,6 +599,8 @@ public class HostMemoryBuffer extends MemoryBuffer {
   /**
    * Copy from a DeviceMemoryBuffer to a HostMemoryBuffer using the specified stream.
    * The copy is async and may not have completed when this returns.
+   * The source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * @param deviceMemoryBuffer buffer to copy data from
    * @param stream CUDA stream to use
    */

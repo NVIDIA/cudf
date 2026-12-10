@@ -313,6 +313,8 @@ public class Cuda {
    * Copies bytes between buffers using the default CUDA stream.
    * The copy has not necessarily completed when this returns, but the memory copy could
    * overlap with operations occurring on other streams.
+   * Source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * Specifying pointers that do not match the copy direction results in undefined behavior.
    * @param dst   - Destination memory address
    * @param src   - Source memory address
@@ -544,6 +546,8 @@ public class Cuda {
    * Copies bytes between buffers using the specified CUDA stream.
    * The copy has not necessarily completed when this returns, but the memory copy could
    * overlap with operations occurring on other streams.
+   * Source and destination buffers must remain valid and unmodified until the stream is
+   * synchronized.
    * Specifying pointers that do not match the copy direction results in undefined behavior.
    * @param dst destination memory address
    * @param src source memory address
@@ -591,24 +595,46 @@ public class Cuda {
    * Copy data from multiple device buffer sources to multiple device buffer destinations.
    * For each buffer to copy there is a corresponding entry in the destination address, source
    * address, and copy size vectors.
+   * The copies are async and may not have completed when this returns; source and destination
+   * buffers must remain valid and unmodified until the stream is synchronized.
    * @param destAddrs vector of device destination addresses
    * @param srcAddrs vector of device source addresses
    * @param copySizes vector of copy sizes
    * @param stream CUDA stream to use for the copy
    */
-  public static void multiBufferCopyAsync(long [] destAddrs,
-                                          long [] srcAddrs,
-                                          long [] copySizes,
+  public static void multiBufferCopyAsync(long[] destAddrs,
+                                          long[] srcAddrs,
+                                          long[] copySizes,
                                           Stream stream) {
-    // Temporary sub-par stand-in for a multi-buffer copy CUDA kernel
-    assert(destAddrs.length == srcAddrs.length);
-    assert(copySizes.length == destAddrs.length);
-    try (NvtxRange copyRange = new NvtxRange("multiBufferCopyAsync", NvtxColor.CYAN)){
-      for (int i = 0; i < destAddrs.length; i++) {
-        asyncMemcpy(destAddrs[i], srcAddrs[i], copySizes[i], CudaMemcpyKind.DEVICE_TO_DEVICE, stream);
-      }
+    if (destAddrs == null) {
+      throw new NullPointerException("destAddrs is null");
+    }
+    if (srcAddrs == null) {
+      throw new NullPointerException("srcAddrs is null");
+    }
+    if (copySizes == null) {
+      throw new NullPointerException("copySizes is null");
+    }
+    if (stream == null) {
+      throw new NullPointerException("stream is null");
+    }
+    if (destAddrs.length != srcAddrs.length || copySizes.length != destAddrs.length) {
+      throw new IllegalArgumentException(
+          "Mismatched array lengths: destAddrs=" + destAddrs.length +
+          ", srcAddrs=" + srcAddrs.length + ", copySizes=" + copySizes.length);
+    }
+    if (destAddrs.length == 0) {
+      return;
+    }
+    try (NvtxRange copyRange = new NvtxRange("multiBufferCopyAsync", NvtxColor.CYAN)) {
+      multiBufferCopyOnStream(destAddrs, srcAddrs, copySizes, stream.getStream());
     }
   }
+
+  private static native void multiBufferCopyOnStream(long[] destAddrs,
+                                                     long[] srcAddrs,
+                                                     long[] copySizes,
+                                                     long stream) throws CudaException;
   /**
    * Begins an Nsight profiling session, if a profiler is currently attached.
    * @note if a profiler session has a already started, `profilerStart` has

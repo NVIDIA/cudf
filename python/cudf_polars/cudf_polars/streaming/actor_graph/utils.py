@@ -572,7 +572,13 @@ async def evaluate_chunk(
             size += chunk.make_available_cost()
         reservation, overbooked = await context.memory(
             MemoryType.DEVICE
-        ).reserve_or_wait_or_overbook(size, net_memory_delta=0)
+        ).reserve_or_wait_or_overbook(
+            size,
+            net_memory_delta=0,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.EVALUATE_CHUNK
+            ),
+        )
         if available is None:
             available = chunk.make_available(reservation)
     elif available is not None:

@@ -1,7 +1,9 @@
 # Shared cuDF Review Guidelines
 
 These guidelines apply throughout the repository, alongside the review guidelines
-for the affected language or package.
+for the affected language or package. Package guides add rules for their
+directories. They do not change the severity definitions in this file, which
+are the only ones.
 
 Be direct, concise, and minimal.
 
@@ -22,7 +24,7 @@ Use CRITICAL for severe failures such as memory corruption, crashes, or widespre
 wrong results; HIGH for substantial correctness, compatibility, or performance
 risks; and MEDIUM for bounded issues with a concrete consequence.
 
-The tiers in language-specific guides describe typical impact, not automatic
+The tiers in language and package guides describe typical impact, not automatic
 severity assignments. Regression-evidence checks have no severity of their own:
 classify any resulting finding by its demonstrated impact. Skip speculative
 concerns and style nits.

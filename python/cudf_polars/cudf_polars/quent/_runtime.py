@@ -236,11 +236,12 @@ class QuentWorkerRuntime:
     worker_handle: quent_bindings.WorkerInitHandle | None
     buffer_resource: BufferResource
     reservation_ingestor: ReservationDeltaIngestor
+    # Serialize drains and keep the active query stable through ingestion.
     _reservation_events_lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, init=False
     )
-    _active_queries: dict[int, QuentQueryWorkerState] = dataclasses.field(
-        default_factory=dict, init=False, repr=False, compare=False
+    _active_query: QuentQueryWorkerState | None = dataclasses.field(
+        default=None, init=False, repr=False, compare=False
     )
 
     @classmethod
@@ -313,16 +314,16 @@ class QuentWorkerRuntime:
 
     def _finish_query(self, state: QuentQueryWorkerState) -> None:
         """Drain, close residual occupancies, then drop this query's attribution."""
-        import cudf_polars_quent
-
         with self._reservation_events_lock:
             try:
+                import cudf_polars_quent
+
                 self._drain_memory_events_unsafe()
                 self.reservation_ingestor.retire_query(
                     state.reservation_context_tokens, cudf_polars_quent.timestamp()
                 )
             finally:
-                del self._active_queries[id(state)]
+                self._active_query = None
 
     def _resolve_reservation_context(
         self, token: ReservationContext
@@ -330,14 +331,9 @@ class QuentWorkerRuntime:
         """Resolve worker-wide events while holding the reservation events lock."""
         if not token.is_attributed:
             return None, None
-        for state in self._active_queries.values():
-            if (attribution := state.resolve_reservation_context(token)) is not None:
-                return attribution
-        # This is a "late" ingestion: we got back some token from rapidsmpf, but
-        # don't know who it belongs to, presumably because our query has
-        # completed and cleared all of its attribution state. This shouldn't
-        # happen.
-        return None  # pragma: no cover
+        if self._active_query is None:
+            return None  # pragma: no cover
+        return self._active_query.resolve_reservation_context(token)
 
     def _drain_memory_events_unsafe(self) -> None:
         # The lock is unfortunately necessary for this block, despite
@@ -426,7 +422,9 @@ class QuentWorkerRuntime:
 
         state = QuentQueryWorkerState(runtime=self, query_id=query_id)
         with self._reservation_events_lock:
-            self._active_queries[id(state)] = state
+            if self._active_query is not None:  # pragma: no cover
+                raise RuntimeError("Quent worker is already executing a query")
+            self._active_query = state
         try:
             yield state
         finally:

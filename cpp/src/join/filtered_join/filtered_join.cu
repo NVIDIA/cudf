@@ -27,7 +27,6 @@
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
-#include <thrust/copy.h>
 #include <thrust/sequence.h>
 
 #include <cstddef>
@@ -62,19 +61,6 @@ make_filtered_join_row_bitmask(table_view const& input,
   return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
                    nullable_columns.front().null_mask());
 }
-
-namespace {
-
-struct gather_mask {
-  join_kind kind;
-  device_span<bool const> flagged;
-  __device__ bool operator()(size_type idx) const noexcept
-  {
-    return flagged[idx] == (kind == join_kind::LEFT_SEMI_JOIN);
-  }
-};
-
-}  // namespace
 
 filtered_join::row_operator_mode filtered_join::select_row_operator_mode(
   cudf::table_view const& table)
@@ -147,16 +133,7 @@ std::unique_ptr<cuda::device_buffer<cudf::size_type>> filtered_join::semi_anti_j
     query_right_table_flat(left, preprocessed_left, contains_map_span, stream, mr);
   }
 
-  cuda::device_buffer<size_type> gather_map(
-    stream, mr.get_output_mr(), left.num_rows(), cuda::no_init);
-  auto gather_map_end = thrust::copy_if(rmm::exec_policy_nosync(stream, temp_mr),
-                                        cuda::counting_iterator<size_type>{0},
-                                        cuda::counting_iterator<size_type>{left.num_rows()},
-                                        gather_map.begin(),
-                                        gather_mask{kind, contains_map_span});
-  auto const size     = cuda::std::distance(gather_map.begin(), gather_map_end);
-  return truncate_join_indices(
-    std::make_unique<cuda::device_buffer<size_type>>(std::move(gather_map)), size, stream, mr);
+  return gather_join_matches(contains_map, kind == join_kind::LEFT_SEMI_JOIN, stream, mr);
 }
 
 std::unique_ptr<cuda::device_buffer<cudf::size_type>> filtered_join::semi_join(

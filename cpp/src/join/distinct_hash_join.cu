@@ -6,6 +6,7 @@
 #include "join_common_utils.hpp"
 
 #include <cudf/detail/algorithms/copy_if.cuh>
+#include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/cuco_helpers.hpp>
 #include <cudf/detail/join/distinct_hash_join.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
@@ -227,11 +228,6 @@ distinct_hash_join::inner_join(cudf::table_view const& left,
                      std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
   }
 
-  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), left_table_num_rows, cuda::no_init);
-  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
-    stream, mr.get_output_mr(), left_table_num_rows, cuda::no_init);
-
   auto found_indices = cuda::device_buffer<size_type>(
     stream, cudf::get_current_device_resource_ref(), left_table_num_rows, cuda::no_init);
   auto const found_begin = cuda::make_transform_output_iterator(found_indices.begin(), output_fn{});
@@ -291,27 +287,33 @@ distinct_hash_join::inner_join(cudf::table_view const& left,
     }
   }
 
-  auto const tuple_iter = cudf::detail::make_counting_transform_iterator(
-    0,
-    cuda::proclaim_return_type<cuda::std::tuple<size_type, size_type>>(
-      [found_iter = found_indices.begin()] __device__(size_type idx) {
-        return cuda::std::tuple{*(found_iter + idx), idx};
-      }));
-  auto const output_begin = cuda::make_zip_iterator(right_indices->begin(), left_indices->begin());
-  cudf::memory_resources mrs{mr};
-  auto const output_end =
-    cudf::detail::copy_if(tuple_iter,
-                          tuple_iter + left_table_num_rows,
-                          found_indices.begin(),
-                          output_begin,
-                          cuda::proclaim_return_type<bool>(
-                            [] __device__(size_type idx) { return idx != cudf::JoinNoMatch; }),
-                          stream,
-                          mrs.as_temporary());
-  auto const actual_size = std::distance(output_begin, output_end);
+  auto const keep = cuda::proclaim_return_type<bool>(
+    [] __device__(size_type idx) { return idx != cudf::JoinNoMatch; });
+  auto const temp_mr = mr.as_temporary();
+  auto const size =
+    cudf::detail::count_if(found_indices.begin(), found_indices.end(), keep, stream, temp_mr);
+  auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
+  auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
 
-  return {truncate_join_indices(std::move(left_indices), actual_size, stream, mr),
-          truncate_join_indices(std::move(right_indices), actual_size, stream, mr)};
+  if (size != 0) {
+    auto const tuple_iter = cudf::detail::make_counting_transform_iterator(
+      0,
+      cuda::proclaim_return_type<cuda::std::tuple<size_type, size_type>>(
+        [found_iter = found_indices.begin()] __device__(size_type idx) {
+          return cuda::std::tuple{*(found_iter + idx), idx};
+        }));
+    auto const output = cuda::make_zip_iterator(right_indices->begin(), left_indices->begin());
+    cudf::detail::copy_if_async(tuple_iter,
+                                tuple_iter + left_table_num_rows,
+                                found_indices.begin(),
+                                output,
+                                keep,
+                                stream,
+                                temp_mr);
+  }
+  return {std::move(left_indices), std::move(right_indices)};
 }
 
 std::unique_ptr<cuda::device_buffer<size_type>> distinct_hash_join::left_join(

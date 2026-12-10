@@ -65,6 +65,12 @@ VectorPair get_trivial_left_join_indices(table_view const& left,
                                          cuda::stream_ref stream,
                                          cudf::memory_resources mr);
 
+// Select left row indices from a cached match mask.
+std::unique_ptr<cuda::device_buffer<size_type>> gather_join_matches(device_span<bool const> matches,
+                                                                    bool keep_matches,
+                                                                    cuda::stream_ref stream,
+                                                                    memory_resources mr);
+
 /**
  * @brief Return a gather map containing the first `size` entries.
  */

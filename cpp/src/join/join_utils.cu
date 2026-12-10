@@ -7,6 +7,7 @@
 #include "join_common_utils.hpp"
 
 #include <cudf/detail/algorithms/copy_if.cuh>
+#include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
@@ -173,6 +174,31 @@ VectorPair allocate_join_indices(std::size_t size,
 }
 
 }  // namespace
+
+std::unique_ptr<cuda::device_buffer<size_type>> gather_join_matches(device_span<bool const> matches,
+                                                                    bool keep_matches,
+                                                                    cuda::stream_ref stream,
+                                                                    memory_resources mr)
+{
+  auto const temp_mr = mr.as_temporary();
+  auto const match_count =
+    cudf::detail::count_if(matches.begin(), matches.end(), cuda::std::identity{}, stream, temp_mr);
+  auto const size = keep_matches ? match_count : matches.size() - match_count;
+  auto result     = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
+  if (size != 0) {
+    auto const begin = cuda::counting_iterator<size_type>{0};
+    cudf::detail::copy_if_async(
+      begin,
+      begin + static_cast<size_type>(matches.size()),
+      matches.begin(),
+      result->begin(),
+      [keep_matches] __device__(bool match) -> bool { return match == keep_matches; },
+      stream,
+      temp_mr);
+  }
+  return result;
+}
 
 std::unique_ptr<cuda::device_buffer<size_type>> truncate_join_indices(
   std::unique_ptr<cuda::device_buffer<size_type>> indices,

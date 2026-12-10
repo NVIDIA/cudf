@@ -50,6 +50,13 @@ class table_chunk {
    * - `exclusive_view::NO`: The table_chunk is a non-owning view of data
    *   managed elsewhere. The memory may be shared or externally owned,
    *   and the chunk is therefore not spillable.
+   *
+   * When rapidsmpf memory event recording is enabled, spill events will
+   * be recorded by the container (e.g. in ``SpillableMessages``).
+   *
+   * ``table_chunk::make_available()`` and ``table_chunk::move()`` will record
+   * spill events if the table chunk is moved to device memory (i.e. if it's not
+   * already available).
    */
   enum class exclusive_view : bool {
     NO,
@@ -163,10 +170,6 @@ class table_chunk {
    * As part of the move, a copy or unpack may be performed, the associated CUDA
    * stream is used.
    *
-   * When rapidsmpf event recording is enabled, this method records a spill
-   * event if the table chunk is moved to device memory (i.e. if it's not
-   * already available).
-   *
    * @param reservation Memory reservation for allocations if needed.
    * @return A new table_chunk with data available on device.
    *
@@ -182,10 +185,6 @@ class table_chunk {
    * of making the data available on device. The full reservation is considered
    * used, even if the actual allocation requires fewer bytes.
    *
-   * When rapidsmpf event recording is enabled, this method records a spill
-   * event if the table chunk is moved to device memory (i.e. if it's not
-   * already available).
-   *
    * @param reservation Memory reservation to be consumed for allocations.
    * @return A new table_chunk with data available on device.
    *
@@ -199,10 +198,6 @@ class table_chunk {
    *
    * This variant of make_available() is a coroutine that may suspend if device
    * memory is not immediately available.
-   *
-   * When rapidsmpf event recording is enabled, this method records a spill
-   * event if the table chunk is moved to device memory (i.e. if it's not
-   * already available).
    *
    * @note After this call, the current object is in a moved-from state; only
    * reassignment, movement, or destruction are valid.
@@ -279,8 +274,7 @@ class table_chunk {
    * @brief Move the table chunk into the memory of a reservation.
    *
    * Like `copy()`, but consumes this chunk, so the memory it held is released unless it
-   * already resides in the reservation's memory type. Leaving device memory is recorded
-   * as a spill.
+   * already resides in the reservation's memory type.
    *
    * @param reservation Memory reservation used to track and limit allocations.
    * @return A new `table_chunk` holding the data in the reservation's memory type.

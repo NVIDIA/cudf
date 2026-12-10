@@ -159,11 +159,11 @@ void reduce_states(InputIterator d_in,
     if constexpr (algebra::prefers_raking_block_reduce<Leaf>) {
       return cudf::detail::make_env(
         stream,
-        mr.get_temporary_mr(),
+        mr,
         cuda::execution::tune(
           block_reduce_policy<typename Leaf::state_type, BinaryOp, cub::BLOCK_REDUCE_RAKING>{}));
     } else {
-      return cudf::detail::make_env(stream, mr.get_temporary_mr());
+      return cudf::detail::make_env(stream, mr);
     }
   }();
   CUDF_CUDA_TRY(

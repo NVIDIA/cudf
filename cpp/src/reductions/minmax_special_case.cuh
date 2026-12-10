@@ -9,6 +9,7 @@
 
 #include <cudf/detail/copy.hpp>
 #include <cudf/detail/utilities/cast_functor.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/reduction/detail/reduction_functions.hpp>
 #include <cudf/utilities/error.hpp>
@@ -50,7 +51,7 @@ struct minmax_special_case {
     auto const binop_generator = cudf::reduction::detail::arg_minmax_binop_generator::create<K>(
       col, stream, mr.as_temporary());
     auto const binary_op  = cudf::detail::cast_functor<size_type>(binop_generator.binop());
-    auto const minmax_idx = thrust::reduce(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    auto const minmax_idx = thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr),
                                            cuda::counting_iterator<cudf::size_type>{0},
                                            cuda::counting_iterator{col.size()},
                                            size_type{0},

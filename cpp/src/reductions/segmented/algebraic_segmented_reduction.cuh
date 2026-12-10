@@ -13,6 +13,7 @@
 #include <cudf/detail/aggregation/aggregation.hpp>
 #include <cudf/detail/aggregation/algebra/compose.hpp>
 #include <cudf/detail/aggregation/algebra/concepts.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/reduction/detail/segmented_reduction.cuh>
 #include <cudf/reduction/detail/segmented_reduction_functions.hpp>
 #include <cudf/scalar/scalar.hpp>
@@ -21,8 +22,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
 #include <cuda/functional>
@@ -99,7 +98,7 @@ void cast_state_column(State const* d_states,
                        cudf::memory_resources mr)
 {
   thrust::transform(
-    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     d_states,
     d_states + num_segments,
     d_out,
@@ -147,9 +146,13 @@ std::unique_ptr<column> segmented_reduce_to_column(
     if constexpr (cudf::concepts::fixed_point<Result>) {
       auto const max_count = [&]() -> size_type {
         if constexpr (algebra::scale_depends_on_count<Leaf>) {
-          auto const counts = segmented_counts(
-            col.null_mask(), col.has_nulls(), offsets, null_policy::EXCLUDE, stream, temp_mr);
-          return thrust::reduce(rmm::exec_policy_nosync(stream, temp_mr),
+          auto const counts = segmented_counts(col.null_mask(),
+                                               col.has_nulls(),
+                                               offsets,
+                                               null_policy::EXCLUDE,
+                                               stream,
+                                               mr.as_temporary());
+          return thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr),
                                 counts.begin(),
                                 counts.end(),
                                 size_type{0},
@@ -177,12 +180,12 @@ std::unique_ptr<column> segmented_reduce_to_column(
     segmented_reduce_column_states(col, offsets, leaf, initial_state, states.data(), stream, mr);
     cast_state_column(states.data(), num_segments, d_out, stream, mr);
   } else {
-    auto const counts =
-      segmented_counts(col.null_mask(), col.has_nulls(), offsets, null_handling, stream, temp_mr);
+    auto const counts = segmented_counts(
+      col.null_mask(), col.has_nulls(), offsets, null_handling, stream, mr.as_temporary());
     cuda::device_buffer<State> states{
       stream, temp_mr, static_cast<std::size_t>(num_segments), cuda::no_init};
     segmented_reduce_column_states(col, offsets, leaf, initial_state, states.data(), stream, mr);
-    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{num_segments},
                       d_out,

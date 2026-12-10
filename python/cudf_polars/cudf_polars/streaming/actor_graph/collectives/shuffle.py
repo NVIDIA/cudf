@@ -37,6 +37,7 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.expr import Col
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.utils.naming import names_to_indices
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -588,13 +589,12 @@ def _key_column_indices(
     keys: tuple[NamedExpr, ...], schema: Schema
 ) -> tuple[int, ...] | None:
     """Return column indices for simple column keys, or None for expressions."""
-    columns = list(schema)
-    indices: list[int] = []
+    names: list[str] = []
     for key in keys:
         if not isinstance(key.value, Col):
             return None
-        indices.append(columns.index(key.value.name))
-    return tuple(indices)
+        names.append(key.value.name)
+    return names_to_indices(names, schema)
 
 
 def _ensure_pointwise_keys(keys: tuple[NamedExpr, ...]) -> None:
@@ -733,11 +733,9 @@ async def shuffle_actor(
     collective_id: int,
 ) -> None:
     """
-    Execute a global shuffle pipeline within a single node.
+    Global shuffle actor.
 
-    This node combines partition_and_pack, shuffler, and unpack_and_concat
-    into a single Python node using rapidsmpf.shuffler.Shuffler and utilities
-    from cudf_streaming.partition_utils.
+    Hash-partition input rows and exchange partitions across ranks.
 
     Parameters
     ----------
@@ -802,7 +800,6 @@ def _(
     channels[ir] = ChannelManager(rec.state["context"])
     ir_context = ir_context_for_node(rec, ir)
 
-    # Complete shuffle node
     nodes[ir] = [
         shuffle_actor(
             context,

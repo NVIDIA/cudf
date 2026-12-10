@@ -33,6 +33,7 @@
 
 #include <limits>
 #include <numeric>
+#include <utility>
 #include <vector>
 
 struct FromArrowDeviceTest : public cudf::test::BaseFixture {};
@@ -1377,5 +1378,78 @@ TEST_F(FromArrowDeviceTest, UnknownNullCount)
         std::vector<cudf::column_view>(column->child_begin(), column->child_end())};
       CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, children);
     }
+  }
+}
+
+TEST_F(FromArrowDeviceTest, UnknownNullCountWithoutValidityBuffer)
+{
+  auto expected = cudf::test::fixed_width_column_wrapper<int32_t>({10, 20, 30});
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_INT32));
+  nanoarrow::UniqueArray array;
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromSchema(array.get(), schema.get(), nullptr));
+  populate_from_col<int32_t>(array.get(), expected);
+  NANOARROW_THROW_NOT_OK(
+    ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
+
+  ArrowDeviceArray input{};
+  input.array            = *array.get();
+  input.array.null_count = -1;
+  input.device_id        = rmm::get_current_cuda_device().value();
+  input.device_type      = ARROW_DEVICE_CUDA;
+  ASSERT_EQ(input.array.buffers[0], nullptr);
+
+  auto const result = cudf::from_arrow_device_column(schema.get(), &input);
+  EXPECT_EQ(result->null_count(), 0);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, *result);
+}
+
+TEST_F(FromArrowDeviceTest, DictionaryKeysUnknownNullCount)
+{
+  auto keys    = cudf::test::fixed_width_column_wrapper<int64_t>({10, 20, 30}, {1, 0, 1});
+  auto indices = cudf::test::fixed_width_column_wrapper<int32_t>({2, 0, 2, 0}, {1, 1, 0, 1});
+
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_INT32));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaAllocateDictionary(schema.get()));
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema->dictionary, NANOARROW_TYPE_INT64));
+  nanoarrow::UniqueArray array;
+  NANOARROW_THROW_NOT_OK(ArrowArrayInitFromSchema(array.get(), schema.get(), nullptr));
+  populate_from_col<int32_t>(array.get(), indices);
+  populate_from_col<int64_t>(array->dictionary, keys);
+  NANOARROW_THROW_NOT_OK(
+    ArrowArrayFinishBuilding(array.get(), NANOARROW_VALIDATION_LEVEL_NONE, nullptr));
+  array->null_count             = -1;
+  array->dictionary->null_count = -1;
+
+  ArrowDeviceArray input{};
+  input.array       = *array.get();
+  input.device_id   = rmm::get_current_cuda_device().value();
+  input.device_type = ARROW_DEVICE_CUDA;
+
+  auto const expected = cudf::make_dictionary_column(
+    cudf::test::fixed_width_column_wrapper<int64_t>({10, 20, 30}), indices);
+  auto const result = cudf::from_arrow_device_column(schema.get(), &input);
+  EXPECT_EQ(result->null_count(), 1);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected->view(), *result);
+}
+
+TEST_F(FromArrowDeviceTest, UnknownNullCountInvalidRange)
+{
+  nanoarrow::UniqueSchema schema;
+  NANOARROW_THROW_NOT_OK(ArrowSchemaInitFromType(schema.get(), NANOARROW_TYPE_INT32));
+  ArrowDeviceArray input{};
+  input.array.null_count = -1;
+  input.device_id        = rmm::get_current_cuda_device().value();
+  input.device_type      = ARROW_DEVICE_CUDA;
+
+  auto constexpr max_offset = std::numeric_limits<int64_t>::max();
+  for (auto const& [offset, length] :
+       {std::pair<int64_t, int64_t>{-1, 1}, {0, -1}, {max_offset, 1}, {max_offset, max_offset}}) {
+    SCOPED_TRACE(offset);
+    SCOPED_TRACE(length);
+    input.array.offset = offset;
+    input.array.length = length;
+    EXPECT_THROW(cudf::from_arrow_device_column(schema.get(), &input), std::overflow_error);
   }
 }

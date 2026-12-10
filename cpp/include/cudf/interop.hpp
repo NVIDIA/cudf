@@ -822,8 +822,9 @@ std::unique_ptr<column> from_arrow_host_column(
  *
  * @note If the input `ArrowDeviceArray` contained a non-null sync_event it is assumed
  * to be a `cudaEvent_t*` and the passed in stream will have `cudaStreamWaitEvent` called
- * on it with the event. This function, however, will not explicitly synchronize on the
- * stream.
+ * on it with the event. Resolving an unknown null count (`null_count == -1`) for a
+ * non-empty array with a validity bitmap synchronizes the stream to read the count,
+ * including for nested arrays. Validity bitmaps of dictionary keys are ignored.
  *
  * @param schema `ArrowSchema` pointer to object describing the type of the device array
  * @param input `ArrowDeviceArray` pointer to object owning the Arrow data
@@ -860,8 +861,9 @@ unique_table_view_t from_arrow_device(
  *
  * @note If the input `ArrowDeviceArray` contained a non-null sync_event it is assumed
  * to be a `cudaEvent_t*` and the passed in stream will have `cudaStreamWaitEvent` called
- * on it with the event. This function, however, will not explicitly synchronize on the
- * stream.
+ * on it with the event. Resolving an unknown null count (`null_count == -1`) for a
+ * non-empty array with a validity bitmap synchronizes the stream to read the count,
+ * including for nested arrays. Validity bitmaps of dictionary keys are ignored.
  *
  * @param schema `ArrowSchema` pointer to object describing the type of the device array
  * @param input `ArrowDeviceArray` pointer to object owning the Arrow data

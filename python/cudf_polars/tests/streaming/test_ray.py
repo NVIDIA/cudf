@@ -6,6 +6,7 @@ from __future__ import annotations
 
 import os
 import time
+from contextlib import ExitStack
 from typing import TYPE_CHECKING, Any, cast
 from unittest.mock import patch
 
@@ -21,6 +22,7 @@ from cudf_polars.utils.config import RayContext
 ray = pytest.importorskip("ray")
 from cudf_polars.engine.ray import (  # noqa: E402
     RayEngine,
+    _shutdown_ray,
     _wait_for_actor_shutdown,
 )
 
@@ -159,21 +161,16 @@ def test_num_ranks_oversubscribes(ray_engine: RayEngine, ray_num_ranks: int) -> 
 
 
 @pytest.fixture(scope="module")
-def reset_engine(
-    ray_num_ranks: int,
-    ray_init_options: dict[str, Any],
-) -> Iterator[RayEngine]:
-    """Module-scoped engine for reset tests — independent of ``ray_engine``.
+def reset_engine(_shared_ray_engine: RayEngine) -> Iterator[RayEngine]:
+    """Use separate actors for reset tests without owning their Ray runtime.
 
-    These tests exercise :meth:`RayEngine._reset` (which mutates the
-    engine in-place). A dedicated fixture keeps those mutations from
-    leaking into the conftest-shared ``ray_engine``.
+    Start the shared engine first so teardown of this fixture can't shut down
+    the runtime underneath the cached engine.
     """
     with RayEngine(
         executor_options={"max_rows_per_partition": 10},
         engine_options={"allow_gpu_sharing": True},
-        num_ranks=ray_num_ranks,
-        ray_init_options=ray_init_options,
+        num_ranks=_shared_ray_engine.nranks,
     ) as e:
         yield e
 
@@ -274,27 +271,24 @@ def test_reset_rejects_construction_time_engine_options(
         )
 
 
-def test_shutdown_skips_when_ray_not_initialized(
-    ray_init_options: dict[str, Any],
-) -> None:
-    """``shutdown`` short-circuits if ``ray.is_initialized()`` is ``False``."""
-    engine = RayEngine(
-        executor_options={"max_rows_per_partition": 10},
-        engine_options={"allow_gpu_sharing": True},
-        # The no-auto-init guard is independent of rank count.
-        num_ranks=1,
-        ray_init_options=ray_init_options,
+def test_shutdown_skips_when_ray_not_initialized() -> None:
+    """Don't contact actors or start Ray when the runtime is already down."""
+    # Set up just the state shutdown needs, without starting a Ray cluster.
+    engine = RayEngine.__new__(RayEngine)
+    # Using the actor handle would raise: it is unreachable after shutdown.
+    engine._rank_actors = [cast("Any", object())]
+    engine._exit_stack = ExitStack()
+    engine._exit_stack.callback(
+        _shutdown_ray, engine._rank_actors, None, shutdown_ray=True
     )
-    try:
-        with patch("ray.is_initialized", return_value=False):
-            engine.shutdown()  # must not raise, must not auto-init
-        # The exit stack is closed; rank_actors is cleared.
-        assert engine._rank_actors is None
-    finally:
-        # Defensive: if the guard somehow didn't fire, make sure the
-        # actors are released so the next test's fixture isn't blocked.
-        if engine._rank_actors is not None:
-            engine.shutdown()
+    with (
+        patch("ray.is_initialized", return_value=False),
+        patch("ray.init") as init,
+        patch("ray.shutdown"),
+    ):
+        engine.shutdown()
+    init.assert_not_called()
+    assert engine._rank_actors is None
 
 
 def test_gathers_are_in_rank_order(ray_init_options: dict[str, Any]) -> None:

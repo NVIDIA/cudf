@@ -40,13 +40,13 @@ _TEST_MEMORY_RESOURCE_CONFIG = MemoryResourceConfig(
 
 
 @pytest.fixture(scope="session")
-def ray_num_ranks() -> int:
+def ray_num_ranks(request: pytest.FixtureRequest) -> int:
     """
     Number of ranks for multi-rank streaming engines that share one GPU
     (currently ``RayEngine``). Single-GPU dev hosts and CI runners require
     ``allow_gpu_sharing=True`` to oversubscribe one device across actors.
     """
-    return 2
+    return getattr(request, "param", 2)
 
 
 @pytest.fixture(scope="session")
@@ -119,76 +119,71 @@ def _engine_param(request: pytest.FixtureRequest) -> EngineFixtureParam:
 
 
 @pytest.fixture(scope="session")
+def _shared_dask_engine() -> Generator[DaskEngine, None, None]:
+    from cudf_polars.engine.dask import DaskEngine
+
+    with DaskEngine(
+        scheduler_options={
+            "cls": "distributed.Scheduler",
+            "options": {"dashboard": False},
+        },
+        engine_options={
+            "allow_gpu_sharing": True,
+            "memory_resource_config": _TEST_MEMORY_RESOURCE_CONFIG,
+        },
+    ) as engine:
+        yield engine
+
+
+@pytest.fixture(scope="session")
+def _shared_ray_engine(
+    ray_num_ranks: int, ray_init_options: dict[str, Any]
+) -> Generator[RayEngine, None, None]:
+    from cudf_polars.engine.ray import RayEngine
+
+    # Specify the rank count because the local Ray runtime advertises zero GPUs.
+    with RayEngine(
+        num_ranks=ray_num_ranks,
+        engine_options={
+            "allow_gpu_sharing": True,
+            "memory_resource_config": _TEST_MEMORY_RESOURCE_CONFIG,
+        },
+        ray_init_options=ray_init_options,
+    ) as engine:
+        yield engine
+
+
+@pytest.fixture(scope="session")
 def _unconfigured_engine(
     _engine_param: EngineFixtureParam,
+    # Rank-aware tests parametrize this; a rank change must reselect the engine.
     ray_num_ranks: int,
-    ray_init_options: dict[str, Any],
+    request: pytest.FixtureRequest,
 ) -> Generator[tuple[pl.GPUEngine, StreamingOptions | None], None, None]:
-    """
-    Fixture generating an engine resource and options to apply before use.
-
-    Parameters
-    ----------
-    _engine_param
-        The parameterisation of the engine
-
-    Returns
-    -------
-    tuple
-        Of an engine and options to apply to the engine to configure it (or
-        None if no configuration is needed).
-
-    Notes
-    -----
-    This session-scoped fixture keeps the heavy state of an engine alive
-    for the lifetime of its use, shutting it down once the particular
-    engine is not required any more. Tests should not use this fixture
-    directly, but rather one of the parameterised "public" engine fixtures.
-    Those take care of applying the configuration to the base engine each
-    time it is used in a test.
-    """
-    if _engine_param.engine_name == "in-memory":
+    """Select a base engine and the options its public fixture applies before use."""
+    backend = _engine_param.engine_name
+    if backend == "in-memory":
         yield pl.GPUEngine(executor="in-memory", raise_on_fail=True), None
-    else:
-        engine: StreamingEngine
-        if _engine_param.engine_name in ("dask", "ray") and is_running_with_rrun():
+        return
+
+    options = create_streaming_options(_engine_param.blocksize_mode)
+    if backend in ("dask", "ray"):
+        if is_running_with_rrun():
             pytest.skip(
-                f"{_engine_param.engine_name} engine cannot be constructed "
-                "inside an rrun cluster"
+                f"{backend} engine cannot be constructed inside an rrun cluster"
             )
-        match _engine_param.engine_name:
-            case "spmd":
-                from cudf_polars.engine.spmd import SPMDEngine
+        # Pytest caches only one value of a parametrized fixture at a time.
+        # Lazily request an independent fixture that survives backend switches.
+        yield request.getfixturevalue(f"_shared_{backend}_engine"), options
+    elif backend == "spmd":
+        from cudf_polars.engine.spmd import SPMDEngine
 
-                engine = SPMDEngine()
-            case "dask":  # pragma: no cover
-                from cudf_polars.engine.dask import DaskEngine
-
-                engine = DaskEngine(
-                    scheduler_options={
-                        "cls": "distributed.Scheduler",
-                        "options": {"dashboard": False},
-                    },
-                    engine_options={"allow_gpu_sharing": True},
-                )
-            case "ray":  # pragma: no cover
-                from cudf_polars.engine.ray import RayEngine
-
-                # Always specify num_ranks so the engine has a fixed size
-                # regardless of how many GPUs the host happens to have;
-                # otherwise ``RayEngine`` defaults to
-                # ``get_num_gpus_in_ray_cluster()``
-                engine = RayEngine(
-                    num_ranks=ray_num_ranks,
-                    engine_options={"allow_gpu_sharing": True},
-                    ray_init_options=ray_init_options,
-                )
-            case _:  # pragma: no cover
-                raise ValueError(
-                    f"Unknown streaming engine: {_engine_param.engine_name!r}"
-                )
-        with engine:
-            yield engine, create_streaming_options(_engine_param.blocksize_mode)
+        with SPMDEngine(
+            engine_options={"memory_resource_config": _TEST_MEMORY_RESOURCE_CONFIG}
+        ) as engine:
+            yield engine, options
+    else:  # pragma: no cover
+        raise ValueError(f"Unknown streaming engine: {backend!r}")
 
 
 @pytest.fixture
@@ -456,11 +451,10 @@ def pytest_collection_modifyitems(
     depending on the public engine fixture a test requests (see
     :func:`pytest_generate_tests`), so the same engine (e.g. ``"ray"``) has a
     different param index in different tests. Pytest's own reordering keys on
-    that index and therefore does not group them, which makes the
-    session-scoped ``_unconfigured_engine`` be torn down and rebuilt (very
-    expensive for Ray and Dask) every time the engine changes. Sorting by the
-    engine id (stable, and running last to override pytest's reordering)
-    builds each engine once.
+    that index and therefore does not group them. Sorting by engine ID
+    (stable, and running last to override pytest's reordering) avoids
+    unnecessary backend switches. Ray and Dask also have independent
+    session fixtures because xdist can move tests between workers.
     """
     engine_order = {name: i for i, name in enumerate(ALL_ENGINE_FIXTURE_PARAMS)}
 

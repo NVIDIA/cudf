@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/hashing.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 

@@ -45,8 +45,6 @@ def test_series_first_last_valid_index(psr, method, nan_as_null):
         [np.nan, 1.0, np.nan],
         [np.nan, np.nan],
         [1.0, np.nan],
-        [np.nan, None, 1.0, np.nan],
-        [np.nan, None],
     ],
 )
 @pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])
@@ -57,6 +55,35 @@ def test_series_first_last_valid_index_categorical_nan_category(
     # notnull() treats it as missing; pandas returns the first/last non-NaN.
     gsr = cudf.Series(values, nan_as_null=False).astype("category")
     expected = getattr(pd.Series(values), method)()
+    result = getattr(gsr, method)()
+    assert result == expected
+    assert type(result) is type(expected)
+
+
+def _categorical_with_nan_and_nulls(values, null_positions):
+    # Build the categorical before inserting nulls: astype("category") on
+    # data that already holds a null drops NaN from the categories too.
+    gsr = cudf.Series(values, nan_as_null=False).astype("category")
+    gsr[null_positions] = None
+    # The fixture must keep the NaN category and carry nulls, so that the
+    # notnull() mask itself contains nulls.
+    assert gsr._column.notnull().has_nulls()
+    return gsr
+
+
+@pytest.mark.parametrize(
+    "values, null_positions, pandas_values",
+    [
+        ([np.nan, 0.0, 1.0, np.nan], [1], [np.nan, None, 1.0, np.nan]),
+        ([np.nan, 1.0], [1], [np.nan, None]),
+    ],
+)
+@pytest.mark.parametrize("method", ["first_valid_index", "last_valid_index"])
+def test_series_first_last_valid_index_categorical_nan_and_null(
+    values, null_positions, pandas_values, method
+):
+    gsr = _categorical_with_nan_and_nulls(values, null_positions)
+    expected = getattr(pd.Series(pandas_values), method)()
     result = getattr(gsr, method)()
     assert result == expected
     assert type(result) is type(expected)

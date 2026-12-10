@@ -134,11 +134,14 @@ Repeating a group that can match an empty string with an unbounded quantifier (`
 | Dot all | `(?s)` | Turns on [cudf::strings::regex_flags::DOTALL](@ref cudf::strings::regex_flags) for the remainder of the enclosing group | `(?s)a.c` matches `a\nc` |
 | Combined | `(?ims)` | Any combination of `i`, `m`, and `s` turns on each corresponding flag | `(?is)a.c` matches `A\nC` |
 | Modifier span | `(?ims:regex)` | Turns on the specified flags only for the regex inside the non-capturing group | `(?i:a)bc` matches `abc` and `Abc` but not `aBc` |
+| Turn off | `(?-ims)` | Turns off each specified flag for the remainder of the enclosing group | `(?i)a(?-i)bc` matches `abc` and `Abc` but not `aBc` |
+| Turn on and off | `(?ims-ims)` | Turns on the flags before the `-` and turns off the flags after it | `(?m-i)^abc$` matches `abc` on any line but not `ABC` |
+| Modifier span with turn off | `(?ims-ims:regex)` | Turns on and off the specified flags only for the regex inside the non-capturing group | `(?i)ab(?-i:c)` matches `abc` and `ABc` but not `abC` |
 
 Mode modifiers may appear anywhere in the pattern. A modifier appearing inside a group applies only
 from that point to the end of the enclosing group. For example, `(a(?i)b)c` matches `abc` and `aBc`
-but not `abC`. The flags can only be turned on using modifiers. Turning off flags (e.g. `(?-i)`)
-and other modifiers (e.g. `(?x)`) are not supported.
+but not `abC`. A modifier can also turn off a flag that was specified when creating the
+`regex_program`. Other modifiers (e.g. `(?x)`) are not supported.
 
 ### Replacement Backreferences
 

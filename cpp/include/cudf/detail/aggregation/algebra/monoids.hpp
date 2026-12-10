@@ -91,12 +91,6 @@ struct max : device_operator_monoid<DeviceMax, Source, State> {};
 
 /**
  * @brief BITWISE_AGG: the bitwise AND, OR or XOR of the elements.
- *
- * This is the one kind whose operation is a parameter of the aggregation (`bitwise_op`)
- * and not part of the kind, so the leaf holds the operation and selects on it. Splitting
- * this into per-op leaves backed by `cuda::std::bit_and` / `bit_or` / `bit_xor` would
- * compile three kernels per type instead of one, but would hit CUB's known-operator
- * pattern matching (e.g. hardware `redux.sync` reductions).
  */
 template <cuda::std::integral Source, cuda::std::integral State>
 struct bitwise {
@@ -125,6 +119,8 @@ struct bitwise {
   [[nodiscard]] CUDF_HOST_DEVICE state_type combine(state_type const& lhs,
                                                     state_type const& rhs) const
   {
+    // Splitting the bitwise ops into separate agg kinds and implementing with
+    // cuda::std::bit_foo would hit CUB's pattern matching.
     switch (op) {
       case bitwise_op::AND: return static_cast<State>(DeviceBitAnd{}(lhs, rhs));
       case bitwise_op::OR: return static_cast<State>(DeviceBitOr{}(lhs, rhs));

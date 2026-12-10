@@ -651,6 +651,9 @@ def _evaluate_chunk_sync(
 
     # Drop buffers the last node discarded before allocating the output chunk.
     del node_input
+    # Keeping all input columns preserves the backing allocation's spill accounting.
+    # Partial transfer requires dropped buffers to be releasable independently,
+    # which is impossible when retained columns still reference the same packed buffer.
     if (
         consume_input
         and chunk.is_spillable()
@@ -665,7 +668,6 @@ def _evaluate_chunk_sync(
             )
         ):
             if result.num_columns == handoff_input.num_columns:
-                # Reuse the whole owner and its spill accounting when only metadata changed.
                 return chunk
             if (
                 appended := _try_append_to_consumed_chunk(

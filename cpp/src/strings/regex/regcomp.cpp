@@ -468,32 +468,58 @@ class regex_parser {
   }
 
   /**
-   * @brief Parses inline flags `(?ims)` or `(?ims:` at the current expression position
+   * @brief Result of parsing inline flags
+   */
+  struct inline_flags_result {
+    regex_flags on{regex_flags::DEFAULT};   ///< flags to turn on
+    regex_flags off{regex_flags::DEFAULT};  ///< flags to turn off
+    char32_t term{0};  ///< terminating character (')' or ':') or 0 if no inline flags found
+
+    /// @return The given flags with these inline flags applied
+    [[nodiscard]] regex_flags apply(regex_flags flags) const
+    {
+      return static_cast<regex_flags>((flags | on) & ~static_cast<uint32_t>(off));
+    }
+  };
+
+  /**
+   * @brief Parses inline flags `(?ims-ims)` or `(?ims-ims:` at the current expression position
    *
    * The current position is expected to be just after the '('.
    * Only the IGNORECASE (i), MULTILINE (m), and DOTALL (s) flags are supported.
+   * Flags after a '-' are turned off. At least one flag must be specified
+   * and a '-' must be followed by at least one flag.
    * If found, the expression position is moved past the closing ')' or ':'.
    *
-   * @return The flags and the terminating character (')' or ':') or 0 if no inline flags found
+   * @return The flags to turn on and off and the terminating character
    */
-  std::pair<regex_flags, char32_t> parse_inline_flags()
+  inline_flags_result parse_inline_flags()
   {
-    if (*_expr_ptr != '?') { return {regex_flags::DEFAULT, 0}; }
-    auto ptr   = _expr_ptr + 1;
-    auto flags = static_cast<uint32_t>(regex_flags::DEFAULT);
+    if (*_expr_ptr != '?') { return {}; }
+    auto ptr     = _expr_ptr + 1;
+    uint32_t on  = regex_flags::DEFAULT;
+    uint32_t off = regex_flags::DEFAULT;
+    bool negate  = false;
+    bool pending = true;  // true until a flag is found after the start or the '-'
     for (; *ptr != 0; ++ptr) {
+      uint32_t flag = 0;
       switch (*ptr) {
-        case 'i': flags |= regex_flags::IGNORECASE; continue;
-        case 'm': flags |= regex_flags::MULTILINE; continue;
-        case 's': flags |= regex_flags::DOTALL; continue;
+        case 'i': flag = regex_flags::IGNORECASE; break;
+        case 'm': flag = regex_flags::MULTILINE; break;
+        case 's': flag = regex_flags::DOTALL; break;
+        case '-':
+          if (negate) { return {}; }  // only one '-' is allowed
+          negate  = true;
+          pending = true;
+          continue;
       }
-      break;
+      if (flag == 0) { break; }
+      (negate ? off : on) |= flag;
+      pending = false;
     }
-    if ((ptr == _expr_ptr + 1) || (*ptr != ')' && *ptr != ':')) {
-      return {regex_flags::DEFAULT, 0};
-    }
+    if (pending || (*ptr != ')' && *ptr != ':')) { return {}; }
     _expr_ptr = ptr + 1;
-    return {static_cast<regex_flags>(flags), *ptr};
+    return {static_cast<regex_flags>(on), static_cast<regex_flags>(off), *ptr};
   }
 
   int32_t lex()
@@ -503,14 +529,14 @@ class regex_parser {
     // consume any flag-only groups: (?i) applies to the remainder of the enclosing group
     bool found_flags = false;
     while (!_lex_done && *_expr_ptr == '(') {
-      auto const expr_ptr_save        = _expr_ptr++;
-      auto const [inline_flags, term] = parse_inline_flags();
-      if (term != ')') {
+      auto const expr_ptr_save = _expr_ptr++;
+      auto const inline_flags  = parse_inline_flags();
+      if (inline_flags.term != ')') {
         _expr_ptr = expr_ptr_save;  // not a flag-only group
         break;
       }
-      _flags = static_cast<regex_flags>(_flags | inline_flags);
-      _prog.add_flags(inline_flags);
+      _flags = inline_flags.apply(_flags);
+      _prog.add_flags(inline_flags.on);
       found_flags = true;
     }
 
@@ -604,8 +630,12 @@ class regex_parser {
           }
           return NCCLASS;
         }
-        case 'b': return BOW;
-        case 'B': return NBOW;
+        case 'b':
+        case 'B': {
+          // non-zero indicates only ASCII characters are word characters
+          _chr = is_ascii(_flags) ? 1 : 0;
+          return chr == 'b' ? BOW : NBOW;
+        }
         case 'A': {
           _chr = chr;
           return BOL;
@@ -636,10 +666,10 @@ class regex_parser {
         // flags set inside this group are restored at its closing ')'
         _flags_stack.push(_flags);
         // flag-only groups (?i) are consumed above so only the scoped (?i:...) is found here
-        auto const [inline_flags, term] = parse_inline_flags();
-        if (term == ':') {
-          _flags = static_cast<regex_flags>(_flags | inline_flags);
-          _prog.add_flags(inline_flags);
+        auto const inline_flags = parse_inline_flags();
+        if (inline_flags.term == ':') {
+          _flags = inline_flags.apply(_flags);
+          _prog.add_flags(inline_flags.on);
           return LBRA_NC;
         }
         if (*_expr_ptr == '?' && *(_expr_ptr + 1) == ':')  // non-capturing group
@@ -1102,7 +1132,7 @@ class regex_compiler {
       _prog.inst_at(inst_id).u1.cls_id = class_id;
     } else if (token == CHAR) {
       _prog.inst_at(inst_id).u1.c = yy;
-    } else if (token == BOL || token == EOL || token == ANY) {
+    } else if (token == BOL || token == EOL || token == ANY || token == BOW || token == NBOW) {
       _prog.inst_at(inst_id).u1.c = yy;
     }
     push_and(inst_id, inst_id);
@@ -1458,8 +1488,8 @@ void reprog::print() const
       }
       case CCLASS: printf(" CCLASS cls=%d , next=%d", inst.u1.cls_id, inst.u2.next_id); break;
       case NCCLASS: printf("NCCLASS cls=%d, next=%d", inst.u1.cls_id, inst.u2.next_id); break;
-      case BOW: printf("    BOW next=%d", inst.u2.next_id); break;
-      case NBOW: printf("   NBOW next=%d", inst.u2.next_id); break;
+      case BOW: printf("    BOW%s next=%d", inst.u1.c ? " (ascii)" : "", inst.u2.next_id); break;
+      case NBOW: printf("   NBOW%s next=%d", inst.u1.c ? " (ascii)" : "", inst.u2.next_id); break;
       case END: printf("    END"); break;
     }
     printf("\n");

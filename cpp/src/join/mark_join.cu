@@ -11,6 +11,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/join/mark_join.hpp>
@@ -40,23 +41,6 @@ namespace cg = cooperative_groups;
 namespace cudf {
 namespace detail {
 namespace {
-
-std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_row_bitmask(
-  table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)
-{
-  auto const nullable_columns = get_nullable_columns(input);
-  CUDF_EXPECTS(nullable_columns.size() > 0,
-               "The input table has nulls thus it should have nullable columns.");
-
-  if (nullable_columns.size() > 1) {
-    auto row_bitmask = cudf::detail::bitmask_and(table_view{nullable_columns}, stream, mr).first;
-    auto const row_bitmask_ptr = row_bitmask.data();
-    return std::pair(std::move(row_bitmask), row_bitmask_ptr);
-  }
-
-  return std::pair(cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr),
-                   nullable_columns.front().null_mask());
-}
 
 struct row_is_null {
   bitmask_type const* _row_bitmask;
@@ -406,12 +390,8 @@ cudf::size_type mark_join::mark_probe_without_prefilter(storage_ref_type storage
   cudf::detail::device_scalar<cudf::size_type> d_mark_counter(0, stream, mr.get_temporary_mr());
 
   if (num_right_rows > 0) {
-    int grid_size = 0;
-    CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-      &grid_size, mark_probe_kernel<mark_block_size, Comparator>, mark_block_size, 0));
-    int num_sms = 0;
-    CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-    grid_size *= num_sms;
+    auto const grid_size = static_cast<int>(cudf::detail::max_resident_blocks(
+      mark_probe_kernel<mark_block_size, Comparator>, mark_block_size));
 
     mark_probe_kernel<mark_block_size><<<grid_size, mark_block_size, 0, stream.get()>>>(
       storage_ref,
@@ -449,15 +429,9 @@ cudf::size_type mark_join::mark_probe_with_prefilter(storage_ref_type storage_re
   auto const prefilter_op =
     prefilter_operator_type{right_rows, filter_ref, num_right_rows, right_row_bitmask};
 
-  int filter_grid_size = 0;
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &filter_grid_size,
+  auto const filter_grid_size = static_cast<int>(cudf::detail::max_resident_blocks(
     compact_if_kernel<mark_block_size, right_key_type, right_key_type, prefilter_operator_type>,
-    mark_block_size,
-    0));
-  int num_sms = 0;
-  CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-  filter_grid_size *= num_sms;
+    mark_block_size));
 
   compact_if_kernel<mark_block_size, right_key_type, right_key_type, prefilter_operator_type>
     <<<filter_grid_size, mark_block_size, 0, stream.get()>>>(
@@ -554,17 +528,12 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
   cudf::detail::device_scalar<cudf::size_type> d_scan_offset(0, stream, temp_mr);
 
   {
-    int grid_size = 0;
-    if (kind == join_kind::LEFT_SEMI_JOIN) {
-      CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &grid_size, mark_retrieve_kernel<mark_block_size, false>, mark_block_size, 0));
-    } else {
-      CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-        &grid_size, mark_retrieve_kernel<mark_block_size, true>, mark_block_size, 0));
-    }
-    int num_sms = 0;
-    CUDF_CUDA_TRY(cudaDeviceGetAttribute(&num_sms, cudaDevAttrMultiProcessorCount, 0));
-    grid_size *= num_sms;
+    auto const grid_size =
+      static_cast<int>(kind == join_kind::LEFT_SEMI_JOIN
+                         ? cudf::detail::max_resident_blocks(
+                             mark_retrieve_kernel<mark_block_size, false>, mark_block_size)
+                         : cudf::detail::max_resident_blocks(
+                             mark_retrieve_kernel<mark_block_size, true>, mark_block_size));
 
     if (kind == join_kind::LEFT_SEMI_JOIN) {
       mark_retrieve_kernel<mark_block_size, false><<<grid_size, mark_block_size, 0, stream.get()>>>(
@@ -632,18 +601,17 @@ mark_join::mark_join(cudf::table_view const& left,
   // know if the right has nulls apriori, we set nullate::DYNAMIC{true} (in the case of primitive
   // row operators) and nullate::YES (in the case of non-primitive row operators) to ensure both
   // left and right row operators use consistent null handling.
-  auto const has_null_left_keys =
-    cudf::has_nested_nulls(_left) && _nulls_equal == null_equality::UNEQUAL;
-
   auto const temp_mr = _mr.get_temporary_mr();
   auto row_bitmask_buffer =
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
   bitmask_type const* row_bitmask_ptr = nullptr;
-  if (has_null_left_keys) {
+  if (cudf::has_nested_nulls(_left) && _nulls_equal == null_equality::UNEQUAL) {
     auto bitmask_buffer_and_ptr = build_row_bitmask(_left, stream, _mr.as_temporary());
     row_bitmask_buffer          = std::move(bitmask_buffer_and_ptr.first);
     row_bitmask_ptr             = bitmask_buffer_and_ptr.second;
   }
+  // Nulls inside lists are not in the row bitmask: those rows are inserted and match nothing
+  auto const has_null_left_keys = row_bitmask_ptr != nullptr;
 
   auto do_bloom_filter_insert = [&](auto const& hashes) {
     if (_bloom_filter == nullptr) return;

@@ -3,8 +3,8 @@
 These guidelines apply only to `python/cudf_polars`. They complement
 `python/REVIEW_GUIDELINES.md` as library specific guidelines.
 
-Use the severity labels from `python/REVIEW_GUIDELINES.md` when you comment.
-Code examples are simplified mock code. Always report violations in this guide.
+The root `REVIEW_GUIDELINES.md` defines severity. Code examples are simplified
+mock code.
 
 ## CUDA Streams
 
@@ -435,7 +435,8 @@ metadata is `duplicated`. The other ranks must still drain their input.
 ### GPU results must match CPU Polars
 
 Every Polars IR node and expression that the translator accepts must
-produce the same result on the GPU as on CPU Polars.
+produce the same result on the GPU as on CPU Polars. For example, a GroupBy
+`sum()` aggregation that handles nulls incorrectly gives wrong results.
 
 ## Lowering and IR Structure
 
@@ -685,8 +686,8 @@ executor_options = {k: v for k, v in executor_options.items() if k != "cluster"}
 
 ### Optional dependencies stay optional
 
-`import cudf_polars` must not import `ray`, `distributed`, `structlog`, or
-other optional packages. Keep `except ImportError` narrow. Tests that fake
+`import cudf_polars` must not import `ray`, `distributed`, or other optional
+packages. Keep `except ImportError` narrow. Tests that fake
 a missing package by changing `sys.modules` must run in a subprocess.
 
 ## Testing

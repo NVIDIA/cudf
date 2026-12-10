@@ -22,14 +22,7 @@ Your job is to find the root cause and implement the fix.
 
 ## Unacceptable Fix Patterns
 
-The following patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of these categories.
-
-- **Esoteric/test-specific special cases**: Do not implement narrow, brittle logic targeting only the specific failing node IDs (e.g. special-casing a single dtype/shape combination). If a test is failing, find the general API contract mismatch and fix it at that level.
-- **Pandas CPU fallback as a fix**: Typically you should not make tests pass by simply raising an exception inside cudf to force CPU fallback. Falling back to pandas/CPU is only an acceptable fix if attempting to fix the bug leads to discovering that large features must be implemented in cudf to support the change (e.g. a completely new class).
-- **Private pandas APIs**: Do not import or call any symbol from `pandas.core`, `pandas.compat`, or any underscored pandas module (e.g. `pandas._libs.tslibs.parsing`). These are explicitly unstable per the pandas API policy. Use public pandas APIs or write equivalent local logic instead.
-- **PyArrow as a CPU execution backend**: Do not route GPU operations through `pyarrow.compute` on CPU as a substitute for cudf/libcudf semantics. Arrow is an interchange format; it is not an acceptable execution backend for cudf operations.
-- **Returning pandas objects from cudf APIs**: cudf public methods (`Series`, `Index`, `DataFrame` operations and accessors) must return cudf-native objects, not `pd.Series`, `pd.Index`, or `pd.DataFrame`. Use `_return_or_inplace` and the existing cudf container reconstruction helpers.
-- **Diverging from pandas to pass a test**: The goal is to match pandas behavior exactly. Do not implement proxy overrides that suppress exceptions or alter behavior that vanilla pandas exhibits. If pandas raises an error in a given scenario, cudf.pandas should raise the same error. A fix that makes cudf.pandas behave *differently* from pandas — even if it makes a test pass — is wrong.
+Read the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md) and in [`python/cudf/cudf/pandas/REVIEW_GUIDELINES.md`](../../../python/cudf/cudf/pandas/REVIEW_GUIDELINES.md) before you write a fix. Those patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of them.
 
 ---
 
@@ -240,10 +233,7 @@ Note: `mode.pandas_compatible` is automatically set to `True` when cudf.pandas i
 
 If the bug is not in cudf core, move to cudf.pandas-specific fixes.
 
-**Prohibited in cudf implementation fixes:**
-- Do not call `pandas._libs.*` or any other private/underscored pandas module. Use public pandas APIs (`pd.Timestamp`, `pd.to_datetime`, `pd.DateOffset`, etc.) and write equivalent local logic if needed.
-- Do not convert to pyarrow and use `pyarrow.compute` as a substitute for libcudf behavior. If libcudf doesn't support the exact semantics, consult the user before adding a pyarrow fallback.
-- Do not construct and return `pd.Series(...)`, `pd.Index(...)`, or `pd.DataFrame(...)` from cudf public methods. Use `_return_or_inplace`, `_from_column`, or other cudf container reconstruction helpers so that return types remain cudf-native.
+Check the fix against the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md). If libcudf does not support the exact semantics, consult the user before you add a pyarrow fallback.
 
 ---
 

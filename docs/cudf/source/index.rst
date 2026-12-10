@@ -54,7 +54,7 @@ The following data engines and tools integrate with cuDF:
      - `Presto on GPU tutorial <https://github.com/prestodb/prestorials/tree/main/docker-compose-native/gpu>`_
    * - Velox
      - Velox on GPU (experimental)
-     - `Velox-cuDF documentation <https://github.com/facebookincubator/velox/blob/main/velox/experimental/cudf/README.md>`_
+     - `Velox-cuDF documentation <https://github.com/velox-foundation/velox/blob/main/velox/experimental/cudf/README.md>`_
 
 See the `installation and deployment guide
 <https://docs.nvidia.com/datascience/install/#install-rapids>`_

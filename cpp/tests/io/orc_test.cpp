@@ -3081,9 +3081,33 @@ TEST_F(OrcStatisticsTest, AllNulls)
 
 namespace {
 
-// Reads the row index min/max of the first column in the only stripe of an uncompressed ORC file
-std::vector<cudf::io::minmax_statistics<double>> read_row_index_double_minmax(
-  std::vector<char> const& file)
+// The only stripe of an uncompressed ORC file
+struct orc_stripe {
+  cudf::io::orc::detail::StripeInformation info;
+  cudf::io::orc::detail::StripeFooter footer;
+
+  [[nodiscard]] size_t footer_offset() const
+  {
+    return info.offset + info.indexLength + info.dataLength;
+  }
+
+  // Returns the file offset and length of the given stream
+  [[nodiscard]] std::pair<size_t, size_t> find_stream(cudf::io::orc::StreamKind kind,
+                                                      uint32_t column_id) const
+  {
+    // Streams are laid out in the order the stripe footer lists them
+    auto const& streams = footer.streams;
+    auto const stream   = std::ranges::find_if(
+      streams, [&](auto const& s) { return s.kind == kind and s.column_id == column_id; });
+    CUDF_EXPECTS(stream != streams.end(), "Stream not found");
+    auto const preceding = std::ranges::subrange(streams.begin(), stream) |
+                           std::views::transform(&cudf::io::orc::detail::Stream::length);
+    return {info.offset + std::accumulate(preceding.begin(), preceding.end(), uint64_t{0}),
+            stream->length};
+  }
+};
+
+orc_stripe read_only_stripe(std::vector<char> const& file)
 {
   using namespace cudf::io::orc::detail;
   auto const data    = reinterpret_cast<uint8_t const*>(file.data());
@@ -3091,24 +3115,22 @@ std::vector<cudf::io::minmax_statistics<double>> read_row_index_double_minmax(
   auto const ps_data = data + file.size() - 1 - ps_len;
   PostScript ps;
   protobuf_reader(ps_data, ps_len).read(ps);
+  CUDF_EXPECTS(ps.compression == cudf::io::orc::NONE, "File must be uncompressed");
   Footer footer;
   protobuf_reader(ps_data - ps.footerLength, ps.footerLength).read(footer);
-  auto const& stripe = footer.stripes.at(0);
-  StripeFooter stripe_footer;
-  protobuf_reader(data + stripe.offset + stripe.indexLength + stripe.dataLength,
-                  stripe.footerLength)
-    .read(stripe_footer);
+  CUDF_EXPECTS(footer.stripes.size() == 1, "File must have a single stripe");
+  orc_stripe stripe{footer.stripes[0], {}};
+  protobuf_reader(data + stripe.footer_offset(), stripe.info.footerLength).read(stripe.footer);
+  return stripe;
+}
 
-  // Streams are laid out in the order the stripe footer lists them
-  auto const& streams  = stripe_footer.streams;
-  auto const row_index = std::ranges::find_if(streams, [](auto const& stream) {
-    return stream.kind == cudf::io::orc::ROW_INDEX and stream.column_id == 1;
-  });
-  CUDF_EXPECTS(row_index != streams.end(), "Row index not found");
-  auto const preceding =
-    std::ranges::subrange(streams.begin(), row_index) | std::views::transform(&Stream::length);
-  auto const stream_data =
-    data + stripe.offset + std::accumulate(preceding.begin(), preceding.end(), uint64_t{0});
+// Reads the row index min/max of the first column in the only stripe of an uncompressed ORC file
+std::vector<cudf::io::minmax_statistics<double>> read_row_index_double_minmax(
+  std::vector<char> const& file)
+{
+  using namespace cudf::io::orc::detail;
+  auto const [offset, length] = read_only_stripe(file).find_stream(cudf::io::orc::ROW_INDEX, 1);
+  auto const stream_data      = reinterpret_cast<uint8_t const*>(file.data()) + offset;
 
   // RowIndex { repeated RowIndexEntry entry = 1; }
   // RowIndexEntry { repeated uint64 positions = 1 [packed]; ColumnStatistics statistics = 2; }
@@ -3128,7 +3150,7 @@ std::vector<cudf::io::minmax_statistics<double>> read_row_index_double_minmax(
     return std::pair{cur - len, static_cast<size_t>(len)};
   };
   std::vector<cudf::io::minmax_statistics<double>> result;
-  for (auto cur = stream_data; cur < stream_data + row_index->length;) {
+  for (auto cur = stream_data; cur < stream_data + length;) {
     auto entry = next_field(cur).first;
     next_field(entry);  // positions
     auto const [stats, stats_len] = next_field(entry);
@@ -3171,6 +3193,77 @@ TEST_F(OrcStatisticsTest, RowGroupNaN)
   EXPECT_EQ(row_groups[1].maximum, -(stride + 1.));
   EXPECT_FALSE(row_groups[2].minimum.has_value());
   EXPECT_FALSE(row_groups[2].maximum.has_value());
+}
+
+TEST_F(OrcReaderTest, DictionaryLargerThanLengthStreamThrows)
+{
+  auto constexpr num_rows      = 1000;
+  auto constexpr num_dict_vals = 10;
+  auto const values            = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "s" + std::to_string(i % num_dict_vals); });
+  str_col col(values, values + num_rows);
+  table_view const tbl({col});
+
+  std::vector<char> buffer;
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, tbl)
+                        .compression(cudf::io::compression_type::NONE));
+
+  // Claim more dictionary entries than the LENGTH stream holds.
+  // ColumnEncoding { kind = 1 (varint); dictionarySize = 2 (varint) }
+  auto const stripe       = read_only_stripe(buffer);
+  auto const footer_begin = buffer.begin() + stripe.footer_offset();
+  auto const footer_end   = footer_begin + stripe.info.footerLength;
+  std::array<char, 4> const encoding_bytes{0x08, cudf::io::orc::DICTIONARY_V2, 0x10, num_dict_vals};
+  auto const found =
+    std::ranges::search(footer_begin, footer_end, encoding_bytes.begin(), encoding_bytes.end());
+  ASSERT_FALSE(found.empty());
+  found.back() = 2 * num_dict_vals;
+
+  auto const read_opts = cudf::io::orc_reader_options::builder(
+                           cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                           .build();
+  EXPECT_THROW(cudf::io::read_orc(read_opts), cudf::logic_error);
+}
+
+TEST_F(OrcReaderTest, ListLengthOverflowThrows)
+{
+  // Lengths that don't follow a delta pattern, so the LENGTH stream is long enough to overwrite
+  auto constexpr num_rows = 100;
+  std::vector<int32_t> row_offsets(num_rows + 1, 0);
+  for (int i = 0; i < num_rows; ++i) {
+    row_offsets[i + 1] = row_offsets[i] + i % 7;
+  }
+  auto const list_col = cudf::make_lists_column(
+    num_rows,
+    int32_col(row_offsets.begin(), row_offsets.end()).release(),
+    cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32}, row_offsets.back()),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  table_view const tbl({*list_col});
+
+  std::vector<char> buffer;
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, tbl)
+                        .compression(cudf::io::compression_type::NONE));
+
+  // Overwrite the list lengths with RLEv2 SHORT_REPEAT runs: three copies of 2^32, followed by runs
+  // of ten zeros to fill the rest of the stream.
+  // SHORT_REPEAT header: bits 5-3 are the value width in bytes - 1, bits 2-0 the count - 3
+  auto const [offset, length] = read_only_stripe(buffer).find_stream(cudf::io::orc::LENGTH, 1);
+  auto const value_width      = length % 2 == 0 ? 5 : 6;
+  auto const num_zero_runs    = (static_cast<int64_t>(length) - 1 - value_width) / 2;
+  ASSERT_GE(3 + 10 * num_zero_runs, num_rows);
+  auto const lengths = buffer.begin() + offset;
+  std::fill(lengths, lengths + length, 0);
+  lengths[0]               = (value_width - 1) << 3;
+  lengths[value_width - 4] = 1;  // 2^32, big-endian
+  for (size_t i = 1 + value_width; i < length; i += 2) {
+    lengths[i] = 0x07;
+  }
+
+  auto const read_opts = cudf::io::orc_reader_options::builder(
+                           cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                           .build();
+  EXPECT_THROW(cudf::io::read_orc(read_opts), cudf::logic_error);
 }
 
 TEST_F(OrcWriterTest, UnorderedDictionary)

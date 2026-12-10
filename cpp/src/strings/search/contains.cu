@@ -453,10 +453,8 @@ std::unique_ptr<column> contains(strings_column_view const& input,
   // as many blocks as can be resident at once; warps grid-stride over the tasks because the task
   // count (rows plus chunks of long rows) is only known on the device. Idle warps cost a few
   // microseconds at most.
-  int max_blocks_per_sm = 0;
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &max_blocks_per_sm, lrb_search_kernel, LRB_BLOCK_SIZE, 0));
-  auto const search_grid = static_cast<int>(std::max<int64_t>(1, max_blocks_per_sm * num_sms));
+  auto const search_grid = static_cast<int>(std::max<thread_index_type>(
+    1, cudf::detail::max_resident_blocks(lrb_search_kernel, LRB_BLOCK_SIZE)));
   lrb_search_kernel<<<search_grid, LRB_BLOCK_SIZE, 0, stream.get()>>>(
     *d_strings, d_target, d_results, hist.data(), sorted.data());
   CUDF_CUDA_TRY(cudaGetLastError());

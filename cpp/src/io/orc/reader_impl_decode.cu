@@ -249,11 +249,9 @@ cuda::device_buffer<std::uint8_t> decompress_stripe_data(
 
   auto const num_columns = chunks.size().second;
 
-  // Update the stream information with the updated uncompressed info
-  // TBD: We could update the value from the information we already
-  // have in stream_info[], but using the gpu results also updates
-  // max_uncompressed_size to the actual uncompressed size, or zero if
-  // decompression failed.
+  // Point the streams at the decompressed data. The lengths come from the GPU results rather than
+  // `stream_info`, because the GPU replaces the estimate with the actual uncompressed size, or zero
+  // if decompression failed.
   for (std::size_t i = 0; i < num_decode_stripes; ++i) {
     for (std::size_t j = 0; j < num_columns; ++j) {
       auto& chunk = chunks[i][j];
@@ -451,6 +449,9 @@ void decode_stream_data(int64_t num_dicts,
   CUDF_EXPECTS(
     (errors & static_cast<kernel_error::value_type>(error_code::UNREPRESENTABLE_DATE)) == 0,
     "ORC DATE cannot be represented in the proleptic Gregorian calendar");
+  CUDF_EXPECTS(
+    (errors & static_cast<kernel_error::value_type>(error_code::LIST_SIZE_OVERFLOW)) == 0,
+    "ORC LIST or MAP has more elements than size_type can represent");
   CUDF_EXPECTS(errors == 0,
                "ORC data decode failed with code(s) " + kernel_error::to_string(errors));
 

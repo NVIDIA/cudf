@@ -148,7 +148,7 @@ PR CI selects upstream tests from `ci/cudf_polars/gpu_test_run_list.json`, which
 below it in the same PR. After the `pyproject.toml` regeneration above, run from the repo root:
 
 ```bash
-python .agents/skills/update-cudf-polars-polars-tests-selection/prune-run-list.py
+python .agents/skills/update-cudf-polars-polars-tests-selection/scripts/prune-run-list.py
 ```
 
 The script reads the minimum supported version from the `polars` requirement in

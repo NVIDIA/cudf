@@ -41,6 +41,7 @@
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.max.h>
+#include <cuda/std/execution>
 #include <cuda/std/functional>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -2432,8 +2433,8 @@ struct contiguous_split_state {
   cuda::stream_ref const stream;
   std::optional<rmm::device_async_resource_ref> mr;  ///< The resource for any data returned
 
-  // this resource defaults to `mr` for the contiguous_split case, but it can be useful for the
-  // `chunked_pack` case to allocate scratch/temp memory in a pool
+  // this resource is the temporary resource of `mr` for the contiguous_split case, but it can be
+  // useful for the `chunked_pack` case to allocate scratch/temp memory in a pool
   rmm::device_async_resource_ref const temp_mr;  ///< The memory resource for scratch/temp space
 
   // whether the table was empty to begin with (0 rows or 0 columns) and should be metadata-only
@@ -2483,10 +2484,8 @@ std::vector<packed_table> contiguous_split(cudf::table_view const& input,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)
 {
-  // contiguous_split allocates its temporaries from the output resource, as it did before
-  // `cudf::memory_resources`; using `mr.get_temporary_mr()` is left to a follow-up.
-  auto temp_mr = mr.get_output_mr();
-  auto state   = contiguous_split_state(input, splits, stream, mr.get_output_mr(), temp_mr);
+  auto state =
+    contiguous_split_state(input, splits, stream, mr.get_output_mr(), mr.get_temporary_mr());
   return state.contiguous_split();
 }
 
@@ -3032,14 +3031,21 @@ std::unique_ptr<column> allocate_materialized_column(
   auto const has_chars = metadata.type().id() != type_id::STRING ||
                          (metadata.num_children() > 0 &&
                           data_offset != packed_metadata_access::data_offset(metadata.child(0)));
-  rmm::device_buffer data;
+  cuda::device_buffer<std::byte> data{stream, mr.get_output_mr()};
   if (data_offset != -1 && has_chars) {
     auto const required_bytes = is_fixed_width(metadata.type())
                                   ? metadata.num_rows() * size_of(metadata.type())
                                   : std::size_t{0};
     auto const bytes          = source.size(data_offset, required_bytes, false);
-    data                      = rmm::device_buffer(bytes, stream, mr.get_output_mr());
-    source.fill(data_offset, {static_cast<uint8_t*>(data.data()), bytes});
+    data                      = cuda::device_buffer<std::byte>(
+      stream,
+      mr.get_output_mr(),
+      bytes,
+      cuda::no_init,
+      cuda::std::execution::prop{
+        cuda::allocation_alignment,
+        is_fixed_width(metadata.type()) ? align_of(metadata.type()) : std::size_t{1}});
+    source.fill(data_offset, {reinterpret_cast<uint8_t*>(data.data()), bytes});
   }
 
   std::vector<std::unique_ptr<column>> children;

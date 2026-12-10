@@ -211,6 +211,7 @@ TEST_F(PartitionReservation, failed_concatenation_does_not_record_unspill)
   auto stream = cudf::get_default_stream();
   auto br     = rapidsmpf::BufferResource::create(mr());
   cudf::test::fixed_width_column_wrapper<int> ints{1, 2};
+  // mismatched types so the concat throws
   cudf::test::fixed_width_column_wrapper<float> floats{3.0f, 4.0f};
   std::vector<rapidsmpf::PackedData> chunks;
   for (auto const& table : {cudf::table_view{{ints}}, cudf::table_view{{floats}}}) {

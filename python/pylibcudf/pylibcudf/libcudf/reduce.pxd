@@ -13,7 +13,8 @@ from pylibcudf.libcudf.column.column_view cimport column_view
 from pylibcudf.libcudf.scalar.scalar cimport scalar
 from pylibcudf.libcudf.table.table_view cimport table_view
 from pylibcudf.libcudf.types cimport data_type, nan_policy, null_policy
-from pylibcudf.libcudf.utilities.memory_resource cimport any_device_resource, device_resource_ref
+from pylibcudf.libcudf.utilities.memory_resource cimport device_resource_ref
+from rmm.librmm.memory_resource cimport any_device_resource
 from cuda.bindings.cyruntime cimport cudaStream_t
 
 ctypedef const scalar constscalar

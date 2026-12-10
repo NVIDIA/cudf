@@ -34,9 +34,3 @@ cdef extern from * nogil:
 
     device_resource_ref to_device_resource_ref \
         "pylibcudf_to_device_resource_ref"[T](T) noexcept
-
-
-cdef extern from "<cuda/memory_resource>" namespace "cuda::mr" nogil:
-    cdef cppclass any_device_resource:
-        any_device_resource() except +
-        any_device_resource(device_resource_ref) except +

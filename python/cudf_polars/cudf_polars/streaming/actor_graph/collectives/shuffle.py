@@ -243,6 +243,7 @@ class ShuffleManager:
                 py_split_and_pack_cost(partitioned_table, stream, br),
                 # The reordered table moves into shuffler-owned packed buffers.
                 net_memory_delta=0,
+                reservation_context=self._manager.reservation_context,
             )
             self._manager.shuffler.insert(
                 py_split_and_pack(

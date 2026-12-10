@@ -418,7 +418,24 @@ class argmin_aggregation final
 };
 
 /**
+ * @brief Returns the `nan_semantics` stored in `agg` if it is a `Derived`, or `UNORDERED` otherwise
+ *
+ * @tparam Derived The aggregation class that stores the semantics
+ * @param agg The aggregation
+ * @return The stored `nan_semantics`, or `UNORDERED` if `agg` is not a `Derived`
+ */
+template <typename Derived>
+[[nodiscard]] nan_semantics stored_nan_semantics(aggregation const& agg)
+{
+  auto const derived = dynamic_cast<Derived const*>(&agg);
+  return derived != nullptr ? derived->_semantics : nan_semantics::UNORDERED;
+}
+
+/**
  * @brief Returns how a MIN, MAX, ARGMIN, or ARGMAX aggregation orders floating-point NaN values
+ *
+ * An aggregation of one of these kinds that was not created by its factory, such as a
+ * caller-defined class, uses `UNORDERED`, as it did before `nan_semantics` was added.
  *
  * @param agg The aggregation
  * @return The aggregation's `nan_semantics`, never `DEFAULT`; `UNORDERED` for other kinds
@@ -426,10 +443,10 @@ class argmin_aggregation final
 [[nodiscard]] inline nan_semantics get_nan_semantics(aggregation const& agg)
 {
   switch (agg.kind) {
-    case aggregation::MIN: return dynamic_cast<min_aggregation const&>(agg)._semantics;
-    case aggregation::MAX: return dynamic_cast<max_aggregation const&>(agg)._semantics;
-    case aggregation::ARGMIN: return dynamic_cast<argmin_aggregation const&>(agg)._semantics;
-    case aggregation::ARGMAX: return dynamic_cast<argmax_aggregation const&>(agg)._semantics;
+    case aggregation::MIN: return stored_nan_semantics<min_aggregation>(agg);
+    case aggregation::MAX: return stored_nan_semantics<max_aggregation>(agg);
+    case aggregation::ARGMIN: return stored_nan_semantics<argmin_aggregation>(agg);
+    case aggregation::ARGMAX: return stored_nan_semantics<argmax_aggregation>(agg);
     default: return nan_semantics::UNORDERED;
   }
 }

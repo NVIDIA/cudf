@@ -155,7 +155,13 @@ def _unconfigured_engine(
             case "dask":  # pragma: no cover
                 from cudf_polars.engine.dask import DaskEngine
 
-                engine = DaskEngine(engine_options={"allow_gpu_sharing": True})
+                engine = DaskEngine(
+                    scheduler_options={
+                        "cls": "distributed.Scheduler",
+                        "options": {"dashboard": False},
+                    },
+                    engine_options={"allow_gpu_sharing": True},
+                )
             case "ray":  # pragma: no cover
                 from cudf_polars.engine.ray import RayEngine
 

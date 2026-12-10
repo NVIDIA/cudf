@@ -1975,7 +1975,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_setitem_frame_with_inverted_slice": 'AssertionError: Column name="A" are different',
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_setitem_slice": "Failed: DID NOT RAISE <class 'TypeError'>",
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_uint64_disallow_negative": "TODO: Add a reason for failure",
-    "tests/indexing/test_loc.py::TestLocBooleanMask::test_loc_setitem_mask_with_datetimeindex_tz[UTC]": "ValueError: setting an array element with a sequence.",
     "tests/indexing/test_loc.py::TestLocBooleanMask::test_loc_setitem_ndframe_values_alignment": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLocListlike::test_loc_named_index": "AssertionError: DataFrame.index are different",
     "tests/indexing/test_loc.py::TestLocSeries::test_loc_set_multiple_items_in_multiple_new_columns": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='a') are different",

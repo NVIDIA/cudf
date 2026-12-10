@@ -4,7 +4,6 @@
 import pandas as xpd
 import pytest
 
-from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
 from cudf.testing import assert_eq
 
@@ -21,9 +20,6 @@ def json_lines_path(tmp_path):
     return path
 
 
-@pytest.mark.skipif(
-    not PANDAS_GE_31, reason="New pandas 3.1 engine validation"
-)
 @pytest.mark.parametrize(
     "options",
     [
@@ -42,19 +38,27 @@ def json_lines_path(tmp_path):
         {"encoding": "latin-1"},
         {"encoding_errors": "ignore"},
         {"nrows": 1},
+        {"chunksize": 1},
     ],
 )
-def test_pyarrow_json_engine_option_validation(json_lines_path, options):
-    with pytest.raises((ValueError, NotImplementedError)) as expected:
-        pd.read_json(json_lines_path, lines=True, engine="pyarrow", **options)
-    with pytest.raises(type(expected.value), match="") as actual:
-        xpd.read_json(json_lines_path, lines=True, engine="pyarrow", **options)
-    assert str(actual.value) == str(expected.value)
+def test_pyarrow_json_engine_options(json_lines_path, options):
+    kwargs = {"engine": "pyarrow", "lines": True, **options}
+    try:
+        expected = pd.read_json(json_lines_path, **kwargs)
+    except (ValueError, NotImplementedError) as err:
+        with pytest.raises(type(err)) as actual:
+            xpd.read_json(json_lines_path, **kwargs)
+        assert str(actual.value) == str(err)
+    else:
+        result = xpd.read_json(json_lines_path, **kwargs)
+        assert_eq(expected, result._fsproxy_slow)
 
 
-def test_pyarrow_json_engine_valid_read(json_lines_path):
-    expected = pd.read_json(json_lines_path, lines=True, engine="pyarrow")
-    actual = xpd.read_json(json_lines_path, lines=True, engine="pyarrow")
+def test_pyarrow_json_engine_preserves_leading_zeros(tmp_path):
+    path = tmp_path / "codes.json"
+    path.write_text('{"code":"001"}\n', encoding="utf-8")
+    expected = pd.read_json(path, lines=True, engine="pyarrow")
+    actual = xpd.read_json(path, lines=True, engine="pyarrow")
     assert_eq(expected, actual._fsproxy_slow)
 
 

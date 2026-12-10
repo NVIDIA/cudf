@@ -1642,9 +1642,8 @@ register_proxy_func(pd.to_pickle)(_FunctionProxy(_Unusable(), pd.to_pickle))
 
 
 def _read_json_fast(*args, **kwargs):
-    if PANDAS_GE_31 and kwargs.get("engine") == "pyarrow":
-        # pandas validates options specifically for the requested Arrow
-        # engine. Use that engine before cuDF can ignore those options.
+    if kwargs.get("engine") == "pyarrow":
+        # cuDF's host reader calls pandas without forwarding the engine.
         raise NotImplementedError(
             "Use the requested pandas PyArrow JSON engine"
         )

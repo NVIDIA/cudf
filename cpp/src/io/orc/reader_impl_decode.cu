@@ -451,6 +451,9 @@ void decode_stream_data(int64_t num_dicts,
   CUDF_EXPECTS(
     (errors & static_cast<kernel_error::value_type>(error_code::UNREPRESENTABLE_DATE)) == 0,
     "ORC DATE cannot be represented in the proleptic Gregorian calendar");
+  CUDF_EXPECTS(
+    (errors & static_cast<kernel_error::value_type>(error_code::LIST_SIZE_OVERFLOW)) == 0,
+    "ORC LIST or MAP has more elements than size_type can represent");
   CUDF_EXPECTS(errors == 0,
                "ORC data decode failed with code(s) " + kernel_error::to_string(errors));
 

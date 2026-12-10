@@ -532,7 +532,7 @@ def test_invalid_regex_raises():
         q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=True))
 
 
-@pytest.mark.parametrize("pattern", ["a{1000}", "a(?-i:B)", ""])
+@pytest.mark.parametrize("pattern", ["a{1000}", "(?x)a b", ""])
 def test_unsupported_regex_raises(engine: pl.GPUEngine, pattern):
     df = pl.LazyFrame({"a": ["abc"]})
 
@@ -558,6 +558,11 @@ def test_unsupported_regex_raises(engine: pl.GPUEngine, pattern):
         "x(?i)Y",
         "(?s)",
         "(?i)(?m)",
+        "a(?-i:B)",
+        "(?i)a(?-i)B",
+        "(?i:a(?-i:b))",
+        "(?m-i)^ab$",
+        "(?s)a(?-s).b",
     ],
 )
 def test_regex_inline_flags(engine: pl.GPUEngine, pattern):

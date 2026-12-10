@@ -1100,6 +1100,52 @@ TEST_F(StringsContainsTests, InlineFlags)
   expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 1, 0});
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 
+  // flags after a '-' are turned off for the remainder of the enclosing group
+  prog     = cudf::strings::regex_program::create("(?i)a(?-i)bc");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?i)ab(?-i:c)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 1, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // turning off a flag given to regex_program::create
+  prog     = cudf::strings::regex_program::create("a(?-i)bc", flags_t::IGNORECASE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  // the flag is restored at the end of the enclosing group
+  prog     = cudf::strings::regex_program::create("(a(?-i)b)c", flags_t::IGNORECASE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 0, 0, 1, 0, 0, 1, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog    = cudf::strings::regex_program::create("(?:a(?-i)b)C", flags_t::IGNORECASE);
+  results = cudf::strings::contains_re(view, *prog);
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("a(?-s).f", flags_t::DOTALL);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?m-i)^ABC$", flags_t::IGNORECASE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 0, 1, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?m)C$(?-m)", flags_t::DEFAULT);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 1, 1, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create("(?-m)^ABC$", flags_t::MULTILINE);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 1, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
   // many consecutive flag-only groups should not exhaust the host stack
   std::string pattern;
   for (int32_t i = 0; i < 100000; ++i) {
@@ -1113,7 +1159,11 @@ TEST_F(StringsContainsTests, InlineFlags)
 
   // unsupported inline flags
   EXPECT_THROW(cudf::strings::regex_program::create("(?x)abc"), cudf::logic_error);
-  EXPECT_THROW(cudf::strings::regex_program::create("(?-i)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?-)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?i-)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?-i-s)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?--i)abc"), cudf::logic_error);
+  EXPECT_THROW(cudf::strings::regex_program::create("(?-i:abc"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?)abc"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("(?i)*abc"), cudf::logic_error);
   EXPECT_THROW(cudf::strings::regex_program::create("a(?i)*"), cudf::logic_error);

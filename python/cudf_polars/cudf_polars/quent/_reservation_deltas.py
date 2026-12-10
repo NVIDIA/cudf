@@ -78,8 +78,8 @@ class ReservationDeltaIngestor:
     aggregates these deltas into totals (grouped by reservation context and memory
     type) that can be forwarded to Quent for analysis.
 
-    Attribution is supplied by the worker runtime at ingest time. An
-    occupancy ends when its balance reaches zero or when its query exits.
+    Query attribution is supplied at ingest time. An occupancy ends when
+    its balance reaches zero or when its query exits.
     """
 
     def __init__(
@@ -103,17 +103,22 @@ class ReservationDeltaIngestor:
         self._dropped_event_count = 0
 
     def ingest(
-        self, batch: MemoryEventBatch, resolve: ReservationContextResolver
+        self, batch: MemoryEventBatch, resolve: ReservationContextResolver | None
     ) -> None:
         """Ingest a batch's reservation events; malformed telemetry is non-fatal."""
         self._dropped_event_count += batch.dropped_reservation_event_count
         for index, event in enumerate(batch.reservation_events):
             try:
                 token = event.reservation_context
+                attribution: ReservationAttribution | None
+                if token.is_attributed:
+                    attribution = resolve(token) if resolve is not None else None
+                else:
+                    attribution = (None, None)
                 self._ingest_one(
                     event.timestamp_ns,
                     token,
-                    resolve(token),
+                    attribution,
                     event.memory_type,
                     event.byte_delta,
                 )

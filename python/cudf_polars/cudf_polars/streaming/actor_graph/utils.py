@@ -289,7 +289,8 @@ async def shutdown_on_error(
             )
             is not None
         ):
-            runtime = quent_ir_execution_state.query_worker_state.runtime
+            query_state = quent_ir_execution_state.query_worker_state
+            runtime = query_state.runtime
             record_channel_metrics(tracer, chs_in=chs_in, chs_out=chs_out)
             values: _quent.OperatorStatisticsDict = {
                 "output_rows": tracer.row_count,
@@ -328,7 +329,9 @@ async def shutdown_on_error(
                     values=prefilter,
                 )
             try:
-                await ir_context.to_thread(runtime.drain_memory_events)
+                await ir_context.to_thread(
+                    runtime.drain_memory_events, query_state.resolve_reservation_context
+                )
             except asyncio.CancelledError as caught:
                 if actor_error is None:
                     actor_error = caught

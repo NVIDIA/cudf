@@ -24,7 +24,6 @@ if TYPE_CHECKING:
     import cudf_polars_quent as quent_bindings
 
     from rapidsmpf.memory.buffer_resource import BufferResource, MemoryEventBatch
-    from rapidsmpf.memory.reservation_events import ReservationContext
 
     from cudf_polars.containers import DataFrame
     from cudf_polars.dsl.ir import IR
@@ -33,7 +32,7 @@ if TYPE_CHECKING:
         QuentConfig,
         QuentQueryConfig,
         QuentQueryWorkerState,
-        ReservationAttribution,
+        ReservationContextResolver,
         WorkerResources,
     )
 
@@ -236,12 +235,9 @@ class QuentWorkerRuntime:
     worker_handle: quent_bindings.WorkerInitHandle | None
     buffer_resource: BufferResource
     reservation_ingestor: ReservationDeltaIngestor
-    # Serialize drains and keep the active query stable through ingestion.
+    # Serialize drains and updates to the reservation ingestor.
     _reservation_events_lock: threading.Lock = dataclasses.field(
         default_factory=threading.Lock, init=False
-    )
-    _active_query: QuentQueryWorkerState | None = dataclasses.field(
-        default=None, init=False, repr=False, compare=False
     )
 
     @classmethod
@@ -307,38 +303,22 @@ class QuentWorkerRuntime:
             reservation_ingestor=ingestor,
         )
 
-    def drain_memory_events(self) -> None:
+    def drain_memory_events(self, resolve: ReservationContextResolver) -> None:
         """Drain reservation events without retiring actor tokens."""
         with self._reservation_events_lock:
-            self._drain_memory_events_unsafe()
+            self._drain_memory_events_unsafe(resolve)
 
     def _finish_query(self, state: QuentQueryWorkerState) -> None:
-        """Drain, close residual occupancies, then drop this query's attribution."""
+        """Drain with the query's attribution before retiring its tokens."""
+        import cudf_polars_quent
+
         with self._reservation_events_lock:
-            try:
-                import cudf_polars_quent
+            self._drain_memory_events_unsafe(state.resolve_reservation_context)
+            self.reservation_ingestor.retire_query(
+                state.reservation_context_tokens, cudf_polars_quent.timestamp()
+            )
 
-                self._drain_memory_events_unsafe()
-                self.reservation_ingestor.retire_query(
-                    state.reservation_context_tokens, cudf_polars_quent.timestamp()
-                )
-            finally:
-                self._active_query = None
-
-    def _resolve_reservation_context(
-        self, token: ReservationContext
-    ) -> ReservationAttribution | None:
-        """Resolve worker-wide events while holding the reservation events lock."""
-        if not token.is_attributed:
-            return None, None
-        if self._active_query is None:
-            return None  # pragma: no cover
-        return self._active_query.resolve_reservation_context(token)
-
-    def _drain_memory_events_unsafe(self) -> None:
-        # The lock is unfortunately necessary for this block, despite
-        # drain_memory_events() being thread-safe.
-        # We're protecting concurrent access to the stateful reservation ingestor.
+    def _drain_memory_events_unsafe(self, resolve: ReservationContextResolver) -> None:
         try:
             events = self.buffer_resource.drain_memory_events()
         except Exception:  # pragma: no cover
@@ -347,7 +327,7 @@ class QuentWorkerRuntime:
                 exc_info=True,
             )
         else:
-            self._ingest_memory_events(events)
+            self._ingest_memory_events(events, resolve)
 
     def _retarget_buffer_resource(self, buffer_resource: BufferResource) -> None:
         """Finish recording on the old resource and start a fresh session."""
@@ -407,9 +387,13 @@ class QuentWorkerRuntime:
             else:
                 self._ingest_memory_events(events)
 
-    def _ingest_memory_events(self, events: MemoryEventBatch) -> None:
+    def _ingest_memory_events(
+        self,
+        events: MemoryEventBatch,
+        resolve: ReservationContextResolver | None = None,
+    ) -> None:
         try:
-            self.reservation_ingestor.ingest(events, self._resolve_reservation_context)
+            self.reservation_ingestor.ingest(events, resolve)
         except Exception:  # pragma: no cover
             _logger.warning(
                 "Discarding invalid reservation telemetry batch", exc_info=True
@@ -421,10 +405,6 @@ class QuentWorkerRuntime:
         from cudf_polars.quent._context import QuentQueryWorkerState
 
         state = QuentQueryWorkerState(runtime=self, query_id=query_id)
-        with self._reservation_events_lock:
-            if self._active_query is not None:  # pragma: no cover
-                raise RuntimeError("Quent worker is already executing a query")
-            self._active_query = state
         try:
             yield state
         finally:

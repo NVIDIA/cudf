@@ -7,12 +7,15 @@
 #include "join_common_utils.hpp"
 
 #include <cudf/detail/algorithms/copy_if.cuh>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -24,6 +27,7 @@
 #include <cuda/std/iterator>
 #include <cuda/std/tuple>
 #include <cuda/stream>
+#include <thrust/reduce.h>
 #include <thrust/scatter.h>
 #include <thrust/sequence.h>
 #include <thrust/uninitialized_fill.h>
@@ -60,15 +64,16 @@ void validate_hash_join_probe(table_view const& right, table_view const& left, b
 VectorPair get_trivial_left_join_indices(table_view const& left,
                                          size_type left_offset,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
-  auto left_indices = std::make_unique<rmm::device_uvector<size_type>>(left.num_rows(), stream, mr);
+  auto left_indices =
+    std::make_unique<rmm::device_uvector<size_type>>(left.num_rows(), stream, mr.get_output_mr());
   thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
                    left_indices->begin(),
                    left_indices->end(),
                    left_offset);
   auto right_indices =
-    std::make_unique<rmm::device_uvector<size_type>>(left.num_rows(), stream, mr);
+    std::make_unique<rmm::device_uvector<size_type>>(left.num_rows(), stream, mr.get_output_mr());
   thrust::uninitialized_fill(
     rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
     right_indices->begin(),
@@ -93,7 +98,7 @@ struct unmatched_flag {
 struct to_no_match_pair {
   __device__ cuda::std::tuple<size_type, size_type> operator()(size_type idx) const noexcept
   {
-    return cuda::std::make_tuple(cudf::JoinNoMatch, idx);
+    return cuda::std::make_tuple(size_type{cudf::JoinNoMatch}, idx);
   }
 };
 
@@ -102,11 +107,11 @@ struct to_no_match_pair {
 VectorPair finalize_full_join(VectorPair&& indices,
                               size_type left_table_num_rows,
                               size_type right_table_num_rows,
-                              std::optional<cudf::device_span<size_type const>> right_matches,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr,
+                              cudf::memory_resources mr,
                               std::optional<size_type> unmatched_right_count)
 {
+  cudf::memory_resources mrs{mr};
   auto [left_out, right_out] = std::move(indices);
   CUDF_EXPECTS(left_out->size() == right_out->size(),
                "left/right index vectors must have equal size",
@@ -141,26 +146,16 @@ VectorPair finalize_full_join(VectorPair&& indices,
   left_out->resize(upper, stream);
   right_out->resize(upper, stream);
 
-  CUDF_EXPECTS(
-    !right_matches || right_matches->size() == static_cast<std::size_t>(right_table_num_rows),
-    "right match flags must be absent or have one entry per right row",
-    std::invalid_argument);
-
-  // Hash joins mark right rows as part of retrieval and pass those flags here, eliminating an
-  // output-sized scatter. Other join implementations use this fallback to derive the same flags
-  // from their materialized right indices.
-  auto computed_matches = cudf::detail::make_zeroed_device_uvector_async<size_type>(
-    right_matches ? 0 : right_table_num_rows, stream, cudf::get_current_device_resource_ref());
-  if (!right_matches) {
-    thrust::scatter_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                       cuda::make_constant_iterator(size_type{1}),
-                       cuda::make_constant_iterator(size_type{1}) + match_total,
-                       right_out->begin(),
-                       right_out->begin(),
-                       computed_matches.begin(),
-                       valid_range<size_type>{0, right_table_num_rows});
-  }
-  auto const match_flags = right_matches ? right_matches->data() : computed_matches.data();
+  // Flag the right rows that appear in the emitted right indices
+  auto right_matches = cudf::detail::make_zeroed_device_buffer_async<size_type>(
+    right_table_num_rows, stream, cudf::get_current_device_resource_ref());
+  thrust::scatter_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                     cuda::make_constant_iterator(size_type{1}),
+                     cuda::make_constant_iterator(size_type{1}) + match_total,
+                     right_out->begin(),
+                     right_out->begin(),
+                     right_matches.begin(),
+                     valid_range<size_type>{0, right_table_num_rows});
 
   // Fused compaction: for each unmatched right row, emit (JoinNoMatch, right_idx) into
   // (left_out_tail, right_out_tail) in a single CUB DeviceSelect pass.
@@ -172,8 +167,9 @@ VectorPair finalize_full_join(VectorPair&& indices,
     cudf::detail::copy_if(cuda::counting_iterator<size_type>{0},
                           cuda::counting_iterator<size_type>{right_table_num_rows},
                           out_iter,
-                          unmatched_flag{match_flags},
-                          stream);
+                          unmatched_flag{right_matches.data()},
+                          stream,
+                          mrs.as_temporary());
 
   auto const comp_size = cuda::std::distance(out_iter, new_end);
   left_out->resize(match_total + comp_size, stream);
@@ -188,7 +184,7 @@ VectorPair finalize_full_join(
   size_type left_table_num_rows,
   size_type right_table_num_rows,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(left_partials.size() == right_partials.size(),
                "left_partials and right_partials must have the same length",
@@ -205,8 +201,10 @@ VectorPair finalize_full_join(
   // Pre-allocate at the upper bound so the VectorPair overload's resize-up becomes a no-op
   // (capacity is already there).
   auto const upper = match_total + static_cast<std::size_t>(right_table_num_rows);
-  auto left_out    = std::make_unique<rmm::device_uvector<size_type>>(upper, stream, mr);
-  auto right_out   = std::make_unique<rmm::device_uvector<size_type>>(upper, stream, mr);
+  auto left_out =
+    std::make_unique<rmm::device_uvector<size_type>>(upper, stream, mr.get_output_mr());
+  auto right_out =
+    std::make_unique<rmm::device_uvector<size_type>>(upper, stream, mr.get_output_mr());
 
   // Concatenate every partial into the head of the output via one batched memcpy.
   if (match_total > 0) {
@@ -240,10 +238,17 @@ VectorPair finalize_full_join(
   return finalize_full_join(std::pair(std::move(left_out), std::move(right_out)),
                             left_table_num_rows,
                             right_table_num_rows,
-                            std::nullopt,
                             stream,
                             mr);
 }
 
 }  // namespace detail
+
+std::size_t join_match_context::output_size(cuda::stream_ref stream,
+                                            cudf::memory_resources mr) const
+{
+  auto const counts = match_counts();
+  return thrust::reduce(
+    cudf::detail::exec_policy_nosync(stream, mr), counts.begin(), counts.end(), std::size_t{0});
+}
 }  // namespace cudf

@@ -20,6 +20,7 @@ from rmm.pylibrmm.stream cimport Stream
 
 from rapidsmpf._detail.exception_handling cimport ex_handler
 from rapidsmpf.memory.buffer_resource cimport (
+    AllowOverbooking,
     BufferResource,
     cpp_BufferResource,
     device_async_resource_ref,
@@ -47,6 +48,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             uint32_t seed,
             stream_ref stream,
             cpp_BufferResource* br,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef size_t cpp_partition_and_pack_cost \
@@ -73,6 +75,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             const vector[size_type] &splits,
             stream_ref stream,
             cpp_BufferResource* br,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef size_t cpp_split_and_pack_cost \
@@ -134,6 +137,7 @@ cpdef object partition_and_pack(
     int num_partitions,
     Stream stream,
     BufferResource br,
+    uint32_t seed = cpp_DEFAULT_HASH_SEED,
     MemoryReservation reservation=None,
 ):
     """
@@ -151,6 +155,8 @@ cpdef object partition_and_pack(
         The CUDA stream used for memory operations.
     br
         Buffer resource for memory allocations.
+    seed
+        Optional seed for the hash function.
     reservation
         Device memory reservation covering :func:`partition_and_pack_cost`. It is
         consumed as the allocations land, leaving it empty on return. If not given,
@@ -192,9 +198,10 @@ cpdef object partition_and_pack(
                 _columns_to_hash,
                 num_partitions,
                 cpp_HASH_MURMUR3,
-                cpp_DEFAULT_HASH_SEED,
+                seed,
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_partition_and_pack_reserved(
@@ -202,7 +209,7 @@ cpdef object partition_and_pack(
                 _columns_to_hash,
                 num_partitions,
                 cpp_HASH_MURMUR3,
-                cpp_DEFAULT_HASH_SEED,
+                seed,
                 _stream,
                 deref(_reservation),
             )
@@ -314,6 +321,7 @@ cpdef object split_and_pack(
                 _splits,
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_split_and_pack_reserved(
@@ -349,6 +357,7 @@ cdef extern from "<cudf_streaming/partition_utils.hpp>" nogil:
             vector[cpp_PackedData] partition,
             stream_ref stream,
             cpp_BufferResource* br,
+            AllowOverbooking allow_overbooking,
         ) except +ex_handler
 
     cdef size_t cpp_unpack_and_concat_cost \
@@ -476,6 +485,7 @@ cpdef object unpack_and_concat(
                 move(_partitions),
                 _stream,
                 _br,
+                AllowOverbooking.YES,
             )
         else:
             _ret = cpp_unpack_and_concat_reserved(

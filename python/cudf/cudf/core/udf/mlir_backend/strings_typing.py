@@ -4,9 +4,17 @@
 
 from __future__ import annotations
 
+from typing import TYPE_CHECKING
+
 import numpy as np
 from numba_cuda_mlir import types
+from numba_cuda_mlir._mlir import ir
+from numba_cuda_mlir._mlir.dialects import llvm
+from numba_cuda_mlir.models import PrimitiveModel, register_model
 from numba_cuda_mlir.numba_cuda.extending import typeof_impl
+
+if TYPE_CHECKING:
+    from numba_cuda_mlir.numba_cuda.datamodel.manager import DataModelManager
 
 
 class MLIRStringType(types.Type):
@@ -52,6 +60,79 @@ class MLIRStringType(types.Type):
 
 
 mlir_string = MLIRStringType()
+
+
+@register_model(MLIRStringType)
+class MLIRStringModel(PrimitiveModel):
+    """Data model for ``mlir_string``: ``{ptr meminfo, ptr data, i64 nbytes}``.
+
+    Field 0 (``meminfo``) is the NRT ``MemInfo`` pointer for lifetime
+    management, field 1 (``data``) points at the raw UTF-8 byte buffer, and
+    field 2 (``nbytes``) is the byte length.
+
+    Parameters
+    ----------
+    data_model_manager : DataModelManager
+        The numba data model manager.
+    string_type : MLIRStringType
+        The front-end (``mlir_string``) type being modeled.
+    """
+
+    _fields = ("meminfo", "data", "nbytes")
+
+    def __init__(
+        self,
+        data_model_manager: DataModelManager,
+        string_type: MLIRStringType,
+    ) -> None:
+        be_type = llvm.StructType.get_literal(
+            [
+                llvm.PointerType.get(),  # meminfo
+                llvm.PointerType.get(),  # data (char*)
+                ir.IntegerType.get_signless(64),  # nbytes
+            ]
+        )
+        super().__init__(data_model_manager, string_type, be_type)
+
+    def has_nrt_meminfo(self) -> bool:
+        """Whether this type carries an NRT ``MemInfo``.
+
+        Returns
+        -------
+        bool
+            Always ``True`` -- ``mlir_string`` owns its buffer via ``meminfo``.
+        """
+        return True
+
+    def get_nrt_meminfo(self, value):
+        """Extract the NRT ``MemInfo`` pointer (field 0).
+
+        Parameters
+        ----------
+        value : ir.Value
+            An ``mlir_string`` SSA value.
+
+        Returns
+        -------
+        ir.Value
+            The ``meminfo`` pointer.
+        """
+        return llvm.extractvalue(llvm.PointerType.get(), value, [0])
+
+    def get_field_position(self, name):
+        """Index of a named struct field.
+
+        Parameters
+        ----------
+        name : str
+            Field name (``"meminfo"``, ``"data"``, or ``"nbytes"``).
+
+        Returns
+        -------
+        int
+            The field's position within the struct.
+        """
+        return self._fields.index(name)
 
 
 class ManagedStrArrayWrapper:
@@ -104,8 +185,10 @@ class MLIRStringArgHandler:
         ty : types.Type
             The numba type of the argument.
         val : object
-            The host-side argument value (a wrapper exposing ``.ptr``, or a
-            tuple whose first element is one).
+            The host-side argument value: a wrapper exposing ``.ptr``, or a
+            (possibly nested) tuple containing such wrappers. The metaprogrammed
+            apply kernels pass columns as a tuple of ``(data, mask, offset)``
+            triples, so string pointers can be nested two levels deep.
         **kwargs
             Additional launch context (unused).
 
@@ -113,24 +196,46 @@ class MLIRStringArgHandler:
         -------
         tuple
             ``(type, value)`` for the kernel: a bare ``CPointer(mlir_string)``
-            becomes ``(uint64, device_ptr)``; a ``(pointer, mask)`` tuple keeps
-            its type with the pointer replaced by its device address; other
-            arguments pass through unchanged.
+            becomes ``(uint64, device_ptr)``; for tuples the declared type is
+            kept and every nested ``CPointer(mlir_string)`` wrapper is replaced
+            by its device address; other arguments pass through unchanged.
         """
         if isinstance(ty, types.CPointer) and isinstance(
             ty.dtype, MLIRStringType
         ):
             return types.uint64, val.ptr
-        if isinstance(ty, types.Tuple) and len(ty) >= 1:
-            first_ty = ty[0]
-            if isinstance(first_ty, types.CPointer) and isinstance(
-                first_ty.dtype, MLIRStringType
-            ):
-                ptr_val = val[0].ptr
-                if len(ty) == 2:
-                    return ty, (ptr_val, val[1])
-                return ty, (ptr_val,)
-        return ty, val
+        return ty, self._marshal_value(ty, val)
+
+    def _marshal_value(self, ty: types.Type, val):
+        """Replace every ``CPointer(mlir_string)`` wrapper in ``val`` with its
+        device address, recursing through (possibly nested) tuples. The numba
+        type tree is left unchanged; only the carried value is marshalled so the
+        C launcher receives a plain device pointer for each string column.
+        """
+        if isinstance(ty, types.CPointer) and isinstance(
+            ty.dtype, MLIRStringType
+        ):
+            return val.ptr
+        if isinstance(ty, types.BaseTuple):
+            return tuple(
+                self._marshal_value(ty[i], val[i]) for i in range(len(ty))
+            )
+        return val
 
 
 mlir_string_arg_handler = MLIRStringArgHandler()
+
+
+def NRT_decref(st):
+    """Sentinel for an explicit ``NRT_decref`` on an ``mlir_string``.
+
+    Typed and lowered in
+    :mod:`cudf.core.udf.mlir_backend.strings_lowering`. Used by the host-side
+    freeing kernel that releases a column of produced strings once they have
+    been copied out (the teardown half of the string-return marshalling).
+
+    Parameters
+    ----------
+    st : mlir_string
+        The string whose ``MemInfo`` reference should be released.
+    """

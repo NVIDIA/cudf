@@ -11,8 +11,6 @@
 #include <cudf/io/text/byte_range_info.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/mr/aligned_resource_adaptor.hpp>
-
 #include <unordered_set>
 #include <vector>
 
@@ -47,12 +45,12 @@ std::unique_ptr<hybrid_scan_reader> setup_reader(cudf::io::datasource& datasourc
 
 std::vector<cudf::size_type> apply_row_group_filters(
   cudf::io::datasource& datasource,
-  hybrid_scan_reader const& reader,
+  hybrid_scan_reader& reader,
   cudf::host_span<cudf::size_type> input_row_group_indices,
   std::unordered_set<hybrid_scan_filter_type> const& filters,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   // Span to track current row group indices
   auto current_row_group_indices = input_row_group_indices;
@@ -101,17 +99,14 @@ std::vector<cudf::size_type> apply_row_group_filters(
       reader.bloom_filters_byte_ranges(current_row_group_indices, options);
 
     if (not bloom_filter_byte_ranges.empty()) {
-      // Fetch 32-byte aligned bloom filter data buffers from the input file buffer
-      auto constexpr bloom_filter_alignment = rmm::CUDA_ALLOCATION_ALIGNMENT;
-      auto aligned_mr = rmm::mr::aligned_resource_adaptor(mr, bloom_filter_alignment);
-      auto [bloom_filter_buffers, bloom_filter_data, bloom_read_tasks] =
-        cudf::io::parquet::fetch_byte_ranges_to_device_async(
+      // Fetch the header-stripped, 32-byte aligned bloom filter bitsets from the input file
+      auto [bloom_filter_buffers, bloom_filter_data] =
+        cudf::io::parquet::fetch_bloom_filters_to_device(
           datasource,
           bloom_filter_byte_ranges,
           cudf::io::parquet::io_submission_policy::SERIALIZE,
           stream,
-          aligned_mr);
-      bloom_read_tasks.get();
+          mr);
 
       bloom_filtered_row_groups = reader.filter_row_groups_with_bloom_filters(
         bloom_filter_data, current_row_group_indices, options, stream);
@@ -126,11 +121,11 @@ std::vector<cudf::size_type> apply_row_group_filters(
 
 std::unique_ptr<cudf::table> single_step_materialize(
   cudf::io::datasource& datasource,
-  hybrid_scan_reader const& reader,
+  hybrid_scan_reader& reader,
   cudf::host_span<cudf::size_type> current_row_group_indices,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto const all_column_chunk_byte_ranges =
     reader.all_column_chunks_byte_ranges(current_row_group_indices, options);
@@ -153,7 +148,7 @@ std::unique_ptr<cudf::table> single_step_materialize(
 std::unique_ptr<cudf::table> hybrid_scan(cudf::io::parquet_reader_options const& options,
                                          std::unordered_set<hybrid_scan_filter_type> const& filters,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   // Input file buffer span
   auto const io_source = options.get_source();
@@ -162,7 +157,7 @@ std::unique_ptr<cudf::table> hybrid_scan(cudf::io::parquet_reader_options const&
 
   // Setup reader and page index
   auto reader           = setup_reader(datasource_ref, options);
-  auto const reader_ref = std::cref(*reader);
+  auto const reader_ref = std::ref(*reader);
 
   // Start with all row groups
   auto row_group_indices         = reader->all_row_groups(options);

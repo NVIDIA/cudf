@@ -12,6 +12,8 @@
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
 #include <cudf/detail/unary.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/dictionary/detail/concatenate.hpp>
 #include <cudf/dictionary/detail/encode.hpp>
@@ -24,11 +26,10 @@
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/utility>
@@ -106,12 +107,12 @@ struct compute_children_offsets_fn {
    * The sizes of each child (keys and indices) of the individual columns
    * are used to create the offsets.
    *
-   * @param stream Stream used for allocating the output rmm::device_uvector.
-   * @param mr Device memory resource used to allocate the returned device vector.
+   * @param stream Stream used for allocating the output device buffer.
+   * @param mr Device memory resource used to allocate the returned device buffer.
    * @return Vector of offsets_pair objects for keys and indices.
    */
-  rmm::device_uvector<offsets_pair> create_children_offsets(cuda::stream_ref stream,
-                                                            rmm::device_async_resource_ref mr)
+  cuda::device_buffer<offsets_pair> create_children_offsets(cuda::stream_ref stream,
+                                                            cudf::memory_resources mr)
   {
     auto offsets = cudf::detail::make_host_vector<offsets_pair>(columns_ptrs.size(), stream);
     thrust::transform_exclusive_scan(
@@ -127,7 +128,7 @@ struct compute_children_offsets_fn {
       [](auto lhs, auto rhs) {
         return offsets_pair{lhs.first + rhs.first, lhs.second + rhs.second};
       });
-    return cudf::detail::make_device_uvector(offsets, stream, mr);
+    return cudf::detail::make_device_buffer(offsets, stream, mr);
   }
 
  private:
@@ -164,7 +165,7 @@ struct map_indices_fn {
 
 std::unique_ptr<column> concatenate(host_span<column_view const> columns,
                                     cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
+                                    cudf::memory_resources mr)
 {
   // exception here is the same behavior as in cudf::concatenate
   CUDF_EXPECTS(not columns.empty(), "Unexpected empty list of columns to concatenate.");
@@ -184,21 +185,23 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
     return keys;
   });
 
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = mr.get_temporary_mr();
 
   // TODO: Overload function to accept multiple vectors to do the concatenate at once, with a 2D
   // kernel. The keys concatenate below and the indices concatenate further down are two separate
   // launches over the same set of input columns and could be fused into a single batched call.
   // first, concatenate all the keys
-  auto all_keys = cudf::detail::concatenate(keys_views, stream, temp_mr);
+  auto all_keys = cudf::detail::concatenate(keys_views, stream, mr.as_temporary());
   // compute the unique set of keys to better help map the new indices values
   using encode_probe_t = cuco::linear_probing<
     1,
     cudf::detail::row::hash::device_row_hasher<cudf::hashing::detail::default_hash,
                                                cudf::nullate::NO>>;
-  auto const tv         = cudf::table_view({all_keys->view()});
-  auto const row_hash   = cudf::detail::row::hash::row_hasher(tv, stream, temp_mr);
-  auto const row_equal  = cudf::detail::row::equality::self_comparator(tv, stream, temp_mr);
+  auto const tv = cudf::table_view({all_keys->view()});
+  auto const preprocessed =
+    cudf::detail::row::equality::preprocessed_table::create(tv, stream, mr.as_temporary());
+  auto const row_hash   = cudf::detail::row::hash::row_hasher(preprocessed);
+  auto const row_equal  = cudf::detail::row::equality::self_comparator(preprocessed);
   auto const comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
   auto const d_equal =
     row_equal.equal_to<false>(cudf::nullate::NO{}, null_equality::EQUAL, comparator);
@@ -210,16 +213,18 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
   auto set_ref    = set.ref(cuco::insert_and_find);
   using set_ref_t = decltype(set_ref);
 
-  auto policy = rmm::exec_policy_nosync(stream, temp_mr);
+  auto policy = cudf::detail::exec_policy_nosync(stream, mr);
   auto iota   = cuda::counting_iterator<size_type>{0};
 
-  auto d_indices  = rmm::device_uvector<size_type>(all_keys->size(), stream, temp_mr);
-  auto d_all_keys = column_device_view::create(all_keys->view(), stream, temp_mr);
+  auto d_indices = cuda::device_buffer<size_type>(stream, temp_mr, all_keys->size(), cuda::no_init);
+  auto d_all_keys = column_device_view::create(all_keys->view(), stream, mr.as_temporary());
   thrust::transform(
     policy, iota, iota + all_keys->size(), d_indices.begin(), insert_keys_fn{set_ref, *d_all_keys});
-  auto keys_indices = rmm::device_uvector<size_type>(all_keys->size(), stream, temp_mr);
-  auto keys_end     = set.retrieve_all(keys_indices.begin(), stream.get());
-  keys_indices.resize(cuda::std::distance(keys_indices.begin(), keys_end), stream);
+  auto keys_indices_storage =
+    cuda::device_buffer<size_type>(stream, temp_mr, all_keys->size(), cuda::no_init);
+  auto keys_end     = set.retrieve_all(keys_indices_storage.begin(), stream);
+  auto keys_indices = cudf::device_span<size_type>(
+    keys_indices_storage.data(), cuda::std::distance(keys_indices_storage.begin(), keys_end));
 
   // use keys_indices to retrieve the keys (gather)
   auto const oob_policy   = cudf::out_of_bounds_policy::DONT_CHECK;
@@ -231,11 +236,13 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
 
   // build an all_keys_remap: abs position in all_keys to new key index
   // use scatter to assign new index values: all_keys_remap[keys_indices[i]] = i
-  auto all_keys_remap = rmm::device_uvector<size_type>(all_keys->size(), stream, temp_mr);
+  auto all_keys_remap =
+    cuda::device_buffer<size_type>(stream, temp_mr, all_keys->size(), cuda::no_init);
   thrust::scatter(
     policy, iota, iota + keys_indices.size(), keys_indices.begin(), all_keys_remap.begin());
   // use gather to propagate new indices values to all duplicate positions
-  auto final_remap = rmm::device_uvector<size_type>(all_keys->size(), stream, temp_mr);
+  auto final_remap =
+    cuda::device_buffer<size_type>(stream, temp_mr, all_keys->size(), cuda::no_init);
   thrust::gather(
     policy, d_indices.begin(), d_indices.end(), all_keys_remap.begin(), final_remap.begin());
 
@@ -261,7 +268,8 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
       if (dict_view.is_empty()) { return column_view{indices_type, 0, nullptr, nullptr, 0}; }
       auto indices = dict_view.get_indices_annotated();  // includes validity mask and view offset
       if (indices.type() == indices_type) { return indices; }
-      widened_indices.emplace_back(cudf::detail::cast(indices, indices_type, stream, temp_mr));
+      widened_indices.emplace_back(
+        cudf::detail::cast(indices, indices_type, stream, mr.as_temporary()));
       return widened_indices.back()->view();
     });
   auto all_indices = cudf::detail::concatenate(indices_views, stream, mr);
@@ -269,11 +277,11 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
   // remap the input indices values to the new indices for the new keys order
   auto indices_column = make_numeric_column(
     all_indices->type(), all_indices->size(), mask_state::UNALLOCATED, stream, mr);
-  auto input_view = column_device_view::create(all_indices->view(), stream, temp_mr);
+  auto input_view = column_device_view::create(all_indices->view(), stream, mr.as_temporary());
   auto d_input    = cudf::detail::indexalator_factory::make_input_iterator(all_indices->view());
   auto d_output =
     cudf::detail::indexalator_factory::make_output_iterator(indices_column->mutable_view());
-  auto children_offsets = child_offsets_fn.create_children_offsets(stream, temp_mr);
+  auto children_offsets = child_offsets_fn.create_children_offsets(stream, mr.as_temporary());
   auto map_fn           = map_indices_fn{children_offsets, final_remap, *input_view, d_input};
   thrust::transform(policy, iota, iota + all_indices->size(), d_output, map_fn);
 
@@ -284,7 +292,7 @@ std::unique_ptr<column> concatenate(host_span<column_view const> columns,
   // finally, frankenstein that dictionary column together
   return make_dictionary_column(std::move(keys_column),
                                 std::move(indices_column),
-                                std::move(*(contents.null_mask.release())),
+                                std::move(*(contents.null_mask)),
                                 null_count);
 }
 

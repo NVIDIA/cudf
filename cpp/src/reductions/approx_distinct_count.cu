@@ -15,8 +15,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/type_traits>
@@ -168,9 +167,11 @@ approx_distinct_count<Hasher>::approx_distinct_count(
   nan_policy nan_handling,
   cuda::stream_ref stream,
   cuda::mr::any_resource<cuda::mr::device_accessible> mr)
-  : _mr{std::move(mr)},
-    _storage{rmm::device_uvector<register_type>{
-      sketch_bytes(check_precision(precision)) / sizeof(register_type), stream, _mr}},
+  : _storage{cuda::device_buffer<register_type>{
+      stream,
+      std::move(mr),
+      sketch_bytes(check_precision(precision)) / sizeof(register_type),
+      cuda::no_init}},
     _precision{precision},
     _null_handling{null_handling},
     _nan_handling{nan_handling}
@@ -178,7 +179,7 @@ approx_distinct_count<Hasher>::approx_distinct_count(
   auto sketch_span = sketch();
   CUDF_CUDA_TRY(cudaMemsetAsync(sketch_span.data(), 0, sketch_span.size(), stream.get()));
 
-  if (input.num_rows() > 0) { add(input, stream); }
+  if (input.num_rows() > 0) { add(input, stream, cudf::get_current_device_resource_ref()); }
 }
 
 template <template <typename> class Hasher>
@@ -199,14 +200,11 @@ approx_distinct_count<Hasher>::approx_distinct_count(
 }
 
 template <template <typename> class Hasher>
-approx_distinct_count<Hasher>::approx_distinct_count(
-  cuda::std::span<cuda::std::byte> sketch_span,
-  std::int32_t precision,
-  null_policy null_handling,
-  nan_policy nan_handling,
-  cuda::mr::any_resource<cuda::mr::device_accessible> mr)
-  : _mr{std::move(mr)},
-    _storage{check_sketch_span(sketch_span, check_precision(precision))},
+approx_distinct_count<Hasher>::approx_distinct_count(cuda::std::span<cuda::std::byte> sketch_span,
+                                                     std::int32_t precision,
+                                                     null_policy null_handling,
+                                                     nan_policy nan_handling)
+  : _storage{check_sketch_span(sketch_span, check_precision(precision))},
     _precision{precision},
     _null_handling{null_handling},
     _nan_handling{nan_handling}
@@ -214,7 +212,9 @@ approx_distinct_count<Hasher>::approx_distinct_count(
 }
 
 template <template <typename> class Hasher>
-void approx_distinct_count<Hasher>::add(table_view const& input, cuda::stream_ref stream)
+void approx_distinct_count<Hasher>::add(table_view const& input,
+                                        cuda::stream_ref stream,
+                                        cudf::memory_resources mr)
 {
   auto const num_rows = input.num_rows();
   if (num_rows == 0) { return; }
@@ -222,7 +222,7 @@ void approx_distinct_count<Hasher>::add(table_view const& input, cuda::stream_re
   typename approx_distinct_count<Hasher>::hll_ref_type ref{sketch(), cuda::std::identity{}};
 
   auto const has_nulls = nullate::DYNAMIC{cudf::has_nested_nulls(input)};
-  auto const temp_mr   = cudf::get_current_device_resource_ref();
+  auto const temp_mr   = mr.as_temporary();
   auto const preprocessed_input =
     cudf::detail::row::hash::preprocessed_table::create(input, stream, temp_mr);
   auto const row_hasher = cudf::detail::row::hash::row_hasher(preprocessed_input);
@@ -246,8 +246,8 @@ void approx_distinct_count<Hasher>::add(table_view const& input, cuda::stream_re
       if (!has_nulls) {
         ref.add_async(hash_iter, hash_iter + num_rows, stream);
       } else {
-        auto const row_bitmask = cudf::detail::bitmask_and(input, stream, temp_mr).first;
-        auto const pred        = row_is_valid{static_cast<bitmask_type const*>(row_bitmask.data())};
+        auto const row_bitmask = cudf::detail::bitmask_and(input, stream, mr.as_temporary()).first;
+        auto const pred        = row_is_valid{row_bitmask.data()};
         ref.add_if_async(hash_iter, hash_iter + num_rows, stencil, pred, stream);
       }
     } else {
@@ -256,8 +256,8 @@ void approx_distinct_count<Hasher>::add(table_view const& input, cuda::stream_re
         auto const pred = check_nans_predicate{*d_table, nullptr};
         ref.add_if_async(hash_iter, hash_iter + num_rows, stencil, pred, stream);
       } else {
-        auto const row_bitmask = cudf::detail::bitmask_and(input, stream, temp_mr).first;
-        auto const bitmask_ptr = static_cast<bitmask_type const*>(row_bitmask.data());
+        auto const row_bitmask = cudf::detail::bitmask_and(input, stream, mr.as_temporary()).first;
+        auto const bitmask_ptr = row_bitmask.data();
         auto const pred        = check_nans_predicate{*d_table, bitmask_ptr};
         ref.add_if_async(hash_iter, hash_iter + num_rows, stencil, pred, stream);
       }
@@ -312,7 +312,7 @@ cuda::std::span<cuda::std::byte> approx_distinct_count<Hasher>::sketch() noexcep
   return std::visit(
     [](auto& storage) -> cuda::std::span<cuda::std::byte> {
       using T = std::decay_t<decltype(storage)>;
-      if constexpr (std::is_same_v<T, rmm::device_uvector<register_type>>) {
+      if constexpr (std::is_same_v<T, cuda::device_buffer<register_type>>) {
         return {reinterpret_cast<cuda::std::byte*>(storage.data()),
                 storage.size() * sizeof(register_type)};
       } else {
@@ -328,7 +328,7 @@ cuda::std::span<cuda::std::byte const> approx_distinct_count<Hasher>::sketch() c
   return std::visit(
     [](auto const& storage) -> cuda::std::span<cuda::std::byte const> {
       using T = std::decay_t<decltype(storage)>;
-      if constexpr (std::is_same_v<T, rmm::device_uvector<register_type>>) {
+      if constexpr (std::is_same_v<T, cuda::device_buffer<register_type>>) {
         return {reinterpret_cast<cuda::std::byte const*>(storage.data()),
                 storage.size() * sizeof(register_type)};
       } else {
@@ -395,14 +395,15 @@ approx_distinct_count::approx_distinct_count(cuda::std::span<cuda::std::byte> sk
                                              std::int32_t precision,
                                              null_policy null_handling,
                                              nan_policy nan_handling)
-  : _impl(std::make_unique<impl_type>(
-      sketch_span, precision, null_handling, nan_handling, cudf::get_current_device_resource_ref()))
+  : _impl(std::make_unique<impl_type>(sketch_span, precision, null_handling, nan_handling))
 {
 }
 
-void approx_distinct_count::add(table_view const& input, cuda::stream_ref stream)
+void approx_distinct_count::add(table_view const& input,
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
 {
-  _impl->add(input, stream);
+  _impl->add(input, stream, mr);
 }
 
 void approx_distinct_count::merge(approx_distinct_count const& other, cuda::stream_ref stream)

@@ -378,6 +378,19 @@ class UnaryFunction(Expr):
             raise NotImplementedError(f"Unary function {name=}")  # pragma: no cover
         if self.name == "index_of" and plc.traits.is_nested(children[0].dtype.plc_type):
             raise NotImplementedError("index_of on nested types is not supported")
+        if self.name == "as_list":
+            inner_dtype = self.dtype.children[0]
+            if any(
+                (
+                    plc.traits.is_nested(child.dtype.plc_type)
+                    or plc.traits.is_nested(inner_dtype.plc_type)
+                )
+                and child.dtype != inner_dtype
+                for child in children
+            ):
+                raise NotImplementedError(
+                    "as_list does not support coercion of nested input dtypes"
+                )
         if (
             self.name in UnaryFunction._OP_MAPPING
             or self.name in UnaryFunction._supported_math_fns

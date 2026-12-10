@@ -37,7 +37,12 @@ def test_as_list_coerces_inputs(engine: pl.GPUEngine) -> None:
     [[1, None, 3], [None, None, None]],
 )
 def test_as_list_null_elements(engine: pl.GPUEngine, values: list[int | None]) -> None:
-    lf = pl.LazyFrame({"a": values, "b": [4, 5, 6]})
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(values, dtype=pl.Int64),
+            "b": [4, 5, 6],
+        }
+    )
     assert_gpu_result_equal(lf.select(pl.list("a", "b")), engine=engine)
 
 
@@ -65,9 +70,26 @@ def test_as_list_nested_inputs(engine: pl.GPUEngine, values: tuple[list, list]) 
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize(
+    "values",
+    [
+        ([[1], [2]], [[1.5], [2.5]]),
+        ([{"x": 1}, {"x": 2}], [{"y": 1}, {"y": 2}]),
+    ],
+)
+def test_as_list_rejects_nested_coercion(
+    in_memory_engine: pl.GPUEngine, values: tuple[list, list]
+) -> None:
+    lf = pl.LazyFrame({"a": values[0], "b": values[1]})
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
 def test_as_list_scalar_broadcast(engine: pl.GPUEngine) -> None:
     lf = pl.LazyFrame({"a": [1, 2, 3, 4, 5]})
-    assert_gpu_result_equal(lf.select(pl.list(pl.lit(9), pl.col("a"))), engine=engine)
+    assert_gpu_result_equal(lf.select(pl.list(pl.col("a"), pl.lit(9))), engine=engine)
 
 
 @pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")

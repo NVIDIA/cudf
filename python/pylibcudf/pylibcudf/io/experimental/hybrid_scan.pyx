@@ -175,7 +175,8 @@ cdef class HybridScanMetadata:
         HybridScanMetadata
         """
         cdef HybridScanMetadata result = HybridScanMetadata.__new__(HybridScanMetadata)
-        footer_bytes = list(footer_bytes)
+        # Hold a buffer view on each footer so its memory stays valid while parsing
+        footer_bytes = [memoryview(buf) for buf in footer_bytes]
         cdef vector[std_span_const_uint8_t] spans = _byte_spans(footer_bytes)
         with nogil:
             result.c_obj = make_unique[cpp_hybrid_scan_metadata](

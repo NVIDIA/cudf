@@ -968,6 +968,48 @@ TEST_F(StringsContainsTests, CountASCII)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
+TEST_F(StringsContainsTests, WordBoundaryASCII)
+{
+  auto input = cudf::test::strings_column_wrapper(
+    {"café", "café au lait", "naïve", "éa", "aé", "é", "a é", "日本"});
+  auto view = cudf::strings_column_view(input);
+
+  auto const ascii = cudf::strings::regex_flags::ASCII;
+
+  auto prog     = cudf::strings::regex_program::create(R"(\bcaf\b)", ascii);
+  auto results  = cudf::strings::contains_re(view, *prog);
+  auto expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog     = cudf::strings::regex_program::create(R"(\bcaf\b)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 0, 0, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create(R"(a\b)", ascii);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 1, 1, 1, 0, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog     = cudf::strings::regex_program::create(R"(a\b)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 1, 0, 0, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog     = cudf::strings::regex_program::create(R"(\Bé)", ascii);
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({0, 0, 0, 1, 0, 1, 1, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+  prog     = cudf::strings::regex_program::create(R"(\Bé)");
+  results  = cudf::strings::contains_re(view, *prog);
+  expected = cudf::test::fixed_width_column_wrapper<bool>({1, 1, 0, 0, 1, 0, 0, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+
+  prog        = cudf::strings::regex_program::create(R"(\b)", ascii);
+  auto counts = cudf::strings::count_re(view, *prog);
+  auto expected_count =
+    cudf::test::fixed_width_column_wrapper<cudf::size_type>({2, 6, 4, 2, 2, 0, 2, 0});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*counts, expected_count);
+}
+
 TEST_F(StringsContainsTests, IgnoreCase)
 {
   auto input = cudf::test::strings_column_wrapper({"abc", "ABC", "aBc", "123áéſ", "ÁÉS123"});

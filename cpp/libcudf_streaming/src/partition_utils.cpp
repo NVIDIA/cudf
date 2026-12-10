@@ -332,6 +332,7 @@ std::unique_ptr<cudf::table> unpack_and_concat(std::vector<rapidsmpf::PackedData
                                 br->move_to_device_buffer(std::move(packed_data.data), res))));
     }
   }
+  auto const end = std::chrono::steady_clock::now();
 
   // We need to synchronize `stream` with the packed_data and update their
   // underlying device buffers to use `stream` going forward. This ensures
@@ -342,8 +343,7 @@ std::unique_ptr<cudf::table> unpack_and_concat(std::vector<rapidsmpf::PackedData
     packed_columns.gpu_data->set_stream(stream);
   }
 
-  auto result    = cudf::concatenate(unpacked, stream, br->device_mr());
-  auto const end = std::chrono::steady_clock::now();
+  auto result = cudf::concatenate(unpacked, stream, br->device_mr());
   rapidsmpf::SpillRecorder const recorder{*br, {.trigger = reservation.reservation_context()}};
   for (auto const source : rapidsmpf::MEMORY_TYPES) {
     if (source_bytes[source] > 0) {

@@ -28,7 +28,6 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <cuda/buffer>
@@ -69,8 +68,8 @@ void expect_match_counts_equal(cudf::device_span<cudf::size_type const> actual_c
     << "Match counts do not equal expected counts";
 }
 
-using JoinResult = std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-                             std::unique_ptr<rmm::device_uvector<cudf::size_type>>>;
+using JoinResult = std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+                             std::unique_ptr<cuda::device_buffer<cudf::size_type>>>;
 
 template <cudf::out_of_bounds_policy oob_policy = cudf::out_of_bounds_policy::DONT_CHECK,
           typename Func>
@@ -358,8 +357,8 @@ struct JoinTest : public cudf::test::BaseFixture {
   std::pair<std::unique_ptr<cudf::table>, std::unique_ptr<cudf::table>> gather_maps_as_tables(
     cudf::column_view const& expected_left_map,
     cudf::column_view const& expected_right_map,
-    std::pair<std::unique_ptr<rmm::device_uvector<cudf::size_type>>,
-              std::unique_ptr<rmm::device_uvector<cudf::size_type>>> const& result)
+    std::pair<std::unique_ptr<cuda::device_buffer<cudf::size_type>>,
+              std::unique_ptr<cuda::device_buffer<cudf::size_type>>> const& result)
   {
     auto result_table =
       cudf::table_view({cudf::column_view{cudf::data_type{cudf::type_id::INT32},
@@ -3306,7 +3305,7 @@ struct JoinTestLists : public cudf::test::BaseFixture {
   */
   lcw left{{{1}, {3}, {0}, {}, {{2, 0}, null_at(1)}, {5}, {6}}, null_at(2)};
 
-  auto column_view_from_device_uvector(rmm::device_uvector<cudf::size_type> const& vector)
+  auto column_view_from_device_buffer(cuda::device_buffer<cudf::size_type> const& vector)
   {
     auto const indices_span = cudf::device_span<cudf::size_type const>{vector};
     return cudf::column_view{indices_span};
@@ -3340,9 +3339,9 @@ struct JoinTestLists : public cudf::test::BaseFixture {
                 cudf::get_current_device_resource_ref());
 
     auto const left_result_table =
-      sort_and_gather(right_tv, column_view_from_device_uvector(*left_result_map), oob_policy);
+      sort_and_gather(right_tv, column_view_from_device_buffer(*left_result_map), oob_policy);
     auto const right_result_table =
-      sort_and_gather(left_tv, column_view_from_device_uvector(*right_result_map), oob_policy);
+      sort_and_gather(left_tv, column_view_from_device_buffer(*right_result_map), oob_policy);
 
     auto const left_gold_table  = sort_and_gather(right_tv, left_gold_map, oob_policy);
     auto const right_gold_table = sort_and_gather(left_tv, right_gold_map, oob_policy);
@@ -3766,8 +3765,8 @@ TEST_F(JoinTest, HashJoinPartitionedFullJoin)
     std::make_unique<cudf::join_match_context>(std::move(match_ctx)), 0, 0};
 
   // Collect per-partition (left, right) indices for finalization.
-  std::vector<std::unique_ptr<rmm::device_uvector<cudf::size_type>>> left_idx_parts;
-  std::vector<std::unique_ptr<rmm::device_uvector<cudf::size_type>>> right_idx_parts;
+  std::vector<std::unique_ptr<cuda::device_buffer<cudf::size_type>>> left_idx_parts;
+  std::vector<std::unique_ptr<cuda::device_buffer<cudf::size_type>>> right_idx_parts;
   for (cudf::size_type i = 0; i < t0.num_rows(); i++) {
     part_ctx.left_start_idx    = i;
     part_ctx.left_end_idx      = i + 1;

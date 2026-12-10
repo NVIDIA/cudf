@@ -30,7 +30,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
@@ -65,10 +64,10 @@ VectorPair full_to_left_join_indices(device_span<size_type const> left_indices,
   auto const begin = cuda::counting_iterator<std::size_t>{0};
   auto const size =
     cudf::detail::count_if(begin, begin + left_indices.size(), keep, stream, mrs.as_temporary());
-  auto left_result =
-    std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr.get_output_mr());
-  auto right_result =
-    std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr.get_output_mr());
+  auto left_result = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
+  auto right_result = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), size, cuda::no_init);
   if (size > 0) {
     auto const input =
       cuda::make_zip_iterator(cuda::std::tuple{left_indices.begin(), right_indices.begin()});
@@ -80,8 +79,8 @@ VectorPair full_to_left_join_indices(device_span<size_type const> left_indices,
   return {std::move(left_result), std::move(right_result)};
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices(cudf::table_view const& left,
                     cudf::table_view const& right,
                     cudf::device_span<size_type const> left_indices,
@@ -104,9 +103,8 @@ filter_join_indices(cudf::table_view const& left,
                std::invalid_argument);
 
   auto make_empty_result = [&]() {
-    return std::pair{
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr())};
+    return std::pair{std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+                     std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr())};
   };
 
   if (left_indices.empty()) { return make_empty_result(); }
@@ -124,8 +122,7 @@ filter_join_indices(cudf::table_view const& left,
                                         std::nullopt,
                                         stream,
                                         mr);
-    auto const unmatched_right_count = [&]() -> std::optional<size_type> {
-      if (!output_size.has_value()) { return std::nullopt; }
+    if (output_size.has_value()) {
       CUDF_EXPECTS(*output_size >= filtered_left.first->size(),
                    "Precomputed FULL_JOIN output size is smaller than its LEFT_JOIN result",
                    std::invalid_argument);
@@ -133,14 +130,9 @@ filter_join_indices(cudf::table_view const& left,
       CUDF_EXPECTS(count <= static_cast<std::size_t>(std::numeric_limits<size_type>::max()),
                    "Precomputed FULL_JOIN output size exceeds the column size limit",
                    std::overflow_error);
-      return static_cast<size_type>(count);
-    }();
-    return finalize_full_join(std::move(filtered_left),
-                              left.num_rows(),
-                              right.num_rows(),
-                              stream,
-                              mr,
-                              unmatched_right_count);
+    }
+    return finalize_full_join(
+      std::move(filtered_left), left.num_rows(), right.num_rows(), stream, mr);
   }
 
   // Check if predicate may evaluate to null
@@ -228,9 +220,10 @@ filter_join_indices(cudf::table_view const& left,
   auto left_ptr              = left_indices.data();
 
   auto make_result_vectors = [&](std::size_t size) {
-    return std::pair{
-      std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr.get_output_mr()),
-      std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr.get_output_mr())};
+    return std::pair{std::make_unique<cuda::device_buffer<size_type>>(
+                       stream, mr.get_output_mr(), size, cuda::no_init),
+                     std::make_unique<cuda::device_buffer<size_type>>(
+                       stream, mr.get_output_mr(), size, cuda::no_init)};
   };
 
   // Handle different join semantics
@@ -479,8 +472,8 @@ filter_join_indices_output_size(cudf::table_view const& left,
 }  // namespace detail
 
 // Public API implementation
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices(cudf::table_view const& left,
                     cudf::table_view const& right,
                     cudf::device_span<size_type const> left_indices,

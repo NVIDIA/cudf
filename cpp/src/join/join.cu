@@ -15,9 +15,9 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <memory>
@@ -25,8 +25,8 @@
 namespace cudf {
 namespace detail {
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 inner_join(table_view const& left_input,
            table_view const& right_input,
            null_equality compare_nulls,
@@ -57,8 +57,8 @@ inner_join(table_view const& left_input,
   }
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 left_join(table_view const& left_input,
           table_view const& right_input,
           null_equality compare_nulls,
@@ -80,8 +80,8 @@ left_join(table_view const& left_input,
   return hj_obj.left_join(left, std::nullopt, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 full_join(table_view const& left_input,
           table_view const& right_input,
           null_equality compare_nulls,
@@ -105,8 +105,8 @@ full_join(table_view const& left_input,
 
 }  // namespace detail
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 inner_join(table_view const& left,
            table_view const& right,
            null_equality compare_nulls,
@@ -117,8 +117,8 @@ inner_join(table_view const& left,
   return detail::inner_join(left, right, compare_nulls, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 left_join(table_view const& left,
           table_view const& right,
           null_equality compare_nulls,
@@ -129,8 +129,8 @@ left_join(table_view const& left,
   return detail::left_join(left, right, compare_nulls, stream, mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 full_join(table_view const& left,
           table_view const& right,
           null_equality compare_nulls,

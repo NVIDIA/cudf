@@ -35,7 +35,7 @@
 namespace cudf {
 namespace detail {
 
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_join_semi(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,
@@ -71,7 +71,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
         return get_trivial_left_join_indices(left_conditional, 0, stream, mr).first;
       // Inner and left semi joins return empty output because no matches can exist.
       case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
       default: CUDF_FAIL("Invalid join kind."); break;
     }
   } else if (left_num_rows == 0) {
@@ -79,7 +79,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
       // Anti and semi joins both return empty sets.
       case join_kind::LEFT_ANTI_JOIN:
       case join_kind::LEFT_SEMI_JOIN:
-        return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+        return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
       default: CUDF_FAIL("Invalid join kind."); break;
     }
   }
@@ -197,8 +197,8 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
                          shmem_size_per_block,
                          stream);
 
-  auto gather_map =
-    std::make_unique<rmm::device_uvector<size_type>>(left.num_rows(), stream, mr.get_output_mr());
+  auto gather_map = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), left.num_rows(), cuda::no_init);
 
   // gather_map_end will be the end of valid data in gather_map
   auto gather_map_end = cudf::detail::copy_if(
@@ -212,13 +212,13 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_join_semi(
     stream,
     mrs.as_temporary());
 
-  gather_map->resize(cuda::std::distance(gather_map->begin(), gather_map_end), stream);
-  return gather_map;
+  auto const size = cuda::std::distance(gather_map->begin(), gather_map_end);
+  return truncate_join_indices(std::move(gather_map), size, stream, mr);
 }
 
 }  // namespace detail
 
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_left_semi_join(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,
@@ -240,7 +240,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_semi_join(
                                  mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> mixed_left_anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mixed_left_anti_join(
   table_view const& left_equality,
   table_view const& right_equality,
   table_view const& left_conditional,

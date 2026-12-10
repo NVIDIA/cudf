@@ -12,9 +12,9 @@
 #include <cudf/detail/utilities/dispatchers.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/buffer>
 #include <thrust/fill.h>
 
 namespace cudf::detail {
@@ -72,8 +72,8 @@ cudf::join_match_context hash_join<Hasher>::make_match_context(join_kind join,
 {
   validate_hash_join_probe(_right, left, _has_nulls);
 
-  auto match_counts =
-    std::make_unique<rmm::device_uvector<size_type>>(left.num_rows(), stream, mr.get_output_mr());
+  auto match_counts = std::make_unique<cuda::device_buffer<size_type>>(
+    stream, mr.get_output_mr(), left.num_rows(), cuda::no_init);
   cuda::device_buffer<size_type> groups(
     stream, mr.get_output_mr(), _is_empty ? 0 : left.num_rows(), cuda::no_init);
 

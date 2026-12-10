@@ -1,6 +1,6 @@
 /*
  *
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  *
  */
@@ -9,6 +9,8 @@ package ai.rapids.cudf;
 
 import org.slf4j.Logger;
 import org.slf4j.LoggerFactory;
+
+import java.util.function.LongConsumer;
 
 /**
  * This class represents data in some form on the GPU. Closing this object will effectively release
@@ -60,19 +62,21 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
     }
   }
 
-  private static final class RmmDeviceBufferCleaner extends MemoryBufferCleaner {
-    private long rmmBufferAddress;
+  private static final class NativeDeviceBufferCleaner extends MemoryBufferCleaner {
+    private final LongConsumer freeBuffer;
+    private long bufferAddress;
 
-    RmmDeviceBufferCleaner(long rmmBufferAddress) {
-      this.rmmBufferAddress = rmmBufferAddress;
+    NativeDeviceBufferCleaner(long bufferAddress, LongConsumer freeBuffer) {
+      this.bufferAddress = bufferAddress;
+      this.freeBuffer = freeBuffer;
     }
 
     @Override
     protected synchronized boolean cleanImpl(boolean logErrorIfNotClean) {
       boolean neededCleanup = false;
-      if (rmmBufferAddress != 0) {
-        Rmm.freeDeviceBuffer(rmmBufferAddress);
-        rmmBufferAddress = 0;
+      if (bufferAddress != 0) {
+        freeBuffer.accept(bufferAddress);
+        bufferAddress = 0;
         neededCleanup = true;
       }
       if (neededCleanup && logErrorIfNotClean) {
@@ -84,7 +88,7 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
 
     @Override
     public boolean isClean() {
-      return rmmBufferAddress == 0;
+      return bufferAddress == 0;
     }
   }
 
@@ -101,12 +105,20 @@ public class DeviceMemoryBuffer extends BaseDeviceMemoryBuffer {
     return new DeviceMemoryBuffer(address, lengthInBytes, rmmBufferAddress);
   }
 
+  // Wrap the allocation while the native buffer continues to own it.
+  static DeviceMemoryBuffer fromGatherMap(long address, long lengthInBytes, long bufferAddress) {
+    return new DeviceMemoryBuffer(address, lengthInBytes,
+        new NativeDeviceBufferCleaner(bufferAddress, DeviceMemoryBuffer::freeGatherMap));
+  }
+
+  private static native void freeGatherMap(long bufferAddress);
+
   DeviceMemoryBuffer(long address, long lengthInBytes, MemoryBufferCleaner cleaner) {
     super(address, lengthInBytes, cleaner);
   }
 
   DeviceMemoryBuffer(long address, long lengthInBytes, long rmmBufferAddress) {
-    super(address, lengthInBytes, new RmmDeviceBufferCleaner(rmmBufferAddress));
+    super(address, lengthInBytes, new NativeDeviceBufferCleaner(rmmBufferAddress, Rmm::freeDeviceBuffer));
   }
 
   DeviceMemoryBuffer(long address, long lengthInBytes, Cuda.Stream stream) {

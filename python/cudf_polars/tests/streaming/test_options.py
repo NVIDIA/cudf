@@ -44,6 +44,11 @@ def test_unspecified_repr() -> None:
 # ---------------------------------------------------------------------------
 
 
+def test_fields_are_keyword_only() -> None:
+    with pytest.raises(TypeError, match="positional argument"):
+        StreamingOptions(4)  # type: ignore[call-arg]
+
+
 def test_all_fields_unspecified_by_default(monkeypatch: pytest.MonkeyPatch) -> None:
     # Clear all env vars that StreamingOptions reads so every field stays UNSPECIFIED.
     for key in list(os.environ):
@@ -552,6 +557,48 @@ def test_rapidsmpf_options_spill_host_limit_cli() -> None:
         parser.parse_args(["--spill-host-limit", "64GiB"])
     )
     assert opts.spill_host_limit == "64GiB"
+
+
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.delenv("RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", raising=False)
+    opts = StreamingOptions(memory_reserve_spill_on_timeout=True)
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["memory_reserve_spill_on_timeout"] == "True"
+    assert (
+        "memory_reserve_spill_on_timeout"
+        not in StreamingOptions().to_rapidsmpf_options().get_strings()
+    )
+
+
+@pytest.mark.parametrize(
+    "value,expected", [("true", True), ("1", True), ("false", False)]
+)
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout_env(
+    monkeypatch: pytest.MonkeyPatch, value: str, *, expected: bool
+) -> None:
+    monkeypatch.setenv("RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", value)
+    opts = StreamingOptions()
+    assert opts.memory_reserve_spill_on_timeout is expected
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["memory_reserve_spill_on_timeout"] == str(expected)
+
+
+@pytest.mark.parametrize(
+    "flag,expected",
+    [
+        ("--memory-reserve-spill-on-timeout", True),
+        ("--no-memory-reserve-spill-on-timeout", False),
+    ],
+)
+def test_rapidsmpf_options_memory_reserve_spill_on_timeout_cli(
+    flag: str, *, expected: bool
+) -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    opts = StreamingOptions._from_argparse(parser.parse_args([flag]))
+    assert opts.memory_reserve_spill_on_timeout is expected
 
 
 @pytest.mark.parametrize("value", ["0", "false", "1", "true", "unused"])

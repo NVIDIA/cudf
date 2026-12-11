@@ -324,3 +324,16 @@ def test_date_range_endpoint_timezone_agreement(freq, start_tz, end_tz, tz):
         pd.testing.assert_index_equal(
             cudf.date_range(**kwargs).to_pandas(), expected
         )
+
+
+@pytest.mark.parametrize("start,end", [("1900", "2200"), ("2200", "1900")])
+@pytest.mark.parametrize("periods", [0, 1, 2, 4])
+def test_date_range_interpolates_wider_than_int64(start, end, periods):
+    start_tick = pd.Timestamp(start).as_unit("ns").value
+    end_tick = pd.Timestamp(end).as_unit("ns").value
+    actual = cudf.date_range(start, end, periods=periods, unit="ns")
+    expected = [
+        start_tick + (end_tick - start_tick) * i // max(periods - 1, 1)
+        for i in range(periods)
+    ]
+    np.testing.assert_array_equal(actual.to_pandas().asi8, expected)

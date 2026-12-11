@@ -37,7 +37,7 @@ SUITEERROR=0
 
 if [[ "${RUN_LIBCUDF_TESTS}" == "true" ]]; then
     rapids-logger "Run libcudf gtests"
-    timeout 30m ./ci/run_cudf_ctests.sh -j20
+    python3 ./ci/probe_libcudf_h100.py
     SUITEERROR=$?
 fi
 

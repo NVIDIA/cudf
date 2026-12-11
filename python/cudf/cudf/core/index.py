@@ -3633,7 +3633,7 @@ class DatetimeIndex(Index):
                     data = data.astype(dtype)
         elif data.dtype.kind != "M":
             if isinstance(data, StringColumn):
-                if data.is_all_null:
+                if (data.isnull() | (data == "NaT")).all():
                     target_unit = "s"
                 elif data.contains_re(r"\.[0-9]{7}", flags=0).any():
                     # pandas infers ns even when the extra digits are zero.

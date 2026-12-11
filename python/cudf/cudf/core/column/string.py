@@ -308,8 +308,43 @@ class StringColumn(ColumnBase, Scannable):
                 ),
             )
 
+    def _check_ns_boundary_second(
+        self,
+        seconds: ColumnBase,
+        format: str,
+        edge: pd.Timestamp,
+        limit: int,
+        lower: bool,
+    ) -> None:
+        nanos_per_second = 1_000_000_000
+        second, fraction = divmod(limit, nanos_per_second)
+        if edge != np.datetime64(second, "s"):
+            return
+        rows = self.apply_retention_mask(seconds == np.datetime64(second, "s"))
+        # Treat the boundary year as a literal. libcudf then uses 1970,
+        # so its parser can read the exact fraction without overflowing.
+        safe_format = re.sub(
+            r"%%|%Y",
+            lambda m: str(edge.year) if m[0] == "%Y" else "%%",
+            format,
+        )
+        ns = np.dtype("datetime64[ns]")
+        with rows.access(mode="read", scope="internal"):
+            safe = ColumnBase.create(
+                plc.strings.convert.convert_datetime.to_timestamps(
+                    rows.plc_column, dtype_to_pylibcudf_type(ns), safe_format
+                ),
+                ns,
+            )
+        fractions = safe.astype(np.dtype("int64")) % nanos_per_second
+        exceeds = fractions < fraction if lower else fractions > fraction
+        if exceeds.any():
+            raise pd.errors.OutOfBoundsDatetime(
+                "Out of bounds nanosecond timestamp"
+            )
+
     def strptime(
-        self, dtype: DtypeObj, format: str
+        self, dtype: DtypeObj, format: str, *, allow_nat_sentinel: bool = False
     ) -> DatetimeColumn | TimeDeltaColumn:
         if dtype.kind not in "Mm":
             raise ValueError(
@@ -329,10 +364,15 @@ class StringColumn(ColumnBase, Scannable):
                     "cuDF does not yet support timezone-aware datetimes"
                 )
             is_nat = self == "NaT"
-            without_nat = self.apply_retention_mask(
-                is_nat.unary_operator("not")
+            without_nat = cast(
+                "StringColumn",
+                self.apply_retention_mask(
+                    self.notnull() & is_nat.unary_operator("not")
+                ),
             )
-            char_counts = without_nat.count_characters()  # type: ignore[attr-defined]
+            if len(without_nat) == 0:
+                return column_empty(len(self), dtype=dtype)  # type: ignore[return-value]
+            char_counts = without_nat.count_characters()
             if char_counts.distinct_count(dropna=True) != 1:
                 # Unfortunately disables OK cases like:
                 # ["2020-01-01", "2020-01-01 00:00:00"]
@@ -372,6 +412,18 @@ class StringColumn(ColumnBase, Scannable):
                     )
                 lo, hi = seconds.minmax()
                 raise_if_datetime_seconds_out_of_bounds(lo, hi, target_unit)
+                if target_unit == "ns":
+                    limits = np.iinfo(np.int64)
+                    without_nat._check_ns_boundary_second(
+                        seconds,
+                        format,
+                        lo,
+                        int(limits.min) + int(not allow_nat_sentinel),
+                        True,
+                    )
+                    without_nat._check_ns_boundary_second(
+                        seconds, format, hi, int(limits.max), False
+                    )
 
             casting_func = plc.strings.convert.convert_datetime.to_timestamps
             add_back_nat = is_nat.any()
@@ -391,14 +443,17 @@ class StringColumn(ColumnBase, Scannable):
 
         if add_back_nat:
             result_col[is_nat] = None
+        if allow_nat_sentinel:
+            result_col[
+                result_col.astype(np.dtype("int64")) == np.iinfo(np.int64).min
+            ] = None
 
         return result_col
 
     def as_datetime_column(self, dtype: np.dtype) -> DatetimeColumn:
-        not_null = self.apply_retention_mask(self.notnull())
+        not_null = self.apply_retention_mask(self.notnull() & (self != "NaT"))
         if len(not_null) == 0:
-            # We should hit the self.null_count == len(self) condition
-            # so format doesn't matter
+            # strptime returns an all-null column without consulting the format.
             format = ""
         else:
             # infer on host from the first not na element

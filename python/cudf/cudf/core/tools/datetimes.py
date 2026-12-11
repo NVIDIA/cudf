@@ -571,7 +571,7 @@ def _process_col(
                 col = col.as_datetime_column(np.dtype("datetime64[us]"))
 
     elif col.dtype.kind == "O":
-        if col.is_all_null:
+        if col.is_all_null or (col.isnull() | (col == "NaT")).all():
             # Pandas converts all-null inputs to NaT at second precision
             # regardless of `unit`/`format`; mirror that here without
             # routing through the int/float path (which would land on
@@ -590,53 +590,40 @@ def _process_col(
                 utc=utc,
             )
         else:
-            if format is not None and "f" in format and unit is None:
-                col_us = col.strptime(
-                    dtype=np.dtype(_unit_dtype_map["us"]), format=format
+            target_unit = unit or "us"
+            if format is None:
+                present = col.apply_retention_mask(
+                    col.notnull() & (col != "NaT")
                 )
-                try:
-                    col_ns = col.strptime(
-                        dtype=np.dtype(_unit_dtype_map["ns"]), format=format
-                    )
-                except pd.errors.OutOfBoundsDatetime:
-                    # Values beyond the nanosecond Timestamp range: keep
-                    # microsecond precision, like pandas' unit inference.
-                    col = col_us
+                format = infer_format(
+                    present.element_indexing(0), dayfirst=dayfirst
+                )
+                subsecond = re.search(r"%(\d)f", format)
+                if (
+                    unit is None
+                    and subsecond is not None
+                    and int(subsecond[1]) > 6
+                ):
+                    target_unit = "ns"
+            elif unit is None and re.search(r"%[7-9]f", format):
+                # libcudf stops at the end of the format even if input
+                # remains. An explicit final literal forces it to check
+                # whether six fractional digits consume the whole field.
+                us_format = re.sub(r"%[7-9]f", "%6f", format)
+                fits_us = (col + "|").is_timestamp(us_format + "|") | (
+                    col == "NaT"
+                )
+                if fits_us.all():
+                    format = us_format
                 else:
-                    if (
-                        PANDAS_GE_31
-                        and (
-                            col_ns.astype(np.dtype("int64"))
-                            == np.iinfo(np.int64).min
-                        ).any()
-                    ):
-                        raise pd.errors.OutOfBoundsDatetime(
-                            "Out of bounds nanosecond timestamp"
-                        )
-                    res = col_ns != col_us
-                    if res.any():
-                        col = col_ns
-                    else:
-                        col = col_us
-            else:
-                if format is None:
-                    format = infer_format(
-                        element=col.element_indexing(0),
-                        dayfirst=dayfirst,
-                    )
-                target_unit = unit
-                if unit is None:
-                    # pandas infers nanosecond precision from strings with
-                    # more than 6 fractional-second digits
-                    subsecond = re.search(r"%(\d)f", format)
-                    if subsecond is not None and int(subsecond.group(1)) > 6:
-                        target_unit = "ns"
-                col = col.strptime(
-                    dtype=np.dtype(
-                        _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])  # type: ignore[arg-type]
-                    ),
-                    format=format,
-                )
+                    target_unit = "ns"
+            col = col.strptime(
+                dtype=np.dtype(
+                    _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])
+                ),
+                format=format,
+                allow_nat_sentinel=target_unit == "ns" and not PANDAS_GE_31,
+            )
         if (
             PANDAS_GE_31
             and col.dtype == np.dtype("datetime64[ns]")

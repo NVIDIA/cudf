@@ -16,7 +16,7 @@ from cudf_streaming.partition_utils import (
     unpack_and_concat,
     unpack_and_concat_cost,
 )
-from cudf_streaming.testing import assert_eq
+from cudf_streaming.testing import assert_eq, record_reservation_events
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import BufferResource
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
@@ -239,48 +239,47 @@ def test_reservation_context(
         ).values()
     )
 
-    br.start_reservation_event_recording()
-    if operation == "partition_and_pack":
-        reservation = br.reserve_device_memory_and_spill(
-            partition_and_pack_cost(expect, stream, br),
-            allow_overbooking=True,
-            reservation_context=passed_context,
-        )
-        partition_and_pack(
-            expect,
-            columns_to_hash=(0,),
-            num_partitions=2,
-            stream=stream,
-            br=br,
-            reservation=reservation,
-        )
-    elif operation == "split_and_pack":
-        reservation = br.reserve_device_memory_and_spill(
-            split_and_pack_cost(expect, stream, br),
-            allow_overbooking=True,
-            reservation_context=passed_context,
-        )
-        split_and_pack(
-            expect,
-            splits=[2],
-            stream=stream,
-            br=br,
-            reservation=reservation,
-        )
-    else:
-        reservation = br.reserve_device_memory_and_spill(
-            unpack_and_concat_cost(packed),
-            allow_overbooking=True,
-            reservation_context=passed_context,
-        )
-        got = unpack_and_concat(
-            packed,
-            stream=stream,
-            br=br,
-            reservation=reservation,
-        )
-        assert_eq(expect, got, sort_rows=0)
-    events = br.stop_reservation_event_recording().events
+    with record_reservation_events(br) as events:
+        if operation == "partition_and_pack":
+            reservation = br.reserve_device_memory_and_spill(
+                partition_and_pack_cost(expect, stream, br),
+                allow_overbooking=True,
+                reservation_context=passed_context,
+            )
+            partition_and_pack(
+                expect,
+                columns_to_hash=(0,),
+                num_partitions=2,
+                stream=stream,
+                br=br,
+                reservation=reservation,
+            )
+        elif operation == "split_and_pack":
+            reservation = br.reserve_device_memory_and_spill(
+                split_and_pack_cost(expect, stream, br),
+                allow_overbooking=True,
+                reservation_context=passed_context,
+            )
+            split_and_pack(
+                expect,
+                splits=[2],
+                stream=stream,
+                br=br,
+                reservation=reservation,
+            )
+        else:
+            reservation = br.reserve_device_memory_and_spill(
+                unpack_and_concat_cost(packed),
+                allow_overbooking=True,
+                reservation_context=passed_context,
+            )
+            got = unpack_and_concat(
+                packed,
+                stream=stream,
+                br=br,
+                reservation=reservation,
+            )
+            assert_eq(expect, got, sort_rows=0)
 
     assert events
     if with_context:

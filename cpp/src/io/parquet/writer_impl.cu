@@ -1674,7 +1674,8 @@ void encode_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
                comp_res.end(),
                codec_exec_result{0, codec_status::FAILURE});
 
-  EncodePages(pages, write_v2_headers, comp_in, comp_out, comp_res, stream, mr);
+  kernel_error error_code(stream, mr.as_temporary());
+  EncodePages(pages, write_v2_headers, comp_in, comp_out, comp_res, error_code.data(), stream, mr);
   compress(compression, comp_in, comp_out, comp_res, stream, mr.as_temporary());
 
   // TBD: Not clear if the official spec actually allows dynamically turning off compression at the
@@ -1702,7 +1703,10 @@ void encode_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
   if (comp_stats.has_value()) {
     comp_stats.value() += collect_compression_statistics(comp_in, comp_res, stream, mr);
   }
-  stream.sync();
+  if (auto const error = error_code.value_sync(stream); error != 0) {
+    CUDF_FAIL(
+      std::format("Parquet encoding failed with code(s) {}", kernel_error::to_string(error)));
+  }
 }
 
 /**

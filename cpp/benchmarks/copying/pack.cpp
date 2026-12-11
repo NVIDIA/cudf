@@ -116,7 +116,14 @@ void bench_fused_for_pack(nvbench::state& state)
  */
 void bench_fused_for_decode(nvbench::state& state)
 {
-  auto const table  = setup_bench(state);
+  // INT64 sequences narrow, while FLOAT64 values are stored and decoded raw.
+  state.set_cuda_stream(nvbench::make_cuda_stream_view(cudf::get_default_stream().get()));
+  auto const table = create_sequence_table(
+    cycle_dtypes(
+      {state.get_string("dtype") == "float64" ? cudf::type_id::FLOAT64 : cudf::type_id::INT64},
+      static_cast<cudf::size_type>(state.get_int64("num_cols"))),
+    row_count{static_cast<cudf::size_type>(state.get_int64("num_rows"))},
+    state.get_float64("nulls"));
   auto stream       = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
   auto const packed = cudf::experimental::pack_fused_for(table->view(), {}, stream, mr);
@@ -164,4 +171,5 @@ NVBENCH_BENCH(bench_fused_for_decode)
   .set_name("fused_for_decode")
   .add_int64_axis("num_rows", {1024, 16384, 262144, 4194304})
   .add_int64_axis("num_cols", {1, 8})
-  .add_float64_axis("nulls", {0.0, 0.3});
+  .add_float64_axis("nulls", {0.0, 0.3})
+  .add_string_axis("dtype", {"int64", "float64"});

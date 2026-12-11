@@ -18,7 +18,7 @@ from cudf.testing import assert_eq
 @pytest.mark.parametrize("tz", [None, "UTC"])
 def test_datetime_axis1_std_returns_timedelta(unit, skipna, ddof, tz):
     values = np.arange(9).reshape(3, 3).astype(f"datetime64[{unit}]")
-    values[1, 1] = np.datetime64("NaT")
+    values[1, 1] = np.datetime64("NaT", unit)
     expected = pd.DataFrame(values)
     if tz is not None:
         expected = expected.apply(lambda col: col.dt.tz_localize(tz))

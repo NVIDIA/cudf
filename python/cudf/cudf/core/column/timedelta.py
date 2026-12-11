@@ -406,6 +406,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 dtype,
                 "%H:%M:%S",
                 has_fraction=self.time_unit != "s",
+                pad_whole_seconds=False,
             )
             return days.concatenate(
                 [clock], " days ", None
@@ -427,6 +428,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             dtype,
             "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
             has_fraction=has_fraction,
+            pad_whole_seconds=PANDAS_GE_31,
         )
 
     def _as_string_pandas_compat(
@@ -435,6 +437,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
         fmt: str,
         *,
         has_fraction: bool,
+        pad_whole_seconds: bool,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
         with self.access(mode="read", scope="internal"):
@@ -466,10 +469,9 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     r"\1",
                 )
 
-            # Drop fully-zero fractional seconds on rows that
-            # have no sub-second component (keeps HH:MM:SS for
-            # mixed columns).
-            if PANDAS_GE_31:
+            # pandas 3.1 pads whole seconds in NumPy-backed arrays with
+            # fractional values. Arrow durations use scalar formatting.
+            if pad_whole_seconds:
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
                     plc_result,
                     plc.strings.regex_program.RegexProgram.create(

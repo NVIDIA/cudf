@@ -85,8 +85,6 @@ class _Resampler(GroupBy):
         else:
             return self._restore_freq(result.sort_index())
 
-    aggregate = agg
-
     def asfreq(self):
         return self._restore_freq(
             self.obj._align_to_index(

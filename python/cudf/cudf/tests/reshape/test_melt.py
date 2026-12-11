@@ -170,3 +170,32 @@ def test_melt_falsy_var_name():
         df.to_pandas(), id_vars=["A"], value_vars=["B"], var_name=""
     )
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("var_name", [None, "explicit"])
+@pytest.mark.parametrize("allow_duplicates", [False, True])
+def test_melt_named_columns(var_name, allow_duplicates):
+    expected = pd.DataFrame({"x": [1], "y": [2]})
+    expected.columns.name = "measurement"
+    actual = cudf.from_pandas(expected)
+    expected.flags.allows_duplicate_labels = (
+        actual.flags.allows_duplicate_labels
+    ) = allow_duplicates
+    result = actual.melt(var_name=var_name)
+    reference = expected.melt(var_name=var_name)
+    assert (
+        result.flags.allows_duplicate_labels
+        == reference.flags.allows_duplicate_labels
+    )
+    assert_eq(reference, result)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 melt output labels")
+def test_melt_equal_datetime_labels_at_different_resolutions():
+    expected = pd.DataFrame({"x": [1]})
+    for frame in (expected, cudf.from_pandas(expected)):
+        with pytest.raises(ValueError, match="duplicate names"):
+            frame.melt(
+                var_name=np.datetime64("2005", "Y"),
+                value_name=np.datetime64("2005-01-01", "D"),
+            )

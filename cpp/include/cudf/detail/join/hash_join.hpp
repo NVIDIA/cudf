@@ -15,8 +15,8 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
 
+#include <cuda/buffer>
 #include <cuda/std/cstdint>
 #include <cuda/stream>
 
@@ -87,8 +87,8 @@ class hash_join {
   /**
    * @copydoc cudf::hash_join::inner_join
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   inner_join(cudf::table_view const& left,
              std::optional<std::size_t> output_size,
              cuda::stream_ref stream,
@@ -97,8 +97,8 @@ class hash_join {
   /**
    * @copydoc cudf::hash_join::left_join
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   left_join(cudf::table_view const& left,
             std::optional<std::size_t> output_size,
             cuda::stream_ref stream,
@@ -107,8 +107,8 @@ class hash_join {
   /**
    * @copydoc cudf::hash_join::full_join
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   full_join(cudf::table_view const& left,
             std::optional<std::size_t> output_size,
             cuda::stream_ref stream,
@@ -159,8 +159,8 @@ class hash_join {
   /**
    * @copydoc cudf::hash_join::partitioned_inner_join
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_inner_join(cudf::join_partition_context const& context,
                          cuda::stream_ref stream,
                          cudf::memory_resources mr) const;
@@ -168,8 +168,8 @@ class hash_join {
   /**
    * @copydoc cudf::hash_join::partitioned_left_join
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_left_join(cudf::join_partition_context const& context,
                         cuda::stream_ref stream,
                         cudf::memory_resources mr) const;
@@ -177,8 +177,8 @@ class hash_join {
   /**
    * @copydoc cudf::hash_join::partitioned_full_join
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_full_join(cudf::join_partition_context const& context,
                         cuda::stream_ref stream,
                         cudf::memory_resources mr) const;
@@ -225,16 +225,16 @@ class hash_join {
              cuda::stream_ref stream,
              cudf::memory_resources mr) const;
 
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_join_retrieve(join_kind join,
                             cudf::join_partition_context const& context,
                             cuda::stream_ref stream,
                             cudf::memory_resources mr) const;
 
   template <join_kind Join>
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   join_retrieve(cudf::table_view const& probe,
                 std::optional<std::size_t> output_size,
                 cuda::stream_ref stream,

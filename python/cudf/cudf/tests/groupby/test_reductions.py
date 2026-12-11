@@ -1668,3 +1668,32 @@ def test_groupby_masked_float_output_uses_current_option(dtype, distinguish):
             assert result.to_arrow().is_valid().to_pylist() == (
                 want.array.__arrow_array__().is_valid().to_pylist()
             )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_masked_float_extrema_keep_physical_nulls(dtype, distinguish):
+    keys = [0, 0, 0, 1, 1, 2, 3, 3]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        expected = pd.Series(
+            [np.nan, 2, 3, np.nan, 8, pd.NA, np.nan, np.nan], dtype=dtype
+        )
+        actual = cudf.from_pandas(expected, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        left = actual.groupby(cudf.Series(keys))
+        right = expected.groupby(keys)
+        # Other aggregations in the same request still see the original NaNs.
+        ops = ["min", "count", "max", "first", "median", "last"]
+        pd.testing.assert_frame_equal(
+            left.agg(ops).to_pandas(), right.agg(ops)
+        )
+        for op in ("cummin", "cummax"):
+            pd.testing.assert_series_equal(
+                getattr(left, op)().to_pandas(), getattr(right, op)()
+            )

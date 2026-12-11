@@ -657,7 +657,7 @@ void reader_impl::preprocess_file(read_mode mode)
   if (_expr_conv.get_converted_expr().has_value()) {
     std::ranges::transform(_output_buffers_template,
                            std::back_inserter(output_dtypes),
-                           &cudf::io::detail::inline_column_buffer::type);
+                           &io::detail::inline_column_buffer::type);
   }
 
   std::tie(_file_itm_data.global_skip_rows,

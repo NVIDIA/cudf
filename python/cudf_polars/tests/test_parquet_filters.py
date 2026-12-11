@@ -5,8 +5,10 @@ from __future__ import annotations
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars.testing.asserts import assert_gpu_result_equal
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 
 @pytest.fixture(scope="module")
@@ -189,13 +191,23 @@ def test_parquet_filter_boolean_column(engine: pl.GPUEngine, tmp_path):
 @pytest.mark.parametrize("negate", [False, True])
 def test_scan_nested_null_filter(engine, tmp_path, values, negate):
     path = tmp_path / "nested.parquet"
-    pl.DataFrame({"id": range(len(values)), "nested": values}).write_parquet(
-        path, row_group_size=2
-    )
+    df = pl.DataFrame({"id": range(len(values)), "nested": values})
+    df.write_parquet(path, row_group_size=2)
     col = pl.col("nested")
     predicate = col.is_not_null() if negate else col.is_null()
     query = pl.scan_parquet(path).filter(predicate).select("id")
-    assert_gpu_result_equal(query, engine=engine)
+    if not POLARS_VERSION_LT_22 and isinstance(df.schema["nested"], pl.Struct):
+        with pytest.raises(
+            pl.exceptions.ComputeError,
+            match="scan of struct columns below a projection",
+        ):
+            query.collect(engine=engine)
+        assert_frame_equal(
+            query.collect(engine=pl.GPUEngine(raise_on_fail=False)),
+            query.collect(engine="in-memory"),
+        )
+    else:
+        assert_gpu_result_equal(query, engine=engine)
 
 
 def test_jit_filter(pq_file):

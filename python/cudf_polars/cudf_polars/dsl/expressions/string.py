@@ -12,7 +12,10 @@ from datetime import datetime
 from enum import IntEnum, auto
 from typing import TYPE_CHECKING, Any, ClassVar, cast
 
-from polars import Struct as pl_Struct  # noqa: TC002 (used in runtime cast())
+from polars import (
+    String as pl_String,
+    Struct as pl_Struct,  # noqa: TC002 (used in runtime cast())
+)
 from polars.exceptions import InvalidOperationError
 
 import pylibcudf as plc
@@ -72,6 +75,8 @@ class StringFunction(Expr):
         Find = auto()
         FindMany = auto()
         Format = auto()
+        FormatWithSpecs = auto()
+        FromCodePoint = auto()
         Head = auto()
         HexDecode = auto()
         HexEncode = auto()
@@ -213,6 +218,15 @@ class StringFunction(Expr):
                         self._invalid_regex = True
                     else:
                         self._regex_program = self._create_regex_program(pattern)
+        elif self.name is StringFunction.Name.ContainsAny:
+            patterns = self.children[1]
+            if patterns.dtype.id() != plc.TypeId.STRING and not (
+                isinstance(patterns, LiteralColumn)
+                and patterns.value.dtype == pl_String
+            ):
+                raise NotImplementedError(
+                    "contains_any requires string patterns or a literal list of strings"
+                )
         elif self.name is StringFunction.Name.EscapeRegex:
             self._regex_program = self._create_regex_program(self._ESCAPE_REGEX_PATTERN)
         elif self.name is StringFunction.Name.Extract:

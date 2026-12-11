@@ -16,6 +16,7 @@ import pytest
 from werkzeug import Response
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.ir import IRExecutionContext, Scan
@@ -26,6 +27,7 @@ from cudf_polars.testing.asserts import (
 )
 from cudf_polars.testing.io import make_partitioned_source
 from cudf_polars.utils.config import ConfigOptions, ParquetOptions
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Callable
@@ -525,6 +527,49 @@ def test_scan_parquet_nested_null_raises(engine: pl.GPUEngine, tmp_path):
     q = pl.scan_parquet(tmp_path / "file.pq")
 
     assert_ir_translation_raises(q, engine, NotImplementedError)
+
+
+@pytest.mark.parametrize("file_format", ["parquet", "ndjson"])
+@pytest.mark.parametrize("nested_in_list", [False, True])
+def test_scan_struct_field_projection(
+    in_memory_engine: pl.GPUEngine,
+    tmp_path: Path,
+    file_format: str,
+    *,
+    nested_in_list: bool,
+) -> None:
+    struct = [{"a": 1, "b": "a"}, None, {"a": None, "b": "b"}]
+    values = [[struct[0]], None, [struct[2]]] if nested_in_list else struct
+    df = pl.DataFrame({"s": values, "id": [1, 2, 3]})
+    path = tmp_path / f"data.{file_format}"
+    if file_format == "parquet":
+        df.write_parquet(path)
+        scan = pl.scan_parquet(path)
+    else:
+        df.write_ndjson(path)
+        scan = pl.scan_ndjson(path, schema=df.schema)
+
+    column = pl.col("s")
+    projection = column.is_null() if nested_in_list else column.struct.field("a")
+    query = scan.select(projection)
+    if POLARS_VERSION_LT_22:
+        assert_gpu_result_equal(query, engine=in_memory_engine)
+    else:
+        for projected in (query, scan.with_columns(s=projection)):
+            with pytest.raises(
+                pl.exceptions.ComputeError,
+                match="scan of struct columns below a projection",
+            ):
+                projected.collect(engine=in_memory_engine)
+            assert_frame_equal(
+                projected.collect(engine=pl.GPUEngine(raise_on_fail=False)),
+                projected.collect(engine="in-memory"),
+            )
+    assert_gpu_result_equal(scan.select("s"), engine=in_memory_engine)
+    assert_gpu_result_equal(scan.select("id"), engine=in_memory_engine)
+    assert_gpu_result_equal(
+        scan.with_columns(next_id=pl.col("id") + 1), engine=in_memory_engine
+    )
 
 
 def test_scan_parquet_only_row_index_raises(engine: pl.GPUEngine, df, tmp_path):

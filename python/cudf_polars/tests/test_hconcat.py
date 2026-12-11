@@ -43,6 +43,21 @@ def test_hconcat_strict_different_heights():
         q.collect(engine=pl.GPUEngine(executor="in-memory", raise_on_fail=True))
 
 
+@pytest.mark.parametrize("how", ["horizontal", "horizontal_extend"])
+def test_hconcat_zero_width(engine: pl.GPUEngine, how):
+    q = pl.concat([pl.LazyFrame(), pl.LazyFrame(height=2)], how=how).select(pl.len())
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_hconcat_strict_empty_frame_is_neutral():
+    expected = pl.DataFrame({"a": [1, 2]})
+    schema = {"a": DataType(pl.Int64())}
+    children = Empty({}), DataFrameScan(schema, expected._df, None)
+    node = HConcat(schema, False, True, False, *children)  # noqa: FBT003
+    result = node.evaluate(cache={}, context=IRExecutionContext())
+    assert_frame_equal(result.to_polars(), expected)
+
+
 def test_hconcat_should_broadcast():
     # HConcat with should_broadcast=True is used by the streaming engine to
     # recombine decomposed expressions. Test it by constructing IR directly.

@@ -39,6 +39,7 @@ from cudf_polars.dsl.utils.rolling import rewrite_rolling
 from cudf_polars.typing import Schema
 from cudf_polars.utils import config, sorting
 from cudf_polars.utils.uri import strip_file_uri
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 
 if TYPE_CHECKING:
     from collections.abc import Generator, Sequence
@@ -230,6 +231,7 @@ class Translator:
 
     def __init__(self, visitor: NodeTraverser, engine: GPUEngine):
         self.visitor = visitor
+        self._root_node = visitor.get_node()
         self.config_options = config.ConfigOptions.from_polars_engine(engine)
         self.errors: list[Exception] = []
         self._cache_nodes: dict[int, ir.Cache] = {}
@@ -272,7 +274,7 @@ class Translator:
         # IR is versioned with major.minor, minor is bumped for backwards
         # compatible changes (e.g. adding new nodes), major is bumped for
         # incompatible changes (e.g. renaming nodes).
-        if (version := self.visitor.version()) >= (16, 1):
+        if (version := self.visitor.version()) >= (16, 3):
             e = NotImplementedError(
                 f"No support for polars IR {version=}"
             )  # pragma: no cover; no such version for now.
@@ -378,6 +380,12 @@ class Translator:
         to determine if the query is supported.
         """
         node = self.visitor.view_expression(n)
+        if isinstance(node, plrs._expr_nodes.Function) and node.function_data[0] in (
+            "row_encode_ordered",
+            "row_encode_unordered",
+        ):
+            # The Polars visitor panics converting the BinaryOffset dtype to Python.
+            raise NotImplementedError("row_encode")
         polars_dtype = self.visitor.get_dtype(n)
         if isinstance(polars_dtype, pl.UInt128) and _is_len_sum_uint128_node(
             self.visitor, node
@@ -618,6 +626,27 @@ def _(node: plrs._ir_nodes.PythonScan, translator: Translator, schema: Schema) -
     return ir.PythonScan(schema, options, predicate)
 
 
+def _scan_may_need_struct_field_projection(
+    translator: Translator, schema: Schema
+) -> bool:
+    struct_names = {
+        name
+        for name, dtype in schema.items()
+        if _contains_dtype(dtype.polars_type, (pl.Struct,))
+    }
+    scan_index = translator.visitor.get_node()
+    if not struct_names or scan_index == translator._root_node:
+        return False
+    with set_node(translator.visitor, translator._root_node):
+        root = translator.visitor.view_current_node()
+    # A root HStack directly above the scan keeps every struct it does not replace.
+    return not (
+        isinstance(root, plrs._ir_nodes.HStack)
+        and root.input == scan_index
+        and struct_names.isdisjoint(e.output_name for e in root.exprs)
+    )
+
+
 @_translate_ir.register
 def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.IR:
     typ, *options = node.scan_type
@@ -633,6 +662,16 @@ def _(node: plrs._ir_nodes.Scan, translator: Translator, schema: Schema) -> ir.I
     # replacing the Scan with an Empty IR node.
     if not paths:  # pragma: no cover
         return ir.Empty(schema)
+    if (
+        not POLARS_VERSION_LT_22
+        and typ in ("parquet", "ndjson")
+        and _scan_may_need_struct_field_projection(translator, schema)
+    ):
+        # The visitor exposes only top-level columns.
+        # https://github.com/pola-rs/polars/pull/30598
+        raise NotImplementedError(
+            f"{typ.upper()} scan of struct columns below a projection or other plan node"
+        )
     if typ == "ndjson":
         (reader_options,) = map(json.loads, options)
         cloud_options = None
@@ -1707,11 +1746,12 @@ def _translate_function(
                     "in groupby context"
                 )
             intermediate_dtype = DataType(pl.Float64())
+            operands = tuple(children)
             left, right = (
                 expr.Cast(intermediate_dtype, True, child)  # noqa: FBT003
                 if child.dtype.polars_type == pl.Float32()
                 else child
-                for child in children
+                for child in operands
             )
             pair_dtype = DataType(
                 pl.Struct(
@@ -1728,20 +1768,46 @@ def _translate_function(
                 translator._expr_context,
                 expr.UnaryFunction(pair_dtype, "as_struct", (), left, right),
             )
-            # Polars returns NaN for undefined correlations, such as groups
-            # with fewer than two valid pairs, while libcudf returns null.
-            # Covariance is null in Polars too, so it is left as is.
-            result: expr.Expr = (
-                aggregation
-                if agg_name == "cov"
-                else expr.UnaryFunction(
+            result: expr.Expr = aggregation
+            if agg_name == "corr":
+                undefined: expr.Expr = expr.Literal(intermediate_dtype, float("nan"))
+                if not POLARS_VERSION_LT_22:
+                    # libcudf returns null for fewer than two valid pairs. Polars
+                    # 2.2 returns NaN for one valid pair and null for no pairs.
+                    bool_dtype = DataType(pl.Boolean())
+                    valid_pair = expr.BinOp(
+                        bool_dtype,
+                        plc.binaryop.BinaryOperator.LOGICAL_AND,
+                        *(
+                            expr.BooleanFunction(
+                                bool_dtype,
+                                expr.BooleanFunction.Name.IsNotNull,
+                                (),
+                                child,
+                            )
+                            for child in operands
+                        ),
+                    )
+                    has_pair = expr.Agg(
+                        bool_dtype,
+                        "max",
+                        False,  # noqa: FBT003
+                        translator._expr_context,
+                        valid_pair,
+                    )
+                    undefined = expr.Ternary(
+                        intermediate_dtype,
+                        has_pair,
+                        undefined,
+                        expr.Literal(intermediate_dtype, None),
+                    )
+                result = expr.UnaryFunction(
                     intermediate_dtype,
                     "fill_null",
                     (),
                     aggregation,
-                    expr.Literal(intermediate_dtype, float("nan")),
+                    undefined,
                 )
-            )
             return (
                 result
                 if dtype == intermediate_dtype
@@ -1859,6 +1925,10 @@ def _(
             is_top=True,
             context=ExecutionContext.WINDOW,
         )
+        if not POLARS_VERSION_LT_22 and not aggs:
+            # A scalar post-expression produces one value, while Polars
+            # broadcasts it to every input row in the window.
+            raise NotImplementedError("Scalar-only window expressions")
 
         mapping = node.options.kind
         has_order_by = node.order_by is not None
@@ -2039,6 +2109,10 @@ def _(
     length = translator.translate_expr(n=node.length, schema=schema)
     assert isinstance(offset, expr.Literal)
     assert isinstance(length, expr.Literal)
+    if isinstance(length.value, int) and length.value < 0:
+        raise pl.exceptions.ComputeError(
+            "unable to extract length from a negative value"
+        )
     return expr.Slice(
         dtype,
         offset.value,

@@ -1,11 +1,12 @@
 /*
- *  SPDX-FileCopyrightText: Copyright (c) 2019-2023, NVIDIA CORPORATION.
+ *  SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  *  SPDX-License-Identifier: Apache-2.0
  */
 package ai.rapids.cudf;
 
 import org.junit.jupiter.api.Test;
 
+import static ai.rapids.cudf.AssertUtils.assertThrowsWithMessageMatching;
 import static org.junit.jupiter.api.Assertions.*;
 
 /**
@@ -39,7 +40,9 @@ public class LargeTableTest extends CudfTestBase {
     // in the child column. This should cause an overflow exception.
     boolean [] arrBools = new boolean[arraySize];
     for (char i = 0; i < arraySize; ++i) { arrBools[i] = false; }
-    Exception exception = assertThrows(CudfColumnSizeOverflowException.class, ()->{
+    assertThrowsWithMessageMatching(CudfColumnSizeOverflowException.class,
+        "CUDF failure at: \\S+:\\d+: Size of output exceeds the column size limit",
+        () -> {
         try (Scalar strScalar = Scalar.fromString(str);
              ColumnVector arrRow = ColumnVector.fromBooleans(arrBools);
              Scalar arrScalar = Scalar.listFromColumnView(arrRow);
@@ -50,6 +53,5 @@ public class LargeTableTest extends CudfTestBase {
           assertEquals(outputTable.getColumns()[0].getRowCount(), numRows * arraySize);
           fail("Exploding this large table should have caused a CudfColumnSizeOverflowException.");
         }});
-    assertTrue(exception.getMessage().contains("Size of output exceeds the column size limit"));
   }
 }

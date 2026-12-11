@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Query 78."""
@@ -10,6 +10,7 @@ from typing import TYPE_CHECKING
 import polars as pl
 
 from cudf_polars.streaming.benchmarks.pdsds_parameters import load_parameters
+from cudf_polars.streaming.benchmarks.pdsds_queries import sql_sum
 from cudf_polars.streaming.benchmarks.utils import QueryResult, get_data
 
 if TYPE_CHECKING:
@@ -128,6 +129,7 @@ def polars_impl(run_config: RunConfig) -> QueryResult:
         run_config.dataset_path, "store_returns", run_config.suffix
     )
     date_dim = get_data(run_config.dataset_path, "date_dim", run_config.suffix)
+    year_dtype = date_dim.collect_schema()["d_year"]
 
     # Filter date_dim to just the target year to reduce data volume.
     # The final query filters ss_sold_year == year and joins on sold_year,
@@ -145,18 +147,9 @@ def polars_impl(run_config: RunConfig) -> QueryResult:
         .group_by(["ws_item_sk", "ws_bill_customer_sk"])
         .agg(
             [
-                pl.when(pl.col("ws_quantity").count() > 0)
-                .then(pl.col("ws_quantity").sum())
-                .otherwise(None)
-                .alias("ws_qty"),
-                pl.when(pl.col("ws_wholesale_cost").count() > 0)
-                .then(pl.col("ws_wholesale_cost").sum())
-                .otherwise(None)
-                .alias("ws_wc"),
-                pl.when(pl.col("ws_sales_price").count() > 0)
-                .then(pl.col("ws_sales_price").sum())
-                .otherwise(None)
-                .alias("ws_sp"),
+                sql_sum("ws_quantity").alias("ws_qty"),
+                sql_sum("ws_wholesale_cost").alias("ws_wc"),
+                sql_sum("ws_sales_price").alias("ws_sp"),
             ]
         )
         .rename({"ws_bill_customer_sk": "ws_customer_sk"})
@@ -172,18 +165,9 @@ def polars_impl(run_config: RunConfig) -> QueryResult:
         .group_by(["cs_item_sk", "cs_bill_customer_sk"])
         .agg(
             [
-                pl.when(pl.col("cs_quantity").count() > 0)
-                .then(pl.col("cs_quantity").sum())
-                .otherwise(None)
-                .alias("cs_qty"),
-                pl.when(pl.col("cs_wholesale_cost").count() > 0)
-                .then(pl.col("cs_wholesale_cost").sum())
-                .otherwise(None)
-                .alias("cs_wc"),
-                pl.when(pl.col("cs_sales_price").count() > 0)
-                .then(pl.col("cs_sales_price").sum())
-                .otherwise(None)
-                .alias("cs_sp"),
+                sql_sum("cs_quantity").alias("cs_qty"),
+                sql_sum("cs_wholesale_cost").alias("cs_wc"),
+                sql_sum("cs_sales_price").alias("cs_sp"),
             ]
         )
         .rename({"cs_bill_customer_sk": "cs_customer_sk"})
@@ -199,18 +183,9 @@ def polars_impl(run_config: RunConfig) -> QueryResult:
         .group_by(["ss_item_sk", "ss_customer_sk"])
         .agg(
             [
-                pl.when(pl.col("ss_quantity").count() > 0)
-                .then(pl.col("ss_quantity").sum())
-                .otherwise(None)
-                .alias("ss_qty"),
-                pl.when(pl.col("ss_wholesale_cost").count() > 0)
-                .then(pl.col("ss_wholesale_cost").sum())
-                .otherwise(None)
-                .alias("ss_wc"),
-                pl.when(pl.col("ss_sales_price").count() > 0)
-                .then(pl.col("ss_sales_price").sum())
-                .otherwise(None)
-                .alias("ss_sp"),
+                sql_sum("ss_quantity").alias("ss_qty"),
+                sql_sum("ss_wholesale_cost").alias("ss_wc"),
+                sql_sum("ss_sales_price").alias("ss_sp"),
             ]
         )
     )
@@ -232,7 +207,7 @@ def polars_impl(run_config: RunConfig) -> QueryResult:
         )
         .select(
             [
-                pl.lit(year, dtype=pl.Int64).alias("ss_sold_year"),
+                pl.lit(year, dtype=year_dtype).alias("ss_sold_year"),
                 pl.col("ss_item_sk"),
                 pl.col("ss_customer_sk"),
                 (

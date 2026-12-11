@@ -11,24 +11,24 @@
 #include <cudf/detail/search.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuco/static_set.cuh>
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <algorithm>
 
 namespace cudf::detail {
 
-rmm::device_uvector<bool> contains(table_view const& haystack,
+cuda::device_buffer<bool> contains(table_view const& haystack,
                                    table_view const& needles,
                                    null_equality compare_nulls,
                                    nan_equality compare_nans,
                                    cuda::stream_ref stream,
-                                   rmm::device_async_resource_ref mr)
+                                   cudf::memory_resources mr)
 {
   CUDF_EXPECTS(cudf::have_same_types(haystack, needles), "Column types mismatch");
 
@@ -36,14 +36,14 @@ rmm::device_uvector<bool> contains(table_view const& haystack,
   auto const needles_has_nulls  = has_nested_nulls(needles);
   auto const has_any_nulls      = haystack_has_nulls || needles_has_nulls;
 
-  auto const temp_mr = cudf::get_current_device_resource_ref();
   auto const preprocessed_needles =
-    cudf::detail::row::equality::preprocessed_table::create(needles, stream, temp_mr);
+    cudf::detail::row::equality::preprocessed_table::create(needles, stream, mr.as_temporary());
   auto const preprocessed_haystack =
-    cudf::detail::row::equality::preprocessed_table::create(haystack, stream, temp_mr);
+    cudf::detail::row::equality::preprocessed_table::create(haystack, stream, mr.as_temporary());
 
   // The output vector.
-  auto contained = rmm::device_uvector<bool>(needles.num_rows(), stream, mr);
+  auto contained =
+    cuda::device_buffer<bool>(stream, mr.get_output_mr(), needles.num_rows(), cuda::no_init);
 
   // Only use primitive row operators for non-floating-point types since they don't handle NaN
   // equality
@@ -70,7 +70,8 @@ rmm::device_uvector<bool> contains(table_view const& haystack,
                      d_equal,
                      cuco::linear_probing<1, decltype(d_hasher)>{d_hasher},
                      contained,
-                     stream);
+                     stream,
+                     mr);
   } else {
     auto const haystack_hasher   = cudf::detail::row::hash::row_hasher(preprocessed_haystack);
     auto const d_haystack_hasher = haystack_hasher.device_hasher(nullate::DYNAMIC{has_any_nulls});
@@ -94,7 +95,8 @@ rmm::device_uvector<bool> contains(table_view const& haystack,
                                     two_table_equal,
                                     d_hasher,
                                     contained,
-                                    stream);
+                                    stream,
+                                    mr);
     } else {
       dispatch_nan_comparator<false>(haystack,
                                      needles,
@@ -107,7 +109,8 @@ rmm::device_uvector<bool> contains(table_view const& haystack,
                                      two_table_equal,
                                      d_hasher,
                                      contained,
-                                     stream);
+                                     stream,
+                                     mr);
     }
   }
   return contained;

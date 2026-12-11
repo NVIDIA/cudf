@@ -1060,6 +1060,33 @@ def test_series_astype_datetime_to_string(inp):
     assert expect == got
 
 
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("storage", ["python", "pyarrow"])
+def test_arrow_duration_astype_nullable_string(unit, storage):
+    ticks_per_day = int(np.timedelta64(1, "D") / np.timedelta64(1, unit))
+    bounds = np.iinfo(np.int64)
+    ticks = [
+        bounds.min,
+        bounds.min + 1,
+        -ticks_per_day,
+        -1,
+        0,
+        1,
+        1000,
+        ticks_per_day,
+        bounds.max,
+        None,
+    ]
+    durations = pa.array(ticks, type=pa.duration(unit))
+    series = pd.Series(durations, dtype=pd.ArrowDtype(durations.type))
+    dtype = pd.StringDtype(storage=storage)
+
+    result = cudf.from_pandas(series).astype(dtype)
+
+    assert result.dtype == dtype
+    assert_eq(series.astype(dtype), result)
+
+
 @pytest.mark.parametrize(
     "as_dtype",
     [
@@ -1661,6 +1688,44 @@ def test_string_astype_int_invalid_underscores_raises(data, dtype):
     # https://github.com/NVIDIA/cudf/issues/12047
     # Underscores not surrounded by digits are invalid (PEP 515);
     # both pandas and cudf must reject them.
+    assert_exceptions_equal(
+        lfunc=pd.Series(data).astype,
+        rfunc=cudf.Series(data).astype,
+        lfunc_args_and_kwargs=((), {"dtype": dtype}),
+        rfunc_args_and_kwargs=((), {"dtype": dtype}),
+    )
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        ["1_2.3_4"],
+        ["1_2e3_4"],
+        ["1_2_3"],
+        ["123.4", "5.6"],
+    ],
+)
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_string_astype_float_pep515_underscores(data, dtype):
+    got = cudf.Series(data).astype(dtype)
+    expect = pd.Series(data).astype(dtype)
+    assert_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "data",
+    [
+        ["_1.2"],
+        ["1.2_"],
+        ["1__2.3"],
+        ["1_.2"],
+        ["1._2"],
+        ["1.2_e3"],
+        ["1e_2"],
+    ],
+)
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+def test_string_astype_float_invalid_underscores_raises(data, dtype):
     assert_exceptions_equal(
         lfunc=pd.Series(data).astype,
         rfunc=cudf.Series(data).astype,

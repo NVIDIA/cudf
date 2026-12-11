@@ -13,6 +13,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/row_operator/hashing.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/dictionary/detail/encode.hpp>
 #include <cudf/dictionary/dictionary_factories.hpp>
@@ -24,10 +25,10 @@
 #include <cudf/utilities/memory_resource.hpp>
 
 #include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/iterator>
 #include <cuda/stream>
@@ -67,11 +68,10 @@ std::unique_ptr<column> encode(column_view const& input,
                "encoding nested types not supported",
                std::invalid_argument);
 
-  auto const output_mr = mr.get_output_mr();
-  auto const temp_mr   = mr.get_temporary_mr();
+  auto const temp_mr = mr.get_temporary_mr();
 
   auto indices_column = cudf::make_numeric_column(
-    indices_type, input.size(), cudf::mask_state::UNALLOCATED, stream, output_mr);
+    indices_type, input.size(), cudf::mask_state::UNALLOCATED, stream, mr);
   if (input.is_empty()) {
     return make_dictionary_column(make_empty_column(input.type()),
                                   std::move(indices_column),
@@ -84,10 +84,12 @@ std::unique_ptr<column> encode(column_view const& input,
     cudf::detail::row::hash::device_row_hasher<cudf::hashing::detail::default_hash,
                                                cudf::nullate::DYNAMIC>>;
 
-  auto const has_nulls  = nullate::DYNAMIC{input.has_nulls()};
-  auto const tv         = cudf::table_view({input});
-  auto const row_hash   = cudf::detail::row::hash::row_hasher(tv, stream, temp_mr);
-  auto const row_equal  = cudf::detail::row::equality::self_comparator(tv, stream, temp_mr);
+  auto const has_nulls = nullate::DYNAMIC{input.has_nulls()};
+  auto const tv        = cudf::table_view({input});
+  auto const preprocessed =
+    cudf::detail::row::equality::preprocessed_table::create(tv, stream, mr.as_temporary());
+  auto const row_hash   = cudf::detail::row::hash::row_hasher(preprocessed);
+  auto const row_equal  = cudf::detail::row::equality::self_comparator(preprocessed);
   auto const comparator = cudf::detail::row::equality::nan_equal_physical_equality_comparator{};
   auto const d_equal    = row_equal.equal_to<false>(has_nulls, null_equality::EQUAL, comparator);
   auto const empty_key  = cuco::empty_key{cudf::detail::CUDF_SIZE_TYPE_SENTINEL};
@@ -100,20 +102,23 @@ std::unique_ptr<column> encode(column_view const& input,
 
   // build a static_set of the input values
   // and keep track of the indices of the unique values
-  auto d_indices = rmm::device_uvector<size_type>(input.size(), stream, temp_mr);
-  auto d_input   = column_device_view::create(input, stream, temp_mr);
-  thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+  auto d_indices = cuda::device_buffer<size_type>(stream, temp_mr, input.size(), cuda::no_init);
+  auto d_input   = column_device_view::create(input, stream, mr.as_temporary());
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},
                     cuda::counting_iterator<size_type>{input.size()},
                     d_indices.begin(),
                     encode_fn{set_ref, *d_input});
 
-  auto keys_indices = rmm::device_uvector<size_type>(input.size(), stream, temp_mr);
-  auto keys_end     = set.retrieve_all(keys_indices.begin(), stream.get());
-  keys_indices.resize(cuda::std::distance(keys_indices.begin(), keys_end), stream);
+  auto keys_indices_storage =
+    cuda::device_buffer<size_type>(stream, temp_mr, input.size(), cuda::no_init);
+  auto keys_end     = set.retrieve_all(keys_indices_storage.begin(), stream);
+  auto keys_indices = cudf::device_span<size_type>(
+    keys_indices_storage.data(), cuda::std::distance(keys_indices_storage.begin(), keys_end));
 
   // sort the keys_indices so we can use lower-bound on them
-  thrust::sort(rmm::exec_policy_nosync(stream, temp_mr), keys_indices.begin(), keys_indices.end());
+  thrust::sort(
+    cudf::detail::exec_policy_nosync(stream, mr), keys_indices.begin(), keys_indices.end());
 
   // use keys_indices to retrieve the keys
   auto const oob_policy   = cudf::out_of_bounds_policy::DONT_CHECK;
@@ -126,7 +131,7 @@ std::unique_ptr<column> encode(column_view const& input,
   // call lower-bound with keys_indices and d_indices to get the output indices_column
   auto d_result =
     cudf::detail::indexalator_factory::make_output_iterator(indices_column->mutable_view());
-  thrust::lower_bound(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::lower_bound(cudf::detail::exec_policy_nosync(stream, mr),
                       keys_indices.begin(),
                       keys_indices.end(),
                       d_indices.begin(),
@@ -136,7 +141,7 @@ std::unique_ptr<column> encode(column_view const& input,
   // create column with keys_column and indices_column
   return make_dictionary_column(std::move(keys_column),
                                 std::move(indices_column),
-                                cudf::detail::copy_bitmask(input, stream, output_mr),
+                                cudf::detail::copy_bitmask(input, stream, mr),
                                 input.null_count());
 }
 

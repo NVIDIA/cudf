@@ -9,26 +9,22 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/scalar/scalar_factories.hpp>
 #include <cudf/strings/detail/utilities.hpp>
 #include <cudf/strings/find.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/strings/strings_column_view.hpp>
-#include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
-#include <cuda/atomic>
 #include <cuda/iterator>
 #include <cuda/std/limits>
+#include <cuda/std/tuple>
 #include <cuda/std/utility>
 #include <cuda/stream>
-#include <thrust/fill.h>
 #include <thrust/transform.h>
 
 namespace cudf {
@@ -42,14 +38,53 @@ namespace {
  * If the average byte length of a string in a column exceeds this value then
  * a warp-parallel function is used.
  *
- * Note that this value is shared by find, rfind, and contains functions.
+ * Note that this value is shared by the find and rfind functions.
  */
 constexpr size_type AVG_CHAR_BYTES_THRESHOLD = 64;
 
 /**
- * @brief Find function handles a string per thread
+ * @brief Returns the byte offset of `d_target` within the byte range [start,stop) of `d_str`
+ *
+ * The whole target must lie within the range. A `stop` of -1 means the end of `d_str`.
+ *
+ * @tparam forward True returns the first match, false returns the last match
+ * @return Byte offset of the match or -1 if not found
  */
-template <typename TargetIterator, bool forward = true>
+template <bool forward>
+__device__ size_type find_in_bytes(string_view const d_str,
+                                   string_view const d_target,
+                                   size_type const start,
+                                   size_type const stop)
+{
+  auto const end          = (stop < 0 || stop > d_str.size_bytes()) ? d_str.size_bytes() : stop;
+  auto const target_bytes = d_target.size_bytes();
+  auto const last         = end - target_bytes;  // last starting byte for a match
+  if (start > last) { return -1; }
+
+  auto const first_char = d_target.data()[0];
+  auto const matches    = [&](size_type pos) {
+    return d_str.data()[pos] == first_char &&
+           d_target.compare(d_str.data() + pos, target_bytes) == 0;
+  };
+  if constexpr (forward) {
+    for (auto pos = start; pos <= last; ++pos) {
+      if (matches(pos)) { return pos; }
+    }
+  } else {
+    for (auto pos = last; pos >= start; --pos) {
+      if (matches(pos)) { return pos; }
+    }
+  }
+  return -1;
+}
+
+/**
+ * @brief Find function handles a string per thread
+ *
+ * @tparam as_bytes True if `start`, `stop` and the result are byte offsets instead of
+ *                  character positions
+ */
+template <typename TargetIterator, bool forward = true, bool as_bytes = false>
 struct finder_fn {
   column_device_view const d_strings;
   TargetIterator const d_targets;
@@ -64,6 +99,7 @@ struct finder_fn {
     if (stop >= 0 && start > stop) { return -1; }
     auto const d_target = d_targets[idx];
 
+    if constexpr (as_bytes) { return find_in_bytes<forward>(d_str, d_target, start, stop); }
     auto const count = (stop < 0) ? stop : (stop - start);
     return forward ? d_str.find(d_target, start, count) : d_str.rfind(d_target, start, count);
   }
@@ -72,13 +108,13 @@ struct finder_fn {
 /**
  * @brief Special logic handles an empty target for find/rfind
  *
- * where length = number of characters in the input string
+ * where length = number of characters (or bytes if as_bytes=true) in the input string
  * if forward = true:
  *   return start iff (start <= length), otherwise return -1
  * if forward = false:
  *   return stop iff (0 <= stop <= length), otherwise return length
  */
-template <bool forward = true>
+template <bool forward = true, bool as_bytes = false>
 struct empty_target_fn {
   column_device_view const d_strings;
   size_type const start;
@@ -92,7 +128,7 @@ struct empty_target_fn {
     // common case shortcut
     if (forward && start == 0) { return 0; }
 
-    auto const length = d_str.length();
+    auto const length = as_bytes ? d_str.size_bytes() : d_str.length();
     if (start > length) { return -1; }
     if constexpr (forward) { return start; }
 
@@ -102,8 +138,11 @@ struct empty_target_fn {
 
 /**
  * @brief String per warp function for find/rfind
+ *
+ * @tparam as_bytes True if `start`, `stop` and the result are byte offsets instead of
+ *                  character positions
  */
-template <typename TargetIterator, bool forward = true>
+template <typename TargetIterator, bool forward = true, bool as_bytes = false>
 CUDF_KERNEL void finder_warp_parallel_fn(column_device_view const d_strings,
                                          TargetIterator const d_targets,
                                          size_type const start,
@@ -121,21 +160,38 @@ CUDF_KERNEL void finder_warp_parallel_fn(column_device_view const d_strings,
   auto const d_str    = d_strings.element<string_view>(str_idx);
   auto const d_target = d_targets[str_idx];
 
-  auto const [begin, left_over] = bytes_to_character_position(d_str, start);
-  auto const start_char_pos     = start - left_over;  // keep track of character position
-
-  auto const end = [d_str, start, stop, begin = begin] {
-    if (stop < 0) { return d_str.size_bytes(); }
-    if (stop <= start) { return begin; }
-    // we count from `begin` instead of recounting from the beginning of the string
-    return begin + cuda::std::get<0>(bytes_to_character_position(
-                     string_view(d_str.data() + begin, d_str.size_bytes() - begin), stop - start));
+  // byte range [begin,end) to search; for character positions, `begin` is past the end of the
+  // string when `start` is more characters than the string has
+  auto const [begin, end, past_end] = [d_str, start, stop] {
+    if constexpr (as_bytes) {
+      // a `start` past the end is below `last` below, so no target is found
+      auto const size_bytes = d_str.size_bytes();
+      return cuda::std::tuple{start, (stop < 0 || stop > size_bytes) ? size_bytes : stop, false};
+    } else {
+      auto const [begin, left_over] = bytes_to_character_position(d_str, start);
+      if (stop < 0) { return cuda::std::tuple{begin, d_str.size_bytes(), left_over > 0}; }
+      if (stop <= start) { return cuda::std::tuple{begin, begin, left_over > 0}; }
+      // we count from `begin` instead of recounting from the beginning of the string
+      auto const end =
+        begin + bytes_to_character_position(
+                  string_view(d_str.data() + begin, d_str.size_bytes() - begin), stop - start)
+                  .byte_offset;
+      return cuda::std::tuple{begin, end, left_over > 0};
+    }
   }();
+
+  // start is past the end of the string, so even an empty target is not found
+  if (past_end) {
+    if (lane_idx == 0) { d_results[str_idx] = -1; }
+    return;
+  }
 
   // each thread compares the target with the thread's individual starting byte
   size_type position = forward ? cuda::std::numeric_limits<size_type>::max() : -1;
-  for (auto itr = begin + lane_idx; itr + d_target.size_bytes() <= end;
-       itr += cudf::detail::warp_size) {
+  // last starting byte for a match, in signed arithmetic so that it is below `begin` when the
+  // target does not fit; `itr + d_target.size_bytes()` could overflow for a large `start`
+  auto const last = end - d_target.size_bytes();
+  for (auto itr = begin + lane_idx; begin <= last && itr <= last; itr += cudf::detail::warp_size) {
     if (d_target.compare(d_str.data() + itr, d_target.size_bytes()) == 0) {
       position = itr;
       if (forward) break;
@@ -149,53 +205,61 @@ CUDF_KERNEL void finder_warp_parallel_fn(column_device_view const d_strings,
   if (lane_idx == 0) {
     // the final result needs to be fixed up convert max() to -1
     // and a byte position to a character position
-    d_results[str_idx] =
-      ((result < cuda::std::numeric_limits<size_type>::max()) && (result >= begin))
-        ? start_char_pos + characters_in_string(d_str.data() + begin, result - begin)
-        : -1;
+    auto const found = (result < cuda::std::numeric_limits<size_type>::max()) && (result >= begin);
+    if constexpr (as_bytes) {
+      d_results[str_idx] = found ? result : -1;
+    } else {
+      d_results[str_idx] =
+        found ? start + characters_in_string(d_str.data() + begin, result - begin) : -1;
+    }
   }
 }
 
-template <typename TargetIterator, bool forward = true>
+template <typename TargetIterator, bool forward = true, bool as_bytes = false>
 void find_utility(strings_column_view const& input,
                   TargetIterator const& target_itr,
                   column& output,
                   size_type start,
                   size_type stop,
-                  cuda::stream_ref stream)
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr)
 {
-  auto d_strings = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
   auto d_results = output.mutable_view().data<size_type>();
   if ((input.chars_size(stream) / (input.size() - input.null_count())) > AVG_CHAR_BYTES_THRESHOLD) {
     // warp-per-string runs faster for longer strings (but not shorter ones)
     constexpr auto block_size             = 256;
     constexpr thread_index_type warp_size = cudf::detail::warp_size;
     cudf::detail::grid_1d grid{input.size() * warp_size, block_size};
-    finder_warp_parallel_fn<TargetIterator, forward>
+    finder_warp_parallel_fn<TargetIterator, forward, as_bytes>
       <<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
         *d_strings, target_itr, start, stop, d_results);
     CUDF_CUDA_TRY(cudaGetLastError());
   } else {
     // string-per-thread function
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                      cuda::counting_iterator<size_type>{0},
-                      cuda::counting_iterator<size_type>{input.size()},
-                      d_results,
-                      finder_fn<TargetIterator, forward>{*d_strings, target_itr, start, stop});
+    thrust::transform(
+      cudf::detail::exec_policy_nosync(stream, mr),
+      cuda::counting_iterator<size_type>{0},
+      cuda::counting_iterator<size_type>{input.size()},
+      d_results,
+      finder_fn<TargetIterator, forward, as_bytes>{*d_strings, target_itr, start, stop});
   }
 }
 
-template <bool forward = true>
+template <bool forward = true, bool as_bytes = false>
 std::unique_ptr<column> find_fn(strings_column_view const& input,
                                 string_scalar const& target,
                                 size_type start,
                                 size_type stop,
                                 cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                cudf::memory_resources mr)
 {
   CUDF_EXPECTS(target.is_valid(stream), "Parameter target must be valid.");
   CUDF_EXPECTS(start >= 0, "Parameter start must be positive integer or zero.");
-  CUDF_EXPECTS(stop <= 0 or start <= stop, "Parameter start must be less than stop.");
+  // find/rfind have always accepted stop == 0 with any start, so that is kept for them;
+  // the byte APIs reject start > stop as documented
+  CUDF_EXPECTS((as_bytes ? stop < 0 : stop <= 0) or start <= stop,
+               "Parameter start must be less than stop.");
 
   // create output column
   auto results = make_numeric_column(data_type{type_to_id<size_type>()},
@@ -211,20 +275,21 @@ std::unique_ptr<column> find_fn(strings_column_view const& input,
 
   // special logic for empty target results
   if (d_target.empty()) {
-    auto d_strings = column_device_view::create(input.parent(), stream);
+    auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
     auto d_results = results->mutable_view().data<size_type>();
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{input.size()},
                       d_results,
-                      empty_target_fn<forward>{*d_strings, start, stop});
+                      empty_target_fn<forward, as_bytes>{*d_strings, start, stop});
     return results;
   }
 
   // find-utility function fills in the results column
   auto target_itr      = cuda::make_constant_iterator(d_target);
   using TargetIterator = decltype(target_itr);
-  find_utility<TargetIterator, forward>(input, target_itr, *results, start, stop, stream);
+  find_utility<TargetIterator, forward, as_bytes>(
+    input, target_itr, *results, start, stop, stream, mr.as_temporary());
   results->set_null_count(input.null_count());
   return results;
 }
@@ -235,7 +300,7 @@ std::unique_ptr<column> find(strings_column_view const& input,
                              size_type start,
                              size_type stop,
                              cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             cudf::memory_resources mr)
 {
   return find_fn<true>(input, target, start, stop, stream, mr);
 }
@@ -245,9 +310,29 @@ std::unique_ptr<column> rfind(strings_column_view const& input,
                               size_type start,
                               size_type stop,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              cudf::memory_resources mr)
 {
   return find_fn<false>(input, target, start, stop, stream, mr);
+}
+
+std::unique_ptr<column> find_bytes(strings_column_view const& input,
+                                   string_scalar const& target,
+                                   size_type start,
+                                   size_type stop,
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr)
+{
+  return find_fn<true, true>(input, target, start, stop, stream, mr);
+}
+
+std::unique_ptr<column> rfind_bytes(strings_column_view const& input,
+                                    string_scalar const& target,
+                                    size_type start,
+                                    size_type stop,
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
+{
+  return find_fn<false, true>(input, target, start, stop, stream, mr);
 }
 
 template <bool forward = true>
@@ -255,7 +340,7 @@ std::unique_ptr<column> find(strings_column_view const& input,
                              strings_column_view const& target,
                              size_type start,
                              cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             cudf::memory_resources mr)
 {
   CUDF_EXPECTS(start >= 0, "Parameter start must be positive integer or zero.");
   CUDF_EXPECTS(input.size() == target.size(), "input and target columns must be the same size");
@@ -268,18 +353,24 @@ std::unique_ptr<column> find(strings_column_view const& input,
                                      stream,
                                      mr);
   // if input is empty or all-null then we are done
-  if (input.size() == input.null_count()) { return results; }
-
-  // call find utility with target iterator
-  auto d_targets  = column_device_view::create(target.parent(), stream);
-  auto target_itr = cudf::detail::make_null_replacement_iterator<string_view>(
-    *d_targets, string_view{}, target.has_nulls());
-  find_utility<decltype(target_itr), forward>(input, target_itr, *results, start, -1, stream);
+  if (input.size() == input.null_count()) {
+    results->set_null_mask(
+      cudf::detail::create_null_mask(input.size(), cudf::mask_state::ALL_NULL, stream, mr),
+      input.size());
+    return results;
+  }
 
   // AND the bitmasks from input and target
   auto [null_mask, null_count] =
     cudf::detail::bitmask_and(table_view({input.parent(), target.parent()}), stream, mr);
   results->set_null_mask(std::move(null_mask), null_count);
+
+  // call find utility with target iterator
+  auto d_targets  = column_device_view::create(target.parent(), stream, mr.as_temporary());
+  auto target_itr = cudf::detail::make_null_replacement_iterator<string_view>(
+    *d_targets, string_view{}, target.has_nulls());
+  find_utility<decltype(target_itr), forward>(
+    input, target_itr, *results, start, -1, stream, mr.as_temporary());
   return results;
 }
 
@@ -292,7 +383,7 @@ std::unique_ptr<column> find(strings_column_view const& strings,
                              size_type start,
                              size_type stop,
                              cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::find(strings, target, start, stop, stream, mr);
@@ -303,376 +394,42 @@ std::unique_ptr<column> rfind(strings_column_view const& strings,
                               size_type start,
                               size_type stop,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref mr)
+                              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::rfind(strings, target, start, stop, stream, mr);
+}
+
+std::unique_ptr<column> find_bytes(strings_column_view const& strings,
+                                   string_scalar const& target,
+                                   size_type start,
+                                   size_type stop,
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::find_bytes(strings, target, start, stop, stream, mr);
+}
+
+std::unique_ptr<column> rfind_bytes(strings_column_view const& strings,
+                                    string_scalar const& target,
+                                    size_type start,
+                                    size_type stop,
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  return detail::rfind_bytes(strings, target, start, stop, stream, mr);
 }
 
 std::unique_ptr<column> find(strings_column_view const& input,
                              strings_column_view const& target,
                              size_type start,
                              cuda::stream_ref stream,
-                             rmm::device_async_resource_ref mr)
+                             cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::find<true>(input, target, start, stream, mr);
-}
-
-namespace detail {
-namespace {
-
-/**
- * @brief Check if `d_target` appears in a row in `d_strings`.
- *
- * This executes as a warp per string/row and performs well for longer strings.
- * @see AVG_CHAR_BYTES_THRESHOLD
- *
- * @param d_strings Column of input strings
- * @param d_target String to search for in each row of `d_strings`
- * @param d_results Indicates which rows contain `d_target`
- */
-CUDF_KERNEL void contains_warp_parallel_fn(column_device_view const d_strings,
-                                           string_view const d_target,
-                                           bool* d_results)
-{
-  auto const idx = cudf::detail::grid_1d::global_thread_id();
-
-  auto const str_idx = idx / cudf::detail::warp_size;
-  if (str_idx >= d_strings.size()) { return; }
-
-  namespace cg        = cooperative_groups;
-  auto const warp     = cg::tiled_partition<cudf::detail::warp_size>(cg::this_thread_block());
-  auto const lane_idx = warp.thread_rank();
-
-  if (d_strings.is_null(str_idx)) { return; }
-  // get the string for this warp
-  auto const d_str = d_strings.element<string_view>(str_idx);
-  // each warp processes 4 starting bytes
-  auto constexpr bytes_per_warp = 4;
-  auto found                    = false;
-  for (auto i = lane_idx * bytes_per_warp;
-       !found && ((i + d_target.size_bytes()) <= d_str.size_bytes());
-       i += cudf::detail::warp_size * bytes_per_warp) {
-    // check the target matches this part of the d_str data
-    // this is definitely faster for very long strings > 128B
-    for (auto j = 0; !found && (j < bytes_per_warp); j++) {
-      if (((i + j + d_target.size_bytes()) <= d_str.size_bytes()) &&
-          d_target.compare(d_str.data() + i + j, d_target.size_bytes()) == 0) {
-        found = true;
-      }
-    }
-  }
-
-  auto const result = warp.any(found);
-  if (lane_idx == 0) { d_results[str_idx] = result; }
-}
-
-std::unique_ptr<column> contains_warp_parallel(strings_column_view const& input,
-                                               string_scalar const& target,
-                                               cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
-{
-  CUDF_EXPECTS(target.is_valid(stream), "Parameter target must be valid.");
-  auto d_target = string_view(target.data(), target.size());
-
-  // create output column
-  auto results = make_numeric_column(data_type{type_id::BOOL8},
-                                     input.size(),
-                                     cudf::detail::copy_bitmask(input.parent(), stream, mr),
-                                     input.null_count(),
-                                     stream,
-                                     mr);
-
-  // fill the output with `false` unless the `d_target` is empty
-  auto results_view = results->mutable_view();
-  if (d_target.empty()) {
-    thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                 results_view.begin<bool>(),
-                 results_view.end<bool>(),
-                 true);
-  } else {
-    // launch warp per string
-    auto const d_strings                   = column_device_view::create(input.parent(), stream);
-    constexpr thread_index_type block_size = 256;
-    constexpr thread_index_type warp_size  = cudf::detail::warp_size;
-    cudf::detail::grid_1d grid{input.size() * warp_size, block_size};
-    contains_warp_parallel_fn<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
-      *d_strings, d_target, results_view.data<bool>());
-    CUDF_CUDA_TRY(cudaGetLastError());
-  }
-  results->set_null_count(input.null_count());
-  return results;
-}
-
-/**
- * @brief Utility to return a bool column indicating the presence of
- * a given target string in a strings column.
- *
- * Null string entries return corresponding null output column entries.
- *
- * @tparam BoolFunction Return bool value given two strings.
- *
- * @param strings Column of strings to check for target.
- * @param target UTF-8 encoded string to check in strings column.
- * @param pfn Returns bool value if target is found in the given string.
- * @param stream CUDA stream used for device memory operations and kernel launches.
- * @param mr Device memory resource used to allocate the returned column's device memory.
- * @return New BOOL column.
- */
-template <typename BoolFunction>
-std::unique_ptr<column> contains_fn(strings_column_view const& strings,
-                                    string_scalar const& target,
-                                    BoolFunction pfn,
-                                    cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
-{
-  auto strings_count = strings.size();
-  if (strings_count == 0) return make_empty_column(type_id::BOOL8);
-
-  CUDF_EXPECTS(target.is_valid(stream), "Parameter target must be valid.");
-  if (target.size() == 0)  // empty target string returns true
-  {
-    auto const true_scalar =
-      make_fixed_width_scalar<bool>(true, stream, cudf::get_current_device_resource_ref());
-    auto results = make_column_from_scalar(*true_scalar, strings.size(), stream, mr);
-    results->set_null_mask(cudf::detail::copy_bitmask(strings.parent(), stream, mr),
-                           strings.null_count());
-    return results;
-  }
-
-  auto d_target       = string_view(target.data(), target.size());
-  auto strings_column = column_device_view::create(strings.parent(), stream);
-  auto d_strings      = *strings_column;
-  // create output column
-  auto results      = make_numeric_column(data_type{type_id::BOOL8},
-                                     strings_count,
-                                     cudf::detail::copy_bitmask(strings.parent(), stream, mr),
-                                     strings.null_count(),
-                                     stream,
-                                     mr);
-  auto results_view = results->mutable_view();
-  auto d_results    = results_view.data<bool>();
-  // set the bool values by evaluating the passed function
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                    cuda::counting_iterator<size_type>{0},
-                    cuda::counting_iterator<size_type>{strings_count},
-                    d_results,
-                    [d_strings, pfn, d_target] __device__(size_type idx) {
-                      return !d_strings.is_null(idx) &&
-                             bool{pfn(d_strings.element<string_view>(idx), d_target)};
-                    });
-  results->set_null_count(strings.null_count());
-  return results;
-}
-
-/**
- * @brief Utility to return a bool column indicating the presence of
- * a string targets[i] in strings[i].
- *
- * Null string entries return corresponding null output column entries.
- *
- * @tparam BoolFunction Return bool value given two strings.
- *
- * @param strings Column of strings to check for `targets[i]`.
- * @param targets Column of strings to be checked in `strings[i]``.
- * @param pfn Returns bool value if target is found in the given string.
- * @param stream CUDA stream used for device memory operations and kernel launches.
- * @param mr Device memory resource used to allocate the returned column's device memory.
- * @return New BOOL column.
- */
-template <typename BoolFunction>
-std::unique_ptr<column> contains_fn(strings_column_view const& strings,
-                                    strings_column_view const& targets,
-                                    BoolFunction pfn,
-                                    cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
-{
-  if (strings.is_empty()) return make_empty_column(type_id::BOOL8);
-
-  CUDF_EXPECTS(targets.size() == strings.size(),
-               "strings and targets column must be the same size");
-
-  auto targets_column = column_device_view::create(targets.parent(), stream);
-  auto d_targets      = *targets_column;
-  auto strings_column = column_device_view::create(strings.parent(), stream);
-  auto d_strings      = *strings_column;
-  // create output column
-  auto results      = make_numeric_column(data_type{type_id::BOOL8},
-                                     strings.size(),
-                                     cudf::detail::copy_bitmask(strings.parent(), stream, mr),
-                                     strings.null_count(),
-                                     stream,
-                                     mr);
-  auto results_view = results->mutable_view();
-  auto d_results    = results_view.data<bool>();
-  // set the bool values by evaluating the passed function
-  thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    cuda::counting_iterator<size_type>{0},
-    cuda::counting_iterator<size_type>{strings.size()},
-    d_results,
-    [d_strings, pfn, d_targets] __device__(size_type idx) {
-      // empty target string returns true
-      if (d_targets.is_valid(idx) && d_targets.element<string_view>(idx).length() == 0) {
-        return true;
-      } else if (!d_strings.is_null(idx) && !d_targets.is_null(idx)) {
-        return bool{pfn(d_strings.element<string_view>(idx), d_targets.element<string_view>(idx))};
-      } else {
-        return false;
-      }
-    });
-  results->set_null_count(strings.null_count());
-  return results;
-}
-}  // namespace
-
-std::unique_ptr<column> contains(strings_column_view const& input,
-                                 string_scalar const& target,
-                                 cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
-{
-  // use warp parallel when the average string width is greater than the threshold
-  if ((input.null_count() < input.size()) &&
-      ((input.chars_size(stream) / (input.size() - input.null_count())) >
-       AVG_CHAR_BYTES_THRESHOLD)) {
-    return contains_warp_parallel(input, target, stream, mr);
-  }
-
-  // benchmark measurements showed this to be faster for smaller strings
-  auto pfn = [] __device__(string_view d_string, string_view d_target) {
-    for (size_type i = 0; i <= (d_string.size_bytes() - d_target.size_bytes()); ++i) {
-      if (d_target.compare(d_string.data() + i, d_target.size_bytes()) == 0) { return true; }
-    }
-    return false;
-  };
-  return contains_fn(input, target, pfn, stream, mr);
-}
-
-std::unique_ptr<column> contains(strings_column_view const& strings,
-                                 strings_column_view const& targets,
-                                 cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
-{
-  auto pfn = [] __device__(string_view d_string, string_view d_target) {
-    for (size_type i = 0; i <= (d_string.size_bytes() - d_target.size_bytes()); ++i) {
-      if (d_target.compare(d_string.data() + i, d_target.size_bytes()) == 0) { return true; }
-    }
-    return false;
-  };
-  return contains_fn(strings, targets, pfn, stream, mr);
-}
-
-std::unique_ptr<column> starts_with(strings_column_view const& strings,
-                                    string_scalar const& target,
-                                    cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
-{
-  auto pfn = [] __device__(string_view d_string, string_view d_target) {
-    return (d_target.size_bytes() <= d_string.size_bytes()) &&
-           (d_target.compare(d_string.data(), d_target.size_bytes()) == 0);
-  };
-  return contains_fn(strings, target, pfn, stream, mr);
-}
-
-std::unique_ptr<column> starts_with(strings_column_view const& strings,
-                                    strings_column_view const& targets,
-                                    cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
-{
-  auto pfn = [] __device__(string_view d_string, string_view d_target) {
-    return (d_target.size_bytes() <= d_string.size_bytes()) &&
-           (d_target.compare(d_string.data(), d_target.size_bytes()) == 0);
-  };
-  return contains_fn(strings, targets, pfn, stream, mr);
-}
-
-std::unique_ptr<column> ends_with(strings_column_view const& strings,
-                                  string_scalar const& target,
-                                  cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
-{
-  auto pfn = [] __device__(string_view d_string, string_view d_target) {
-    auto const str_size = d_string.size_bytes();
-    auto const tgt_size = d_target.size_bytes();
-    return (tgt_size <= str_size) &&
-           (d_target.compare(d_string.data() + str_size - tgt_size, tgt_size) == 0);
-  };
-
-  return contains_fn(strings, target, pfn, stream, mr);
-}
-
-std::unique_ptr<column> ends_with(strings_column_view const& strings,
-                                  strings_column_view const& targets,
-                                  cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
-{
-  auto pfn = [] __device__(string_view d_string, string_view d_target) {
-    auto const str_size = d_string.size_bytes();
-    auto const tgt_size = d_target.size_bytes();
-    return (tgt_size <= str_size) &&
-           (d_target.compare(d_string.data() + str_size - tgt_size, tgt_size) == 0);
-  };
-
-  return contains_fn(strings, targets, pfn, stream, mr);
-}
-
-}  // namespace detail
-
-// external APIs
-
-std::unique_ptr<column> contains(strings_column_view const& strings,
-                                 string_scalar const& target,
-                                 cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::contains(strings, target, stream, mr);
-}
-
-std::unique_ptr<column> contains(strings_column_view const& strings,
-                                 strings_column_view const& targets,
-                                 cuda::stream_ref stream,
-                                 rmm::device_async_resource_ref mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::contains(strings, targets, stream, mr);
-}
-
-std::unique_ptr<column> starts_with(strings_column_view const& strings,
-                                    string_scalar const& target,
-                                    cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::starts_with(strings, target, stream, mr);
-}
-
-std::unique_ptr<column> starts_with(strings_column_view const& strings,
-                                    strings_column_view const& targets,
-                                    cuda::stream_ref stream,
-                                    rmm::device_async_resource_ref mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::starts_with(strings, targets, stream, mr);
-}
-
-std::unique_ptr<column> ends_with(strings_column_view const& strings,
-                                  string_scalar const& target,
-                                  cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::ends_with(strings, target, stream, mr);
-}
-
-std::unique_ptr<column> ends_with(strings_column_view const& strings,
-                                  strings_column_view const& targets,
-                                  cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::ends_with(strings, targets, stream, mr);
 }
 
 }  // namespace strings

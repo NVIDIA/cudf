@@ -430,8 +430,9 @@ async def _process_and_send_chunk(
         )
     ):
         df = await ir_context.to_thread(process)
+    # A GPU source can keep its frame alive after yielding it.
     chunk_out = TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
+        df.table, df.stream, exclusive_view=df is not chunk, br=context.br()
     )
     del df
     await send_chunk(context, ch_out, chunk_out, seq_num, tracer=tracer)

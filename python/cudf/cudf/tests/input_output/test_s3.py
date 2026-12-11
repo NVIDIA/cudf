@@ -151,7 +151,7 @@ def test_csv_categories_use_kvikio_endpoint(
     s3_bucket_public.put_object(Key="data.csv", Body=original)
     uri = f"s3://{s3_bucket_public.name}/data.csv"
     endpoint = "http://127.0.0.1:1"
-    alternate = {"endpoint_url": endpoint, "anon": True}
+    alternate = {"client_kwargs": {"endpoint_url": endpoint}, "anon": True}
     options = (
         {"filesystem": s3fs.S3FileSystem(**alternate)}
         if use_filesystem
@@ -161,7 +161,7 @@ def test_csv_categories_use_kvikio_endpoint(
     cat_file = s3fs.S3FileSystem.cat_file
 
     def read_object(self, path, **kwargs):
-        if self.endpoint_url == endpoint:
+        if self.client_kwargs.get("endpoint_url") == endpoint:
             return b"key,cat\n300,2.1-\n400,002\n"
         return cat_file(self, path, **kwargs)
 

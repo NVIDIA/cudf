@@ -6259,6 +6259,22 @@ def test_pyarrow_ordinary_dataset_keeps_range_index_in_metadata(
     pd.testing.assert_frame_equal(table.to_pandas(), frame)
 
 
+@pytest.mark.parametrize("selection", [slice(None), slice(1, 3)])
+def test_read_single_fragment_low_memory_range_index(tmp_path, selection):
+    frame = pd.DataFrame(
+        {"value": [8, 9, 10, 11]},
+        index=pd.RangeIndex(22, 10, -3, name="rows"),
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", row_group_size=1
+    )
+    (fragment,) = tmp_path.glob("*.parquet")
+    kwargs = {} if selection.start is None else {"skip_rows": 1, "nrows": 2}
+    with cudf.option_context("io.parquet.low_memory", True):
+        result = cudf.read_parquet(fragment, _chunk_read_limit=1, **kwargs)
+    pd.testing.assert_frame_equal(result.to_pandas(), frame.iloc[selection])
+
+
 @pytest.mark.parametrize("index_name", [None, "rows"])
 def test_pyarrow_native_index_only_dataset(tmp_path, index_name):
     expected = pd.DataFrame(index=pd.RangeIndex(3, name=index_name))
@@ -6530,6 +6546,26 @@ def test_read_multiple_parquet_range_indexes(
             assert result.shape == (0, 0)
     else:
         pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("window", [False, True])
+def test_read_one_fragment_ignores_copied_full_range(
+    tmp_path, low_memory, window
+):
+    frame = pd.DataFrame(
+        {"value": [0, 1, 2, 3]}, index=pd.RangeIndex(10, 14, name="rows")
+    )
+    path = tmp_path / "fragment.parquet"
+    pq.write_table(pa.Table.from_pandas(frame).slice(2, 2), path)
+    expected = pd.read_parquet(path)
+    kwargs = {}
+    if window:
+        kwargs = {"skip_rows": 1, "nrows": 1}
+        expected = expected.iloc[1:]
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(path, **kwargs)
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)
 
 
 @pytest.mark.parametrize("low_memory", [False, True])

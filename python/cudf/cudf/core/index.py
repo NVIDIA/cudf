@@ -4,8 +4,10 @@
 from __future__ import annotations
 
 import datetime
+import io
 import itertools
 import operator
+import tokenize
 import warnings
 from collections import Counter
 from collections.abc import Hashable, MutableMapping
@@ -2093,7 +2095,16 @@ class Index(SingleColumnFrame):
                 cats_repr = repr(pd_preprocess).split("\n")
                 output = "\n".join(data_repr[:-1] + cats_repr[-1:])
 
-            output = output.replace("nan", str(cudf.NA))
+            if "nan" in output:
+                # Only replace bare missing values. Category labels and index
+                # names are quoted Python strings and may themselves contain nan.
+                tokens = tokenize.generate_tokens(io.StringIO(output).readline)
+                output = tokenize.untokenize(
+                    token._replace(string=str(cudf.NA))
+                    if token.type == tokenize.NAME and token.string == "nan"
+                    else token
+                    for token in tokens
+                )
         elif preprocess._column.nullable:
             if is_dtype_obj_string(self.dtype):
                 output = repr(

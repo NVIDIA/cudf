@@ -173,6 +173,14 @@ def assert_arrow_table_equal(left: pa.Table, right: pa.Table) -> None:
         )
 
 
+def _equal_float_columns_for_approximate_assertion(left, right):
+    # Table equality pairs valid NaNs without losing true nulls.
+    with access_columns(left, right, mode="read", scope="internal") as (lcol, rcol):
+        return plc.table_equality.tables_equal(
+            plc.Table([lcol.plc_column]), plc.Table([rcol.plc_column])
+        )
+
+
 def assert_column_equal(
     left,
     right,
@@ -299,8 +307,12 @@ def assert_column_equal(
         and left.dtype == right.dtype
         and left.size == right.size
         and left.size > 0
-        and left.dtype.kind in ("biuf" if check_exact else "biu")
-        and left.equals(right)
+        and left.dtype.kind in "biuf"
+        and (
+            _equal_float_columns_for_approximate_assertion(left, right)
+            if left.dtype.kind == "f" and not check_exact
+            else left.equals(right)
+        )
     ):
         # Exact equality also satisfies the approximate comparison.
         return

@@ -88,6 +88,46 @@ CUDF_ROW_LIMIT = 2**31 - 1
 MAX_ROWS_PER_PARTITION = CUDF_ROW_LIMIT // 4
 
 
+def search_bound_positions(
+    haystack: plc.Table,
+    needles: plc.Table,
+    orders: list[plc.types.Order],
+    null_orders: list[plc.types.NullOrder],
+    stream: Stream,
+) -> tuple[list[int], list[int]]:
+    """
+    Return lower and upper insertion positions for rows in a sorted table.
+
+    Parameters
+    ----------
+    haystack
+        Sorted table to search.
+    needles
+        Rows to locate in ``haystack``. Both tables must be valid on ``stream``.
+    orders
+        Sort direction for each column.
+    null_orders
+        Null placement for each column.
+    stream
+        CUDA stream used for the searches and host transfers. The positions
+        are ready on the host when this function returns.
+
+    Returns
+    -------
+    tuple[list[int], list[int]]
+        For each needle row, the first matching position and the position
+        after any equal rows. Both positions are insertion points when no
+        equal row exists.
+    """
+    lower = plc.search.lower_bound(
+        haystack, needles, orders, null_orders, stream=stream
+    )
+    upper = plc.search.upper_bound(
+        haystack, needles, orders, null_orders, stream=stream
+    )
+    return lower.to_pylist(stream=stream), upper.to_pylist(stream=stream)
+
+
 class ChunkStore:
     """Ordered spillable buffer for Messages."""
 

@@ -92,7 +92,7 @@ def test_asof_join_group_local_order(streaming_engine_factory):
     )
 
 
-@pytest.mark.engine_params(["spmd-small"])
+@pytest.mark.engine_params(["spmd-small", "ray"])
 @pytest.mark.filterwarnings(
     "ignore:Sortedness of columns cannot be checked when 'by' groups provided"
 )
@@ -112,6 +112,33 @@ def test_asof_join_sparse_left(streaming_engine_factory):
         StreamingOptions(max_rows_per_partition=2, fallback_mode="raise")
     )
     assert_gpu_result_equal(query, engine=engine, check_row_order=True)
+
+
+@pytest.mark.engine_params(["ray"])
+@pytest.mark.parametrize("ray_num_ranks", [2, 3], scope="session")
+@pytest.mark.filterwarnings(
+    "ignore:Sortedness of columns cannot be checked when 'by' groups provided"
+)
+def test_asof_join_grouped_remote_predecessor(streaming_engine_factory, ray_num_ranks):
+    times = [1, 2, 100, 101, 200, 201][: 2 * ray_num_ranks]
+    left = pl.LazyFrame({"time": times, "symbol": ["A", "B"] * ray_num_ranks}).sort(
+        "time"
+    )
+    right = pl.LazyFrame(
+        {
+            "time": [1, 2, 3, 4],
+            "symbol": ["A", "B", "A", "B"],
+            "quote": [10, 20, 30, 40],
+        }
+    ).sort("time")
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, fallback_mode="raise")
+    )
+    assert_gpu_result_equal(
+        left.join_asof(right, on="time", by="symbol"),
+        engine=engine,
+        check_row_order=True,
+    )
 
 
 @pytest.mark.engine_params(["spmd-small", "ray"])
@@ -326,9 +353,13 @@ def test_asof_join_checks_rank_boundary(streaming_engine_factory):
 
 @pytest.mark.engine_params(["ray"])
 @pytest.mark.parametrize("left_times", [[], [1]])
-def test_asof_join_empty_rank(streaming_engine_factory, left_times):
+@pytest.mark.parametrize("sorted_input", [False, True])
+def test_asof_join_empty_rank(streaming_engine_factory, left_times, *, sorted_input):
     left = pl.LazyFrame({"time": pl.Series(left_times, dtype=pl.Int64)})
     right = pl.LazyFrame({"time": [1, 2], "quote": [10, 20]})
+    if sorted_input:
+        left = left.sort("time")
+        right = right.sort("time")
     engine = streaming_engine_factory(
         StreamingOptions(max_rows_per_partition=1, fallback_mode="raise")
     )

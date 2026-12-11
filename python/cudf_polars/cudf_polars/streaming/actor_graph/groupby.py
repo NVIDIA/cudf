@@ -57,6 +57,7 @@ from cudf_polars.streaming.actor_graph.utils import (
     gather_in_task_group,
     process_children,
     recv_metadata,
+    search_bound_positions,
     send_metadata,
     shutdown_channels_on_error,
     shutdown_on_error,
@@ -864,15 +865,10 @@ class _OrderedGroupBy:
             upstreams=(stream, boundaries.stream),
         ) as search_stream:
             boundary_table = boundaries.table_view()
-            lower_column = plc.search.lower_bound(
-                boundary_table, first_keys, orders, null_orders, stream=search_stream
-            )
-            upper_column = plc.search.upper_bound(
-                boundary_table, first_keys, orders, null_orders, stream=search_stream
+            lower, upper = search_bound_positions(
+                boundary_table, first_keys, orders, null_orders, search_stream
             )
             ranks = gathered.columns()[0].to_pylist(stream=search_stream)
-            lower = lower_column.to_pylist(stream=search_stream)
-            upper = upper_column.to_pylist(stream=search_stream)
         return {
             source: first_boundary
             if first_boundary <= source - 1 < after_last

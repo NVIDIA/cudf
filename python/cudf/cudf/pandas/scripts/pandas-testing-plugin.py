@@ -2353,9 +2353,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_reductions[multi-minimum]": "TODO: Add a reason for failure",
     "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_reductions[tuples-maximum]": "TODO: Add a reason for failure",
     "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_reductions[tuples-minimum]": "TODO: Add a reason for failure",
-    "tests/indexes/test_old_base.py::TestBase::test_memory_usage[datetime-tz]": "GPU memory usage excludes the pandas host lookup cache"
-    if not PANDAS_GE_31
-    else None,
     "tests/indexes/test_old_base.py::TestBase::test_nulls[multi]": "TODO: Add a reason for failure",
     "tests/indexes/test_old_base.py::TestBase::test_nulls[tuples]": "TODO: Add a reason for failure",
     "tests/indexes/test_setops.py::test_intersection_mutation_safety": "AssertionError: assert 'changed' == 'original'",

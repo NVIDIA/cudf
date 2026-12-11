@@ -6,7 +6,6 @@
 
 from __future__ import annotations
 
-from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
@@ -17,7 +16,7 @@ from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.experimental.actor_graph import (
     ActorGraphBuilder,
     MetadataMode,
-    map,
+    map_sync,
     parquet_directory_sink,
     parquet_scan,
 )
@@ -30,8 +29,9 @@ from cudf_polars.dsl import ir
 from cudf_polars.dsl.translate import Translator
 from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partitioning
 from cudf_polars.streaming.actor_graph.utils import (
+    _evaluate_chunk_sync,
     _leading_order_keys,
-    evaluate_chunk,
+    set_memory_resource,
 )
 
 
@@ -54,13 +54,14 @@ def lower(node, builder, execution):
         case ir.Select() if node.preserves_output_order:
             input_ordering = None
 
-            async def evaluate(ctx, chunk, _metadata):
-                return await evaluate_chunk(
-                    ctx,
+            def evaluate(ctx, chunk, _metadata):
+                return _evaluate_chunk_sync(
                     chunk,
-                    node,
-                    ir_context=execution,
+                    (node,),
+                    execution,
+                    ctx.br(),
                     ordering_metadata=input_ordering,
+                    consume_input=True,
                 )
 
             def transform_metadata(ctx, metadata):
@@ -76,7 +77,12 @@ def lower(node, builder, execution):
 
             child = lower(node.children[0], builder, execution)
             return builder.add(
-                map(evaluate, transform_metadata=transform_metadata), child
+                map_sync(
+                    evaluate,
+                    estimate_bytes=lambda input_bytes: input_bytes,
+                    transform_metadata=transform_metadata,
+                ),
+                child,
             )
         case ir.Sink(kind="Parquet"):
             (child,) = node.children
@@ -91,7 +97,7 @@ def lower(node, builder, execution):
 def main():
     """Run the translated graph and check its Parquet output."""
     options = Options(get_environment_variables())
-    with TemporaryDirectory() as scratch, ThreadPoolExecutor() as executor:
+    with TemporaryDirectory() as scratch:
         source = Path(scratch) / "input.parquet"
         output = Path(scratch) / "output"
         table = pl.DataFrame({"a": [8, 4, 5, 6, 1, 2, 3], "b": [2, 0, 1, 0, 2, 3, 4]})
@@ -112,10 +118,11 @@ def main():
         ) as ctx:
             builder = ActorGraphBuilder(metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST)
             execution = ir.IRExecutionContext(
-                get_cuda_stream=ctx.br().stream_pool.get_stream, py_executor=executor
+                get_cuda_stream=ctx.br().stream_pool.get_stream
             )
             lower(plan, builder, execution)
-            builder.build().run(ctx)
+            with set_memory_resource(ctx.br().device_mr):
+                builder.build().run(ctx)
 
         parts = sorted(output.glob("*.parquet"))
         assert len(parts) == 2, parts

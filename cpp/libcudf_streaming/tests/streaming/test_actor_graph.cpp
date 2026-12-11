@@ -263,9 +263,11 @@ TEST(ActorGraph, UsesCallerRuntimeOptions)
 TEST(ActorGraph, WritesNativeQuentTrace)
 {
   temp_directory temp{"actor_graph_quent"};
-  auto const path = std::filesystem::path{temp.path()};
-  auto source     = graph::parquet_scan({});
-  source.origin   = {"Scan", {"scan"}};
+  auto const path  = std::filesystem::path{temp.path()};
+  auto const input = path / "in.parquet";
+  write_input(input);
+  auto source   = graph::parquet_scan({input.string()});
+  source.origin = {"Scan", {"scan"}};
   graph::actor_graph_builder builder;
   auto rows = builder.add(std::move(source));
   builder.add(graph::discard_sink(), rows);
@@ -273,17 +275,25 @@ TEST(ActorGraph, WritesNativeQuentTrace)
   builder.build().run({}, trace.get());
   trace.reset();
 
-  auto completed = false;
+  auto completed       = false;
+  auto scan_statistics = false;
   for (auto const& entry : std::filesystem::recursive_directory_iterator(path)) {
-    if (entry.path().extension() != ".ndjson" || entry.path().parent_path().filename() != "Query") {
-      continue;
-    }
+    if (entry.path().extension() != ".ndjson") { continue; }
+    auto const entity = entry.path().parent_path().filename();
+    if (entity != "Query" && entity != "Operator") { continue; }
     std::ifstream file{entry.path()};
     for (std::string line; std::getline(file, line);) {
-      if (line.find("\"Completed\"") != std::string::npos) { completed = true; }
+      if (entity == "Query" && line.find("\"Completed\"") != std::string::npos) {
+        completed = true;
+      }
+      if (entity == "Operator" && line.find("\"Statistics\"") != std::string::npos &&
+          line.find("\"output_rows\":7,") != std::string::npos) {
+        scan_statistics = true;
+      }
     }
   }
   EXPECT_TRUE(completed);
+  EXPECT_TRUE(scan_statistics);
 }
 #endif
 

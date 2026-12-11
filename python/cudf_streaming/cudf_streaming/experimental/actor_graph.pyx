@@ -3,6 +3,8 @@
 
 """Experimental Python bindings for assembling native and Python actors."""
 
+from cpython.ref cimport PyObject, Py_INCREF
+from cython.operator cimport dereference as deref
 from libc.stddef cimport size_t
 from libc.stdint cimport int32_t
 from libcpp cimport bool as cpp_bool
@@ -11,7 +13,14 @@ from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
 
-from rapidsmpf._detail.exception_handling cimport ex_handler
+from rapidsmpf._detail.exception_handling cimport (
+    CppExcept,
+    ex_handler,
+    throw_py_as_cpp_exception,
+    translate_py_to_cpp_exception,
+)
+from rapidsmpf.owning_wrapper cimport cpp_OwningWrapper
+from rapidsmpf.streaming.chunks.utils cimport py_deleter
 from rapidsmpf.streaming.core.actor cimport CppActor, cpp_Actor
 from rapidsmpf.streaming.core.channel cimport Channel, cpp_Channel
 from rapidsmpf.streaming.core.context cimport Context, cpp_Context
@@ -19,10 +28,13 @@ from rapidsmpf.streaming.core.context cimport Context, cpp_Context
 from collections.abc import Coroutine
 from os import fsencode
 
-from cudf_streaming.channel_metadata import ChannelMetadata
-from cudf_streaming.table_chunk import TableChunk
+from cudf_streaming.channel_metadata cimport ChannelMetadata, cpp_ChannelMetadata
+from cudf_streaming.table_chunk cimport TableChunk, cpp_TableChunk
 from rapidsmpf.streaming.core.actor import define_actor, run_actor_network
 from rapidsmpf.streaming.core.message import Message
+
+cdef extern from "<rapidsmpf/streaming/core/actor.hpp>" nogil:
+    void run_native "rapidsmpf::streaming::run_actor_network"(vector[cpp_Actor]) except +ex_handler
 
 cdef extern from "<cudf_streaming/detail/actor_graph_bindings.hpp>" nogil:
     cpdef enum class MetadataMode "cudf_streaming::experimental::metadata_mode":
@@ -132,6 +144,23 @@ cdef extern from * nogil:
     {
         return erase_actor_spec(graph::parquet_directory_sink(std::move(directory), std::move(names)));
     }
+
+    template <typename Evaluate, typename Estimate, typename Metadata>
+    auto sync_map_factory(rapidsmpf::OwningWrapper state, Evaluate evaluate,
+                          Estimate estimate, Metadata metadata)
+    {
+        auto owner = std::make_shared<rapidsmpf::OwningWrapper>(std::move(state));
+        return erase_actor_spec(graph::detail::make_chunk_map(
+            [owner, evaluate](cudf_streaming::table_chunk chunk, graph::actor_io const&) {
+                return evaluate(owner->get(),
+                    std::make_unique<cudf_streaming::table_chunk>(std::move(chunk)));
+            },
+            [owner, estimate](std::size_t bytes) { return estimate(owner->get(), bytes); },
+            [owner, metadata](cudf_streaming::channel_metadata input) {
+                return *metadata(owner->get(),
+                    std::make_unique<cudf_streaming::channel_metadata>(std::move(input)));
+            }));
+    }
     }  // namespace
     """
     unique_ptr[cpp_data_reference] register_external(
@@ -154,6 +183,12 @@ cdef extern from * nogil:
 
     unique_ptr[native_actor_spec] scan_factory(vector[string], vector[string]) except +ex_handler
     unique_ptr[native_actor_spec] sink_factory(string, vector[string]) except +ex_handler
+    unique_ptr[native_actor_spec] sync_map_factory(
+        cpp_OwningWrapper,
+        unique_ptr[cpp_TableChunk] (*)(void*, unique_ptr[cpp_TableChunk]) noexcept nogil,
+        size_t (*)(void*, size_t) noexcept nogil,
+        unique_ptr[cpp_ChannelMetadata] (*)(void*, unique_ptr[cpp_ChannelMetadata]) noexcept nogil,
+    ) except +ex_handler
 
 
 cdef class DataReference:
@@ -265,6 +300,115 @@ def map(evaluate, *, preserve_metadata=False, transform_metadata=None):
     return bind
 
 
+cdef class _SyncMap:
+    cdef Context context
+    cdef object evaluate, estimate, transform
+    cdef ChannelMetadata metadata
+
+    cdef unique_ptr[cpp_TableChunk] apply(self, unique_ptr[cpp_TableChunk] handle) except *:
+        result = self.evaluate(
+            self.context, TableChunk.from_handle(move(handle), self.context._br), self.metadata,
+        )
+        if isinstance(result, Coroutine):
+            result.close()
+        if not isinstance(result, TableChunk):
+            raise ValueError("Synchronous map evaluator must return a TableChunk")
+        if (<TableChunk>result)._br is not self.context._br:
+            raise ValueError("Map evaluator must use the graph context's buffer resource")
+        return move((<TableChunk>result).release_handle())
+
+    cdef unique_ptr[cpp_ChannelMetadata] apply_metadata(
+        self, unique_ptr[cpp_ChannelMetadata] handle,
+    ) except *:
+        self.metadata = ChannelMetadata.from_handle(move(handle))
+        outgoing = (
+            self.metadata if self.transform is None
+            else self.transform(self.context, self.metadata)
+        )
+        if isinstance(outgoing, Coroutine):
+            outgoing.close()
+        if not isinstance(outgoing, ChannelMetadata):
+            raise ValueError("Metadata transform must return ChannelMetadata")
+        return move(make_unique[cpp_ChannelMetadata](deref((<ChannelMetadata>outgoing).handle_ptr())))
+
+
+cdef unique_ptr[cpp_TableChunk] _sync_evaluate(
+    void* state, unique_ptr[cpp_TableChunk] handle,
+) noexcept nogil:
+    cdef CppExcept error
+    with gil:
+        try:
+            return move((<_SyncMap><object>state).apply(move(handle)))
+        except BaseException as exc:
+            error = translate_py_to_cpp_exception(exc)
+    throw_py_as_cpp_exception(error)
+
+
+cdef size_t _sync_estimate(void* state, size_t bytes) noexcept nogil:
+    cdef CppExcept error
+    with gil:
+        try:
+            return (<_SyncMap><object>state).estimate(bytes)
+        except BaseException as exc:
+            error = translate_py_to_cpp_exception(exc)
+    throw_py_as_cpp_exception(error)
+
+
+cdef unique_ptr[cpp_ChannelMetadata] _sync_metadata(
+    void* state, unique_ptr[cpp_ChannelMetadata] handle,
+) noexcept nogil:
+    cdef CppExcept error
+    with gil:
+        try:
+            return move((<_SyncMap><object>state).apply_metadata(move(handle)))
+        except BaseException as exc:
+            error = translate_py_to_cpp_exception(exc)
+    throw_py_as_cpp_exception(error)
+
+
+def map_sync(evaluate, *, estimate_bytes, preserve_metadata=False, transform_metadata=None):
+    """Apply a synchronous Python evaluator in a native map actor.
+
+    The C++ actor reserves device memory and reloads chunks before invoking
+    ``evaluate(context, chunk, input_metadata)`` on an executor thread. The
+    evaluator receives ownership of an available chunk and returns an available
+    chunk using the context's buffer resource. Allocate device memory through
+    ``context.br().device_mr``. Use the input stream for work on the input.
+    An output on a different stream must carry its own readiness.
+    Do not retain a chunk or borrowed views after transferring ownership.
+
+    ``estimate_bytes(input_bytes)`` returns the extra device bytes the
+    evaluator needs. The actor separately accounts for reloading the input.
+    Metadata is received once and passed to the evaluator as read-only state.
+    For metadata-first graphs, preserve it explicitly or supply a synchronous
+    ``transform_metadata(context, input_metadata)``.
+    """
+    if not callable(evaluate) or not callable(estimate_bytes):
+        raise TypeError("Map evaluator and memory estimate must be callable")
+    if transform_metadata is not None and (preserve_metadata or not callable(transform_metadata)):
+        raise ValueError("Choose either preserve_metadata or a metadata transform")
+
+    def bind(Context ctx, ch_in, ch_out, ids, metadata_mode):
+        if metadata_mode == MetadataMode.SINGLE_MESSAGE_FIRST and not (
+            preserve_metadata or transform_metadata is not None
+        ):
+            raise ValueError("Metadata-first map needs a metadata policy")
+        cdef _SyncMap state = _SyncMap()
+        state.context = ctx
+        state.evaluate = evaluate
+        state.estimate = estimate_bytes
+        state.transform = transform_metadata
+        cdef _NativeFactory factory = _NativeFactory.__new__(_NativeFactory)
+        Py_INCREF(state)
+        factory._spec = sync_map_factory(
+            move(cpp_OwningWrapper(<void*><PyObject*>state, py_deleter)),
+            _sync_evaluate, _sync_estimate, _sync_metadata,
+        )
+        return factory(ctx, ch_in, ch_out, ids, metadata_mode)
+
+    return bind
+
+
 @define_actor()
 async def _run_python_actor(context, actor, ch_in, ch_out):
     await actor
@@ -326,7 +470,15 @@ cdef class ActorGraph:
 
     def run(self, Context context not None):
         """Instantiate and run the graph with a borrowed context."""
-        run_actor_network(context, actors=self.instantiate(context))
+        cdef vector[cpp_Actor] handles
+        actors = self.instantiate(context)
+        if all(isinstance(actor, CppActor) for actor in actors):
+            for actor in actors:
+                handles.push_back(move(deref((<CppActor>actor).release_handle())))
+            with nogil:
+                run_native(move(handles))
+        else:
+            run_actor_network(context, actors=actors)
 
 
 cdef class ActorGraphBuilder:

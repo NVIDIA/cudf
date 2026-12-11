@@ -226,6 +226,7 @@ class quent_observer final : public graph_observer {
       } else {
         std::move(running).completed({stats});
       }
+      _context.operator_observer()->handle(actor.op).statistics({stats});
     });
   }
 

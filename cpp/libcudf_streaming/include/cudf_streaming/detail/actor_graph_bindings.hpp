@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cudf_streaming/experimental/actor_graph.hpp>
+#include <cudf_streaming/experimental/table_actors.hpp>
 
 namespace cudf_streaming::experimental::detail {
 
@@ -44,6 +45,13 @@ struct actor_graph_access {
 [[nodiscard]] actor_factory make_bounded_fanout(
   std::vector<std::shared_ptr<rapidsmpf::streaming::Channel>> outputs);
 [[nodiscard]] rapidsmpf::streaming::Actor bind_native_actor(actor_factory factory, actor_io io);
+
+using chunk_udf = std::function<std::unique_ptr<table_chunk>(table_chunk, actor_io const&)>;
+
+[[nodiscard]] transform_actor make_chunk_map(chunk_udf udf,
+                                             table_udf_memory_estimate estimate,
+                                             metadata_transform transform_metadata);
+
 void require_default_device();
 
 }  // namespace cudf_streaming::experimental::detail

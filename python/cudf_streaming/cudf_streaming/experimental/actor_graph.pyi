@@ -9,7 +9,7 @@ from os import PathLike
 from typing import Any
 
 from cudf_streaming.channel_metadata import ChannelMetadata
-from cudf_streaming.table_chunk import TableChunk
+from cudf_streaming.table_chunk import AvailableTableChunk, TableChunk
 from rapidsmpf.streaming.core.actor import CppActor
 from rapidsmpf.streaming.core.channel import Channel
 from rapidsmpf.streaming.core.context import Context
@@ -62,6 +62,17 @@ def map(
         [Context, TableChunk, ChannelMetadata | None], Awaitable[TableChunk]
     ],
     *,
+    preserve_metadata: bool = False,
+    transform_metadata: Callable[[Context, ChannelMetadata], ChannelMetadata]
+    | None = None,
+) -> _ActorFactory: ...
+def map_sync(
+    evaluate: Callable[
+        [Context, AvailableTableChunk, ChannelMetadata | None],
+        AvailableTableChunk,
+    ],
+    *,
+    estimate_bytes: Callable[[int], int],
     preserve_metadata: bool = False,
     transform_metadata: Callable[[Context, ChannelMetadata], ChannelMetadata]
     | None = None,

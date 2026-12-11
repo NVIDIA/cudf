@@ -2,20 +2,24 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import asyncio
+from threading import get_ident
 
 import pylibcudf as plc
 import pytest
 
 from cudf_streaming.channel_metadata import ChannelMetadata
+from cudf_streaming.experimental import actor_graph
 from cudf_streaming.experimental.actor_graph import (
     ActorGraphBuilder,
     MetadataMode,
     map,
+    map_sync,
     parquet_directory_sink,
     parquet_scan,
 )
 from cudf_streaming.table_chunk import TableChunk
 from cudf_streaming.testing import assert_eq
+from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.streaming.core.message import Message
 
 
@@ -153,9 +157,9 @@ def test_failed_factory_closes_unstarted_actors(context):
     assert unstarted[0].cr_frame is None
 
 
-def test_native_parquet_round_trip(context, tmp_path):
+@pytest.fixture
+def parquet_source(tmp_path):
     source = tmp_path / "input.parquet"
-    destination = tmp_path / "output"
     writer = plc.io.parquet.ChunkedParquetWriter.from_options(
         plc.io.parquet.ChunkedParquetWriterOptions.builder(
             plc.io.SinkInfo([str(source)])
@@ -164,31 +168,88 @@ def test_native_parquet_round_trip(context, tmp_path):
     writer.write(plc.Table([plc.Column.from_iterable_of_py([4, 1, 2])]))
     writer.write(plc.Table([plc.Column.from_iterable_of_py([9, 5])]))
     writer.close([])
-    seen = []
+    return source
 
-    async def evaluate(ctx, chunk, metadata):
+
+@pytest.mark.parametrize("mode", ["async", "sync", "mixed"])
+def test_native_parquet_round_trip(
+    context, parquet_source, tmp_path, monkeypatch, mode
+):
+    destination = tmp_path / "output"
+    seen = []
+    caller = get_ident()
+    callback_thread = worker_thread = None
+
+    def evaluate(ctx, chunk, metadata):
+        nonlocal callback_thread
+        callback_thread = get_ident()
+        assert get_ident() != caller
+        assert ctx is context
         assert metadata.local_count == 2
-        seen.append(metadata.local_count)
-        chunk = await chunk.make_available_or_wait(ctx, net_memory_delta=0)
+        assert TableChunk.is_available(chunk)
         sorted_table = plc.sorting.stable_sort(
             chunk.table_view(),
             [plc.types.Order.ASCENDING],
             [plc.types.NullOrder.BEFORE],
             stream=chunk.stream,
+            mr=ctx.br().device_mr,
         )
+        seen.append(metadata)
         return TableChunk.from_pylibcudf_table(
             sorted_table, chunk.stream, exclusive_view=True, br=ctx.br()
         )
 
+    async def evaluate_async(ctx, chunk, metadata):
+        chunk = await chunk.make_available_or_wait(ctx, net_memory_delta=0)
+        return evaluate(ctx, chunk, metadata)
+
+    async def forward(ctx, ch_in, ch_out, ids, mode):
+        nonlocal worker_thread
+        worker_thread = get_ident()
+        metadata = await ch_in.recv_metadata(ctx)
+        assert ChannelMetadata.from_message(metadata).duplicated
+        await ch_out.send_metadata(
+            ctx, Message(0, ChannelMetadata(local_count=2))
+        )
+        await ch_out.drain_metadata(ctx)
+        while (message := await ch_in.recv(ctx)) is not None:
+            await ch_out.send(ctx, message)
+
+    def forbid_async_runner(*args, **kwargs):
+        pytest.fail("A native graph started the Python actor runner")
+
     builder = ActorGraphBuilder(
         metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
     )
-    rows = builder.add(parquet_scan([source]))
-    mapped = builder.add(map(evaluate, preserve_metadata=True), rows)
+    rows = builder.add(parquet_scan([parquet_source]))
+    if mode == "async":
+        mapped = builder.add(map(evaluate_async, preserve_metadata=True), rows)
+    else:
+
+        def transform(ctx, metadata):
+            assert not metadata.duplicated
+            return ChannelMetadata(metadata.local_count, duplicated=True)
+
+        mapped = builder.add(
+            map_sync(
+                evaluate,
+                estimate_bytes=lambda size: size,
+                transform_metadata=transform,
+            ),
+            rows,
+        )
+        if mode == "mixed":
+            mapped = builder.add(forward, mapped)
+        else:
+            monkeypatch.setattr(
+                actor_graph, "run_actor_network", forbid_async_runner
+            )
     builder.add(parquet_directory_sink(destination, ["key"]), mapped)
     builder.build().run(context)
 
-    assert seen == [2, 2]
+    assert len(seen) == 2 and seen[0] is seen[1]
+    if mode == "mixed":
+        assert worker_thread != callback_thread
     parts = sorted(destination.glob("*.parquet"))
     assert [part.name for part in parts] == [
         "part-0.parquet",
@@ -203,3 +264,73 @@ def test_native_parquet_round_trip(context, tmp_path):
         assert_eq(
             result.tbl, plc.Table([plc.Column.from_iterable_of_py(values)])
         )
+
+
+def test_sync_map_reloads_host_chunk(context, stream):
+    expected = plc.Table(
+        [plc.Column.from_iterable_of_py([2, 4, 8], stream=stream)]
+    )
+
+    async def source(ctx, ch_in, ch_out, ids, mode):
+        chunk = TableChunk.from_pylibcudf_table(
+            expected, stream, exclusive_view=False, br=ctx.br()
+        )
+        msg = Message(7, chunk)
+        reservation, _ = ctx.br().reserve(
+            MemoryType.HOST, msg.copy_cost(), allow_overbooking=True
+        )
+        host = TableChunk.from_message(msg.copy(reservation), br=ctx.br())
+        assert not TableChunk.is_available(host)
+        await ch_out.send(ctx, Message(7, host))
+
+    async def sink(ctx, ch_in, ch_out, ids, mode):
+        msg = await ch_in.recv(ctx)
+        assert msg.sequence_number == 7
+        result = TableChunk.from_message(msg, br=ctx.br())
+        assert TableChunk.is_available(result)
+        assert_eq(result.table_view(), expected)
+        assert await ch_in.recv(ctx) is None
+
+    builder = ActorGraphBuilder()
+    rows = builder.add(source)
+    rows = builder.add(
+        map_sync(lambda ctx, chunk, md: chunk, estimate_bytes=lambda _: 0),
+        rows,
+    )
+    builder.add(sink, rows, output=False)
+    builder.build().run(context)
+
+
+@pytest.mark.parametrize("callback_error", [True, False])
+def test_native_callback_failure_keeps_context_usable(
+    context, parquet_source, tmp_path, callback_error
+):
+    async def unexpected_coroutine():
+        pass
+
+    def evaluate(ctx, chunk, metadata):
+        if callback_error:
+            raise RuntimeError("injected callback error")
+        return unexpected_coroutine()
+
+    def build(callback, destination):
+        builder = ActorGraphBuilder()
+        rows = builder.add(parquet_scan([parquet_source]))
+        rows = builder.add(
+            map_sync(callback, estimate_bytes=lambda _: 0), rows
+        )
+        builder.add(parquet_directory_sink(destination, ["key"]), rows)
+        return builder.build()
+
+    destination = tmp_path / "failed"
+    error = (
+        "injected callback error"
+        if callback_error
+        else "Synchronous map evaluator must return"
+    )
+    with pytest.raises((RuntimeError, ValueError), match=error):
+        build(evaluate, destination).run(context)
+    assert not list(destination.glob("*"))
+    output = tmp_path / "forwarded"
+    build(lambda ctx, chunk, metadata: chunk, output).run(context)
+    assert len(list(output.glob("*.parquet"))) == 2

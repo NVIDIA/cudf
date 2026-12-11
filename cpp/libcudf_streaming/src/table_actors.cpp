@@ -8,6 +8,7 @@
 #include <cudf/io/parquet_metadata.hpp>
 #include <cudf/utilities/error.hpp>
 
+#include <cudf_streaming/detail/actor_graph_bindings.hpp>
 #include <cudf_streaming/experimental/graph_tracing.hpp>
 #include <cudf_streaming/experimental/table_actors.hpp>
 #include <cudf_streaming/table_chunk.hpp>
@@ -164,7 +165,7 @@ table_chunk available_chunk(actor_io const& io, rapidsmpf::streaming::Message& m
 }
 
 Actor map_chunks(actor_io io,
-                 table_udf const& udf,
+                 detail::chunk_udf const& udf,
                  table_udf_memory_estimate const& estimate,
                  metadata_transform const& transform_metadata)
 {
@@ -193,15 +194,14 @@ Actor map_chunks(actor_io io,
                                                       rapidsmpf::MemoryType::DEVICE,
                                                       rapidsmpf::AllowOverbooking::NO);
       if (io.output->is_shutdown()) { co_return; }
-      auto chunk        = input.make_available(reservation);
-      auto const stream = chunk.stream();
-      auto input_stats  = io.observer ? std::optional{trace_statistics(chunk)} : std::nullopt;
-      auto result       = evaluate_chunk(io, sequence, false, input_stats, [&] {
-        auto result = udf(chunk.table_view(), stream, io.context->br()->device_mr());
-        CUDF_EXPECTS(result, "Map must return an owning table");
-        return std::make_unique<table_chunk>(std::move(result), stream);
+      auto chunk       = input.make_available(reservation);
+      auto input_stats = io.observer ? std::optional{trace_statistics(chunk)} : std::nullopt;
+      auto result      = evaluate_chunk(io, sequence, false, input_stats, [&] {
+        auto result = udf(std::move(chunk), io);
+        CUDF_EXPECTS(result && result->is_available(), "Map must return an available chunk");
+        return result;
       });
-      output            = to_message(sequence, std::move(result));
+      output           = to_message(sequence, std::move(result));
     }
     if (!(co_await io.output->send(std::move(output)))) { co_return; }
   }
@@ -276,9 +276,9 @@ source_actor parquet_scan(std::vector<std::string> paths, std::vector<std::strin
   }};
 }
 
-transform_actor map(table_udf udf,
-                    table_udf_memory_estimate estimate,
-                    metadata_transform transform_metadata)
+transform_actor detail::make_chunk_map(chunk_udf udf,
+                                       table_udf_memory_estimate estimate,
+                                       metadata_transform transform_metadata)
 {
   CUDF_EXPECTS(udf, "Map needs a callable");
   CUDF_EXPECTS(estimate, "Map needs a memory estimate");
@@ -287,6 +287,22 @@ transform_actor map(table_udf udf,
            transform_metadata = std::move(transform_metadata)](actor_io io) {
     return map_chunks(std::move(io), udf, estimate, transform_metadata);
   }};
+}
+
+transform_actor map(table_udf udf,
+                    table_udf_memory_estimate estimate,
+                    metadata_transform transform_metadata)
+{
+  CUDF_EXPECTS(udf, "Map needs a callable");
+  return detail::make_chunk_map(
+    [udf = std::move(udf)](table_chunk chunk, actor_io const& io) {
+      auto const stream = chunk.stream();
+      auto result       = udf(chunk.table_view(), stream, io.context->br()->device_mr());
+      CUDF_EXPECTS(result, "Map must return an owning table");
+      return std::make_unique<table_chunk>(std::move(result), stream);
+    },
+    std::move(estimate),
+    std::move(transform_metadata));
 }
 
 sink_actor parquet_directory_sink(std::filesystem::path directory,

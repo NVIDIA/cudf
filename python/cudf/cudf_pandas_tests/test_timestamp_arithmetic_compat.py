@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import operator
+
 import numpy as np
 import pandas as xpd
 import pytest
@@ -35,3 +37,22 @@ def test_wide_timestamp_reflected_subtract():
 
     assert result == expected
     assert result.unit == expected.unit
+
+
+@pytest.mark.parametrize("op", [operator.add, operator.sub])
+@pytest.mark.parametrize("ticks", [1, 1000])
+def test_wide_timestamp_nanosecond_timedelta(op, ticks):
+    left = np.datetime64("10000-01-01", "us")
+    delta = np.timedelta64(ticks, "ns")
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        op(pd.Timestamp(left), pd.Timedelta(delta))
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        op(xpd.Timestamp(left), xpd.Timedelta(delta))
+
+
+def test_nanosecond_scalars_preserve_reversed_addition():
+    time = np.datetime64("1970-01-01T00:00:00.000000003", "ns")
+    delta = np.timedelta64(1, "ns")
+    assert xpd.Timedelta(delta) + xpd.Timestamp(time) == (
+        pd.Timedelta(delta) + pd.Timestamp(time)
+    )

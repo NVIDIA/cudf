@@ -1013,21 +1013,10 @@ class _FinalProxy(_FastSlowProxy):
                 fold=value.fold,
             )
         elif base_class is datetime.timedelta:
-            try:
-                days = value.days
-            except (OverflowError, ValueError):
-                return value
-            if (
-                not datetime.timedelta.min.days
-                <= days
-                <= datetime.timedelta.max.days
-            ):
-                return value
-            proxy = base_class.__new__(
-                cls,
-                days=days,
-                seconds=value.seconds,
-                microseconds=value.microseconds,
+            # Preserve pandas' resolution and tick value in the C-level
+            # scalar that unproxied timestamps use for arithmetic.
+            proxy = cls._fsproxy_slow_type._from_value_and_reso.__func__(
+                cls, value._value, value._creso
             )
         else:
             raise TypeError(

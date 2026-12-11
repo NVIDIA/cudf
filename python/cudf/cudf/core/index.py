@@ -3632,13 +3632,12 @@ class DatetimeIndex(Index):
                 else:
                     data = data.astype(dtype)
         elif data.dtype.kind != "M":
-            if is_dtype_obj_string(data.dtype):
-                # Pandas's array_to_datetime falls back to [s] when no
-                # concrete (non-NaT) datetime is observed — empty input or
-                # an all-NaT/None array (pandas-dev/pandas#55901). Otherwise
-                # parsed strings land on [us].
-                if len(data) == 0 or data.null_count == len(data):
+            if isinstance(data, StringColumn):
+                if data.is_all_null:
                     target_unit = "s"
+                elif data.contains_re(r"\.[0-9]{7}", flags=0).any():
+                    # pandas infers ns even when the extra digits are zero.
+                    target_unit = "ns"
                 else:
                     target_unit = "us"
                 data = data.astype(np.dtype(f"datetime64[{target_unit}]"))

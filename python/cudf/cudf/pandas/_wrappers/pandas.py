@@ -9,7 +9,6 @@ import inspect
 import operator
 import os
 import pickle
-import re
 
 import numpy as np
 import pandas as pd
@@ -157,7 +156,7 @@ Timedelta = make_final_proxy_type(
     "Timedelta",
     _Unusable,
     pd.Timedelta,
-    bases=(datetime.timedelta,),
+    bases=(pd.Timedelta,),
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
@@ -468,22 +467,6 @@ def _Index_values(self):
 
 
 def _construct_index(cls, args, kwargs):
-    if cls is cudf.DatetimeIndex and kwargs.get("dtype") is None:
-        data = args[0] if args else kwargs.get("data")
-        if (
-            isinstance(data, (list, tuple))
-            or (
-                isinstance(data, np.ndarray)
-                and data.ndim == 1
-                and data.dtype == np.dtype("object")
-            )
-        ) and any(
-            isinstance(value, str) and re.search(r"\.[0-9]{7,}", value)
-            for value in data
-        ):
-            raise NotImplementedError(
-                "Inferring high-precision datetime strings requires pandas"
-            )
     if PANDAS_GE_31 and cls is cudf.Index:
         data = args[0] if args else kwargs.get("data")
         dtype = args[1] if len(args) > 1 else kwargs.get("dtype")

@@ -8,7 +8,7 @@ import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
-from cudf.pandas.fast_slow_proxy import _State
+from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError, _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -48,3 +48,13 @@ def test_unicode_regex_escape_parity(storage, na_value, pattern, compiled):
         if escaped_literal:
             assert result._fsproxy_state is _State.FAST
         assert_eq(result._fsproxy_slow, expected_result)
+
+
+def test_regex_refusal_leaves_input_on_gpu(monkeypatch):
+    series = xpd.Series(["€"], dtype=pd.StringDtype(storage="python"))
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(
+        NotImplementedFallbackError, match="The function called was contains"
+    ):
+        series.str.contains(r"\u20ac")
+    assert series._fsproxy_state is _State.FAST

@@ -1929,8 +1929,9 @@ def test_fallback_raises_specific_error(
         monkeypatch.setattr(xpd.Series.mean, "_fsproxy_fast", mock_mean)
         monkeycontext.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
         s = xpd.Series([1, 2])
-        with pytest.raises(err, match="Falling back to the slow path"):
-            assert s.mean() == 1.5
+        with pytest.raises(err, match="The function called was mean"):
+            s.mean()
+        assert s._fsproxy_state is _State.FAST
 
     # Must explicitly undo the patch. Proxy dispatch doesn't work with monkeypatch contexts.
     monkeypatch.setattr(xpd.Series.mean, "_fsproxy_fast", cudf.Series.mean)

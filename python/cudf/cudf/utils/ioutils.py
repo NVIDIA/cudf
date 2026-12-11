@@ -1276,6 +1276,12 @@ GPU ``DataFrame`` object.
 
 Notes
 -----
+Keep local file contents stable during reads that infer categorical values.
+A producer can publish a new file by atomically replacing the pathname while
+the reader finishes reading the opened file. With KvikIO remote I/O enabled,
+a row-limited categorical read may use temporary disk space for skipped or
+filtered S3 data. The temporary file is released after the read.
+
 {remote_data_sources}
 
 Examples

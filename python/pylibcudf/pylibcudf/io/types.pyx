@@ -14,6 +14,7 @@ from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
 
+from pylibcudf.io._file_descriptor_source cimport file_descriptor_source
 from pylibcudf.io.datasource cimport Datasource
 
 from pylibcudf.libcudf.io.data_sink cimport data_sink
@@ -502,11 +503,6 @@ cdef class FilepathSource:
         self.size = size
 
 
-cdef extern from "cudf/io/detail/file_descriptor_source.hpp" namespace "cudf::io::detail":
-    cdef cppclass file_descriptor_source(datasource):
-        file_descriptor_source(int fd) except +
-
-
 cdef class SourceInfo:
     """
     A class containing details on a source to read from.
@@ -608,7 +604,6 @@ cdef class SourceInfo:
 
                 new_sources.append(buffer.read().encode())
             sources = new_sources
-            self.byte_sources = sources
         if isinstance(sources[0], bytes):
             self._init_byte_like_sources(sources, bytes)
         elif isinstance(sources[0], io.BytesIO):
@@ -643,6 +638,7 @@ cdef class SourceInfo:
             paths = self.c_obj.filepaths()
             result.local_file = open(paths[0].decode(), "rb")
             fd = result.local_file.fileno()
+            result.initial_stat = os.fstat(fd)
             descriptor_path = f"/proc/self/fd/{fd}"
             try:
                 source = SourceInfo([descriptor_path])
@@ -679,6 +675,7 @@ cdef class SourceInfo:
         cdef const unsigned char[::1] c_buffer
         cdef bint empty_buffer = True
 
+        self.byte_sources = sources
         for src in sources:
             if not isinstance(src, expected_type):
                 raise ValueError("All sources must be of the same type!")
@@ -725,13 +722,32 @@ cdef cppclass iobase_data_sink(data_sink):
 cdef class _OpenedFile(SourceInfo):
     cdef unique_ptr[datasource] file
     cdef object local_file
+    cdef object initial_stat
 
     @property
-    def version(self):
-        if self.local_file is not None:
-            stat = os.fstat(self.local_file.fileno())
-            return stat.st_size, stat.st_mtime_ns
-        return None
+    def changed(self):
+        if self.initial_stat is None:
+            return False
+        stat = os.fstat(self.local_file.fileno())
+        if (stat.st_size != self.initial_stat.st_size
+                or stat.st_mtime_ns != self.initial_stat.st_mtime_ns):
+            return True
+        if stat.st_ctime_ns == self.initial_stat.st_ctime_ns:
+            return False
+        # Renaming or unlinking the open inode changes its ctime, too.
+        try:
+            return os.path.samestat(stat, os.stat(self.local_file.name))
+        except FileNotFoundError:
+            return False
+
+    @staticmethod
+    def _from_file(file):
+        """Read a temporary binary file by descriptor and retain its owner."""
+        cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
+        result.local_file = file
+        result.file.reset(new file_descriptor_source(file.fileno()))
+        result.c_obj = move(source_info(result.file.get()))
+        return result
 
     def __init__(self, *args, **kwargs):
         raise TypeError("Use SourceInfo._open_file()")

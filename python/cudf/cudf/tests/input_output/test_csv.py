@@ -2550,7 +2550,7 @@ def test_csv_category_from_local_symlink(tmp_path, name):
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
 @pytest.mark.parametrize("stage", ["header", "category"])
-@pytest.mark.parametrize("change", ["replace", "rewrite"])
+@pytest.mark.parametrize("change", ["replace", "rewrite", "preserve-mtime"])
 def test_csv_category_detects_changed_file(
     tmp_path, monkeypatch, stage, change
 ):
@@ -2570,13 +2570,16 @@ def test_csv_category_detects_changed_file(
                 new_path.write_text(updated)
                 new_path.replace(path)
             else:
+                stat = path.stat()
                 path.write_text(updated)
+                if change == "preserve-mtime":
+                    os.utime(path, ns=(stat.st_atime_ns, stat.st_mtime_ns))
         return result
 
     monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
     dtype = [int, "category"] if stage == "header" else {"cat": "category"}
     with cudf.option_context("mode.pandas_compatible", True):
-        if change == "rewrite":
+        if change != "replace":
             with pytest.raises(OSError, match="CSV source changed"):
                 cudf.read_csv(path, dtype=dtype)
         else:
@@ -2768,6 +2771,7 @@ def test_csv_s3_category_older_single_get_api(tmp_path, monkeypatch):
     [
         "rows",
         "max-rows",
+        "skipped-prefix",
         "offset",
         "initial",
         "empty",
@@ -2791,6 +2795,11 @@ def test_csv_s3_category_bounded_reads(
     if selection == "max-rows":
         data = b"key,cat\n" + rows[: 17 * 8192]
         options["nrows"] = np.iinfo(np.int32).max
+    elif selection == "skipped-prefix":
+        data = rows * 5
+        options.update(
+            nrows=2, skiprows=160000, names=["key", "cat"], header=None
+        )
     elif selection in {"rows", "changed", "empty"}:
         data = (
             b'key,cat\n"' + b"q" * 66000 + b'\nblank",1.2-\n200,001\n' + rows
@@ -2816,6 +2825,21 @@ def test_csv_s3_category_bounded_reads(
         lambda sources: info([path] if sources == [uri] else sources),
     )
     requests = []
+    scratch_files = []
+    if selection == "skipped-prefix":
+        import tempfile
+        import weakref
+
+        temp_file = tempfile.TemporaryFile
+
+        def record_scratch(**kwargs):
+            file = temp_file(**kwargs)
+            scratch_files.append(weakref.ref(file))
+            return file
+
+        monkeypatch.setattr(
+            "cudf.io.csv.tempfile.TemporaryFile", record_scratch
+        )
     monkeypatch.setattr(
         fs,
         "info",
@@ -2852,6 +2876,9 @@ def test_csv_s3_category_bounded_reads(
             return
         actual = cudf.read_csv(uri, filesystem=fs, **options)
     assert_eq(expected, actual)
+    if selection == "skipped-prefix":
+        assert len(scratch_files) == 1
+        assert scratch_files[0]() is None
     if selection == "max-rows":
         assert requests == [(0, len(data) - 1)]
     elif selection == "empty" and not positional:
@@ -2862,8 +2889,9 @@ def test_csv_s3_category_bounded_reads(
             < sum(last - first + 1 for first, last in requests)
             < len(data) // 4
         )
-        if selection == "rows":
+        if selection in {"rows", "skipped-prefix"}:
             assert len(requests) > 1
+            assert max(last - first + 1 for first, last in requests) <= 1 << 20
             assert all(
                 first == previous + 1
                 for (_, previous), (first, _) in pairwise(requests)
@@ -3098,6 +3126,21 @@ def test_csv_positional_dtype_selected_names(usecols):
             "n": np.array([1, 2], dtype="int32"),
         }
     )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("header", [None, 0])
+def test_csv_positional_dtype_empty_names(header):
+    data = b"a,b\n1.2-,1\n003,2\n" if header == 0 else b"1.2-,1\n003,2\n"
+    options = {"names": [], "usecols": [0], "header": header}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            BytesIO(data), dtype=["category", int], **options
+        )
+        expected = cudf.read_csv(BytesIO(data), dtype="category", **options)
     assert_eq(expected, actual)
 
 

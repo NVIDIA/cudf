@@ -59,3 +59,36 @@ def test_merge_matches_missing_multiindex_keys(
         expected = expected_index.merge(expected_columns, how=how, **args)
         actual = actual_index.merge(actual_columns, how=how, **args)
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 missing MultiIndex merge keys"
+)
+@pytest.mark.parametrize("index_side", ["left", "right"])
+def test_outer_merge_widens_retained_nan_key(index_side, monkeypatch):
+    def merge(module):
+        data = module.DataFrame(
+            {"key": np.array([1.0, np.nan], dtype="float32"), "group": [1, 1]}
+        )
+        index = module.MultiIndex.from_arrays(
+            [[1.0, np.nan, 1e100], [1, 1, 1]], names=["key", "group"]
+        )
+        indexed = module.DataFrame({"value": [1, 2, 3]}, index=index)
+        if index_side == "right":
+            return data.merge(
+                indexed,
+                left_on=["key", "group"],
+                right_index=True,
+                how="outer",
+            )
+        return indexed.merge(
+            data, left_index=True, right_on=["key", "group"], how="outer"
+        )
+
+    expected = merge(pd)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    result = merge(xpd)
+    key = result._fsproxy_fast["key"]._column
+    assert key.null_count == 0
+    assert key.nan_count == 1
+    assert_eq(expected, result._fsproxy_slow)

@@ -317,6 +317,15 @@ class Merge:
         left_join_cols = []
         right_join_cols = []
 
+        def output_key(original, match, casted):
+            if original is match:
+                return casted
+            if self.how == "outer" and casted.dtype.kind == "f":
+                # Keep valid NaNs while widening for unmatched values
+                # that can come from the opposite side.
+                return original.astype(casted.dtype)
+            return original
+
         for left_key, right_key in zip(
             self._left_keys, self._right_keys, strict=True
         ):
@@ -367,8 +376,8 @@ class Merge:
             )
             left_join_cols.append(lcol_casted)
             right_join_cols.append(rcol_casted)
-            output_lcol = lcol if lmatch is not lcol else lcol_casted
-            output_rcol = rcol if rmatch is not rcol else rcol_casted
+            output_lcol = output_key(lcol, lmatch, lcol_casted)
+            output_rcol = output_key(rcol, rmatch, rcol_casted)
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -461,7 +470,6 @@ class Merge:
                 if left_rows is not None
                 else DataFrame._from_data({})
             )
-            del left_rows
             right_result = (
                 self.rhs._gather(
                     GatherMap.from_column_unchecked(
@@ -472,10 +480,32 @@ class Merge:
                 if right_rows is not None
                 else DataFrame._from_data({})
             )
-            del right_rows
-        result = DataFrame._from_data(
-            *self._merge_results(left_result, right_result)
-        )
+        data, index = self._merge_results(left_result, right_result)
+        if (
+            PANDAS_GE_31
+            and self.how == "outer"
+            and self._left_index_flag != self._right_index_flag
+        ):
+            if self._right_index_flag:
+                source, opposite = self.lhs, self.rhs
+                rows, unmatched = left_rows, self._left_unmatched
+            else:
+                source, opposite = self.rhs, self.lhs
+                rows, unmatched = right_rows, self._right_unmatched
+            if (
+                unmatched
+                and len(source)
+                and isinstance(opposite.index, cudf.MultiIndex)
+            ):
+                # pandas takes -1 as the last source index label in a
+                # mixed MultiIndex join, even though data cells stay null.
+                index = source.index._gather(
+                    rows.clip(-1, None), check_bounds=False
+                )
+            del rows
+        if self.how != "cross":
+            del left_rows, right_rows
+        result = DataFrame._from_data(data, index)
         if self.how == "cross" and result._num_columns == 0:
             from cudf.core.index import RangeIndex
 

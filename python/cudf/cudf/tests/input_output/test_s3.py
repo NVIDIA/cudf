@@ -4,6 +4,7 @@
 import uuid
 from contextlib import nullcontext
 from io import BytesIO, StringIO
+from itertools import pairwise
 
 import pandas as pd
 import pytest
@@ -818,3 +819,48 @@ def test_csv_streams_unlimited_direct_s3_skiprows(
     assert_eq(expected, actual)
     assert requests == [None]
     assert len(reads) > 1 and 0 < max(reads) < len(payload)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("positional", [False, True])
+def test_csv_streams_large_direct_s3_byte_range(
+    s3_bucket_public, monkeypatch, positional
+):
+    import s3fs
+
+    name = "range.csv"
+    payload = b"100,1.2-\n200,001\n" * (1 << 18)
+    etag = s3_bucket_public.put_object(Key=name, Body=payload).e_tag
+    offset, size = 123, (1 << 20) + 17
+    options = {
+        "header": None,
+        "names": ["id", "cat"],
+        "usecols": [1],
+        "dtype": [int, "category"] if positional else {"cat": "category"},
+        "byte_range": (offset, size),
+    }
+    ranges = []
+    call_s3 = s3fs.S3FileSystem._call_s3
+
+    async def record(fs, method, *args, **kwargs):
+        if method == "get_object":
+            assert kwargs["IfMatch"] == etag
+            bounds = kwargs["Range"].removeprefix("bytes=").split("-")
+            ranges.append(tuple(map(int, bounds)))
+        return await call_s3(fs, method, *args, **kwargs)
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "_call_s3", record)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        expected = cudf.read_csv(BytesIO(payload), **options)
+        actual = cudf.read_csv(
+            f"s3://{s3_bucket_public.name}/{name}", **options
+        )
+    assert_eq(expected, actual)
+    assert ranges[0][0] == offset - 1
+    assert offset + size <= ranges[-1][1] < len(payload) - 1
+    assert max(last - first + 1 for first, last in ranges) <= 1 << 20
+    assert all(left[1] + 1 == right[0] for left, right in pairwise(ranges))

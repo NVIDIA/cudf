@@ -125,6 +125,16 @@ def _write_csv_snapshot_block(file, data):
         remaining = remaining[written:]
 
 
+def _append_csv_range(file, read, start, length):
+    stop = start + length
+    for offset in range(start, stop, 1 << 20):
+        size = min(1 << 20, stop - offset)
+        data = read(offset, size)
+        if len(data) != size:
+            raise OSError("Incomplete CSV source read")
+        _write_csv_snapshot_block(file, data)
+
+
 def _spool_csv_range(file, readinto, start, length):
     # Reserve disk blocks before writing through the mapping, so a full
     # temporary filesystem reports a regular I/O error.
@@ -153,10 +163,13 @@ def _csv_scratch_source(scratch, snapshot_files):
 
 
 def _snapshot_csv_range(read, readinto, start, length, snapshot_files):
-    if readinto is None or length <= 1 << 20:
+    if length <= 1 << 20:
         return plc.io.SourceInfo([read(start, length)])
     scratch = snapshot_files.enter_context(tempfile.TemporaryFile(buffering=0))
-    _spool_csv_range(scratch, readinto, start, length)
+    if readinto is None:
+        _append_csv_range(scratch, read, start, length)
+    else:
+        _spool_csv_range(scratch, readinto, start, length)
     return _csv_scratch_source(scratch, snapshot_files)
 
 
@@ -221,13 +234,9 @@ def _snapshot_csv_windows(
             del data
         if readinto is None:
             # Versioned or conditional ranges can safely append their suffix.
-            for offset in range(length, next_length, block_size):
-                _write_csv_snapshot_block(
-                    scratch,
-                    read(
-                        start + offset, min(block_size, next_length - offset)
-                    ),
-                )
+            _append_csv_range(
+                scratch, read, start + length, next_length - length
+            )
         else:
             # A rerouted URI can lack a version or validator. Fetch the
             # complete candidate in one response directly into disk backing.

@@ -162,3 +162,22 @@ def test_series_drop_raises():
     actual = gs.drop("p", errors="ignore")
 
     assert_eq(actual, expect)
+
+
+@pytest.mark.parametrize("frame", [False, True])
+@pytest.mark.parametrize(
+    "positions",
+    [[], [0, 1], [3, 4], [1, 0], [0, 0], [0, 4], [1, 2], [0, 1, 2, 3, 4]],
+)
+def test_drop_datetime_frequency_at_edges(frame, positions):
+    index = pd.date_range(
+        "2024-03-29", periods=5, freq="D", tz="Europe/Paris", name="when"
+    )
+    source = pd.Series(range(5), index=index, name="x")
+    if frame:
+        source = source.to_frame()
+    labels = index[positions]
+    expected = source.drop(labels)
+    result = cudf.from_pandas(source).drop(labels)
+    assert_eq(result, expected)
+    assert result.index.freq == expected.index.freq

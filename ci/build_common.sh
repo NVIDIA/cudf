@@ -33,7 +33,7 @@ run_logged_build() (
 # even when one fails so their diagnostics and cleanup finish before we return.
 wait_for_builds() {
   local status=0
-  local pid log_file build_status
+  local pid log_file build_status build_result
   # A bare wait hides child failures; wait for every child before publishing artifacts.
   while [[ $# -gt 0 ]]; do
     pid=$1
@@ -41,10 +41,16 @@ wait_for_builds() {
     shift 2
     build_status=0
     wait "${pid}" || build_status=$?
-    printf '::group::%s (exit %s)\n' "${log_file}" "${build_status}"
+    build_result=PASSED
+    if [[ "${build_status}" != 0 ]]; then
+      build_result=FAILED
+    fi
+    printf '::group::%s: %s (exit %s)\n' "${build_result}" "${log_file}" "${build_status}"
     cat "${log_file}" || status=1
     printf '::endgroup::\n'
     if [[ "${build_status}" != 0 ]]; then
+      # Keep the annotation outside collapsed groups so the failed log is easy to find.
+      printf '::error title=Build failed::%s failed with exit code %s. See the FAILED log group above.\n' "${log_file}" "${build_status}"
       status=1
     fi
   done

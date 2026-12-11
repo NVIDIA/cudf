@@ -40,7 +40,7 @@ build:
       - AWS_SECRET_ACCESS_KEY
       - AWS_SESSION_TOKEN
       - SCCACHE_DIST_AUTH_TOKEN
-      # Pass through without hashing the per-build socket path.
+      # Use runtime passthrough so the random socket path does not invalidate the staging cache.
       - SCCACHE_SERVER_UDS
     env:
       CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}

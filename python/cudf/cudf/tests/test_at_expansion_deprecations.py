@@ -294,3 +294,24 @@ def test_at_catches_new_dtype_warning_after_reentrant_mutation(monkeypatch):
         ):
             frame.at[1, "x"] = 1.5
     assert_eq(frame, pd.DataFrame({"x": [1]}))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_at_keeps_write_from_new_dtype_warning(monkeypatch):
+    frame = cudf.DataFrame({"other": [0], "x": [1.0]})
+    seen = []
+
+    def on_warning(message, *args, **kwargs):
+        seen.append(str(message))
+        if "via .at" in str(message):
+            frame["x"] = cudf.Series([1], dtype="int64")
+        elif "incompatible dtype" in str(message):
+            frame.at[0, "other"] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", on_warning)
+        frame.at[1, "x"] = 1.5
+
+    assert len(seen) == 2
+    assert_eq(frame, pd.DataFrame({"other": [7.0, np.nan], "x": [1.0, 1.5]}))

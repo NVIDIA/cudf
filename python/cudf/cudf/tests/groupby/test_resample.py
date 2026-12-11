@@ -510,7 +510,10 @@ def test_resample_scan_retains_null_rows(operation, dtype, selection):
 @pytest.mark.parametrize(
     "distinguish", [False, True] if PANDAS_GE_31 else [False]
 )
-def test_resample_arrow_undefined_result_mask(operation, other, distinguish):
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resample_arrow_undefined_result_mask(
+    operation, other, distinguish, compatible
+):
     pdf = pd.DataFrame(
         {"v": pd.array([np.inf, other, None, 4.0], dtype="float64[pyarrow]")},
         index=pd.DatetimeIndex(
@@ -518,7 +521,7 @@ def test_resample_arrow_undefined_result_mask(operation, other, distinguish):
         ),
     )
     with (
-        cudf.option_context("mode.pandas_compatible", True),
+        cudf.option_context("mode.pandas_compatible", compatible),
         pd.option_context(
             "future.infer_freq_returns_offset",
             False,

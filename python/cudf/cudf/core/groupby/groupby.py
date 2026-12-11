@@ -1433,8 +1433,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                             result_col, agg_kind, result_col.is_valid()
                         )
                     if (
-                        get_option("mode.pandas_compatible")
-                        and isinstance(orig_dtype, pd.ArrowDtype)
+                        isinstance(orig_dtype, pd.ArrowDtype)
                         and orig_dtype.kind == "f"
                         and (
                             not PANDAS_GE_31

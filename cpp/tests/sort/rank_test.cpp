@@ -9,6 +9,7 @@
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/copying.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -939,4 +940,21 @@ TYPED_TEST(RankListAndStruct, min_desc_bottom_pct)
   cudf::test::fixed_width_column_wrapper<double> struct_rank{
     2.0 / 8.0, 1.0 / 8.0, 7.0 / 8.0, 5.0 / 8.0, 7.0 / 8.0, 5.0 / 8.0, 3.0 / 8.0, 4.0 / 8.0};
   this->run_all_tests(cudf::rank_method::MIN, desc_bottom, col_rank, struct_rank, true);
+}
+
+struct RankEmptyTest : public cudf::test::BaseFixture {};
+
+TEST_F(RankEmptyTest, EmptySliceOfNullableStructs)
+{
+  // https://github.com/rapidsai/cudf/issues/25966
+  auto child         = cudf::test::fixed_width_column_wrapper<int32_t>{{0, 1}, {false, true}};
+  auto structs       = cudf::test::structs_column_wrapper{{child}, {false, true}};
+  auto const empty   = cudf::slice(structs, {0, 0}).front();
+  auto const results = cudf::rank(empty,
+                                  cudf::rank_method::DENSE,
+                                  cudf::order::ASCENDING,
+                                  cudf::null_policy::EXCLUDE,
+                                  cudf::null_order::BEFORE,
+                                  false);
+  EXPECT_EQ(results->size(), 0);
 }

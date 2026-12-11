@@ -26,6 +26,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
 from cudf.utils._warnings import (
     _defer_pandas_31_deprecations,
+    _skip_delivered_deprecations,
     _warn_pandas_31_deprecation,
 )
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
@@ -173,7 +174,7 @@ def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
     warn_at_expansion(frame, staged)
     # A warning hook can mutate the live object. Apply the validated write
     # against its current values, suppressing the warnings already emitted.
-    with _defer_pandas_31_deprecations():
+    with _skip_delivered_deprecations(staged):
         frame.loc[key] = value
 
 

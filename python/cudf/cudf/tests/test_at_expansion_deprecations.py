@@ -254,3 +254,46 @@ def test_at_expanding_incompatible_dtype_warns_in_pandas_order(frame):
         str(w.message) for w in expected_warnings
     ]
     assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize(
+    "label", [np.int64(2), np.uint8(2), True, np.bool_(True)]
+)
+def test_loc_range_extension_integer_and_boolean_labels(label):
+    boolean = isinstance(label, (bool, np.bool_))
+    source = pd.DataFrame({"v": list(range(1 if boolean else 2))})
+    frame = cudf.from_pandas(source)
+    if isinstance(label, bool):
+        for obj in (source, frame):
+            with pytest.raises(KeyError, match="single bool"):
+                obj.loc[label] = [4]
+    elif isinstance(label, np.bool_):
+        with pytest.raises(TypeError, match="object storage"):
+            frame.loc[label] = [4]
+        assert_eq(source, frame)
+    else:
+        source.loc[label] = [4]
+        frame.loc[label] = [4]
+        assert isinstance(frame.index, cudf.RangeIndex)
+        assert_eq(source, frame)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_at_catches_new_dtype_warning_after_reentrant_mutation(monkeypatch):
+    frame = cudf.DataFrame({"x": [1.0]})
+
+    def on_warning(message, *args, **kwargs):
+        if "via .at" in str(message):
+            frame["x"] = cudf.Series([1], dtype="int64")
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        warnings.filterwarnings(
+            "error", message="Setting an item of incompatible dtype"
+        )
+        monkeypatch.setattr(warnings, "showwarning", on_warning)
+        with pytest.raises(
+            pd.errors.Pandas4Warning, match="incompatible dtype"
+        ):
+            frame.at[1, "x"] = 1.5
+    assert_eq(frame, pd.DataFrame({"x": [1]}))

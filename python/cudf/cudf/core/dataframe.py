@@ -698,7 +698,9 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
                     row, name, value
                 )
             indexing_utils.warn_at_expansion(frame, staged)
-        with indexing_utils._defer_pandas_31_deprecations():
+            with indexing_utils._skip_delivered_deprecations(staged):
+                self._set_expanding_value(row, name, value)
+        else:
             self._set_expanding_value(row, name, value)
 
     def _set_expanding_value(self, row, name, value):

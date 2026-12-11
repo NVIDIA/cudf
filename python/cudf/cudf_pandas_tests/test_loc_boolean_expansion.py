@@ -66,3 +66,10 @@ def test_at_expanding_boolean_only_falls_back_for_unassigned_rows(nrows):
         assert isinstance(actual._fsproxy_wrapped, pd.DataFrame)
         assert actual._fsproxy_slow["flag"].dtype == object
         assert actual._fsproxy_slow.at[1, "flag"] is np.nan
+
+
+def test_loc_numpy_boolean_row_preserves_object_index():
+    frames = [pd.DataFrame({"v": [1]}), xpd.DataFrame({"v": [1]})]
+    for frame in frames:
+        frame.loc[np.bool_(True)] = [4]
+    assert_eq(frames[0], frames[1]._fsproxy_slow)

@@ -150,3 +150,17 @@ def test_get_loc_multi_string(data, key):
         got = gi.get_loc(key)
 
         assert_eq(expected, got)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 partial-key semantics"
+)
+def test_get_loc_skips_uniqueness(monkeypatch):
+    index = cudf.MultiIndex.from_tuples([("a", 1), ("a", 1), ("b", 2)])
+
+    def unexpected(_):
+        pytest.fail("get_loc must not scan the entire index for unique labels")
+
+    monkeypatch.setattr(cudf.MultiIndex, "is_unique", property(unexpected))
+    assert index.get_loc(("b", 2)) == 2
+    assert index.get_loc(("a",)) == slice(0, 2)

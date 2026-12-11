@@ -2071,7 +2071,10 @@ class Index(SingleColumnFrame):
                 output = (
                     output[:break_idx].replace("'", "") + output[break_idx:]
                 )
-            elif PANDAS_GE_31:
+            elif PANDAS_GE_31 or isinstance(
+                preprocess.dtype.categories.dtype, IntervalDtype
+            ):
+                # Decoding interval categories can lose the mask on pandas 3.0.
                 # pandas 3.1 can wrap categories and ordered metadata onto
                 # separate lines. Splicing their final line into a repr built
                 # from decoded values loses categorical types and ordering.

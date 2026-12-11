@@ -8,6 +8,7 @@ import pytest
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import FallbackError
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -42,13 +43,24 @@ def test_index_localization_rejects_nat_sentinel(unit):
         (np.iinfo(np.int64).min + 1, "US/Pacific"),
     ],
 )
-def test_index_removing_timezone_rejects_wrap(ticks, timezone):
+def test_index_removing_timezone_rejects_wrap(ticks, timezone, monkeypatch):
     values = np.array([ticks], dtype="int64").view("M8[ns]")
     expected = pd.DatetimeIndex(values).tz_localize("UTC").tz_convert(timezone)
     actual = xpd.DatetimeIndex(values).tz_localize("UTC").tz_convert(timezone)
     assert isinstance(actual._fsproxy_wrapped, cudf.DatetimeIndex)
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         expected.tz_localize(None)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(FallbackError) as blocked:
+        actual.tz_localize(None)
+    if timezone == "US/Pacific":
+        # Historical offsets near the boundary require pandas' transition rules.
+        assert isinstance(blocked.value.__cause__, NotImplementedError)
+    else:
+        assert isinstance(
+            blocked.value.__cause__, pd.errors.OutOfBoundsDatetime
+        )
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK")
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         actual.tz_localize(None)
 

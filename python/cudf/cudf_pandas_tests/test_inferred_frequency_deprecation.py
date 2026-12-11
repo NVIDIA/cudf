@@ -153,3 +153,29 @@ def test_inferred_offset_preserves_nanoseconds_in_arithmetic():
         ).inferred_freq
         actual = offset + xpd.Timestamp(value)
     assert actual.value == expected.value
+
+
+@pytest.mark.parametrize("freq", ["ME", "-1ME"])
+@pytest.mark.parametrize("option", [None, False, True])
+def test_month_end_inference_stays_fast(monkeypatch, freq, option):
+    with disable_module_accelerator():
+        source = pd.date_range("2024-03-31 01:02:03", periods=5, freq=freq)
+    index = xpd.DatetimeIndex(source.to_numpy())
+    index._fsproxy_fast._freq = source.freq
+    assert index._fsproxy_state is _State.FAST
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pd.option_context("future.infer_freq_returns_offset", option):
+        with disable_module_accelerator():
+            expected = _capture(source)
+        actual = _capture(index)
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK")
+    assert actual == expected
+
+
+def test_month_end_inference_checks_complete_index(monkeypatch):
+    values = ["2024-01-31", "2024-02-29", "2024-03-31", "2024-05-31"]
+    index = xpd.DatetimeIndex(values)
+    index._fsproxy_fast._freq = pd.offsets.MonthEnd()
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(NotImplementedFallbackError):
+        _ = index.inferred_freq

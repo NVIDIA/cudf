@@ -239,3 +239,11 @@ def test_melt_named_value_axis_compatible_mode(melt):
         assert_eq(
             melt(frame, var_name="variable"), pdf.melt(var_name="variable")
         )
+
+
+@pytest.mark.parametrize("value_vars", [None, ["other"]])
+def test_melt_rejects_value_name_in_original_columns(value_vars):
+    source = pd.DataFrame({"value": [4], "other": [5]})
+    for frame in (source, cudf.from_pandas(source)):
+        with pytest.raises(ValueError, match=r"value_name.*cannot match"):
+            frame.melt(value_vars=value_vars)

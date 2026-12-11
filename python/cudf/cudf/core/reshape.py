@@ -682,6 +682,11 @@ def melt(
     1  b         B          3
     2  c         B          5
     """
+    if value_name in frame._data.to_pandas_index:
+        raise ValueError(
+            f"value_name ({value_name}) cannot match an element in "
+            "the DataFrame columns."
+        )
     if col_level is not None:
         raise NotImplementedError("col_level != None is not supported yet.")
 

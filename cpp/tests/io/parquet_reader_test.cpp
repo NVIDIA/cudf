@@ -51,10 +51,12 @@
 #include <format>
 #include <functional>
 #include <initializer_list>
+#include <iterator>
 #include <limits>
 #include <locale>
 #include <memory>
 #include <optional>
+#include <ranges>
 #include <span>
 #include <stdexcept>
 #include <string>
@@ -9405,4 +9407,38 @@ TEST_F(ParquetReaderTest, ArrowSchemaWithTrailingBytes)
       cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
       .build());
   EXPECT_EQ(result.tbl->get_column(0).type().id(), cudf::type_id::DURATION_SECONDS);
+}
+
+TEST_F(ParquetReaderTest, TimestampOverflowPolicyFilter)
+{
+  using cudf::io::overflow_policy;
+  // INT64 ms that overflows as us: the wrapped max statistic is negative and would prune the row
+  // group. Overflowing statistics must never prune, whatever the policy. The row filter then
+  // drops the overflowed row under WRAP (negative) and keeps it under SATURATE (int64 max)
+  constexpr auto max_ms = std::numeric_limits<int64_t>::max() / 1000;
+  auto const col =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ms, int64_t>({int64_t{1}, max_ms + 1});
+  auto const filepath =
+    write_parquet_temp_file(cudf::table_view{{col}}, "TimestampOverflowPolicyFilter.parquet");
+
+  auto literal_value =
+    cudf::timestamp_scalar<cudf::timestamp_us>(cudf::timestamp_us{cudf::timestamp_us::duration{5}});
+  auto literal       = cudf::ast::literal(literal_value);
+  auto const col_ref = cudf::ast::column_reference(0);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::GREATER, col_ref, literal);
+  for (auto const policy :
+       {overflow_policy::WRAP, overflow_policy::SATURATE, overflow_policy::THROW}) {
+    SCOPED_TRACE("policy = " + std::to_string(static_cast<int>(policy)));
+    auto const opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                        .timestamp_type(cudf::data_type{cudf::type_id::TIMESTAMP_MICROSECONDS})
+                        .timestamp_overflow_policy(policy)
+                        .filter(filter)
+                        .build();
+    if (policy == overflow_policy::THROW) {
+      EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
+    } else {
+      auto const expected_rows = policy == overflow_policy::SATURATE ? 2 : 1;
+      EXPECT_EQ(cudf::io::read_parquet(opts).tbl->num_rows(), expected_rows);
+    }
+  }
 }

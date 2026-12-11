@@ -539,6 +539,8 @@ class reader_impl {
   struct {
     // timestamp_type
     data_type timestamp_type;
+    // Policy for timestamps that overflow the output timestamp type
+    cudf::io::overflow_policy ts_overflow_policy;
     // decimal_width
     type_id decimal_width;
     // Use specified row selection

@@ -166,7 +166,8 @@ struct page_stats_caster : public stats_caster_base {
 
               // Also ignore INT96 min/max that cannot bound the converted values
               if (ignore_int96_min_max or
-                  int96_minmax_unusable<T>(colchunk.meta_data.type, min_value, max_value)) {
+                  timestamp_minmax_unusable<T>(
+                    colchunk.meta_data.type, ts_scale, min_value, max_value)) {
                 host_column<T>::set_min_max(
                   min, max, column_page_idx, std::nullopt, std::nullopt, false, {});
               } else {

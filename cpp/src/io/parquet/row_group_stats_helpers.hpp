@@ -127,7 +127,8 @@ struct row_group_stats_caster : public stats_caster_base {
               is_unordered_int96(source_metadata,
                                  colchunk.meta_data.type,
                                  std::distance(row_group.columns.begin(), col)) or
-              int96_minmax_unusable<T>(colchunk.meta_data.type, *min_value, *max_value);
+              timestamp_minmax_unusable<T>(
+                colchunk.meta_data.type, ts_scale, *min_value, *max_value);
             // Inexact (truncated) min == max does not mean the column chunk is constant. Spec
             // compliant writers never produce it, so ignore it
             auto const ignore_inexact_min_max =

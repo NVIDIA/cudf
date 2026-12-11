@@ -112,17 +112,31 @@ class stats_caster_base {
   }
 
   /**
-   * @brief Checks whether INT96 min/max statistics cannot bound the timestamps of type `T`
+   * @brief Checks whether timestamp min/max statistics cannot bound the timestamps of type `T`
    *
-   * This is the case if either bound is missing, has nanoseconds outside of a day so that it no
-   * longer orders like the converted values, or overflows `T` so that its rows would wrap around.
+   * For INT96, this is the case if either bound is missing, has nanoseconds outside of a day so
+   * that it no longer orders like the converted values, or overflows `T` so that its rows would
+   * wrap around. For INT64 upscaled by `ts_scale`, it is the case if either bound is missing or
+   * overflows, as a single bound does not show that the other values fit.
    */
   template <typename T>
-  [[nodiscard]] static bool int96_minmax_unusable(Type type,
-                                                  std::optional<std::vector<uint8_t>> const& min,
-                                                  std::optional<std::vector<uint8_t>> const& max)
+  [[nodiscard]] static bool timestamp_minmax_unusable(
+    Type type,
+    int32_t ts_scale,
+    std::optional<std::vector<uint8_t>> const& min,
+    std::optional<std::vector<uint8_t>> const& max)
   {
     if constexpr (cudf::is_timestamp<T>()) {
+      if (type == Type::INT64) {
+        return std::ranges::any_of(std::array{&min, &max}, [ts_scale](auto const* value) {
+          if (not value->has_value()) { return ts_scale > 0; }
+          return scale_timestamp(
+                   decode_fixed_width_value<int64_t>(value->value().data(), value->value().size()),
+                   ts_scale,
+                   cudf::io::overflow_policy::THROW)
+            .overflow;
+        });
+      }
       if (type != Type::INT96) { return false; }
       return std::ranges::any_of(std::array{&min, &max}, [](auto const* value) {
         if (not value->has_value()) { return true; }

@@ -9,6 +9,7 @@
 #include "page_state_composed.cuh"
 #include "page_string_utils.cuh"
 #include "parquet_gpu.hpp"
+#include "timestamp_utils.cuh"
 
 #include <cudf/detail/utilities/cuda.cuh>
 
@@ -388,23 +389,37 @@ struct delta_byte_array_decoder {
  * @param dtype_len Size in bytes of the output type
  * @param dtype_len_in Size in bytes of the physical type
  * @param is_decimal Whether the column is a decimal
+ * @param ts_scale Timestamp scale applied to 64-bit values, 0 if none
+ * @param ts_overflow_policy Policy for timestamps that overflow when scaled
+ * @return Whether upscaling the timestamp overflowed int64 under the `THROW` policy
  */
-__device__ inline void store_delta_binary_value(
-  void* dst, zigzag128_t val, uint32_t dtype_len, int32_t dtype_len_in, bool is_decimal)
+__device__ inline bool store_delta_binary_value(void* dst,
+                                                zigzag128_t val,
+                                                uint32_t dtype_len,
+                                                int32_t dtype_len_in,
+                                                bool is_decimal,
+                                                int32_t ts_scale,
+                                                cudf::io::overflow_policy ts_overflow_policy)
 {
   if (is_decimal) {
     auto const value = dtype_len_in == sizeof(int32_t)
                          ? static_cast<int64_t>(static_cast<int32_t>(val))
                          : static_cast<int64_t>(val);
     store_decimal(dst, dtype_len, [value]<typename T>() { return static_cast<T>(value); });
-    return;
+    return false;
   }
   switch (dtype_len) {
     case 1: *static_cast<int8_t*>(dst) = val; break;
     case 2: *static_cast<int16_t*>(dst) = val; break;
     case 4: *static_cast<int32_t*>(dst) = val; break;
-    case 8: *static_cast<int64_t*>(dst) = val; break;
+    case 8: {
+      auto const [scaled, overflow] =
+        scale_timestamp(static_cast<int64_t>(val), ts_scale, ts_overflow_policy);
+      *static_cast<int64_t*>(dst) = scaled;
+      return overflow;
+    }
   }
+  return false;
 }
 
 // Decode page data that is DELTA_BINARY_PACKED encoded. This encoding is
@@ -551,11 +566,15 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_block_size)
         if (dst_pos >= 0 && sp < target_pos) {
           void* const dst = nesting_info_base[leaf_level_index].data_out +
                             static_cast<size_t>(dst_pos) * s->output_cvt.dtype_len;
-          store_delta_binary_value(dst,
-                                   db->value_at(sp + skipped_leaf_values),
-                                   s->output_cvt.dtype_len,
-                                   s->output_cvt.dtype_len_in,
-                                   is_decimal);
+          if (store_delta_binary_value(dst,
+                                       db->value_at(sp + skipped_leaf_values),
+                                       s->output_cvt.dtype_len,
+                                       s->output_cvt.dtype_len_in,
+                                       is_decimal,
+                                       s->output_cvt.ts_scale,
+                                       s->setup.col.ts_overflow_policy)) {
+            s->set_error_code(decode_error::TIMESTAMP_OVERFLOW);
+          }
         }
       }
       if (warp.thread_rank() == 0) { s->progress.src_pos = src_pos + batch_size; }
@@ -699,6 +718,8 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
   auto const dtype_len_in = s->output_cvt.dtype_len_in;
   auto const is_decimal   = s->setup.col.logical_type.has_value() and
                           s->setup.col.logical_type->type == LogicalType::DECIMAL;
+  auto const ts_scale  = s->output_cvt.ts_scale;
+  auto const ts_policy = s->setup.col.ts_overflow_policy;
   auto const first_row = s->setup.first_row;
   uint32_t produced    = db->next_pass_start_idx();
   while (s->setup.error == 0 && s->progress.src_pos < s->progress.nz_count) {
@@ -720,7 +741,10 @@ CUDF_KERNEL void __launch_bounds__(decode_delta_binary_with_nz_map_block_size)
         dst_pos -= first_row;
         if (dst_pos >= 0) {
           void* const dst = data_out + static_cast<size_t>(dst_pos) * dtype_len;
-          store_delta_binary_value(dst, db->value_at(sp), dtype_len, dtype_len_in, is_decimal);
+          if (store_delta_binary_value(
+                dst, db->value_at(sp), dtype_len, dtype_len_in, is_decimal, ts_scale, ts_policy)) {
+            s->set_error_code(decode_error::TIMESTAMP_OVERFLOW);
+          }
         }
       }
       if (warp.thread_rank() == 0) { s->progress.src_pos = target_pos; }

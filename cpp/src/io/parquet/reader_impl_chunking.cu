@@ -538,7 +538,8 @@ void reader_impl::create_global_chunk_info()
                           chunk_info,
                           list_bytes_per_row_est,
                           schema.type == Type::BYTE_ARRAY and strings_to_categorical,
-                          rg.source_index);
+                          rg.source_index,
+                          _options.ts_overflow_policy);
     }
     // Adjust for skip_rows when updating the remaining rows after the first group
     remaining_rows -=

@@ -6857,3 +6857,36 @@ def test_parquet_row_groups_ignore_a_copied_fragment_range(tmp_path):
     result = cudf.read_parquet(fragment, row_groups=[1]).to_pandas()
     assert result.index.tolist() == [1]
     assert result["v"].tolist() == [2]
+
+
+@pytest.mark.parametrize(
+    "behavior, partitioned, replaces_root",
+    [
+        ("delete_matching", False, True),
+        ("delete_matching", True, False),
+        ("overwrite_or_ignore", False, False),
+        ("error", False, False),
+    ],
+)
+def test_pyarrow_range_writer_replacing_unreadable_fragments(
+    tmp_path, behavior, partitioned, replaces_root
+):
+    original = tmp_path / "old.parquet"
+    original.write_bytes(b"invalid footer")
+    frame = cudf.DataFrame(
+        {"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2, name="rows")
+    )
+    kwargs = {"engine": "pyarrow", "existing_data_behavior": behavior}
+    if partitioned:
+        kwargs["partition_cols"] = ["v"]
+    if replaces_root:
+        frame.to_parquet(tmp_path, **kwargs)
+        assert not original.exists()
+        pd.testing.assert_frame_equal(
+            pq.read_table(tmp_path).to_pandas(), frame.to_pandas()
+        )
+    else:
+        with pytest.raises(pa.ArrowInvalid):
+            frame.to_parquet(tmp_path, **kwargs)
+        assert list(tmp_path.rglob("*.parquet")) == [original]
+        assert original.read_bytes() == b"invalid footer"

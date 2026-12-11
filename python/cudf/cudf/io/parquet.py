@@ -1969,6 +1969,11 @@ def to_parquet(
             )
         physical_range_field = None
         metadata_range = False
+        partitioning = kwargs.get("partitioning")
+        existing_behavior = kwargs.get("existing_data_behavior")
+        replaces_root = existing_behavior == "delete_matching" and not (
+            partition_cols or partitioning
+        )
         check_range_layout = (
             engine == "pyarrow"
             and isinstance(df.index, RangeIndex)
@@ -2034,7 +2039,12 @@ def to_parquet(
                         storage_options=storage_options,
                         filesystem=filesystem,
                     )
-            if check_range_layout and existing_directory:
+            if (
+                check_range_layout
+                and existing_directory
+                and not replaces_root
+                and existing_behavior != "error"
+            ):
                 if filesystem is None:
                     filesystem, path = _parquet_fsspec_path(
                         path, storage_options
@@ -2123,23 +2133,13 @@ def to_parquet(
                 and index is not False
                 and isinstance(df.index, RangeIndex)
             ):
-                partitioning = kwargs.get("partitioning")
                 max_rows = kwargs.get("max_rows_per_file")
                 splits_rows = (
                     bool(partition_cols or partitioning)
                     or isinstance(max_rows, (int, np.integer))
                     and 0 < max_rows < len(df)
                 )
-                existing_behavior = kwargs.get("existing_data_behavior")
-                replaces_root = (
-                    existing_behavior == "delete_matching"
-                    and not (partition_cols or partitioning)
-                )
-                if (
-                    metadata_range
-                    and existing_behavior != "error"
-                    and not replaces_root
-                ):
+                if metadata_range:
                     if index is True or partition_cols or partitioning:
                         raise ValueError(
                             "Cannot add a physical or partitioned index to a "

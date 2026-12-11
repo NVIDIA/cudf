@@ -7765,32 +7765,51 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             decimal_types = (Decimal32Dtype, Decimal64Dtype, Decimal128Dtype)
 
             def split_selectors(selection):
-                if not is_list_like(selection):
+                if not pd.api.types.is_list_like(selection):  # noqa: TID251
                     selection = () if selection is None else (selection,)
                 regular = []
-                decimals = set()
+                native = set()
                 for spec in selection:
                     if isinstance(spec, type) and spec in decimal_types:
-                        decimals.add(spec)
+                        native.add(spec)
                     elif isinstance(spec, decimal_types):
-                        decimals.add(type(spec))
+                        native.add(type(spec))
+                    elif isinstance(spec, (ListDtype, StructDtype)):
+                        native.add(spec)
                     else:
                         regular.append(spec)
-                return regular, decimals
+                return regular, native
 
-            include, include_decimals = split_selectors(include)
-            exclude, exclude_decimals = split_selectors(exclude)
-            overlap = include_decimals & exclude_decimals
+            include, include_native = split_selectors(include)
+            exclude, exclude_native = split_selectors(exclude)
+            overlap = include_native & exclude_native
             if overlap:
                 raise ValueError(f"include and exclude overlap on {overlap}")
+
+            def native_match(dt, selectors):
+                if isinstance(dt, (ListDtype, StructDtype)):
+                    return dt in selectors
+                return type(dt) in selectors
+
             specs = [*include, *exclude]
             exact_categories = any(
-                isinstance(spec, (CategoricalDtype, pd.CategoricalDtype))
-                and spec.categories is not None
+                (
+                    isinstance(spec, CategoricalDtype)
+                    and spec._categories is not None
+                )
+                or (
+                    isinstance(spec, pd.CategoricalDtype)
+                    and spec.categories is not None
+                )
                 for spec in specs
             )
 
             def pandas_spec(spec):
+                if (
+                    isinstance(spec, CategoricalDtype)
+                    and spec._categories is None
+                ):
+                    return pd.CategoricalDtype(ordered=spec.ordered)
                 if spec is CategoricalDtype:
                     return pd.CategoricalDtype
                 if spec is IntervalDtype:
@@ -7830,13 +7849,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             meta_frame = pd.DataFrame(metadata)
             include = [pandas_spec(spec) for spec in include]
             exclude = [pandas_spec(spec) for spec in exclude]
-            if not include and include_decimals:
-                # With only native decimal families in include, apply any
-                # pandas exclusions just to the selected decimal columns.
+            if not include and include_native:
+                # With only native selectors in include, apply any
+                # pandas exclusions just to the selected columns.
                 positions = [
                     i
                     for i, (_, dt) in enumerate(self._dtypes)
-                    if type(dt) in include_decimals
+                    if native_match(dt, include_native)
                 ]
                 if exclude:
                     positions = (
@@ -7844,15 +7863,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         .select_dtypes(exclude=exclude)
                         .columns
                     )
-            elif include or exclude or not exclude_decimals:
+            elif include or exclude or not exclude_native:
                 positions = meta_frame.select_dtypes(
                     include=include, exclude=exclude
                 ).columns
-                if include_decimals:
+                if include_native:
                     extra = [
                         i
                         for i, (_, dt) in enumerate(self._dtypes)
-                        if type(dt) in include_decimals
+                        if native_match(dt, include_native)
                     ]
                     if exclude:
                         extra = (
@@ -7867,7 +7886,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             positions = [
                 i
                 for i, (_, dt) in enumerate(self._dtypes)
-                if i in selected and type(dt) not in exclude_decimals
+                if i in selected and not native_match(dt, exclude_native)
             ]
             result = self.iloc[:, positions]
             if not positions and self._data.rangeindex:
@@ -7929,6 +7948,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     f"{dtype.name!r} is too specific of a frequency, "
                     f"try passing {dtype.type.__name__!r}"
                 )
+            if isinstance(entry, str) and isinstance(dtype, pd.ArrowDtype):
+                return (dtype.type,)
             return (getattr(dtype, "numpy_dtype", dtype).type,)
 
         include, exclude = (

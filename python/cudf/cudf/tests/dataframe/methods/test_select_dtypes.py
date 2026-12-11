@@ -348,6 +348,7 @@ def test_category_family_selection_stays_on_device(monkeypatch):
     )
     assert list(frame.select_dtypes("number").columns) == ["n"]
     assert list(frame.select_dtypes("category").columns) == ["c"]
+    assert list(frame.select_dtypes(cudf.CategoricalDtype()).columns) == ["c"]
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 exact dtype matching")
@@ -394,3 +395,33 @@ def test_select_dtypes_mixed_decimal_and_nullable_int():
         "dec",
     ]
     assert list(frame.select_dtypes(exclude=selector).columns) == ["numpy"]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 selector handling")
+def test_native_nested_and_list_like_selectors():
+    frame = cudf.DataFrame({"i": [1], "s": [{"a": 1}], "l": [[2]]})
+    for compatible in (True, False):
+        with cudf.option_context("mode.pandas_compatible", compatible):
+            assert list(frame.select_dtypes({"int64"}).columns) == ["i"]
+            assert list(frame.select_dtypes(iter(["int64"])).columns) == ["i"]
+            assert list(
+                frame.select_dtypes(include=frame["s"].dtype).columns
+            ) == ["s"]
+            assert list(
+                frame.select_dtypes(
+                    exclude=[frame["s"].dtype, frame["l"].dtype]
+                ).columns
+            ) == ["i"]
+
+
+@pytest.mark.parametrize(
+    "selector", ["int64[pyarrow]", pd.ArrowDtype(pa.int64())]
+)
+def test_arrow_selector_string_and_instance(selector):
+    frame = pd.DataFrame(
+        {"n": [1], "a": pd.Series([2], dtype="int64[pyarrow]")}
+    )
+    assert_eq(
+        frame.select_dtypes(include=selector),
+        cudf.from_pandas(frame).select_dtypes(include=selector),
+    )

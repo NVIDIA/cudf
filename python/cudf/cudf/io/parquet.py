@@ -3055,15 +3055,14 @@ def _parquet_file_ranges(
 ):
     if len(descriptors) != len(sources):
         return None
-    default_ranges = all(
-        d["start"] == 0 and d["step"] == 1 and d["name"] is None
-        for d in descriptors
-    )
-    if default_ranges and not any(fragment_scopes):
+    use_descriptor = [
+        scoped or d["start"] != 0 or d["step"] != 1 or d["name"] is not None
+        for d, scoped in zip(descriptors, fragment_scopes, strict=True)
+    ]
+    if not any(use_descriptor):
         return None
 
-    ranges = [range(d["start"], d["stop"], d["step"]) for d in descriptors]
-    if rows_per_file is None:
+    if rows_per_file is None or len(rows_per_file) != len(descriptors):
         # Partial reads report only selected rows; empty projections report none.
         metadata = plc.io.parquet_metadata.read_parquet_metadata(
             plc.io.SourceInfo(sources)
@@ -3073,36 +3072,44 @@ def _parquet_file_ranges(
             sum(g["num_rows"] for g in itertools.islice(groups, n))
             for n in metadata.num_rowgroups_per_file()
         ]
-    # Some dataset writers copy the full input range into every fragment.
-    if [len(r) for r in ranges] != rows_per_file:
-        return None
-    if default_ranges and not row_groups and not all(fragment_scopes):
-        # Unmarked default ranges historically use dataset row positions.
-        start = 0
-        for i, fragment_scope in enumerate(fragment_scopes):
-            stop = start + rows_per_file[i]
-            if not fragment_scope:
-                ranges[i] = range(start, stop)
-            start = stop
+    ranges = []
+    offset = 0
+    for descriptor, num_rows, described in zip(
+        descriptors, rows_per_file, use_descriptor, strict=True
+    ):
+        labels = range(
+            descriptor["start"], descriptor["stop"], descriptor["step"]
+        )
+        if described and len(labels) == num_rows:
+            ranges.append(RangeIndex(labels, name=descriptor["name"]))
+        else:
+            # A copied dataset-wide range or an unmarked default range uses
+            # dataset positions, or file-local positions for explicit row groups.
+            start = 0 if row_groups else offset
+            ranges.append(RangeIndex(start, start + num_rows))
+        offset += num_rows
     return ranges
 
 
 def _slice_parquet_ranges(ranges, skip_rows, nrows):
     if len(ranges) == 1:
         stop = skip_rows + nrows if nrows >= 0 else None
-        return RangeIndex(ranges[0][skip_rows:stop])
+        return ranges[0][skip_rows:stop]
     selected = []
     for r in ranges:
         start = min(skip_rows, len(r))
         skip_rows -= start
         part = r[start : start + nrows if nrows >= 0 else None]
-        if part:
-            selected.append(RangeIndex(part))
+        if len(part):
+            selected.append(part)
         if nrows >= 0:
             nrows -= len(part)
         if nrows == 0:
             break
-    return concat(selected) if selected else RangeIndex(0)
+    if selected:
+        return concat(selected)
+    names = {r.name for r in ranges}
+    return RangeIndex(0, name=names.pop() if len(names) == 1 else None)
 
 
 def _process_metadata(
@@ -3217,14 +3224,18 @@ def _process_metadata(
                         selected = (
                             file_ranges[i][lo:hi]
                             if file_ranges is not None
-                            else range(lo, hi)
+                            else RangeIndex(lo, hi)
                         )
-                        filtered_idx.append(RangeIndex(selected))
+                        filtered_idx.append(selected)
 
                 if len(filtered_idx) > 0:
                     idx = concat(filtered_idx)
                 else:
                     idx = Index._from_column(column_empty(0))
+                    if file_ranges:
+                        idx.name = _slice_parquet_ranges(
+                            file_ranges, 0, 0
+                        ).name
             elif len(per_file_user_data) > 1 or df._num_columns:
                 # An individual fragment may carry its parent dataset's range.
                 if combine_ranges or len(per_file_user_data) == 1:
@@ -3262,13 +3273,9 @@ def _process_metadata(
                     fragment_scopes,
                 )
                 idx = _slice_parquet_ranges(
-                    file_ranges or [range(num_rows)], skip_rows, nrows
+                    file_ranges or [RangeIndex(num_rows)], skip_rows, nrows
                 )
 
-            if file_ranges is not None:
-                name = range_descriptors[0]["name"]
-                if all(d["name"] == name for d in range_descriptors):
-                    idx.name = name
             df.index = idx
         elif set(index_col).issubset(names):
             index_data = df[index_col]

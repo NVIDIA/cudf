@@ -6834,6 +6834,51 @@ def test_parquet_default_range_scope(tmp_path, writer, low_memory, select):
     ).read_pandas().to_pandas().index.tolist() == [0, 1, 2, 3]
 
 
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("external", ["default", "stale"])
+@pytest.mark.parametrize(
+    "selection", ["all", "prefix", "groups", "external_only"]
+)
+def test_parquet_mixed_range_descriptors(
+    tmp_path, low_memory, external, selection
+):
+    marked = tmp_path / "marked"
+    frame = cudf.DataFrame(
+        {"value": [0, 1]}, index=cudf.RangeIndex(10, 14, 2, name="rows")
+    )
+    frame.to_parquet(marked, engine="pyarrow", row_group_size=1)
+    (first,) = marked.glob("*.parquet")
+    second = tmp_path / "external.parquet"
+    source = pd.DataFrame({"value": [2, 3, 4, 5]})
+    if external == "stale":
+        source.index = pd.RangeIndex(20, 28, 2, name="rows")
+    else:
+        source = source.iloc[:2]
+    pq.write_table(
+        pa.Table.from_pandas(source).slice(0, 2), second, row_group_size=1
+    )
+
+    paths = [first, second]
+    kwargs = {}
+    name = None
+    if selection == "all":
+        labels, values = [10, 12, 2, 3], [0, 1, 2, 3]
+    elif selection == "prefix":
+        kwargs["nrows"] = 2
+        labels, values, name = [10, 12], [0, 1], "rows"
+    elif selection == "groups":
+        kwargs["row_groups"] = [[1], [0]]
+        labels, values = [12, 0], [1, 2]
+    else:
+        paths = [second]
+        labels, values = [0, 1], [2, 3]
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(paths, **kwargs).to_pandas()
+    assert result.index.tolist() == labels
+    assert result.index.name == name
+    assert result["value"].tolist() == values
+
+
 @pytest.mark.parametrize("writer", ["cudf", "pyarrow"])
 @pytest.mark.parametrize("low_memory", [False, True])
 def test_parquet_single_fragment_row_groups_range_scope(

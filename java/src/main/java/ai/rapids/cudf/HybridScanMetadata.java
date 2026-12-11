@@ -19,6 +19,14 @@ import org.slf4j.LoggerFactory;
  * the footer again. Native code can read the parsed footer in place through
  * {@link #getParquetMetadataAddress()}.
  *
+ * <p>The native class can hold the metadata of several Parquet files. This binding parses and
+ * exposes exactly one for now.
+ *
+ * <p>Readers built from this metadata share it.
+ * {@link HybridScanReader#setupPageIndex(HostMemoryBuffer)} writes the page index into this
+ * shared metadata, so the caller must not call it on one reader while another reader built from
+ * the same metadata is in use, or while native code reads {@link #getParquetMetadataAddress()}.
+ *
  * <p>The APIs in this file are experimental and subject to change.
  */
 @Experimental

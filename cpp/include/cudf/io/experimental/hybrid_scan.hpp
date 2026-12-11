@@ -29,6 +29,7 @@
  */
 
 namespace cudf::io::parquet {
+
 namespace detail {
 /**
  * @brief Internal parsed Parquet file metadata
@@ -97,10 +98,10 @@ struct dictionary_byte_range {
 /**
  * @brief Pre-parsed Parquet metadata, shareable by hybrid scan readers
  *
- * Parses each Parquet source's metadata once, without any post-processing or validation, so that
- * multiple hybrid scan readers can share them without re-parsing or deep copying. Each hybrid scan
- * reader can be constructed from any subset of the sources, and validates and interprets their
- * metadata with its own options.
+ * Parses each Parquet source's metadata once, without any reader-specific post-processing or
+ * cross-source validation, so that multiple hybrid scan readers can share them without re-parsing
+ * or deep copying. Each hybrid scan reader can be constructed from any subset of the sources, and
+ * validates and interprets their metadata with its own options.
  *
  * @code{.cpp}
  * // Parse metadata of all Parquet sources once
@@ -113,8 +114,8 @@ struct dictionary_byte_range {
  * @endcode
  *
  * @note A hybrid scan (multifile) reader may modify the shared metadata of its source(s) when
- * setting up their page index(es). Therefore, the caller must ensure thread safety across readers
- * sharing this metadata while any of them sets up its page index.
+ * setting up the corresponding page index(es). Therefore, the caller must ensure thread safety
+ * across readers sharing this metadata while any of them sets up its page index.
  */
 class hybrid_scan_metadata {
  public:

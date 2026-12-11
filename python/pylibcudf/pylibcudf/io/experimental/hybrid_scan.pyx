@@ -91,16 +91,16 @@ cdef vector[std_span_const_uint8_t] _byte_spans(list buffers) except *:
 cdef class HybridScanMetadata:
     """Pre-parsed Parquet metadata, shareable by hybrid scan readers.
 
-    Parses each Parquet source's metadata once, without any post-processing or
-    validation, so that multiple hybrid scan readers can share them without
-    re-parsing or deep copying. Each hybrid scan reader can be constructed from
-    any subset of the sources, and validates and interprets their metadata with
-    its own options.
+    Parses each Parquet source's metadata once, without any reader-specific
+    post-processing or cross-source validation, so that multiple hybrid scan
+    readers can share them without re-parsing or deep copying. Each hybrid scan
+    reader can be constructed from any subset of the sources, and validates and
+    interprets their metadata with its own options.
 
     A hybrid scan (multifile) reader may modify the shared metadata of its
-    source(s) when setting up their page index(es). Therefore, the caller must
-    ensure thread safety across readers sharing this metadata while any of them
-    sets up its page index.
+    source(s) when setting up the corresponding page index(es). Therefore, the
+    caller must ensure thread safety across readers sharing this metadata while
+    any of them sets up its page index.
 
     For details, see :cpp:class:`cudf::io::parquet::experimental::hybrid_scan_metadata`
 

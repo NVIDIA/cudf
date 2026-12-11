@@ -9,6 +9,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import TypeFallbackError
 from cudf.pandas.module_accelerator import disable_module_accelerator
 from cudf.testing import assert_eq
 
@@ -67,8 +68,11 @@ def test_categorical_timezone_csv_includes_offset(zone, na_rep, monkeypatch):
             pytest.raises(TypeError, match="Timestamp"),
         ):
             source.to_csv(na_rep=na_rep)
-        with pytest.raises(TypeError, match="Timestamp"):
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(TypeFallbackError) as exc:
             actual.to_csv(na_rep=na_rep)
+        assert isinstance(exc.value.__cause__, TypeError)
+        assert "Timestamp" in str(exc.value.__cause__)
 
 
 @pytest.mark.parametrize("as_index", [False, True])

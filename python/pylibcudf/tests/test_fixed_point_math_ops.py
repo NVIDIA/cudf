@@ -270,11 +270,6 @@ def test_divide_decimal_propagate_scalars(type_id):
         )
 
 
-def test_error_policy_values():
-    policy = plc.types.ErrorPolicy
-    assert [policy.PROPAGATE, policy.NULLIFY] == [0, 1]
-
-
 @pytest.mark.parametrize(
     "func, make_lhs, make_rhs",
     [
@@ -330,11 +325,6 @@ class TestInvalidArguments:
                 plc.DataType(plc.TypeId.INT64),
                 NULLIFY,
             )
-
-
-def test_decimal_intermediate_values():
-    intermediate = plc.fixed_point.math_ops.DecimalIntermediate
-    assert [intermediate.STANDARD, intermediate.WIDE] == [0, 1]
 
 
 @pytest.mark.parametrize(

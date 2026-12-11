@@ -256,13 +256,15 @@ class regex_parser {
     }
   }
 
-  // for \s and \S
+  // for \s and \S: [\t\n\x0B\f\r ]
   void add_ascii_space_class(std::vector<reclass_range>& ranges, bool negated = false)
   {
     if (!negated) {
-      ranges.push_back({'\t', ' '});
+      ranges.push_back({'\t', '\r'});
+      ranges.push_back({' ', ' '});
     } else {
       ranges.push_back({0, '\t' - 1});
+      ranges.push_back({'\r' + 1, ' ' - 1});
       ranges.push_back({' ' + 1, MAX_REGEX_CHAR});
     }
   }

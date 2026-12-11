@@ -15,3 +15,13 @@ def test_native_non_native_byteorder_input_values(dtype):
     with cudf.option_context("mode.pandas_compatible", False):
         actual = cudf.Series(values)
     assert_eq(actual, pd.Series(values.astype(values.dtype.newbyteorder("="))))
+
+
+@pytest.mark.parametrize("columns", [["ok"], ["missing", "ok"], []])
+def test_pandas_frame_constructor_projects_before_column_conversion(columns):
+    source = pd.DataFrame(
+        {"be": np.array([1, 256], dtype=">i4"), "ok": [2, 3]}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(source, columns=columns)
+    assert_eq(actual, pd.DataFrame(source, columns=columns))

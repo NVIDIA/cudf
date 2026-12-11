@@ -1212,6 +1212,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
+                if columns is not None:
+                    data = data.reindex(columns=columns)
                 cols = {}
                 for i, (_, col_value) in enumerate(data.items()):
                     if (

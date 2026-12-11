@@ -100,12 +100,54 @@ def test_from_arrow_supported_stays_on_gpu(values, monkeypatch):
 
 
 @pytest.mark.parametrize("box", ["frame", "series"])
-def test_pandas_byteorder_native_override_stays_on_gpu(box, monkeypatch):
+@pytest.mark.parametrize("wrapped", [False, True])
+def test_pandas_byteorder_native_override_stays_on_gpu(
+    box, wrapped, monkeypatch
+):
     source = pd.Series(np.array([1, 256], dtype=">i4"), name="a")
     if box == "frame":
         source = source.to_frame()
     expected = pd.DataFrame(source, dtype="float64")
+    if wrapped:
+        source = (
+            xpd.DataFrame(source) if box == "frame" else xpd.Series(source)
+        )
+        assert source._fsproxy_state is _State.SLOW
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = xpd.DataFrame(source, dtype="float64")
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+def test_from_arrow_preserves_duplicate_names(monkeypatch):
+    table = pa.Table.from_arrays([[1, 2], [3, 4]], names=["a", "a"])
+    with disable_module_accelerator():
+        expected = pd.DataFrame.from_arrow(table)
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(
+            NotImplementedFallbackError, match="unique column names"
+        ):
+            xpd.DataFrame.from_arrow(table)
+    actual = xpd.DataFrame.from_arrow(table)
+    assert actual._fsproxy_state is _State.SLOW
+    assert_eq(actual._fsproxy_wrapped, expected)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize("columns", [["ok"], ["missing", "ok"], []])
+def test_frame_projection_skips_non_native_column(
+    wrapped, columns, monkeypatch
+):
+    source = pd.DataFrame(
+        {"be": np.array([1, 256], dtype=">i4"), "ok": [2, 3]}
+    )
+    expected = pd.DataFrame(source, columns=columns)
+    if wrapped:
+        source = xpd.DataFrame(source)
+        assert source._fsproxy_state is _State.SLOW
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame(source, columns=columns)
     assert actual._fsproxy_state is _State.FAST
     assert_eq(actual._fsproxy_slow, expected)

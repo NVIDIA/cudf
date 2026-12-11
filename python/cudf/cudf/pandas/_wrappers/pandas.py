@@ -18,7 +18,6 @@ import pyarrow as pa
 # I suspect it relates to pyarrow's pandas-shim that gets imported
 # with this module https://github.com/NVIDIA/cudf/issues/14521#issue-2015198786
 import pyarrow.dataset as ds  # noqa: F401
-from pandas._config import using_string_dtype
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
 from pandas.compat._optional import import_optional_dependency
@@ -324,6 +323,10 @@ def _dataframe_from_arrow(data):
         raise NotImplementedError(
             "Arrow conversion requires pandas schema handling"
         )
+    if len(set(data.column_names)) != data.num_columns:
+        raise NotImplementedError(
+            "Arrow conversion requires unique column names"
+        )
     for col in data.columns:
         typ = col.type
         if (
@@ -332,7 +335,7 @@ def _dataframe_from_arrow(data):
             or pa.types.is_boolean(typ)
             and not col.null_count
             or (pa.types.is_string(typ) or pa.types.is_large_string(typ))
-            and using_string_dtype()
+            and isinstance(cudf.api.types.pandas_dtype(str), pd.StringDtype)
             or pa.types.is_timestamp(typ)
             and typ.tz is None
             or pa.types.is_duration(typ)
@@ -2796,6 +2799,7 @@ for typ in _PANDAS_OBJ_INTERMEDIATE_TYPES:
 # Save the original __init__ methods
 _original_Series_init = cudf.Series.__init__
 _original_DataFrame_init = cudf.DataFrame.__init__
+_original_proxy_dataframe_init = DataFrame.__init__
 _original_Index_init = cudf.Index.__init__
 _original_from_pandas = cudf.from_pandas
 
@@ -2892,10 +2896,31 @@ def wrap_from_pandas_multiindex(original_call):
     return wrapped_from_pandas_multiindex
 
 
+def _dataframe_constructor_data(data, columns, dtype):
+    if (
+        (columns is not None or dtype is not None)
+        and is_proxy_object(data)
+        and isinstance(data._fsproxy_wrapped, (pd.Series, pd.DataFrame))
+    ):
+        # Apply projection and casting before requiring GPU-representable data.
+        return data._fsproxy_wrapped
+    return data
+
+
+@functools.wraps(pd.DataFrame.__init__)
+def _proxy_dataframe_init(
+    self, data=None, index=None, columns=None, dtype=None, copy=None
+):
+    data = _dataframe_constructor_data(data, columns, dtype)
+    _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
+
+
 @functools.wraps(_original_DataFrame_init)
 def DataFrame_init_(
     self, data=None, index=None, columns=None, *args, **kwargs
 ):
+    dtype = args[0] if args else kwargs.get("dtype")
+    data = _dataframe_constructor_data(data, columns, dtype)
     data_is_proxy = is_proxy_object(data)
 
     if data_is_proxy:
@@ -2927,6 +2952,7 @@ def initial_setup():
     """
     cudf.Series.__init__ = wrap_init(_original_Series_init)
     cudf.Index.__init__ = wrap_init(_original_Index_init)
+    DataFrame.__init__ = _proxy_dataframe_init
     cudf.DataFrame.__init__ = DataFrame_init_
     cudf.from_pandas = wrap_from_pandas(_original_from_pandas)
     cudf.set_option("mode.pandas_compatible", True)

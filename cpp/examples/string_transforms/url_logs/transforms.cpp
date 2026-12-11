@@ -48,7 +48,7 @@ constexpr std::string_view usage =
 // Extracts RFC 3986-style hierarchical URI components from unstructured log lines.
 [[nodiscard]] std::unique_ptr<cudf::table> run_regex(cudf::column_view input,
                                                      cuda::stream_ref stream,
-                                                     rmm::device_async_resource_ref mr)
+                                                     cudf::memory_resources mr)
 {
   // Derived from RFC 3986 Appendix B (https://www.rfc-editor.org/info/rfc3986/#page-50). The
   // authority capture is expanded into optional userinfo plus host and port, and Appendix C
@@ -67,7 +67,7 @@ constexpr std::string_view usage =
 // Decomposes key-value URL tokens using only precompiled libcudf string primitives.
 [[nodiscard]] std::unique_ptr<cudf::table> run_precompiled(cudf::column_view input,
                                                            cuda::stream_ref stream,
-                                                           rmm::device_async_resource_ref mr)
+                                                           cudf::memory_resources mr)
 {
   // Materialize the delimiters used by each partitioning stage.
   auto empty            = cudf::string_scalar{"", true, stream, mr};
@@ -194,7 +194,7 @@ constexpr std::string_view usage =
 // Runs the two exports from the precompiled URL-parser module.
 [[nodiscard]] std::unique_ptr<cudf::table> run_jit(cudf::column_view input,
                                                    cuda::stream_ref stream,
-                                                   rmm::device_async_resource_ref mr)
+                                                   cudf::memory_resources mr)
 {
   cudf::transform_output const size_spec{cudf::data_type{cudf::type_id::INT32},
                                          cudf::output_nullability::ALL_VALID};
@@ -297,7 +297,7 @@ try {
   // Tracks measured work; nested allocations also update whole_stats.
   rmm::mr::statistics_resource_adaptor measured_stats{whole_mr};
   auto measured_mr   = rmm::device_async_resource_ref{measured_stats};
-  auto run_transform = [&](rmm::device_async_resource_ref mr) {
+  auto run_transform = [&](cudf::memory_resources mr) {
     if (impl == "regex") {
       return run_regex(input_view, stream, mr);
     } else if (impl == "precompiled") {

@@ -321,7 +321,10 @@ ConfigureTest(CLAMP_TEST replace/clamp_test.cpp)
 
 # ##################################################################################################
 # * fixed_point tests -----------------------------------------------------------------------------
-ConfigureTest(FIXED_POINT_TEST fixed_point/fixed_point_tests.cpp fixed_point/fixed_point_tests.cu)
+ConfigureTest(
+  FIXED_POINT_TEST fixed_point/fixed_point_tests.cpp fixed_point/fixed_point_tests.cu
+  fixed_point/math_ops_tests.cpp
+)
 
 # ##################################################################################################
 # * unary tests -----------------------------------------------------------------------------------
@@ -374,6 +377,7 @@ ConfigureTest(
   interop/from_arrow_host_test.cpp
   interop/from_arrow_stream_test.cpp
   interop/dlpack_test.cpp
+  interop/packed_arrow_host_test.cpp
   EXTRA_LIBS
   nanoarrow::nanoarrow
 )
@@ -517,6 +521,13 @@ ConfigureTest(
 )
 
 # ##################################################################################################
+# * memory resources tests ------------------------------------------------------------------------
+ConfigureTest(
+  MEMORY_RESOURCES_TEST memory_resources/bitmask_tests.cpp memory_resources/column_tests.cpp
+  memory_resources/operations_tests.cpp memory_resources/strings_tests.cpp
+)
+
+# ##################################################################################################
 # * span tests -------------------------------------------------------------------------------
 
 ConfigureTest(SPAN_TEST utilities_tests/span_tests.cu)
@@ -556,6 +567,8 @@ ConfigureTest(TABLE_TEST table/table_tests.cpp table/table_view_tests.cu)
 # * row operator tests ----------------------------------------------------------------------------
 ConfigureTest(
   ROW_OPERATOR_TEST
+  row_operator/equal_scale_ordering_tests.cu
+  row_operator/equal_scale_type_validation_tests.cu
   row_operator/row_operator_tests.cu
   row_operator/nan_tests.cpp
   row_operator/self_comparison_utilities.cu
@@ -690,6 +703,7 @@ ConfigureTest(
   large_strings/bpe_tests.cpp
   large_strings/merge_tests.cpp
   large_strings/parquet_tests.cpp
+  large_strings/repeat_tests.cpp
   large_strings/replace_tests.cpp
   large_strings/reshape_tests.cpp
   large_strings/split_strings_tests.cpp
@@ -818,6 +832,7 @@ ConfigureTest(STREAM_COPYING_TEST streams/copying_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_DATETIME_TEST streams/datetime_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_DICTIONARY_TEST streams/dictionary_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_FILLING_TEST streams/filling_test.cpp STREAM_MODE testing)
+ConfigureTest(STREAM_FIXED_POINT_TEST streams/fixed_point_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_GROUPBY_TEST streams/groupby_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_HASHING_TEST streams/hash_test.cpp STREAM_MODE testing)
 ConfigureTest(STREAM_INTEROP streams/interop_test.cpp STREAM_MODE testing)

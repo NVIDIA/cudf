@@ -12,7 +12,7 @@
 # supported by cudf-polars.
 #
 # Usage:
-#    uv run .agents/skills/update-cudf-polars-polars-tests-selection/prune-run-list.py
+#    uv run .agents/skills/update-cudf-polars-polars-tests-selection/scripts/prune-run-list.py
 
 import json
 import tomllib
@@ -21,7 +21,7 @@ from pathlib import Path
 from packaging.requirements import Requirement
 from packaging.version import Version
 
-REPO_ROOT = Path(__file__).resolve().parents[3]
+REPO_ROOT = Path(__file__).resolve().parents[4]
 PYPROJECT = REPO_ROOT / "python" / "cudf_polars" / "pyproject.toml"
 RUN_LIST = REPO_ROOT / "ci" / "cudf_polars" / "gpu_test_run_list.json"
 

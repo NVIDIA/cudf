@@ -152,6 +152,7 @@ enum class decode_error : kernel_error::value_type {
 enum class encode_error : kernel_error::value_type {
   PAGE_SIZE_OVERFLOW         = 0x1,
   COLUMN_CHUNK_SIZE_OVERFLOW = 0x2,
+  PAGE_DATA_OVERRUN          = 0x4,
 };
 
 /**
@@ -1124,9 +1125,14 @@ void decode_delta_binary(cudf::detail::hostdevice_span<PageInfo> pages,
  * @param[in] min_row Minimum number of rows to read
  * @param[in] level_type_size Size in bytes of the type for level decoding
  * @param[in] page_mask Boolean vector indicating which pages need to be decoded
+ * @param[in] has_flat_nz_map Whether any DELTA_BYTE_ARRAY page of this subpass carries a flat nz
+ * map
+ * @param[in] needs_level_decoder Whether any DELTA_BYTE_ARRAY page of this subpass lacks a flat nz
+ * map
  * @param[out] initial_str_offsets Vector to store the initial offsets for large nested string cols
  * @param[out] error_code Error code for kernel failures
- * @param[in] stream CUDA stream to use
+ * @param[in] stream CUDA stream for the level-decoding kernel
+ * @param[in] consumer_stream Stream for the nz map consumer, ordered after the producer
  */
 void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                              cudf::detail::hostdevice_span<ColumnChunkDesc const> chunks,
@@ -1134,9 +1140,12 @@ void decode_delta_byte_array(cudf::detail::hostdevice_span<PageInfo> pages,
                              size_t min_row,
                              int level_type_size,
                              cudf::device_span<bool const> page_mask,
+                             bool has_flat_nz_map,
+                             bool needs_level_decoder,
                              cudf::device_span<size_t> initial_str_offsets,
                              kernel_error::pointer error_code,
-                             cuda::stream_ref stream);
+                             cuda::stream_ref stream,
+                             cuda::stream_ref consumer_stream);
 
 /**
  * @brief Launches kernel for reading the DELTA_LENGTH_BYTE_ARRAY column data stored in the pages
@@ -1392,6 +1401,8 @@ void InitEncoderPages(cudf::detail::device_2dspan<EncColumnChunk> chunks,
  * @param[out] comp_in Compressor input buffers
  * @param[out] comp_out Compressor output buffers
  * @param[out] comp_res Compressor results
+ * @param[out] error_code Error code set to `PAGE_DATA_OVERRUN` if a page's encoded data exceeds
+ * its buffer
  * @param[in] stream CUDA stream to use
  */
 void EncodePages(device_span<EncPage> pages,
@@ -1399,6 +1410,7 @@ void EncodePages(device_span<EncPage> pages,
                  device_span<device_span<uint8_t const>> comp_in,
                  device_span<device_span<uint8_t>> comp_out,
                  device_span<cudf::io::detail::codec_exec_result> comp_res,
+                 kernel_error::pointer error_code,
                  cuda::stream_ref stream);
 
 /**

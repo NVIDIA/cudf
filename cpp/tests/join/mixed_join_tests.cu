@@ -30,6 +30,7 @@
 
 #include <rmm/exec_policy.hpp>
 
+#include <cuda/iterator>
 #include <thrust/device_vector.h>
 #include <thrust/execution_policy.h>
 #include <thrust/host_vector.h>
@@ -396,7 +397,7 @@ struct MixedJoinPairReturnTest : public MixedJoinTest<T> {
    * It should be a simply forwarding of arguments to the appropriate cudf
    * mixed join size computation API.
    */
-  virtual std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<cudf::size_type>>> join_size(
+  virtual std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<cudf::size_type>>> join_size(
     cudf::table_view left_equality,
     cudf::table_view right_equality,
     cudf::table_view left_conditional,
@@ -474,7 +475,7 @@ struct MixedInnerJoinTest : public MixedJoinPairReturnTest<T> {
     return mixed_result;
   }
 
-  std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<cudf::size_type>>> join_size(
+  std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<cudf::size_type>>> join_size(
     cudf::table_view left_equality,
     cudf::table_view right_equality,
     cudf::table_view left_conditional,
@@ -1210,7 +1211,7 @@ struct MixedLeftJoinTest : public MixedJoinPairReturnTest<T> {
     return mixed_result;
   }
 
-  std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<cudf::size_type>>> join_size(
+  std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<cudf::size_type>>> join_size(
     cudf::table_view left_equality,
     cudf::table_view right_equality,
     cudf::table_view left_conditional,
@@ -1446,7 +1447,7 @@ struct MixedFullJoinTest : public MixedJoinPairReturnTest<T> {
       left_equality, right_equality, left_conditional, right_conditional, predicate, compare_nulls);
   }
 
-  std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<cudf::size_type>>> join_size(
+  std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<cudf::size_type>>> join_size(
     cudf::table_view left_equality,
     cudf::table_view right_equality,
     cudf::table_view left_conditional,
@@ -2120,6 +2121,90 @@ TYPED_TEST(MixedLeftAntiJoinTest, MixedLeftAntiJoinGatherMap)
              {1},
              left_one_greater_right_one,
              {0, 1, 3, 4, 5, 6, 9});
+}
+
+struct MixedLeftSemiAntiJoinLargeTest : public cudf::test::BaseFixture {};
+
+TEST_F(MixedLeftSemiAntiJoinLargeTest, MoreRowsThanResidentThreads)
+{
+  // The semi/anti join probe kernel launches no more blocks than can be resident on the device
+  // and loops over the remaining rows. Use a left table larger than any GPU's resident thread
+  // count so that each thread processes several rows.
+  auto constexpr num_left  = 1 << 20;
+  auto constexpr num_keys  = 1000;
+  auto constexpr num_right = num_keys / 2;
+
+  // left row i: key = i % num_keys, value = i (null for every 7th row when nullable)
+  // right row k: key = k, value = k * num_keys
+  // A left row matches when its key is in the right table and its value is greater than the
+  // value of the right row with that key.
+  std::vector<int32_t> left_key_data(num_left);
+  std::vector<int32_t> left_value_data(num_left);
+  std::vector<int32_t> right_value_data(num_right);
+  for (int32_t i = 0; i < num_left; ++i) {
+    left_key_data[i]   = i % num_keys;
+    left_value_data[i] = i;
+  }
+  for (int32_t k = 0; k < num_right; ++k) {
+    right_value_data[k] = k * num_keys;
+  }
+  auto const left_keys =
+    cudf::test::fixed_width_column_wrapper<int32_t>(left_key_data.begin(), left_key_data.end());
+  auto const right_keys = cudf::test::fixed_width_column_wrapper<int32_t>(
+    cuda::counting_iterator<int32_t>(0), cuda::counting_iterator<int32_t>(num_right));
+  auto const right_values = cudf::test::fixed_width_column_wrapper<int32_t>(
+    right_value_data.begin(), right_value_data.end());
+
+  auto const left_value_ref  = cudf::ast::column_reference(0, cudf::ast::table_reference::LEFT);
+  auto const right_value_ref = cudf::ast::column_reference(0, cudf::ast::table_reference::RIGHT);
+  auto const predicate =
+    cudf::ast::operation(cudf::ast::ast_operator::GREATER, left_value_ref, right_value_ref);
+
+  // Covers both the nullable and non-nullable kernel instantiations
+  for (bool const nullable : {false, true}) {
+    auto const is_valid = [nullable](int32_t i) { return !nullable || i % 7 != 0; };
+    std::vector<bool> left_validity(num_left);
+    for (int32_t i = 0; i < num_left; ++i) {
+      left_validity[i] = is_valid(i);
+    }
+    auto const left_values = cudf::test::fixed_width_column_wrapper<int32_t>(
+      left_value_data.begin(), left_value_data.end(), left_validity.begin());
+
+    std::vector<cudf::size_type> expected_semi;
+    std::vector<cudf::size_type> expected_anti;
+    for (int32_t i = 0; i < num_left; ++i) {
+      auto const key     = i % num_keys;
+      auto const matches = key < num_right && is_valid(i) && i > key * num_keys;
+      (matches ? expected_semi : expected_anti).push_back(i);
+    }
+
+    auto const left_equality      = cudf::table_view{{left_keys}};
+    auto const right_equality     = cudf::table_view{{right_keys}};
+    auto const left_conditional   = cudf::table_view{{left_values}};
+    auto const right_conditional  = cudf::table_view{{right_values}};
+    auto const sorted_host_result = [](auto const& result) {
+      auto indices = cudf::detail::make_std_vector<cudf::size_type>(
+        cudf::device_span<cudf::size_type const>(*result), cudf::get_default_stream());
+      std::sort(indices.begin(), indices.end());
+      return indices;
+    };
+
+    auto const semi = cudf::mixed_left_semi_join(left_equality,
+                                                 right_equality,
+                                                 left_conditional,
+                                                 right_conditional,
+                                                 predicate,
+                                                 cudf::null_equality::UNEQUAL);
+    EXPECT_EQ(sorted_host_result(semi), expected_semi) << "nullable=" << nullable;
+
+    auto const anti = cudf::mixed_left_anti_join(left_equality,
+                                                 right_equality,
+                                                 left_conditional,
+                                                 right_conditional,
+                                                 predicate,
+                                                 cudf::null_equality::UNEQUAL);
+    EXPECT_EQ(sorted_host_result(anti), expected_anti) << "nullable=" << nullable;
+  }
 }
 
 struct FilteredFullJoinTest : public cudf::test::BaseFixture {

@@ -1073,20 +1073,32 @@ class DatetimeColumn(TemporalBaseColumn):
         ):
             ticks = cast("NumericalColumn", self.astype(np.dtype(np.int64)))
             lower, upper = ticks.minmax()
-            one_day = {
-                "s": 86_400,
-                "ms": 86_400_000,
-                "us": 86_400_000_000,
-                "ns": 86_400_000_000_000,
-            }[self.time_unit]
+            ticks_per_second = (
+                unit_to_nanoseconds_conversion["s"]
+                // unit_to_nanoseconds_conversion[self.time_unit]
+            )
+            one_day = 86_400 * ticks_per_second
             limits = np.iinfo(np.int64)
             if lower <= limits.min + one_day or upper >= limits.max - one_day:
                 _, offsets = _get_tz_data(tzname)
-                if len(offsets) == 1 and (
-                    removing_timezone
-                    or offsets.element_indexing(0) == np.timedelta64(0, "s")
-                ):
-                    # _local_time checks the actual signed offset for overflow.
+                if len(offsets) == 1:
+                    # Removing a timezone is checked by _local_time. When
+                    # attaching one, UTC = wall time - offset. Use Python
+                    # integers so the check itself cannot overflow.
+                    if not removing_timezone:
+                        offset_seconds = int(
+                            offsets.element_indexing(0)
+                            // np.timedelta64(1, "s")
+                        )
+                        offset = offset_seconds * ticks_per_second
+                        if int(lower) - offset <= limits.min:
+                            raise pd.errors.OutOfBoundsDatetime(
+                                "UTC time underflows past the minimum timestamp"
+                            )
+                        if int(upper) - offset > limits.max:
+                            raise pd.errors.OutOfBoundsDatetime(
+                                "UTC time overflows past the maximum timestamp"
+                            )
                     return
                 # Offset arithmetic can wrap or land on the reserved NaT
                 # value. pandas also resolves historical and future rules

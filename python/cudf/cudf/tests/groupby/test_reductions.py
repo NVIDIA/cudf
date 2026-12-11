@@ -1549,7 +1549,8 @@ def test_groupby_series_reduce_min_count(min_count):
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
 @pytest.mark.parametrize("dtype", ["Float32", "Float64"])
 @pytest.mark.parametrize("method", ["sum", "prod"])
-def test_groupby_distinguishes_valid_nan_and_null(dtype, method):
+@pytest.mark.parametrize("skipna", [True, False])
+def test_groupby_distinguishes_valid_nan_and_null(dtype, method, skipna):
     with (
         pd.option_context("future.distinguish_nan_and_na", True),
         cudf.option_context("mode.pandas_compatible", True),
@@ -1559,8 +1560,11 @@ def test_groupby_distinguishes_valid_nan_and_null(dtype, method):
         actual = cudf.Series(values, dtype=dtype)
         pd.testing.assert_series_equal(actual.to_pandas(), expected)
         keys = [0, 0, 1, 1]
-        expected = getattr(expected.groupby(keys), method)(skipna=False)
+        expected = getattr(expected.groupby(keys), method)(skipna=skipna)
         actual = getattr(actual.groupby(cudf.Series(keys)), method)(
-            skipna=False
+            skipna=skipna
         )
+        if skipna:
+            assert np.isnan(expected.iloc[0])
+            assert expected.iloc[1] == 3.0
         pd.testing.assert_series_equal(actual.to_pandas(), expected)

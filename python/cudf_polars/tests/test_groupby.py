@@ -10,6 +10,7 @@ from decimal import Decimal
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
 from cudf_polars.containers import DataType
@@ -469,12 +470,6 @@ def test_select_first_non_null(engine, values):
     "expr",
     [
         (pl.col("int").max() + pl.col("float").min()).max(),
-        (
-            pl.when((pl.col("float") - pl.col("float").mean()) > 0)
-            .then(pl.col("float"))
-            .otherwise(None)
-            .sum()
-        ),
         (pl.when(pl.col("int") > 5).then(pl.col("float")).otherwise(pl.lit(0.0))),
         (pl.when(pl.col("int").min() >= 3).then(pl.col("float"))),
     ],
@@ -633,9 +628,7 @@ def test_groupby_sort_by_drop_nulls_first_raises(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
-def test_groupby_sort_by_nested_agg_order_by_raises(
-    in_memory_engine: pl.GPUEngine,
-) -> None:
+def test_groupby_sort_by_nested_agg_order_by(engine: pl.GPUEngine) -> None:
     df = pl.LazyFrame(
         {
             "g": ["A", "A", "B"],
@@ -649,7 +642,10 @@ def test_groupby_sort_by_nested_agg_order_by_raises(
         .sort_by(pl.col("idx") - pl.col("idx").max(), maintain_order=True)
         .first()
     )
-    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+    # Polars 2.1 on the CPU returns uninitialized memory for a group of one row here,
+    # so the result is checked against the known answer and not against the CPU.
+    result = q.collect(engine=engine).sort("g")
+    assert_frame_equal(result, pl.DataFrame({"g": ["A", "B"], "val": [10, 20]}))
 
 
 @pytest.mark.skipif(
@@ -749,9 +745,9 @@ def test_groupby_unary_non_pointwise_raises(engine: pl.GPUEngine, df, expr):
     assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-def test_groupby_agg_broadcast_raises(engine: pl.GPUEngine, df):
+def test_groupby_agg_broadcast(engine: pl.GPUEngine, df):
     q = df.group_by("key1").agg(pl.col("int") + pl.col("float").max())
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False, check_exact=False)
 
 
 @pytest.mark.parametrize(
@@ -1145,3 +1141,118 @@ def test_groupby_decimal_literal_expression_with_aggregation(engine: pl.GPUEngin
         "SELECT g, (50 / 100.0) * max(v) AS scaled_max FROM t GROUP BY g"
     )
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+@pytest.fixture
+def centered_df() -> pl.LazyFrame:
+    return pl.LazyFrame(
+        {
+            "g": ["x", "x", "x", "y", "y", "y", "z", "z", None, None],
+            "h": [1, 1, 2, 1, 1, 2, 1, 1, 1, 2],
+            "a": [1.0, 2.0, 4.0, 3.0, None, 9.0, 5.0, 5.0, 7.0, 8.0],
+            "b": [2.0, 1.0, 3.0, 8.0, 2.0, 1.0, 4.0, 6.0, 5.0, 5.0],
+            "i": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        }
+    )
+
+
+_a, _b, _i = pl.col("a"), pl.col("b"), pl.col("i")
+
+
+@pytest.mark.parametrize(
+    "agg",
+    [
+        pytest.param((_a - _a.mean()).dot(_b - _b.mean()), id="centered-dot"),
+        pytest.param((_a - _a.mean()).sum(), id="sum-centered"),
+        pytest.param((_a - _a.mean()).abs().max(), id="max-abs-centered"),
+        pytest.param((_a / _a.sum()).sum(), id="sum-of-shares"),
+        pytest.param(((_a - _a.mean()) ** 2).sum(), id="sum-squares"),
+        pytest.param((_a * _b.max()).sum(), id="scaled-by-other-column"),
+        pytest.param((_a * 2 - _a.mean()).sum(), id="literal-and-aggregate"),
+        pytest.param((_a > _a.mean()).sum(), id="count-above-mean"),
+        pytest.param(
+            pl.when(_a > _a.mean()).then(_a).otherwise(None).sum(), id="when-above-mean"
+        ),
+        pytest.param((_i - _i.min()).sum(), id="integers"),
+        pytest.param((_a - _a.first()).sum(), id="first"),
+        pytest.param((_a + _a.null_count()).sum(), id="null-count"),
+        pytest.param(
+            pl.when(_a.has_nulls()).then(_a).otherwise(0.0).sum(), id="has-nulls"
+        ),
+        pytest.param(_a - _a.mean(), id="list-centered"),
+        pytest.param((_a - _a.mean()) / _a.std(), id="list-zscore"),
+        pytest.param(_a / _a.sum(), id="list-share"),
+    ],
+)
+@pytest.mark.parametrize("keys", [["g"], ["g", "h"]], ids=["one-key", "two-keys"])
+def test_groupby_broadcast_aggregated_expression(
+    engine: pl.GPUEngine, centered_df: pl.LazyFrame, agg: pl.Expr, keys: list[str]
+) -> None:
+    q = centered_df.group_by(keys).agg(agg.alias("r"))
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False, check_exact=False)
+
+
+def test_groupby_broadcast_aggregated_expressions_share_a_window(
+    engine: pl.GPUEngine, centered_df: pl.LazyFrame
+) -> None:
+    q = centered_df.group_by("g").agg(
+        (_a - _a.mean()).sum().alias("s"),
+        ((_a - _a.mean()) / _a.mean()).max().alias("m"),
+        (_b - _b.mean()).dot(_a - _a.mean()).alias("d"),
+        _a.mean().alias("plain"),
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False, check_exact=False)
+
+
+def test_groupby_broadcast_aggregated_expression_expression_key(
+    engine: pl.GPUEngine, centered_df: pl.LazyFrame
+) -> None:
+    q = centered_df.group_by(pl.col("i") % 3).agg((_a - _a.mean()).sum().alias("r"))
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False, check_exact=False)
+
+
+def test_groupby_broadcast_aggregated_expression_maintain_order(
+    engine: pl.GPUEngine, centered_df: pl.LazyFrame
+) -> None:
+    q = centered_df.group_by("g", maintain_order=True).agg(
+        (_a - _a.mean()).sum().alias("r")
+    )
+    assert_gpu_result_equal(q, engine=engine, check_exact=False)
+
+
+def test_groupby_window_in_aggregation_applies_within_groups(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    # The mean over "h" is taken within each group, not over all the rows.
+    q = (
+        pl.LazyFrame(
+            {"g": ["x", "x", "y", "y"], "h": [1, 1, 1, 2], "a": [1.0, 2.0, 10.0, 20.0]}
+        )
+        .group_by("g", maintain_order=True)
+        .agg((pl.col("a") - pl.col("a").mean().over("h")).sum().alias("r"))
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+    assert_gpu_result_equal(
+        q, engine=pl.GPUEngine(raise_on_fail=False), check_exact=False
+    )
+
+
+def test_groupby_broadcast_max_by_raises(
+    in_memory_engine: pl.GPUEngine, centered_df: pl.LazyFrame
+) -> None:
+    # max_by is only supported when it is an aggregation of the group_by itself.
+    q = centered_df.group_by("g").agg((_a - _a.max_by(_b)).sum().alias("r"))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_groupby_broadcast_all_null_product_is_one(engine: pl.GPUEngine) -> None:
+    # The product of a group of nulls is 1, also when it is broadcast and then added to.
+    df = pl.LazyFrame(
+        {
+            "g": ["x", "x", "y", "y"],
+            "a": [2.0, 3.0, 1.0, 1.0],
+            "b": [None, None, 2.0, 3.0],
+        }
+    )
+    q = df.group_by("g").agg((_a * (_b.product() + 1)).sum().alias("r"))
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False, check_exact=False)

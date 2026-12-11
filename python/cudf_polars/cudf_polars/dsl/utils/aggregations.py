@@ -24,7 +24,13 @@ if TYPE_CHECKING:
 
     from cudf_polars.typing import GenericTransformer, Schema
 
-__all__ = ["apply_pre_evaluation", "decompose_aggs", "decompose_single_agg"]
+__all__ = [
+    "apply_pre_evaluation",
+    "decompose_aggs",
+    "decompose_single_agg",
+    "is_row_level",
+    "lower_broadcast_aggregates",
+]
 
 
 _WINDOW_ONLY_UNARY_FUNCTIONS = frozenset(
@@ -99,6 +105,120 @@ def _replace_slice_with_agg(
     ):
         return reuse_if_unchanged(node, rec)
     return node
+
+
+def _is_literal_expression(node: expr.Expr) -> bool:
+    return all(
+        isinstance(leaf, (expr.Literal, expr.LiteralColumn))
+        for leaf in traversal([node])
+        if not leaf.children
+    )
+
+
+def _is_group_scalar(node: expr.Expr) -> bool:
+    """Whether the expression has a single value for each group."""
+    if isinstance(node, (expr.Agg, expr.Len)) or (
+        isinstance(node, expr.UnaryFunction)
+        and node.name in {"null_count", "max_by", "min_by"}
+    ):
+        return True
+    if (
+        isinstance(node, expr.BooleanFunction)
+        and node.name == expr.BooleanFunction.Name.HasNulls
+    ):
+        return True
+    return (
+        node.is_pointwise
+        and bool(node.children)
+        and all(_is_group_scalar(c) or _is_literal_expression(c) for c in node.children)
+        and any(_is_group_scalar(c) for c in node.children)
+    )
+
+
+def is_row_level(node: expr.Expr) -> bool:
+    """
+    Whether the expression has one value for each row and needs no aggregation.
+
+    A broadcast window counts as row-level, whatever it contains.
+    """
+    if isinstance(node, expr.GroupedWindow):
+        return True
+    return node.is_pointwise and all(is_row_level(c) for c in node.children)
+
+
+def lower_broadcast_aggregates(
+    node: expr.Expr,
+    make_window: Callable[[expr.Expr], expr.Expr],
+    *,
+    allow_nested: bool,
+) -> expr.Expr:
+    """
+    Broadcast the group-level operands of an expression that also has row-level ones.
+
+    ``a - a.mean()`` in a group or window context subtracts one value per group
+    from every row. The grouped aggregations are computed before the rest of the
+    expression, which then no longer has the rows. Each group-level operand of such
+    an expression is instead replaced by ``make_window(operand)``, a window that
+    computes it for each group and broadcasts it to the rows, as
+    ``a - a.mean().over(g)`` does.
+
+    Parameters
+    ----------
+    node
+        The expression to rewrite.
+    make_window
+        Builds the broadcast window for a group-level expression.
+    allow_nested
+        Whether a window may end up inside the input of an aggregation. The caller
+        must then evaluate it before that aggregation, over all the rows.
+
+    Returns
+    -------
+    The rewritten expression, which is ``node`` itself if nothing was mixed.
+
+    Raises
+    ------
+    NotImplementedError
+        If ``allow_nested`` is false and a window would be needed inside an aggregation.
+    """
+    # An expression under an aggregation is checked, and may raise, where one outside
+    # it is not, so the two are cached apart.
+    cache: dict[tuple[expr.Expr, bool], expr.Expr] = {}
+
+    def lower(n: expr.Expr, *, in_aggregation: bool) -> expr.Expr:
+        if (n, in_aggregation) in cache:
+            return cache[n, in_aggregation]
+        if not n.children or isinstance(n, expr.GroupedWindow):
+            return n
+        children = [
+            lower(c, in_aggregation=in_aggregation or not n.is_pointwise)
+            for c in n.children
+        ]
+        if n.is_pointwise:
+            scalar = [_is_group_scalar(c) for c in children]
+            # Scans and rolling windows are handled by the windows themselves.
+            row = [
+                not is_scalar
+                and not _is_literal_expression(c)
+                and not _contains_window_only_unary(c)
+                and not _contains_fixed_size_rolling_window(c)
+                and not _contains_range_rolling_window(c)
+                for c, is_scalar in zip(children, scalar, strict=True)
+            ]
+            if any(scalar) and any(row):
+                if in_aggregation and not allow_nested:
+                    raise NotImplementedError(
+                        "Broadcasting aggregated expressions inside an aggregation"
+                    )
+                children = [
+                    make_window(c) if is_scalar else c
+                    for c, is_scalar in zip(children, scalar, strict=True)
+                ]
+        out = n if children == list(n.children) else n.reconstruct(children)
+        cache[n, in_aggregation] = out
+        return out
+
+    return lower(node, in_aggregation=False)
 
 
 def decompose_single_agg(
@@ -580,7 +700,7 @@ def decompose_single_agg(
             if agg.name == "sum" and agg.options:
                 return [(named_expr, True)], expr.NamedExpr(name, col)
             # Polars semantics for sum differ by context:
-            # - GROUPBY: sum(all-null group) => 0; sum(empty group) => 0  (fill-null)
+            # - GROUPBY and WINDOW: sum(all-null group) => 0; sum(empty group) => 0  (fill-null)
             # - ROLLING: sum(all-null window) => null; sum(empty window) => 0 (fill only if empty)
             #
             # Must post-process because libcudf returns null for both empty and all-null windows/groups
@@ -589,7 +709,10 @@ def decompose_single_agg(
             return [(named_expr, True)], expr.NamedExpr(
                 name,
                 replace_nulls(
-                    col, identity, is_top=is_top or context == ExecutionContext.GROUPBY
+                    col,
+                    identity,
+                    is_top=is_top
+                    or context in {ExecutionContext.GROUPBY, ExecutionContext.WINDOW},
                 ),
             )
         elif agg.name in {"mean", "median", "quantile", "std", "var"}:

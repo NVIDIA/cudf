@@ -1017,6 +1017,105 @@ def test_order_sensitive_over_scalar_aggs(
         assert_gpu_result_equal(q, engine=engine)
 
 
+@pytest.fixture
+def centered_over_df() -> pl.LazyFrame:
+    return pl.LazyFrame(
+        {
+            "g": ["x", "x", "x", "y", "y", "y", "z", "z", None, None],
+            "h": [1, 1, 2, 1, 1, 2, 1, 1, 1, 2],
+            "t": [3, 1, 2, 1, 2, 3, 2, 1, 1, 2],
+            "a": [1.0, 2.0, 4.0, 3.0, None, 9.0, 5.0, 5.0, 7.0, 8.0],
+            "b": [2.0, 1.0, 3.0, 8.0, 2.0, 1.0, 4.0, 6.0, 5.0, 5.0],
+            "i": [1, 2, 3, 4, 5, 6, 7, 8, 9, 10],
+        }
+    )
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param(
+            (pl.col("a") - pl.col("a").mean()) / pl.col("a").std(), id="zscore"
+        ),
+        pytest.param(pl.col("a") - pl.col("a").mean(), id="centered"),
+        pytest.param(pl.col("a") / pl.col("a").sum(), id="share"),
+        pytest.param(pl.col("i") - pl.col("i").min(), id="integers"),
+        pytest.param(
+            (pl.col("a") - pl.col("a").mean()) * (pl.col("b") - pl.col("b").mean()),
+            id="two-columns",
+        ),
+        pytest.param(pl.col("a") > pl.col("a").mean(), id="above-mean"),
+        pytest.param(
+            pl.when(pl.col("a") > pl.col("a").mean())
+            .then(pl.col("a"))
+            .otherwise(pl.col("a").mean()),
+            id="when",
+        ),
+        pytest.param(pl.col("a") * 2 - pl.col("a").mean(), id="literal-and-aggregate"),
+        pytest.param(pl.col("i").rank() / pl.col("i").count(), id="rank-and-count"),
+    ],
+)
+@pytest.mark.parametrize("keys", [["g"], ["g", "h"]], ids=["one-key", "two-keys"])
+def test_over_broadcast_aggregated_expression(
+    engine: pl.GPUEngine,
+    centered_over_df: pl.LazyFrame,
+    value: pl.Expr,
+    keys: list[str],
+) -> None:
+    q = centered_over_df.select("t", value.over(*keys).alias("r"))
+    assert_gpu_result_equal(q, engine=engine, check_exact=False)
+
+
+def test_over_broadcast_aggregated_expression_with_order_by(
+    engine: pl.GPUEngine, centered_over_df: pl.LazyFrame
+) -> None:
+    q = centered_over_df.select(
+        (pl.col("a") - pl.col("a").mean()).over("g", order_by="t").alias("r")
+    )
+    assert_gpu_result_equal(q, engine=engine, check_exact=False)
+
+
+def test_over_broadcast_aggregated_expression_inside_aggregation_raises(
+    in_memory_engine: pl.GPUEngine, centered_over_df: pl.LazyFrame
+) -> None:
+    # The mean has to be broadcast before the sum, which a window cannot do.
+    q = centered_over_df.select(
+        (pl.col("a") - pl.col("a").mean()).sum().over("g").alias("r")
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_over_broadcast_aggregated_expression_around_nested_window_raises(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    # The inner window applies within each partition of the outer one. Broadcasting
+    # the mean around it as a row-level expression would apply it to all the rows.
+    df = pl.LazyFrame(
+        {"g": ["x", "x", "y", "y"], "h": [1, 1, 1, 1], "a": [1.0, 3.0, 10.0, 30.0]}
+    )
+    q = df.select(
+        (pl.col("a").mean().over("h") - pl.col("a").min()).over("g").alias("r")
+    )
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+@pytest.mark.parametrize(
+    "value",
+    [
+        pytest.param((pl.col("a") - pl.col("a").mean()).sum(), id="sum-centered"),
+        pytest.param(
+            pl.when(pl.col("a").mean() > 0).then(pl.col("a")).otherwise(None),
+            id="when-mean-then-column",
+        ),
+    ],
+)
+def test_rolling_broadcast_aggregated_expression_raises(
+    in_memory_engine: pl.GPUEngine, centered_over_df: pl.LazyFrame, value: pl.Expr
+) -> None:
+    q = centered_over_df.rolling("i", period="3i").agg(value.alias("r"))
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
 def test_cum_max_fill_without_order_by_needs_input_order() -> None:
     from cudf_polars.dsl.ir import Select
     from cudf_polars.dsl.translate import Translator

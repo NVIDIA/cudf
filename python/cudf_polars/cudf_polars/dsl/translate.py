@@ -28,7 +28,11 @@ from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.expressions.rolling import grouped_cumulative_expr
 from cudf_polars.dsl.to_ast import insert_colrefs, split_join_predicate
 from cudf_polars.dsl.traversal import traversal
-from cudf_polars.dsl.utils.aggregations import decompose_single_agg
+from cudf_polars.dsl.utils.aggregations import (
+    decompose_single_agg,
+    is_row_level,
+    lower_broadcast_aggregates,
+)
 from cudf_polars.dsl.utils.groupby import rewrite_groupby
 from cudf_polars.dsl.utils.groupby_dynamic import rewrite_groupby_dynamic
 from cudf_polars.dsl.utils.lake import LakehouseScanOptions
@@ -775,6 +779,7 @@ def _(node: plrs._ir_nodes.GroupBy, translator: Translator, schema: Schema) -> i
             node.options, schema, keys, original_aggs, translator.config_options, inp
         )
     else:
+        original_aggs, inp = _lower_groupby_broadcasts(keys, original_aggs, inp)
         # TODO: Investigate whether polars can raise ahead of time
         return rewrite_groupby(
             schema,
@@ -1797,6 +1802,128 @@ def _translate_function(
     )  # pragma: no cover; polars raises on the rust side for now
 
 
+def _grouped_window(
+    inner: expr.Expr,
+    dtype: DataType,
+    *,
+    by_exprs: Sequence[expr.Expr],
+    order_by_expr: expr.Expr | None,
+    options: tuple[str, bool, bool, bool],
+    name_gen: Generator[str, None, None],
+    schema: Schema,
+) -> expr.GroupedWindow:
+    """Build the window that computes ``inner`` for each group and broadcasts it."""
+    has_order_by = options[1]
+    aggs, post = decompose_single_agg(
+        expr.NamedExpr(next(name_gen), inner),
+        name_gen,
+        is_top=True,
+        context=ExecutionContext.WINDOW,
+    )
+    named_aggs = [agg for agg, _ in aggs]
+
+    for named_agg in named_aggs:
+        if has_order_by and isinstance(named_agg.value, expr.RollingWindow):
+            raise NotImplementedError(
+                "rolling(...).over(..., order_by=...) is not supported"
+            )
+        if _unsupported_fill_over_window(named_agg.value):
+            raise NotImplementedError(
+                "fill_null with strategy over a window requires a supported "
+                "cumulative expression as its direct input"
+            )
+
+    child_deps: list[expr.Expr] = []
+    for ne in named_aggs:
+        v = ne.value
+        if cumulative := grouped_cumulative_expr(v):
+            child_deps.append(cumulative.children[0])
+        elif isinstance(v, expr.RollingWindow):
+            child_deps.append(v.children[0])
+            child_deps.append(expr.Col(schema[v.orderby], v.orderby))
+        elif isinstance(v, (expr.FixedSizeRollingWindow, expr.Agg)) or (
+            isinstance(v, expr.UnaryFunction)
+            and v.name
+            in {
+                "rank",
+                "fill_null_with_strategy",
+                "diff",
+                "shift",
+                "shift_and_fill",
+            }
+        ):
+            child_deps.append(v.children[0])
+    children = (
+        *by_exprs,
+        *((order_by_expr,) if order_by_expr is not None else ()),
+        *child_deps,
+    )
+    return expr.GroupedWindow(
+        dtype, options, named_aggs, post, len(by_exprs), *children
+    )
+
+
+def _lower_groupby_broadcasts(
+    keys: Sequence[expr.NamedExpr],
+    aggs: Sequence[expr.NamedExpr],
+    inp: ir.IR,
+) -> tuple[list[expr.NamedExpr], ir.IR]:
+    """
+    Broadcast the group-level operands of a ``group_by`` aggregation to the rows.
+
+    ``agg(a - a.mean())`` subtracts the mean of each group from every row of it. Each
+    such operand becomes a window over the keys, which an ``HStack`` evaluates on all
+    the rows before the aggregation, so the aggregation only sees plain columns.
+    """
+    name_gen = unique_names(inp.schema)
+    by_exprs = [key.value for key in keys]
+    options = ("groups_to_rows", False, False, False)
+
+    created: dict[expr.Expr, expr.GroupedWindow] = {}
+
+    def window(inner: expr.Expr) -> expr.Expr:
+        # Equal operands share one window, and so one column.
+        if inner not in created:
+            created[inner] = _grouped_window(
+                inner,
+                inner.dtype,
+                by_exprs=by_exprs,
+                order_by_expr=None,
+                options=options,
+                name_gen=name_gen,
+                schema=inp.schema,
+            )
+        return created[inner]
+
+    lowered = [
+        ne.reconstruct(lower_broadcast_aggregates(ne.value, window, allow_nested=True))
+        for ne in aggs
+    ]
+    # Only the windows made here are evaluated on all the rows. A window the user wrote
+    # in an aggregation applies within each group, so it is left where it is.
+    windows = dict.fromkeys(
+        node
+        for ne in lowered
+        for node in traversal([ne.value])
+        if isinstance(node, expr.GroupedWindow) and node in created.values()
+    )
+    if not windows:
+        return list(aggs), inp
+    columns = {w: expr.NamedExpr(next(name_gen), w) for w in windows}
+    replacements: dict[expr.Expr, expr.Expr] = {
+        w: expr.Col(w.dtype, c.name) for w, c in columns.items()
+    }
+    hoisted = ir.HStack(
+        inp.schema | {c.name: w.dtype for w, c in columns.items()},
+        list(columns.values()),
+        True,  # noqa: FBT003
+        inp,
+    )
+    return [
+        ne.reconstruct(replace([ne.value], replacements)[0]) for ne in lowered
+    ], hoisted
+
+
 @_translate_expr.register
 def _(
     node: plrs._expr_nodes.Window,
@@ -1850,79 +1977,55 @@ def _(
     elif isinstance(node.options, plrs._expr_nodes.WindowMapping):
         # pl.col("a").over(...)
         # Note: pl.col("a").rolling(...).over("g") also lands here.
-        with set_expr_context(translator, ExecutionContext.WINDOW):
-            agg = translator.translate_expr(n=node.function, schema=schema)
-        name_gen = translator._internal_name_gen or unique_names(schema)
-        aggs, post = decompose_single_agg(
-            expr.NamedExpr(next(name_gen), agg),
-            name_gen,
-            is_top=True,
-            context=ExecutionContext.WINDOW,
-        )
-
         mapping = node.options.kind
-        has_order_by = node.order_by is not None
-        descending = bool(getattr(node, "order_by_descending", False))
-        nulls_last = bool(getattr(node, "order_by_nulls_last", False))
-
         if mapping != "groups_to_rows":
             raise NotImplementedError(
                 f"over(mapping_strategy) not supported yet: {mapping=}; "
                 f"expected 'groups_to_rows'"
             )
+        with set_expr_context(translator, ExecutionContext.WINDOW):
+            agg = translator.translate_expr(n=node.function, schema=schema)
+        name_gen = translator._internal_name_gen or unique_names(schema)
 
+        has_order_by = node.order_by is not None
+        descending = bool(getattr(node, "order_by_descending", False))
+        nulls_last = bool(getattr(node, "order_by_nulls_last", False))
         order_by_expr = (
             translator.translate_expr(n=node.order_by, schema=schema)
             if has_order_by
             else None
         )
-
-        named_aggs = [agg for agg, _ in aggs]
-
-        for named_agg in named_aggs:
-            if has_order_by and isinstance(named_agg.value, expr.RollingWindow):
-                raise NotImplementedError(
-                    "rolling(...).over(..., order_by=...) is not supported"
-                )
-            if _unsupported_fill_over_window(named_agg.value):
-                raise NotImplementedError(
-                    "fill_null with strategy over a window requires a supported "
-                    "cumulative expression as its direct input"
-                )
-
         by_exprs = [
             translator.translate_expr(n=n, schema=schema) for n in node.partition_by
         ]
 
-        child_deps: list[expr.Expr] = []
-        for ne in named_aggs:
-            v = ne.value
-            if cumulative := grouped_cumulative_expr(v):
-                child_deps.append(cumulative.children[0])
-            elif isinstance(v, expr.RollingWindow):
-                child_deps.append(v.children[0])
-                child_deps.append(expr.Col(schema[v.orderby], v.orderby))
-            elif isinstance(v, (expr.FixedSizeRollingWindow, expr.Agg)) or (
-                isinstance(v, expr.UnaryFunction)
-                and v.name
-                in {
-                    "rank",
-                    "fill_null_with_strategy",
-                    "diff",
-                    "shift",
-                    "shift_and_fill",
-                }
-            ):
-                child_deps.append(v.children[0])
-        children = (*by_exprs, *((order_by_expr,) if has_order_by else ()), *child_deps)
-        return expr.GroupedWindow(
-            dtype,
-            (mapping, has_order_by, descending, nulls_last),
-            named_aggs,
-            post,
-            len(by_exprs),
-            *children,
-        )
+        options = (mapping, has_order_by, descending, nulls_last)
+
+        def grouped_window(
+            inner: expr.Expr, window_dtype: DataType | None = None
+        ) -> expr.GroupedWindow:
+            return _grouped_window(
+                inner,
+                window_dtype or inner.dtype,
+                by_exprs=by_exprs,
+                order_by_expr=order_by_expr,
+                options=options,
+                name_gen=name_gen,
+                schema=schema,
+            )
+
+        # Operands that are aggregated per group are broadcast to the rows by windows
+        # of their own, as ``a - a.mean().over("g")`` would be.
+        lowered = lower_broadcast_aggregates(agg, grouped_window, allow_nested=False)
+        if lowered is not agg and is_row_level(lowered):
+            if any(isinstance(e, expr.GroupedWindow) for e in traversal([agg])):
+                # The window inside applies within each partition of this one, not
+                # to all the rows, which a row-level expression would do.
+                raise NotImplementedError(
+                    "Broadcasting aggregated expressions around a nested window"
+                )
+            return lowered
+        return grouped_window(lowered, dtype)
     assert_never(node.options)
 
 

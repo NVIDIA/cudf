@@ -3973,10 +3973,19 @@ class Series(SingleColumnFrame, IndexedFrame):
         ):
             other = other.reindex(self.index)
         if not is_scalar(other):
-            other = as_column(other)
+            # Nullable floating arrays store validity independently of NaNs.
+            keep_validity = (
+                PANDAS_GE_31
+                and isinstance(other, pd.api.extensions.ExtensionArray)
+                and is_pandas_nullable_extension_dtype(other.dtype)
+                and other.dtype.kind == "f"
+            )
+            other = as_column(
+                other, nan_as_null=False if keep_validity else None
+            )
             if PANDAS_GE_31:
                 if len(other) == 1 and len(self) != 1:
-                    other = other.element_indexing(0)
+                    other = other.repeat(len(self))
                 elif len(other) != len(self):
                     if not inplace or len(other) != (~cond.fillna(True)).sum():
                         raise ValueError(

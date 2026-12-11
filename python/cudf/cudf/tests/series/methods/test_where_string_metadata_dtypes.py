@@ -169,3 +169,28 @@ def test_where_float_roundtrip_keeps_valid_nan(number, expected_dtype):
     assert result._column.null_count == 1
     assert np.isnan(result.iloc[0])
     assert result.iloc[2] == number
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 singleton EA replacement"
+)
+@pytest.mark.parametrize("inplace", [False, True])
+@pytest.mark.parametrize("value", [np.nan, None])
+def test_where_broadcast_preserves_arrow_validity(value, inplace):
+    dtype = pd.ArrowDtype(pa.float64())
+    other = pd.arrays.ArrowExtensionArray(
+        pa.array([value], type=dtype.pyarrow_dtype, from_pandas=False)
+    )
+    source = pd.Series([1.0, 2.0], dtype=dtype)
+    actual = cudf.from_pandas(source)
+    expected = source.where([False, False], other, inplace=inplace)
+    result = actual.where([False, False], other, inplace=inplace)
+    if inplace:
+        expected, result = source, actual
+    expected_array = expected.array.__arrow_array__()
+    result_array = result.to_arrow()
+    assert result.dtype == expected.dtype
+    assert result_array.null_count == expected_array.null_count
+    np.testing.assert_equal(
+        result_array.to_pylist(), expected_array.to_pylist()
+    )

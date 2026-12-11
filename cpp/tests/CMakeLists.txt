@@ -502,6 +502,13 @@ ConfigureTest(
 )
 
 # ##################################################################################################
+# * memory resources tests ------------------------------------------------------------------------
+ConfigureTest(
+  MEMORY_RESOURCES_TEST memory_resources/bitmask_tests.cpp memory_resources/column_tests.cpp
+  memory_resources/operations_tests.cpp memory_resources/strings_tests.cpp
+)
+
+# ##################################################################################################
 # * span tests -------------------------------------------------------------------------------
 
 ConfigureTest(SPAN_TEST utilities_tests/span_tests.cu)
@@ -677,6 +684,7 @@ ConfigureTest(
   large_strings/bpe_tests.cpp
   large_strings/merge_tests.cpp
   large_strings/parquet_tests.cpp
+  large_strings/repeat_tests.cpp
   large_strings/replace_tests.cpp
   large_strings/reshape_tests.cpp
   large_strings/split_strings_tests.cpp

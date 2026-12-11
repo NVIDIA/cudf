@@ -23,7 +23,9 @@ from cudf_polars.streaming.actor_graph.utils import ChunkStore
 if TYPE_CHECKING:
     from collections.abc import Sequence
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.context import Context
 
 
@@ -52,10 +54,12 @@ class SparseExchange:
         *,
         sources: Sequence[int],
         destinations: Sequence[int],
+        reservation_context: ReservationContext | None,
     ) -> None:
         sources = tuple(sources)
         destinations = tuple(destinations)
         self.context = context
+        self.reservation_context = reservation_context
         self.destinations = frozenset(destinations)
         self._pending_sources = set(sources)
         self._exchange = (
@@ -65,6 +69,7 @@ class SparseExchange:
                 collective_id,
                 srcs=sources,
                 dsts=destinations,
+                reservation_context=reservation_context,
             )
             if sources or destinations
             else None
@@ -92,7 +97,7 @@ class SparseExchange:
 
     async def insert_slices(
         self,
-        chunk: TableChunk,
+        chunk: AvailableTableChunk,
         routes: Sequence[SliceRoute],
     ) -> None:
         """Insert remote row slices without consuming an available chunk."""
@@ -100,7 +105,7 @@ class SparseExchange:
             raise RuntimeError("Cannot insert after finishing a sparse exchange")
         if not routes:
             return
-        if not chunk.is_available():
+        if not TableChunk.is_available(chunk):
             raise ValueError("insert_slices requires an available TableChunk")
 
         nrows = chunk.shape[0]
@@ -152,9 +157,15 @@ class SparseExchange:
                 chunk,
                 reserve_extra=pack_cost,
                 net_memory_delta=0,
+                reservation_context=self.reservation_context,
             )
         else:
-            reservation = await reserve_memory(self.context, size=0, net_memory_delta=0)
+            reservation = await reserve_memory(
+                self.context,
+                size=0,
+                net_memory_delta=0,
+                reservation_context=self.reservation_context,
+            )
         self._exchange.insert(destination, chunk.into_packed_data(reservation))
 
     def start_finish(self) -> None:

@@ -86,21 +86,13 @@ def test_sort_rapidsmpf(streaming_engine_factory, options) -> None:
         [pl.col("y"), pl.col("a") + 1],
     ],
 )
-@pytest.mark.parametrize(
-    "dynamic_planning",
-    [None, {}],
-    ids=["static-planning", "dynamic-planning"],
-)
-def test_join_non_col_keys_rapidsmpf(
-    streaming_engine_factory, join_expr, dynamic_planning
-) -> None:
+def test_join_non_col_keys_rapidsmpf(streaming_engine_factory, join_expr) -> None:
     """Pointwise expression keys are evaluated transiently for hash shuffling."""
     engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=1,
             target_partition_size=1,
             broadcast_limit=1,
-            dynamic_planning=dynamic_planning,
             raise_on_fail=True,
         )
     )
@@ -122,21 +114,13 @@ def test_join_non_col_keys_rapidsmpf(
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
-@pytest.mark.parametrize(
-    "dynamic_planning",
-    [None, {}],
-    ids=["static-planning", "dynamic-planning"],
-)
-def test_join_asymmetric_non_col_keys_rapidsmpf(
-    streaming_engine_factory, dynamic_planning
-) -> None:
+def test_join_asymmetric_non_col_keys_rapidsmpf(streaming_engine_factory) -> None:
     """Asymmetric pointwise expressions can be hash-shuffled without payload columns."""
     engine = streaming_engine_factory(
         StreamingOptions(
             max_rows_per_partition=1,
             target_partition_size=1,
             broadcast_limit=1,
-            dynamic_planning=dynamic_planning,
             raise_on_fail=True,
         )
     )
@@ -195,7 +179,11 @@ def test_local_repartitioner_hash(
         cudf_df = DataFrame.from_polars(pl_df, stream)
         with reserve_op_id() as op_id:
             async with ShuffleManager(
-                context, comm, num_partitions=comm.nranks, collective_id=op_id
+                context,
+                comm,
+                num_partitions=comm.nranks,
+                collective_id=op_id,
+                reservation_context=None,
             ) as shuffle:
                 async with shuffle.inserting() as inserter:
                     chunk = TableChunk.from_pylibcudf_table(
@@ -286,7 +274,11 @@ def test_local_repartitioner_index(spmd_engine, local_count) -> None:
 
         with reserve_op_id() as op_id:
             async with ShuffleManager(
-                context, comm, num_partitions=comm.nranks, collective_id=op_id
+                context,
+                comm,
+                num_partitions=comm.nranks,
+                collective_id=op_id,
+                reservation_context=None,
             ) as shuffle:
                 async with shuffle.inserting() as inserter:
                     await inserter.insert_index(

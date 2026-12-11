@@ -17,7 +17,7 @@ from cudf_polars.dsl.ir import (
     Union,
 )
 from cudf_polars.dsl.traversal import CachingVisitor, traversal
-from cudf_polars.streaming.actor_graph.dispatch import FanoutInfo
+from cudf_polars.streaming.actor_graph.dispatch import FanoutInfo, ir_context_for_node
 from cudf_polars.streaming.actor_graph.nodes import (
     generate_ir_sub_network_wrapper,
     metadata_drain_node,
@@ -268,7 +268,7 @@ def generate_network(
 
     # Collect partitioning requests any optimizations might consume them
     dynamic_planning = config_options.executor.dynamic_planning
-    infer_ordering = dynamic_planning and dynamic_planning.infer_ordering
+    infer_ordering = dynamic_planning.infer_ordering
     partitioning_requests = collect_partitioning_requests(ir) if infer_ordering else {}
 
     # Generate the network
@@ -293,13 +293,12 @@ def generate_network(
     ch_out = channels[ir].reserve_output_slot()
 
     # Add node to drain metadata before pull_from_channel
-    # (since pull_from_channel doesn't handle metadata messages)
+    # (since pull_from_channel doesn't handle metadata messages).
+    # Trace this sender as a separate actor on the root operator.
     ch_final_data: Channel[TableChunk] = context.create_channel()
     drain_node = metadata_drain_node(
         context,
-        comm,
-        ir,
-        ir_context,
+        ir_context_for_node(mapper, ir),
         ch_out,
         ch_final_data,
         metadata_collector,

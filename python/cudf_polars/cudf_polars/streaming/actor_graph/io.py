@@ -28,6 +28,7 @@ from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import IR, CallbackSink, DataFrameScan, PythonScan, Sink
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
     from polars import polars as plrs  # type: ignore[attr-defined]
 
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -69,7 +71,6 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.streaming.base import (
         IOPartitionPlan,
-        PartitionInfo,
     )
     from cudf_polars.streaming.io import ScanTask
     from cudf_polars.streaming.partitioning_requests import PartitioningRequest
@@ -116,7 +117,7 @@ class Lineariser:
         await self._producer_slots[producer_id].acquire()
         return self.input_channels[producer_id]
 
-    async def drain(self) -> None:
+    async def drain(self, *, reservation_context: ReservationContext | None) -> None:
         """
         Drain producer channels and forward messages in sequence-number order.
 
@@ -146,7 +147,9 @@ class Lineariser:
             # Forward consecutive messages
             while next_seq in buffer:
                 msg, producer_id = buffer.pop(next_seq)
-                await self.ch_out.send(self.context, msg)
+                await self.ch_out.send(
+                    self.context, msg, reservation_context=reservation_context
+                )
                 self._producer_slots[producer_id].release()
                 ch = self.input_channels[producer_id]
                 new_task = asyncio.create_task(ch.recv(self.context))
@@ -156,7 +159,9 @@ class Lineariser:
         # Forward any remaining buffered messages
         for seq in sorted(buffer.keys()):
             msg, producer_id = buffer.pop(seq)
-            await self.ch_out.send(self.context, msg)
+            await self.ch_out.send(
+                self.context, msg, reservation_context=reservation_context
+            )
             self._producer_slots[producer_id].release()
 
         await self.ch_out.drain(self.context)
@@ -209,7 +214,6 @@ async def dataframescan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -323,12 +327,13 @@ async def dataframescan_node(
         async with shutdown_on_error(
             context,
             chs_aux=lineariser.input_channels,
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
             await gather_in_task_group(
-                lineariser.drain(),
+                lineariser.drain(
+                    reservation_context=ir_context.channel_reservation_context()
+                ),
                 *(_producer(i) for i in range(num_producers)),
             )
 
@@ -423,15 +428,28 @@ async def _process_and_send_chunk(
         reservation = input_bytes * (1 + (ir.predicate is not None))
     with opaque_memory_usage(
         await reserve_memory(
-            context, size=reservation, net_memory_delta=net_memory_delta
+            context,
+            size=reservation,
+            net_memory_delta=net_memory_delta,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.PYTHON_SCAN
+            ),
         )
     ):
         df = await ir_context.to_thread(process)
+    # A GPU source can keep its frame alive after yielding it.
     chunk_out = TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
+        df.table, df.stream, exclusive_view=df is not chunk, br=context.br()
     )
     del df
-    await send_chunk(context, ch_out, chunk_out, seq_num, tracer=tracer)
+    await send_chunk(
+        context,
+        ch_out,
+        chunk_out,
+        seq_num,
+        reservation_context=ir_context.channel_reservation_context(),
+        tracer=tracer,
+    )
 
 
 @define_actor()
@@ -461,7 +479,6 @@ async def python_scan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -606,13 +623,15 @@ async def read_chunk(
             ),
         )
 
-    with opaque_memory_usage(
-        await reserve_memory(
-            context,
-            size=reservation_bytes,
-            net_memory_delta=estimated_chunk_bytes,
-        )
-    ):
+    reservation = await reserve_memory(
+        context,
+        size=reservation_bytes,
+        net_memory_delta=estimated_chunk_bytes,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SCAN_READ
+        ),
+    )
+    with opaque_memory_usage(reservation):
         df = await ir_context.to_thread(
             task.do_evaluate,
             *task._non_child_args,
@@ -626,7 +645,14 @@ async def read_chunk(
         )
         del df
 
-    await send_chunk(context, ch_out, chunk, seq_num, tracer=tracer)
+    await send_chunk(
+        context,
+        ch_out,
+        chunk,
+        seq_num,
+        reservation_context=ir_context.channel_reservation_context(),
+        tracer=tracer,
+    )
 
 
 @define_actor()
@@ -678,7 +704,6 @@ async def scan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -756,12 +781,13 @@ async def scan_node(
         async with shutdown_on_error(
             context,
             chs_aux=lineariser.input_channels,
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
             await gather_in_task_group(
-                lineariser.drain(),
+                lineariser.drain(
+                    reservation_context=ir_context.channel_reservation_context()
+                ),
                 *(_producer(i) for i in range(num_producers)),
             )
 
@@ -797,9 +823,7 @@ def _(
             global_chunk_count=partition_info.count,
             partitioning_requests=rec.state["partitioning_requests"].get(ir, ()),
             collective_id=rec.state["collective_id_map"][ir][0],
-            infer_ordering=(
-                dynamic_planning is not None and dynamic_planning.infer_ordering
-            ),
+            infer_ordering=(dynamic_planning.infer_ordering),
             num_producers=num_producers,
             estimated_chunk_bytes=(
                 plan.estimated_chunk_bytes or executor.target_partition_size
@@ -838,6 +862,9 @@ class _CallbackConsumer:
             chunk,
             reserve_extra=0,
             net_memory_delta=-chunk.data_alloc_size(),
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.CALLBACK_CONSUME
+            ),
         )
         df = chunk_to_frame(chunk, self.input_ir)
         host_df = await self.ir_context.to_thread(df.to_polars)
@@ -892,8 +919,8 @@ async def callback_sink_actor(
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
-    ):
+    ) as actor_scope:
+        ir_context = actor_scope.require_ir_context()
         metadata = await recv_metadata(ch_in, context)
         await send_metadata(
             ch_out, context, ChannelMetadata(local_count=1, duplicated=True)
@@ -909,6 +936,9 @@ async def callback_sink_actor(
             if parallel or comm.rank == 0
             else None
         )
+        exchange_context = ir_context.maybe_reservation_context(
+            ReservationSite.CALLBACK_EXCHANGE
+        )
 
         # Ordered callbacks and the default mode process all chunks on rank 0.
         async with (
@@ -918,6 +948,7 @@ async def callback_sink_actor(
                 collective_id,
                 srcs=range(1, comm.nranks) if comm.rank == 0 else (),
                 dsts=(0,) if comm.rank != 0 else (),
+                reservation_context=exchange_context,
             )
             if comm.nranks > 1 and not parallel
             else nullcontext()
@@ -937,6 +968,7 @@ async def callback_sink_actor(
                         chunk,
                         reserve_extra=chunk.into_packed_data_cost(),
                         net_memory_delta=0,
+                        reservation_context=exchange_context,
                     )
                     assert exchange is not None
                     exchange.insert(0, chunk.into_packed_data(extra))
@@ -956,7 +988,11 @@ async def callback_sink_actor(
             await consumer.finish()
 
         empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
-        await ch_out.send(context, Message(0, empty_chunk))
+        await ch_out.send(
+            context,
+            Message(0, empty_chunk),
+            reservation_context=ir_context.channel_reservation_context(),
+        )
         await ch_out.drain(context)
 
 
@@ -1000,8 +1036,6 @@ async def sink_node(
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
     ch_out: Channel[TableChunk],
-    partition_info: PartitionInfo,
-    collective_id: int,
 ) -> None:
     """
     Sink node for rapidsmpf - writes data chunks to a file.
@@ -1020,24 +1054,16 @@ async def sink_node(
         The input ChannelPair.
     ch_out
         The output ChannelPair for returning an empty result DataFrame.
-    partition_info
-        The partition information.
-    collective_id
-        The collective ID for this operation, used for AllGather
-        reduction of the chunk count.
     """
     child_ir = ir.children[0]
 
     suffix = ir.sink.kind.lower()
-    # safety-net, if count is too low, we might get conflicts
-    # with other files.
 
     async with shutdown_on_error(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
         metadata = await recv_metadata(ch_in, context)
@@ -1072,6 +1098,9 @@ async def sink_node(
                         chunk,
                         reserve_extra=0,
                         net_memory_delta=-chunk.data_alloc_size(),
+                        reservation_context=ir_context.maybe_reservation_context(
+                            ReservationSite.SINK_WRITE
+                        ),
                     )
                     df = chunk_to_frame(chunk, child_ir)
                     part_path = f"{path_root}.{str(i).zfill(count_width)}.{suffix}"
@@ -1099,6 +1128,9 @@ async def sink_node(
                         chunk,
                         reserve_extra=0,
                         net_memory_delta=-chunk.data_alloc_size(),
+                        reservation_context=ir_context.maybe_reservation_context(
+                            ReservationSite.SINK_WRITE
+                        ),
                     )
                     # Multiple chunks - use chunked writer
                     df = chunk_to_frame(chunk, child_ir)
@@ -1121,7 +1153,11 @@ async def sink_node(
         # Signal completion on the metadata and data channels with empty results
         stream = ir_context.get_cuda_stream()
         empty_chunk = empty_table_chunk(ir, context, stream)
-        await ch_out.send(context, Message(0, empty_chunk))
+        await ch_out.send(
+            context,
+            Message(0, empty_chunk),
+            reservation_context=ir_context.channel_reservation_context(),
+        )
         await ch_out.drain(context)
 
 
@@ -1141,8 +1177,6 @@ def _(
             ir_context,
             channels[ir.children[0]].reserve_output_slot(),
             channels[ir].reserve_input_slot(),
-            rec.state["partition_info"][ir],
-            rec.state["collective_id_map"][ir][0],
         )
     ]
 

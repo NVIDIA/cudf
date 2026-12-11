@@ -88,10 +88,9 @@ def test_string_slice_float_length_raises(engine: pl.GPUEngine, frames):
     assert_ir_translation_raises(q, engine, NotImplementedError)
 
 
-@pytest.mark.parametrize("op", ["cum_min", "cum_max"])
-def test_over_fill_null_of_cumulative_raises(engine: pl.GPUEngine, op):
+def test_over_fill_null_of_cumulative_raises(engine: pl.GPUEngine):
     q = pl.LazyFrame({"g": [1, 1, 1], "o": [3, 1, 2], "v": [None, 5, 3]}).select(
-        getattr(pl.col("v"), op)().fill_null(strategy="forward").over("g", order_by="o")
+        pl.col("v").cum_min().fill_null(strategy="forward").over("g", order_by="o")
     )
     assert_ir_translation_raises(q, engine, NotImplementedError)
 

@@ -493,7 +493,7 @@ class streaming_groupby {
    * @param null_handling Indicates whether rows in keys that contain NULL values should be included
    * @param mr Device memory resource used to allocate all persistent state, including the hash
    *        table, stored keys, and aggregate results. Temporary allocations made by aggregate()
-   *        and merge() use the current device memory resource.
+   *        and merge() use the temporary resource passed to those calls.
    *
    * @throws std::invalid_argument if `max_distinct_keys <= 0`
    * @throws std::invalid_argument if any requested aggregation kind is unsupported
@@ -522,13 +522,17 @@ class streaming_groupby {
    *
    * @param data Table containing both key and value columns
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources whose temporary resource is used for temporary allocations.
+   *        Persistent state is allocated from the resource passed to the constructor.
    *
    * @throws std::invalid_argument if `data.num_rows()` exceeds `max_distinct_keys`
    * @throws std::invalid_argument if requests for the same aggregation of a column name
    *         different output types
    * @throws cudf::logic_error if cumulative distinct keys exceed `max_distinct_keys`
    */
-  void aggregate(table_view const& data, cuda::stream_ref stream = cudf::get_default_stream());
+  void aggregate(table_view const& data,
+                 cuda::stream_ref stream   = cudf::get_default_stream(),
+                 cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Merge another streaming_groupby's accumulated partial state into this one.
@@ -544,6 +548,8 @@ class streaming_groupby {
    *
    * @param other The streaming_groupby whose partial state to merge
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources whose temporary resource is used for temporary allocations.
+   *        Persistent state is allocated from the resource passed to the constructor.
    *
    * @throws std::invalid_argument if the other object has more distinct keys than
    * `max_distinct_keys`
@@ -552,7 +558,9 @@ class streaming_groupby {
    * @throws cudf::logic_error if this object has not been initialized via `aggregate()`
    * @throws cudf::logic_error if distinct keys exceed `max_distinct_keys` after merge
    */
-  void merge(streaming_groupby const& other, cuda::stream_ref stream = cudf::get_default_stream());
+  void merge(streaming_groupby const& other,
+             cuda::stream_ref stream   = cudf::get_default_stream(),
+             cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Finalize the accumulated partial aggregates into final results.
@@ -610,8 +618,8 @@ class streaming_groupby {
   struct impl;
   std::unique_ptr<impl> _impl;
 
-  void do_aggregate(table_view const& data, cuda::stream_ref stream);
-  void do_merge(streaming_groupby const& other, cuda::stream_ref stream);
+  void do_aggregate(table_view const& data, cuda::stream_ref stream, cudf::memory_resources mr);
+  void do_merge(streaming_groupby const& other, cuda::stream_ref stream, cudf::memory_resources mr);
   [[nodiscard]] std::pair<std::unique_ptr<table>, std::vector<aggregation_result>> do_finalize(
     cuda::stream_ref stream, cudf::memory_resources mr) const;
   [[nodiscard]] std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
@@ -670,8 +678,7 @@ class direct_groupby {
    *
    * @param num_groups Number of groups. Group IDs passed to `aggregate()` are in
    *        `[0, num_groups)`.
-   * @param requests The aggregations to perform. `column_index` refers to the `values` table
-   *        passed to `aggregate()`.
+   * @param requests The aggregations to perform and which columns to aggregate
    * @param mr Device memory resource used to allocate the aggregate state. Temporary
    *        allocations made by `aggregate()` use the temporary resource passed to that call.
    *
@@ -688,7 +695,7 @@ class direct_groupby {
    * @brief Aggregate a batch of values into the groups given by `group_ids`.
    *
    * Row `i` of `values` is aggregated into group `group_ids[i]`. A row with a negative group
-   * ID is skipped, so miss values such as `cudf::JoinNoMatch` can be passed through. The
+   * ID is skipped, so sentinel values such as `cudf::JoinNoMatch` can be passed through. The
    * behavior is undefined if any group ID is not less than `num_groups`, or if the value
    * columns of a batch do not have the types of the first non-empty batch.
    *
@@ -727,9 +734,9 @@ class direct_groupby {
   /**
    * @brief Finalize the accumulated aggregates into final results.
    *
-   * Every result column has `num_groups` rows, and row `g` is the result of group ID `g`. No
-   * key columns are returned. A group that received no rows is 0 for COUNT_VALID, COUNT_ALL
-   * and M2, and null for every other aggregation.
+   * Every result column has `num_groups` rows, and row `g` is the result of group ID `g`. A group
+   * that received no rows is 0 for COUNT_VALID, COUNT_ALL and M2, and null for every other
+   * aggregation.
    *
    * The results include every `aggregate()` call that returned before this call. This does
    * not modify the internal state; `aggregate()` may be called again afterward. This function

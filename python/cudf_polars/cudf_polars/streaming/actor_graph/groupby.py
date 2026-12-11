@@ -27,8 +27,9 @@ from rapidsmpf.streaming.core.context import Context
 
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expr import Col, NamedExpr
-from cudf_polars.dsl.ir import IR, Distinct, GroupBy, Select, Sort
+from cudf_polars.dsl.ir import Distinct, GroupBy, Select, Sort
 from cudf_polars.dsl.utils.naming import names_to_indices, unique_names
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.collectives.ordering import adjust_ordering
 from cudf_polars.streaming.actor_graph.collectives.shuffle import ShuffleManager
@@ -72,12 +73,14 @@ from cudf_polars.streaming.utils import partition_range
 from cudf_polars.utils.cuda_stream import stream_ordered_after
 
 if TYPE_CHECKING:
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rmm.pylibrmm.stream import Stream
 
-    from cudf_polars.dsl.ir import IRExecutionContext
+    from cudf_polars.dsl.ir import IR, IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import SubNetGenerator
     from cudf_polars.streaming.actor_graph.partitioning import PartitioningLevel
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
@@ -199,7 +202,7 @@ async def _local_aggregation(
     target_partition_size: int,
     *,
     allow_early_exit: bool = True,
-) -> tuple[TableChunk, bool, int]:
+) -> tuple[AvailableTableChunk, bool, int]:
     """
     Local groupby or distinct aggregation.
 
@@ -231,7 +234,7 @@ async def _local_aggregation(
     total_size = 0
     chunks_received = 0
     input_drained = False
-    evaluated_chunks: list[TableChunk] = []
+    evaluated_chunks: list[AvailableTableChunk] = []
     while True:
         msg = await ch_in.recv(context)
         if msg is None:
@@ -262,7 +265,7 @@ async def _local_aggregation(
         if total_size > target_partition_size and allow_early_exit:
             break
 
-    aggregated: TableChunk
+    aggregated: AvailableTableChunk
     if len(evaluated_chunks) > 1:
         aggregated = await evaluate_batch(
             evaluated_chunks,
@@ -292,7 +295,7 @@ async def _tree_reduce(
     collective_id: int,
     *,
     local: bool,
-    aggregated: TableChunk,
+    aggregated: AvailableTableChunk,
     tracer: ActorTracer | None = None,
 ) -> None:
     """
@@ -344,7 +347,14 @@ async def _tree_reduce(
         aggregated = await evaluate_chunk(
             context, aggregated, decomposed.select_ir, ir_context=ir_context
         )
-    await send_chunk(context, ch_out, aggregated, 0, tracer=tracer)
+    await send_chunk(
+        context,
+        ch_out,
+        aggregated,
+        0,
+        reservation_context=ir_context.channel_reservation_context(),
+        tracer=tracer,
+    )
 
     await ch_out.drain(context)
 
@@ -362,7 +372,7 @@ async def _shuffle_reduce(
     target_partition_size: int,
     *,
     local: bool,
-    aggregated: TableChunk,
+    aggregated: AvailableTableChunk,
     input_drained: bool = False,
     tracer: ActorTracer | None = None,
 ) -> None:
@@ -423,6 +433,9 @@ async def _shuffle_reduce(
         shuffle_comm,
         modulus,
         collective_id,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.SHUFFLE_DATA
+        ),
     ) as shuffle:
         async with shuffle.inserting() as inserter:
             # Drop our reference so `aggregated` is freed when insert_hash
@@ -463,14 +476,19 @@ async def _shuffle_reduce(
                 ir_context=ir_context,
             )
             await send_chunk(
-                context, ch_out, partition_chunk, partition_id, tracer=tracer
+                context,
+                ch_out,
+                partition_chunk,
+                partition_id,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
             )
 
     await ch_out.drain(context)
 
 
 def _key_run_split(
-    chunk: TableChunk, keys: tuple[OrderKey, ...], *, leading: bool
+    chunk: AvailableTableChunk, keys: tuple[OrderKey, ...], *, leading: bool
 ) -> int:
     """Find the split after the first or before the last key run."""
     table = chunk.table_view()
@@ -504,8 +522,13 @@ async def _split_key_run(
     """Split off the first or last run of equal ordering keys."""
     if not (nrows := chunk.shape[0]):
         return None, None
+    token = ir_context.maybe_reservation_context(ReservationSite.ORDERED_GROUPBY_SPLIT)
     chunk, extra = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=0, net_memory_delta=0
+        context,
+        chunk,
+        reserve_extra=0,
+        net_memory_delta=0,
+        reservation_context=token,
     )
     with opaque_memory_usage(extra):
         split = await ir_context.to_thread(_key_run_split, chunk, keys, leading=leading)
@@ -514,7 +537,11 @@ async def _split_key_run(
         if split == nrows:
             return chunk, None
     chunk, extra = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=chunk.data_alloc_size(), net_memory_delta=0
+        context,
+        chunk,
+        reserve_extra=chunk.data_alloc_size(),
+        net_memory_delta=0,
+        reservation_context=token,
     )
     with opaque_memory_usage(extra):
         table = chunk.table_view()
@@ -531,7 +558,10 @@ async def _split_key_run(
 
 
 async def _rank_ordering(
-    context: Context, ordering: Ordering, nranks: int
+    context: Context,
+    ordering: Ordering,
+    nranks: int,
+    ir_context: IRExecutionContext,
 ) -> Ordering | None:
     """Select only the boundaries between ranks from an ordered partitioning."""
     npartitions = ordering.num_boundaries + 1
@@ -547,6 +577,9 @@ async def _rank_ordering(
         ordering.get_boundaries(context.br()),
         reserve_extra=0,
         net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.ORDERED_GROUPBY_BOUNDARIES
+        ),
     )
     with opaque_memory_usage(extra):
         indices = plc.Column.from_iterable_of_py(
@@ -603,7 +636,7 @@ async def _strictify_chunkwise_groupby(
         ),
         duplicated=adjusted_metadata.duplicated,
     )
-    ch_adjusted = context.create_channel()
+    ch_adjusted: Channel[TableChunk] = context.create_channel()
     if tracer is not None:
         tracer.decision = "strictify_chunkwise"
     async with shutdown_channels_on_error(context, ch_adjusted):
@@ -657,6 +690,7 @@ class _OrderedGroupCursor:
             groupby.ch_out,
             chunk,
             self.sequence_number,
+            reservation_context=groupby.ir_context.channel_reservation_context(),
             tracer=groupby.tracer,
         )
         self.sequence_number += 1
@@ -759,7 +793,7 @@ class _OrderedGroupBy:
             return keys
         return best
 
-    async def run(self, initial: TableChunk, *, input_drained: bool) -> None:
+    async def run(self, initial: AvailableTableChunk, *, input_drained: bool) -> None:
         """Prepare rank ownership and metadata, then stream the reduction."""
         initial = _enforce_schema(
             initial, self.decomposed.reduction_ir.schema, self.context.br()
@@ -840,7 +874,7 @@ class _OrderedGroupBy:
         gathered: plc.Table,
         keys: tuple[OrderKey, ...],
         stream: Stream,
-        boundaries: TableChunk | None,
+        boundaries: AvailableTableChunk | None,
         ir_context: IRExecutionContext,
     ) -> dict[int, int]:
         """Route leading runs using gathered keys and optional rank boundaries."""
@@ -851,9 +885,8 @@ class _OrderedGroupBy:
             lower_column = plc.search.lower_bound(
                 first_keys, first_keys, orders, null_orders, stream=stream
             )
-            stream.synchronize()
-            ranks = gathered.columns()[0].to_pylist()
-            lower = lower_column.to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=stream)
+            lower = lower_column.to_pylist(stream=stream)
             return {
                 source: ranks[position - 1] if position else ranks[0]
                 for source, position in zip(ranks, lower, strict=True)
@@ -870,10 +903,9 @@ class _OrderedGroupBy:
             upper_column = plc.search.upper_bound(
                 boundary_table, first_keys, orders, null_orders, stream=search_stream
             )
-            search_stream.synchronize()
-            ranks = gathered.columns()[0].to_pylist()
-            lower = lower_column.to_pylist()
-            upper = upper_column.to_pylist()
+            ranks = gathered.columns()[0].to_pylist(stream=search_stream)
+            lower = lower_column.to_pylist(stream=search_stream)
+            upper = upper_column.to_pylist(stream=search_stream)
         return {
             source: first_boundary
             if first_boundary <= source - 1 < after_last
@@ -885,11 +917,17 @@ class _OrderedGroupBy:
 
     async def _first_key_routes(
         self, initial: TableChunk
-    ) -> tuple[dict[int, int], TableChunk]:
+    ) -> tuple[dict[int, int], AvailableTableChunk]:
         """Find the lower owner of each rank's leading prefix run."""
         stream = self.ir_context.get_cuda_stream()
         chunk, extra = await make_table_chunks_available_or_wait(
-            self.context, initial, reserve_extra=0, net_memory_delta=0
+            self.context,
+            initial,
+            reserve_extra=0,
+            net_memory_delta=0,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_FIRST_KEYS
+            ),
         )
         with opaque_memory_usage(extra):
             table = chunk.table_view()
@@ -914,7 +952,12 @@ class _OrderedGroupBy:
                 br=self.context.br(),
             )
         async with AllGatherManager(
-            self.context, self.comm, self.first_key_id
+            self.context,
+            self.comm,
+            self.first_key_id,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_FIRST_KEYS
+            ),
         ) as gather:
             with gather.inserting() as inserter:
                 await inserter.insert(0, first_chunk)
@@ -939,6 +982,9 @@ class _OrderedGroupBy:
             self.inter_rank_ordering.get_boundaries(self.context.br()),
             reserve_extra=0,
             net_memory_delta=0,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_BOUNDARIES
+            ),
         )
         with opaque_memory_usage(extra):
             routes = await self.ir_context.to_thread(
@@ -951,7 +997,9 @@ class _OrderedGroupBy:
             )
         return routes, chunk
 
-    async def _sort(self, chunk: TableChunk, sort_ir: Sort | None) -> TableChunk:
+    async def _sort[ChunkT: TableChunk](
+        self, chunk: ChunkT, sort_ir: Sort | None
+    ) -> ChunkT | AvailableTableChunk:
         return (
             await evaluate_chunk(
                 self.context, chunk, sort_ir, ir_context=self.ir_context
@@ -1036,6 +1084,9 @@ class _OrderedGroupBy:
             self.exchange_id,
             sources=sources,
             destinations=destinations,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ORDERED_GROUPBY_EXCHANGE
+            ),
         ) as exchange:
             if not cursor.send_first:
                 exchange.start_finish()
@@ -1052,8 +1103,7 @@ class _OrderedGroupBy:
                 exchange.start_finish()
             await exchange.finish()
             for source in sources:
-                remote = exchange.extract(source)
-                try:
+                with exchange.extract(source) as remote:
                     for message in remote:
                         piece = TableChunk.from_message(message, br=self.context.br())
                         cursor.carry = (
@@ -1066,8 +1116,6 @@ class _OrderedGroupBy:
                             if cursor.carry is not None
                             else piece
                         )
-                finally:
-                    remote.clear()
             if cursor.carry is not None and sources:
                 cursor.carry = await self._sort(cursor.carry, sort_ir)
             await cursor.emit(self, cursor.carry)
@@ -1075,10 +1123,10 @@ class _OrderedGroupBy:
 
 
 def _enforce_schema(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     canonical_schema: dict[str, Any],
     br: BufferResource,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """Enforce the canonical schema of a TableChunk."""
     tbl = chunk.table_view()
     cols = tbl.columns()
@@ -1151,6 +1199,7 @@ async def _choose_strategy(
     skip_global_comm: bool,  # noqa: FBT001
     maintain_order: bool,  # noqa: FBT001
     tracer: ActorTracer | None,
+    reservation_context: ReservationContext | None,
 ) -> int:
     """
     Select the best algorithm for the given context and metadata.
@@ -1179,6 +1228,8 @@ async def _choose_strategy(
         Whether the operation should maintain input ordering semantics.
     tracer
         Optional tracer for runtime metrics.
+    reservation_context
+        Reservation telemetry context for planning collectives.
 
     Returns
     -------
@@ -1213,6 +1264,7 @@ async def _choose_strategy(
             local_estimated_rows,
             local_count,
             int(not input_drained),
+            reservation_context=reservation_context,
         )
 
     min_row_limit_count = 1
@@ -1293,7 +1345,6 @@ async def groupby_actor(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -1409,6 +1460,7 @@ async def groupby_actor(
             skip_global_comm,
             maintain_order and ordered_keys is None,
             tracer,
+            ir_context.maybe_reservation_context(ReservationSite.SHUFFLE_STATISTICS),
         )
 
         # RapidsMPF permits ID reuse after the AllGather is closed.
@@ -1443,7 +1495,7 @@ async def groupby_actor(
                 )
             )
             compatible_inter_rank = (
-                await _rank_ordering(context, inter_rank_ordering, nranks)
+                await _rank_ordering(context, inter_rank_ordering, nranks, ir_context)
                 if inter_rank_ordering is not None
                 and inter_rank_ordering.keys == ordered_keys
                 and nranks > 1
@@ -1496,10 +1548,6 @@ def _(
     """Generate sub-network for GroupBy or Distinct operation."""
     config_options = rec.state["config_options"]
     assert config_options.executor.name == "streaming"
-
-    if config_options.executor.dynamic_planning is None:
-        # Fall back to the default IR handler (bypass GroupBy/Distinct dispatch)
-        return generate_ir_sub_network.dispatch(IR)(ir, rec)
 
     actors, channels = process_children(ir, rec)
     channels[ir] = ChannelManager(rec.state["context"])

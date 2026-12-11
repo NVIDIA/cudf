@@ -41,6 +41,28 @@ if [[ "${RUN_LIBCUDF_TESTS}" == "true" ]]; then
     SUITEERROR=$?
 fi
 
+# Exercise the nightly memory cases separately from the standard PR timing.
+if (( SUITEERROR == 0 )) && [[ "${RUN_LIBCUDF_TESTS}" == "true" &&
+                              "${RAPIDS_BUILD_TYPE:-}" == "pull-request" ]]; then
+    rapids-logger "Run split libcudf gtests with the nightly large-memory flag"
+    large_results="${RAPIDS_TESTS_DIR%/}/large-memory"
+    mkdir -p "${large_results}"
+    GTEST_CUDF_LARGE_MEMORY_TESTS=1 GTEST_BRIEF=0 GTEST_OUTPUT="xml:${large_results}/" \
+        timeout 15m ./ci/run_cudf_ctests.sh -j20 --verbose \
+        -R '^LARGE_(JOIN|COPYING|RESHAPE|ORC|PARQUET)_TEST$'
+    SUITEERROR=$?
+
+    if (( SUITEERROR == 0 )); then
+        rapids-logger "Run the large concatenate case with large strings disabled"
+        mkdir -p "${large_results}/large-strings-disabled"
+        GTEST_CUDF_LARGE_MEMORY_TESTS=1 LIBCUDF_LARGE_STRINGS_ENABLED=0 GTEST_BRIEF=0 \
+            GTEST_FILTER=StringColumnTest.ConcatenateTooLarge \
+            GTEST_OUTPUT="xml:${large_results}/large-strings-disabled/" \
+            timeout 5m ./ci/run_cudf_ctests.sh -j20 --verbose -R '^LARGE_COPYING_TEST$'
+        SUITEERROR=$?
+    fi
+fi
+
 if (( SUITEERROR == 0 )) && [[ "${RUN_EXAMPLES_TESTS}" == "true" ]]; then
     rapids-logger "Run libcudf examples"
     timeout "${examples_timeout}" ./ci/run_cudf_examples.sh

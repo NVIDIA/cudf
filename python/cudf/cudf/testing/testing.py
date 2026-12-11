@@ -803,7 +803,9 @@ def assert_frame_equal(
         and all(
             type(lcol) is type(rcol)
             and isinstance(lcol.dtype, np.dtype)
-            and lcol.dtype.kind in "biu"
+            # The table kernel treats valid NaNs as equal. An
+            # approximate assertion already accepts matching NaN positions.
+            and lcol.dtype.kind in ("biu" if check_exact else "biuf")
             and lcol.dtype == rcol.dtype
             for lcol, rcol in zip(left_columns, right_columns, strict=True)
         )

@@ -59,6 +59,9 @@ THE SOFTWARE.
 #include <cuda/std/bit>
 #include <cuda/stream>
 
+#include <limits>
+#include <stdexcept>
+
 namespace cudf::io::detail {
 
 constexpr uint32_t huffman_lookup_table_width      = 8;
@@ -2083,16 +2086,17 @@ void gpu_debrotli(device_span<device_span<uint8_t const> const> inputs,
                   cuda::stream_ref stream,
                   cudf::memory_resources mr)
 {
-  // Scratch memory for decompressing
-  cuda::device_buffer<uint8_t> scratch(
-    stream,
-    mr.get_temporary_mr(),
-    cudf::io::detail::get_gpu_debrotli_scratch_size(inputs.size()),
-    cuda::no_init);
-
   auto const count = inputs.size();
+  CUDF_EXPECTS(count <= static_cast<size_t>(std::numeric_limits<int32_t>::max()),
+               "Number of Brotli inputs exceeds the maximum grid size",
+               std::overflow_error);
+  // Scratch memory for decompressing
+  cuda::device_buffer<uint8_t> scratch(stream,
+                                       mr.get_temporary_mr(),
+                                       cudf::io::detail::get_gpu_debrotli_scratch_size(count),
+                                       cuda::no_init);
   dim3 dim_block(block_size, 1);
-  dim3 dim_grid(count, 1);  // TODO: Check max grid dimensions vs max expected count
+  dim3 dim_grid(count, 1);
 
   auto const fb_heap_size = (uint32_t)((scratch.size() - sizeof(brotli_dictionary_s)) & ~0xf);
 

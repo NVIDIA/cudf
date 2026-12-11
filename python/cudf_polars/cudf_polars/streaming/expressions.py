@@ -59,7 +59,7 @@ from cudf_polars.streaming.over import _decompose_grouped_window_node
 from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.rolling import FixedSizeRolling
 from cudf_polars.streaming.shuffle import Shuffle
-from cudf_polars.streaming.utils import _dynamic_planning_on, _fallback_inform
+from cudf_polars.streaming.utils import _fallback_inform
 
 if TYPE_CHECKING:
     from collections.abc import Generator, MutableMapping, Sequence
@@ -67,7 +67,7 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.expressions.base import Expr
     from cudf_polars.dsl.ir import IR
     from cudf_polars.typing import GenericTransformer, Schema
-    from cudf_polars.utils.config import ConfigOptions, StreamingExecutor
+    from cudf_polars.utils.config import ConfigOptions
 
 
 class State(TypedDict):
@@ -225,7 +225,6 @@ def _decompose_unique(
     unique: UnaryFunction,
     input_ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
-    config_options: ConfigOptions[StreamingExecutor],
     *,
     names: Generator[str, None, None],
 ) -> tuple[Expr, IR, MutableMapping[IR, PartitionInfo]]:
@@ -241,8 +240,6 @@ def _decompose_unique(
     partition_info
         A mapping from all unique IR nodes to the
         associated partitioning information.
-    config_options
-        GPUEngine configuration options.
     names
         Generator of unique names for temporaries.
 
@@ -281,7 +278,6 @@ def _decompose_unique(
         distinct_ir,
         input_ir,
         partition_info,
-        config_options,
     )
 
     return column, input_ir, partition_info
@@ -291,7 +287,6 @@ def _decompose_agg_node(
     agg: Agg | Len,
     input_ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
-    config_options: ConfigOptions,
     *,
     names: Generator[str, None, None],
 ) -> tuple[Expr, IR, MutableMapping[IR, PartitionInfo]]:
@@ -307,8 +302,6 @@ def _decompose_agg_node(
     partition_info
         A mapping from all unique IR nodes to the
         associated partitioning information.
-    config_options
-        GPUEngine configuration options.
     names
         Generator of unique names for temporaries.
 
@@ -391,7 +384,7 @@ def _decompose_agg_node(
         # TODO: Should this be a tree reduction by default?
         (child,) = agg.children
         pi = partition_info[input_ir]
-        if pi.count > 1 and [ne.value for ne in pi.partitioned_on] != [input_ir]:
+        if pi.count > 1:
             children, input_ir, partition_info = select(
                 [UnaryFunction(agg.dtype, "unique", (False,), child)],
                 input_ir,
@@ -409,7 +402,6 @@ def _decompose_agg_node(
             )
             partition_info[input_ir] = PartitionInfo(
                 count=pi.count,
-                partitioned_on=shuffle_on,
             )
 
         # Chunkwise stage
@@ -460,7 +452,6 @@ def _decompose_expr_node(
     expr: Expr,
     input_ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
-    config_options: ConfigOptions[StreamingExecutor],
     *,
     names: Generator[str, None, None],
     hconcat_shape: HConcatShape = "row_aligned",
@@ -477,8 +468,6 @@ def _decompose_expr_node(
     partition_info
         A mapping from all unique IR nodes to the
         associated partitioning information.
-    config_options
-        GPUEngine configuration options.
     names
         Generator of unique names for temporaries.
     hconcat_shape
@@ -504,31 +493,23 @@ def _decompose_expr_node(
         partition_info[input_ir] = PartitionInfo(count=1)
         hconcat_shape = "broadcast"
 
-    partition_count = partition_info[input_ir].count
-    dynamic_planning = _dynamic_planning_on(config_options)
-
     if expr.is_pointwise:
         return expr, input_ir, partition_info, hconcat_shape
     elif isinstance(expr, Len) or (
         isinstance(expr, Agg) and expr.name in _SUPPORTED_AGGS
     ):
-        if partition_count == 1 and not dynamic_planning:
-            return expr, input_ir, partition_info, "broadcast"
         # This is a supported Agg expression.
         expr, input_ir, partition_info = _decompose_agg_node(
-            expr, input_ir, partition_info, config_options, names=names
+            expr, input_ir, partition_info, names=names
         )
         return expr, input_ir, partition_info, "broadcast"
     elif isinstance(expr, UnaryFunction) and expr.name == "drop_nulls":
         return expr, input_ir, partition_info, "unaligned"
     elif isinstance(expr, UnaryFunction) and expr.name == "unique":
-        if partition_count == 1 and not dynamic_planning:
-            return expr, input_ir, partition_info, "unaligned"
         expr, input_ir, partition_info = _decompose_unique(
             expr,
             input_ir,
             partition_info,
-            config_options,
             names=names,
         )
         return expr, input_ir, partition_info, "unaligned"
@@ -552,8 +533,6 @@ def _decompose_expr_node(
         (expr,) = columns
         return expr, input_ir, partition_info, hconcat_shape
     elif isinstance(expr, UnaryFunction) and expr.name == "null_count":
-        if partition_count == 1 and not dynamic_planning:
-            return expr, input_ir, partition_info, "broadcast"
         columns, input_ir, partition_info = select(
             [expr],
             input_ir,
@@ -570,17 +549,11 @@ def _decompose_expr_node(
         )
         (expr,) = columns
         return expr, input_ir, partition_info, "broadcast"
-    elif isinstance(expr, GroupedWindow) and (dynamic_planning or partition_count == 1):
-        if dynamic_planning:
-            expr, input_ir, partition_info = _decompose_grouped_window_node(
-                expr, input_ir, partition_info, config_options, names=names
-            )
-            return expr, input_ir, partition_info, "row_aligned"
-        return expr, input_ir, partition_info, hconcat_shape
-    elif partition_count == 1 and not dynamic_planning:
-        # A single-partition expression can be evaluated as-is, but it may not
-        # preserve row alignment with other decomposed expressions.
-        return expr, input_ir, partition_info, "unaligned"
+    elif isinstance(expr, GroupedWindow):
+        expr, input_ir, partition_info = _decompose_grouped_window_node(
+            expr, input_ir, partition_info, names=names
+        )
+        return expr, input_ir, partition_info, "row_aligned"
     else:
         # This is an un-supported expression - raise.
         raise NotImplementedError(
@@ -597,7 +570,6 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
             expr,
             rec.state["input_ir"],
             {rec.state["input_ir"]: rec.state["input_partition_info"]},
-            rec.state["config_options"],
             names=rec.state["unique_names"],
         )
 
@@ -647,7 +619,6 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
         expr.reconstruct(children),
         input_ir,
         partition_info,
-        rec.state["config_options"],
         names=rec.state["unique_names"],
         hconcat_shape=_combine_hconcat_shapes(hconcat_shapes),
     )

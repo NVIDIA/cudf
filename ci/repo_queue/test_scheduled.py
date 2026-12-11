@@ -41,6 +41,29 @@ class ScheduledTests(unittest.TestCase):
         self.assertTrue(rehearsal[1].endswith("rehearse.py"))
         self.assertNotIn("--apply", rehearsal)
 
+    def test_repo_trial_preview_and_refresh_keep_delivery_opt_in(self):
+        preview = command(
+            {}, "preview", Path("/tmp/queue"), scope="all-open-prs"
+        )
+        self.assertIn("--all-open-prs", preview)
+        self.assertNotIn("--apply", preview)
+        self.assertNotIn("--send-dm", preview)
+        refresh = command(
+            {}, "refresh", Path("/tmp/queue"), scope="all-open-prs"
+        )
+        self.assertEqual(refresh, [*preview, "--apply"])
+
+    def test_reuse_evidence_is_board_only(self):
+        path = Path("/tmp/queue")
+        for mode in ("preview", "refresh"):
+            args = command(
+                {}, mode, path, scope="all-open-prs", reuse_evidence=True
+            )
+            self.assertIn("--reuse-evidence", args)
+            self.assertNotIn("--send-dm", args)
+        with self.assertRaises(ValueError):
+            command({}, "dm", path, scope="all-open-prs", reuse_evidence=True)
+
     def test_larger_selection_preserves_all_sources(self):
         numbers = list(range(1, MAX_TRACKED_SOURCES + 1))
         result = command({"numbers": numbers}, "dm", Path("/tmp/queue"))

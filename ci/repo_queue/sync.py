@@ -9,8 +9,10 @@ from __future__ import annotations
 import base64
 import json
 import re
+import time
 from copy import deepcopy
 
+from actions import in_scope
 from project import connection
 from report import parse_time
 
@@ -19,7 +21,7 @@ END = "<!-- cudf-work-tracking:end -->"
 MARKER = re.compile(r"<!-- cudf-work-tracking:v1:([A-Za-z0-9+/=]+) -->")
 ITEM_SELECTION = """
 id fullDatabaseId isArchived
-content { ... on DraftIssue {
+content { __typename ... on PullRequest { id } ... on DraftIssue {
   id title body assignees(first:100) {
     nodes { id login } pageInfo { hasNextPage }
   }
@@ -211,8 +213,7 @@ def disposition(old, item, current, omitted, config):
     issue = item["issue"]
     if issue["state"] == "closed":
         return "Complete", "Source closed or merged: " + issue["html_url"]
-    labels = {label["name"] for label in issue["labels"]}
-    if not labels.intersection(config["scope"]["labels"]):
+    if not in_scope(item, config):
         return None
     if omitted in {"Draft", "Explicitly deferred"}:
         return "Deferred", "Source is " + omitted.lower() + "."
@@ -300,7 +301,16 @@ def status_data(card=None):
 
 
 class ProjectCards:
-    def __init__(self, github, config, state, apply=False):
+    def __init__(
+        self,
+        github,
+        config,
+        state,
+        apply=False,
+        *,
+        new_card_limit=None,
+        mutation_limit=None,
+    ):
         self.github, self.config, self.state, self.apply = (
             github,
             config,
@@ -313,10 +323,20 @@ class ProjectCards:
                 "The current GitHub account cannot update this Project"
             )
         self.cards, self.changes, self.users = {}, [], {}
+        self.pull_requests = {}
+        self.new_card_limit = new_card_limit
+        self.new_cards = 0
+        self.deferred_creations = set()
+        self.last_mutation = None
+        self.mutation_count = 0
+        self.mutation_limit = mutation_limit
         for item in connection(
             github, config["project"]["id"], "items", ITEM_SELECTION
         ):
             content = item.get("content") or {}
+            if content.get("__typename") == "PullRequest":
+                self.pull_requests[content["id"]] = item
+                continue
             values = {
                 value["field"]["name"]: value.get(
                     "text", value.get("name", value.get("date"))
@@ -366,6 +386,47 @@ class ProjectCards:
             self.github, self.config, self.state, self.apply
         ).cards
 
+    def previously_tracked(self):
+        return {
+            card["data"]["action"]["number"]
+            for card in self.cards.values()
+            if not card["item"]["isArchived"]
+            and card["values"].get("Status") != "Complete"
+        }
+
+    def reconcile_inventory(self, snapshot):
+        for item in snapshot["items"]:
+            pr = item.get("pull_request")
+            if not pr or pr["state"] != "open":
+                continue
+            content_id = pr["node_id"]
+            existing = self.pull_requests.get(content_id)
+            if existing and not existing["isArchived"]:
+                continue
+            self.changes.append(
+                {
+                    "kind": "restore PR" if existing else "add PR",
+                    "number": pr["number"],
+                }
+            )
+            if not self.apply:
+                continue
+            project_id = self.config["project"]["id"]
+            if existing:
+                self.mutate(
+                    "unarchiveProjectV2Item",
+                    "UnarchiveProjectV2ItemInput",
+                    {"projectId": project_id, "itemId": existing["id"]},
+                    "item { id }",
+                )
+            else:
+                self.mutate(
+                    "addProjectV2ItemById",
+                    "AddProjectV2ItemByIdInput",
+                    {"projectId": project_id, "contentId": content_id},
+                    "item { id }",
+                )
+
     def routing_history(self):
         result = []
         for card in self.cards.values():
@@ -379,6 +440,20 @@ class ProjectCards:
         return result
 
     def mutate(self, name, input_type, value, selection):
+        if (
+            self.mutation_limit is not None
+            and self.mutation_count >= self.mutation_limit
+        ):
+            raise RuntimeError(
+                "Reached this run's Project write budget; existing updates are retained. "
+                "Allow an hour before another full refresh."
+            )
+        self.mutation_count += 1
+        if self.config["scope"].get("all_open_prs"):
+            # Pace content-generating requests under GitHub's secondary limits.
+            if self.last_mutation is not None:
+                time.sleep(max(0, 1 - (time.monotonic() - self.last_mutation)))
+            self.last_mutation = time.monotonic()
         return self.github.graphql(
             f"mutation($input:{input_type}!) {{ {name}(input:$input) {{ {selection} }} }}",
             {"input": value},
@@ -483,6 +558,11 @@ class ProjectCards:
         }
         if not content_changed and not changed:
             return
+        if not card and self.new_card_limit is not None:
+            if self.new_cards >= self.new_card_limit:
+                self.deferred_creations.add(key)
+                return
+            self.new_cards += 1
         self.changes.append(
             {
                 "key": key,
@@ -584,7 +664,19 @@ class ProjectCards:
 
     def reconcile(self, plan, snapshot):
         desired = {action["key"]: action for action in plan["actions"]}
-        for key, action in desired.items():
+        # Refresh existing actions before admitting the oldest new review episodes.
+        pending = desired.items()
+        if self.new_card_limit is not None:
+            pending = sorted(
+                pending,
+                key=lambda entry: (
+                    entry[0] not in self.cards,
+                    not (entry[1]["kind"] == "Review" and entry[1]["overdue"]),
+                    entry[1]["since"] or snapshot["collected_at"],
+                    entry[0],
+                ),
+            )
+        for key, action in pending:
             previous = self.cards.get(key)
             data = status_data(previous)
             data["action"] = action_record(action)

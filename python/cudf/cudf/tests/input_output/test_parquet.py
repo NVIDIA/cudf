@@ -318,14 +318,14 @@ def test_parquet_reader_index_col(tmp_path, index_col, columns):
 
     if index_col is None:
         # No index column
-        df.reset_index(drop=True, inplace=True)
+        df = df.reset_index(drop=True)
     elif index_col == "Nameless":
         # Index column but no name
-        df.set_index("a", inplace=True)
+        df = df.set_index("a")
         df.index.name = None
     else:
         # Index column as normal
-        df.set_index(index_col, inplace=True)
+        df = df.set_index(index_col)
 
     fname = tmp_path / "test_pq_reader_index_col.parquet"
 
@@ -352,7 +352,7 @@ def test_parquet_reader_pandas_metadata(tmp_path, columns, pandas_compat):
             "d": ["abc", "def", "xyz"],
         }
     )
-    df.set_index("b", inplace=True)
+    df = df.set_index("b")
 
     fname = tmp_path / "test_pq_reader_pandas_metadata.parquet"
     df.to_parquet(fname)
@@ -631,7 +631,7 @@ def test_parquet_reader_spark_decimals(datadir):
     assert_eq(expect, got)
 
 
-def test_parquet_reader_file_logical_type(datadir):
+def test_parquet_file_logical_type(datadir):
     # Written with arrow-rs (parquet 60.1.0), one column per way a FILE value
     # can appear: inline_only {inline, content_type}, external_whole {uri,
     # content_type, checksum}, external_prefix {uri, size}, external_range
@@ -772,6 +772,24 @@ def test_parquet_reader_file_logical_type(datadir):
     )
 
     assert_eq(cudf.DataFrame.from_arrow(expect), got)
+
+    # `inline` reads back as binary only if every group is written as FILE
+    buffer = BytesIO()
+    got.to_parquet(
+        buffer,
+        file_columns={
+            "inline_only",
+            "external_whole",
+            "external_prefix",
+            "external_range",
+            "inline_and_locator",
+            "repeated_file.list.element",
+            "file_list.list.element",
+            "nested.file",
+            "required_file",
+        },
+    )
+    assert_eq(cudf.read_parquet(buffer), got)
 
 
 @pytest.mark.parametrize(
@@ -1278,7 +1296,7 @@ def test_parquet_reader_list_large_multi_rowgroup(tmp_path):
     # group categories by document_id to create a list column
     expect = documents.groupby("document_id").agg({"category_id": ["collect"]})
     expect.columns = expect.columns.get_level_values(0)
-    expect.reset_index(inplace=True)
+    expect = expect.reset_index()
 
     # round trip the dataframe to/from parquet
     fname = tmp_path / "test_parquet_reader_list_large_multi_rowgroup.parquet"
@@ -3200,12 +3218,49 @@ def test_parquet_writer_column_validation():
             df.to_parquet(cudf_parquet)
 
 
+def test_parquet_writer_non_string_label_options():
+    df = cudf.DataFrame(
+        {
+            0: [1, 2],
+            1: ["ab", "cd"],
+            2: cudf.Series([[1, 2], [3, 4]], dtype=cudf.ListDtype("uint8")),
+            3: ["ab", "cd"],
+        }
+    )
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        df.to_parquet(
+            buffer,
+            skip_compression={0},
+            column_encoding={1: "DELTA_LENGTH_BYTE_ARRAY"},
+            column_type_length={2: 2},
+            output_as_binary={3},
+        )
+
+    fmd = pq.ParquetFile(buffer).metadata
+    assert fmd.row_group(0).column(0).compression == "UNCOMPRESSED"
+    assert "DELTA_LENGTH_BYTE_ARRAY" in fmd.row_group(0).column(1).encodings
+    assert fmd.schema.column(2).physical_type == "FIXED_LEN_BYTE_ARRAY"
+    assert fmd.schema.column(3).converted_type == "NONE"
+
+    # pyarrow cannot open FILE groups, so check that `inline` reads back as
+    # binary, which only happens in a FILE group
+    buffer = BytesIO()
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.DataFrame({0: [{"inline": "ab"}]}).to_parquet(
+            buffer, file_columns={0}
+        )
+    assert cudf.read_parquet(buffer)["0"].dtype == cudf.StructDtype(
+        {"inline": cudf.ListDtype("uint8")}
+    )
+
+
 def test_parquet_writer_nulls_pandas_read(tmp_path, pdf):
     pdf = pdf.copy()
     if "col_bool" in pdf.columns:
-        pdf.drop(columns="col_bool", inplace=True)
+        pdf = pdf.drop(columns="col_bool")
     if "col_category" in pdf.columns:
-        pdf.drop(columns="col_category", inplace=True)
+        pdf = pdf.drop(columns="col_category")
     gdf = cudf.from_pandas(pdf)
 
     num_rows = len(gdf)
@@ -4364,13 +4419,27 @@ def test_parquet_writer_roundtrip_with_arrow_schema(index):
 
     # drop the index column for comparison: __index_level_0__
     if index:
-        got.drop(columns="__index_level_0__", inplace=True)
-        got2.drop(columns="__index_level_0__", inplace=True)
+        got = got.drop(columns="__index_level_0__")
+        got2 = got2.drop(columns="__index_level_0__")
 
     # Check results
     assert_eq(expected, got)
     assert_eq(expected, got2)
     assert_eq(expected, got3)
+
+
+def test_parquet_writer_binary_with_arrow_schema():
+    df = cudf.DataFrame(
+        {
+            "s": cudf.Series([1, 2], dtype="timedelta64[s]"),
+            "b": cudf.Series([[97], [98]], dtype=cudf.ListDtype("uint8")),
+        }
+    )
+    buffer = BytesIO()
+    df.to_parquet(buffer, store_schema=True, output_as_binary={"b"})
+
+    assert cudf.read_parquet(buffer)["s"].dtype == df["s"].dtype
+    assert pq.read_schema(buffer).field("b").type == pa.binary()
 
 
 def test_parquet_writer_int96_timestamps_and_arrow_schema():
@@ -5731,8 +5800,11 @@ def test_parquet_reader_one_null_row(datadir, filename):
     cudf.read_parquet(datadir / filename)
 
 
+@pytest.mark.parametrize("use_url", [False, True])
 @pytest.mark.parametrize("root_exists", [False, True])
-def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
+def test_parquet_dataset_writer_explicit_filesystem(
+    tmp_path, root_exists, use_url
+):
     """Chunked output must land on the configured filesystem, not local disk."""
     import fsspec
 
@@ -5744,7 +5816,10 @@ def test_parquet_dataset_writer_explicit_filesystem(tmp_path, root_exists):
     df2 = cudf.DataFrame({"a": [2, 3, 3], "b": [6, 5, 4]})
 
     with ParquetDatasetWriter(
-        root, partition_cols=["a"], index=False, filesystem=fs
+        f"memory://{root}" if use_url else root,
+        partition_cols=["a"],
+        index=False,
+        filesystem=None if use_url else fs,
     ) as cw:
         cw.write_table(df1)
         cw.write_table(df2)

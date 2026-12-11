@@ -50,6 +50,13 @@ class table_chunk {
    * - `exclusive_view::NO`: The table_chunk is a non-owning view of data
    *   managed elsewhere. The memory may be shared or externally owned,
    *   and the chunk is therefore not spillable.
+   *
+   * When rapidsmpf memory event recording is enabled, spill events will
+   * be recorded by the container (e.g. in ``SpillableMessages``).
+   *
+   * ``table_chunk::make_available()`` and ``table_chunk::move()`` will record
+   * spill events if the table chunk is moved to device memory (i.e. if it's not
+   * already available).
    */
   enum class exclusive_view : bool {
     NO,
@@ -199,6 +206,7 @@ class table_chunk {
    * @param net_memory_delta Estimated change in memory usage after the reservation
    * is granted and all work using the returned `table_chunk` has completed. See
    * `MemoryReserveOrWait::reserve_or_wait` for details.
+   * @param reservation_context Opaque telemetry context attached to the memory reservation request.
    * @return A new `table_chunk` that is available on device.
    *
    * @throws std::runtime_error If shutdown occurs before the reservation can be
@@ -209,7 +217,8 @@ class table_chunk {
   [[nodiscard]] coro::task<table_chunk> make_available(
     std::shared_ptr<rapidsmpf::streaming::Context> ctx,
     std::int64_t net_memory_delta =
-      rapidsmpf::streaming::MemoryReserveOrWait::missing_net_memory_delta);
+      rapidsmpf::streaming::MemoryReserveOrWait::missing_net_memory_delta,
+    rapidsmpf::ReservationContext reservation_context = {});
 
   /**
    * @brief Returns a view of the underlying table.
@@ -265,8 +274,7 @@ class table_chunk {
    * @brief Move the table chunk into the memory of a reservation.
    *
    * Like `copy()`, but consumes this chunk, so the memory it held is released unless it
-   * already resides in the reservation's memory type. Leaving device memory is recorded
-   * as a spill.
+   * already resides in the reservation's memory type.
    *
    * @param reservation Memory reservation used to track and limit allocations.
    * @return A new `table_chunk` holding the data in the reservation's memory type.

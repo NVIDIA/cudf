@@ -16,15 +16,20 @@ from copy import deepcopy
 from pathlib import Path
 
 from actions import notification_recipients, preview
-from collect import GitHub, collect_item, timestamp
+from collect import GitHub, collect_item, collect_pr_trial, timestamp
 from progress import record_stage
-from project import read_project
+from project import plan_setup, read_project
+from report import parse_time
 from selection import validate_numbers
 from slack_dm_test import SlackRejected, payload, post, recipient, slack_token
 from storage import save_json
 from sync import ProjectCards
 
 ROOT = Path(__file__).parent
+TRIAL_NEW_CARD_LIMIT = 30
+TRIAL_INITIAL_CARD_LIMIT = 12
+TRIAL_DM_LIMIT = 10
+TRIAL_REFRESH_MUTATION_LIMIT = 425
 
 
 def delivery_history(cards, route):
@@ -114,6 +119,26 @@ def recover_receipts(cards, route, journal):
     return unresolved
 
 
+def inactive_card(card):
+    return card.get("item", {}).get("isArchived", False) or card.get(
+        "values", {}
+    ).get("Status") in {
+        "Complete",
+        "Deferred",
+    }
+
+
+def due_order(action, as_of):
+    notification = action["notification"]
+    due = {
+        "escalation": notification.get("escalate_on"),
+        "reminder": notification.get("follow_up"),
+        "initial": action["since"],
+    }.get(notification["kind"])
+    # Keep older handoffs and scheduled follow-ups ahead of newly due work.
+    return parse_time(due or as_of), action["key"]
+
+
 def send_notifications(
     cards,
     plan,
@@ -125,18 +150,25 @@ def send_notifications(
     *,
     clock=None,
     post_message=None,
+    limit=None,
     heading="DM PREVIEW — for the primary contact; no action requested",
 ):
     clock = clock or timestamp
     post_message = post_message or post
     sent = []
-    for action in plan["actions"]:
+    actions = plan["actions"]
+    if limit is not None:
+        actions = sorted(
+            actions, key=lambda action: due_order(action, plan["as_of"])
+        )
+    for action in actions:
+        if limit is not None and len(sent) >= limit:
+            break
         key = action["key"]
+        if key not in cards.cards and key in cards.deferred_creations:
+            continue
         card = cards.cards[key]
-        if card["item"]["isArchived"] or card["values"].get("Status") in {
-            "Complete",
-            "Deferred",
-        }:
+        if inactive_card(card):
             continue
         kind = action["notification"]["kind"]
         if kind == "none":
@@ -182,9 +214,31 @@ def send_notifications(
     return sent
 
 
+def load_evidence(path, repository):
+    try:
+        cached = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    if (
+        not isinstance(cached, dict)
+        or cached.get("schema_version") != 1
+        or cached.get("repository") != repository
+        or cached.get("selection") != {"mode": "all-open-prs"}
+    ):
+        return {}
+    return {
+        item["issue"]["number"]: item
+        for item in cached["items"]
+        if item.get("pull_request", {}).get("state") == "open"
+        and not item["pull_request"]["draft"]
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--numbers", type=int, nargs="+", required=True)
+    selection = parser.add_mutually_exclusive_group(required=True)
+    selection.add_argument("--numbers", type=int, nargs="+")
+    selection.add_argument("--all-open-prs", action="store_true")
     parser.add_argument("--config", type=Path, default=ROOT / "config.json")
     parser.add_argument("--policy", type=Path, default=ROOT / "policy.json")
     parser.add_argument("--output-dir", type=Path, required=True)
@@ -196,17 +250,31 @@ def main():
         action="store_true",
         help="Deliver only to the primary contact's bot DM",
     )
+    parser.add_argument(
+        "--reuse-evidence",
+        action="store_true",
+        help="Reuse recent PR evidence from this private output directory",
+    )
     args = parser.parse_args()
+    if args.reuse_evidence and (not args.all_open_prs or args.send_dm):
+        parser.error(
+            "--reuse-evidence requires --all-open-prs without --send-dm"
+        )
     if args.send_dm and not args.apply:
         parser.error("--send-dm requires --apply")
-    try:
-        validate_numbers(args.numbers)
-    except ValueError as error:
-        parser.error(str(error))
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    if args.numbers is not None:
+        try:
+            validate_numbers(args.numbers)
+        except ValueError as error:
+            parser.error(str(error))
+    args.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.reuse_evidence and args.output_dir.stat().st_mode & 0o077:
+        parser.error("--reuse-evidence requires a private output directory")
     record_stage(args.output_dir, "configuration")
     config = json.loads(args.config.read_text())
     policy = json.loads(args.policy.read_text())
+    if args.all_open_prs:
+        config["scope"]["all_open_prs"] = True
     member = recipient(config)
     route = "dm-test:" + member
     with (args.output_dir / "track.lock").open("a") as lock:
@@ -214,7 +282,34 @@ def main():
         github = GitHub()
         record_stage(args.output_dir, "project_read")
         state = read_project(github, config["project"])
-        cards = ProjectCards(github, config, state, args.apply)
+        if args.all_open_prs and args.apply:
+            if state["public"]:
+                raise ValueError(
+                    "The repository-wide trial requires a private Project"
+                )
+            missing_schema = [
+                change
+                for change in plan_setup(
+                    state,
+                    json.loads((ROOT / "project_schema.json").read_text()),
+                    (ROOT / "PROJECT.md").read_text(),
+                )
+                if change["kind"] != "metadata"
+            ]
+            if missing_schema:
+                raise ValueError(
+                    "Apply the Project schema migration before refreshing the full trial"
+                )
+        cards = ProjectCards(
+            github,
+            config,
+            state,
+            args.apply,
+            new_card_limit=TRIAL_NEW_CARD_LIMIT if args.all_open_prs else None,
+            mutation_limit=TRIAL_REFRESH_MUTATION_LIMIT
+            if args.all_open_prs
+            else None,
+        )
         journal_path = args.output_dir / "dm-receipts.json"
         journal = (
             json.loads(journal_path.read_text())
@@ -233,15 +328,33 @@ def main():
         if args.send_dm:
             token = slack_token()
         record_stage(args.output_dir, "source_collection")
+        started_at = timestamp()
+        evidence_path = args.output_dir / "reusable-evidence.json"
+        previous = (
+            load_evidence(evidence_path, config["repository"])
+            if args.reuse_evidence
+            else {}
+        )
+        if args.all_open_prs:
+            items = collect_pr_trial(
+                github,
+                config["repository"],
+                cards.previously_tracked(),
+                previous=previous,
+            )
+        else:
+            items = [
+                collect_item(github, config["repository"], number)
+                for number in args.numbers
+            ]
         snapshot = {
             "schema_version": 1,
             "repository": config["repository"],
-            "started_at": timestamp(),
-            "selection": {"mode": "explicit"},
-            "items": [
-                collect_item(github, config["repository"], number)
-                for number in dict.fromkeys(args.numbers)
-            ],
+            "started_at": started_at,
+            "selection": {
+                "mode": "all-open-prs" if args.all_open_prs else "explicit"
+            },
+            "items": items,
             "collected_at": timestamp(),
         }
         save_json(args.output_dir / "snapshot.json", snapshot)
@@ -250,9 +363,15 @@ def main():
             policy,
             config,
             state,
+            history=delivery_history(cards, route),
             routing_history=cards.routing_history(),
         )
         record_stage(args.output_dir, "project_sync")
+        if args.all_open_prs:
+            cards.reconcile_inventory(snapshot)
+            if len(cards.changes) > 100:
+                # Reserve most of the first write budget for the native inventory.
+                cards.new_card_limit = TRIAL_INITIAL_CARD_LIMIT
         cards.reconcile(plan, snapshot)
         dm_plan = preview(
             snapshot,
@@ -273,8 +392,30 @@ def main():
             "changes": cards.changes,
             "sent": [],
         }
+        if args.all_open_prs:
+            summary["inventory_open_prs"] = sum(
+                item.get("pull_request", {}).get("state") == "open"
+                for item in items
+            )
+            if args.reuse_evidence:
+                summary["reused_pr_evidence"] = sum(
+                    item is previous.get(item["issue"]["number"])
+                    for item in items
+                )
+            summary["action_cards_deferred"] = len(cards.deferred_creations)
+            due = [
+                action["key"]
+                for action in dm_plan["actions"]
+                if action["notification"]["kind"] != "none"
+                and not inactive_card(cards.cards.get(action["key"], {}))
+            ]
+            summary["due_previews"] = len(due)
+            summary["previews_admitted_for_delivery"] = min(
+                TRIAL_DM_LIMIT, len(set(due) - cards.deferred_creations)
+            )
         if args.send_dm:
             record_stage(args.output_dir, "slack_delivery")
+        if args.send_dm and not args.all_open_prs:
             mapped = {login.casefold() for login in config["slack"]["users"]}
             missing = {
                 login
@@ -290,19 +431,40 @@ def main():
                     "Resolve Slack mappings before sending: "
                     + ", ".join(sorted(missing))
                 )
+        if args.send_dm:
+            # The independent DM cap reserves room to persist delivery intents
+            # and receipts even if refresh consumed its entire mutation budget.
+            cards.mutation_limit = None
             summary["sent"] = send_notifications(
-                cards, dm_plan, route, member, token, journal, journal_path
+                cards,
+                dm_plan,
+                route,
+                member,
+                token,
+                journal,
+                journal_path,
+                limit=TRIAL_DM_LIMIT if args.all_open_prs else None,
             )
         if args.apply:
             record_stage(args.output_dir, "verification")
             verified = ProjectCards(github, config, state)
+            if args.all_open_prs:
+                verified.reconcile_inventory(snapshot)
             verified.reconcile(plan, snapshot)
-            if verified.changes:
+            differences = [
+                change
+                for change in verified.changes
+                if change.get("key") not in cards.deferred_creations
+            ]
+            if differences:
                 raise RuntimeError(
                     "Project read-back differs from the plan: "
-                    + json.dumps(verified.changes)
+                    + json.dumps(differences)
                 )
             summary["verified"] = True
+        if args.reuse_evidence:
+            # A failed or interrupted refresh must leave the last good evidence intact.
+            save_json(evidence_path, snapshot)
         save_json(args.output_dir / "result.json", summary)
         record_stage(args.output_dir, "complete")
         print(json.dumps(summary, indent=2))

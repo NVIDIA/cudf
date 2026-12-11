@@ -797,47 +797,12 @@ std::unique_ptr<column> from_arrow_host_column(
 /**
  * @brief Create `cudf::table_view` from given `ArrowDeviceArray` and `ArrowSchema`
  *
- * Constructs a non-owning `cudf::table_view` using `ArrowDeviceArray` and `ArrowSchema`,
- * data must be accessible to the CUDA device. Because the resulting `cudf::table_view` will
- * not own the data, the `ArrowDeviceArray` must be kept alive for the lifetime of the result.
- * It is the responsibility of callers to ensure they call the release callback on the
- * `ArrowDeviceArray` after it is no longer needed, and that the `cudf::table_view` is not
- * accessed after this happens.
+ * @copydetails cudf::from_arrow_device_column
  *
- * @throws std::invalid_argument if device_type is not `ARROW_DEVICE_CUDA`, `ARROW_DEVICE_CUDA_HOST`
- * or `ARROW_DEVICE_CUDA_MANAGED`
+ * Each child of the input struct will be a column of the resulting table_view.
  *
  * @throws cudf::data_type_error if the input array is not a struct array, non-struct
  * arrays should be passed to `from_arrow_device_column` instead.
- *
- * @throws cudf::data_type_error if the input arrow data type is not supported.
- *
- * @throws std::overflow_error if the input arrow object exceeds the column size limit.
- *
- * Each child of the input struct will be the columns of the resulting table_view.
- *
- * @pre Validity bitmaps, including those of nested arrays, must be aligned to
- * `alignof(cudf::bitmask_type)` and provide storage for complete `cudf::bitmask_type`
- * words covering the array's offset and length. Minimally byte-sized Arrow bitmaps
- * without this padding are not supported by the borrowed cuDF views.
- *
- * @note The custom deleter used for the unique_ptr to the table_view maintains ownership
- * over any memory which is allocated, such as converting boolean columns from the bitmap
- * used by Arrow to the 1-byte per value for cudf.
- *
- * @note If the input `ArrowDeviceArray` contained a non-null sync_event it is assumed
- * to be a `cudaEvent_t*` and the passed in stream will have `cudaStreamWaitEvent` called
- * on it with the event. Resolving an unknown null count (`null_count == -1`) for a
- * non-empty array with a validity bitmap synchronizes the stream to read the count,
- * including for nested arrays. Validity bitmaps of dictionary keys are ignored.
- * Imports that require this synchronization must be performed outside CUDA Graph
- * capture; resolve unknown null counts before capture if importing during capture.
- *
- * @param schema `ArrowSchema` pointer to object describing the type of the device array
- * @param input `ArrowDeviceArray` pointer to object owning the Arrow data
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Device memory resource used to perform any allocations
- * @return `cudf::table_view` generated from given Arrow data
  */
 unique_table_view_t from_arrow_device(
   ArrowSchema const* schema,
@@ -848,17 +813,17 @@ unique_table_view_t from_arrow_device(
 /**
  * @brief Create `cudf::column_view` from given `ArrowDeviceArray` and `ArrowSchema`
  *
- * Constructs a non-owning `cudf::column_view` using `ArrowDeviceArray` and `ArrowSchema`,
- * data must be accessible to the CUDA device. Because the resulting `cudf::column_view` will
- * not own the data, the `ArrowDeviceArray` must be kept alive for the lifetime of the result.
+ * Constructs a non-owning view using `ArrowDeviceArray` and `ArrowSchema`,
+ * data must be accessible to the CUDA device. Because the resulting view will not own
+ * the data, the `ArrowDeviceArray` must be kept alive for the lifetime of the result.
  * It is the responsibility of callers to ensure they call the release callback on the
- * `ArrowDeviceArray` after it is no longer needed, and that the `cudf::column_view` is not
+ * `ArrowDeviceArray` after it is no longer needed, and that the resulting view is not
  * accessed after this happens.
  *
  * @throws std::invalid_argument if device_type is not `ARROW_DEVICE_CUDA`, `ARROW_DEVICE_CUDA_HOST`
  * or `ARROW_DEVICE_CUDA_MANAGED`
  *
- * @throws cudf::data_type_error input arrow data type is not supported.
+ * @throws cudf::data_type_error if the input arrow data type is not supported.
  *
  * @throws std::overflow_error if the input arrow object exceeds the column size limit.
  *
@@ -867,7 +832,7 @@ unique_table_view_t from_arrow_device(
  * words covering the array's offset and length. Minimally byte-sized Arrow bitmaps
  * without this padding are not supported by the borrowed cuDF views.
  *
- * @note The custom deleter used for the unique_ptr to the table_view maintains ownership
+ * @note The custom deleter used for the unique_ptr to the view maintains ownership
  * over any memory which is allocated, such as converting boolean columns from the bitmap
  * used by Arrow to the 1-byte per value for cudf.
  *
@@ -883,7 +848,7 @@ unique_table_view_t from_arrow_device(
  * @param input `ArrowDeviceArray` pointer to object owning the Arrow data
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to perform any allocations
- * @return `cudf::column_view` generated from given Arrow data
+ * @return A non-owning view generated from the given Arrow data
  */
 unique_column_view_t from_arrow_device_column(
   ArrowSchema const* schema,

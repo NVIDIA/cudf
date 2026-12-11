@@ -18,9 +18,7 @@ from cudf.api.types import is_scalar
 from cudf.core._compat import (
     distinguish_arrow_nan,
     distinguish_masked_float_nan,
-    uses_arrow_validity,
     uses_float_validity,
-    uses_masked_float_validity,
 )
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
@@ -223,16 +221,6 @@ class NumericalColumn(NumericalBaseColumn):
             plc.unary.is_not_nan,
             pylibcudf_result_dtype_policy,
         ).execute_with_args(self)
-
-    @property
-    def _nan_is_null(self) -> bool:
-        return self.dtype.kind == "f" and not (
-            uses_arrow_validity(self.dtype)
-            or (
-                cudf.get_option("mode.pandas_compatible")
-                and uses_masked_float_validity(self.dtype)
-            )
-        )
 
     def isnull(self) -> ColumnBase:
         """Identify missing values in a Column.

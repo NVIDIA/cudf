@@ -8,6 +8,7 @@ import pyarrow as pa
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -30,6 +31,36 @@ def test_fillna_with_nan(data, nan_as_null, fill_value):
     actual = gs.fillna(fill_value)
 
     assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64", "float32", "float64"])
+@pytest.mark.parametrize("create_distinct", [False, True])
+@pytest.mark.parametrize("fill_distinct", [False, True])
+def test_fillna_float_validity(dtype, create_distinct, fill_distinct):
+    option = "future.distinguish_nan_and_na"
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context(option, create_distinct):
+            source = pd.Series([np.nan, None, 3, None, np.nan], dtype=dtype)
+            actual = cudf.from_pandas(source, nan_as_null=False)
+        with pd.option_context(option, fill_distinct):
+            for expected, result in (
+                (source.fillna(0), actual.fillna(0)),
+                (source.fillna(np.nan), actual.fillna(np.nan)),
+                (
+                    source.fillna(np.float32(np.nan)),
+                    actual.fillna(np.float32(np.nan)),
+                ),
+                (source.ffill(), actual.ffill()),
+                (source.bfill(), actual.bfill()),
+            ):
+                assert_eq(result, expected)
+                if isinstance(source.dtype, pd.api.extensions.ExtensionDtype):
+                    assert result.to_arrow().is_valid().to_pylist() == (
+                        expected.array.__arrow_array__().is_valid().to_pylist()
+                    )
 
 
 def test_fillna_categorical_with_non_categorical_raises():

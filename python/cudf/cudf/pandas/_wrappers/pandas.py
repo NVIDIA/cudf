@@ -617,6 +617,16 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
+_series_where = _FunctionProxy(cudf.Series.where, pd.Series.where)
+
+
+@functools.wraps(pd.Series.where)
+def _Series_where(self, *args, **kwargs):
+    result = _series_where(self, *args, **kwargs)
+    # pandas returns the original object after an inplace update.
+    return self if kwargs.get("inplace") else result
+
+
 def _slow_to_fast_series(slow):
     if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
         raise AttributeError(
@@ -655,6 +665,7 @@ Series = make_final_proxy_type(
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
         "as_gpu_object": _frame_as_gpu_object,
+        "where": _Series_where,
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),

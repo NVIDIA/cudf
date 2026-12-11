@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import csv
+import inspect
 import itertools
 import os
 from collections.abc import Collection, Mapping
@@ -96,8 +97,10 @@ def _kvikio_s3_filesystem(path):
     key = os.environ.get("AWS_ACCESS_KEY_ID")
     secret = os.environ.get("AWS_SECRET_ACCESS_KEY")
     return S3FileSystem(
-        endpoint_url=endpoint or f"https://s3.{region}.amazonaws.com",
-        client_kwargs={"region_name": region},
+        client_kwargs={
+            "endpoint_url": endpoint or f"https://s3.{region}.amazonaws.com",
+            "region_name": region,
+        },
         config_kwargs={
             "s3": {"addressing_style": "path" if endpoint else "virtual"}
         },
@@ -170,7 +173,11 @@ def _snapshot_s3_csv(
             )
 
     # s3fs versions with concurrent range requests must use one GET.
-    kwargs = {"max_concurrency": 1} if hasattr(fs, "max_concurrency") else {}
+    kwargs = (
+        {"max_concurrency": 1}
+        if "max_concurrency" in inspect.signature(fs.cat_file).parameters
+        else {}
+    )
     return fs.cat_file(key, **kwargs), byte_range
 
 

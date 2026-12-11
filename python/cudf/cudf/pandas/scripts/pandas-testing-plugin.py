@@ -3454,7 +3454,6 @@ NODEIDS_THAT_FAIL = {
     else None,
     "tests/series/indexing/test_setitem.py::test_setitem_scalar_into_readonly_backing_data": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::test_setitem_slice_into_readonly_backing_data": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_where.py::test_where_inplace": "assert None is 0    0.189053382\n1            NaN\n2            NaN\n3            NaN\n4    1.799707383\ndtype: float64",
     "tests/series/methods/test_argsort.py::TestSeriesArgsort::test_argsort_axis": "TODO: Add a reason for failure",
     "tests/series/methods/test_argsort.py::TestSeriesArgsort::test_argsort_stable": "TODO: Add a reason for failure",
     "tests/series/methods/test_astype.py::TestAstype::test_astype_dt64tz_to_str": "AssertionError: Attributes of Series are different",

@@ -38,6 +38,7 @@ from cudf.core.accessors import (
 from cudf.core.column import (
     ColumnBase,
     as_column,
+    column_empty,
 )
 from cudf.core.column.column import _normalize_types_column, concat_columns
 from cudf.core.column_accessor import ColumnAccessor
@@ -4009,6 +4010,8 @@ class Series(SingleColumnFrame, IndexedFrame):
                 raise NotImplementedError(
                     "Tuple or mapping replacements in string columns are not supported"
                 )
+        if PANDAS_GE_31 and isinstance(other, pd.Series):
+            other = Series(other)
         if (
             PANDAS_GE_31
             and isinstance(other, Series)
@@ -4021,9 +4024,29 @@ class Series(SingleColumnFrame, IndexedFrame):
                 if len(other) == 1 and len(self) != 1:
                     other = other.element_indexing(0)
                 elif len(other) != len(self):
-                    raise ValueError(
-                        "other must have length 1 or the same length as self"
-                    )
+                    if not inplace or len(other) != (~cond.fillna(True)).sum():
+                        raise ValueError(
+                            "other must have length 1 or the same length as self"
+                        )
+                    if not len(other):
+                        return None
+                    if (
+                        not isinstance(self.dtype, np.dtype)
+                        or not isinstance(other.dtype, np.dtype)
+                        or self.dtype.kind not in "biuf"
+                        or self.dtype.kind != other.dtype.kind
+                        or self.dtype.itemsize < other.dtype.itemsize
+                    ):
+                        # pandas uses dtype-specific putmask behavior for EAs
+                        # and may reject even an in-range narrowing cast.
+                        raise NotImplementedError(
+                            "Compact replacements require a matching numeric dtype"
+                        )
+                    # Inplace putmask accepts one value per false position.
+                    cond = cond.fillna(True)
+                    expanded = column_empty(len(self), other.dtype)
+                    expanded[~cond] = other
+                    other = expanded
 
         return self._mimic_inplace(
             self._from_column(

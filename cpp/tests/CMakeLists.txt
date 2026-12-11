@@ -379,7 +379,7 @@ ConfigureTest(FILEPATH_SOURCE_TEST io/filepath_source_test.cpp)
 
 ConfigureTest(CSV_TEST io/csv_test.cpp)
 # The wide stripe-footer test launches tens of thousands of small kernels, so limit GPU sharing.
-ConfigureTest(ORC_TEST io/orc_chunked_reader_test.cu io/orc_test.cpp PERCENT 35)
+ConfigureTest(ORC_TEST io/orc_chunked_reader_test.cu io/orc_test.cpp PERCENT 21)
 # The nested-list and row-limit tests need large device allocations to reach the reader limits.
 ConfigureTest(
   LARGE_ORC_TEST io/large_orc_tests.cu
@@ -399,7 +399,7 @@ ConfigureTest(
   io/parquet_test.cpp
   io/parquet_v2_test.cpp
   io/parquet_writer_test.cpp
-  PERCENT 49
+  PERCENT 28
 )
 # The large-list reads and oversized-row case need multi-GiB device allocations.
 ConfigureTest(

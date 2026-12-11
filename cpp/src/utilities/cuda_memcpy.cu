@@ -68,8 +68,11 @@ bool is_default_stream(cuda::stream_ref stream)
 void drain_stream_on_error(cuda::stream_ref stream) noexcept
 {
   auto const sync_status = cudaStreamSynchronize(stream.get());
-  // Clear the failed copy error and any secondary sync error inside libcudf so a stale sticky
-  // CUDA error cannot leak to later libcudf calls across shared-library boundaries.
+  // Clear unconditionally, even if synchronizing succeeds: this helper only runs immediately after
+  // a failed copy inside this library, which already recorded the error in this library's static
+  // libcudart thread-local error slot. Returning cudaError_t directly lets callers in another
+  // shared library handle the error without clearing this library's slot, which would poison later
+  // calls inside this library.
   static_cast<void>(cudaGetLastError());
   if (sync_status != cudaSuccess) {
     // Guard against first-use logger initialization throwing inside noexcept cleanup.

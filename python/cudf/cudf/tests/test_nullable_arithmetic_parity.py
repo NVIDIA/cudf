@@ -230,19 +230,37 @@ def test_arrow_float_series_broadcast_preserves_stored_nan(op, dtype):
             assert_eq(series, rhs)
 
 
-@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("source_dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "target_dtype", [None, "Float32", "Float64", "float32[pyarrow]"]
+)
 @pytest.mark.parametrize("nan_as_null", [None, False, True])
-def test_from_pandas_float_preserves_existing_mask(dtype, nan_as_null):
+def test_from_pandas_float_preserves_existing_mask(
+    source_dtype, target_dtype, nan_as_null
+):
     array = pd.arrays.FloatingArray(
-        np.array([np.nan, 0, 1.5], dtype=dtype), np.array([False, True, False])
+        np.array([np.nan, 0, 1.5], dtype=source_dtype),
+        np.array([False, True, False]),
     )
-    result = cudf.from_pandas(pd.Series(array), nan_as_null=nan_as_null)
+    source = pd.Series(array)
+    if target_dtype is None:
+        result = cudf.from_pandas(source, nan_as_null=nan_as_null)
+    else:
+        result = cudf.Series(
+            source, dtype=target_dtype, nan_as_null=nan_as_null
+        )
+    assert result.dtype == (
+        source.dtype
+        if target_dtype is None
+        else pd.Series(dtype=target_dtype).dtype
+    )
     stored = result.to_arrow()
     assert stored.is_valid().to_pylist() == [
         nan_as_null is not True,
         False,
         True,
     ]
+    assert stored[2].as_py() == 1.5
     if nan_as_null is not True:
         assert np.isnan(stored[0].as_py())
 

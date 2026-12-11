@@ -1749,9 +1749,24 @@ def to_parquet(
             and get_option("mode.pandas_compatible")
             and df._num_columns == 0
         ):
-            # PyArrow's dataset writer emits no file for an empty schema.
-            # The pandas PyArrow backend writes a valid footer and retains
-            # the row index and column levels.
+            from fsspec.implementations.arrow import ArrowFSWrapper
+            from pyarrow.fs import FileSystem
+
+            # Keep existing dataset directories as unpartitioned datasets.
+            # For new files and buffers, the single-file writer emits a footer
+            # even when the schema has no physical columns.
+            if partition_cols is None and ioutils.is_directory(
+                path,
+                storage_options=storage_options,
+                filesystem=(
+                    ArrowFSWrapper(filesystem)
+                    if isinstance(filesystem, FileSystem)
+                    else filesystem
+                ),
+            ):
+                partition_cols = []
+                if index is None:
+                    index = True
             return df.to_pandas().to_parquet(
                 path,
                 engine=engine,

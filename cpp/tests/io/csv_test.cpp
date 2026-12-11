@@ -498,6 +498,23 @@ TEST_F(CsvWriterTest, RejectAmbiguousUnquotedHeader)
   EXPECT_TRUE(output.empty());
 }
 
+TEST_F(CsvWriterTest, UnquotedGeneratedColumnNames)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"value"};
+  auto const table   = cudf::table_view{{strings, strings}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .inter_column_delimiter('1')
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_inter_column_delimiter('2');
+  cudf::io::write_csv(options);
+  EXPECT_EQ(std::string(output.begin(), output.end()), "021\nvalue2value\n");
+}
+
 TEST_F(CsvWriterTest, QuoteCustomTerminatorCharacters)
 {
   auto const strings = cudf::test::strings_column_wrapper{"plain", "left|", "right日", "right明"};

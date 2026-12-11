@@ -123,6 +123,15 @@ def _kvikio_s3_filesystem(path):
     )
 
 
+def _write_csv_snapshot_block(file, data):
+    remaining = memoryview(data)
+    while remaining:
+        written = file.write(remaining)
+        if not written:
+            raise OSError("CSV snapshot write made no progress")
+        remaining = remaining[written:]
+
+
 def _snapshot_csv_windows(
     read,
     source_size,
@@ -164,12 +173,15 @@ def _snapshot_csv_windows(
             # Each conditional range is fetched once into a private file.
             if scratch is None:
                 scratch = tempfile.TemporaryFile(buffering=0)
-                scratch.write(data)
+                _write_csv_snapshot_block(scratch, data)
                 source = plc.io.types._OpenedFile._from_file(scratch)
                 del data
             for offset in range(length, next_length, block_size):
-                scratch.write(
-                    read(start + offset, min(block_size, next_length - offset))
+                _write_csv_snapshot_block(
+                    scratch,
+                    read(
+                        start + offset, min(block_size, next_length - offset)
+                    ),
                 )
         else:
             # Unversioned rerouted sources need a self-contained candidate.

@@ -116,6 +116,26 @@ def test_where_aligns_compatible_index_dtypes(labels, inplace):
     assert_eq(source if inplace else expected, actual if inplace else result)
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled replacements")
+@pytest.mark.parametrize("kind", ["datetime64", "timedelta64", "timezone"])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_where_aligns_temporal_index_resolutions(kind, inplace):
+    if kind == "timezone":
+        labels = pd.DatetimeIndex(["2024-01-01", "2024-04-01", None], tz="UTC")
+        replacements = labels[[1, 0]].tz_convert("America/New_York")
+    else:
+        labels = pd.Index(np.array([1, 3, 4], dtype=f"{kind}[s]"))
+        replacements = labels[[1, 0]]
+    source = pd.Series([1.0, 2.0, 3.0], index=labels.as_unit("ms"))
+    other = pd.Series([4.0, 5.0], index=replacements.as_unit("ns"))
+    actual = cudf.from_pandas(source)
+    result = actual.where(
+        [False] * 3, cudf.from_pandas(other), inplace=inplace
+    )
+    expected = source.where([False] * 3, other, inplace=inplace)
+    assert_eq(source if inplace else expected, actual if inplace else result)
+
+
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 Arrow decimal replacement"
 )

@@ -2792,6 +2792,7 @@ def test_csv_s3_category_older_single_get_api(tmp_path, monkeypatch):
         "rows",
         "max-rows",
         "skipped-prefix",
+        "stalled-write",
         "offset",
         "initial",
         "empty",
@@ -2820,7 +2821,7 @@ def test_csv_s3_category_bounded_reads(
         options.update(
             nrows=2, skiprows=160000, names=["key", "cat"], header=None
         )
-    elif selection in {"rows", "changed", "empty"}:
+    elif selection in {"rows", "changed", "empty", "stalled-write"}:
         data = (
             b'key,cat\n"' + b"q" * 66000 + b'\nblank",1.2-\n200,001\n' + rows
         )
@@ -2846,20 +2847,26 @@ def test_csv_s3_category_bounded_reads(
     )
     requests = []
     scratch_files = []
-    if selection == "skipped-prefix":
+    if selection in {"skipped-prefix", "stalled-write"}:
         import tempfile
         import weakref
 
         temp_file = tempfile.TemporaryFile
 
-        def record_scratch(**kwargs):
-            file = temp_file(**kwargs)
-            scratch_files.append(weakref.ref(file))
-            return file
+        class ShortWriter:
+            def __init__(self, **kwargs):
+                self.file = temp_file(**kwargs)
+                scratch_files.append(weakref.ref(self))
 
-        monkeypatch.setattr(
-            "cudf.io.csv.tempfile.TemporaryFile", record_scratch
-        )
+            def fileno(self):
+                return self.file.fileno()
+
+            def write(self, data):
+                if selection == "stalled-write" and self.file.tell():
+                    return 0
+                return self.file.write(data[:8192])
+
+        monkeypatch.setattr("cudf.io.csv.tempfile.TemporaryFile", ShortWriter)
     monkeypatch.setattr(
         fs,
         "info",
@@ -2890,6 +2897,12 @@ def test_csv_s3_category_bounded_reads(
         "mode.pandas_compatible", True, "kvikio_remote_io", True
     ):
         expected = cudf.read_csv(BytesIO(data), **options)
+        if selection == "stalled-write":
+            with pytest.raises(
+                OSError, match="snapshot write made no progress"
+            ):
+                cudf.read_csv(uri, filesystem=fs, **options)
+            return
         if selection == "changed":
             with pytest.raises(PermissionError, match="ETag changed"):
                 cudf.read_csv(uri, filesystem=fs, **options)

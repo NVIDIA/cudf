@@ -52,6 +52,7 @@ from cudf.core.index import (
     DatetimeIndex,
     Index,
     RangeIndex,
+    TimedeltaIndex,
     ensure_index,
 )
 from cudf.core.indexed_frame import (
@@ -4016,12 +4017,40 @@ class Series(SingleColumnFrame, IndexedFrame):
                 )
         if PANDAS_GE_31 and isinstance(other, pd.Series):
             other = Series(other)
-        if (
-            PANDAS_GE_31
-            and isinstance(other, Series)
-            and not other.index.equals(self.index)
-        ):
-            other = other.reindex(self.index)
+        if PANDAS_GE_31 and isinstance(other, Series):
+            target = self.index
+            labels = other.index
+            if (
+                isinstance(labels, (DatetimeIndex, TimedeltaIndex))
+                and isinstance(target, type(labels))
+                and labels.dtype != target.dtype
+            ):
+                if isinstance(labels, DatetimeIndex):
+                    if (labels.tz is None) != (target.tz is None):
+                        raise NotImplementedError(
+                            "Cannot align timezone-aware and naive replacements"
+                        )
+                    if labels.tz is not None:
+                        labels = labels.tz_convert(None)
+                        target = target.tz_convert(None)
+                # Compare instants at the finest common resolution only
+                # when every label fits without loss.
+                dtype = np.promote_types(labels.dtype, target.dtype)
+                for idx in (labels, target):
+                    if (
+                        idx.dtype != dtype
+                        and len(idx) > idx._column.null_count
+                        and not idx._column.can_cast_safely(dtype)
+                    ):
+                        raise NotImplementedError(
+                            "Temporal labels exceed the common resolution"
+                        )
+                other = other._from_column(
+                    other._column, index=labels.astype(dtype), name=other.name
+                )
+                target = target.astype(dtype)
+            if not other.index.equals(target):
+                other = other.reindex(target)
         if not is_scalar(other):
             # Nullable floating arrays store validity independently of NaNs.
             keep_validity = (

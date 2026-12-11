@@ -1283,11 +1283,11 @@ stable even after its pathname has been replaced. For native local-path
 reroutes to unversioned remote objects, keep the object stable until the read
 completes. The reader checks its size before accepting the end of a snapshot.
 
-Row-limited categorical reads through KvikIO may spool the raw prefix of
-an uncompressed S3 object or a file rerouted to a remote URL to a private file in Python's temporary
-directory (configurable with TMPDIR). The prefix includes skipped rows and
-unselected columns and can reach the object's full size. The file is closed
-after the read.
+Categorical reads through KvikIO may spool the raw contents of S3 objects
+and local paths rerouted to remote URLs in Python's temporary directory
+(configurable with TMPDIR). Skipped rows and unselected columns count towards
+scratch space. Reads with or without a row limit can require up to the
+object's full size per call. The temporary file closes after the read.
 
 {remote_data_sources}
 

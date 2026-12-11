@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import csv
 import errno
-import inspect
 import itertools
 import mmap
 import os
@@ -268,13 +267,29 @@ def _snapshot_s3_csv(
                 snapshot_files=snapshot_files,
             )
 
-    # s3fs versions with concurrent range requests must use one GET.
-    kwargs = (
-        {"max_concurrency": 1}
-        if "max_concurrency" in inspect.signature(fs.cat_file).parameters
-        else {}
+    from fsspec.asyn import sync
+
+    # Read one response so the header and data belong to the same object.
+    # Spooling bounds the raw bytes held in Python even for a large skiprows.
+    bucket, object_key, version = fs.split_path(key)
+    version_args = {"VersionId": version} if version is not None else {}
+    block_size = 1 << 20
+    response = fs.call_s3(
+        "get_object", Bucket=bucket, Key=object_key, **version_args
     )
-    return plc.io.SourceInfo([fs.cat_file(key, **kwargs)]), byte_range
+    with closing(response["Body"]) as body:
+        scratch = snapshot_files.enter_context(
+            tempfile.SpooledTemporaryFile(max_size=block_size, buffering=0)
+        )
+        while block := sync(fs.loop, body.read, block_size):
+            _write_csv_snapshot_block(scratch, block)
+    size = scratch.tell()
+    if size != response.get("ContentLength", size):
+        raise OSError("Incomplete S3 object read")
+    if size <= block_size:
+        scratch.seek(0)
+        return plc.io.SourceInfo([scratch.read()]), byte_range
+    return plc.io.types._OpenedFile._from_file(scratch), byte_range
 
 
 def _unsupported_compression_error(fmt: str) -> NotImplementedError:

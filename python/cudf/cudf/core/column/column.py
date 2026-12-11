@@ -1988,7 +1988,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     and is_pandas_nullable_extension_dtype(self.dtype)
                     and isinstance(fill_value, float)
                     and np.isnan(fill_value)
-                    and not preserve_nan
+                    and include_nan
                 )
             ):
                 return self.copy()

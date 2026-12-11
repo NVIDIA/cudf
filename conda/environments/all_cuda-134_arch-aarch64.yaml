@@ -61,7 +61,7 @@ dependencies:
 - ninja
 - notebook
 - numba
-- numba-cuda-mlir>=0.3.0
+- numba-cuda-mlir>=0.6.1
 - numpy>=2.0,<3.0
 - numpydoc
 - nvidia-ml-py>=12

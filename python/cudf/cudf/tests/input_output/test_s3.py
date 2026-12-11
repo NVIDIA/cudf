@@ -643,3 +643,31 @@ def test_filesystem_and_storage_options_are_exclusive(
 
     with pytest.raises(ValueError, match=match):
         cudf.from_pandas(pdf).to_csv(path, filesystem=fs, storage_options=s3so)
+
+
+def test_pyarrow_index_only_native_s3_dataset(
+    s3_bucket_public, moto_server, monkeypatch
+):
+    from urllib.parse import urlsplit
+
+    import pyarrow.fs as pa_fs
+    import pyarrow.parquet as pq
+
+    s3_bucket_public.put_object(Key="dataset/.keep", Body=b"")
+    endpoint = urlsplit(moto_server).netloc
+    uri = (
+        f"s3://{s3_bucket_public.name}/dataset"
+        f"?scheme=http&endpoint_override={endpoint}&region=us-east-1"
+    )
+    filesystem, path = pa_fs.FileSystem.from_uri(uri)
+    frame = pd.DataFrame(index=pd.Index([4, 5], name="row"))
+
+    def unexpected_fsspec(*args, **kwargs):
+        pytest.fail("Native S3 writes should use the Arrow filesystem")
+
+    monkeypatch.setattr("fsspec.core.get_fs_token_paths", unexpected_fsspec)
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(uri, engine="pyarrow")
+    pd.testing.assert_frame_equal(
+        pq.read_table(path, filesystem=filesystem).to_pandas(), frame
+    )

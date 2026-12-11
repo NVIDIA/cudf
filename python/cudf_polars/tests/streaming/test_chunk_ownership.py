@@ -363,15 +363,19 @@ def test_consume_transfers_and_spills_allocations(
         for name, col in zip(host.columns, chunk.table_view().columns(), strict=True)
     }
     chunk = TableChunk.from_message(Message(0, chunk), br=br)
-    result, host = _append_columns(context, chunk, host, appends, ir_context)
-    if operation == "overwrite":
-        result = _consume(
-            context, result, _with_column(host, "a", _increment_a()), ir_context
-        )
-        host = host.with_columns(pl.col("a") + 1)
-    elif operation == "project":
-        result = _consume(context, result, _select(host, "b"), ir_context)
-        host = host.select("b")
+    # Give the worker its own thread pool, so we can shut it down and ensure that
+    # the thread pool doesn't hold any references to our input data.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        ir_context = replace(ir_context, py_executor=executor)
+        result, host = _append_columns(context, chunk, host, appends, ir_context)
+        if operation == "overwrite":
+            result = _consume(
+                context, result, _with_column(host, "a", _increment_a()), ir_context
+            )
+            host = host.with_columns(pl.col("a") + 1)
+        elif operation == "project":
+            result = _consume(context, result, _select(host, "b"), ir_context)
+            host = host.select("b")
     if operation != "append":
         del inherited["a"]
     assert result.is_spillable()

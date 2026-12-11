@@ -17,14 +17,12 @@
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
-#include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
 #include <cuda/buffer>
-#include <cuda/memory_resource>
 #include <cuda/stream>
 
 #include <type_traits>
@@ -142,16 +140,16 @@ class lexicographic_comparator {
    * @param column_order Per-column sort order, or an empty span for all ascending
    * @param null_precedence Per-column null order, or an empty span for all nulls before
    * @param stream Stream used for initialization and comparisons
+   * @param mr Memory resources used for comparator storage
    */
   lexicographic_comparator(table_view const& table,
-                           host_span<order const> column_order         = {},
-                           host_span<null_order const> null_precedence = {},
-                           cuda::stream_ref stream                     = cudf::get_default_stream())
-    : _table{table_device_view::create(table, stream)},
-      _column_order{cudf::detail::make_device_buffer_async(
-        column_order, stream, cudf::get_current_device_resource_ref())},
-      _null_precedence{cudf::detail::make_device_buffer_async(
-        null_precedence, stream, cudf::get_current_device_resource_ref())}
+                           host_span<order const> column_order,
+                           host_span<null_order const> null_precedence,
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
+    : _table{table_device_view::create(table, stream, mr)},
+      _column_order{cudf::detail::make_device_buffer_async(column_order, stream, mr)},
+      _null_precedence{cudf::detail::make_device_buffer_async(null_precedence, stream, mr)}
   {
     if (not column_order.empty() or not null_precedence.empty()) {
       // Finish copying the host policies before the caller can release them.
@@ -175,7 +173,7 @@ class lexicographic_comparator {
   using table_device_view_owner = std::invoke_result_t<decltype(table_device_view::create),
                                                        table_view,
                                                        cuda::stream_ref,
-                                                       cuda::mr::device_resource_ref>;
+                                                       cudf::memory_resources>;
 
   table_device_view_owner const _table;
   cuda::device_buffer<order> const _column_order;

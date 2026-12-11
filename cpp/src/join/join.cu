@@ -34,7 +34,7 @@ inner_join(table_view const& left_input,
 {
   // match dictionary key sets so indices are comparable across tables
   auto matched = cudf::dictionary::detail::match_dictionaries_to_indices(
-    {left_input, right_input}, stream, cudf::get_current_device_resource_ref());
+    {left_input, right_input}, stream, mr.as_temporary());
 
   // now rebuild the table views with the updated ones
   auto const left      = matched.second.front();
@@ -47,11 +47,13 @@ inner_join(table_view const& left_input,
   // building/probing the hash map. Because building is typically more expensive than probing, we
   // build the hash map from the smaller table.
   if (right.num_rows() > left.num_rows()) {
-    cudf::hash_join hj_obj(left, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream);
+    cudf::hash_join hj_obj(
+      left, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
     auto [right_result, left_result] = hj_obj.inner_join(right, std::nullopt, stream, mr);
     return std::pair(std::move(left_result), std::move(right_result));
   } else {
-    cudf::hash_join hj_obj(right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream);
+    cudf::hash_join hj_obj(
+      right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
     return hj_obj.inner_join(left, std::nullopt, stream, mr);
   }
 }
@@ -66,7 +68,7 @@ left_join(table_view const& left_input,
 {
   // match dictionary keys so indices are comparable across tables
   auto matched = cudf::dictionary::detail::match_dictionaries_to_indices(
-    {left_input, right_input}, stream, cudf::get_current_device_resource_ref());
+    {left_input, right_input}, stream, mr.as_temporary());
 
   // now rebuild the table views with the updated ones
   table_view const left  = matched.second.front();
@@ -75,7 +77,8 @@ left_join(table_view const& left_input,
                              ? cudf::nullable_join::YES
                              : cudf::nullable_join::NO;
 
-  cudf::hash_join hj_obj(right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream);
+  cudf::hash_join hj_obj(
+    right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
   return hj_obj.left_join(left, std::nullopt, stream, mr);
 }
 
@@ -89,7 +92,7 @@ full_join(table_view const& left_input,
 {
   // match dictionary key sets so indices are comparable across tables
   auto matched = cudf::dictionary::detail::match_dictionaries_to_indices(
-    {left_input, right_input}, stream, cudf::get_current_device_resource_ref());
+    {left_input, right_input}, stream, mr.as_temporary());
 
   // now rebuild the table views with the updated ones
   table_view const left  = matched.second.front();
@@ -98,7 +101,8 @@ full_join(table_view const& left_input,
                              ? cudf::nullable_join::YES
                              : cudf::nullable_join::NO;
 
-  cudf::hash_join hj_obj(right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream);
+  cudf::hash_join hj_obj(
+    right, has_nulls, compare_nulls, CUCO_DESIRED_LOAD_FACTOR, stream, mr.as_temporary());
   return hj_obj.full_join(left, std::nullopt, stream, mr);
 }
 

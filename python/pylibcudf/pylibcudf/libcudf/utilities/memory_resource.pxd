@@ -34,3 +34,11 @@ cdef extern from * nogil:
 
     device_resource_ref to_device_resource_ref \
         "pylibcudf_to_device_resource_ref"[T](T) noexcept
+
+
+cdef extern from "cudf/utilities/memory_resource.hpp" namespace "cudf" nogil:
+    cdef cppclass memory_resources:
+        memory_resources(
+            device_resource_ref output_mr,
+            device_resource_ref temporary_mr,
+        ) noexcept

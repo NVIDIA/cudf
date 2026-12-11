@@ -98,7 +98,7 @@ cdef class HybridScanMetadata:
     @staticmethod
     def from_footer_bytes(
         const uint8_t[::1] footer_bytes,
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ):
         """Parse shareable metadata from Parquet footer bytes.
 
@@ -125,7 +125,9 @@ cdef class HybridScanMetadata:
         return result
 
     @staticmethod
-    def from_parquet_metadata(c_FileMetaData metadata, ParquetReaderOptions options):
+    def from_parquet_metadata(
+        c_FileMetaData metadata not None, ParquetReaderOptions options not None
+    ):
         """Build shareable metadata from a pre-populated ``FileMetaData``.
 
         Parameters
@@ -179,7 +181,7 @@ cdef class HybridScanReader:
     def __init__(
         self,
         const uint8_t[::1] footer_bytes: Buffer,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
     ):
         cdef const uint8_t* footer_ptr = <const uint8_t*>0
         if len(footer_bytes) > 0:
@@ -192,7 +194,7 @@ cdef class HybridScanReader:
 
     @staticmethod
     def from_parquet_metadata(
-        c_FileMetaData metadata, ParquetReaderOptions options
+        c_FileMetaData metadata not None, ParquetReaderOptions options not None
     ) -> HybridScanReader:
         """Create a HybridScanReader from pre-populated metadata.
 
@@ -286,7 +288,7 @@ cdef class HybridScanReader:
                 host_span[const_uint8_t](page_index_ptr, len(page_index_bytes))
             )
 
-    def all_row_groups(self, ParquetReaderOptions options) -> list[int]:
+    def all_row_groups(self, ParquetReaderOptions options not None) -> list[int]:
         """Get all available row groups from the parquet file.
 
         Parameters
@@ -339,7 +341,7 @@ cdef class HybridScanReader:
     def filter_row_groups_with_stats(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[int]:
         """Filter row groups using column chunk statistics.
@@ -374,7 +376,7 @@ cdef class HybridScanReader:
     def bloom_filters_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of bloom filters for row group pruning.
 
@@ -410,7 +412,7 @@ cdef class HybridScanReader:
     def dictionary_pages_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunk dictionary pages for row group pruning.
 
@@ -439,7 +441,7 @@ cdef class HybridScanReader:
         self,
         list dictionary_page_data,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[int]:
         """Filter row groups using column chunk dictionary pages.
@@ -483,7 +485,7 @@ cdef class HybridScanReader:
         self,
         list bloom_filter_data,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[int]:
         """Filter row groups using column chunk bloom filters.
@@ -563,7 +565,7 @@ cdef class HybridScanReader:
     def build_row_mask_with_page_index_stats(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> Column:
@@ -601,7 +603,7 @@ cdef class HybridScanReader:
     def filter_column_chunks_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunks of filter columns.
 
@@ -630,9 +632,9 @@ cdef class HybridScanReader:
         self,
         list row_group_indices: list[int],
         list column_chunk_data,
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> TableWithMetadata:
@@ -688,7 +690,7 @@ cdef class HybridScanReader:
     def payload_column_chunks_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunks of payload columns.
 
@@ -716,8 +718,8 @@ cdef class HybridScanReader:
     def payload_pages_byte_ranges(
         self,
         list row_group_indices: list[int],
-        Column row_mask,
-        ParquetReaderOptions options,
+        Column row_mask not None,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of pages of payload columns.
@@ -759,9 +761,9 @@ cdef class HybridScanReader:
         self,
         list row_group_indices: list[int],
         list column_chunk_data,
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> TableWithMetadata:
@@ -816,7 +818,7 @@ cdef class HybridScanReader:
     def all_column_chunks_byte_ranges(
         self,
         list row_group_indices: list[int],
-        ParquetReaderOptions options
+        ParquetReaderOptions options not None
     ) -> list[ByteRangeInfo]:
         """Get byte ranges of column chunks of all columns.
 
@@ -845,7 +847,7 @@ cdef class HybridScanReader:
         self,
         list row_group_indices: list[int],
         list column_chunk_data,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> TableWithMetadata:
@@ -894,10 +896,10 @@ cdef class HybridScanReader:
         size_t chunk_read_limit,
         size_t pass_read_limit,
         list row_group_indices: list[int],
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
         object column_chunk_data: Sequence,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> None:
@@ -954,7 +956,7 @@ cdef class HybridScanReader:
 
     def materialize_filter_columns_chunk(
         self,
-        Column row_mask
+        Column row_mask not None
     ) -> TableWithMetadata:
         """Materialize a chunk of filter columns.
 
@@ -988,10 +990,10 @@ cdef class HybridScanReader:
         size_t chunk_read_limit,
         size_t pass_read_limit,
         list row_group_indices: list[int],
-        Column row_mask,
+        Column row_mask not None,
         cpp_use_data_page_mask mask_data_pages,
         object column_chunk_data: Sequence,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> None:
@@ -1049,9 +1051,9 @@ cdef class HybridScanReader:
         size_t chunk_read_limit,
         size_t pass_read_limit,
         list row_group_indices: list[int],
-        Column row_mask,
+        Column row_mask not None,
         object page_data: Sequence,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
         object stream: CudaStreamLike | None = None,
         DeviceMemoryResource mr=None
     ) -> None:
@@ -1115,7 +1117,7 @@ cdef class HybridScanReader:
 
     def materialize_payload_columns_chunk(
         self,
-        Column row_mask,
+        Column row_mask not None,
     ) -> TableWithMetadata:
         """Materialize a chunk of payload columns.
 
@@ -1147,7 +1149,7 @@ cdef class HybridScanReader:
         cpp_read_columns_mode columns_mode,
         list row_group_indices: list[int],
         size_t pass_read_limit,
-        ParquetReaderOptions options,
+        ParquetReaderOptions options not None,
     ) -> list[list[int]]:
         """Partition row groups into passes such that the GPU memory required to
         materialize a pass for selected columns is bounded by the specified limit.

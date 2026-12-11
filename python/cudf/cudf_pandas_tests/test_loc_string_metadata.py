@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import warnings
+
 import numpy as np
 import pandas as xpd
 import pyarrow as pa
@@ -61,3 +63,27 @@ def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
     with pytest.raises(ValueError, match="mismatched columns"):
         actual.loc[2] = [3]
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 row expansion warnings"
+)
+@pytest.mark.parametrize(
+    "missing",
+    [pd.NaT, np.datetime64("NaT", "ns"), np.timedelta64("NaT", "ns")],
+)
+@pytest.mark.parametrize(
+    "dtype", ["int64", "Int64", "Float64", "boolean", "int64[pyarrow]"]
+)
+def test_loc_row_expansion_keeps_temporal_missing_value(dtype, missing):
+    def expand(module):
+        frame = module.DataFrame({"a": module.Series([1], dtype=dtype)})
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            frame.loc[1] = [missing]
+        return frame, [(w.category, str(w.message)) for w in caught]
+
+    expected, expected_warnings = expand(pd)
+    actual, actual_warnings = expand(xpd)
+    assert_eq(expected, actual._fsproxy_slow)
+    assert actual_warnings == expected_warnings

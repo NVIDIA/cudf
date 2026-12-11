@@ -7653,6 +7653,22 @@ def _append_new_row(
     """Return a new column with a scalar `value` appended to the end of `col`.
     Cast to common type if possible
     """
+    if (
+        PANDAS_GE_31
+        and warn_if_cast
+        and cudf.get_option("mode.pandas_compatible")
+        and col.dtype.kind in "biuf"
+        and not isinstance(col.dtype, pd.ArrowDtype)
+        and (
+            value is pd.NaT
+            or isinstance(value, (np.datetime64, np.timedelta64))
+            and np.isnat(value)
+        )
+    ):
+        # pandas preserves the temporal missing value in an object column.
+        raise MixedTypeError(
+            "Appending NaT to numeric values requires object storage"
+        )
     val_col = as_column(
         value,
         dtype=col.dtype

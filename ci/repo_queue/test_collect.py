@@ -5,10 +5,12 @@
 
 import json
 import unittest
+from copy import deepcopy
+from datetime import datetime, timezone
 from types import SimpleNamespace
-from unittest.mock import Mock, patch
+from unittest.mock import Mock, call, patch
 
-from collect import GitHub, collect_item, sample
+from collect import GitHub, collect_item, collect_pr_trial, sample
 
 
 class CollectorTests(unittest.TestCase):
@@ -69,6 +71,86 @@ class CollectorTests(unittest.TestCase):
             )
             with self.assertRaisesRegex(RuntimeError, "denied"):
                 GitHub().graphql("query { viewer { login } }")
+
+    def test_pr_trial_covers_draft_inventory_and_previously_tracked_closure(
+        self,
+    ):
+        github = Mock()
+
+        def response(endpoint, **kwargs):
+            if endpoint == "repos/NVIDIA/cudf/pulls?state=open&per_page=100":
+                return [
+                    {
+                        "number": 1,
+                        "state": "open",
+                        "draft": True,
+                        "node_id": "draft-pr",
+                    }
+                ]
+            if endpoint == "repos/NVIDIA/cudf/issues/2":
+                return {"number": 2, "state": "closed", "pull_request": {}}
+            raise AssertionError(endpoint)
+
+        github.get.side_effect = response
+        items = collect_pr_trial(github, "NVIDIA/cudf", [1, 2])
+        self.assertEqual([item["issue"]["number"] for item in items], [1, 2])
+        self.assertEqual(items[0]["pull_request"]["node_id"], "draft-pr")
+        self.assertEqual(items[1]["issue"]["state"], "closed")
+        github.get.assert_has_calls(
+            [
+                call(
+                    "repos/NVIDIA/cudf/pulls?state=open&per_page=100",
+                    paginate=True,
+                ),
+                call("repos/NVIDIA/cudf/issues/2"),
+            ]
+        )
+        self.assertEqual(github.get.call_count, 2)
+
+    def test_incremental_trial_refetches_changed_expired_and_missing_prs(self):
+        def row(number):
+            return {
+                "number": number,
+                "node_id": str(number),
+                "updated_at": "2026-12-01T03:00:00Z",
+                "state": "open",
+                "draft": False,
+                "title": "Example",
+                "head": {"sha": "head"},
+                "base": {"ref": "main"},
+                "labels": [],
+                "requested_reviewers": [],
+                "requested_teams": [],
+            }
+
+        previous = {
+            n: {
+                "issue": row(n),
+                "pull_request": {**row(n), "mergeable": True},
+                "observed_at": "2026-12-01T04:00:00Z",
+            }
+            for n in range(1, 6)
+        }
+        previous[3]["observed_at"] = "2026-11-30T05:00:00Z"
+        previous[5]["pull_request"]["mergeable"] = False
+        inventory = [deepcopy(previous[n]["issue"]) for n in (1, 2, 3, 5)]
+        inventory[1]["requested_reviewers"].append({"login": "new-reviewer"})
+        github = Mock()
+        github.get.return_value = inventory
+        with patch(
+            "collect.collect_item", side_effect=lambda _, repo, n, **kw: n
+        ) as collect:
+            result = collect_pr_trial(
+                github,
+                "NVIDIA/cudf",
+                [4],
+                previous=previous,
+                now=datetime(2026, 12, 1, 5, tzinfo=timezone.utc),
+            )
+        self.assertEqual(result, [previous[1], 2, 3, 4, 5])
+        self.assertEqual(
+            {call.args[2] for call in collect.call_args_list}, {2, 3, 4, 5}
+        )
 
     def test_collector_includes_paginated_inline_replies(self):
         github = GitHub()

@@ -14,6 +14,7 @@
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -33,9 +34,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/device_buffer.hpp>
-#include <rmm/exec_policy.hpp>
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda/atomic>
@@ -1455,10 +1453,9 @@ struct cast_variant_fn {
   template <variant_fixed_width T>
   std::unique_ptr<column> operator()()
   {
-    rmm::device_buffer data{num_rows * sizeof(T), stream, mr.get_output_mr()};
-    auto const grid = cudf::detail::grid_1d{num_rows, block_size};
-    auto const d_out =
-      device_span<T>{static_cast<T*>(data.data()), static_cast<std::size_t>(num_rows)};
+    cuda::device_buffer<T> data(stream, mr.get_output_mr(), num_rows, cuda::no_init);
+    auto const grid            = cudf::detail::grid_1d{num_rows, block_size};
+    device_span<T> const d_out = data;
     cast_variant_primitive_kernel<T>
       <<<grid.num_blocks, block_size, 0, stream.get()>>>(values, d_out, d_null_mask, d_status);
     CUDF_CUDA_TRY(cudaGetLastError());
@@ -1478,10 +1475,9 @@ struct cast_variant_fn {
   std::unique_ptr<column> operator()()
   {
     using Rep = typename T::rep;
-    rmm::device_buffer data{num_rows * sizeof(Rep), stream, mr.get_output_mr()};
-    auto const grid = cudf::detail::grid_1d{num_rows, block_size};
-    auto const d_out =
-      device_span<Rep>{static_cast<Rep*>(data.data()), static_cast<std::size_t>(num_rows)};
+    cuda::device_buffer<Rep> data(stream, mr.get_output_mr(), num_rows, cuda::no_init);
+    auto const grid              = cudf::detail::grid_1d{num_rows, block_size};
+    device_span<Rep> const d_out = data;
     cast_variant_decimal_kernel<Rep><<<grid.num_blocks, block_size, 0, stream.get()>>>(
       values, d_out, desired_type.scale(), d_null_mask, d_status);
     CUDF_CUDA_TRY(cudaGetLastError());
@@ -1500,33 +1496,32 @@ struct cast_variant_fn {
   template <cudf::concepts::boolean T>
   std::unique_ptr<column> operator()()
   {
-    rmm::device_buffer data{num_rows * sizeof(bool), stream, mr.get_output_mr()};
+    cuda::device_buffer<bool> data(stream, mr.get_output_mr(), num_rows, cuda::no_init);
 
     auto* dp_s = d_status;
 
-    thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     cuda::counting_iterator<size_type>(0),
-                     cuda::counting_iterator<size_type>(num_rows),
-                     [vals  = this->values,
-                      d_out = static_cast<bool*>(data.data()),
-                      dnm   = this->d_null_mask,
-                      dp_s] __device__(size_type row) {
-                       if (!should_decode_row(row, dnm, dp_s)) {
-                         d_out[row] = false;
-                         return;
-                       }
-                       // The row's null bit is still set here, so a failure can clear it unguarded.
-                       auto const fail = [&](op_status s) {
-                         d_out[row] = false;
-                         cudf::clear_bit(dnm, row);
-                         if (dp_s) { dp_s[row] = s; }
-                       };
-                       auto const val     = list_row_span(vals, row);
-                       auto const decoded = decode_bool(val);
-                       if (!decoded) { return fail(cast_status_for_bool(val)); }
-                       d_out[row] = *decoded;
-                       if (dp_s) { dp_s[row] = op_status::SUCCESS; }
-                     });
+    thrust::for_each(
+      cudf::detail::exec_policy_nosync(stream, mr),
+      cuda::counting_iterator<size_type>(0),
+      cuda::counting_iterator<size_type>(num_rows),
+      [vals = this->values, d_out = data.data(), dnm = this->d_null_mask, dp_s] __device__(
+        size_type row) {
+        if (!should_decode_row(row, dnm, dp_s)) {
+          d_out[row] = false;
+          return;
+        }
+        // The row's null bit is still set here, so a failure can clear it unguarded.
+        auto const fail = [&](op_status s) {
+          d_out[row] = false;
+          cudf::clear_bit(dnm, row);
+          if (dp_s) { dp_s[row] = s; }
+        };
+        auto const val     = list_row_span(vals, row);
+        auto const decoded = decode_bool(val);
+        if (!decoded) { return fail(cast_status_for_bool(val)); }
+        d_out[row] = *decoded;
+        if (dp_s) { dp_s[row] = op_status::SUCCESS; }
+      });
 
     auto const null_count =
       num_rows - cudf::detail::count_set_bits(d_null_mask, 0, num_rows, stream);
@@ -1550,7 +1545,7 @@ struct cast_variant_fn {
       num_rows - cudf::detail::count_set_bits(d_null_mask, 0, num_rows, stream);
     return make_strings_column(num_rows,
                                std::move(offsets_column),
-                               chars.release(),
+                               std::move(chars),
                                null_count,
                                null_count > 0
                                  ? std::move(null_mask)
@@ -1861,7 +1856,7 @@ std::unique_ptr<table> get_variant_fields(column_view const& variant_column,
       cudf::detail::make_sizes_to_offsets_iterator(offsets_ptrs[path_idx],
                                                    offsets_ptrs[path_idx] + num_rows + 1,
                                                    d_byte_totals.data() + path_idx);
-    thrust::exclusive_scan(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, resources),
                            path_sizes,
                            path_sizes + num_rows + 1,
                            offsets_out,
@@ -2014,7 +2009,7 @@ std::unique_ptr<table> extract_variant_fields(column_view const& variant_column,
                                   desired_types[path_idx],
                                   want_status ? std::optional{statuses[path_idx]} : std::nullopt,
                                   stream,
-                                  resources.get_output_mr()));
+                                  resources));
   }
   return std::make_unique<table>(std::move(output));
 }
@@ -2035,14 +2030,14 @@ std::unique_ptr<column> get_variant_type_id(column_view const& values,
                         : cudf::create_null_mask(num_rows, mask_state::ALL_VALID, stream, mr);
   auto* d_null_mask = null_mask.data();
 
-  rmm::device_buffer data{
-    static_cast<std::size_t>(num_rows) * sizeof(uint8_t), stream, mr.get_output_mr()};
+  cuda::device_buffer<uint8_t> data{
+    stream, mr.get_output_mr(), static_cast<std::size_t>(num_rows), cuda::no_init};
 
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<size_type>(0),
     cuda::counting_iterator<size_type>(num_rows),
-    static_cast<uint8_t*>(data.data()),
+    data.data(),
     [values = val_lists_device_view, d_null_mask] __device__(size_type row) -> uint8_t {
       if (!cudf::bit_is_set(d_null_mask, row)) { return 0; }
       auto const ltype = logical_type_of(list_row_span(values, row));
@@ -2099,7 +2094,7 @@ std::unique_ptr<column> extract_variant_field(column_view const& variant_column,
                                               cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = mr.as_temporary();
 
   if (status.has_value()) {
     // `status` is filled by `get_variant_field`, then read back by `cast_variant` as incoming

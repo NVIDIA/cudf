@@ -56,6 +56,60 @@ class ActionTests(unittest.TestCase):
                         action["project_fields"]["Component"], expected
                     )
 
+    def test_full_trial_late_review_boundary_with_and_without_prior_review(
+        self,
+    ):
+        config = deepcopy(CONFIG)
+        config["scope"]["all_open_prs"] = True
+        config["slack"]["users"]["reviewer"] = "U123"
+        state = {
+            "fields": [
+                {"name": "Attention", "options": [{"name": "Late review"}]}
+            ],
+            "views": [{"name": "Late reviews", "number": 6}],
+        }
+        for earlier_review in (False, True):
+            with self.subTest(earlier_review=earlier_review):
+                data = item()
+                data["issue"]["labels"] = []
+                if earlier_review:
+                    review(
+                        data,
+                        "CHANGES_REQUESTED",
+                        who="reviewer",
+                        at="2026-11-04T12:00:00Z",
+                    )
+                request(data)
+                saved = snapshot(data)
+                saved["collected_at"] = "2026-11-12T12:00:00Z"
+                plan = preview(saved, POLICY, config, state)
+                at_boundary = next(
+                    a for a in plan["actions"] if a["kind"] == "Review"
+                )
+                self.assertEqual(at_boundary["notification"]["kind"], "none")
+                self.assertEqual(
+                    at_boundary["project_fields"]["Attention"], "On track"
+                )
+                saved["collected_at"] = "2026-11-12T12:00:01Z"
+                plan = preview(saved, POLICY, config, state)
+                late = next(
+                    a for a in plan["actions"] if a["kind"] == "Review"
+                )
+                self.assertEqual(late["component"], "Unclassified")
+                self.assertEqual(late["notification"]["kind"], "initial")
+                self.assertEqual(
+                    late["project_fields"]["Attention"], "Late review"
+                )
+                self.assertIn(
+                    "<https://github.com/reviewer|@reviewer>",
+                    late["slack_preview"],
+                )
+                self.assertNotIn("<@U123>", late["slack_preview"])
+                self.assertLess(
+                    late["slack_preview"].index("|Late reviews>"),
+                    late["slack_preview"].index("|Source issue/PR>"),
+                )
+
     def test_bot_changes_requests_route_to_a_human(self):
         data = python_item()
         data["issue"]["user"] = {"login": "dependabot[bot]", "type": "Bot"}

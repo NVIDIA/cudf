@@ -1041,6 +1041,29 @@ class PLCIntEnumDocumenter(ClassDocumenter):
             self.add_line("", source_name)
 
 
+def unwrap_untitled_sections(app: Sphinx, document: Node) -> None:
+    """
+    Remove the untitled sections Breathe renders for Doxygen Markdown headings.
+
+    A ``## Heading`` in a member's docs becomes an untitled ``sect1`` around
+    a titled ``sect2``. The empty title renders as an empty HTML heading and
+    crashes the Markdown builder used by sphinx-llm.
+    """
+    for section in list(document.findall(nodes.section)):
+        title = section.next_node(nodes.title)
+        if title is None or title.parent is not section or title.astext():
+            continue
+        children = [child for child in section.children if child is not title]
+        inner = next(
+            (c for c in children if isinstance(c, nodes.section)), None
+        )
+        if inner is not None:
+            inner["ids"].extend(
+                i for i in section["ids"] if i not in inner["ids"]
+            )
+        section.replace_self(children)
+
+
 def register_sections_as_label(app: Sphinx, document: Node) -> None:
     """
     Turn all sections in documents into labels for intersphinx.
@@ -1245,6 +1268,8 @@ def setup(app: Sphinx):
     )
     # Then rewrite xrefs in all documents for aliases.
     app.connect("doctree-read", resolve_aliases, priority=200)
+    # Drop untitled sections Breathe renders for Doxygen Markdown headings.
+    app.connect("doctree-read", unwrap_untitled_sections, priority=250)
     # Finally add std:label labels to all section headers for intersphinx
     app.connect("doctree-read", register_sections_as_label, priority=300)
 

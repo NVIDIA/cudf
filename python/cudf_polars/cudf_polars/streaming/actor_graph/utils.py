@@ -30,6 +30,7 @@ from cudf_streaming.table_chunk import (
     TableChunk,
     make_table_chunks_available_or_wait,
 )
+from pylibcudf.gpumemoryview import _CudaDeviceBuffer
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.memory.packed_data import PackedData
@@ -514,18 +515,18 @@ def _copy_shared_output_columns(df: DataFrame, *sources: DataFrame) -> plc.Table
         )
 
 
-def _independent_column_buffer(column: plc.Column) -> rmm.DeviceBuffer | None:
-    """Return the owner of a complete, nonempty allocation with no other buffers."""
+def _independent_column_buffer(column: plc.Column) -> plc.gpumemoryview | None:
+    """Return the view of a complete, nonempty allocation with no other buffers."""
     data = column.data()
     if (
         column.null_mask() is None
         and not column.num_children()
         and not column.offset()
         and isinstance(data, plc.gpumemoryview)
-        and isinstance(data.obj, rmm.DeviceBuffer)
+        and isinstance(data.obj, (rmm.DeviceBuffer, _CudaDeviceBuffer))
         and data.size
     ):
-        return data.obj
+        return data
     return None
 
 
@@ -541,14 +542,14 @@ def _try_append_to_consumed_chunk(
     owners: set[int] = set()
     appended_tokens: set[int] = set()
     for column in appended:
-        allocation = _independent_column_buffer(column)
+        data = _independent_column_buffer(column)
         # libcudf pads each packed buffer to 64 bytes. Reject obvious mismatches
         # before packed sizing can synchronize the stream.
-        if allocation is None or allocation.size % 64 or id(allocation) in owners:
+        if data is None or data.size % 64 or id(data.obj) in owners:
             return None
-        owners.add(id(allocation))
-        appended_tokens.add(id(column.data()))
-        appended_bytes += allocation.size
+        owners.add(id(data.obj))
+        appended_tokens.add(id(data))
+        appended_bytes += data.size
     if not appended_tokens.isdisjoint(
         token for column in inherited for token in _column_buffer_tokens(column)
     ):
@@ -584,11 +585,11 @@ def _try_rebuild_consumed_chunk(
     owners = set()
     for column in columns:
         # Retained columns must be separable from allocations the output drops.
-        allocation = _independent_column_buffer(column)
-        if allocation is None or id(allocation) in owners:
+        data = _independent_column_buffer(column)
+        if data is None or id(data.obj) in owners:
             return None
-        owners.add(id(allocation))
-        sizes.append(allocation.size)
+        owners.add(id(data.obj))
+        sizes.append(data.size)
     if sum(sizes) != chunk.data_alloc_size():
         return None
 
@@ -599,12 +600,12 @@ def _try_rebuild_consumed_chunk(
             output_columns.append(columns[index])
             output_bytes += sizes[index]
         else:
-            allocation = _independent_column_buffer(output_column.obj)
-            if allocation is None or allocation.size % 64 or id(allocation) in owners:
+            data = _independent_column_buffer(output_column.obj)
+            if data is None or data.size % 64 or id(data.obj) in owners:
                 return None
-            owners.add(id(allocation))
+            owners.add(id(data.obj))
             output_columns.append(output_column.obj)
-            output_bytes += allocation.size
+            output_bytes += data.size
     output = TableChunk.from_pylibcudf_table(
         plc.Table(output_columns, num_rows=result.num_rows),
         result.stream,

@@ -165,6 +165,18 @@ TEST_F(StringsReplaceRegexTest, Alternation)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
 }
 
+TEST_F(StringsReplaceRegexTest, AlternationPriority)
+{
+  // the first alternative that leads to a match wins even when a later one is longer
+  cudf::test::strings_column_wrapper input({"abb", "ab", "aabb", "abbabb"});
+  auto sv = cudf::strings_column_view(input);
+
+  auto prog     = cudf::strings::regex_program::create("(?:a|ab)b");
+  auto results  = cudf::strings::replace_re(sv, *prog, cudf::string_scalar("X"));
+  auto expected = cudf::test::strings_column_wrapper({"Xb", "X", "aXb", "XbXb"});
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(*results, expected);
+}
+
 TEST_F(StringsReplaceRegexTest, ZeroLengthMatch)
 {
   cudf::test::strings_column_wrapper input({"DD", "zéz", "DsDs", ""});

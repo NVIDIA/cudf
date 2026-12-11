@@ -130,6 +130,28 @@ TEST_F(StringsFindallTests, LargeRegex)
   CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
 }
 
+TEST_F(StringsFindallTests, AlternationPriority)
+{
+  // the first alternative that leads to a match wins even when a later one is longer
+  using LCW  = cudf::test::lists_column_wrapper<cudf::string_view>;
+  auto check = [](std::string const& pattern,
+                  cudf::test::strings_column_wrapper const& input,
+                  LCW const& expected) {
+    auto const prog    = cudf::strings::regex_program::create(pattern);
+    auto const results = cudf::strings::findall(cudf::strings_column_view(input), *prog);
+    CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(results->view(), expected);
+  };
+
+  check("(?:a|ab)b", {"abb", "ab"}, LCW({{"ab"}, {"ab"}}));
+  check("(?:\\d|\\d\\d)\\d", {"123", "12"}, LCW({{"12"}, {"12"}}));
+  check("(?:aa|aaa)a", {"aaaa", "aaa"}, LCW({{"aaa"}, {"aaa"}}));
+  check("(?:foo|foobar)bar", {"foobarbar", "foobar"}, LCW({{"foobar"}, {"foobar"}}));
+  check("(?:a|ab)(?:c|bcd)", {"abcd", "abc"}, LCW({{"abcd"}, {"abc"}}));
+  // the first alternative is a prefix of the second but nothing follows the group
+  check("(?:a|ab)", {"abb", "ab"}, LCW({{"a"}, {"a"}}));
+  check("foo|foobar", {"foobar", "fo"}, LCW({{"foo"}, {}}));
+}
+
 TEST_F(StringsFindallTests, FindTest)
 {
   auto const valids = cudf::test::iterators::null_at(5);

@@ -1080,6 +1080,33 @@ class DateOffset:
         return pd.DateOffset(**self.kwds, n=1)
 
 
+def _date_range_timezone(start, end, tz):
+    # DatetimeTZDtype compares timezone definitions across timezone providers.
+    def dtype(zone):
+        return (
+            pd.DatetimeTZDtype(unit="ns", tz=zone)
+            if zone is not None
+            else None
+        )
+
+    inferred = dtype(start.tz if start is not None else None)
+    if end is not None:
+        end_dtype = dtype(end.tz)
+        if start is not None and inferred != end_dtype:
+            raise TypeError(
+                "Start and end cannot both be tz-aware with different timezones"
+            )
+        inferred = end_dtype
+    if tz is not None:
+        requested = dtype(tz)
+        if inferred is not None and inferred != requested:
+            raise AssertionError(
+                "Inferred time zone not equal to passed time zone"
+            )
+        return requested.tz
+    return inferred.tz if inferred is not None else None
+
+
 def date_range(
     start=None,
     end=None,
@@ -1171,8 +1198,6 @@ def date_range(
                    '2026-04-23 08:00:00'],
                   dtype='datetime64[us]', freq='<DateOffset: months=2, years=1>')
     """
-    from pandas.core.arrays.datetimes import _infer_tz_from_endpoints
-
     if inclusive != "both":
         raise NotImplementedError(f"{inclusive=} is currently unsupported.")
     if normalize is not False:
@@ -1227,7 +1252,7 @@ def date_range(
         if isinstance(offset, pd.offsets.Week) and offset.weekday is not None:
             start = pd.Timestamp(start) if start is not None else None
             end = pd.Timestamp(end) if end is not None else None
-            tz = _infer_tz_from_endpoints(start, end, tz)
+            tz = _date_range_timezone(start, end, tz)
             if start is not None:
                 roll_start = (
                     offset.rollforward if offset.n >= 0 else offset.rollback
@@ -1260,7 +1285,7 @@ def date_range(
     if isinstance(offset._maybe_as_fast_pandas_offset(), pd.offsets.Tick):
         start = pd.Timestamp(start) if start is not None else None
         end = pd.Timestamp(end) if end is not None else None
-        tz = _infer_tz_from_endpoints(start, end, tz)
+        tz = _date_range_timezone(start, end, tz)
         if tz is not None:
             utc_ticks = True
             if start is not None and start.tz is None:

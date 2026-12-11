@@ -295,3 +295,32 @@ def test_date_range_interpolates_relative_nanoseconds(start, end):
         "unit": "ns",
     }
     assert_eq(cudf.date_range(**kwargs), pd.date_range(**kwargs))
+
+
+@pytest.mark.parametrize("freq", ["h", "W-WED"])
+@pytest.mark.parametrize(
+    "start_tz,end_tz,tz",
+    [
+        (None, None, "Europe/Paris"),
+        ("Europe/Paris", "Europe/Paris", None),
+        ("UTC", "UTC", "UTC"),
+        (None, "UTC", None),
+        ("UTC", None, None),
+        ("Europe/Paris", "UTC", None),
+        ("Europe/Paris", "Europe/Paris", "UTC"),
+    ],
+)
+def test_date_range_endpoint_timezone_agreement(freq, start_tz, end_tz, tz):
+    start = pd.Timestamp("2025-10-24", tz=start_tz)
+    end = pd.Timestamp("2025-11-06", tz=end_tz)
+    kwargs = {"start": start, "end": end, "freq": freq, "tz": tz}
+    try:
+        expected = pd.date_range(**kwargs)
+    except (TypeError, AssertionError) as error:
+        with pytest.raises(type(error)) as actual:
+            cudf.date_range(**kwargs)
+        assert str(actual.value) == str(error)
+    else:
+        pd.testing.assert_index_equal(
+            cudf.date_range(**kwargs).to_pandas(), expected
+        )

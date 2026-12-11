@@ -658,11 +658,11 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadBoundedStringsWithPageIndex)
   auto const nullable_strings = strings_col(values, values + num_rows, valids);
 
   using cudf::io::column_encoding;
-  // DELTA_BYTE_ARRAY is left out since it fails for another reason with a page index (#24389).
   std::vector<std::pair<column_encoding, std::string>> const encodings{
     {column_encoding::PLAIN, "PLAIN"},
     {column_encoding::DICTIONARY, "DICTIONARY"},
-    {column_encoding::DELTA_LENGTH_BYTE_ARRAY, "DELTA_LENGTH_BYTE_ARRAY"}};
+    {column_encoding::DELTA_LENGTH_BYTE_ARRAY, "DELTA_LENGTH_BYTE_ARRAY"},
+    {column_encoding::DELTA_BYTE_ARRAY, "DELTA_BYTE_ARRAY"}};
 
   for (auto const is_nullable : {false, true}) {
     auto const expected = cudf::table_view{{is_nullable ? nullable_strings : strings}};

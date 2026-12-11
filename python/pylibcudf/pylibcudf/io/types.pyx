@@ -625,14 +625,22 @@ cdef class SourceInfo:
 
         self.c_obj = source_info(host_span[host_span[const_byte]](self._hspans))
 
-    def _open_file(self) -> _OpenedFile:
+    def _open_file(self, track_changes=False) -> _OpenedFile:
         """Keep a native file datasource open across multiple reader calls."""
         cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
         cdef vector[unique_ptr[datasource]] sources
+        cdef SourceInfo source = self
+        cdef vector[string] paths
         if self.c_obj.filepath_sources().size() != 1:
             raise ValueError("Expected one file source")
+        if track_changes:
+            # Pin a regular local inode so fstat and the native reads refer
+            # to the same file, even if a publisher replaces its pathname.
+            paths = self.c_obj.filepaths()
+            result.local_file = open(paths[0].decode(), "rb")
+            source = SourceInfo([f"/proc/self/fd/{result.local_file.fileno()}"])
         with nogil:
-            sources = make_datasources(self.c_obj)
+            sources = make_datasources(source.c_obj)
         result.file = move(sources[0])
         result.c_obj = move(source_info(result.file.get()))
         return result
@@ -693,6 +701,14 @@ cdef cppclass iobase_data_sink(data_sink):
 
 cdef class _OpenedFile(SourceInfo):
     cdef unique_ptr[datasource] file
+    cdef object local_file
+
+    @property
+    def version(self):
+        if self.local_file is not None:
+            stat = os.fstat(self.local_file.fileno())
+            return stat.st_size, stat.st_mtime_ns
+        return None
 
     def __init__(self, *args, **kwargs):
         raise TypeError("Use SourceInfo._open_file()")

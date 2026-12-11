@@ -772,14 +772,14 @@ class csv_reader_options {
   void set_parse_hex(std::vector<int> col_indices) { _parse_hex_indexes = std::move(col_indices); }
 
   /**
-   * @brief Sets per-column types
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Column name -> data type map specifying the columns' target data types
    */
   void set_dtypes(std::map<std::string, data_type> types) { _dtypes = std::move(types); }
 
   /**
-   * @brief Sets per-column types
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Vector specifying the columns' target data types
    */
@@ -1226,7 +1226,7 @@ class csv_reader_options_builder {
   }
 
   /**
-   * @brief Sets per-column types.
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Column name -> data type map specifying the columns' target data types
    * @return this for chaining
@@ -1238,7 +1238,7 @@ class csv_reader_options_builder {
   }
 
   /**
-   * @brief Sets per-column types.
+   * @brief Sets per-column types. Use `type_id::EMPTY` to infer a column.
    *
    * @param types Vector of data types in which the column needs to be read
    * @return this for chaining

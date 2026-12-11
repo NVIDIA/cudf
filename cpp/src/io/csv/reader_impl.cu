@@ -575,7 +575,8 @@ void select_data_types(host_span<data_type const> user_dtypes,
   for (auto col_idx = 0u; col_idx < column_flags.size(); ++col_idx) {
     if (column_flags[col_idx] & column_parse::enabled) {
       // If it's a single dtype, assign that dtype to all active columns
-      auto const& dtype     = user_dtypes.size() == 1 ? user_dtypes[0] : user_dtypes[col_idx];
+      auto const& dtype = user_dtypes.size() == 1 ? user_dtypes[0] : user_dtypes[col_idx];
+      if (dtype.id() == type_id::EMPTY) { continue; }
       column_types[col_idx] = dtype;
       // Reset the inferred flag, no need to infer the types from the data
       column_flags[col_idx] &= ~column_parse::inferred;
@@ -592,7 +593,7 @@ void get_data_types_from_column_names(std::map<std::string, data_type> const& us
   for (auto col_idx = 0u; col_idx < column_flags.size(); ++col_idx) {
     if (column_flags[col_idx] & column_parse::enabled) {
       auto const col_type_it = user_dtypes.find(column_names[col_idx]);
-      if (col_type_it != user_dtypes.end()) {
+      if (col_type_it != user_dtypes.end() and col_type_it->second.id() != type_id::EMPTY) {
         // Assign the type from the map
         column_types[col_idx] = col_type_it->second;
         // Reset the inferred flag, no need to infer the types from the data

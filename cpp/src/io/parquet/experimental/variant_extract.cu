@@ -947,7 +947,8 @@ __device__ cuda::std::pair<T, op_status> decode_integer(device_span<uint8_t cons
       case 1: return cudf::io::unaligned_load<int8_t>(data);
       case 2: return cudf::io::unaligned_load<int16_t>(data);
       case 4: return cudf::io::unaligned_load<int32_t>(data);
-      default: return cudf::io::unaligned_load<int64_t>(data);
+      case 8: return cudf::io::unaligned_load<int64_t>(data);
+      default: return 0;  // should be unreachable
     }
   }();
   if (!cuda::std::in_range<T>(value)) { return fail(op_status::OVERFLOW); }

@@ -247,3 +247,18 @@ def test_melt_rejects_value_name_in_original_columns(value_vars):
     for frame in (source, cudf.from_pandas(source)):
         with pytest.raises(ValueError, match=r"value_name.*cannot match"):
             frame.melt(value_vars=value_vars)
+
+
+@pytest.mark.skipif(
+    PANDAS_GE_31, reason="pandas 3.0 permits missing output labels"
+)
+@pytest.mark.parametrize(
+    "id_label,value_label",
+    [("id", "a"), (pd.Timestamp("2024-01-01"), pd.Timestamp("2024-01-02"))],
+)
+def test_melt_missing_columns_name(id_label, value_label):
+    source = pd.DataFrame({id_label: [4], value_label: [5]})
+    source.columns.name = pd.NA
+    expected = source.melt(id_vars=[id_label])
+    result = cudf.from_pandas(source).melt(id_vars=[id_label])
+    assert_eq(result, expected)

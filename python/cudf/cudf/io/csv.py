@@ -109,19 +109,43 @@ def _kvikio_s3_filesystem(path):
     )
 
 
+def _snapshot_csv_windows(
+    read, source_size, byte_range, nrows, reader_options, padding
+):
+    offset, size = byte_range
+    # libcudf checks the preceding byte at a nonzero offset.
+    start = max(offset - 1, 0)
+    local_range = (offset - start, size)
+    available = source_size - start
+    if size:
+        # Match native lookahead, including the last selected record, even
+        # if every subsequent row is blank or filtered by a comment.
+        length = min(available, local_range[0] + size + padding + 1)
+        return read(start, length), local_range
+    if nrows is None or nrows < 0:
+        return read(start, available), local_range
+
+    length = min(64 * 1024, available)
+    while True:
+        # Each candidate is self-contained, including on a rerouted file
+        # whose backend may serve a newer object between requests.
+        data = read(start, length)
+        if length == available:
+            return data, local_range
+        buf = plc.io.SourceInfo([data])
+        opts = reader_options(nrows + 1, 0, (0, 0), buf)
+        if plc.io.csv.read_csv(opts).tbl.num_rows() > nrows:
+            return data, local_range
+        length = min(length * 2, available)
+
+
 def _snapshot_s3_csv(
-    path,
-    byte_range,
-    nrows,
-    compression,
-    reader_options,
+    path, byte_range, nrows, compression, reader_options, padding
 ):
     fs = _kvikio_s3_filesystem(path)
     key = path.removeprefix("s3://")
-    if nrows is not None and nrows < 0:
-        nrows = None
     if compression == plc.io.types.CompressionType.NONE and (
-        byte_range != (0, 0) or nrows is not None
+        byte_range != (0, 0) or (nrows is not None and nrows >= 0)
     ):
         # S3File verifies the object's ETag or version on each range read.
         with fs.open(key, "rb", cache_type="none") as source:
@@ -132,37 +156,18 @@ def _snapshot_s3_csv(
                     "S3 object has no version or ETag for CSV recovery"
                 )
 
-            def window(offset, size, rows):
-                # libcudf checks the preceding byte at a nonzero offset.
-                start = max(offset - 1, 0)
-                source.seek(start)
-                local_range = (offset - start, size)
-                if not size and rows is None:
-                    return source.read(), local_range
+            def read(offset, size):
+                source.seek(offset)
+                return source.read(size)
 
-                chunk = 64 * 1024
-                data = source.read(size + chunk)
-                while source.tell() < source.size:
-                    buf = plc.io.SourceInfo([data])
-
-                    def count(n, interval):
-                        opts = reader_options(n, 0, interval, buf)
-                        return plc.io.csv.read_csv(opts).tbl.num_rows()
-
-                    # A further record proves the last requested record is
-                    # complete, including quoted newlines and skipped rows.
-                    if rows is not None:
-                        if count(rows + 1, (0, 0)) > rows:
-                            break
-                    elif count(-1, (local_range[0], 0)) > count(
-                        -1, local_range
-                    ):
-                        break
-                    chunk *= 2
-                    data += source.read(chunk)
-                return data, local_range
-
-            return window(*byte_range, nrows)
+            return _snapshot_csv_windows(
+                read,
+                source.size,
+                byte_range,
+                nrows,
+                reader_options,
+                padding,
+            )
 
     # s3fs versions with concurrent range requests must use one GET.
     kwargs = {"max_concurrency": 1} if hasattr(fs, "max_concurrency") else {}
@@ -401,27 +406,42 @@ def read_csv(
         )
     )
     s3_path = None
+    local_path = None
     source_version = None
+    opened_file = None
+    rerouting_enabled = False
     if has_inferred_categories and isinstance(filepath_or_buffer, str):
+        if compression == "infer":
+            # A buffer or an opened datasource has no filename. Match
+            # libcudf's last-dot rule, including extension-only basenames.
+            _, dot, suffix = filepath_or_buffer.lower().rpartition(".")
+            c_compression = {
+                "gz": plc.io.types.CompressionType.GZIP,
+                "zip": plc.io.types.CompressionType.ZIP,
+                "bz2": plc.io.types.CompressionType.BZIP2,
+                "zst": plc.io.types.CompressionType.ZSTD,
+                "zstd": plc.io.types.CompressionType.ZSTD,
+                "sz": plc.io.types.CompressionType.SNAPPY,
+            }.get(suffix if dot else "", plc.io.types.CompressionType.NONE)
         if filepath_or_buffer.startswith("s3://"):
-            if compression == "infer":
-                # libcudf infers these formats from paths, but treats a host
-                # buffer with AUTO compression as uncompressed.
-                suffix = os.path.splitext(filepath_or_buffer)[1].lower()
-                c_compression = {
-                    ".gz": plc.io.types.CompressionType.GZIP,
-                    ".zip": plc.io.types.CompressionType.ZIP,
-                    ".bz2": plc.io.types.CompressionType.BZIP2,
-                    ".zst": plc.io.types.CompressionType.ZSTD,
-                    ".zstd": plc.io.types.CompressionType.ZSTD,
-                    ".sz": plc.io.types.CompressionType.SNAPPY,
-                }.get(suffix, plc.io.types.CompressionType.NONE)
             s3_path = filepath_or_buffer
         else:
-            source_version = _csv_path_version(filepath_or_buffer)
+            local_path = filepath_or_buffer
+            source_version = _csv_path_version(local_path)
+            # With native rerouting a local filename can refer to a remote
+            # object whose version cannot be verified with a local stat.
+            rerouting_enabled = (
+                os.environ.get("LIBCUDF_MMAP_ENABLED", "OFF") == "OFF"
+                and "LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN" in os.environ
+                and "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN" in os.environ
+            )
     if has_inferred_categories and isinstance(filepath_or_buffer, BytesIO):
         filepath_or_buffer = filepath_or_buffer.getvalue()
     source_info = plc.io.SourceInfo([filepath_or_buffer])
+    if local_path is not None:
+        # Keep one native handle through header discovery and raw recovery.
+        opened_file = source_info._open_file()
+        source_info = opened_file
 
     def reader_options(rows, footer, source_range, source=None):
         options = (
@@ -467,16 +487,34 @@ def read_csv(
 
         return options
 
-    def snapshot_s3():
-        return _snapshot_s3_csv(
-            s3_path,
+    def snapshot():
+        padding = 0
+        if byte_range[1]:
+            opts = reader_options(-1, 0, byte_range)
+            padding = opts._get_byte_range_padding()
+            opts.set_dtypes(plc_dtypes)
+            padding = max(padding, opts._get_byte_range_padding())
+        if s3_path is not None:
+            return _snapshot_s3_csv(
+                s3_path,
+                byte_range,
+                nrows,
+                c_compression,
+                reader_options,
+                padding,
+            )
+        if c_compression != plc.io.types.CompressionType.NONE:
+            return opened_file.read(0, opened_file.size), byte_range
+        return _snapshot_csv_windows(
+            opened_file.read,
+            opened_file.size,
             byte_range,
             nrows,
-            c_compression,
             reader_options,
+            padding,
         )
 
-    if s3_path is not None and discover_schema:
+    if (s3_path is not None or rerouting_enabled) and discover_schema:
         if (
             any(byte_range)
             and c_compression != plc.io.types.CompressionType.NONE
@@ -484,16 +522,20 @@ def read_csv(
             raise RuntimeError(
                 "Reading compressed data using `byte range` is unsupported"
             )
-        # Opening the original URI enforces native KvikIO support and access
-        # before positional discovery can read from the Python client.
-        (source_size,) = source_info._get_source_sizes()
+        # Validate the original native source before snapshotting payload.
+        source_size = (
+            source_info._open_file().size
+            if opened_file is None
+            else opened_file.size
+        )
         if byte_range[0] > source_size:
             raise ValueError("Invalid byte range offset")
         if byte_range[0] and header >= 0:
             raise RuntimeError("byte_range offset with header not supported")
-        filepath_or_buffer, byte_range = snapshot_s3()
+        filepath_or_buffer, byte_range = snapshot()
         source_info = plc.io.SourceInfo([filepath_or_buffer])
         s3_path = None
+        rerouting_enabled = False
 
     if isinstance(cudf_dtypes, list) and has_inferred_categories:
         # libcudf accepts inferred columns in a name-to-dtype mapping. A
@@ -607,11 +649,11 @@ def read_csv(
         return df, categorical_columns, ambiguous
 
     df, categorical_columns, ambiguous = read_data()
-    if ambiguous and s3_path is not None:
+    if ambiguous and (s3_path is not None or rerouting_enabled):
         # Discard the speculative KvikIO read. Column names, inferred types,
         # and null counts may all differ in the object fetched for recovery.
         del df
-        filepath_or_buffer, byte_range = snapshot_s3()
+        filepath_or_buffer, byte_range = snapshot()
         source_info = plc.io.SourceInfo([filepath_or_buffer])
         options = data_options()
         df, categorical_columns, ambiguous = read_data()
@@ -627,7 +669,7 @@ def read_csv(
     if (
         source_version is not None
         and (discover_schema or ambiguous)
-        and _csv_path_version(filepath_or_buffer) != source_version
+        and _csv_path_version(local_path) != source_version
     ):
         raise OSError("CSV source changed between reads")
     for name in ambiguous:

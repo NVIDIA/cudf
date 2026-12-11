@@ -179,6 +179,57 @@ def test_csv_categories_use_kvikio_endpoint(
     assert_eq(pd.read_csv(BytesIO(original), dtype={"cat": "category"}), got)
 
 
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("requested", ["positional", "named", "range", "rows"])
+def test_csv_categories_from_rerouted_file(
+    s3_bucket_public, tmp_path, monkeypatch, requested
+):
+    import pylibcudf as plc
+
+    data = b"100,1.2-\n200,001\n" * 24
+    name = "data.csv"
+    path = tmp_path / name
+    path.write_bytes(b"local,placeholder\n")
+    s3_bucket_public.put_object(Key=name, Body=data)
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", str(tmp_path))
+    monkeypatch.setenv(
+        "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN",
+        f"s3://{s3_bucket_public.name}",
+    )
+    options = {"header": None, "dtype": [int, "category"]}
+    if requested == "named":
+        options.update(names=["id", "cat"], dtype={"cat": "category"})
+    elif requested == "range":
+        options["byte_range"] = (35, 60)
+    elif requested == "rows":
+        options["nrows"] = 3
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = cudf.read_csv(BytesIO(data), **options)
+        # Once inference has started, publish a new version. The category
+        # recovery and the rest of the columns must come from one version.
+        updated = data.replace(b"100,1.2-", b"300,2.1-").replace(
+            b"200,001", b"400,002"
+        )
+        replacement = cudf.read_csv(BytesIO(updated), **options)
+        read = plc.io.csv.read_csv
+        published = False
+
+        def read_and_publish(opts):
+            nonlocal published
+            result = read(opts)
+            if not published:
+                published = True
+                s3_bucket_public.put_object(Key=name, Body=updated)
+            return result
+
+        monkeypatch.setattr(plc.io.csv, "read_csv", read_and_publish)
+        actual = cudf.read_csv(path, **options)
+    assert_eq(replacement if requested == "named" else expected, actual)
+
+
 @pytest.mark.parametrize("bytes_per_thread", [32, 1024])
 def test_read_csv_byte_range(s3_bucket_public, s3so, pdf, bytes_per_thread):
     # Write to buffer

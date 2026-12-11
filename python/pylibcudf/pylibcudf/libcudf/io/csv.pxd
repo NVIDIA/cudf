@@ -27,6 +27,7 @@ cdef extern from "cudf/io/csv.hpp" \
             except +libcudf_exception_handler
         size_t get_byte_range_offset() except +libcudf_exception_handler
         size_t get_byte_range_size() except +libcudf_exception_handler
+        size_t get_byte_range_padding() except +libcudf_exception_handler
         vector[string] get_names() except +libcudf_exception_handler
         string get_prefix() except +libcudf_exception_handler
         bool is_enabled_mangle_dupe_cols() except +libcudf_exception_handler

@@ -18,6 +18,8 @@ cdef extern from "cudf/io/datasource.hpp" \
             const uint8_t* data() except +libcudf_exception_handler const
             size_t size() except +libcudf_exception_handler const
 
+        unique_ptr[buffer] host_read(size_t offset, size_t size) except +libcudf_exception_handler
+
     cdef vector[unique_ptr[datasource]] make_datasources(
         source_info info
     ) except +libcudf_exception_handler

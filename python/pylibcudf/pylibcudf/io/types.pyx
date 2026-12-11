@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from cpython.buffer cimport PyBUF_READ
+from cpython.bytes cimport PyBytes_FromStringAndSize
 from cpython.memoryview cimport PyMemoryView_FromMemory
 
 from cython.operator cimport dereference
@@ -624,16 +625,17 @@ cdef class SourceInfo:
 
         self.c_obj = source_info(host_span[host_span[const_byte]](self._hspans))
 
-    def _get_source_sizes(self) -> list[int]:
-        """Open the native datasources and return their sizes without reading payload."""
+    def _open_file(self) -> _OpenedFile:
+        """Keep a native file datasource open across multiple reader calls."""
+        cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
         cdef vector[unique_ptr[datasource]] sources
-        cdef vector[size_t] sizes
-        cdef size_t i
+        if self.c_obj.filepath_sources().size() != 1:
+            raise ValueError("Expected one file source")
         with nogil:
             sources = make_datasources(self.c_obj)
-            for i in range(sources.size()):
-                sizes.push_back(sources[i].get().size())
-        return sizes
+        result.file = move(sources[0])
+        result.c_obj = move(source_info(result.file.get()))
+        return result
 
     @staticmethod
     def _is_remote_uri(path: str | os.PathLike) -> bool:
@@ -687,6 +689,27 @@ cdef cppclass iobase_data_sink(data_sink):
 
     size_t bytes_written() with gil:
         return buf.tell()
+
+
+cdef class _OpenedFile(SourceInfo):
+    cdef unique_ptr[datasource] file
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError("Use SourceInfo._open_file()")
+
+    @property
+    def size(self) -> int:
+        return self.file.get().size()
+
+    def read(self, size_t offset, size_t size) -> bytes:
+        cdef unique_ptr[datasource.buffer] data
+        if offset > self.file.get().size():
+            raise ValueError("Invalid file offset")
+        with nogil:
+            data = self.file.get().host_read(offset, size)
+        return PyBytes_FromStringAndSize(
+            <const char*>data.get().data(), data.get().size()
+        )
 
 
 cdef class SinkInfo:

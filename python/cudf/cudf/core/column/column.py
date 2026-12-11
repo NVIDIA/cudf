@@ -714,7 +714,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     }
     plc_column: plc.Column
     _dtype: DtypeObj
-    _distinct_count: dict[bool, int]
+    _distinct_count: dict[tuple[bool, bool], int]
     _has_nulls: dict[bool, bool]
     _exposed_buffers: set[Buffer]
     _CACHED_PROPERTY_NAMES: ClassVar[frozenset[str]] = frozenset()
@@ -2359,8 +2359,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
     def distinct_count(self, dropna: bool = True) -> int:
         """Get the (null-aware) number of distinct values in this column."""
+        nan_is_null = dropna and self._nan_is_null
+        key = (dropna, nan_is_null)
         try:
-            return self._distinct_count[dropna]
+            return self._distinct_count[key]
         except KeyError:
             with self.access(mode="read", scope="internal"):
                 result = plc.reduce.distinct_count(
@@ -2369,10 +2371,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     if dropna
                     else plc.types.NullPolicy.INCLUDE,
                     plc.types.NanPolicy.NAN_IS_NULL
-                    if dropna
+                    if nan_is_null
                     else plc.types.NanPolicy.NAN_IS_VALID,
                 )
-            self._distinct_count[dropna] = result
+            self._distinct_count[key] = result
             return result
 
     def can_cast_safely(self, to_dtype: DtypeObj) -> bool:
@@ -2871,9 +2873,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
     def _prepare_for_null_handling(self: Self) -> Self:
         """Normalize missing NaNs before dropping or skipping nulls."""
-        if uses_arrow_validity(self.dtype):
-            return self
-        return self.nans_to_nulls()
+        return self.nans_to_nulls() if self._nan_is_null else self
 
     def nans_to_nulls(self: Self) -> Self:
         """Convert NaN to NA."""
@@ -3114,7 +3114,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             result_col = ColumnBase.create(
                 plc.Column.from_scalar(plc_scalar, 1), col_dtype
             )
-        return result_col.element_indexing(0)
+        result = result_col.element_indexing(0)
+        if (
+            uses_masked_float_validity(self.dtype)
+            and not self._nan_is_null
+            and isinstance(result, (float, np.floating))
+            and np.isnan(result)
+        ):
+            # pandas boxes a scalar NaN reduction from a FloatingArray as NA.
+            return pd.NA
+        return result
 
     def _adjust_reduce_result_dtype(
         self,

@@ -247,7 +247,7 @@ The severity lists above state most rules. These conventions are not stated ther
 
 **C++ Style**:
 - Use modern C++20 features, such as `std::ranges` and standard algorithms like `std::ranges::transform`, over manual implementations
-- In host code, use `std::ranges` algorithms over iterator-pair calls, and a pointer to member (`&T::member`) as a projection or callable over a lambda that only accesses that member. See "C++ Guidelines" in the developer guide for the exceptions
+- In host code, use `std::ranges` algorithms over iterator-pair calls, and a pointer to member (`&T::member`) as a projection or callable over a lambda that only accesses that member, except for standard library member functions
 
 ---
 

@@ -23,7 +23,7 @@ logger = logging.getLogger(__name__)
 
 class SpillEventIngestor:
     """
-    Emit one Quent ``Spill`` per rapidsmpf eviction event.
+    Emit one Quent ``Spill`` per rapidsmpf spill or unspill event.
 
     Parameters
     ----------
@@ -75,9 +75,6 @@ class SpillEventIngestor:
     ) -> None:
         source = event.source_type.name.lower()
         destination = event.destination_type.name.lower()
-        if destination == "device":
-            # rapidsmpf uses the same event type for restores to device.
-            return
         channel_id = self._channel_ids.get((source, destination))
         if channel_id is None:  # pragma: no cover
             logger.warning("No spill channel from %s to %s", source, destination)

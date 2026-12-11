@@ -55,7 +55,11 @@ impl SpillBuilder {
         }
     }
 
-    pub(crate) fn try_build(self, id: Uuid) -> AnalyzerResult<SpillSpan> {
+    pub(crate) fn try_build(
+        self,
+        id: Uuid,
+        unspill_channels: &HashSet<Uuid>,
+    ) -> AnalyzerResult<SpillSpan> {
         let incomplete =
             |field| AnalyzerError::IncompleteEntity(format!("spill {id} is missing {field}"));
         let worker_id = self.worker_id.ok_or_else(|| incomplete("worker"))?;
@@ -70,6 +74,7 @@ impl SpillBuilder {
         Ok(SpillSpan {
             id,
             worker_id,
+            unspill: unspill_channels.contains(&channel_id),
             reason,
             trigger_id: self.trigger_id,
             owner_id: self.owner_id,
@@ -82,12 +87,13 @@ impl SpillBuilder {
     }
 }
 
-/// One committed spill. Its span is host-observed and a stream-ordered copy
+/// One committed spill or unspill. Its span is host-observed and a stream-ordered copy
 /// may still be in flight at its end, so `bytes` over the span is a
 /// host-observed rate rather than a transfer bandwidth.
 pub(crate) struct SpillSpan {
     pub(crate) id: Uuid,
     pub(crate) worker_id: Uuid,
+    unspill: bool,
     reason: String,
     pub(crate) trigger_id: Option<Uuid>,
     pub(crate) owner_id: Option<Uuid>,
@@ -117,6 +123,10 @@ impl<'a> Usage<'a> for &'a SpillSpan {
 }
 
 impl SpillSpan {
+    fn kind(&self) -> &'static str {
+        if self.unspill { "unspill" } else { "spill" }
+    }
+
     pub(crate) fn byte_count(&self) -> u64 {
         self.bytes.value.unwrap_or(0)
     }
@@ -151,7 +161,7 @@ impl SpillSpan {
         FiniteStateMachine {
             id: self.id,
             type_name: SPILL_ENTITY_TYPE.to_owned(),
-            instance_name: format!("{} spill {}", self.reason, self.id),
+            instance_name: format!("{} {} {}", self.reason, self.kind(), self.id),
             transitions: vec![
                 FsmTransition {
                     name: "transferring".to_owned(),
@@ -202,35 +212,36 @@ impl SpillOperators {
     }
 }
 
-/// Spilled bytes per operator, split by the operator's role in each spill.
+/// Transferred bytes per operator, split by the operator's role.
 #[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct OperatorSpillBytes {
     pub(crate) triggered: u64,
     pub(crate) owned: u64,
 }
 
-/// Sum spilled bytes for each query operator that triggered or owned a spill.
+/// Sum bytes by query operator and transfer kind (spill or unspill).
 pub(crate) fn aggregate_operator_spills(
     spills: &[SpillSpan],
     actor_operator_ids: &HashMap<Uuid, Uuid>,
     query_operator_ids: &HashSet<Uuid>,
-) -> HashMap<Uuid, OperatorSpillBytes> {
-    let mut totals = HashMap::<Uuid, OperatorSpillBytes>::new();
+) -> HashMap<(Uuid, &'static str), OperatorSpillBytes> {
+    let mut totals = HashMap::<_, OperatorSpillBytes>::new();
     for spill in spills {
         let operators = spill.operator_ids(actor_operator_ids);
         let bytes = spill.byte_count();
+        let kind = spill.kind();
         if let Some(operator_id) = operators
             .trigger
             .filter(|operator_id| query_operator_ids.contains(operator_id))
         {
-            let total = totals.entry(operator_id).or_default();
+            let total = totals.entry((operator_id, kind)).or_default();
             total.triggered = total.triggered.saturating_add(bytes);
         }
         if let Some(operator_id) = operators
             .owner
             .filter(|operator_id| query_operator_ids.contains(operator_id))
         {
-            let total = totals.entry(operator_id).or_default();
+            let total = totals.entry((operator_id, kind)).or_default();
             total.owned = total.owned.saturating_add(bytes);
         }
     }

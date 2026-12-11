@@ -169,8 +169,8 @@ class WorkerResources:
             for name, memory_type in memory_types.items()
             if buffer_resource.is_reservable(memory_type)
         }
-        # MemoryType is defined in decreasing order of preference, which is the
-        # order spills move data in.
+        # Spills follow MemoryType's decreasing order of preference; unspills
+        # return data from a lower tier to device.
         spill_tiers = list(available_memory_types)
 
         return cls(
@@ -200,7 +200,8 @@ class WorkerResources:
             spill_channel_ids={
                 (source, target): uuid.uuid5(namespace, f"spill:{source}->{target}")
                 for i, source in enumerate(spill_tiers)
-                for target in spill_tiers[i + 1 :]
+                for j, target in enumerate(spill_tiers)
+                if i < j or (source != "device" and target == "device")
             },
         )
 
@@ -236,9 +237,10 @@ class WorkerResources:
             target=self.device_memory_id,
         )
         for (source, target), channel_id in self.spill_channel_ids.items():
+            channel_type = "unspill" if target == "device" else "spill"
             context.data_channel_observer().handle(channel_id).declared(
-                instance_name=f"{self.instance_suffix} {source} -> {target} spill",
-                channel_type="spill",
+                instance_name=f"{self.instance_suffix} {source} -> {target} {channel_type}",
+                channel_type=channel_type,
                 worker=self.worker_id,
                 source=self.reservable_memory_ids[source],
                 target=self.reservable_memory_ids[target],

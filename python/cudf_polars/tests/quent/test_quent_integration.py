@@ -18,6 +18,9 @@ import pytest
 import polars as pl
 from polars.testing import assert_frame_equal
 
+from rapidsmpf.memory.spill import spill_partitions, unspill_partitions
+from rapidsmpf.testing import generate_packed_data
+
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.utils.config import ConfigOptions
 
@@ -30,6 +33,7 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from cudf_polars.engine.core import StreamingEngine
+    from cudf_polars.engine.spmd import SPMDEngine
     from cudf_polars.quent import QuentConfig
 
 
@@ -261,12 +265,12 @@ def test_quent_records_spills(
     )
 
     events = _stored_events(quent_output_root)
-    spill_channel_ids = {
-        event["id"]
+    transfer_channels = {
+        event["id"]: event["data"]["DataChannel"]["Declared"]["channel_type"]
         for event in _of_type(events, "DataChannel")
-        if event["data"]["DataChannel"]["Declared"]["channel_type"] == "spill"
+        if event["data"]["DataChannel"]["Declared"]["channel_type"]
+        in ("spill", "unspill")
     }
-    assert spill_channel_ids
     actor_ids = {event["id"] for event in _of_type(events, "Actor")}
     spill_states: dict[str, list[str]] = {}
     transfers = []
@@ -280,8 +284,12 @@ def test_quent_records_spills(
         states == ["Transferring", "Completed"] for states in spill_states.values()
     )
     assert all(
-        transfer["channel"]["target"] in spill_channel_ids
+        transfer["channel"]["target"] in transfer_channels
         and transfer["channel"]["data"]["bytes"] > 0
+        for transfer in transfers
+    )
+    assert any(
+        transfer_channels[transfer["channel"]["target"]] == "spill"
         for transfer in transfers
     )
     assert all(
@@ -290,6 +298,56 @@ def test_quent_records_spills(
         for role in ("trigger", "owner")
     )
     assert any(transfer["owner"] is not None for transfer in transfers)
+
+
+def test_quent_records_unspills(
+    quent_context: QuentConfig, spmd_engine: SPMDEngine
+) -> None:
+    br = spmd_engine.context.br()
+    stream = br.stream_pool.get_stream()
+    with contextlib.ExitStack() as cleanup:
+        controller = cudf_polars.quent._runtime.QuentControllerRuntime.create(
+            quent_context, backend="spmd"
+        )
+        cleanup.callback(controller.close)
+        worker = cudf_polars.quent._runtime.QuentWorkerRuntime.create(
+            quent_context,
+            controller.collector_address,
+            worker_id=uuid.uuid4(),
+            rank=0,
+            nranks=1,
+            instance_name="rank-0",
+            buffer_resource=br,
+        )
+        cleanup.callback(worker.close)
+        query_id = uuid.uuid4()
+        with (
+            controller.query(query_id, query_config=quent_context.query),
+            worker.query(query_id, br),
+        ):
+            data = [generate_packed_data(10, 0, stream, br)]
+            spilled = spill_partitions(data, br=br)
+            restored = unspill_partitions(spilled, br=br, allow_overbooking=False)
+            assert len(restored) == 1
+
+    events = _stored_events(quent_context.run_root)
+    channel_id = str(worker.worker_resources.spill_channel_ids["host", "device"])
+    [transfer] = [
+        event
+        for event in _of_type(events, "Spill")
+        if event["data"]["Spill"]
+        .get("Transferring", {})
+        .get("channel", {})
+        .get("target")
+        == channel_id
+    ]
+    assert transfer["data"]["Spill"]["Transferring"]["channel"]["data"]["bytes"] > 0
+    [completed] = [
+        event
+        for event in _of_type(events, "Spill")
+        if event["id"] == transfer["id"] and "Completed" in event["data"]["Spill"]
+    ]
+    assert completed["timestamp"] >= transfer["timestamp"]
 
 
 def test_quent_lifecycle(

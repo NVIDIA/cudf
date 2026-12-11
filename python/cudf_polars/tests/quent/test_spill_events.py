@@ -7,6 +7,8 @@ import uuid
 from typing import TYPE_CHECKING
 from unittest.mock import MagicMock
 
+import pytest
+
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.buffer_resource import (
     MemoryEventBatch,
@@ -18,6 +20,7 @@ from rapidsmpf.memory.reservation_events import (
     ReservationContextCreator,
 )
 
+from cudf_polars.quent._context import WorkerResources
 from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.quent._spill_events import SpillEventIngestor
 
@@ -137,24 +140,60 @@ def test_unknown_owner_is_unattributed() -> None:
     assert kwargs["owner_site"] is None
 
 
-def test_ignores_restores_to_device() -> None:
-    spills, context = _ingestor()
+@pytest.mark.parametrize(
+    "source", [MemoryType.HOST, MemoryType.PINNED_HOST, MemoryType.DISK]
+)
+def test_records_restores_to_device(source: MemoryType) -> None:
+    context = MagicMock()
+    buffer_resource = MagicMock(
+        is_reservable=lambda mem_type: mem_type in (source, MemoryType.DEVICE),
+        memory_limit=lambda _: 1024,
+    )
+    resources = WorkerResources.build(
+        "rank-0", uuid.uuid4(), WORKER, 0, 1, buffer_resource
+    )
+    source_name = source.name.lower()
+    channel_id = resources.spill_channel_ids[source_name, "device"]
+    assert channel_id != resources.spill_channel_ids["device", source_name]
+
+    resources.declare(MagicMock(binding_context=context))
+    context.data_channel_observer.return_value.handle.return_value.declared.assert_any_call(
+        instance_name=f"rank-0 {source_name} -> device unspill",
+        channel_type="unspill",
+        worker=WORKER,
+        source=resources.reservable_memory_ids[source_name],
+        target=resources.reservable_memory_ids["device"],
+    )
+    spills = SpillEventIngestor(context, WORKER, resources.spill_channel_ids)
+    trigger_actor = uuid.uuid4()
+    trigger = ReservationContextCreator().create()
     spills.ingest(
         MemoryEventBatch(
             reservation_events=[],
             spill_events=[
                 _spill(
-                    trigger=ReservationContext(),
+                    trigger=trigger,
                     owner=ReservationContext(),
                     reason=SpillReason.UNKNOWN,
-                    source_type=MemoryType.HOST,
+                    source_type=source,
                     destination_type=MemoryType.DEVICE,
                 )
             ],
         ),
-        lambda _: None,
+        {trigger: (trigger_actor, ReservationSite.EVALUATE_CHUNK)}.get,
     )
-    context.spill_observer.assert_not_called()
+    transferring = context.spill_observer.return_value.handle.return_value
+    transferring.transferring_at.assert_called_once_with(
+        100,
+        worker=WORKER,
+        reason="unknown",
+        trigger=trigger_actor,
+        owner=None,
+        trigger_site="evaluate.chunk",
+        owner_site=None,
+        channel={"target": channel_id, "data": {"bytes": 64}},
+    )
+    transferring.transferring_at.return_value.completed_at.assert_called_once_with(150)
 
 
 def test_skips_spill_without_channel() -> None:

@@ -38,6 +38,7 @@ impl CudfPolarsUiAnalyzer {
         let mut actor_operator_ids = HashMap::new();
         let mut evaluate_builders = HashMap::<Uuid, EvaluateBuilder>::new();
         let mut spill_builders = HashMap::<Uuid, SpillBuilder>::new();
+        let mut unspill_channels = HashSet::new();
         let mut resources = HashMap::new();
         let mut resource_groups = HashMap::new();
         let mut occupancy_events = Vec::new();
@@ -109,9 +110,13 @@ impl CudfPolarsUiAnalyzer {
                 }
                 CudfPolarsEvent::DataChannel(DataChannelEvent::Declared {
                     instance_name,
+                    channel_type,
                     worker,
                     ..
                 }) => {
+                    if channel_type == "unspill" {
+                        unspill_channels.insert(event.id);
+                    }
                     resources.insert(
                         event.id,
                         DeclaredResource {
@@ -178,11 +183,13 @@ impl CudfPolarsUiAnalyzer {
             .collect::<AnalyzerResult<Vec<_>>>()?;
         let mut spills: Vec<SpillSpan> = spill_builders
             .into_iter()
-            .filter_map(|(id, builder)| match builder.try_build(id) {
-                Ok(spill) => Some(Ok(spill)),
-                Err(AnalyzerError::IncompleteEntity(_)) => None,
-                Err(error) => Some(Err(error)),
-            })
+            .filter_map(
+                |(id, builder)| match builder.try_build(id, &unspill_channels) {
+                    Ok(spill) => Some(Ok(spill)),
+                    Err(AnalyzerError::IncompleteEntity(_)) => None,
+                    Err(error) => Some(Err(error)),
+                },
+            )
             .collect::<AnalyzerResult<Vec<_>>>()?;
         spills.sort_by_key(|spill| (spill.span.start(), spill.id));
         let spill_indices = spills

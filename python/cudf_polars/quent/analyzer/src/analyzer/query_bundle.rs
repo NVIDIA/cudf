@@ -353,8 +353,8 @@ impl CudfPolarsUiAnalyzer {
             aggregate_operator_spills(&self.spills, &self.actor_operator_ids, &query_operator_ids)
                 .into_iter()
                 .collect::<Vec<_>>();
-        spill_metrics.sort_by_key(|(operator_id, _)| *operator_id);
-        for (operator_id, bytes) in spill_metrics {
+        spill_metrics.sort_by_key(|(key, _)| *key);
+        for ((operator_id, kind), bytes) in spill_metrics {
             let operator = operators
                 .get_mut(&operator_id)
                 .expect("spill metric operator came from this query");
@@ -365,11 +365,14 @@ impl CudfPolarsUiAnalyzer {
                 });
             statistics.custom_statistics.extend([
                 OperatorStatistic {
-                    value: DynamicAttribute::u64("spill_triggered_bytes", bytes.triggered),
+                    value: DynamicAttribute::u64(
+                        format!("{kind}_triggered_bytes"),
+                        bytes.triggered,
+                    ),
                     quantity: Some("bytes".to_owned()),
                 },
                 OperatorStatistic {
-                    value: DynamicAttribute::u64("spill_owned_bytes", bytes.owned),
+                    value: DynamicAttribute::u64(format!("{kind}_owned_bytes"), bytes.owned),
                     quantity: Some("bytes".to_owned()),
                 },
             ]);

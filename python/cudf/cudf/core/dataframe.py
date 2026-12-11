@@ -479,6 +479,10 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     # TODO: There is a potential bug here if the inplace modifications
                     # done above fail half-way we are left with a partially modified
                     # frame. Need to handle this case better.
+                    if indexing_utils.try_staged_loc_append(
+                        self._frame, key[0] if row_only else key, value
+                    ):
+                        return
                     self.append_new_row(
                         key,
                         itertools.repeat(value, columns_df._num_columns),
@@ -500,6 +504,10 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     raise ValueError(
                         "cannot set a row with mismatched columns"
                     )
+                if indexing_utils.try_staged_loc_append(
+                    self._frame, key[0], value
+                ):
+                    return
                 if len(self._frame):
                     self.append_new_row(key, value, columns_df=columns_df)
                 else:
@@ -693,31 +701,14 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         if row in frame.index and name in frame._data.to_pandas_index:
             return super().__setitem__(key, value)
         if PANDAS_GE_31:
+
+            def write(candidate):
+                type(self)(candidate)._set_expanding_value(row, name, value)
+
             with indexing_utils._defer_pandas_31_deprecations() as staged:
-                type(self)(frame.copy(deep=False))._set_expanding_value(
-                    row, name, value
-                )
+                write(frame.copy(deep=False))
             indexing_utils.warn_at_expansion(frame, staged)
-            while True:
-                candidate = frame.copy(deep=False)
-                with (
-                    indexing_utils._skip_delivered_deprecations(staged),
-                    indexing_utils._defer_pandas_31_deprecations() as pending,
-                ):
-                    type(self)(candidate)._set_expanding_value(
-                        row, name, value
-                    )
-                if not pending:
-                    frame._data, frame._index = (
-                        candidate._data,
-                        candidate._index,
-                    )
-                    break
-                # A warning hook can change another column or the index.
-                # Rebuild from the live frame after delivering new warnings.
-                for message in pending:
-                    indexing_utils._warn_pandas_31_deprecation(message)
-                staged.extend(pending)
+            indexing_utils.apply_expanding_write(frame, write, staged)
         else:
             self._set_expanding_value(row, name, value)
 

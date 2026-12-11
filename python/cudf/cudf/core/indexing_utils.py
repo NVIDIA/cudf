@@ -26,6 +26,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
 from cudf.utils._warnings import (
     _defer_pandas_31_deprecations,
+    _is_deferring_deprecations,
     _skip_delivered_deprecations,
     _warn_pandas_31_deprecation,
 )
@@ -165,17 +166,49 @@ def warn_at_expansion(frame: DataFrame | Series, staged: list[str]) -> None:
         _warn_pandas_31_deprecation(message)
 
 
-def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
-    # An unsupported GPU insertion can be retried by pandas. Stage it before
-    # warning so a retry or a warning raised as an error leaves the input intact.
-    candidate = frame.copy(deep=False)
-    with _defer_pandas_31_deprecations() as staged:
+def apply_expanding_write(
+    frame: DataFrame | Series,
+    write: Callable[[DataFrame | Series], None],
+    delivered: list[str],
+) -> None:
+    # Stage on the latest frame. A normally returning warning hook may add
+    # the target row, replace the index, or edit an unrelated column.
+    while True:
+        candidate = frame.copy(deep=False)
+        with (
+            _skip_delivered_deprecations(delivered),
+            _defer_pandas_31_deprecations() as pending,
+        ):
+            write(candidate)
+        if not pending:
+            frame._data, frame._index = candidate._data, candidate._index
+            return
+        for message in pending:
+            _warn_pandas_31_deprecation(message)
+        delivered.extend(pending)
+
+
+def try_staged_loc_append(
+    frame: DataFrame | Series, key: Any, value: Any
+) -> bool:
+    if not PANDAS_GE_31 or _is_deferring_deprecations():
+        return False
+
+    def write(candidate):
         candidate.loc[key] = value
+
+    apply_expanding_write(frame, write, [])
+    return True
+
+
+def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
+    def write(candidate):
+        candidate.loc[key] = value
+
+    with _defer_pandas_31_deprecations() as staged:
+        write(frame.copy(deep=False))
     warn_at_expansion(frame, staged)
-    # A warning hook can mutate the live object. Apply the validated write
-    # against its current values, suppressing the warnings already emitted.
-    with _skip_delivered_deprecations(staged):
-        frame.loc[key] = value
+    apply_expanding_write(frame, write, staged)
 
 
 def warn_if_expanding_multiindex(

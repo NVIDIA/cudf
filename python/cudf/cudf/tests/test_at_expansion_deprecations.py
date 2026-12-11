@@ -318,3 +318,46 @@ def test_at_keeps_write_from_new_dtype_warning(monkeypatch):
 
     assert len(seen) == 2
     assert_eq(frame, pd.DataFrame({"other": [7.0, np.nan], "x": [1.0, 1.5]}))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("key", [(1, "x"), 1])
+def test_loc_append_preserves_dtype_warning_write(monkeypatch, key):
+    frame = cudf.DataFrame({"other": [0], "x": [1]})
+    seen = []
+
+    def on_warning(message, *args, **kwargs):
+        if "incompatible dtype" in str(message):
+            seen.append(str(message))
+            frame.at[0, "other"] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", on_warning)
+        frame.loc[key] = [2, 1.5] if key == 1 else 1.5
+
+    assert len(seen) == 1
+    assert frame.at[0, "other"] == 7
+    assert frame.at[1, "x"] == 1.5
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_series_loc_append_rechecks_row_created_by_warning(monkeypatch):
+    series = cudf.Series([1])
+    seen = []
+
+    def on_warning(message, *args, **kwargs):
+        seen.append(str(message))
+        series.loc[1] = 2
+        series.loc[0] = 7
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", on_warning)
+        # The hook created an integer cell. Replacing it must now obey
+        # the existing-row dtype rules and preserve both callback writes.
+        with pytest.raises(TypeError, match="Invalid value"):
+            series.loc[1] = 1.5
+
+    assert len(seen) == 1
+    assert_eq(series, pd.Series([7, 2]))

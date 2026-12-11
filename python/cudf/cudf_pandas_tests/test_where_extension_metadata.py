@@ -78,3 +78,23 @@ def test_where_compact_replacement_preserves_receiver(dtype):
             assert source.where(cond, other, inplace=True) is source
         assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled replacements")
+@pytest.mark.parametrize("inplace", [False, True])
+def test_where_temporal_label_alignment_outside_common_range(inplace):
+    idx = pd.DatetimeIndex(
+        np.array(["2500-01-01", "2024-01-02"], dtype="datetime64[s]")
+    )
+    other_idx = pd.DatetimeIndex(
+        np.array(["2024-01-02", "2024-01-01"], dtype="datetime64[ns]")
+    )
+    expected = pd.Series([1.0, 2.0], index=idx)
+    actual = xpd.Series([1.0, 2.0], index=idx)
+    for source, other in (
+        (expected, pd.Series([3.0, 4.0], index=other_idx)),
+        (actual, xpd.Series([3.0, 4.0], index=other_idx)),
+    ):
+        with pytest.raises(pd.errors.OutOfBoundsDatetime, match="nanosecond"):
+            source.where([False, False], other, inplace=inplace)
+    assert_eq(expected, actual._fsproxy_slow)

@@ -669,8 +669,8 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   // non-chunked reads.
   if (has_output_dict_columns() and (chunk_read_limit != 0 or pass_read_limit != 0)) {
     CUDF_LOG_WARN(
-      "dict32_encoded_columns: the DICTIONARY32 transcode fast path is disabled for chunked reads. "
-      "Columns are encoded after the read instead.");
+      "DICTIONARY32 transcode fast path is currently not supported for chunked reading mode. "
+      "Falling back to encode after the read instead.");
   }
 
   // Save the normalized output filter for `preprocess_file()` and `finalize_output()`.

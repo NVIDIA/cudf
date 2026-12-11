@@ -35,7 +35,11 @@
 
 #include <cuda/iterator>
 
+#include <src/io/orc/reader_impl_chunking.hpp>
+
+#include <limits>
 #include <ranges>
+#include <vector>
 
 namespace {
 enum class output_limit : std::size_t {};
@@ -1705,3 +1709,97 @@ INSTANTIATE_TEST_CASE_P(Host,
                                            ::testing::Values(cudf::io::compression_type::AUTO,
                                                              cudf::io::compression_type::SNAPPY,
                                                              cudf::io::compression_type::ZSTD)));
+
+namespace {
+using cudf::io::orc::detail::cumulative_size_and_row;
+
+// The largest number of rows that a cudf column can hold.
+constexpr auto max_column_rows =
+  static_cast<std::size_t>(std::numeric_limits<cudf::size_type>::max());
+
+struct stripe_size_and_rows {
+  std::size_t size_bytes;
+  std::size_t num_rows;
+};
+
+// Build the cumulative input of `find_splits` from the sizes and row counts of each stripe.
+auto make_cumulative_sizes(std::vector<stripe_size_and_rows> const& stripes)
+{
+  std::vector<cumulative_size_and_row> cumulative_sizes;
+  cumulative_sizes.reserve(stripes.size());
+  std::size_t size_bytes{0};
+  std::size_t num_rows{0};
+  for (auto const& stripe : stripes) {
+    size_bytes += stripe.size_bytes;
+    num_rows += stripe.num_rows;
+    cumulative_sizes.push_back(
+      cumulative_size_and_row{cumulative_sizes.size() + 1, size_bytes, num_rows});
+  }
+  return cumulative_sizes;
+}
+}  // namespace
+
+struct OrcFindSplitsTest : public cudf::test::BaseFixture {};
+
+TEST_F(OrcFindSplitsTest, TailMergeDoesNotExceedColumnRowLimit)
+{
+  // Split the stripes by their number of rows only, which is what the chunked reader does when it
+  // has no read limit but the loaded stripes have more rows than a column can hold. In this case
+  // the size of a stripe is its number of rows.
+  // The first range has 8 stripes with 2^30 rows and the second one has a single stripe with
+  // 2^30 + 1 rows. Each of them fits in a column but the two together do not.
+  std::vector<stripe_size_and_rows> stripes(8, {1UL << 27, 1UL << 27});
+  stripes.push_back({(1UL << 30) + 1, (1UL << 30) + 1});
+  auto const cumulative_sizes = make_cumulative_sizes(stripes);
+
+  auto const splits = cudf::io::orc::detail::find_splits<cumulative_size_and_row>(
+    cumulative_sizes, cumulative_sizes.size(), max_column_rows);
+
+  // The last range is small enough to be merged into the previous one, but the merged range
+  // would have more rows than a column can hold.
+  ASSERT_EQ(splits.size(), 2UL);
+  EXPECT_EQ(splits[0].begin, 0UL);
+  EXPECT_EQ(splits[0].end, 8UL);
+  EXPECT_EQ(splits[1].begin, 8UL);
+  EXPECT_EQ(splits[1].end, 9UL);
+}
+
+TEST_F(OrcFindSplitsTest, TailMergeWithinColumnRowLimit)
+{
+  // 8 stripes of 100 bytes and 2^27 rows each, followed by a small stripe. The size limit puts the
+  // small stripe in its own range, which is then merged into the previous one if the rows fit.
+  auto const find_splits_with_last_stripe = [](std::size_t last_stripe_rows) {
+    std::vector<stripe_size_and_rows> stripes(8, {100UL, 1UL << 27});
+    stripes.push_back({10UL, last_stripe_rows});
+    auto const cumulative_sizes = make_cumulative_sizes(stripes);
+    return cudf::io::orc::detail::find_splits<cumulative_size_and_row>(
+      cumulative_sizes, cumulative_sizes.size(), 800UL);
+  };
+
+  // The merged range has exactly as many rows as a column can hold.
+  auto const merged = find_splits_with_last_stripe((1UL << 30) - 1);
+  ASSERT_EQ(merged.size(), 1UL);
+  EXPECT_EQ(merged[0].begin, 0UL);
+  EXPECT_EQ(merged[0].end, 9UL);
+
+  // One more row and the ranges have to stay separate.
+  auto const not_merged = find_splits_with_last_stripe(1UL << 30);
+  ASSERT_EQ(not_merged.size(), 2UL);
+  EXPECT_EQ(not_merged[0].begin, 0UL);
+  EXPECT_EQ(not_merged[0].end, 8UL);
+  EXPECT_EQ(not_merged[1].begin, 8UL);
+  EXPECT_EQ(not_merged[1].end, 9UL);
+
+  // Only the rows of the last two ranges count: all ranges together have more rows than a column
+  // can hold, but the last two do not and are merged.
+  std::vector<stripe_size_and_rows> stripes(16, {100UL, 1UL << 27});
+  stripes.push_back({10UL, 1UL});
+  auto const cumulative_sizes = make_cumulative_sizes(stripes);
+  auto const tail_merged      = cudf::io::orc::detail::find_splits<cumulative_size_and_row>(
+    cumulative_sizes, cumulative_sizes.size(), 800UL);
+  ASSERT_EQ(tail_merged.size(), 2UL);
+  EXPECT_EQ(tail_merged[0].begin, 0UL);
+  EXPECT_EQ(tail_merged[0].end, 8UL);
+  EXPECT_EQ(tail_merged[1].begin, 8UL);
+  EXPECT_EQ(tail_merged[1].end, 17UL);
+}

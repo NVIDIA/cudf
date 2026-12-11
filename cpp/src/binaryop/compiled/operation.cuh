@@ -11,6 +11,7 @@
 #include <cudf/detail/operators/logic.cuh>
 #include <cudf/detail/operators/math.cuh>
 #include <cudf/detail/operators/trigonometric.cuh>
+#include <cudf/strings/string_view.cuh>
 #include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/traits.hpp>

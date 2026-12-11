@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from cpython.buffer cimport PyBUF_READ
-from cpython.bytes cimport PyBytes_FromStringAndSize
+from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from cpython.memoryview cimport PyMemoryView_FromMemory
 
 from cython.operator cimport dereference
@@ -791,14 +791,30 @@ cdef class _OpenedFile(SourceInfo):
         return self.file.get().size()
 
     def read(self, size_t offset, size_t size) -> bytes:
-        cdef unique_ptr[datasource.buffer] data
+        cdef size_t available = self.size
+        if offset > available:
+            raise ValueError("Invalid file offset")
+        size = min(size, available - offset)
+        if size == 0:
+            return b""
+        cdef bytes output = PyBytes_FromStringAndSize(NULL, size)
+        cdef uint8_t* dest = <uint8_t*>PyBytes_AsString(output)
+        cdef size_t count
+        with nogil:
+            count = self.file.get().host_read_range(offset, size, dest)
+        return output if count == size else output[:count]
+
+    def readinto(self, size_t offset, uint8_t[::1] destination):
+        """Read one range directly into a contiguous writable buffer."""
         if offset > self.size:
             raise ValueError("Invalid file offset")
+        cdef size_t size = destination.shape[0]
+        if size == 0:
+            return 0
+        cdef size_t count
         with nogil:
-            data = self.file.get().host_read(offset, size)
-        return PyBytes_FromStringAndSize(
-            <const char*>data.get().data(), data.get().size()
-        )
+            count = self.file.get().host_read_range(offset, size, &destination[0])
+        return count
 
 
 cdef class SinkInfo:

@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import io
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Buffer, Mapping, Sequence
 from enum import IntEnum
 from typing import Any, Literal, TypeAlias, overload
 
@@ -142,6 +142,7 @@ class _OpenedFile(SourceInfo):
     @property
     def size(self) -> int: ...
     def read(self, offset: int, size: int) -> bytes: ...
+    def readinto(self, offset: int, destination: Buffer) -> int: ...
 
 class SinkInfo:
     def __init__(

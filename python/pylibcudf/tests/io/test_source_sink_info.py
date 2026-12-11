@@ -86,6 +86,22 @@ def test_open_file_survives_rename(tmp_path):
     assert opened.read(1, 2) == b"bc"
 
 
+def test_open_file_readinto(tmp_path):
+    path = tmp_path / "data"
+    path.write_bytes(b"abc")
+    source = plc.io.SourceInfo([path])._open_file(track_changes=True)
+    data = bytearray(b"????")
+    assert source.readinto(1, data) == 2
+    assert data == b"bc??"
+    assert source.readinto(3, data) == 0
+    assert source.readinto(0, memoryview(data)[:0]) == 0
+    with pytest.raises(ValueError, match="Invalid file offset"):
+        source.readinto(4, data)
+    source.close()
+    with pytest.raises(ValueError, match="closed file"):
+        source.readinto(0, data)
+
+
 @pytest.mark.parametrize("initial", [b"", b"abcdef"])
 @pytest.mark.parametrize("mmap", ["ON", "OFF"])
 def test_tracked_file_without_procfs(tmp_path, monkeypatch, initial, mmap):

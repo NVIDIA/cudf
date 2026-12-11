@@ -3,8 +3,10 @@
 from __future__ import annotations
 
 import csv
+import errno
 import inspect
 import itertools
+import mmap
 import os
 import tempfile
 from collections.abc import Collection, Mapping
@@ -124,6 +126,27 @@ def _write_csv_snapshot_block(file, data):
         remaining = remaining[written:]
 
 
+def _spool_csv_range(file, readinto, start, length):
+    # Reserve disk blocks before writing through the mapping, so a full
+    # temporary filesystem reports a regular I/O error.
+    allocated = os.fstat(file.fileno()).st_size
+    extra = length - allocated
+    try:
+        os.posix_fallocate(file.fileno(), allocated, extra)
+    except OSError as error:
+        if error.errno not in (errno.ENOSYS, errno.EOPNOTSUPP, errno.EINVAL):
+            raise
+        file.seek(allocated)
+        zeros = memoryview(bytes(min(extra, 1 << 20)))
+        while extra:
+            block = zeros[:extra]
+            _write_csv_snapshot_block(file, block)
+            extra -= len(block)
+    with mmap.mmap(file.fileno(), length, access=mmap.ACCESS_WRITE) as buffer:
+        if readinto(start, buffer) != length:
+            raise OSError("Incomplete CSV source read")
+
+
 def _snapshot_csv_windows(
     read,
     source_size,
@@ -132,7 +155,8 @@ def _snapshot_csv_windows(
     reader_options,
     padding,
     *,
-    snapshot_files=None,
+    snapshot_files,
+    readinto=None,
 ):
     offset, size = byte_range
     # libcudf checks the preceding byte at a nonzero offset.
@@ -146,7 +170,7 @@ def _snapshot_csv_windows(
         return plc.io.SourceInfo([read(start, length)]), local_range
     # No representable table has an extra row beyond the size_type limit.
     max_rows = nrows == np.iinfo(SIZE_TYPE_DTYPE).max
-    if nrows is None or nrows < 0 or (max_rows and snapshot_files is None):
+    if nrows is None or nrows < 0:
         return plc.io.SourceInfo([read(start, available)]), local_range
 
     block_size = 1 << 20
@@ -160,15 +184,15 @@ def _snapshot_csv_windows(
             if plc.io.csv.read_csv(opts).tbl.num_rows() > nrows:
                 break
         next_length = available if max_rows else min(length * 2, available)
-        if snapshot_files is not None:
-            # Keep large skipped or filtered prefixes off the Python heap.
-            # Each conditional range is fetched once into a private file.
-            if scratch is None:
-                scratch = tempfile.TemporaryFile(buffering=0)
-                snapshot_files.callback(scratch.close)
+        if scratch is None:
+            scratch = tempfile.TemporaryFile(buffering=0)
+            snapshot_files.callback(scratch.close)
+            if readinto is None:
                 _write_csv_snapshot_block(scratch, data)
-                source = plc.io.types._OpenedFile._from_file(scratch)
-                del data
+            source = plc.io.types._OpenedFile._from_file(scratch)
+            del data
+        if readinto is None:
+            # Versioned or conditional ranges can safely append their suffix.
             for offset in range(length, next_length, block_size):
                 _write_csv_snapshot_block(
                     scratch,
@@ -177,8 +201,9 @@ def _snapshot_csv_windows(
                     ),
                 )
         else:
-            # Unversioned rerouted sources need a self-contained candidate.
-            source = plc.io.SourceInfo([read(start, next_length)])
+            # A rerouted URI can lack a version or validator. Fetch the
+            # complete candidate in one response directly into disk backing.
+            _spool_csv_range(scratch, readinto, start, next_length)
         length = next_length
     return source, local_range
 
@@ -563,6 +588,8 @@ def read_csv(
             nrows,
             reader_options,
             padding,
+            snapshot_files=snapshot_files,
+            readinto=opened_file.readinto,
         )
 
     # A row limit still requires the entire compressed stream. Reuse its

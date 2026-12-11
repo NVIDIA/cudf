@@ -211,3 +211,39 @@ def test_arrow_float_cast_preserves_source_validity(nan_as_null):
     if nan_as_null is not True:
         assert np.isnan(result[0].as_py())
     assert result[1].as_py() == 1.0
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize(
+    "create_distinct,compute_distinct",
+    [(False, True), (True, False), (True, True)],
+)
+@pytest.mark.parametrize("reverse", [False, True])
+def test_masked_float_binary_operations_preserve_validity(
+    dtype, create_distinct, compute_distinct, reverse
+):
+    option = "future.distinguish_nan_and_na"
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context(option, create_distinct):
+            source = pd.Series([np.nan, 1.0, pd.NA], dtype=dtype)
+            actual = cudf.from_pandas(source, nan_as_null=False)
+        other = pd.Series([1.0, np.nan, 2.0])
+        gpu_other = cudf.from_pandas(other, nan_as_null=False)
+        with pd.option_context(option, compute_distinct):
+            lhs, rhs = (other, source) if reverse else (source, other)
+            gpu_lhs, gpu_rhs = (
+                (gpu_other, actual) if reverse else (actual, gpu_other)
+            )
+            for expected, result in (
+                (lhs == rhs, gpu_lhs == gpu_rhs),
+                (lhs < rhs, gpu_lhs < gpu_rhs),
+                (lhs + rhs, gpu_lhs + gpu_rhs),
+                (source + 1, actual + 1),
+            ):
+                assert_eq(result, expected)
+                assert result.to_arrow().is_valid().to_pylist() == (
+                    expected.array.__arrow_array__().is_valid().to_pylist()
+                )

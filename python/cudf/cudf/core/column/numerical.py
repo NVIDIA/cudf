@@ -19,6 +19,7 @@ from cudf.core._compat import (
     distinguish_arrow_nan,
     distinguish_masked_float_nan,
     uses_arrow_validity,
+    uses_float_validity,
     uses_masked_float_validity,
 )
 from cudf.core._internals import binaryop
@@ -667,13 +668,13 @@ class NumericalColumn(NumericalBaseColumn):
         ):
             if (
                 lhs_dtype.kind == "f"
-                and not uses_arrow_validity(lhs_dtype)
+                and not uses_float_validity(lhs_dtype)
                 and isinstance(lhs, NumericalColumn)
             ):
                 lhs = lhs.nans_to_nulls()
             if (
                 rhs_dtype.kind == "f"
-                and not uses_arrow_validity(rhs_dtype)
+                and not uses_float_validity(rhs_dtype)
                 and isinstance(rhs, NumericalColumn)
             ):
                 rhs = rhs.nans_to_nulls()
@@ -688,7 +689,10 @@ class NumericalColumn(NumericalBaseColumn):
         if (
             is_pandas_nullable_extension_dtype(out_dtype)
             and out_dtype.kind == "f"
-            and not distinguish_arrow_nan(out_dtype)
+            and not (
+                distinguish_arrow_nan(out_dtype)
+                or distinguish_masked_float_nan(out_dtype)
+            )
         ):
             res = res.nans_to_nulls()
         if op in {"__truediv__", "__floordiv__"}:

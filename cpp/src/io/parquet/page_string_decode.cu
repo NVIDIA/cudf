@@ -538,6 +538,8 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
                                     bool all_rows)
 {
   __shared__ __align__(16) full_page_decode_state state_g;
+  using whole_valids_reduce = cub::BlockReduce<int, preprocess_block_size>;
+  __shared__ typename whole_valids_reduce::TempStorage whole_valids_storage;
 
   auto* const s      = &state_g;
   int const page_idx = blockIdx.x;
@@ -551,9 +553,10 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
       pp->num_valids = 0;
     }
     // reset str_bytes to 0 in case it's already been calculated (esp needed for chunked reads).
-    pp->str_bytes = 0;
-    pp->start_val = 0;
-    pp->end_val   = 0;
+    pp->str_bytes      = 0;
+    pp->num_valids_all = 0;
+    pp->start_val      = 0;
+    pp->end_val        = 0;
   }
 
   if (all_rows) {
@@ -578,6 +581,10 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
   bool const is_bounds_pg =
     is_bounds_page(s->setup.page, s->setup.col.start_row, min_row, num_rows, has_repetition);
 
+  // Fixed-width FLBA pages must hold one record per non-null value in the whole page, so
+  // their whole-page non-null count is recorded for the decode kernel to validate against.
+  bool const is_flba_value_page = is_flba_fixed_width_page(*pp, s->setup.col);
+
   // Zero out everything and return early if the page is pruned
   if (not page_mask.empty() and not page_mask[page_idx]) {
     if (t == 0) {
@@ -589,11 +596,16 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
     return;
   }
 
-  // if we have size info, then we only need to do this for bounds pages
-  if (pp->has_value_info && !is_bounds_pg) {
-    // pages read in full decode every value, so restore the end value cleared above
-    if (t == 0 && is_page_contained(s->setup.page, s->setup.col.start_row, min_row, num_rows)) {
-      pp->end_val = pp->num_valids;
+  // if we have size info, then we only need to do this for bounds pages. fixed-width FLBA
+  // pages with repetition still go through page_bounds so that num_valids_all counts the
+  // actual non-null leaf values rather than trusting the page index.
+  if (pp->has_value_info && !is_bounds_pg && !(is_flba_value_page and has_repetition)) {
+    if (t == 0) {
+      if (is_flba_value_page) { pp->num_valids_all = pp->num_valids; }
+      // pages read in full decode every value, so restore the end value cleared above
+      if (is_page_contained(s->setup.page, s->setup.col.start_row, min_row, num_rows)) {
+        pp->end_val = pp->num_valids;
+      }
     }
     return;
   }
@@ -608,6 +620,31 @@ CUDF_KERNEL void __launch_bounds__(preprocess_block_size)
     pp->num_valids = s->setup.page.num_valids;
     pp->start_val  = start_value;
     pp->end_val    = end_value;
+  }
+
+  if (is_flba_value_page) {
+    bool const process_nulls = should_process_nulls(s);
+    if (!is_bounds_pg) {
+      // page_bounds counted every value in the page
+      if (t == 0) { pp->num_valids_all = pp->num_valids; }
+    } else if (!process_nulls) {
+      // every value in the page is non-null
+      if (t == 0) { pp->num_valids_all = num_values_with_decoded_levels(*pp, s->setup.col); }
+    } else {
+      // count the non-null leaf values over all of the page's decoded levels. the level
+      // buffers hold the whole page for these pages (see precompute_page_num_values_in_range).
+      auto const* def_decode =
+        reinterpret_cast<level_t*>(pp->lvl_decode_buf[level_type::DEFINITION]);
+      int const max_depth       = s->setup.col.max_nesting_depth;
+      int const leaf_max_def    = s->nesting.nesting_info[max_depth - 1].max_def_level;
+      int const actual_num_vals = num_values_with_decoded_levels(*pp, s->setup.col);
+      int local_valids          = 0;
+      for (int idx_t = t; idx_t < actual_num_vals; idx_t += preprocess_block_size) {
+        if (def_decode[idx_t] >= leaf_max_def) { local_valids++; }
+      }
+      int const total_valids = whole_valids_reduce(whole_valids_storage).Sum(local_valids);
+      if (t == 0) { pp->num_valids_all = total_valids; }
+    }
   }
 }
 

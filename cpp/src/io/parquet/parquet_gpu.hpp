@@ -408,10 +408,13 @@ struct PageInfo {
   int32_t chunk_row;  // starting row of this page relative to the start of the chunk
   int32_t num_rows;   // number of rows in this page
   // the next four are calculated in compute_page_string_sizes_kernel
-  int32_t num_nulls;       // number of null values (V2 header), but recalculated for string cols
-  int32_t num_valids;      // number of non-null values, taking into account skip_rows/num_rows
-  int32_t start_val;       // index of first value of the string data stream to use
-  int32_t end_val;         // index of last value in string data stream
+  int32_t num_nulls;   // number of null values (V2 header), but recalculated for string cols
+  int32_t num_valids;  // number of non-null values, taking into account skip_rows/num_rows
+  int32_t start_val;   // index of first value of the string data stream to use
+  int32_t end_val;     // index of last value in string data stream
+  // number of non-null values in the entire page, ignoring skip_rows/num_rows. used to validate
+  // fixed-width FLBA payloads, which must hold exactly one record per non-null value.
+  int32_t num_valids_all{};
   int32_t chunk_idx;       // column chunk this page belongs to
   int32_t src_col_schema;  // schema index of this column
   // for nested types, we run a preprocess step in order to determine output
@@ -847,6 +850,20 @@ CUDF_HOST_DEVICE constexpr bool is_string_col(ColumnChunkDesc const& chunk)
     chunk.physical_type == Type::BYTE_ARRAY and not chunk.is_strings_to_cat;
   auto const fixed_len_byte_array = chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY;
   return non_hashed_byte_array or fixed_len_byte_array;
+}
+
+/**
+ * @brief Test if the page stores FIXED_LEN_BYTE_ARRAY values as fixed-width records
+ *
+ * PLAIN and BYTE_STREAM_SPLIT non-decimal FLBA pages encode exactly one
+ * `type_length`-byte record per non-null value, so the value payload must hold
+ * (whole-page non-null count) * type_length bytes.
+ */
+CUDF_HOST_DEVICE constexpr bool is_flba_fixed_width_page(PageInfo const& page,
+                                                         ColumnChunkDesc const& chunk)
+{
+  return (page.encoding == Encoding::PLAIN or page.encoding == Encoding::BYTE_STREAM_SPLIT) and
+         chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY and is_string_col(chunk);
 }
 
 /**

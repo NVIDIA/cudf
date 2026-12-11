@@ -205,6 +205,27 @@ __device__ size_t decode_strings(auto* s,
   size_t const split_stream_length =
     split_decode_t ? static_cast<size_t>(s->stream.dict_size) / s->output_cvt.dtype_len_in : 0;
 
+  // FLBA pages store one fixed-width record per non-null value, so the payload must hold
+  // exactly `num_valids_all` records of `dtype_len_in` bytes. A clipped read only decodes a
+  // subset of the page's values, so the per-value bounds below cannot catch a payload sized
+  // for a different record width; validate the whole-page count before copying any values.
+  if constexpr (!has_dict_t) {
+    if (is_flba_fixed_width_page(s->setup.page, s->setup.col)) {
+      auto const expected_bytes =
+        static_cast<size_t>(s->setup.page.num_valids_all) * s->output_cvt.dtype_len_in;
+      auto const available = static_cast<size_t>(s->stream.dict_size);
+      bool const invalid_size =
+        split_decode_t ? (expected_bytes != available) : (expected_bytes > available);
+      if (invalid_size) {
+        if (t == 0) {
+          s->set_error_code(split_decode_t ? decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE
+                                           : decode_error::STRING_DATA_OVERRUN);
+        }
+        return string_output_offset;
+      }
+    }
+  }
+
   // decode values
   int pos = start;
   while (pos < end) {

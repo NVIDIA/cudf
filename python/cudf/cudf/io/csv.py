@@ -346,12 +346,8 @@ def read_csv(
     hex_cols: list[int | str] = []
     cudf_dtypes: list[DtypeObj] | dict[str, DtypeObj] | DtypeObj = []
     plc_dtypes: list[plc.DataType] | dict[str, plc.DataType] = []
-    infer_category = (
-        PANDAS_GE_31
-        and get_option("mode.pandas_compatible")
-        and decimal == "."
-        and thousands is None
-    )
+    pandas_categories = PANDAS_GE_31 and get_option("mode.pandas_compatible")
+    infer_category = pandas_categories and decimal == "." and thousands is None
 
     def infer_categorical(dtype):
         return (
@@ -438,10 +434,24 @@ def read_csv(
     # libcudf accepts names for just the selected positions. Its positional
     # dtype vector, however, always spans the actual source columns.
     selected_positions = sorted(set(usecols)) if positional_usecols else []
+    # With explicit source positions the output order is known after the
+    # native parser applies the projection and validates the dtype vector.
+    direct_projection = (
+        bool(selected_positions)
+        and mangle_dupe_cols
+        and not has_inferred_categories
+    )
+    positional_types = (
+        cudf_dtypes
+        if isinstance(cudf_dtypes, list)
+        and pandas_categories
+        and any(isinstance(typ, CategoricalDtype) for typ in cudf_dtypes)
+        and (has_inferred_categories or usecols is not None)
+        else []
+    )
     discover_schema = (
-        has_inferred_categories
-        and isinstance(cudf_dtypes, list)
-        and len(cudf_dtypes) > 1
+        not direct_projection
+        and len(positional_types) > 1
         and (
             not names
             or (
@@ -454,7 +464,9 @@ def read_csv(
     local_path = None
     opened_file = None
     rerouted = False
-    if has_inferred_categories and isinstance(filepath_or_buffer, str):
+    if (has_inferred_categories or discover_schema) and isinstance(
+        filepath_or_buffer, str
+    ):
         if compression == "infer":
             # A buffer or an opened datasource has no filename. Match
             # libcudf's last-dot rule, including extension-only basenames.
@@ -471,7 +483,9 @@ def read_csv(
             s3_path = filepath_or_buffer
         else:
             local_path = filepath_or_buffer
-    if has_inferred_categories and isinstance(filepath_or_buffer, BytesIO):
+    if (has_inferred_categories or discover_schema) and isinstance(
+        filepath_or_buffer, BytesIO
+    ):
         filepath_or_buffer = filepath_or_buffer.getvalue()
     source_info = plc.io.SourceInfo([filepath_or_buffer])
 
@@ -592,11 +606,11 @@ def read_csv(
             s3_path = None
             rerouted = False
 
-        if isinstance(cudf_dtypes, list) and has_inferred_categories:
+        if positional_types and not direct_projection:
             # Keep positional types for the native parser. Map category metadata
             # to the labels of the columns it returns after projection.
-            if len(cudf_dtypes) == 1:
-                cudf_dtypes = cudf_dtypes[0]
+            if len(positional_types) == 1:
+                cudf_dtypes = positional_types[0]
                 dtype = cudf_dtypes
             else:
                 column_names = (
@@ -611,11 +625,15 @@ def read_csv(
                     options.set_names([])
                     detected = plc.io.csv.read_csv(options).column_names()
                     width = len(detected) or len(column_names)
+                    if not width:
+                        raise pd.errors.EmptyDataError(
+                            "No columns to parse from file"
+                        )
                     if not names:
                         column_names = cast("list[str]", detected)
                 else:
                     width = len(column_names)
-                if len(cudf_dtypes) != width:
+                if len(positional_types) != width:
                     raise ValueError(
                         "Specify data types for all columns in file, or use a dictionary/map"
                     )
@@ -633,8 +651,12 @@ def read_csv(
                         plc.io.csv.read_csv(options).column_names(),
                     )
                 if len(column_names) < width:
-                    cudf_dtypes = [cudf_dtypes[i] for i in selected_positions]
-                cudf_dtypes = dict(zip(column_names, cudf_dtypes, strict=True))
+                    positional_types = [
+                        positional_types[i] for i in selected_positions
+                    ]
+                cudf_dtypes = dict(
+                    zip(column_names, positional_types, strict=True)
+                )
 
         if parse_dates is not None:
             parse_dates = list(parse_dates)
@@ -692,8 +714,15 @@ def read_csv(
             elif isinstance(cudf_dtypes, dict):
                 categorical_columns = cudf_dtypes
             elif isinstance(cudf_dtypes, list):
+                types = cudf_dtypes
+                if direct_projection and positional_types:
+                    types = (
+                        positional_types * len(df._column_names)
+                        if len(positional_types) == 1
+                        else [positional_types[i] for i in selected_positions]
+                    )
                 categorical_columns = dict(
-                    zip(df._column_names, cudf_dtypes, strict=False)
+                    zip(df._column_names, types, strict=False)
                 )
             else:
                 categorical_columns = {}

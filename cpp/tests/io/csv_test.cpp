@@ -1422,6 +1422,19 @@ TEST_F(CsvReaderTest, ByteRangeSchemaOnly)
   }
 }
 
+TEST_F(CsvReaderTest, SchemaOnlyRecordSpansChunks)
+{
+  // The parser reads at most 64 MiB at a time. The last field of the
+  // first record must be discovered even when it begins in the next chunk.
+  auto const input  = std::string(64 * 1024 * 1024, 'x') + ",second,third\n";
+  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(input.data()), input.size()}};
+  auto const opts   = cudf::io::csv_reader_options::builder(source).header(-1).nrows(0).build();
+  auto const result = cudf::io::read_csv(opts);
+  EXPECT_EQ(result.tbl->num_rows(), 0);
+  EXPECT_EQ(result.tbl->num_columns(), 3);
+}
+
 TEST_F(CsvReaderTest, ByteRangeStrings)
 {
   std::string input = "\"a\"\n\"b\"\n\"c\"";

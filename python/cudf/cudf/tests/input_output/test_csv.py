@@ -3410,3 +3410,53 @@ def test_csv_category_byte_range_preserves_dtype_width(dtype):
         result = cudf.read_csv(StringIO(contents), dtype=dtype, **kwargs)
     assert result.iloc[0, 0] == value
     assert result.iloc[0, 1] == 7
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("usecols", [[1], ["flag"], [2, 1]])
+@pytest.mark.parametrize("options", [{"decimal": ","}, {"thousands": "_"}])
+def test_csv_projected_categories_with_separators(
+    usecols, options, monkeypatch
+):
+    import pylibcudf as plc
+
+    parsed = []
+    native_read = plc.io.csv.read_csv
+
+    def read(opts):
+        parsed.append(opts)
+        return native_read(opts)
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read)
+    data = b"id;flag;other\n1;True;040\n2;False;050\n"
+    kwargs = {"sep": ";", "usecols": usecols, **options}
+    expected = pd.read_csv(
+        BytesIO(data),
+        dtype={"id": int, "flag": "category", "other": str},
+        **kwargs,
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(
+            BytesIO(data), dtype=[int, "category", str], **kwargs
+        )
+    if isinstance(usecols[0], int):
+        assert len(parsed) == 1
+    assert_eq(expected, result)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_empty_schema_with_positional_categories(tmp_path):
+    path = tmp_path / "empty.csv"
+    path.write_bytes(b"")
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(pd.errors.EmptyDataError):
+            cudf.read_csv(path, dtype=[int, "category"])
+        path.write_text("one\n")
+        with pytest.raises(
+            ValueError, match="Specify data types for all columns"
+        ):
+            cudf.read_csv(path, dtype=[int, "category"])

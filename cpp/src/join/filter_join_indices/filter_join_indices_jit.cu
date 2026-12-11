@@ -392,7 +392,7 @@ evaluate_join_filter(kernel const& kernel,
     left.num_rows(),
     right.num_rows(),
     stream,
-    mr.get_temporary_mr());
+    mr);
 }
 
 }  // anonymous namespace

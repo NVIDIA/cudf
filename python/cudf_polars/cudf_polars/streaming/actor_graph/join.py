@@ -30,6 +30,7 @@ from rapidsmpf.streaming.core.memory_reserve_or_wait import (
 from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
+from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.ir import IR, Join, Projection
 from cudf_polars.dsl.utils.naming import names_to_indices
 from cudf_polars.streaming.actor_graph.collectives.allgather import (
@@ -69,11 +70,13 @@ from cudf_polars.streaming.actor_graph.utils import (
     TableSizeStats,
     allgather_reduce,
     chunk_to_frame,
+    concat_batch,
     empty_table_chunk,
     gather_in_task_group,
     process_children,
     recv_metadata,
     replay_buffered_channel,
+    run_with_reservation,
     sample_inputs,
     send_metadata,
     shutdown_on_error,
@@ -87,9 +90,10 @@ from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.utils import _concat, partition_range
 
 if TYPE_CHECKING:
-    from collections.abc import MutableMapping, Sequence
+    from collections.abc import Sequence
 
     from cudf_streaming.channel_metadata import Ordering
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
@@ -103,7 +107,6 @@ if TYPE_CHECKING:
         PrefilterExecution,
     )
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
-    from cudf_polars.streaming.base import PartitionInfo
     from cudf_polars.streaming.filter_hint import (
         JoinSide,
         Prefilter,
@@ -231,7 +234,7 @@ class JoinCollectiveIds:
                 "Dynamic join requires 3 reserved collective IDs "
                 "(allgather + left shuffle + right shuffle); got "
                 f"{len(collective_ids)} for this Join. "
-                "Ensure ReserveOpIDs is run with dynamic_planning enabled."
+                "Ensure ReserveOpIDs is run before actor dispatch."
             )
         return cls(*collective_ids[:3])
 
@@ -262,69 +265,6 @@ class JoinCollectiveIds:
         return self.shuffle(target_side)
 
 
-@define_actor()
-async def broadcast_join_actor(
-    context: Context,
-    comm: Communicator,
-    ir: Join,
-    ir_context: IRExecutionContext,
-    ch_out: Channel[TableChunk],
-    ch_left: Channel[TableChunk],
-    ch_right: Channel[TableChunk],
-    broadcast_side: Literal["left", "right"],
-    collective_id: int,
-    target_partition_size: int,
-) -> None:
-    """
-    Broadcast-join actor for rapidsmpf.
-
-    Parameters
-    ----------
-    context
-        The rapidsmpf context.
-    comm
-        The communicator.
-    ir
-        The Join IR node.
-    ir_context
-        The execution context for the IR node.
-    ch_out
-        The output Channel[TableChunk].
-    ch_left
-        The left input Channel[TableChunk].
-    ch_right
-        The right input Channel[TableChunk].
-    broadcast_side
-        The side to broadcast.
-    collective_id
-        Pre-allocated collective ID for this operation.
-    target_partition_size
-        The target partition size in bytes.
-    """
-    async with shutdown_on_error(
-        context,
-        chs_in=(ch_left, ch_right),
-        chs_out=(ch_out,),
-        trace_ir=ir,
-        ir_context=ir_context,
-    ) as actor_scope:
-        tracer = actor_scope.tracer
-        ir_context = actor_scope.require_ir_context()
-        await broadcast_join(
-            context,
-            comm,
-            ir,
-            ir_context,
-            ch_out,
-            ch_left,
-            ch_right,
-            BroadcastJoinStrategy(side=broadcast_side),
-            collective_id,
-            target_partition_size,
-            tracer=tracer,
-        )
-
-
 async def _collect_small_side_for_broadcast(
     context: Context,
     comm: Communicator,
@@ -350,13 +290,15 @@ async def _collect_small_side_for_broadcast(
 
     dfs: list[DataFrame] = []
     if need_allgather:
-        allgather = AllGatherManager(context, comm, collective_id)
-        with allgather.inserting() as inserter:
-            for s_id in range(len(chunks)):
-                await inserter.insert(s_id, chunks.pop(0))
         stream = ir_context.get_cuda_stream()
-        # TODO: if we can't concatenate and we needn't then this spuriously fails.
-        gathered = await allgather.extract_concatenated(stream, ir_context=ir_context)
+        async with AllGatherManager(context, comm, collective_id) as allgather:
+            with allgather.inserting() as inserter:
+                for s_id in range(len(chunks)):
+                    await inserter.insert(s_id, chunks.pop(0))
+            # TODO: if we can't concatenate and we needn't then this spuriously fails.
+            gathered = await allgather.extract_concatenated(
+                stream, ir_context=ir_context
+            )
         # When every rank inserted zero chunks, the AllGather has no schema
         # to infer and returns a 0 column table. Substitute a properly typed
         # empty table for the small side so downstream joins still match the
@@ -380,21 +322,8 @@ async def _collect_small_side_for_broadcast(
             raise RuntimeError(
                 "Broadcast join selected but broadcast side cannot be constructed"
             )
-        if can_concatenate:
-            chunks, extra = await make_table_chunks_available_or_wait(
-                context,
-                chunks,
-                reserve_extra=0 if len(chunks) == 1 else size,
-                net_memory_delta=0,
-            )
-            with opaque_memory_usage(extra):
-                dfs = [
-                    _concat(
-                        *[chunk_to_frame(chunk, ir) for chunk in chunks],
-                        context=ir_context,
-                    )
-                ]
-        else:
+        groups = [chunks]
+        if not can_concatenate:
             # Group greedily ensuring that only single-chunk groups can be
             # above MAX_ROWS_PER_PARTITION.
             groups = []
@@ -410,22 +339,12 @@ async def _collect_small_side_for_broadcast(
                 rows += chunk_rows
             if group:
                 groups.append(group)
-            del chunks
-            for group in groups:
-                group_size = sum(chunk.data_alloc_size() for chunk in group)
-                group, extra = await make_table_chunks_available_or_wait(  # noqa: PLW2901
-                    context,
-                    group,
-                    reserve_extra=0 if len(group) == 1 else group_size,
-                    net_memory_delta=0,
-                )
-                with opaque_memory_usage(extra):
-                    dfs.append(
-                        _concat(
-                            *[chunk_to_frame(chunk, ir) for chunk in group],
-                            context=ir_context,
-                        )
-                    )
+        dfs = [
+            chunk_to_frame(
+                await concat_batch(group, context, ir.schema, ir_context), ir
+            )
+            for group in groups
+        ]
 
     return dfs, size
 
@@ -434,18 +353,14 @@ async def _broadcast_join_large_chunk(
     context: Context,
     ir: Join,
     ir_context: IRExecutionContext,
-    ch_out: Channel[TableChunk],
     small_dfs: list[DataFrame],
     small_child: IR,
-    large_chunk: TableChunk,
+    large_chunk: AvailableTableChunk,
     large_child: IR,
-    seq_num: int,
     small_size: int,
     broadcast_side: Literal["left", "right"],
-    *,
-    tracer: ActorTracer | None,
-) -> int:
-    """Join one large-side chunk with the small DataFrame(s) and send the result."""
+) -> TableChunk:
+    """Join one large-side chunk with the small DataFrame(s)."""
     large_df = chunk_to_frame(large_chunk, large_child)
     large_chunk_size = large_chunk.data_alloc_size()
 
@@ -462,23 +377,20 @@ async def _broadcast_join_large_chunk(
     ):
         for sdf in dfs_to_join:
             result = await ir_context.to_thread(
-                ir.do_evaluate,
-                *ir._non_child_args,
+                evaluate_ir,
+                ir,
                 *([large_df, sdf] if broadcast_side == "right" else [sdf, large_df]),
                 context=ir_context,
             )
             join_results.append(result)
+            del result
 
         df = _concat(*join_results, context=ir_context)
         del join_results
 
-    output_chunk = TableChunk.from_pylibcudf_table(
+    return TableChunk.from_pylibcudf_table(
         df.table, df.stream, exclusive_view=True, br=context.br()
     )
-    output_rows = output_chunk.shape[0]
-    await send_chunk(context, ch_out, output_chunk, seq_num, tracer=tracer)
-    del df, large_df
-    return output_rows
 
 
 async def broadcast_join(
@@ -491,7 +403,6 @@ async def broadcast_join(
     ch_right: Channel[TableChunk],
     strategy: BroadcastJoinStrategy,
     collective_id: int,
-    target_partition_size: int | None,
     *,
     tracer: ActorTracer | None,
     prefilter_statistics: RuntimePrefilterStatistics | None = None,
@@ -568,19 +479,21 @@ async def broadcast_join(
             net_memory_delta=missing_net_memory_delta,
         )
         input_rows += large_chunk.shape[0]
-        output_rows += await _broadcast_join_large_chunk(
+        output_chunk = await _broadcast_join_large_chunk(
             context,
             ir,
             ir_context,
-            ch_out,
             small_dfs,
             small_child,
             large_chunk,
             large_child,
-            msg.sequence_number,
             small_size,
             broadcast_side,
-            tracer=tracer,
+        )
+        del large_chunk
+        output_rows += output_chunk.shape[0]
+        await send_chunk(
+            context, ch_out, output_chunk, msg.sequence_number, tracer=tracer
         )
 
     if prefilter_statistics is not None:
@@ -645,7 +558,6 @@ def add_prefilter(
                 ch_domain_keys,
                 BroadcastJoinStrategy(side="right"),
                 collective_id,
-                target_partition_size=None,
                 tracer=None,
                 prefilter_statistics=prefilter_statistics,
             )
@@ -657,7 +569,6 @@ def add_prefilter(
 def make_prefilter_execution(
     context: Context,
     comm: Communicator,
-    ir: Join,
     ir_context: IRExecutionContext,
     strategy: JoinStrategy,
     ch_left: Channel[TableChunk],
@@ -698,7 +609,6 @@ def make_prefilter_execution(
                     candidate.domain.channel,
                     sample.local_sample.chunks,
                     candidate.domain.metadata,
-                    trace_ir=ir,
                 )
             )
 
@@ -903,23 +813,22 @@ async def _join_chunks(
                 *right_chunk.table_view().columns(),
             )
         )
-        with opaque_memory_usage(
-            await reserve_memory(context, size=input_bytes, net_memory_delta=0)
-        ):
-            df = await ir_context.to_thread(
-                partial(
-                    ir.do_evaluate,
-                    *ir._non_child_args,
-                    chunk_to_frame(left_chunk, left),
-                    chunk_to_frame(right_chunk, right),
-                    context=ir_context,
-                )
-            )
-            del left_chunk, right_chunk
+        df = await run_with_reservation(
+            context,
+            ir_context,
+            input_bytes,
+            evaluate_ir,
+            ir,
+            chunk_to_frame(left_chunk, left),
+            chunk_to_frame(right_chunk, right),
+            context=ir_context,
+        )
+        del left_chunk, right_chunk
 
         output_chunk = TableChunk.from_pylibcudf_table(
             df.table, df.stream, exclusive_view=True, br=context.br()
         )
+        del df
         await send_chunk(
             context,
             ch_out,
@@ -927,7 +836,6 @@ async def _join_chunks(
             left_msg.sequence_number,
             tracer=tracer,
         )
-        del df
 
     await ch_out.drain(context)
 
@@ -990,13 +898,12 @@ async def _shuffle_join(
     # Construct a shuffle-shuffle-join pipeline.
     # The shuffle operations will pass chunks through unchanged
     # if the data is already partitioned correctly.
-    ch_left_shuffle = context.create_channel()
-    ch_right_shuffle = context.create_channel()
+    ch_left_shuffle: Channel[TableChunk] = context.create_channel()
+    ch_right_shuffle: Channel[TableChunk] = context.create_channel()
     # note: this is an actor inside of an actor. How should we log that in our traces?
     async with shutdown_on_error(
         context,
         chs_aux=(ch_left_shuffle, ch_right_shuffle),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
@@ -1086,7 +993,6 @@ async def _adjust_ordered_join_side(
             ch_in,
             ChunkStore(context),
             output_metadata,
-            trace_ir=schema_ir,
         )
         return
 
@@ -1155,12 +1061,11 @@ async def _ordered_join(
         tracer.decision = _ordered_join_decision(
             left_aligned=left_aligned, right_aligned=right_aligned
         )
-    ch_left_adjusted = context.create_channel()
-    ch_right_adjusted = context.create_channel()
+    ch_left_adjusted: Channel[TableChunk] = context.create_channel()
+    ch_right_adjusted: Channel[TableChunk] = context.create_channel()
     async with shutdown_on_error(
         context,
         chs_aux=(ch_left_adjusted, ch_right_adjusted),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
@@ -1511,8 +1416,7 @@ async def collect_samples(
     comm: Communicator,
     join_state: JoinPlanningState,
     inputs: tuple[JoinInput, ...],
-    sample_chunk_count: int,
-    target_partition_size: int,
+    sample_byte_count: int,
     collective_id: int,
 ) -> None:
     """Sample inputs and attach aggregate estimates to their planning state."""
@@ -1550,8 +1454,7 @@ async def collect_samples(
             ChunkSampler(
                 context=context,
                 ch_in=input_.channel,
-                max_chunks=sample_chunk_count,
-                max_bytes=target_partition_size,
+                max_bytes=sample_byte_count,
                 ch_in_chunk_count=input_.metadata.local_count,
                 cardinality_estimator=cardinality_estimator,
                 cardinality_columns=cardinality_columns,
@@ -1609,7 +1512,6 @@ async def resolve_prefilters(
         executor.broadcast_limit,
         config.bloom_filter_max_size,
     )
-    assert executor.dynamic_planning is not None
     await collect_samples(
         context,
         comm,
@@ -1620,8 +1522,7 @@ async def resolve_prefilters(
             if isinstance(candidate.spec.domain, ExternalDomain)
             and candidate.decision is None
         ),
-        executor.dynamic_planning.sample_chunk_count,
-        executor.target_partition_size,
+        executor.dynamic_planning.sample_byte_count,
         collective_id,
     )
     choose_prefilters(
@@ -1798,14 +1699,12 @@ async def choose_strategy(
         )
         return ordered_strategy
     else:
-        assert executor.dynamic_planning is not None
         await collect_samples(
             context,
             comm,
             join_state,
             (join_state.left, join_state.right),
-            executor.dynamic_planning.sample_chunk_count,
-            executor.target_partition_size,
+            executor.dynamic_planning.sample_byte_count,
             collective_ids.size_estimate,
         )
 
@@ -1934,7 +1833,6 @@ async def join_actor(
         chs_in=(ch_left, ch_right),
         chs_out=(ch_out,),
         chs_aux=ch_prefilter_domains,
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -1983,12 +1881,11 @@ async def join_actor(
         right_sample = join_state.right.sample
         if left_sample is None or right_sample is None:
             raise ValueError("Join inputs have not been sampled")
-        ch_left_replay = context.create_channel()
-        ch_right_replay = context.create_channel()
+        ch_left_replay: Channel[TableChunk] = context.create_channel()
+        ch_right_replay: Channel[TableChunk] = context.create_channel()
         prefilter_execution = make_prefilter_execution(
             context,
             comm,
-            ir,
             ir_context,
             strategy,
             ch_left_replay,
@@ -1999,7 +1896,6 @@ async def join_actor(
         async with shutdown_on_error(
             context,
             chs_aux=(ch_left_replay, ch_right_replay, *prefilter_execution.channels),
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
@@ -2010,7 +1906,6 @@ async def join_actor(
                     ch_left,
                     left_sample.local_sample.chunks,
                     left_metadata,
-                    trace_ir=ir,
                 ),
                 replay_buffered_channel(
                     context,
@@ -2018,7 +1913,6 @@ async def join_actor(
                     ch_right,
                     right_sample.local_sample.chunks,
                     right_metadata,
-                    trace_ir=ir,
                 ),
                 *prefilter_execution.tasks,
             ]
@@ -2037,7 +1931,6 @@ async def join_actor(
                         ch_right,
                         strategy,
                         collective_ids.broadcast,
-                        executor.target_partition_size,
                         tracer=tracer,
                     )
                 )
@@ -2077,35 +1970,9 @@ async def join_actor(
             await gather_in_task_group(*actor_tasks)
 
 
-def _use_pwise_join(
-    executor: StreamingExecutor,
-    partition_info: MutableMapping[IR, PartitionInfo],
-    ir: Join,
-) -> bool:
-    """Whether to use a static-planning partition-wise join."""
-    left, right = ir.children[:2]
-    output_count = partition_info[ir].count
-    if (
-        output_count == 1
-        and isinstance(left, Repartition)
-        and isinstance(right, Repartition)
-    ):
-        # We fell back to single-partition behavior at lowering time
-        return True
-
-    if executor.name == "streaming" and executor.dynamic_planning is not None:
-        return False
-
-    left_count = partition_info[left].count
-    right_count = partition_info[right].count
-    left_partitioned = (
-        partition_info[left].partitioned_on == ir.left_on and left_count == output_count
-    )
-    right_partitioned = (
-        partition_info[right].partitioned_on == ir.right_on
-        and right_count == output_count
-    )
-    return left_partitioned and right_partitioned
+def _use_pwise_join(ir: Join) -> bool:
+    """Whether lowering explicitly requested a single-partition join."""
+    return all(isinstance(child, Repartition) for child in ir.children[:2])
 
 
 def _forward_join_partitioning(
@@ -2133,11 +2000,8 @@ def _(
 ) -> tuple[dict[IR, list[Any]], dict[IR, ChannelManager]]:
     # Join operation.
     left, right, *prefilter_domains = ir.children
-    partition_info = rec.state["partition_info"]
-    left_count = partition_info[left].count
-    right_count = partition_info[right].count
     executor = rec.state["config_options"].executor
-    pwise_join = _use_pwise_join(executor, partition_info, ir)
+    pwise_join = _use_pwise_join(ir)
 
     if pwise_join and isinstance(ir, JoinWithPrefilter):
         raise AssertionError(
@@ -2168,58 +2032,28 @@ def _(
         ]
         return actors, channels
 
-    elif (
-        executor.name == "streaming"
-        and executor.dynamic_planning is not None
-        and ir.options[0] in ("Inner", "Left", "Right", "Full", "Semi", "Anti")
-    ):
-        # Dynamic join - decide strategy at runtime
-        collective_ids = JoinCollectiveIds.from_reserved(
-            rec.state["collective_id_map"].get(ir, [])
+    # Dynamic join - decide strategy at runtime
+    collective_ids = JoinCollectiveIds.from_reserved(
+        rec.state["collective_id_map"].get(ir, [])
+    )
+    # Join uses up to 3 collective IDs. Cardinality allreduces complete
+    # before the size allgather and join collectives. Runtime prefilters
+    # reuse the collective ID of the target-side join redistribution, with
+    # their filtered output channel providing the ordering barrier.
+    actors[ir] = [
+        join_actor(
+            rec.state["context"],
+            rec.state["comm"],
+            ir,
+            ir_context,
+            channels[ir].reserve_input_slot(),
+            channels[left].reserve_output_slot(),
+            channels[right].reserve_output_slot(),
+            tuple(
+                channels[domain].reserve_output_slot() for domain in prefilter_domains
+            ),
+            executor,
+            collective_ids,
         )
-        # Join uses up to 3 collective IDs. Cardinality allreduces complete
-        # before the size allgather and join collectives. Runtime prefilters
-        # reuse the collective ID of the target-side join redistribution, with
-        # their filtered output channel providing the ordering barrier.
-        actors[ir] = [
-            join_actor(
-                rec.state["context"],
-                rec.state["comm"],
-                ir,
-                ir_context,
-                channels[ir].reserve_input_slot(),
-                channels[left].reserve_output_slot(),
-                channels[right].reserve_output_slot(),
-                tuple(
-                    channels[domain].reserve_output_slot()
-                    for domain in prefilter_domains
-                ),
-                executor,
-                collective_ids,
-            )
-        ]
-        return actors, channels
-
-    else:
-        # Broadcast join (use broadcast_join_actor)
-        broadcast_side: Literal["left", "right"]
-        if left_count >= right_count:
-            # Broadcast right, stream left
-            broadcast_side = "right"
-        else:
-            broadcast_side = "left"
-        actors[ir] = [
-            broadcast_join_actor(
-                rec.state["context"],
-                rec.state["comm"],
-                ir,
-                ir_context,
-                channels[ir].reserve_input_slot(),
-                channels[left].reserve_output_slot(),
-                channels[right].reserve_output_slot(),
-                broadcast_side=broadcast_side,
-                collective_id=rec.state["collective_id_map"][ir][0],
-                target_partition_size=executor.target_partition_size,
-            )
-        ]
-        return actors, channels
+    ]
+    return actors, channels

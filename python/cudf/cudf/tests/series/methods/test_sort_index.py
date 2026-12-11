@@ -7,11 +7,10 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.sort_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.sort_index")
 @pytest.mark.parametrize(
     "index",
     [
@@ -49,3 +48,11 @@ def test_series_sort_index(
         assert_eq(expected, gs)
     else:
         assert_eq(expected, got)
+
+
+def test_sorted_index_attrs_are_independent():
+    source = cudf.Series([1, 2])
+    source.attrs["labels"] = ["a"]
+    result = source.sort_index()
+    result.attrs["labels"].append("b")
+    assert source.attrs["labels"] == ["a"]

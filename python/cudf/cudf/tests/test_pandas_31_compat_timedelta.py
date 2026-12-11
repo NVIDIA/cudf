@@ -1,0 +1,57 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import numpy as np
+import pandas as pd
+import pytest
+
+import cudf
+from cudf.core._compat import PANDAS_GE_31
+from cudf.testing import assert_eq
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta reduction starts in pandas 3.1"
+)
+@pytest.mark.parametrize("klass", [cudf.Series, cudf.DataFrame])
+def test_timedelta_sum_overflow(klass):
+    half = np.iinfo(np.int64).max // 2
+    values = np.array([half, half, half], dtype="m8[ns]")
+    obj = klass(values)
+    with pytest.raises(pd.errors.OutOfBoundsTimedelta, match="overflow"):
+        obj.sum()
+
+
+def test_timedelta_sum_large_values_cancel():
+    maximum = np.iinfo(np.int64).max
+    values = np.array([maximum, -maximum, 1], dtype="m8[ns]")
+    assert cudf.Series(values).sum() == pd.Series(values).sum()
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="New pandas 3.1 precision behavior"
+)
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_total_seconds_scalar_precision(unit):
+    values = np.array(
+        [0, 2**53 + 1, -(2**53) - 1, np.iinfo(np.int64).min, 1, 0],
+        dtype=f"m8[{unit}]",
+    )
+    expected = pd.Series(values).iloc[1:].dt.total_seconds()
+    result = cudf.Series(values).iloc[1:].dt.total_seconds()
+    assert_eq(expected, result, check_exact=True)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_timedelta_sum_nat_boundary(unit):
+    values = np.array([2**62, 2**62], dtype=f"timedelta64[{unit}]")
+    ps, gs = pd.Series(values), cudf.Series(values)
+    if PANDAS_GE_31:
+        for series in (ps, gs):
+            with pytest.raises(
+                pd.errors.OutOfBoundsTimedelta, match="overflow"
+            ):
+                series.sum()
+    else:
+        with np.errstate(invalid="ignore"):
+            assert gs.sum() is ps.sum() is pd.NaT

@@ -9,6 +9,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -33,6 +34,7 @@ def test_arrow_expanded_string_degenerate_shapes(data, pa_type, method):
     actual = getattr(xpd.Series(data, dtype=dtype).str, method)(
         "b", expand=True
     )
+    assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)
 
 
@@ -49,4 +51,6 @@ def test_arrow_extract_mixed_groups_and_flags(pattern, flags):
     actual = xpd.Series(["A1", "b2", None, "c3"], dtype=dtype).str.extract(
         pattern, flags=flags
     )
+    if not flags:
+        assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)

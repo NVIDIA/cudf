@@ -369,11 +369,31 @@ class TemporalBaseColumn(ColumnBase, Scannable):
             and self.dtype.kind == "M"
             and self.time_unit == "ns"
             and isinstance(replacement, type(self))
-            and replacement.time_unit != "ns"
+            and (
+                replacement.time_unit != "ns"
+                or (
+                    isinstance(to_replace, type(self))
+                    and to_replace.time_unit != "ns"
+                )
+            )
         ):
             # Only matched replacements need to fit the existing resolution.
             # Cast before viewing timestamps as integers so coarse values
             # cannot silently become unrelated nanosecond timestamps.
+            if (
+                isinstance(to_replace, type(self))
+                and to_replace.time_unit != "ns"
+            ):
+                scale = unit_to_nanoseconds_conversion[to_replace.time_unit]
+                max_tick = np.iinfo(np.int64).max // scale
+                ticks = to_replace.astype(self._UNDERLYING_DTYPE)
+                representable = (
+                    (ticks >= -max_tick) & (ticks <= max_tick)
+                ).fillna(True)
+                to_replace = to_replace.apply_retention_mask(
+                    representable
+                ).astype(self.dtype)
+                replacement = replacement.apply_retention_mask(representable)
             matches = to_replace.isin(self)
             to_replace = to_replace.apply_retention_mask(matches)
             replacement = replacement.apply_retention_mask(matches)

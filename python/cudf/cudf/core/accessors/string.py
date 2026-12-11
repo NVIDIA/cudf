@@ -5,10 +5,14 @@ from __future__ import annotations
 
 import re
 import warnings
+from functools import cache
 from typing import TYPE_CHECKING, Literal, cast, overload
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
+import pyarrow.compute as pc
+from packaging.version import Version
 
 import pylibcudf as plc
 
@@ -24,16 +28,20 @@ from cudf.core.accessors.base_accessor import BaseAccessor
 from cudf.core.accessors.lists import ListMethods
 from cudf.core.column.column import ColumnBase, as_column, column_empty
 from cudf.core.dtypes import ListDtype
+from cudf.errors import MixedTypeError
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     can_convert_to_column,
 )
+
+_ARROW_HAS_UNICODE_DIGIT = Version(pa.__version__) >= Version("21")
 
 if TYPE_CHECKING:
     from collections.abc import Callable, Sequence
 
     from cudf._typing import ColumnLike, NoDefault
     from cudf.core.column.string import StringColumn
+    from cudf.core.dataframe import DataFrame
     from cudf.core.index import Index
     from cudf.core.series import Series
 
@@ -70,6 +78,30 @@ def _massage_string_arg(
         expected = ", ".join(allowed_types[:-1]) + ", or " + allowed_types[-1]
 
     raise ValueError(f"Expected {expected} for {name} but got {type(value)}")
+
+
+@cache
+def _arrow_digit_pattern() -> str:
+    # Use the installed Arrow table so its Unicode version controls semantics.
+    # The regex includes ASCII digits directly, and UTF-16 surrogates
+    # cannot be encoded as UTF-8.
+    codepoints = np.r_[0x80:0xD800, 0xE000:0x110000]
+    digits = codepoints[
+        pc.utf8_is_digit(
+            pa.array([chr(point) for point in codepoints])
+        ).to_numpy(zero_copy_only=False)
+    ]
+    ranges = np.split(digits, np.flatnonzero(np.diff(digits) != 1) + 1)
+    return (
+        r"\A[0-9"
+        + "".join(
+            chr(group[0])
+            if len(group) == 1
+            else f"{chr(group[0])}-{chr(group[-1])}"
+            for group in ranges
+        )
+        + r"]+\Z"
+    )
 
 
 class StringMethods(BaseAccessor):
@@ -121,13 +153,74 @@ class StringMethods(BaseAccessor):
             )
         super().__init__(parent=parent)
 
-    def _return_predicate_result(self, column: ColumnBase) -> Series | Index:
+    def _return_boolean(self, new_col: ColumnBase) -> Series | Index:
         if (
             isinstance(self._column.dtype, pd.StringDtype)
             and self._column.dtype.na_value is pd.NA
         ):
-            column = column.astype(pd.BooleanDtype())
-        return self._return_or_inplace(column)
+            # String predicates use nullable booleans regardless of storage.
+            new_col = new_col.astype(pd.BooleanDtype())
+        return self._return_or_inplace(new_col)
+
+    def _return_integer(self, new_col: ColumnBase) -> Series | Index:
+        if isinstance(self._column.dtype, pd.StringDtype):
+            if self._column.dtype.na_value is pd.NA:
+                # Nullable string methods return nullable 64-bit integers.
+                new_col = new_col.astype(pd.Int64Dtype())
+            else:
+                # NaN string methods use floats when missing values occur.
+                new_col = new_col.astype(
+                    np.dtype("float64" if new_col.has_nulls() else "int64")
+                )
+        elif (
+            not len(new_col)
+            and self._column.dtype == np.dtype("object")
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            new_col = new_col.astype(np.dtype("int64"))
+        return self._return_or_inplace(new_col)
+
+    def _uses_pandas_arrow_strings(self) -> bool:
+        dtype = self._column.dtype
+        return (
+            isinstance(dtype, pd.StringDtype)
+            and dtype.storage == "pyarrow"
+            and cudf.get_option("mode.pandas_compatible")
+        )
+
+    def _check_pandas_end_anchor(self, pat: str) -> None:
+        if (
+            "$" in pat
+            and self._uses_pandas_arrow_strings()
+            and any(
+                match[1]
+                for match in re.finditer(
+                    r"\\.|\[\^?\]?(?:\\.|[^\\\]])*\]|(\$)", pat
+                )
+            )
+        ):
+            raise NotImplementedError(
+                "cuDF cannot match pandas regex end-anchor semantics for "
+                "Arrow strings in mode.pandas_compatible"
+            )
+
+    def _check_pandas_list_result(self) -> None:
+        dtype = self._column.dtype
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(dtype, pd.StringDtype)
+            and (
+                not len(self._column)
+                or self._column.has_nulls()
+                or (dtype.storage == "pyarrow" and dtype.na_value is pd.NA)
+            )
+        ):
+            # Preserve object dtype and missing-value sentinels that native
+            # conversion cannot represent for these list results.
+            raise MixedTypeError(
+                "cuDF cannot preserve pandas object-list results for this "
+                "string column in mode.pandas_compatible"
+            )
 
     def htoi(self) -> Series | Index:
         """
@@ -195,22 +288,21 @@ class StringMethods(BaseAccessor):
 
         Returns
         -------
-        Series or Index of int
-            A Series or Index of integer values
-            indicating the length of each element in the Series or Index.
+        Series or Index
+            Number of characters in each string.
 
         Examples
         --------
         >>> import cudf
         >>> s = cudf.Series(["dog", "", "\n", None])
         >>> s.str.len()
-        0       3
-        1       0
-        2       1
-        3    <NA>
-        dtype: int32
+        0    3.0
+        1    0.0
+        2    1.0
+        3    NaN
+        dtype: float64
         """
-        return self._return_or_inplace(self._column.count_characters())
+        return self._return_integer(self._column.count_characters())
 
     def byte_count(self) -> Series | Index:
         """
@@ -593,7 +685,7 @@ class StringMethods(BaseAccessor):
 
     def extract(
         self, pat: str, flags: int = 0, expand: bool = True
-    ) -> Series | Index | cudf.DataFrame:
+    ) -> DataFrame | Series | Index:
         r"""
         Extract capture groups in the regex `pat` as columns in a DataFrame.
 
@@ -661,6 +753,7 @@ class StringMethods(BaseAccessor):
 
         if (
             PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
             and isinstance(self._column.dtype, pd.ArrowDtype)
             and flags & re.IGNORECASE
         ):
@@ -668,50 +761,84 @@ class StringMethods(BaseAccessor):
                 "Case-insensitive Arrow string extraction is not supported"
             )
         compiled = re.compile(pat)
+        if compiled.groups == 0:
+            raise ValueError("pattern contains no capture groups")
         if (
-            not expand
-            and isinstance(self._parent, cudf.Index)
+            isinstance(self._parent, cudf.Index)
+            and not expand
             and compiled.groups > 1
         ):
             raise ValueError("only one regex group is supported with Index")
         group_names = {
-            group_number - 1: name
-            for name, group_number in compiled.groupindex.items()
+            position - 1: name
+            for name, position in compiled.groupindex.items()
         }
-        if len(group_names) > 0:
-            pat = re.sub(r"\(\?P<([A-Za-z_][A-Za-z0-9_]*)>", "(", pat)
+        if group_names:
+            pat = self._remove_named_capture_groups(pat)
         data = self._column.extract(pat, flags)
-        result_name = None
-        if len(data) == 1 and expand is False:
-            _, data = data.popitem()  # type: ignore[assignment]
-            if len(group_names) > 0:
-                result_name = group_names.get(0)
-        elif expand is False and len(data) > 1:
-            expand = True
-        if group_names and isinstance(data, dict):
-            named_data: dict[int | str, StringColumn] = {
-                group_names.get(key, key): value for key, value in data.items()
-            }
-            data = named_data  # type: ignore[assignment]
-        if expand and isinstance(self._parent, cudf.Index):
-            result = cudf.DataFrame._from_data(data)
-            if not group_names:
-                result._data.rangeindex = True
-            return result
-        return self._return_or_inplace(
-            data, expand=expand, replace_name=result_name
-        )
+        if (
+            self._column.dtype == np.dtype("object")
+            and cudf.get_option("mode.pandas_compatible")
+            and any(column.has_nulls() for column in data.values())
+        ):
+            # Object output can distinguish missing input from an unmatched group.
+            raise MixedTypeError(
+                "cuDF cannot distinguish missing inputs from unmatched groups "
+                "in object string extraction in mode.pandas_compatible"
+            )
+        if len(data) == 1 and not expand:
+            return self._return_or_inplace(
+                data[0], replace_name=group_names.get(0)
+            )
+        named_data = {
+            group_names.get(position, position): column
+            for position, column in data.items()
+        }
+        if isinstance(self._parent, cudf.Index):
+            return cudf.DataFrame(named_data)
+        return self._return_or_inplace(named_data, expand=True)
 
     def _remove_named_capture_groups(self, pat: str) -> str:
         r"""
-        Removes any named capture groups from the given regex pattern.
-        Named capture groups are expected in the format "(?P<name>)" only.
-        These are unnecessary (and unexpected) by the pylibcudf for non-extract regex calls.
+        Remove named capture declarations while preserving regex literals.
+
+        libcudf expects unnamed groups and does not support named backreferences.
         """
-        to_remove = "|".join(re.compile(pat).groupindex.keys())
-        if to_remove:
-            pat = re.sub(rf"\(\?P<(?:{to_remove})>", "(", pat)
-        return pat
+        if not re.compile(pat).groupindex:
+            return pat
+
+        result = []
+        class_start = -1
+        position = 0
+        while position < len(pat):
+            char = pat[position]
+            if char == "\\":
+                result.append(pat[position : position + 2])
+                position += 2
+                continue
+            if class_start >= 0:
+                result.append(char)
+                # A closing bracket is literal first in a class, after an
+                # optional negation marker.
+                if char == "]" and position > class_start:
+                    class_start = -1
+            elif char == "[":
+                result.append(char)
+                class_start = (
+                    position + 1 + (pat[position + 1 : position + 2] == "^")
+                )
+            elif pat.startswith("(?P=", position):
+                raise NotImplementedError(
+                    "Named backreferences are not supported"
+                )
+            elif pat.startswith("(?P<", position):
+                result.append("(")
+                position = pat.index(">", position + 4) + 1
+                continue
+            else:
+                result.append(char)
+            position += 1
+        return "".join(result)
 
     def contains(
         self,
@@ -861,6 +988,16 @@ class StringMethods(BaseAccessor):
             )
 
         if (
+            na is pd.NA
+            and self._column.dtype == np.dtype("object")
+            and self._column.has_nulls()
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            raise MixedTypeError(
+                "cuDF cannot preserve explicit pd.NA in object string predicate "
+                "results in mode.pandas_compatible"
+            )
+        if (
             regex
             and isinstance(pat, str)
             and re.search(r"(?<!\\)(?:\\\\)*\\[uUN]", pat)
@@ -873,6 +1010,7 @@ class StringMethods(BaseAccessor):
 
         if is_scalar(pat):
             if regex:
+                self._check_pandas_end_anchor(cast("str", pat))
                 pat = self._remove_named_capture_groups(pat)  # type: ignore[arg-type]
                 result_col = self._column.contains_re(pat, flags)
             else:
@@ -893,14 +1031,14 @@ class StringMethods(BaseAccessor):
                 input_column = self._column
             result_col = input_column.str_contains(col_pat)  # type: ignore[arg-type]
         if (
-            na is no_default
-            and self._column._PANDAS_NA_VALUE in {np.nan, None}
+            (na is no_default or pd.isna(na))
+            and self._column._PANDAS_NA_VALUE is np.nan
             and self._column.has_nulls()
         ):
             result_col = result_col.fillna(False)
-        if na is not no_default:
+        elif na is not no_default:
             result_col = result_col.fillna(na)
-        return self._return_predicate_result(result_col)
+        return self._return_boolean(result_col)
 
     def like(self, pat: str, esc: str | None = None) -> Series | Index:
         """
@@ -1121,8 +1259,21 @@ class StringMethods(BaseAccessor):
         if not isinstance(repl, str):
             raise TypeError(f"repl must be a str, not {type(repl).__name__}.")
 
-        # Pandas forces non-regex replace when pat is a single-character
-        if regex is True and len(pat) > 0:
+        # An empty pattern is the same as a regex or a literal and the
+        # literal replace does not support an empty target
+        if regex is True or pat == "":
+            # pandas replaces every empty match for n=0 with regex=True
+            if regex is True and pat == "" and n == 0:
+                n = -1
+            if regex is True:
+                self._check_pandas_end_anchor(cast("str", pat))
+                if cudf.get_option("mode.pandas_compatible") and re.search(
+                    r"\\[0-9]", repl
+                ):
+                    raise NotImplementedError(
+                        "cuDF cannot match pandas regex replacement backreference "
+                        "semantics in mode.pandas_compatible"
+                    )
             result = self._column.replace_re(
                 pat,  # type: ignore[arg-type]
                 repl,
@@ -1495,7 +1646,7 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.DECIMAL
             )
@@ -1570,7 +1721,7 @@ class StringMethods(BaseAccessor):
         2    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.ALPHANUM
             )
@@ -1632,7 +1783,7 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.ALPHA
             )
@@ -1700,7 +1851,15 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        if (
+            _ARROW_HAS_UNICODE_DIGIT
+            and self._uses_pandas_arrow_strings()
+            and self._column.contains_re(r"[^\x00-\x7f]", 0).any()
+        ):
+            return self._return_boolean(
+                self._column.contains_re(_arrow_digit_pattern(), 0)
+            )
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.DIGIT
             )
@@ -1774,7 +1933,7 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.NUMERIC
             )
@@ -1837,7 +1996,7 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.UPPER,
                 plc.strings.char_types.StringCharacterTypes.CASE_TYPES,
@@ -1901,7 +2060,7 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.LOWER,
                 plc.strings.char_types.StringCharacterTypes.CASE_TYPES,
@@ -2170,7 +2329,7 @@ class StringMethods(BaseAccessor):
         3    False
         dtype: bool
         """
-        return self._return_or_inplace(self._column.is_title())
+        return self._return_boolean(self._column.is_title())
 
     def filter_alphanum(
         self, repl: str | None = None, keep: bool = True
@@ -2354,9 +2513,10 @@ class StringMethods(BaseAccessor):
         """
         if start is None:
             start = 0
-
-        if stop is None:
-            stop = -1
+        elif isinstance(start, np.integer):
+            start = int(start)
+        if isinstance(stop, np.integer):
+            stop = int(stop)
 
         if repl is None:
             repl = ""
@@ -2369,8 +2529,25 @@ class StringMethods(BaseAccessor):
             raise TypeError(
                 f"repl should be a string, but got {type(repl).__name__}"
             ) from err
+        if start < 0 or (stop is not None and stop < start):
+            # Python normalizes negative bounds against each string's length.
+            # An empty slice inserts at start, even when stop precedes it.
+            prefix = self._column.slice_strings(0, start, None)
+            suffix = self._column.slice_strings(start, None, None)
+            if stop is not None:
+                removed = self._column.slice_strings(start, stop, None)
+                suffix = self._column.slice_strings(
+                    stop, None, None
+                ).copy_if_else(suffix, removed.count_characters() > 0)
+            else:
+                suffix = self._column.slice_strings(0, 0, None)
+            return self._return_or_inplace(
+                prefix.concatenate([suffix], repl, None)
+            )
         return self._return_or_inplace(
-            self._column.replace_slice(start, stop, plc_repl)
+            self._column.replace_slice(
+                start, -1 if stop is None else stop, plc_repl
+            )
         )
 
     def insert(
@@ -2418,6 +2595,9 @@ class StringMethods(BaseAccessor):
         1    0123456789_
         dtype: str
         """
+        if start is not None and start < 0:
+            # Negative insertion positions append to the string.
+            start = np.iinfo(np.int32).max
         return self.slice_replace(start, start, repl)
 
     def get(self, i: int = 0) -> Series | Index:
@@ -2462,7 +2642,17 @@ class StringMethods(BaseAccessor):
         dtype: str
         """
         if isinstance(self._column.dtype, ListDtype):
-            return ListMethods(self._parent).get(i)
+            result = ListMethods(self._parent).get(i)
+            if cudf.get_option("mode.pandas_compatible") and isinstance(
+                self._column.dtype.leaf_type, pd.StringDtype
+            ):
+                if result._column.has_nulls():
+                    raise MixedTypeError(
+                        "cuDF cannot preserve mixed string and NaN results from "
+                        "list indexing in mode.pandas_compatible"
+                    )
+                return result.astype(object)
+            return result
         str_lens = self.len()
         if i < 0:
             next_index = i - 1
@@ -2689,6 +2879,15 @@ class StringMethods(BaseAccessor):
         result_table: StringColumn | dict[int, StringColumn]
         if expand:
             if (
+                isinstance(self._parent, cudf.Index)
+                and not len(self._column)
+                and cudf.get_option("mode.pandas_compatible")
+            ):
+                raise TypeError(
+                    "cuDF cannot match pandas empty Index split results "
+                    "with expand=True in mode.pandas_compatible"
+                )
+            elif (
                 PANDAS_GE_31
                 and isinstance(self._column.dtype, pd.ArrowDtype)
                 and isinstance(self._parent, cudf.Series)
@@ -2712,6 +2911,7 @@ class StringMethods(BaseAccessor):
                 else:
                     result_table = data
         else:
+            self._check_pandas_list_result()
             if regex is True:
                 result_table = self._column.split_record_re(pat, n)
             else:
@@ -2868,6 +3068,7 @@ class StringMethods(BaseAccessor):
 
         if pat is None:
             pat = ""
+            regex = False
 
         if regex and isinstance(pat, re.Pattern):
             pat = pat.pattern
@@ -2898,6 +3099,7 @@ class StringMethods(BaseAccessor):
                 else:
                     result_table = data
         else:
+            self._check_pandas_list_result()
             if regex is True:
                 result_table = self._column.rsplit_record_re(pat, n)
             else:
@@ -2908,6 +3110,16 @@ class StringMethods(BaseAccessor):
                     n,
                 )
 
+        if (
+            expand
+            and len(result_table) == 1
+            and isinstance(self._parent, cudf.Index)
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            raise NotImplementedError(
+                "cuDF cannot match pandas single-level Index.str.rsplit "
+                "results with expand=True in mode.pandas_compatible"
+            )
         return self._return_or_inplace(result_table, expand=expand)
 
     def split_part(
@@ -3693,14 +3905,14 @@ class StringMethods(BaseAccessor):
         >>> import cudf
         >>> s = cudf.Series(['A', 'B', 'Aaba', 'Baca', None, 'CABA', 'cat'])
         >>> s.str.count('a')
-        0       0
-        1       0
-        2       2
-        3       2
-        4    <NA>
-        5       0
-        6       1
-        dtype: int32
+        0    0.0
+        1    0.0
+        2    2.0
+        3    2.0
+        4    NaN
+        5    0.0
+        6    1.0
+        dtype: float64
 
         Escape ``'$'`` to find the literal dollar sign.
 
@@ -3712,13 +3924,13 @@ class StringMethods(BaseAccessor):
         3    2
         4    2
         5    0
-        dtype: int32
+        dtype: int64
 
         This is also available on Index.
 
         >>> index = cudf.Index(['A', 'A', 'Aaba', 'cat'])
         >>> index.str.count('a')
-        Index([0, 0, 2, 1], dtype='int32')
+        Index([0, 0, 2, 1], dtype='int64')
 
         .. pandas-compat::
             :meth:`pandas.Series.str.count`
@@ -3736,8 +3948,16 @@ class StringMethods(BaseAccessor):
             raise NotImplementedError(
                 "unsupported value for `flags` parameter"
             )
+        self._check_pandas_end_anchor(pat)
         pat = self._remove_named_capture_groups(pat)
-        return self._return_or_inplace(self._column.count_re(pat, flags))
+        result: ColumnBase = self._column.count_re(pat, flags)
+        if self._column.dtype == np.dtype("object") and cudf.get_option(
+            "mode.pandas_compatible"
+        ):
+            result = result.astype(
+                np.dtype("float64" if result.has_nulls() else "int64")
+            )
+        return self._return_integer(result)
 
     def _findall(
         self,
@@ -3824,6 +4044,7 @@ class StringMethods(BaseAccessor):
             The `flags` parameter currently only supports re.DOTALL,
             re.MULTILINE and re.IGNORECASE.
         """
+        self._check_pandas_list_result()
         return self._findall(plc.strings.findall.findall, pat, flags)
 
     def find_re(self, pat: str, flags: int = 0) -> Series | Index:
@@ -4010,7 +4231,7 @@ class StringMethods(BaseAccessor):
         2    False
         dtype: bool
         """
-        return self._return_or_inplace(
+        return self._return_boolean(
             self._column.all_characters_of_type(
                 plc.strings.char_types.StringCharacterTypes.SPACE
             )
@@ -4021,9 +4242,7 @@ class StringMethods(BaseAccessor):
         method: Callable[[plc.Column, plc.Column | plc.Scalar], plc.Column],
         pat: str | tuple[str, ...],
     ) -> Series | Index:
-        return self._return_or_inplace(
-            self._column.starts_ends_with(method, pat)
-        )
+        return self._return_boolean(self._column.starts_ends_with(method, pat))
 
     def endswith(self, pat: str | tuple[str, ...]) -> Series | Index:
         """
@@ -4202,9 +4421,17 @@ class StringMethods(BaseAccessor):
         if end is None:
             end = -1
 
-        return self._return_or_inplace(
-            self._column.find(method, sub, start, end)
-        )
+        new_col: ColumnBase = self._column.find(method, sub, start, end)
+        if (
+            not PANDAS_GE_31
+            and isinstance(self._column.dtype, pd.ArrowDtype)
+            and new_col.is_all_null
+        ):
+            # Pandas infers Arrow's null dtype when no positions are present.
+            new_col = column_empty(
+                len(new_col), dtype=pd.ArrowDtype(pa.null())
+            )
+        return self._return_integer(new_col)
 
     def find(
         self, sub: str, start: int = 0, end: int | None = None
@@ -4358,12 +4585,7 @@ class StringMethods(BaseAccessor):
         if (result == -1).any():
             raise ValueError("substring not found")
         else:
-            return (
-                result
-                if PANDAS_GE_31
-                and isinstance(self._column.dtype, pd.ArrowDtype)
-                else result.astype(np.dtype(np.int64))
-            )
+            return result
 
     def rindex(
         self, sub: str, start: int = 0, end: int | None = None
@@ -4423,12 +4645,7 @@ class StringMethods(BaseAccessor):
         if (result == -1).any():
             raise ValueError("substring not found")
         else:
-            return (
-                result
-                if PANDAS_GE_31
-                and isinstance(self._column.dtype, pd.ArrowDtype)
-                else result.astype(np.dtype(np.int64))
-            )
+            return result
 
     def match(
         self,
@@ -4509,13 +4726,24 @@ class StringMethods(BaseAccessor):
             raise NotImplementedError(
                 "unsupported value for `flags` parameter"
             )
+        self._check_pandas_end_anchor(pat)
+        if (
+            na is no_default
+            and self._column.dtype == np.dtype("object")
+            and self._column.has_nulls()
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            raise MixedTypeError(
+                "cuDF cannot preserve mixed boolean and missing values in "
+                "object string match results in mode.pandas_compatible"
+            )
         pat = self._remove_named_capture_groups(pat)
         result = self._column.matches_re(pat, flags)
         if na is not no_default:
             result = result.fillna(na)
         elif self._column._PANDAS_NA_VALUE in {np.nan, None}:
             result = result.fillna(False)
-        return self._return_predicate_result(result)
+        return self._return_boolean(result)
 
     def url_decode(self) -> Series | Index:
         """

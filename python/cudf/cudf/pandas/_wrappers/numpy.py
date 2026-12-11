@@ -132,7 +132,6 @@ def ndarray__array_ufunc__(self, ufunc, method, *inputs, **kwargs):
                 return NotImplemented
     result, _ = _fast_slow_function_call(
         getattr(ufunc, method),
-        None,
         *inputs,
         **kwargs,
     )
@@ -238,6 +237,12 @@ def _ndarray_fsproxy_fast_to_slow(self):
     return self._fsproxy_wrapped
 
 
+def _ndarray_as_gpu_object(self):
+    # An explicit GPU conversion may copy a read-only host array. Keep the
+    # proxy backed by its original array so its write protection survives.
+    return cupy.asarray(self._fsproxy_wrapped)
+
+
 def _ndarray_slow_to_fast(array):
     # CuPy cannot preserve NumPy's write protection. Keep read-only arrays on
     # the CPU so a transfer cannot turn an immutable Index view writable.
@@ -256,6 +261,7 @@ ndarray = make_final_proxy_type(
     slow_to_fast=_ndarray_slow_to_fast,
     bases=(ProxyNDarrayBase,),
     additional_attributes={
+        "as_gpu_object": _ndarray_as_gpu_object,
         "__array__": array_method,
         "__array_function__": ndarray__array_function__,
         # Note: __arrow_array__ is intentionally NOT defined here. The proxy

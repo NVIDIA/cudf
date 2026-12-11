@@ -77,3 +77,10 @@ def test_finite_decimal_objects_keep_gpu_storage():
     actual = xpd.Series(values)
     assert isinstance(actual._fsproxy_wrapped, cudf.Series)
     assert_eq(actual._fsproxy_slow, pd.Series(values))
+
+
+def test_nonfinite_decimal_explicit_float():
+    values = [Decimal("1.25"), Decimal("NaN")]
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.Series(values, dtype="float64")
+    assert_eq(pd.Series(values, dtype="float64"), actual)

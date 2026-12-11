@@ -1,0 +1,78 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import warnings
+
+import pandas as xpd
+import pytest
+
+from cudf.core._compat import PANDAS_GE_31
+from cudf.pandas import LOADED
+from cudf.testing import assert_eq
+
+if not LOADED:
+    raise ImportError("These tests must be run with cudf.pandas loaded")
+
+pd = xpd._fsproxy_slow
+
+
+@pytest.mark.parametrize(
+    "tuple_column",
+    [
+        False,
+        pytest.param(
+            True,
+            marks=pytest.mark.skipif(
+                not PANDAS_GE_31,
+                reason="pandas 3.1 Resampler tuple validation",
+            ),
+        ),
+    ],
+)
+def test_resampler_tuple_warning(tuple_column):
+    recorded = []
+    results = []
+    for module in (pd, xpd):
+        data = (
+            {("a", "b"): [1, 2]}
+            if tuple_column
+            else {"a": [1, 2], "b": [3, 4]}
+        )
+        source = module.DataFrame(
+            data, index=module.date_range("2020-01-01", periods=2)
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            try:
+                result = source.resample("2D")[("a", "b")].sum()
+            except TypeError as error:
+                result = (type(error), str(error))
+        results.append(result)
+        recorded.append([(type(w.message), str(w.message)) for w in caught])
+    assert recorded[0] == recorded[1]
+    if tuple_column:
+        assert results[0] == results[1]
+    else:
+        assert_eq(results[0], results[1]._fsproxy_slow)
+
+
+def test_groupby_duplicate_level_name_warning(monkeypatch):
+    if PANDAS_GE_31:
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    recorded = []
+    results = []
+    for module in (pd, xpd):
+        index = module.MultiIndex.from_tuples(
+            [(1, 10), (1, 20), (2, 30)], names=[1, 0]
+        )
+        index.names = ["f", "f"]
+        source = module.DataFrame(
+            {"a": [1, 1, 2], "b": [3, 4, 5]}, index=index
+        )
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter("always")
+            result = source.groupby("f").sum()
+        results.append(result)
+        recorded.append([(type(w.message), str(w.message)) for w in caught])
+    assert recorded[0] == recorded[1]
+    assert_eq(results[0], results[1]._fsproxy_slow)

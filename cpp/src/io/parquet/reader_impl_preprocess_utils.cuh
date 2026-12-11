@@ -17,6 +17,7 @@
 #include <cstddef>
 #include <future>
 #include <span>
+#include <utility>
 #include <vector>
 
 namespace cudf::io::parquet::detail {
@@ -51,7 +52,6 @@ void generate_depth_remappings(
  * @brief Reads compressed page data to device memory.
  *
  * @param sources Dataset sources
- * @param page_data Buffers to hold compressed page data for each chunk
  * @param chunks List of column chunk descriptors
  * @param begin_chunk Index of first column chunk to read
  * @param end_chunk Index after the last column chunk to read
@@ -60,18 +60,17 @@ void generate_depth_remappings(
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned device buffers
  *
- * @return A future object for reading synchronization
+ * @return The buffers that own the compressed page data and a future for read completion
  */
-[[nodiscard]] std::future<void> read_column_chunks_async(
-  std::vector<std::unique_ptr<datasource>> const& sources,
-  cudf::host_span<rmm::device_buffer> page_data,
-  cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
-  size_t begin_chunk,
-  size_t end_chunk,
-  std::vector<size_t> const& column_chunk_offsets,
-  std::vector<size_type> const& chunk_source_map,
-  cuda::stream_ref stream,
-  cudf::memory_resources mr);
+[[nodiscard]] std::pair<std::vector<cuda::device_buffer<uint8_t>>, std::future<void>>
+read_column_chunks_async(std::vector<std::unique_ptr<datasource>> const& sources,
+                         cudf::detail::hostdevice_vector<ColumnChunkDesc>& chunks,
+                         size_t begin_chunk,
+                         size_t end_chunk,
+                         std::vector<size_t> const& column_chunk_offsets,
+                         std::vector<size_type> const& chunk_source_map,
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr);
 
 /**
  * @brief Count the total number of pages using page index information.
@@ -100,10 +99,12 @@ std::string encoding_to_string(Encoding encoding);
  *
  * @param pages List of page information
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used to allocate temporary device memory
  * @returns Human readable string with unsupported encodings
  */
 [[nodiscard]] std::string list_unsupported_encodings(device_span<PageInfo const> pages,
-                                                     cuda::stream_ref stream);
+                                                     cuda::stream_ref stream,
+                                                     cudf::memory_resources mr);
 
 /**
  * @brief Count and decode the page headers of a given pass using the offset index
@@ -146,15 +147,15 @@ void decode_sparse_page_headers(pass_intermediate_data& pass,
                                 cudf::memory_resources mr);
 
 /**
- * @brief Check if the column chunk has a string (byte array or FLBA) type
+ * @brief Check if the column chunk needs a string dictionary index: any byte array (including
+ * decimals, which are variable width) or a non-decimal FLBA
  */
-__device__ constexpr inline bool is_string_chunk(ColumnChunkDesc const& chunk)
+__device__ constexpr inline bool needs_str_dict_index(ColumnChunkDesc const& chunk)
 {
   auto const is_decimal =
     chunk.logical_type.has_value() and chunk.logical_type->type == LogicalType::DECIMAL;
-  auto const is_binary =
-    chunk.physical_type == Type::BYTE_ARRAY or chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY;
-  return is_binary and not is_decimal;
+  return chunk.physical_type == Type::BYTE_ARRAY or
+         (chunk.physical_type == Type::FIXED_LEN_BYTE_ARRAY and not is_decimal);
 }
 
 /**
@@ -168,7 +169,7 @@ struct set_str_dict_index_count {
   {
     auto const& chunk = chunks[page.chunk_idx];
     if ((page.flags & PAGEINFO_FLAGS_DICTIONARY) != 0 and chunk.num_dict_pages > 0 and
-        is_string_chunk(chunk)) {
+        needs_str_dict_index(chunk)) {
       // there is only ever one dictionary page per chunk, so this is safe to do in parallel.
       str_dict_index_count[page.chunk_idx] = page.num_input_values;
     }
@@ -191,7 +192,7 @@ struct set_str_dict_index_ptr {
     if (sparse_page_io and (chunk.dict_page == nullptr or chunk.dict_page->page_data == nullptr)) {
       return;
     }
-    if (chunk.num_dict_pages > 0 and is_string_chunk(chunk)) {
+    if (chunk.num_dict_pages > 0 and needs_str_dict_index(chunk)) {
       chunk.str_dict_index = base + str_dict_index_offsets[i];
     }
   }

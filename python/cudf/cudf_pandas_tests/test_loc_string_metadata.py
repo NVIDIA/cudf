@@ -1,0 +1,58 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+
+import numpy as np
+import pandas as xpd
+import pyarrow as pa
+import pytest
+
+from cudf.core._compat import PANDAS_GE_31
+from cudf.pandas import LOADED
+from cudf.testing import assert_eq
+
+if not LOADED:
+    raise ImportError("These tests must be run with cudf.pandas loaded")
+
+pd = xpd._fsproxy_slow
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 retains EA metadata on expansion"
+)
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        pd.StringDtype(storage="python"),
+        pd.StringDtype(storage="python", na_value=np.nan),
+        pd.ArrowDtype(pa.string()),
+    ],
+)
+def test_loc_expansion_retains_string_metadata(dtype, monkeypatch):
+    expected = pd.Series(["a", "b", "c"], dtype=dtype)
+    actual = xpd.Series(["a", "b", "c"], dtype=dtype)
+    expected.loc[3] = "d"
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[3] = "d"
+    assert_eq(expected, actual._fsproxy_slow)
+    expected_frame = pd.DataFrame({"a": expected.iloc[:3]})
+    actual_frame = xpd.DataFrame({"a": xpd.Series(expected.iloc[:3])})
+    expected_frame.loc[3] = ["d"]
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual_frame.loc[3] = ["d"]
+    assert_eq(expected_frame, actual_frame._fsproxy_slow)
+
+
+def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
+    actual = xpd.DataFrame({"a": [1], "b": ["one"]})
+    expected = pd.DataFrame({"a": [1], "b": ["one"]})
+    expected.loc[1] = [2, "two"]
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[1] = [2, "two"]
+    assert_eq(expected, actual._fsproxy_slow)
+    with pytest.raises(ValueError, match="mismatched columns"):
+        actual.loc[2] = [3]
+    assert_eq(expected, actual._fsproxy_slow)

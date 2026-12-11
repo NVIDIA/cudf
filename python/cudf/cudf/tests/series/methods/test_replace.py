@@ -558,3 +558,16 @@ def test_series_replace_bool_with_na(na):
     expected = cudf.Series([None, True], dtype=bool)
     assert_eq(result, expected)
     assert_eq(gsr.replace(False, na), expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 timestamp resolution")
+def test_replace_mixed_timestamp_resolutions():
+    source = np.array([1, 1000, 1001], dtype="datetime64[ns]")
+    keys = np.array(
+        ["1970-01-01T00:00:00.000001", "2500-01-01"], dtype="datetime64[us]"
+    )
+    values = np.array(
+        ["1970-01-01T00:00:00.000002", "2500-01-02"], dtype="datetime64[us]"
+    )
+    result = cudf.Series(source).replace(list(keys), list(values))
+    assert result.astype("int64").to_arrow().to_pylist() == [1, 2000, 1001]

@@ -20,21 +20,21 @@ RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
 source rapids-prompt-local-repo-config
 LIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")
 PYLIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python pylibcudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
-CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
+CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
 
 # generate constraints (possibly pinning to oldest support versions of dependencies)
 rapids-generate-pip-constraints test_python_cudf_pandas ./constraints.txt
 
 # notes:
 #
-#   * echo to expand wildcard before adding `[test,cudf-pandas-tests]` requires for the installer
+#   * echo to expand wildcard before adding `[cudf-pandas-tests]` requires for the installer
 #   * need to provide --constraint="${PIP_CONSTRAINT}" because that environment variable is
 #     ignored if any other --constraint are passed via the CLI
 #
 rapids-uv-pip install \
     --constraint ./constraints.txt \
     --constraint "${PIP_CONSTRAINT}" \
-    "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test,cudf-pandas-tests]" \
+    "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[cudf-pandas-tests]" \
     "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
     "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)"
 
@@ -83,18 +83,12 @@ python -m pytest -p cudf.pandas \
 
 read -r -a versions <<< "$(python ci/utils/get_matrix_values.py dependencies.yaml test_cudf_pandas_compat pandas_compat_version)"
 
+# Select each pandas line independently of the main environment.
+pandas_compat_constraints_txt="pandas-compat-constraints.txt"
+sed '/^pandas[<>=!~]/d' ./constraints.txt > "${pandas_compat_constraints_txt}"
+
 for version in "${versions[@]}"; do
     rapids-logger "Testing cudf.pandas compatibility with pandas ${version}"
-
-    # Select pandas independently of the main environment. Pandas 3.1 also
-    # raises its optional numba-engine minimum above the oldest-deps pin.
-    pandas_compat_constraints_txt="pandas-compat-${version}-constraints.txt"
-    if [[ "${version}" == "3.1" ]]; then
-        sed -e '/^pandas[<>=!~]/d' -e '/^numba[<>=!~]/d' ./constraints.txt \
-            > "${pandas_compat_constraints_txt}"
-    else
-        sed '/^pandas[<>=!~]/d' ./constraints.txt > "${pandas_compat_constraints_txt}"
-    fi
 
     # Generate requirements for this supported pandas line.
     pandas_requirements_txt="pandas-compat-${version}-requirements.txt"
@@ -102,7 +96,7 @@ for version in "${versions[@]}"; do
         --config dependencies.yaml \
         --file-key test_cudf_pandas_compat \
         --output requirements \
-        --matrix "cuda=${RAPIDS_CUDA_VERSION};pandas_compat_version=${version}" \
+        --matrix "cuda=${RAPIDS_CUDA_VERSION};dependencies=${RAPIDS_DEPENDENCIES};pandas_compat_version=${version}" \
         > "${pandas_requirements_txt}"
 
     env_name="venv_pandas_${version}"
@@ -112,14 +106,14 @@ for version in "${versions[@]}"; do
 
     # notes:
     #
-    #   * echo to expand wildcard before adding `[test,cudf-pandas-tests]` requires for the installer
+    #   * echo to expand wildcard before adding `[cudf-pandas-tests]` requires for the installer
     #   * need to provide --constraint="${PIP_CONSTRAINT}" because that environment variable is
     #     ignored if any other --constraint are passed via the CLI
     #
     rapids-uv-pip install \
         --constraint "${pandas_compat_constraints_txt}" \
         --constraint "${PIP_CONSTRAINT}" \
-        "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test,cudf-pandas-tests]" \
+        "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[cudf-pandas-tests]" \
         "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
         "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
         -r "${pandas_requirements_txt}"
@@ -147,5 +141,6 @@ for version in "${versions[@]}"; do
         ./python/cudf/cudf_pandas_tests/
 
     deactivate
-    rm -rf "${env_name}" "${pandas_requirements_txt}" "${pandas_compat_constraints_txt}"
+    rm -rf "${env_name}" "${pandas_requirements_txt}"
 done
+rm -f "${pandas_compat_constraints_txt}"

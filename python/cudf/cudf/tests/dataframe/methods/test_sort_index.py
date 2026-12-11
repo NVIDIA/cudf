@@ -8,6 +8,7 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
 def test_dataframe_empty_sort_index():
@@ -20,9 +21,7 @@ def test_dataframe_empty_sort_index():
     assert_eq(expect, got, check_index_type=True)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.sort_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.sort_index")
 @pytest.mark.parametrize(
     "index",
     [
@@ -107,9 +106,7 @@ def _assert_dataframe_multiindex_sort_index(
         assert_eq(expected, got)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.sort_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.sort_index")
 @pytest.mark.parametrize(
     "axis, level, ascending, ignore_index, inplace, na_position",
     [

@@ -7,7 +7,6 @@ import pandas as xpd
 import pytest
 
 import cudf
-from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
 from cudf.testing import assert_eq
 
@@ -24,20 +23,6 @@ def _capture(call):
     return result, [
         (record.category.__name__, str(record.message)) for record in records
     ]
-
-
-@pytest.mark.parametrize("series", [False, True])
-@pytest.mark.parametrize("key", [0, -1, [0, 1], slice(None, 2)])
-def test_groupby_nth_indexer_warns_once(series, key):
-    def grouped(module):
-        frame = module.DataFrame({"a": [1, 1, 2], "b": [1, 2, 3]})
-        group = frame.groupby("a")
-        return group["b"] if series else group
-
-    expected, expected_warnings = _capture(lambda: grouped(pd).nth[key])
-    actual, actual_warnings = _capture(lambda: grouped(xpd).nth[key])
-    assert actual_warnings == expected_warnings
-    assert_eq(actual._fsproxy_slow, expected)
 
 
 @pytest.mark.parametrize(
@@ -94,33 +79,17 @@ def test_convert_dtypes_explicit_flag_warns_once(flag):
     assert_eq(expected_result, actual_result._fsproxy_slow)
 
 
-@pytest.mark.parametrize(
-    "alias", ["weekday", "dayofweek", "dayofyear", "daysinmonth"]
-)
-def test_datetime_alias_warns_once(alias):
-    expected = pd.Series(pd.date_range("2024-02-27", periods=4))
-    actual = xpd.Series(xpd.date_range("2024-02-27", periods=4))
-    expected_result, expected_warnings = _capture(
-        lambda: getattr(expected.dt, alias)
-    )
-    actual_result, actual_warnings = _capture(
-        lambda: getattr(actual.dt, alias)
-    )
-    assert expected_warnings == actual_warnings
-    assert isinstance(actual_result._fsproxy_wrapped, cudf.Series)
-    # Some native calendar accessors use narrower integers than pandas.
-    assert_eq(expected_result, actual_result._fsproxy_slow, check_dtype=False)
-
-
-def test_numeric_only_and_describe_warn_once():
+def test_numeric_only_and_describe_warn_once(monkeypatch):
     expected = pd.Series([1.0, 2.0, 3.0])
     actual = xpd.Series([1.0, 2.0, 3.0])
     expected_result, expected_warnings = _capture(
         lambda: expected.sum(numeric_only=None)
     )
-    actual_result, actual_warnings = _capture(
-        lambda: actual.sum(numeric_only=None)
-    )
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual_result, actual_warnings = _capture(
+            lambda: actual.sum(numeric_only=None)
+        )
     assert expected_warnings == actual_warnings
     assert_eq(expected_result, actual_result)
     expected_result, expected_warnings = _capture(
@@ -132,59 +101,3 @@ def test_numeric_only_and_describe_warn_once():
     assert expected_warnings == actual_warnings
     assert isinstance(actual_result._fsproxy_wrapped, cudf.Series)
     assert_eq(expected_result, actual_result._fsproxy_slow)
-
-
-@pytest.mark.parametrize(
-    "dtype,value", [("int64", 1.5), ("int8", 128), ("Int64", 1.5)]
-)
-def test_loc_expansion_warns_once_on_gpu(dtype, value):
-    if not PANDAS_GE_31 and dtype == "int8":
-        pytest.skip("pandas 3.1 widens expanded integer Series to int64")
-    expected = pd.Series([1, 2], dtype=dtype)
-    actual = xpd.Series([1, 2], dtype=dtype)
-
-    def expand(obj):
-        obj.loc[2] = value
-
-    _, expected_warnings = _capture(lambda: expand(expected))
-    _, actual_warnings = _capture(lambda: expand(actual))
-    assert expected_warnings == actual_warnings
-    assert isinstance(actual._fsproxy_wrapped, cudf.Series)
-    assert_eq(expected, actual._fsproxy_slow)
-
-
-@pytest.mark.skipif(
-    not PANDAS_GE_31, reason="pandas 3.1 expansion deprecation"
-)
-def test_loc_boolean_promotion_uses_object_fallback():
-    expected = pd.Series([True, False])
-    actual = xpd.Series([True, False])
-
-    def expand(obj):
-        obj.loc[2] = 3
-
-    _, expected_warnings = _capture(lambda: expand(expected))
-    _, actual_warnings = _capture(lambda: expand(actual))
-    assert expected_warnings == actual_warnings
-    assert_eq(expected, actual._fsproxy_slow)
-
-
-@pytest.mark.parametrize(
-    "kwargs,fast",
-    [
-        ({"dayfirst": False, "yearfirst": False, "ambiguous": "raise"}, True),
-        ({"dayfirst": True}, False),
-    ],
-)
-def test_datetime_constructor_warns_once_per_explicit_flag(kwargs, fast):
-    data = ["2024-01-01", "2024-01-02"]
-    expected, expected_warnings = _capture(
-        lambda: pd.DatetimeIndex(data, **kwargs)
-    )
-    actual, actual_warnings = _capture(
-        lambda: xpd.DatetimeIndex(data, **kwargs)
-    )
-    assert expected_warnings == actual_warnings
-    if fast:
-        assert isinstance(actual._fsproxy_wrapped, cudf.DatetimeIndex)
-    assert_eq(expected, actual._fsproxy_slow)

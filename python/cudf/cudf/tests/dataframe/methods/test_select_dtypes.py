@@ -332,3 +332,65 @@ def test_select_dtypes_empty_selection_preserves_rangeindex_columns(
     actual = cudf.from_pandas(pdf).select_dtypes(**selection).to_pandas()
     pd.testing.assert_index_equal(expected.columns, actual.columns, exact=True)
     pd.testing.assert_frame_equal(expected, actual)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 dtype matching")
+def test_category_family_selection_stays_on_device(monkeypatch):
+    frame = cudf.DataFrame(
+        {"c": cudf.Series(["x", "y"], dtype="category"), "n": [1, 2]}
+    )
+
+    def unexpected_transfer(self):
+        pytest.fail("categorical dictionary transferred to host")
+
+    monkeypatch.setattr(
+        cudf.CategoricalDtype, "to_pandas", unexpected_transfer
+    )
+    assert list(frame.select_dtypes("number").columns) == ["n"]
+    assert list(frame.select_dtypes("category").columns) == ["c"]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 exact dtype matching")
+@pytest.mark.parametrize("compatible", [False, True])
+def test_select_dtypes_mixed_decimal_and_datetime(compatible):
+    frame = cudf.DataFrame(
+        {
+            "ms": np.array([1], dtype="datetime64[ms]"),
+            "dec": cudf.Series([1], dtype=cudf.Decimal128Dtype(10, 0)),
+            "us": np.array([1], dtype="datetime64[us]"),
+            "ns": np.array([1], dtype="datetime64[ns]"),
+            "small": cudf.Series([1], dtype=cudf.Decimal32Dtype(3, 0)),
+        }
+    )
+    ns = np.dtype("datetime64[ns]")
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        assert list(
+            frame.select_dtypes([ns, cudf.Decimal128Dtype]).columns
+        ) == ["dec", "ns"]
+        assert list(
+            frame.select_dtypes(exclude=[ns, cudf.Decimal128Dtype]).columns
+        ) == ["ms", "us", "small"]
+        assert list(
+            frame.select_dtypes(cudf.Decimal128Dtype, exclude=[ns]).columns
+        ) == ["dec"]
+        with pytest.raises(ValueError, match="overlap"):
+            frame.select_dtypes(
+                cudf.Decimal128Dtype, exclude=cudf.Decimal128Dtype
+            )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 exact dtype matching")
+def test_select_dtypes_mixed_decimal_and_nullable_int():
+    frame = cudf.DataFrame(
+        {
+            "numpy": cudf.Series([1], dtype="int64"),
+            "nullable": cudf.Series([1], dtype="Int64"),
+            "dec": cudf.Series([1], dtype=cudf.Decimal64Dtype(5, 0)),
+        }
+    )
+    selector = [pd.Int64Dtype(), cudf.Decimal64Dtype]
+    assert list(frame.select_dtypes(include=selector).columns) == [
+        "nullable",
+        "dec",
+    ]
+    assert list(frame.select_dtypes(exclude=selector).columns) == ["numpy"]

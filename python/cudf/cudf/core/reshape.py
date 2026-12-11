@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import copy
 import itertools
+from collections import Counter
 from typing import TYPE_CHECKING, Literal
 
 import numpy as np
@@ -747,9 +748,9 @@ def melt(
 
     if PANDAS_GE_31:
         output_names = [*id_vars, var_name, value_name]
-        duplicate_names = list(
-            {name for name in output_names if output_names.count(name) > 1}
-        )
+        duplicate_names = [
+            name for name, count in Counter(output_names).items() if count > 1
+        ]
         if duplicate_names:
             raise ValueError(
                 "melt output columns cannot contain duplicate names: "
@@ -890,10 +891,11 @@ def get_dummies(
     dtype = cudf_dtype(dtype)
 
     if isinstance(data, cudf.DataFrame):
-        encode_fallback_dtypes = [
-            pd.StringDtype if PANDAS_GE_31 else DEFAULT_STRING_DTYPE,
-            "category",
-        ]
+        encode_fallback_dtypes = (
+            [pd.StringDtype, np.dtype("object"), "category"]
+            if PANDAS_GE_31
+            else [DEFAULT_STRING_DTYPE, np.dtype("object"), "category"]
+        )
 
         if columns is None or len(columns) == 0:
             columns = data.select_dtypes(

@@ -64,7 +64,7 @@ from cudf.core.multiindex import MultiIndex
 from cudf.core.resample import _Resampler
 from cudf.core.udf.mlir_backend.strings_typing import ManagedStrArrayWrapper
 from cudf.core.udf.utils import (
-    _get_input_args_from_frame,
+    _get_columns_tuple_from_frame,
     _make_free_string_kernel,
     _mlir_string_array_to_column,
     _output_args_for_udf_kernel,
@@ -87,6 +87,7 @@ from cudf.utils.dtypes import (
     is_mixed_with_object_dtype,
     is_pandas_nullable_extension_dtype,
     is_pandas_nullable_numpy_dtype,
+    np_dtypes_to_pandas_dtypes,
 )
 from cudf.utils.performance_tracking import _performance_tracking
 from cudf.utils.utils import _warn_no_dask_cudf
@@ -280,33 +281,28 @@ class _FrameIndexer:
     def __init__(self, frame):
         self._frame = frame
 
-    def append_new_row(self, key, value, columns_df=None, column=None):
+    def _index_with_new_label(self, label):
         idx = self._frame.index
-
-        # Normalize key for tuple/list or int
-        key_val = key[0] if isinstance(key, (tuple, list)) else key
-
         if isinstance(idx, RangeIndex):
             if (
                 len(idx) > 0
-                and isinstance(key_val, int)
-                and key_val == idx[-1] + idx.step
+                and isinstance(label, int)
+                and label == idx[-1] + idx.step
             ):
-                idx_copy = cudf.RangeIndex(
+                return cudf.RangeIndex(
                     start=idx.start,
                     stop=idx.stop + idx.step,
                     step=idx.step,
                     name=idx.name,
                 )
-            else:
-                int_idx = idx._as_int_index()
-                new_index_col = _append_new_row(int_idx._column, key_val)
-                idx_copy = cudf.Index._from_column(
-                    new_index_col, name=int_idx.name
-                )
-        else:
-            new_index_col = _append_new_row(idx._column, key_val)
-            idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
+            idx = idx._as_int_index()
+        return cudf.Index._from_column(
+            _append_new_row(idx._column, label), name=idx.name
+        )
+
+    def append_new_row(self, key, value, columns_df=None, column=None):
+        key_val = key[0] if isinstance(key, (tuple, list)) else key
+        idx_copy = self._index_with_new_label(key_val)
 
         # Append value(s) to column(s) without mutating the existing
         # column object. Column objects can be shared between Series
@@ -319,9 +315,11 @@ class _FrameIndexer:
         if columns_df is not None:
             new_columns = {
                 col: _append_new_row(
-                    self._frame._data[col], value, warn_if_cast=True
+                    self._frame._data[col], item, warn_if_cast=True
                 )
-                for col in columns_df._column_names
+                for col, item in zip(
+                    columns_df._column_names, value, strict=True
+                )
             }
         elif column is not None:
             new_columns = {
@@ -1311,6 +1309,17 @@ class IndexedFrame(Frame):
         np.int64(10)
         """
         # TODO: This function does not currently support nulls.
+        ext_dtypes = []
+        for obj in (self, other):
+            if isinstance(obj, (cudf.Series, cudf.DataFrame)):
+                for col in obj._columns:
+                    if is_pandas_nullable_extension_dtype(col.dtype):
+                        if col.has_nulls():
+                            raise NotImplementedError(
+                                "dot does not support nulls in pandas "
+                                "nullable extension dtypes."
+                            )
+                        ext_dtypes.append(col.dtype)
         lhs = self.values
         result_index = None
         result_cols = None
@@ -1360,16 +1369,25 @@ class IndexedFrame(Frame):
             lhs, rhs = rhs, lhs
 
         result = lhs.dot(rhs)
+        # pandas keeps the nullable extension dtype family of the operands.
+        result_dtype = None
+        if ext_dtypes and result.ndim > 0:
+            if any(isinstance(dt, pd.ArrowDtype) for dt in ext_dtypes):
+                result_dtype = pd.ArrowDtype(pa.from_numpy_dtype(result.dtype))
+            else:
+                result_dtype = np_dtypes_to_pandas_dtypes.get(result.dtype)
         if result.ndim == 1:
             return cudf.Series(
                 result,
                 index=self.index if result_index is None else result_index,
+                dtype=result_dtype,
             )
         if result.ndim == 2:
             return cudf.DataFrame(
                 result,
                 index=self.index if result_index is None else result_index,
                 columns=result_cols,
+                dtype=result_dtype,
             )
         # 0-d result: return a numpy scalar (e.g. np.int64) to match
         # pandas' ``np.matmul(Series, Series)`` semantics rather than the
@@ -2943,6 +2961,8 @@ class IndexedFrame(Frame):
                 not ascending and idx.is_monotonic_decreasing
             ):
                 out = self.copy(deep=not PANDAS_GE_31)
+                if PANDAS_GE_31:
+                    out.attrs = copy.deepcopy(self.attrs)
             else:
                 inds = idx.argsort(
                     ascending=ascending, na_position=na_position
@@ -3764,8 +3784,8 @@ class IndexedFrame(Frame):
         ans_col = _return_arr_from_dtype(retty, len(self))
         ans_mask = as_column(True, length=len(self), dtype=np.dtype("bool"))
         output_args = _output_args_for_udf_kernel(ans_col, ans_mask, len(self))
-        input_args = _get_input_args_from_frame(self)
-        launch_args = output_args + input_args + list(args)
+        columns = _get_columns_tuple_from_frame(self)
+        launch_args = [*output_args, columns, tuple(args)]
         try:
             with _CUDFNumbaConfig():
                 kernel.forall(len(self))(*launch_args)
@@ -4453,12 +4473,7 @@ class IndexedFrame(Frame):
             )
 
         cols = (
-            (
-                col.round(decimals[name], how=how).astype(col.dtype)
-                if isinstance(col, DecimalColumn)
-                and isinstance(col.dtype, pd.ArrowDtype)
-                else col.round(decimals[name], how=how)
-            )
+            col.round(decimals[name], how=how)
             if name in decimals
             and (col.dtype.kind in "fiu" or isinstance(col, DecimalColumn))
             else col.copy(deep=True)
@@ -4686,8 +4701,8 @@ class IndexedFrame(Frame):
         >>> df = cudf.DataFrame({"name": ['Alfred', 'Batman', 'Catwoman'],
         ...                    "toy": ['Batmobile', None, 'Bullwhip'],
         ...                    "born": [np.datetime64("1940-04-25"),
-        ...                             np.datetime64("NaT"),
-        ...                             np.datetime64("NaT")]})
+        ...                             np.datetime64("NaT", "ns"),
+        ...                             np.datetime64("NaT", "ns")]})
         >>> df
                name        toy                           born
         0    Alfred  Batmobile  1940-04-25 00:00:00.000000000
@@ -4767,7 +4782,7 @@ class IndexedFrame(Frame):
                 thresh = len(df)
 
         for name, col in df._column_labels_and_values:
-            check_col = col.nans_to_nulls()
+            check_col = col._prepare_for_null_handling()
             no_threshold_valid_count = check_col.valid_count < thresh
             if no_threshold_valid_count:
                 continue
@@ -4795,7 +4810,9 @@ class IndexedFrame(Frame):
         if len(subset) == 0:
             return self.copy(deep=True)
 
-        data_columns = [col.nans_to_nulls() for col in self._columns]
+        data_columns = [
+            col._prepare_for_null_handling() for col in self._columns
+        ]
         columns = [*self.index._columns, *data_columns]
         original_dtypes = [col.dtype for col in columns]
         keys = self._positions_from_column_names(subset)
@@ -7665,6 +7682,12 @@ def _append_new_row(
     ) or (
         (PANDAS_GE_31 or val_col.dtype.kind != "f")
         and val_col.can_cast_safely(col.dtype)
+        and (
+            val_col.dtype.kind != "f"
+            or col.dtype.kind != "f"
+            or val_col.dtype.itemsize <= col.dtype.itemsize
+            or val_col.astype(col.dtype).astype(val_col.dtype).equals(val_col)
+        )
     ):
         # If the value can be cast to the column dtype, do so
         val_col = val_col.astype(col.dtype)

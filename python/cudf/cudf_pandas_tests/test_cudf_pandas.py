@@ -33,6 +33,7 @@ from numba import (
 from rmm import RMMError
 
 from cudf.core._compat import PANDAS_GE_31
+from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
     AttributeFallbackError,
@@ -1749,6 +1750,24 @@ def test_at_setitem_empty():
     tm.assert_frame_equal(df, expected)
 
 
+@pytest.mark.parametrize("closed", ["left", "right", "both", "neither"])
+@pytest.mark.parametrize("tz", ["US/Eastern", "Asia/Kolkata"])
+def test_timezone_interval_fast_to_slow(monkeypatch, closed, tz):
+    breaks = pd.DatetimeIndex(
+        list(pd.date_range("2025-03-08", periods=4, tz=tz))
+    )
+    expected = pd.IntervalIndex.from_breaks(
+        breaks, closed=closed, name="intervals"
+    )
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+
+    result = xpd.IntervalIndex.from_breaks(
+        breaks, closed=closed, name="intervals"
+    )
+
+    pd.testing.assert_index_equal(result.as_cpu_object(), expected)
+
+
 @pytest.mark.parametrize(
     "index",
     [
@@ -1869,6 +1888,23 @@ def test_fallback_raises_error(monkeypatch):
             pd.Series(range(2)).astype(object)
 
 
+def test_unavailable_function_reports_argument_conversion_error(monkeypatch):
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    buffer = BytesIO(pickle.dumps([1, 2]))
+    with pytest.raises(FallbackError) as exc_info:
+        xpd.read_pickle(buffer)
+    assert exc_info.type is FallbackError
+
+
+def test_early_fallback_result_blocks_repeated_mixed_type_transfers():
+    series = as_proxy_object(pd.Series([1, "a"], dtype=object))
+    result = series.infer_objects()
+    with pytest.raises(MixedTypeError):
+        _ = result._fsproxy_fast
+    with pytest.raises(MixedTypeError, match="transfer is blocked"):
+        _ = result._fsproxy_fast
+
+
 def mock_mean_memory_error(self, *args, **kwargs):
     raise MemoryError()
 
@@ -1923,8 +1959,9 @@ def test_fallback_raises_specific_error(
         monkeypatch.setattr(xpd.Series.mean, "_fsproxy_fast", mock_mean)
         monkeycontext.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
         s = xpd.Series([1, 2])
-        with pytest.raises(err, match="Falling back to the slow path"):
-            assert s.mean() == 1.5
+        with pytest.raises(err, match="The function called was mean"):
+            s.mean()
+        assert s._fsproxy_state is _State.FAST
 
     # Must explicitly undo the patch. Proxy dispatch doesn't work with monkeypatch contexts.
     monkeypatch.setattr(xpd.Series.mean, "_fsproxy_fast", cudf.Series.mean)

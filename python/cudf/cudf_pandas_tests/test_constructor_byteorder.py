@@ -5,6 +5,7 @@ import numpy as np
 import pandas as xpd
 import pytest
 
+import cudf
 from cudf.pandas import LOADED
 from cudf.pandas.module_accelerator import disable_module_accelerator
 from cudf.testing import assert_eq
@@ -26,8 +27,10 @@ def test_host_array_byteorder_survives_column_selection(
     with disable_module_accelerator():
         expected = pd.DataFrame(data, dtype=dtype)
     actual = xpd.DataFrame(data, dtype=dtype)
-    selected = actual[actual.columns]
+    if dtype == "float64":
+        assert isinstance(actual._fsproxy_wrapped, cudf.DataFrame)
+    selected = actual[list(actual.columns)]
+    if dtype == "float64":
+        assert isinstance(selected._fsproxy_wrapped, cudf.DataFrame)
     with disable_module_accelerator():
         assert_eq(selected._fsproxy_slow, expected[expected.columns])
-    if dtype == "float64":
-        assert actual.as_gpu_object().dtypes.iloc[0] == np.dtype("float64")

@@ -131,6 +131,14 @@ class TimeDeltaColumn(TemporalBaseColumn):
             PANDAS_GE_31
             and op == "__mul__"
             and not isinstance(self.dtype, pd.ArrowDtype)
+            and isinstance(other, (float, np.floating))
+            and other.is_integer()
+        ):
+            other = int(other)
+        if (
+            PANDAS_GE_31
+            and op == "__mul__"
+            and not isinstance(self.dtype, pd.ArrowDtype)
             and isinstance(other, (int, np.integer))
             and not np.iinfo(np.int64).min
             <= int(other)
@@ -246,6 +254,26 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     raise pd.errors.OutOfBoundsTimedelta(
                         "Overflow in int64 multiplication"
                     )
+            if (
+                PANDAS_GE_31
+                and op == "__mul__"
+                and other_cudf_dtype.kind == "f"
+                and not isinstance(self.dtype, pd.ArrowDtype)
+                and not isinstance(other_cudf_dtype, pd.ArrowDtype)
+            ):
+                factors = (
+                    other.as_py() if isinstance(other, pa.Scalar) else other
+                )
+                products = self.astype(self._UNDERLYING_DTYPE) * factors
+                if ((products >= 2.0**63) | (products <= -(2.0**63))).any():
+                    raise pd.errors.OutOfBoundsTimedelta(
+                        "Overflow in timedelta multiplication"
+                    )
+                return (
+                    products.nans_to_nulls()
+                    .astype(self._UNDERLYING_DTYPE)
+                    .astype(self.dtype)
+                )
             if op in {"__mul__", "__mod__", "__truediv__", "__floordiv__"}:
                 out_dtype = self.dtype
             elif op in {"__eq__", "__ne__", "NULL_EQUALS", "NULL_NOT_EQUALS"}:
@@ -277,6 +305,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
         return result
 
     def total_seconds(self) -> ColumnBase:
+        if PANDAS_GE_31 and isinstance(self.dtype, pd.ArrowDtype):
+            per_second = (
+                1_000_000_000 // unit_to_nanoseconds_conversion[self.time_unit]
+            )
+            return (self.astype(self._UNDERLYING_DTYPE) / per_second).astype(
+                pd.ArrowDtype(pa.float64())
+            )
         if PANDAS_GE_31:
             pps = int(1e9 // unit_to_nanoseconds_conversion[self.time_unit])
             ticks = self.astype(self._UNDERLYING_DTYPE).fillna(0).values
@@ -349,6 +384,32 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
             dtype = np.dtype("object")
+        if isinstance(self.dtype, pd.ArrowDtype) and isinstance(
+            dtype, pd.StringDtype
+        ):
+            # pandas formats each Arrow duration as a Timedelta scalar, including
+            # the time on whole days and a positive time after a negative day.
+            ticks = self.as_numerical_column(self._UNDERLYING_DTYPE)
+            ticks = ticks.copy_if_else(
+                plc.Scalar.from_py(None, dtype=plc.DataType(plc.TypeId.INT64)),
+                ticks != pd.NaT.value,
+            )
+            ticks_per_day = (
+                unit_to_nanoseconds_conversion["D"]
+                // unit_to_nanoseconds_conversion[self.time_unit]
+            )
+            days = (ticks // ticks_per_day).as_string_column(dtype)
+            time_of_day = (ticks % ticks_per_day).as_timedelta_column(
+                self.dtype.numpy_dtype
+            )
+            clock = time_of_day._as_string_pandas_compat(
+                dtype,
+                "%H:%M:%S",
+                has_fraction=self.time_unit != "s",
+            )
+            return days.concatenate(
+                [clock], " days ", None
+            ).replace_with_backrefs(r"^(-\d+ days )", r"\1+")
         components = self.components
         has_hours = components["hours"].any()
         has_minutes = components["minutes"].any()
@@ -364,25 +425,18 @@ class TimeDeltaColumn(TemporalBaseColumn):
         has_fraction = has_millis or has_micros or has_nanos
         return self._as_string_pandas_compat(
             dtype,
-            has_subday=has_subday,
+            "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
             has_fraction=has_fraction,
-            has_nanos=has_nanos,
         )
 
     def _as_string_pandas_compat(
         self,
         dtype: DtypeObj,
+        fmt: str,
         *,
-        has_subday: bool,
         has_fraction: bool,
-        has_nanos: bool,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
-        if not (has_subday or has_fraction):
-            fmt = "%D days"
-        else:
-            fmt = "%D days %H:%M:%S"
-
         with self.access(mode="read", scope="internal"):
             # Determine which pylibcudf column to format: for ms we
             # cast to us so %S natively outputs 6 fractional digits.
@@ -400,23 +454,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
             )
 
         if has_fraction:
-            if has_nanos:
+            if self.time_unit == "ns":
                 # Rows that are exact microseconds: strip the
                 # trailing "000" → 6 digits.
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
                     plc_result,
                     plc.strings.regex_program.RegexProgram.create(
                         r"(\.\d{6})000$",
-                        plc.strings.regex_flags.RegexFlags.DEFAULT,
-                    ),
-                    r"\1",
-                )
-            elif self.time_unit == "ns":
-                # No actual nanos but stored as ns: trim 9 → 6.
-                plc_result = plc.strings.replace_re.replace_with_backrefs(
-                    plc_result,
-                    plc.strings.regex_program.RegexProgram.create(
-                        r"(\.\d{6})\d{3}$",
                         plc.strings.regex_flags.RegexFlags.DEFAULT,
                     ),
                     r"\1",
@@ -462,8 +506,10 @@ class TimeDeltaColumn(TemporalBaseColumn):
     ) -> pd.Timedelta:
         values = self.astype(self._UNDERLYING_DTYPE)
         valid_count = len(self) - self.null_count
-        if valid_count >= max(min_count, 1) and (
-            skipna or not self.has_nulls()
+        if (
+            PANDAS_GE_31
+            and valid_count >= max(min_count, 1)
+            and (skipna or not self.has_nulls())
         ):
             lower, upper = np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max
             lo, hi = values.minmax()

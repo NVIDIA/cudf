@@ -8,13 +8,12 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
 # Note that for now expressions do not automatically handle casting, so inputs
 # need to be casted appropriately
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.eval is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.eval")
 @pytest.mark.filterwarnings("ignore::RuntimeWarning")
 @pytest.mark.parametrize(
     "expr, dtype",
@@ -93,9 +92,7 @@ def test_dataframe_eval_errors(expr):
         df.eval(expr)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.eval is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.eval")
 def test_dataframe_eval_misc():
     df = cudf.DataFrame({"a": [1, 2, 3, None, 5]})
     got = df.eval("isnull(a)")

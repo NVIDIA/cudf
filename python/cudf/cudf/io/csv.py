@@ -199,6 +199,20 @@ def read_csv(
     hex_cols: list[int | str] = []
     cudf_dtypes: list[DtypeObj] | dict[str, DtypeObj] | DtypeObj = []
     plc_dtypes: list[plc.DataType] | dict[str, plc.DataType] = []
+    infer_category = (
+        PANDAS_GE_31
+        and get_option("mode.pandas_compatible")
+        and decimal == "."
+        and thousands is None
+    )
+
+    def infer_categorical(dtype):
+        return (
+            infer_category
+            and isinstance(dtype, CategoricalDtype)
+            and dtype._categories is None
+        )
+
     if dtype is not None:
         if isinstance(dtype, Mapping):
             plc_dtypes = {}
@@ -211,11 +225,7 @@ def read_csv(
 
                 typ = cudf_dtype(col_type)
                 cudf_dtypes[k_str] = typ
-                if not (
-                    PANDAS_GE_31
-                    and isinstance(typ, CategoricalDtype)
-                    and typ._categories is None
-                ):
+                if not infer_categorical(typ):
                     plc_dtypes[k_str] = _get_plc_data_type_from_dtype(typ)
         elif isinstance(
             dtype,
@@ -233,11 +243,7 @@ def read_csv(
             else:
                 dtype = cudf_dtype(dtype)
             cudf_dtypes = dtype
-            if not (
-                PANDAS_GE_31
-                and isinstance(dtype, CategoricalDtype)
-                and dtype._categories is None
-            ):
+            if not infer_categorical(dtype):
                 cast("list", plc_dtypes).append(
                     _get_plc_data_type_from_dtype(dtype)
                 )
@@ -268,52 +274,86 @@ def read_csv(
         quoting, plc.io.types.QuoteStyle.MINIMAL
     )
 
-    options = (
-        plc.io.csv.CsvReaderOptions.builder(
-            plc.io.SourceInfo([filepath_or_buffer])
+    source_info = plc.io.SourceInfo([filepath_or_buffer])
+
+    def reader_options(rows, footer, source_range):
+        options = (
+            plc.io.csv.CsvReaderOptions.builder(source_info)
+            .compression(c_compression)
+            .mangle_dupe_cols(mangle_dupe_cols)
+            .byte_range_offset(source_range[0])
+            .byte_range_size(source_range[1])
+            .nrows(rows)
+            .skiprows(skiprows)
+            .skipfooter(footer)
+            .quoting(quote_style)
+            .lineterminator(str(lineterminator))
+            .quotechar(quotechar)
+            .decimal(decimal)
+            .skipinitialspace(skipinitialspace)
+            .skip_blank_lines(skip_blank_lines)
+            .doublequote(doublequote)
+            .keep_default_na(keep_default_na)
+            .na_filter(na_filter)
+            .dayfirst(dayfirst)
+            .build()
         )
-        .compression(c_compression)
-        .mangle_dupe_cols(mangle_dupe_cols)
-        .byte_range_offset(byte_range[0])
-        .byte_range_size(byte_range[1])
-        .nrows(nrows if nrows is not None else -1)
-        .skiprows(skiprows)
-        .skipfooter(skipfooter)
-        .quoting(quote_style)
-        .lineterminator(str(lineterminator))
-        .quotechar(quotechar)
-        .decimal(decimal)
-        .skipinitialspace(skipinitialspace)
-        .skip_blank_lines(skip_blank_lines)
-        .doublequote(doublequote)
-        .keep_default_na(keep_default_na)
-        .na_filter(na_filter)
-        .dayfirst(dayfirst)
-        .build()
+
+        options.set_header(header)
+
+        if names is not None:
+            options.set_names([str(name) for name in names])
+
+        if prefix is not None:
+            options.set_prefix(prefix)
+
+        if delimiter is not None:
+            options.set_delimiter(delimiter)
+
+        if thousands is not None:
+            options.set_thousands(thousands)
+
+        if comment is not None:
+            options.set_comment(comment)
+
+        return options
+
+    if isinstance(cudf_dtypes, list) and any(
+        map(infer_categorical, cudf_dtypes)
+    ):
+        # libcudf accepts inferred columns in a name-to-dtype mapping. A
+        # positional vector would force a parse type for every column.
+        if len(cudf_dtypes) == 1:
+            plc_dtypes = []
+            cudf_dtypes = cudf_dtypes[0]
+            dtype = cudf_dtypes
+        else:
+            column_names = (
+                [str(name) for name in names]
+                if names is not None
+                else plc.io.csv.read_csv(
+                    reader_options(0, 0, (0, 0))
+                ).column_names()
+            )
+            if len(cudf_dtypes) != len(column_names):
+                raise ValueError(
+                    "Specify data types for all columns in file, or use a dictionary/map"
+                )
+            cudf_dtypes = dict(zip(column_names, cudf_dtypes, strict=True))
+            plc_dtypes = {
+                name: _get_plc_data_type_from_dtype(typ)
+                for name, typ in cudf_dtypes.items()
+                if not infer_categorical(typ)
+            }
+
+    options = reader_options(
+        nrows if nrows is not None else -1, skipfooter, byte_range
     )
-
-    options.set_header(header)
-
-    if names is not None:
-        options.set_names([str(name) for name in names])
-
-    if prefix is not None:
-        options.set_prefix(prefix)
-
     if usecols is not None:
         if all(isinstance(col, int) for col in usecols):
             options.set_use_cols_indexes(list(usecols))
         else:
             options.set_use_cols_names([str(name) for name in usecols])
-
-    if delimiter is not None:
-        options.set_delimiter(delimiter)
-
-    if thousands is not None:
-        options.set_thousands(thousands)
-
-    if comment is not None:
-        options.set_comment(comment)
 
     if parse_dates is not None:
         options.set_parse_dates(list(parse_dates))
@@ -338,23 +378,30 @@ def read_csv(
     if get_option("mode.pandas_compatible") and len(df._column_names) == 0:
         raise pd.errors.EmptyDataError("No columns to parse from file")
 
-    # Cast result to categorical if specified in dtype=
-    # since categorical is not handled in pylibcudf
-    if isinstance(cudf_dtypes, dict):
-        to_category = {
-            k: v
-            for k, v in cudf_dtypes.items()
-            if isinstance(v, CategoricalDtype)
-        }
-        if to_category:
-            df = df.astype(to_category)
-    elif isinstance(cudf_dtypes, CategoricalDtype):
-        df = df.astype(dtype)
+    # libcudf reads the values before cuDF constructs the categories.
+    if isinstance(cudf_dtypes, CategoricalDtype):
+        categorical_columns = dict.fromkeys(df._column_names, cudf_dtypes)
+    elif isinstance(cudf_dtypes, dict):
+        categorical_columns = cudf_dtypes
     elif isinstance(cudf_dtypes, list):
-        for index, col_dtype in enumerate(cudf_dtypes):
-            if isinstance(col_dtype, CategoricalDtype):
-                col_name = df._column_names[index]
-                df._data[col_name] = df._data[col_name].astype(col_dtype)
+        categorical_columns = dict(
+            zip(df._column_names, cudf_dtypes, strict=False)
+        )
+    else:
+        categorical_columns = {}
+    for name, typ in categorical_columns.items():
+        if isinstance(typ, CategoricalDtype) and name in df._data:
+            col = df._data[name]
+            if infer_categorical(typ):
+                if col.is_all_null:
+                    typ = CategoricalDtype(
+                        pd.Index([], dtype=object), ordered=typ.ordered
+                    )
+                elif (
+                    quoting == csv.QUOTE_NONNUMERIC and col.dtype.kind in "iu"
+                ):
+                    col = col.astype(np.dtype("float64"))
+            df._data[name] = col.astype(typ)
 
     if names is not None and len(names) and isinstance(names[0], int):
         df.columns = [int(x) for x in df._data]

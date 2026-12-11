@@ -25,7 +25,7 @@ from cudf.core.column.column import (
 )
 from cudf.core.dtype.conversions import element_type_from_list_dtype
 from cudf.core.dtype.validators import is_dtype_obj_list
-from cudf.core.dtypes import ListDtype
+from cudf.core.dtypes import ListDtype, _dtype_to_metadata
 from cudf.core.missing import NA
 from cudf.utils.dtypes import (
     dtype_from_pylibcudf_column,
@@ -46,12 +46,13 @@ class ListColumn(ColumnBase):
     _VALID_BINARY_OPERATIONS = {"__add__", "__radd__", "__eq__", "__ne__"}
 
     def to_arrow(self) -> pa.Array:
-        result = super().to_arrow()
         if isinstance(self.dtype, pd.ArrowDtype):
-            # Preserve explicitly declared nested types, including all-null
-            # lists and the offset width of large_string children.
-            result = result.cast(self.dtype.pyarrow_dtype)
-        return result
+            with self.access(mode="read", scope="internal"):
+                array = self.plc_column.to_arrow(
+                    metadata=_dtype_to_metadata(self.dtype)
+                )
+            return array.cast(self.dtype.pyarrow_dtype)
+        return super().to_arrow()
 
     def _plc_memory_usage(self, col: plc.Column) -> int:
         n = self._plc_memory_usage_buffers(col)

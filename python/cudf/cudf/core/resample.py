@@ -17,6 +17,7 @@ from cudf.core.groupby.groupby import (
     _Grouping,
 )
 from cudf.options import get_option
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 
 if TYPE_CHECKING:
     import pylibcudf as plc
@@ -36,13 +37,17 @@ class _Resampler(GroupBy):
         ):
             # pandas interprets tuples as deprecated multi-column selection,
             # including when a tuple is also a genuine column label.
-            raise NotImplementedError(
-                "Tuple selection on a Resampler requires pandas."
+            result = DataFrameResampler(self.obj[list(key)], self.grouping)
+            _warn_pandas_31_deprecation(
+                "Passing a tuple to __getitem__ is deprecated and "
+                "will raise a KeyError in a future version. Use a list instead."
             )
+            return result
         return super().__getitem__(key)
 
     def __init__(self, obj, by, axis=None, kind=None):
-        by = _ResampleGrouping(obj, by)
+        if not isinstance(by, _ResampleGrouping):
+            by = _ResampleGrouping(obj, by)
         super().__init__(obj, by=by)
 
     def _restore_freq(self, result: DataFrameOrSeries) -> DataFrameOrSeries:
@@ -59,13 +64,27 @@ class _Resampler(GroupBy):
         return result
 
     def agg(self, func, *args, engine=None, engine_kwargs=None, **kwargs):
-        result = super().agg(
-            func, *args, engine=engine, engine_kwargs=engine_kwargs, **kwargs
-        )
         if (
             PANDAS_GE_31
             and isinstance(self.obj, cudf.Series)
-            and isinstance(func, dict)
+            and isinstance(func, list)
+            and not func
+            and not args
+            and not kwargs
+        ):
+            result = cudf.DataFrame(index=self.grouping.bin_labels)
+        else:
+            result = super().agg(
+                func,
+                *args,
+                engine=engine,
+                engine_kwargs=engine_kwargs,
+                **kwargs,
+            )
+        if (
+            PANDAS_GE_31
+            and isinstance(self.obj, cudf.Series)
+            and isinstance(func, (list, dict))
             and not func
             and result._num_columns == 0
         ):
@@ -255,9 +274,9 @@ class _ResampleGrouping(_Grouping):
         if by.key is None and by.level is None:
             # then assume that the key is the index of `self._obj`:
             self._handle_index(self._obj.index)
-        elif by.key:
+        elif by.key is not None:
             self._handle_label(by.key)
-        elif by.level:
+        elif by.level is not None:
             self._handle_level(by.level)
 
         if not len(self._key_columns) == 1:

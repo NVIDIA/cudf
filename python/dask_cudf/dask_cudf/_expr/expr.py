@@ -209,7 +209,6 @@ def _patched_calculate_divisions(frame, other, *args, **kwargs):
 
 
 def _patched_get_divisions(frame, other, *args, **kwargs):
-
     # NOTE: The following two lines contains the "patch"
     # (we simply convert the partitioning column to pandas)
     if is_categorical_dtype(other._meta.dtype) and hasattr(

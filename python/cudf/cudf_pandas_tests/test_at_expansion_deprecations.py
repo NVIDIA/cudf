@@ -6,7 +6,8 @@ import warnings
 import pandas as pd
 import pytest
 
-from cudf.pandas.fast_slow_proxy import _slow_arg
+from cudf.core._compat import PANDAS_GE_31
+from cudf.pandas.fast_slow_proxy import _slow_arg, _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
@@ -83,3 +84,19 @@ def test_multiindex_expansion_warns_once_before_fallback(operation):
     ]
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(_slow_arg(actual), expected)
+
+
+@pytest.mark.parametrize("kind", ["series", "dataframe"])
+def test_supported_at_expansion_runs_on_gpu(kind, monkeypatch):
+    actual = pd.Series([1]) if kind == "series" else pd.DataFrame({"a": [1]})
+    key = 1 if kind == "series" else (1, "a")
+    with (
+        monkeypatch.context() as patch,
+        warnings.catch_warnings(record=True) as actual_warnings,
+    ):
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        warnings.simplefilter("always")
+        actual.at[key] = 2
+    assert actual._fsproxy_state is _State.FAST
+    assert len(actual_warnings) == int(PANDAS_GE_31)
+    assert actual.at[key] == 2

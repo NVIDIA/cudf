@@ -15,10 +15,12 @@ pd = xpd._fsproxy_slow
 
 
 @pytest.mark.parametrize("method", ["pad", "backfill", "nearest"])
-def test_get_indexer_nan_target_matches_pandas(method):
+def test_get_indexer_nan_target_matches_pandas(method, monkeypatch):
     values = [1.0, 2.0, 3.0, 4.0, 5.0]
     expected = pd.Index(values).get_indexer([np.nan], method=method)
-    actual = xpd.Index(values).get_indexer([np.nan], method=method)
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual = xpd.Index(values).get_indexer([np.nan], method=method)
     np.testing.assert_array_equal(expected, actual)
 
 
@@ -39,11 +41,17 @@ def test_multiindex_get_locs_checks_float32_level_key_precision():
     not PANDAS_GE_31,
     reason="pandas 3.1 validates every MultiIndex tuple width",
 )
-def test_multiindex_isin_checks_short_tuple_after_valid_tuple():
+@pytest.mark.parametrize("as_array", [False, True])
+def test_multiindex_isin_checks_short_tuple_after_valid_tuple(as_array):
     actual = xpd.MultiIndex.from_product(
         [["foo", "bar"], ["one", "two"], ["A", "B"]]
     )
+    keys = [("foo", "one", "B"), ("bar",)]
+    if as_array:
+        arr = np.empty(len(keys), dtype=object)
+        arr[:] = keys
+        keys = arr
     with pytest.raises(
         ValueError, match="an element of length 1 at position 1"
     ):
-        actual.isin([("foo", "one", "B"), ("bar",)])
+        actual.as_gpu_object().isin(keys)

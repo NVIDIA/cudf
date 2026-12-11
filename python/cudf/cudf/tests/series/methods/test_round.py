@@ -196,3 +196,30 @@ def test_series_round_builtin(data, digits):
     actual = round(gs, digits)
 
     assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize(
+    "precision,scale,value,decimals",
+    [
+        (38, 3, "9" * 35 + ".999", 4),
+        (7, 3, "1234.567", 39),
+        (3, 2, "9.99", 0),
+        (3, 2, "-9.99", 0),
+        (3, 2, "1.23", 0),
+        (3, 2, "0", -10),
+        (3, 2, None, -10),
+    ],
+)
+def test_arrow_decimal_round_precision(precision, scale, value, decimals):
+    dtype = pd.ArrowDtype(pa.decimal128(precision, scale))
+    expected = pd.Series(
+        [None if value is None else decimal.Decimal(value), None], dtype=dtype
+    )
+    actual = cudf.from_pandas(expected)
+    try:
+        rounded = expected.round(decimals)
+    except pa.ArrowInvalid:
+        with pytest.raises(pa.ArrowInvalid, match="fit in precision"):
+            actual.round(decimals)
+    else:
+        assert_eq(actual.round(decimals), rounded)

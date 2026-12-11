@@ -23,6 +23,8 @@ import pylibcudf as plc
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
+    infer_dtype,
+    is_float,
     is_hashable,
     is_integer,
     is_list_like,
@@ -63,7 +65,6 @@ from cudf.core.join._join_helpers import _match_join_keys
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.errors import MixedTypeError
 from cudf.utils._warnings import (
-    _warn_pandas_31_date_indexer,
     _warn_pandas_31_deprecation,
 )
 from cudf.utils.docutils import copy_docstring
@@ -93,6 +94,26 @@ if TYPE_CHECKING:
     from cudf.core.multiindex import MultiIndex
     from cudf.core.series import Series
     from cudf.core.tools.datetimes import DateOffset
+
+
+def _warn_pandas_31_date_indexer(indexer, *, infer: bool) -> None:
+    if (
+        PANDAS_GE_31
+        and isinstance(indexer, (list, tuple, np.ndarray))
+        and infer_dtype(indexer, skipna=True) == "date"
+    ):
+        if cudf.get_option("mode.pandas_compatible"):
+            raise NotImplementedError(
+                "Deprecated Python-date indexing requires pandas coercion semantics"
+            )
+        _warn_pandas_31_deprecation(
+            "Inferring datetime64 from data containing datetime.date objects "
+            "is deprecated. In a future version, these will be left as object "
+            "dtype. Use pd.to_datetime to explicitly convert to datetime64."
+            if infer
+            else "Indexing a DatetimeIndex with a sequence of datetime.date "
+            "objects is deprecated. Use Timestamp objects instead."
+        )
 
 
 def ensure_index(index_like: Any, nan_as_null=no_default) -> Index:
@@ -1829,11 +1850,18 @@ class Index(SingleColumnFrame):
 
         self_is_categorical = isinstance(self, CategoricalIndex)
         other_is_categorical = isinstance(other, CategoricalIndex)
-        if self_is_categorical and not other_is_categorical:
-            other = other.astype(self.dtype)
-            check_dtypes = True
-        elif other_is_categorical and not self_is_categorical:
-            self = self.astype(other.dtype)
+        if self_is_categorical != other_is_categorical:
+            categorical, plain = (
+                (self, other) if self_is_categorical else (other, self)
+            )
+            recoded = plain.astype(categorical.dtype)
+            # Encoding a value outside the categories introduces a missing code.
+            if (
+                recoded._column.null_count
+                and recoded._column.valid_count < plain._column.count
+            ):
+                return False
+            self, other = categorical, recoded
             check_dtypes = True
         elif (
             not self_is_categorical
@@ -1917,7 +1945,12 @@ class Index(SingleColumnFrame):
                 "is specified."
             )
 
-        needle = as_column(target)
+        # Preserve the inferred numeric dtype of an all-NaN target sequence.
+        # Null matching and inexact lookup use the same missing-value mask.
+        if isinstance(target, (list, tuple)) and method is not None:
+            needle = as_column(target, nan_as_null=False).nans_to_nulls()
+        else:
+            needle = as_column(target)
         if self.dtype.kind == "M":
             _warn_pandas_31_date_indexer(target, infer=False)
         result = as_column(
@@ -2998,22 +3031,26 @@ class RangeIndex(Index):
             limits = np.iinfo(target_array.dtype)
             if start > limits.max or stop <= limits.min:
                 return locs
-            if len(self) == 1:
-                if start >= limits.min:
-                    locs[target_array == start] = 0
+            # Intersect the range with the target dtype before subtracting so
+            # even a range spanning more than 2**64 has exact unsigned offsets.
+            skipped = max(0, (limits.min - start + step - 1) // step)
+            start += skipped * step
+            if start >= stop or start > limits.max:
                 return locs
-            valid = cupy.ones(len(target_array), dtype=bool)
-            if start > limits.min:
-                valid &= target_array >= start
+            if start + step >= stop or start + step > limits.max:
+                position = (
+                    skipped if step == self.step else len(self) - 1 - skipped
+                )
+                locs[target_array == start] = position
+                return locs
+            valid = target_array >= start
             if stop <= limits.max:
                 valid &= target_array < stop
-
-            # Exact membership bounds precede subtraction: signed offsets
-            # can overflow even for valid members of a widely spaced range.
-            # Their differences fit in uint64 modulo arithmetic instead.
             offsets = target_array.astype(np.uint64) - np.uint64(start % 2**64)
             valid &= offsets % np.uint64(step) == 0
-            locs[valid] = (offsets[valid] // np.uint64(step)).astype(np.int64)
+            locs[valid] = skipped + (offsets[valid] // np.uint64(step)).astype(
+                np.int64
+            )
             if step != self.step:
                 locs[valid] = len(self) - 1 - locs[valid]
             return locs
@@ -3041,15 +3078,12 @@ class RangeIndex(Index):
     def get_loc(self, key) -> int:
         if not is_scalar(key):
             raise TypeError("Should be a scalar-like")
-        idx = (key - self.start) / self.step
-        idx_int_upper_bound = (self.stop - self.start) // self.step
-        if idx > idx_int_upper_bound or idx < 0:
-            raise KeyError(key)
-
-        idx_int = (key - self.start) // self.step
-        if idx_int != idx:
-            raise KeyError(key)
-        return idx_int
+        if is_integer(key) or (is_float(key) and key.is_integer()):
+            try:
+                return self._range.index(int(key))
+            except ValueError:
+                pass
+        raise KeyError(key)
 
     @_performance_tracking
     def _union(self, other, sort=None):

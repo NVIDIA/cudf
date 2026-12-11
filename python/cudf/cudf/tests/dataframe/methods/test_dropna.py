@@ -8,6 +8,7 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
 def test_datetime_dataframe():
@@ -36,9 +37,7 @@ def test_datetime_dataframe():
     assert_eq(ps.isnull(), gs.isnull())
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.dropna is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.dropna")
 @pytest.mark.parametrize(
     "data",
     [
@@ -144,9 +143,7 @@ def test_dropna_thresh(thresh, subset):
     )
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in DataFrame\\.dropna is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("DataFrame.dropna")
 @pytest.mark.parametrize("thresh", [0, 1, 2])
 @pytest.mark.parametrize("subset", [None, [0], [1], [0, 1]])
 def test_dropna_thresh_cols(thresh, subset, inplace):

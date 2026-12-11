@@ -11,6 +11,7 @@ from cudf.testing import assert_eq
 from cudf.testing._utils import (
     assert_exceptions_equal,
     expect_warning_if,
+    ignore_inplace_warning,
 )
 
 
@@ -20,9 +21,7 @@ def drop(request):
     return request.param
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.reset_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.reset_index")
 @pytest.mark.parametrize("level", [None, 0, "l0", 1, ["l0", 1]])
 @pytest.mark.parametrize("original_name", [None, "original_ser"])
 @pytest.mark.parametrize("name", [None, "ser", no_default])
@@ -52,9 +51,7 @@ def test_reset_index(level, drop, inplace, original_name, name):
     assert_eq(expect, got)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.reset_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.reset_index")
 @pytest.mark.parametrize("level", [None, 0, 1, [None]])
 @pytest.mark.parametrize("original_name", [None, "original_ser"])
 @pytest.mark.parametrize("name", [None, "ser"])
@@ -83,9 +80,7 @@ def test_reset_index_dup_level_name(level, drop, inplace, original_name, name):
     assert_eq(expect, got)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.reset_index is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.reset_index")
 @pytest.mark.parametrize("original_name", [None, "original_ser"])
 @pytest.mark.parametrize("name", [None, "ser"])
 def test_reset_index_named(drop, inplace, original_name, name):

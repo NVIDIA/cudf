@@ -55,6 +55,19 @@ def test_readonly_numpy_can_copy_to_cupy(order, consumer):
         result[0, 0] = 99
 
 
+def test_readonly_numpy_explicit_gpu_copy():
+    data = np.arange(3)
+    data.flags.writeable = False
+    result = ndarray._fsproxy_wrap(data, None)
+
+    gpu = result.as_gpu_object()
+    cp.testing.assert_array_equal(gpu, data)
+    gpu[0] = 99
+    np.testing.assert_array_equal(data, np.arange(3))
+    assert not result.flags.writeable
+    assert not hasattr(result, "__cuda_array_interface__")
+
+
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="Index arrays are read-only in pandas 3.1"
 )

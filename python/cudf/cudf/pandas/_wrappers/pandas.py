@@ -41,9 +41,9 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
-from cudf import testing as cudf_testing
 from cudf.core._compat import PANDAS_GE_31
 
+from ... import testing as cudf_testing
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
@@ -141,7 +141,6 @@ def Timestamp_Timedelta__new__(cls, *args, **kwargs):
     # hence this method is needed.
     self, _ = _fast_slow_function_call(
         lambda cls, args, kwargs: cls(*args, **kwargs),
-        None,
         cls,
         args,
         kwargs,
@@ -152,7 +151,7 @@ def Timestamp_Timedelta__new__(cls, *args, **kwargs):
 def _timestamp_rsub(self, other):
     # Wide pandas timestamps cannot use our Python datetime base, so they
     # remain raw scalars. Unwrap a proxied right operand before subtracting.
-    return _fast_slow_function_call(operator.sub, None, other, self)[0]
+    return _fast_slow_function_call(operator.sub, other, self)[0]
 
 
 Timedelta = make_final_proxy_type(
@@ -262,7 +261,6 @@ def _DataFrame_dtypes_apply_func(value):
 def _DataFrame__dtypes(self):
     result = _fast_slow_function_call(
         lambda self: self.dtypes,
-        None,
         self,
     )[0]
     result = _maybe_wrap_result(
@@ -276,7 +274,6 @@ def _DataFrame__dtypes(self):
 def _DataFrame_columns(self):
     result = _fast_slow_function_call(
         lambda self: self.columns,
-        None,
         self,
     )[0]
     result.force_state(_State.SLOW)
@@ -372,7 +369,6 @@ def custom_repr_html(obj):
     # for ipython
     return _fast_slow_function_call(
         lambda obj: obj._repr_html_(),
-        None,
         obj,
     )[0]
 
@@ -400,13 +396,11 @@ def _Series_dtype(self):
 
 
 def _slow_to_fast_series(slow):
-    if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
-        raise AttributeError(
-            "Non-native byte-order Series cannot use GPU storage"
-        )
-    if PANDAS_GE_31 and getattr(slow.array, "_readonly", False):
-        # pandas 3.1 keeps arrays exposed by an Index read-only, including
-        # Series sharing that array. Copying to the device would lose the flag.
+    # Series.array would wrap ordinary NumPy storage just to check this flag.
+    if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
+        # Even a read can replace the proxy's backing Series with a writable
+        # device copy. A later assignment would then succeed where pandas
+        # rejects writes to the array shared with the Index.
         raise NotImplementedError(
             "Read-only Series must remain on the slow side"
         )
@@ -484,13 +478,20 @@ def _Index_values(self):
     if is_pandas_nullable_extension_dtype(dtype):
         slow = self._fsproxy_fast_to_slow()
         return _maybe_wrap_result(slow.values, None)
-    return _fast_slow_function_call(getattr, None, self, "values")[0]
+    return _fast_slow_function_call(getattr, self, "values")[0]
 
 
 def _construct_index(cls, args, kwargs):
     if cls is cudf.DatetimeIndex and kwargs.get("dtype") is None:
         data = args[0] if args else kwargs.get("data")
-        if isinstance(data, (list, tuple)) and any(
+        if (
+            isinstance(data, (list, tuple))
+            or (
+                isinstance(data, np.ndarray)
+                and data.ndim == 1
+                and data.dtype == np.dtype("object")
+            )
+        ) and any(
             isinstance(value, str) and re.search(r"\.[0-9]{7,}", value)
             for value in data
         ):
@@ -503,6 +504,7 @@ def _construct_index(cls, args, kwargs):
         if (
             dtype is None
             and isinstance(data, (list, tuple))
+            and any(isinstance(value, datetime.date) for value in data)
             and cudf.api.types.infer_dtype(data, skipna=True) == "date"
         ):
             # pandas keeps Python dates in an object Index. Inferring GPU
@@ -521,7 +523,6 @@ def Index__new__(cls, *args, **kwargs):
     # make_final_proxy_type provides.
     self, _ = _fast_slow_function_call(
         _construct_index,
-        None,
         cls,
         args,
         kwargs,
@@ -807,7 +808,6 @@ TimedeltaIndex = make_final_proxy_type(
 def _NumpyExtensionArray_astype(self, dtype, copy=True):
     result, _ = _fast_slow_function_call(
         lambda array, dtype, copy: array.astype(dtype, copy=copy),
-        None,
         self,
         dtype,
         copy,
@@ -1769,9 +1769,8 @@ register_proxy_func(pd.to_pickle)(_FunctionProxy(_Unusable(), pd.to_pickle))
 
 
 def _read_json_fast(*args, **kwargs):
-    if PANDAS_GE_31 and kwargs.get("engine") == "pyarrow":
-        # pandas validates options specifically for the requested Arrow
-        # engine. Use that engine before cuDF can ignore those options.
+    if kwargs.get("engine") == "pyarrow":
+        # cuDF's host reader calls pandas without forwarding the engine.
         raise NotImplementedError(
             "Use the requested pandas PyArrow JSON engine"
         )
@@ -1848,7 +1847,7 @@ def _register_index_accessor(name):
     return pd.core.accessor._register_accessor(name, Index)
 
 
-def _assertion_has_integer_dtype(obj):
+def _has_integer_dtype(obj):
     if isinstance(obj, (cudf.Series, cudf.Index)):
         return obj.dtype.kind in "iu"
     if isinstance(obj, cudf.DataFrame):
@@ -1856,24 +1855,18 @@ def _assertion_has_integer_dtype(obj):
     return False
 
 
-def _assertion_with_integer_precision(fast_function, slow_function):
-    def fast_assert(left, right, *args, **kwargs):
-        if (
-            PANDAS_GE_31
-            and ("rtol" in kwargs or "atol" in kwargs)
-            and (
-                _assertion_has_integer_dtype(left)
-                or _assertion_has_integer_dtype(right)
-            )
-        ):
-            # pandas 3.1 preserves integer precision when applying an explicit
-            # tolerance, including comparisons with floating-point values.
-            raise NotImplementedError(
-                "Integer assertion tolerances require pandas precision"
-            )
-        return fast_function(left, right, *args, **kwargs)
-
-    return _FunctionProxy(fast_assert, slow_function)
+def _assert_equal_fast(fast_function, left, right, *args, **kwargs):
+    if (
+        PANDAS_GE_31
+        and ("rtol" in kwargs or "atol" in kwargs)
+        and (_has_integer_dtype(left) or _has_integer_dtype(right))
+    ):
+        # pandas 3.1 preserves integer precision when applying an explicit
+        # tolerance, including comparisons with floating-point values.
+        raise NotImplementedError(
+            "Integer assertion tolerances require pandas precision"
+        )
+    return fast_function(left, right, *args, **kwargs)
 
 
 for _assertion_name in (
@@ -1882,10 +1875,11 @@ for _assertion_name in (
     "assert_series_equal",
 ):
     _slow_assertion = getattr(pd._testing, _assertion_name)
+    _fast_assertion = functools.partial(
+        _assert_equal_fast, getattr(cudf_testing, _assertion_name)
+    )
     register_proxy_func(_slow_assertion)(
-        _assertion_with_integer_precision(
-            getattr(cudf_testing, _assertion_name), _slow_assertion
-        )
+        _FunctionProxy(_fast_assertion, _slow_assertion)
     )
 
 

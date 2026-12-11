@@ -23,6 +23,7 @@ from cudf.api.extensions import no_default
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_dict_like,
+    is_float,
     is_integer,
     is_scalar,
 )
@@ -289,11 +290,17 @@ class _SeriesLocIndexer(_FrameIndexer):
     @_performance_tracking
     def __getitem__(self, arg: Any) -> ScalarLike | DataFrameOrSeries:
         if not isinstance(self._frame.index, cudf.MultiIndex):
+            key = indexing_utils.destructure_series_loc_indexer(
+                arg, self._frame
+            )
+            if isinstance(self._frame.index, RangeIndex) and (
+                is_integer(key) or is_float(key)
+            ):
+                # A RangeIndex already determines the position on the host.
+                position = self._frame.index.get_loc(key)
+                return self._frame._column.element_indexing(position)
             indexing_spec = indexing_utils.parse_row_loc_indexer(
-                indexing_utils.destructure_series_loc_indexer(
-                    arg, self._frame
-                ),
-                self._frame.index,
+                key, self._frame.index
             )
             return self._frame._getitem_preprocessed(indexing_spec)
 
@@ -441,7 +448,8 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
-        indexing_utils.warn_if_expanding_at(self._frame, key)
+        if indexing_utils.is_expanding_at(self._frame, key):
+            return indexing_utils.set_at_via_loc(self._frame, key, value)
         return super().__setitem__(key, value)
 
 
@@ -3999,6 +4007,12 @@ class Series(SingleColumnFrame, IndexedFrame):
                 raise NotImplementedError(
                     "Tuple or mapping replacements in string columns are not supported"
                 )
+        if (
+            PANDAS_GE_31
+            and isinstance(other, Series)
+            and not other.index.equals(self.index)
+        ):
+            other = other.reindex(self.index)
         if not is_scalar(other):
             other = as_column(other)
             if PANDAS_GE_31:

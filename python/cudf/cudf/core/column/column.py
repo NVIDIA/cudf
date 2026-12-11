@@ -35,7 +35,7 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
-from cudf.core._compat import PANDAS_GE_31
+from cudf.core._compat import PANDAS_GE_31, distinguish_arrow_nan
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -1205,7 +1205,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         -------
         numpy.ndarray
         """
-        if is_dtype_obj_numeric(self.dtype):
+        if is_dtype_obj_numeric(self.dtype) and not (
+            self.has_nulls()
+            and is_pandas_nullable_extension_dtype(self.dtype)
+            and pd.options.future.distinguish_nan_and_na
+        ):
             return self.values.get()
         return self.to_pandas().to_numpy()
 
@@ -1960,15 +1964,21 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         Returns a copy with null filled.
         """
-        distinguish_arrow_nan = (
-            PANDAS_GE_31
-            and isinstance(self.dtype, pd.ArrowDtype)
-            and self.dtype.kind == "f"
-            and pd.get_option("future.distinguish_nan_and_na")
+        preserve_nan = self.dtype.kind == "f" and distinguish_arrow_nan(
+            self.dtype
         )
-        if not self.has_nulls(include_nan=not distinguish_arrow_nan):
+        if not self.has_nulls(include_nan=not preserve_nan):
             return self.copy()
         elif method is None:
+            if (
+                fill_value is pd.NA
+                and self.dtype == np.dtype("object")
+                and cudf.get_option("mode.pandas_compatible")
+            ):
+                raise MixedTypeError(
+                    "cuDF cannot preserve an explicit pd.NA fill in object "
+                    "string columns in mode.pandas_compatible"
+                )
             if is_scalar(fill_value) and (
                 is_na_like(fill_value)
                 or (
@@ -1976,7 +1986,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     and is_pandas_nullable_extension_dtype(self.dtype)
                     and isinstance(fill_value, float)
                     and np.isnan(fill_value)
-                    and not distinguish_arrow_nan
+                    and not preserve_nan
                 )
             ):
                 return self.copy()
@@ -1989,7 +1999,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if fill_value and method:
             raise ValueError("Cannot specify both 'value' and 'method'.")
 
-        input_col = self if distinguish_arrow_nan else self.nans_to_nulls()
+        input_col = self if preserve_nan else self.nans_to_nulls()
 
         with self.access(mode="read", scope="internal"):
             plc_replace: plc.replace.ReplacePolicy | plc.Scalar | plc.Column
@@ -2820,6 +2830,12 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             f"Operation {unaryop} not supported for dtype {self.dtype}."
         )
 
+    def _prepare_for_null_handling(self: Self) -> Self:
+        """Normalize missing NaNs before dropping or skipping nulls."""
+        if distinguish_arrow_nan(self.dtype):
+            return self
+        return self.nans_to_nulls()
+
     def nans_to_nulls(self: Self) -> Self:
         """Convert NaN to NA."""
         return self
@@ -3006,7 +3022,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             return _get_nan_for_dtype(self.dtype)
 
         # Handle skipna by converting nans to nulls and potentially dropping
-        col = self.nans_to_nulls() if skipna else self
+        col = self._prepare_for_null_handling() if skipna else self
         if col.has_nulls():
             if skipna:
                 col = col.dropna()
@@ -3252,6 +3268,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         ) or (
             is_dtype_obj_numeric(self.dtype, include_decimal=False)
             and other_col.can_cast_safely(self.dtype)
+            and (
+                other_col.dtype.kind != "f"
+                or self.dtype.kind != "f"
+                or other_col.dtype.itemsize <= self.dtype.itemsize
+                or other_col.astype(self.dtype)
+                .astype(other_col.dtype)
+                .equals(other_col)
+            )
         ):
             common_dtype = self.dtype
         else:
@@ -3624,7 +3648,7 @@ def as_column(
             )
             if (
                 cudf.get_option("mode.pandas_compatible")
-                and not isinstance(dtype, DecimalDtype)
+                and dtype is None
                 and inferred_dtype == "decimal"
                 and any(
                     isinstance(value, Decimal) and not value.is_finite()

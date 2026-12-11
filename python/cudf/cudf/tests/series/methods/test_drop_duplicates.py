@@ -7,11 +7,10 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.drop_duplicates is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.drop_duplicates")
 @pytest.mark.parametrize("keep", ["first", "last", False])
 @pytest.mark.parametrize("ignore_index", [True, False])
 @pytest.mark.parametrize(

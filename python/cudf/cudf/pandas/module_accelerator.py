@@ -601,10 +601,11 @@ class ModuleAccelerator(ModuleAcceleratorBase):
                 calling_module, tuple(loader._denylist)
             )
         if name not in real and (getattr_impl := real.get("__getattr__")):
-            # Dynamic aliases may be intentionally absent from __dir__, for
-            # example pandas' deprecated Groupby spellings. Resolve each access
-            # through the original implementation so its warnings are retained.
+            # pandas 3.1 omits deprecated Groupby aliases from __dir__. Use
+            # __getattr__ for their warnings until the oldest supported pandas
+            # version has removed those aliases.
             with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter("always")
                 value = getattr_impl(name)
             for warning in caught:
                 warnings.warn(warning.message, warning.category, stacklevel=2)

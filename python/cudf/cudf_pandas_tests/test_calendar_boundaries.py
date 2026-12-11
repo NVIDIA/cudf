@@ -6,6 +6,7 @@ import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -15,15 +16,16 @@ pd = xpd._fsproxy_slow
 
 
 @pytest.mark.parametrize(
-    "value,timezone",
+    "value,timezone,state",
     [
-        ("32767-12-31T23:30:00", "Etc/GMT-1"),
-        ("-32768-01-01T00:30:00", "Etc/GMT+1"),
+        ("32767-12-31T23:30:00", "Etc/GMT-1", _State.SLOW),
+        ("-32768-01-01T00:30:00", "Etc/GMT+1", _State.SLOW),
+        ("2024-12-31T23:30:00", "Etc/GMT-1", _State.FAST),
     ],
 )
 @pytest.mark.parametrize("component", ["year", "isocalendar"])
 def test_calendar_local_year_overflow_matches_pandas(
-    value, timezone, component
+    value, timezone, state, component
 ):
     values = np.array([None, value, None], dtype="datetime64[us]")
     expected = (
@@ -42,4 +44,5 @@ def test_calendar_local_year_overflow_matches_pandas(
     actual = getattr(actual.dt, component)
     if component == "isocalendar":
         expected, actual = expected(), actual()
+    assert actual._fsproxy_state is state
     assert_eq(expected, actual._fsproxy_slow)

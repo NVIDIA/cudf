@@ -7,7 +7,9 @@ import pandas as xpd
 import pyarrow as pa
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -55,8 +57,39 @@ def test_nullable_boolean_dataframe_series_broadcast(
     try:
         expected = op(pdf, psr)
     except (TypeError, ValueError, NotImplementedError) as error:
+        with pytest.raises((TypeError, ValueError, NotImplementedError)):
+            op(actual_frame._fsproxy_fast, actual_series._fsproxy_fast)
         with pytest.raises(type(error)):
             op(actual_frame, actual_series)
     else:
         actual = op(actual_frame, actual_series)
+        supported = (
+            PANDAS_GE_31
+            and not isinstance(left_dtype, pd.ArrowDtype)
+            and not isinstance(right_dtype, pd.ArrowDtype)
+            and (op is not operator.and_ or left_bool and right_bool)
+        )
+        assert actual._fsproxy_state is (
+            _State.FAST if supported else _State.SLOW
+        )
         assert_eq(expected, actual._fsproxy_slow)
+
+
+def test_nonnullable_boolean_equality_broadcast_stays_on_gpu():
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series([True, False], index=["a", "b"])
+    actual = xpd.DataFrame(frame) == xpd.Series(series)
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(actual._fsproxy_slow, frame == series)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="nullable boolean Series broadcast"
+)
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+def test_aligned_null_free_boolean_bitwise_broadcast(op):
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series([True, False], index=["a", "b"], dtype="boolean")
+    actual = op(xpd.DataFrame(frame), xpd.Series(series))
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(actual._fsproxy_slow, op(frame, series))

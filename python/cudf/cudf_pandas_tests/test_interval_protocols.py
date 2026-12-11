@@ -65,3 +65,24 @@ def test_series_sharing_readonly_index_array(kind, operation):
 
     with disable_module_accelerator():
         pd.testing.assert_index_equal(_slow_arg(index), expected_index)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="Index arrays become read-only in pandas 3.1"
+)
+def test_series_readonly_after_reduction(monkeypatch):
+    index = pd.Index([1, 2, 3], dtype="Int64")
+    shared = pd.Series(index.array, copy=False)
+    assert not hasattr(shared, "__cuda_array_interface__")
+    assert shared.sum() == 6
+    with pytest.raises(ValueError, match="read-only"):
+        shared.iloc[0] = 10
+
+    copied = shared.copy(deep=True)
+    assert hasattr(copied, "__cuda_array_interface__")
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "True")
+        assert copied.sum() == 6
+        copied.iloc[0] = 10
+        assert copied.iloc[0] == 10
+    assert shared.iloc[0] == index[0] == 1

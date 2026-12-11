@@ -141,7 +141,11 @@ class NumericalBaseColumn(ColumnBase, Scannable):
         m2 = self.var(ddof=0)
 
         if m2 == 0:
-            return np.float64(np.nan if PANDAS_GE_31 else 0)
+            return (
+                _get_nan_for_dtype(self.dtype)
+                if PANDAS_GE_31
+                else np.float64(0)
+            )
 
         unbiased_coef = ((n * (n - 1)) ** 0.5) / (n - 2)
         skew = unbiased_coef * m3 / (m2 ** (3 / 2))
@@ -268,8 +272,11 @@ class NumericalBaseColumn(ColumnBase, Scannable):
             raise TypeError("Argument 'decimals' must an integer")
         if how not in {"half_even", "half_up"}:
             raise ValueError(f"{how=} must be either 'half_even' or 'half_up'")
-        plc_how = plc.round.RoundingMethod[how.upper()]
+        return self._round(decimals, plc.round.RoundingMethod[how.upper()])
 
+    def _round(
+        self, decimals: int, plc_how: plc.round.RoundingMethod
+    ) -> NumericalBaseColumn:
         return cast(
             "cudf.core.column.numerical_base.NumericalBaseColumn",
             PylibcudfFunction(

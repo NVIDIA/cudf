@@ -7,14 +7,10 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
-from cudf.testing._utils import (
-    assert_exceptions_equal,
-)
+from cudf.testing._utils import assert_exceptions_equal, ignore_inplace_warning
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.drop is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.drop")
 @pytest.mark.parametrize(
     "ps",
     [
@@ -45,9 +41,7 @@ def test_series_drop_labels(ps, labels, inplace):
     assert_eq(expected, actual)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.drop is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.drop")
 @pytest.mark.parametrize("data", [["a"] * 20, ["b", None] * 10])
 @pytest.mark.parametrize("index", [[0], 1, pd.Index([1, 3, 5])])
 def test_series_drop_index(data, index, inplace):
@@ -64,9 +58,7 @@ def test_series_drop_index(data, index, inplace):
     assert_eq(expected, actual)
 
 
-@pytest.mark.filterwarnings(
-    "ignore:The inplace keyword in Series\\.drop is deprecated:pandas.errors.Pandas4Warning"
-)
+@ignore_inplace_warning("Series.drop")
 @pytest.mark.parametrize(
     "index,level",
     [

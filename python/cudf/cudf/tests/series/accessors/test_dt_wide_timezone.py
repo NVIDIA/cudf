@@ -59,3 +59,12 @@ def test_calendar_accepts_local_year_within_bounds(
 ):
     expected, actual = _series(value, timezone, unit, sliced)
     assert_eq(expected.dt.year, actual.dt.year)
+
+
+def test_calendar_access_preserves_dst_fold_instants():
+    expected = pd.to_datetime(
+        ["2024-11-03 05:30", "2024-11-03 06:30"], utc=True
+    ).tz_convert("America/New_York")
+    actual = cudf.from_pandas(expected)
+    assert actual.quarter.to_arrow().to_pylist() == expected.quarter.tolist()
+    assert_eq(expected, actual.to_pandas())

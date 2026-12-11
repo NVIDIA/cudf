@@ -314,13 +314,12 @@ class _ResampleGrouping(_Grouping):
     @classmethod
     def deserialize(cls, header, frames):
         names = header["names"]
-        _named_columns = header["_named_columns"]
         key_columns = deserialize_columns(
             header["columns"], frames[: -header["__bin_labels_count"]]
         )
         out = _ResampleGrouping.__new__(_ResampleGrouping)
         out.names = names
-        out._named_columns = _named_columns
+        out._named_columns = list(header["_named_columns"])
         out._key_columns = key_columns
         out.bin_labels = cudf.Index.deserialize(
             header["__bin_labels"], frames[-header["__bin_labels_count"] :]

@@ -35,6 +35,13 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
+from cudf.core._compat import (
+    distinguish_arrow_nan,
+    distinguish_masked_float_nan,
+    uses_arrow_validity,
+    uses_float_validity,
+    uses_masked_float_validity,
+)
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -703,7 +710,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     }
     plc_column: plc.Column
     _dtype: DtypeObj
-    _distinct_count: dict[bool, int]
+    _distinct_count: dict[tuple[bool, bool], int]
     _has_nulls: dict[bool, bool]
     _exposed_buffers: set[Buffer]
     _CACHED_PROPERTY_NAMES: ClassVar[frozenset[str]] = frozenset()
@@ -748,6 +755,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     @cached_property
     def nullable(self) -> bool:
         return self.mask is not None
+
+    @property
+    def _nan_is_null(self) -> bool:
+        return self.dtype.kind == "f" and not (
+            uses_arrow_validity(self.dtype)
+            or (
+                cudf.get_option("mode.pandas_compatible")
+                and uses_masked_float_validity(self.dtype)
+            )
+        )
 
     def has_nulls(self, include_nan: bool = False) -> bool:
         """Check if column has null values.
@@ -1184,7 +1201,19 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             pandas_nullable_dtype = np_dtypes_to_pandas_dtypes.get(
                 self.dtype, self.dtype
             )
-            pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
+            if cudf.get_option(
+                "mode.pandas_compatible"
+            ) and uses_masked_float_validity(self.dtype):
+                # This is an existing nullable float array. Its physical mask
+                # survives changes to pandas' NaN construction option.
+                pandas_array = pd.arrays.FloatingArray(
+                    pa_array.to_numpy(zero_copy_only=False, writable=True),
+                    pa_array.is_null().to_numpy(
+                        zero_copy_only=False, writable=True
+                    ),
+                )
+            else:
+                pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
             return pd.Index(pandas_array, copy=False)
         else:
             # xref https://github.com/NVIDIA/cudf/issues/21120
@@ -1963,7 +1992,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         Returns a copy with null filled.
         """
-        if not self.has_nulls(include_nan=True):
+        if not self.has_nulls(include_nan=self._nan_is_null):
             return self.copy()
         elif method is None:
             if (
@@ -1980,8 +2009,15 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 or (
                     self.dtype.kind == "f"
                     and is_pandas_nullable_extension_dtype(self.dtype)
-                    and isinstance(fill_value, float)
+                    and isinstance(fill_value, (float, np.floating))
                     and np.isnan(fill_value)
+                    and not (
+                        distinguish_arrow_nan(self.dtype)
+                        or (
+                            cudf.get_option("mode.pandas_compatible")
+                            and distinguish_masked_float_nan(self.dtype)
+                        )
+                    )
                 )
             ):
                 return self.copy()
@@ -1994,7 +2030,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if fill_value and method:
             raise ValueError("Cannot specify both 'value' and 'method'.")
 
-        input_col = self.nans_to_nulls()
+        input_col = self.nans_to_nulls() if self._nan_is_null else self
 
         with self.access(mode="read", scope="internal"):
             plc_replace: plc.replace.ReplacePolicy | plc.Scalar | plc.Column
@@ -2315,8 +2351,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
     def distinct_count(self, dropna: bool = True) -> int:
         """Get the (null-aware) number of distinct values in this column."""
+        nan_is_null = dropna and self._nan_is_null
+        key = (dropna, nan_is_null)
         try:
-            return self._distinct_count[dropna]
+            return self._distinct_count[key]
         except KeyError:
             with self.access(mode="read", scope="internal"):
                 result = plc.reduce.distinct_count(
@@ -2325,10 +2363,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     if dropna
                     else plc.types.NullPolicy.INCLUDE,
                     plc.types.NanPolicy.NAN_IS_NULL
-                    if dropna
+                    if nan_is_null
                     else plc.types.NanPolicy.NAN_IS_VALID,
                 )
-            self._distinct_count[dropna] = result
+            self._distinct_count[key] = result
             return result
 
     def can_cast_safely(self, to_dtype: DtypeObj) -> bool:
@@ -2821,6 +2859,10 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             f"Operation {unaryop} not supported for dtype {self.dtype}."
         )
 
+    def _prepare_for_null_handling(self: Self) -> Self:
+        """Normalize missing NaNs before dropping or skipping nulls."""
+        return self.nans_to_nulls() if self._nan_is_null else self
+
     def nans_to_nulls(self: Self) -> Self:
         """Convert NaN to NA."""
         return self
@@ -3007,7 +3049,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             return _get_nan_for_dtype(self.dtype)
 
         # Handle skipna by converting nans to nulls and potentially dropping
-        col = self.nans_to_nulls() if skipna else self
+        col = self._prepare_for_null_handling() if skipna else self
         if col.has_nulls():
             if skipna:
                 col = col.dropna()
@@ -3035,6 +3077,17 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 return _get_nan_for_dtype(self.dtype)
             return _get_nan_for_dtype(col_dtype)
 
+        if (
+            op in {"min", "max"}
+            and uses_arrow_validity(col.dtype)
+            and col.dtype.kind == "f"
+        ):
+            # Arrow extrema ignore valid NaNs when another value exists.
+            # An all-NaN set still returns NaN rather than a masked scalar.
+            col = col.nans_to_nulls()
+            if col.is_all_null:
+                return np.nan
+
         # Perform the actual reduction
         with col.access(mode="read", scope="internal"):
             plc_scalar = plc.reduce.reduce(
@@ -3049,7 +3102,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             result_col = ColumnBase.create(
                 plc.Column.from_scalar(plc_scalar, 1), col_dtype
             )
-        return result_col.element_indexing(0)
+        result = result_col.element_indexing(0)
+        if (
+            uses_masked_float_validity(self.dtype)
+            and not self._nan_is_null
+            and isinstance(result, (float, np.floating))
+            and np.isnan(result)
+        ):
+            # pandas boxes a scalar NaN reduction from a FloatingArray as NA.
+            return pd.NA
+        return result
 
     def _adjust_reduce_result_dtype(
         self,
@@ -3508,6 +3570,24 @@ def as_column(
                 arbitrary = arbitrary.array
             if dtype is None:
                 dtype = arbitrary.dtype
+            if (
+                nan_as_null is not True
+                and dtype.kind == "f"
+                and (
+                    isinstance(arbitrary, pd.arrays.FloatingArray)
+                    or (
+                        uses_arrow_validity(arbitrary.dtype)
+                        and arbitrary.dtype.kind == "f"
+                    )
+                )
+            ):
+                # Import the physical mask before converting floating widths.
+                storage = as_column(
+                    arbitrary.__arrow_array__(), nan_as_null=False
+                )
+                return ColumnBase.create(
+                    storage.plc_column, arbitrary.dtype
+                ).astype(dtype)
             return as_column(
                 pa.array(arbitrary, from_pandas=True),
                 nan_as_null=nan_as_null,
@@ -3903,6 +3983,15 @@ def as_column(
             )
         except (pa.ArrowInvalid, pa.ArrowTypeError) as err:
             if err.args[0].startswith("Could not convert <NA>"):
+                # Preserve valid NaNs while letting pandas apply its pd.NA mask.
+                if (
+                    uses_float_validity(dtype)
+                    and pd.options.future.distinguish_nan_and_na
+                    and not from_pandas
+                ):
+                    return as_column(
+                        pd.array(arbitrary, dtype=dtype), nan_as_null=False
+                    )
                 # nan_as_null=False, but we want to allow pd.NA values
                 arbitrary = pa.array(
                     arbitrary,

@@ -31,6 +31,7 @@ from numba import (
 
 from rmm import RMMError
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.errors import MixedTypeError
 from cudf.pandas import LOADED, Profiler
 from cudf.pandas.fast_slow_proxy import (
@@ -157,6 +158,43 @@ def test_groupby(dataframe):
     gb = df.groupby("a", sort=True)
     got = gb.max()
     tm.assert_frame_equal(expected, got)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
+@pytest.mark.parametrize("distinguish", [False, True])
+@pytest.mark.parametrize(
+    "keys,dropna,state",
+    [
+        ([0, 0, 0, 1, 1, 1], True, _State.SLOW),
+        ([0, 1, 0, 1, 0, 1], True, _State.FAST),
+        ([0, 1, 0, None, None, 1], True, _State.FAST),
+        ([0, 1, 0, None, None, 1], False, _State.SLOW),
+    ],
+)
+def test_arrow_group_median_preserves_nan_order(
+    distinguish, keys, dropna, state, monkeypatch
+):
+    source = pa.array(
+        [np.nan, 2, None, 2, np.nan, None],
+        type=pa.float64(),
+        from_pandas=False,
+    )
+    with pd.option_context("future.distinguish_nan_and_na", distinguish):
+        data = {
+            "key": keys,
+            "value": pd.arrays.ArrowExtensionArray(source),
+        }
+        expected = (
+            pd.DataFrame(data).groupby("key", dropna=dropna)["value"].median()
+        )
+        actual = xpd.DataFrame(data).groupby("key", dropna=dropna)["value"]
+        with monkeypatch.context() as patch:
+            patch.setenv(
+                "CUDF_PANDAS_FAIL_ON_FALLBACK", str(int(state is _State.FAST))
+            )
+            result = actual.median()
+        assert result._fsproxy_state is state
+        tm.assert_series_equal(result._fsproxy_slow, expected)
 
 
 def test_groupby_reflects_parent_frame_mutation():

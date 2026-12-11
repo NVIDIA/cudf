@@ -7,7 +7,7 @@ import itertools
 import operator
 import warnings
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self
 
 import cupy
 import numpy as np
@@ -24,6 +24,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import uses_masked_float_validity
 from cudf.core._internals import copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import (
@@ -41,11 +42,13 @@ from cudf.core.dtype.validators import (
 from cudf.core.mixins import BinaryOperand, Scannable
 from cudf.utils.dtypes import (
     _is_dtypes_object_mixed_with_bool_with_numeric_or_datetime_with_timedelta,
+    cudf_dtype_to_pa_type,
     dtype_from_pylibcudf_column,
     find_common_type,
     is_pandas_nullable_extension_dtype,
 )
 from cudf.utils.performance_tracking import _performance_tracking
+from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.utils import _array_ufunc, _warn_no_dask_cudf
 
 if TYPE_CHECKING:
@@ -61,6 +64,22 @@ if TYPE_CHECKING:
     from cudf._typing import Axis, Dtype, DtypeObj, ScalarLike
     from cudf.core.buffer import Buffer
     from cudf.core.series import Series
+
+
+class _BroadcastScalar(NamedTuple):
+    """A typed scalar that expands only while its result column is computed."""
+
+    value: Any
+    dtype: DtypeObj
+
+    def to_column(self, size: int) -> ColumnBase:
+        if isinstance(self.value, pa.Scalar):
+            scalar = self.value.cast(cudf_dtype_to_pa_type(self.dtype))
+            return ColumnBase.create(
+                plc.Column.from_scalar(pa_scalar_to_plc_scalar(scalar), size),
+                self.dtype,
+            )
+        return as_column(self.value, dtype=self.dtype, length=size)
 
 
 class Frame(BinaryOperand, Scannable, Serializable):
@@ -1784,6 +1803,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
             col,
             (left_column, right_column, reflect, fill_value),
         ) in operands.items():
+            if isinstance(right_column, _BroadcastScalar):
+                right_column = right_column.to_column(len(left_column))
             output_mask: Buffer | None = None
             output_null_count: int | None = None
             left_is_column = isinstance(left_column, ColumnBase)
@@ -1866,19 +1887,16 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
         from cudf.utils.dtypes import get_dtype_of_same_kind
 
-        with access_columns(
-            *(
-                col
-                for left, right, _, _ in operands.values()
-                for col in (left, right)
-                if isinstance(col, ColumnBase)
-            ),
-            mode="read",
-            scope="internal",
-        ):
-            mask = None
-            data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
-            for name, (left, right, _, _) in operands.items():
+        data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
+        for name, (left, right, _, _) in operands.items():
+            if isinstance(right, _BroadcastScalar):
+                right = right.to_column(len(left))
+            with access_columns(
+                *(col for col in (left, right) if isinstance(col, ColumnBase)),
+                mode="read",
+                scope="internal",
+            ):
+                mask = None
                 cupy_inputs = []
                 source_dtype = None
                 for inp in (left, right) if ufunc.nin == 2 else (left,):
@@ -1912,10 +1930,16 @@ class Frame(BinaryOperand, Scannable, Serializable):
                         if source_dtype is not None
                         else None
                     )
-                    data[i][name] = as_column(
-                        out, dtype=target_dtype
+                    result = as_column(
+                        out, dtype=target_dtype, nan_as_null=False
                     ).set_mask(mask_buff, null_count)
-            return data
+                    if (
+                        uses_masked_float_validity(target_dtype)
+                        and not pd.options.future.distinguish_nan_and_na
+                    ):
+                        result = result.nans_to_nulls()
+                    data[i][name] = result
+        return data
 
     # Unary logical operators
     @_performance_tracking

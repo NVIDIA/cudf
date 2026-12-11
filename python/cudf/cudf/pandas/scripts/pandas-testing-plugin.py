@@ -14,6 +14,7 @@ from statistics import median
 
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas.fast_slow_proxy import (
     _fast_function_call,
     _slow_function_call,
@@ -363,8 +364,6 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt64Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt8Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/arrays/integer/test_dtypes.py::test_astype_copy": "TODO: Add a reason for failure",
-    "tests/arrays/integer/test_function.py::test_ufuncs_single_float[False-log]": "AssertionError: ColumnBase are different",
-    "tests/arrays/integer/test_function.py::test_ufuncs_single_float[False-sqrt]": "AssertionError: ColumnBase are different",
     "tests/arrays/interval/test_interval_pyarrow.py::test_from_arrow_from_raw_struct_array": "TODO: Add a reason for failure",
     "tests/arrays/masked/test_arithmetic.py::test_frame[boolean-__floordiv__]": "TODO: Add a reason for failure",
     "tests/arrays/masked/test_arithmetic.py::test_frame[boolean-__rfloordiv__]": "TODO: Add a reason for failure",
@@ -769,7 +768,6 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_arrow.py::test_ops_with_nan_is_na[False]": "assert not np.True_",
     "tests/extension/test_arrow.py::test_pickle_roundtrip[string]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
     "tests/extension/test_arrow.py::test_pow_missing_operand": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_round": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::test_setitem_float_nan_is_na[False]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
     "tests/extension/test_arrow.py::test_str_extract_non_symbolic": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::test_str_repeat_unsupported": "TODO: Add a reason for failure",
@@ -1256,8 +1254,6 @@ NODEIDS_THAT_FAIL = {
     "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_arith_flex_frame_corner[python]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_broadcast_multiindex[numexpr-None]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_broadcast_multiindex[python-None]": "TODO: Add a reason for failure",
-    "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_frame_multiindex_operations_part_align_axis1[numexpr]": "AssertionError: DataFrame.columns are different",
-    "tests/frame/test_arithmetic.py::TestFrameFlexArithmetic::test_frame_multiindex_operations_part_align_axis1[python]": "AssertionError: DataFrame.columns are different",
     "tests/frame/test_arithmetic.py::test_arithmetic_multiindex_align[numexpr]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::test_arithmetic_multiindex_align[python]": "TODO: Add a reason for failure",
     "tests/frame/test_arithmetic.py::test_arithmetic_multiindex_column_align[numexpr]": "AssertionError: DataFrame.columns are different",
@@ -1369,12 +1365,24 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-prod-large_int-True]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-sum-large_int-False]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-sum-large_int-True]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-False]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-True]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-False]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-True]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-False]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-True]": "TODO: Add a reason for failure",
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-False]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-True]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-False]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-True]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-False]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-True]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
     "tests/groupby/aggregate/test_cython.py::test_cythonized_aggers[prod]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cythonized_aggers[sum]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_other.py::test_agg_over_numpy_arrays": "TODO: Add a reason for failure",
@@ -1476,7 +1484,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex::test_is_monotonic[data1-non_lexsorted_data1]": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_constructors.py::TestCategoricalIndexConstructors::test_construction": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_constructors.py::TestCategoricalIndexConstructors::test_construction_disallows_scalar": "TODO: Add a reason for failure",
-    "tests/indexes/categorical/test_equals.py::TestEquals::test_equals_non_category": "AssertionError: assert not True",
     "tests/indexes/categorical/test_indexing.py::TestContains::test_contains_na_dtype[False]": "TODO: Add a reason for failure",
     "tests/indexes/categorical/test_indexing.py::TestContains::test_contains_nan": "TODO: Add a reason for failure",
     "tests/indexes/datetimelike_/test_drop_duplicates.py::TestDropDuplicatesDatetimeIndex::test_drop_duplicates_metadata[-2h]": "AssertionError: assert <DateOffset: hours=-2> == None",
@@ -2039,7 +2046,9 @@ NODEIDS_THAT_FAIL = {
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_date_format": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_different_datetime_formats": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish[False]": "AssertionError: assert 'a,b\\n,c\\n,c\\n3.0,c\\n' == 'a,b\\nnan,c\\n,c\\n3.0,c\\n'",
-    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish_series[False]": "AssertionError: assert ',x\\na,1.0\\nb,\\nc,\\n' == ',x\\na,1.0\\nb,\\nc,nan\\n'",
+    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish_series[False]": "AssertionError: assert ',x\\na,1.0\\nb,\\nc,\\n' == ',x\\na,1.0\\nb,\\nc,nan\\n'"
+    if not PANDAS_GE_31
+    else None,
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_multi_index": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_na_rep": "TODO: Add a reason for failure",
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_with_single_column": "TODO: Add a reason for failure",
@@ -2839,10 +2848,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/methods/test_replace.py::TestSeriesReplace::test_replace_with_dictlike_and_string_dtype[string[pyarrow]]": "TODO: Add a reason for failure",
     "tests/series/methods/test_replace.py::TestSeriesReplace::test_replace_with_dictlike_and_string_dtype[string[python]]": "TODO: Add a reason for failure",
     "tests/series/methods/test_replace.py::test_replace_from_index": "AssertionError: Series are different",
-    "tests/series/methods/test_round.py::TestSeriesRound::test_round_builtin[Float32]": "TODO: Add a reason for failure",
-    "tests/series/methods/test_round.py::TestSeriesRound::test_round_builtin[Float64]": "TODO: Add a reason for failure",
-    "tests/series/methods/test_round.py::TestSeriesRound::test_round_numpy_with_nan[Float32]": "TODO: Add a reason for failure",
-    "tests/series/methods/test_round.py::TestSeriesRound::test_round_numpy_with_nan[Float64]": "TODO: Add a reason for failure",
     "tests/series/methods/test_sort_index.py::TestSeriesSortIndex::test_sort_index_na_position": "AssertionError: Series.index are different",
     "tests/series/methods/test_sort_index.py::TestSeriesSortIndexKey::test_sort_index_na_position_key[None]": "AssertionError: Series.index are different",
     "tests/series/methods/test_truncate.py::TestTruncate::test_truncate_datetimeindex_tz": "AssertionError: Series.index are different",

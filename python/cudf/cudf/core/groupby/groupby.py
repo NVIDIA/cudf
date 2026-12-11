@@ -9,6 +9,7 @@ import textwrap
 import warnings
 from collections.abc import Mapping
 from functools import cached_property, singledispatch
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import cupy as cp
@@ -19,6 +20,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 from cudf.api.types import is_list_like, is_scalar
+from cudf.core._compat import uses_float_validity, uses_masked_float_validity
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -625,7 +627,19 @@ class GroupBy(Serializable, Reducible, Scannable):
         # erases below.
         self._obj_original = obj
         if get_option("mode.pandas_compatible"):
-            obj = obj.nans_to_nulls()
+            if any(uses_float_validity(col.dtype) for col in obj._columns):
+                # Float extension columns carry an independent validity bitmap.
+                # A valid NaN participates in reductions even with skipna=True.
+                obj = obj._from_data_like_self(
+                    obj._data._from_columns_like_self(
+                        col.copy(deep=False)
+                        if uses_float_validity(col.dtype)
+                        else col.nans_to_nulls()
+                        for col in obj._columns
+                    )
+                )
+            else:
+                obj = obj.nans_to_nulls()
         self.obj = obj
         self._as_index = as_index
         self._by = by.copy(deep=True) if isinstance(by, _Grouping) else by
@@ -824,17 +838,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             .agg("size")
         )
         obj_dtype = getattr(self.obj, "dtype", None)
+        # groupby.agg currently loses the extension dtype of the size.
+        count_dtype = None
         if isinstance(obj_dtype, pd.ArrowDtype):
-            # TODO: Remove once groupby.agg preserves pandas extension dtypes.
-            arrow_dtype = pd.ArrowDtype(pa.int64())
-            if isinstance(result, Series):
-                result._column = ColumnBase.create(
-                    result._column.plc_column, arrow_dtype
-                )
-            elif "size" in result._column_names:
-                result._data["size"] = ColumnBase.create(
-                    result._data["size"].plc_column, arrow_dtype
-                )
+            count_dtype = pd.ArrowDtype(pa.int64())
         elif (
             isinstance(obj_dtype, pd.StringDtype)
             and obj_dtype.storage == "pyarrow"
@@ -847,16 +854,17 @@ class GroupBy(Serializable, Reducible, Scannable):
             # Series.groupby.size() returns Int64 for ``string[pyarrow]``
             # and for masked (Int*/UInt*/Float*/boolean) dtypes
             # (pandas GH#54132).
-            int64_dtype = pd.Int64Dtype()
+            count_dtype = pd.Int64Dtype()
+        if count_dtype is not None:
             if isinstance(result, Series):
                 result = Series._from_column(
-                    ColumnBase.create(result._column.plc_column, int64_dtype),
+                    ColumnBase.create(result._column.plc_column, count_dtype),
                     name=result.name,
                     index=result.index,
                 )
             elif "size" in result._column_names:
                 result._data["size"] = ColumnBase.create(
-                    result._data["size"].plc_column, int64_dtype
+                    result._data["size"].plc_column, count_dtype
                 )
         if not self._as_index:
             result = result.rename("size").reset_index()
@@ -1058,6 +1066,23 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         return offsets, key_columns, value_columns
 
+    def _group_contains_nan_and_number(self, col: ColumnBase) -> bool:
+        is_nan = col.isnan()
+        if col.null_count:
+            is_nan = is_nan.set_mask(*col.notnull().as_mask())
+        # A retained group has both kinds if it has two distinct valid flags.
+        with (
+            is_nan.access(mode="read", scope="internal"),
+            self._groupby as groupby,
+        ):
+            request = plc.groupby.GroupByRequest(
+                is_nan.plc_column,
+                [plc.aggregation.nunique(plc.types.NullPolicy.EXCLUDE)],
+            )
+            _, results = groupby.aggregate([request])
+        counts = ColumnBase.create(results[0].columns()[0], SIZE_TYPE_DTYPE)
+        return (counts == 2).any()
+
     def _aggregate(
         self, values: tuple[ColumnBase, ...], aggregations
     ) -> tuple[
@@ -1068,7 +1093,9 @@ class GroupBy(Serializable, Reducible, Scannable):
         included_aggregations = []
         column_included = []
         requests = []
+        request_values = []
         result_columns: list[list[plc.Column]] = []
+        pandas_compatible = get_option("mode.pandas_compatible")
 
         for i, (col, aggs) in enumerate(
             zip(values, aggregations, strict=True)
@@ -1088,13 +1115,45 @@ class GroupBy(Serializable, Reducible, Scannable):
                     or agg_obj.kind in valid_aggregations
                 ):
                     included_aggregations_i.append((agg, agg_obj.kind))
-                    col_aggregations.append(agg_obj.plc_obj)
+                    nan_handling = None
+                    if pandas_compatible and uses_float_validity(col.dtype):
+                        if agg_obj.kind == "QUANTILE":
+                            nan_handling = "QUANTILE"
+                        elif agg_obj.kind in {"MIN", "MAX"} and col.nan_count:
+                            nan_handling = agg_obj.kind
+                        elif (
+                            agg_obj.kind == "MEDIAN"
+                            and isinstance(col.dtype, pd.ArrowDtype)
+                            and 0 < col.nan_count < col.valid_count
+                            and self._group_contains_nan_and_number(col)
+                        ):
+                            # pandas' selection algorithm depends on the
+                            # positions of NaNs among the numeric values.
+                            raise NotImplementedError(
+                                "Arrow group medians with valid NaNs and "
+                                "numeric values require pandas"
+                            )
+                    col_aggregations.append((nan_handling, agg_obj.plc_obj))
             included_aggregations.append(included_aggregations_i)
             result_columns.append([])
-            if col_aggregations:
+            for nan_handling, batch in itertools.groupby(
+                col_aggregations, itemgetter(0)
+            ):
+                if nan_handling == "QUANTILE":
+                    # Quantiles exclude NaNs even when the mask marks them valid.
+                    input_col = col.nans_to_nulls()
+                elif nan_handling is not None:
+                    # pandas initializes floating extension extrema with +/-inf.
+                    replacement = np.inf if nan_handling == "MIN" else -np.inf
+                    input_col = col.where(
+                        col.notnan(), replacement, inplace=False
+                    )
+                else:
+                    input_col = col
+                request_values.append(input_col)
                 requests.append(
                     plc.groupby.GroupByRequest(
-                        col.plc_column, col_aggregations
+                        input_col.plc_column, [agg for _, agg in batch]
                     )
                 )
                 column_included.append(i)
@@ -1105,7 +1164,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
 
         key_dtypes = [col.dtype for col in self.grouping._key_columns]
-        with access_columns(*values, mode="read", scope="internal"):
+        with access_columns(*request_values, mode="read", scope="internal"):
             with self._groupby as plc_groupby:
                 keys, results = (
                     plc_groupby.scan(requests)
@@ -1114,7 +1173,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 )
 
         for i, result in zip(column_included, results, strict=True):
-            result_columns[i] = result.columns()
+            result_columns[i].extend(result.columns())
 
         return (
             result_columns,
@@ -1400,6 +1459,26 @@ class GroupBy(Serializable, Reducible, Scannable):
                     result_col = result_col - 1
                 if cast_dtype is not None:
                     result_col = result_col.astype(cast_dtype)
+                if (
+                    agg_kind == "MEDIAN"
+                    and get_option("mode.pandas_compatible")
+                    and uses_float_validity(orig_dtype)
+                ):
+                    result_col = result_col.astype(orig_dtype).nans_to_nulls()
+                elif (
+                    get_option("mode.pandas_compatible")
+                    and uses_masked_float_validity(orig_dtype)
+                    and uses_masked_float_validity(result_col.dtype)
+                ):
+                    if (
+                        agg_kind in {"MEAN", "STD", "VAR"}
+                        and result_col.dtype != orig_dtype
+                    ):
+                        result_col = result_col.astype(orig_dtype)
+                    # pandas applies the current construction policy to the
+                    # new floating result, independently of the input mask.
+                    if not pd.options.future.distinguish_nan_and_na:
+                        result_col = result_col.nans_to_nulls()
                 data[key] = result_col
         # Preserve the column axis label-dtype/level_names from the source
         # DataFrame so that aggregations such as ``nunique`` keep the column
@@ -3372,8 +3451,9 @@ class GroupBy(Serializable, Reducible, Scannable):
         interpolation method (``exact`` is ``True`` for ``lower``/``higher``/
         ``nearest``, where the quantile is an actual element of the input):
 
-        * numpy / pyarrow integer columns -> ``int64`` when ``exact`` else
-          ``float64``; numpy / pyarrow floating columns -> always ``float64``.
+        * NumPy and pre-3.1 PyArrow integer columns produce ``int64`` when
+          ``exact``, otherwise ``float64``. Their floating columns produce
+          ``float64``. PyArrow floating columns retain their dtype in pandas 3.1.
         * pandas nullable (masked) integer columns -> keep their dtype when
           ``exact`` else ``Float64``; nullable floating columns -> always keep
           their dtype (e.g. ``Float32`` stays ``Float32``).
@@ -3382,6 +3462,8 @@ class GroupBy(Serializable, Reducible, Scannable):
         """
         if orig_dtype is None:
             return None
+        if uses_float_validity(orig_dtype):
+            return orig_dtype
         if is_pandas_nullable_numpy_dtype(orig_dtype) and not isinstance(
             orig_dtype, pd.ArrowDtype
         ):
@@ -3391,8 +3473,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             if orig_dtype.kind in "iu":
                 return orig_dtype if exact else pd.Float64Dtype()
             return None
-        # numpy and pyarrow-backed columns do not preserve their dtype; the
-        # result is always numpy-backed.
+        # Remaining numeric results use a NumPy dtype.
         if orig_dtype.kind == "f":
             return np.dtype(np.float64)
         if orig_dtype.kind in "iu":
@@ -4520,7 +4601,7 @@ class _Grouping(Serializable):
         self._series_key_column_names = dict(series_key_column_names or {})
         self._handle_by_or_level(by, level)
 
-        # pandas treats NaN and null group keys identically, and labels an
+        # pandas treats NumPy float NaN and null keys identically, and labels an
         # all-null object key with a float64 NaN. Externally supplied key
         # columns (e.g. a Series or array passed as ``by``) also bypass the
         # ``nans_to_nulls`` conversion applied to ``obj``. Normalize the key
@@ -4541,7 +4622,7 @@ class _Grouping(Serializable):
                 and col.null_count == len(col)
             ):
                 col = column_empty(len(col), np.dtype("float64"))
-            normalized.append(col.nans_to_nulls())
+            normalized.append(col._prepare_for_null_handling())
         self._key_columns = normalized
 
         if len(obj) and not len(self._key_columns):

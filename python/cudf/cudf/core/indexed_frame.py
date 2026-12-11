@@ -40,6 +40,7 @@ from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
     ColumnBase,
+    DecimalColumn,
     access_columns,
     as_column,
     column_empty,
@@ -152,6 +153,10 @@ doc_binop_template = textwrap.dedent(
     ----------
     other : scalar, sequence, Series, or DataFrame
         Any single or multiple element data structure, or list-like object.
+        In pandas-compatible mode with pandas 3.1 or later, cast a
+        numeric categorical Series with
+        ``other.astype(other.cat.categories.dtype)`` to perform arithmetic
+        on its category values across DataFrame columns.
     axis : int or string
         Only ``0`` is supported for series, ``1`` or ``columns`` supported
         for dataframe
@@ -4404,12 +4409,7 @@ class IndexedFrame(Frame):
         cols = (
             col.round(decimals[name], how=how)
             if name in decimals
-            and (
-                col.dtype.kind in "fiu"
-                or isinstance(
-                    col.dtype, (cudf.Decimal32Dtype, cudf.Decimal64Dtype)
-                )
-            )
+            and (col.dtype.kind in "fiu" or isinstance(col, DecimalColumn))
             else col.copy(deep=True)
             for name, col in self._column_labels_and_values
         )
@@ -4716,7 +4716,7 @@ class IndexedFrame(Frame):
                 thresh = len(df)
 
         for name, col in df._column_labels_and_values:
-            check_col = col.nans_to_nulls()
+            check_col = col._prepare_for_null_handling()
             no_threshold_valid_count = check_col.valid_count < thresh
             if no_threshold_valid_count:
                 continue
@@ -4744,7 +4744,9 @@ class IndexedFrame(Frame):
         if len(subset) == 0:
             return self.copy(deep=True)
 
-        data_columns = [col.nans_to_nulls() for col in self._columns]
+        data_columns = [
+            col._prepare_for_null_handling() for col in self._columns
+        ]
         columns = [*self.index._columns, *data_columns]
         original_dtypes = [col.dtype for col in columns]
         keys = self._positions_from_column_names(subset)

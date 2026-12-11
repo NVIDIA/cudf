@@ -4,9 +4,13 @@ import operator
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
+from rmm.statistics import get_statistics, statistics
+
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -410,6 +414,41 @@ def test_df_sr_binop(psr, colnames, binary_op):
         assert_eq(expect, got)
 
 
+@pytest.mark.skipif(
+    not PANDAS_GE_31,
+    reason="Column-wise extension-array dispatch starts in pandas 3.1",
+)
+@pytest.mark.parametrize(
+    "left_dtype", ["float32", "Float32", "float64", "Float64"]
+)
+@pytest.mark.parametrize(
+    "right_dtype",
+    [
+        "Float64",
+        "Int64",
+        pd.ArrowDtype(pa.int64()),
+        pd.ArrowDtype(pa.float32()),
+    ],
+)
+@pytest.mark.parametrize("values", [[5, None], [5, 0], [5, 2]])
+@pytest.mark.parametrize("op", [operator.add, operator.mul, operator.pow])
+@pytest.mark.parametrize("labels", [["a", "b"], ["a", "c"]])
+def test_dataframe_series_nullable_column_alignment(
+    left_dtype, right_dtype, values, op, labels
+):
+    pdf = pd.DataFrame(
+        {"a": [1.0, 2.0], "b": [3.0, 4.0]},
+        index=pd.Index(["row_a", "row_b"], name="rows"),
+        dtype=left_dtype,
+    )
+    psr = pd.Series(values, index=labels, dtype=right_dtype)
+
+    expected = op(pdf, psr)
+    result = op(cudf.from_pandas(pdf), cudf.from_pandas(psr))
+
+    assert_eq(expected, result)
+
+
 @pytest.mark.parametrize(
     "op",
     [
@@ -732,3 +771,103 @@ def test_binop_dot_nullable_extension_dtype_with_nulls_not_supported(
         other = cudf.Series([1, None], index=["a", "b"], dtype="Int32")
     with pytest.raises(NotImplementedError, match="nullable extension"):
         df.dot(other)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize(
+    "left_dtype,right_dtype",
+    [
+        (pd.ArrowDtype(pa.bool_()), "Int64"),
+        (pd.ArrowDtype(pa.int64()), "boolean"),
+        ("boolean", pd.ArrowDtype(pa.int64())),
+        ("Int64", pd.ArrowDtype(pa.bool_())),
+    ],
+)
+@pytest.mark.parametrize(
+    "op",
+    [
+        operator.add,
+        operator.sub,
+        operator.mul,
+        operator.truediv,
+        operator.floordiv,
+        operator.pow,
+    ],
+)
+@pytest.mark.parametrize("labels", [["a", "b"], ["b", "c"]])
+def test_dataframe_series_arrow_boolean_arithmetic_raises(
+    left_dtype, right_dtype, op, labels
+):
+    left_is_bool = cudf.dtype(left_dtype).kind == "b"
+    right_is_bool = cudf.dtype(right_dtype).kind == "b"
+    values = [True, False, None] if left_is_bool else [1, 0, None]
+    pdf = pd.DataFrame(
+        {name: pd.Series(values, dtype=left_dtype) for name in "ab"}
+    )
+    psr = pd.Series(
+        [True if right_is_bool else 1, None], index=labels, dtype=right_dtype
+    )
+    with pytest.raises(TypeError):
+        op(pdf, psr)
+    with pytest.raises(TypeError):
+        op(cudf.from_pandas(pdf), cudf.from_pandas(psr))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize("left_dtype", ["int64", "Int64"])
+@pytest.mark.parametrize("labels", [["a", "b"], ["b", "c"]])
+@pytest.mark.parametrize(
+    "op", [operator.add, operator.mul, operator.floordiv, operator.pow]
+)
+def test_dataframe_series_boolean_arithmetic(left_dtype, labels, op):
+    pdf = pd.DataFrame({"a": [1, 0, 2], "b": [1, 0, 2]}, dtype=left_dtype)
+    psr = pd.Series([True, None], index=labels, dtype="boolean")
+    expected = op(pdf, psr)
+    actual = op(cudf.from_pandas(pdf), cudf.from_pandas(psr))
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable broadcasting"
+)
+@pytest.mark.parametrize(
+    "op", [operator.sub, operator.truediv, operator.floordiv, operator.pow]
+)
+def test_dataframe_series_boolean_unsupported_arithmetic(op):
+    pdf = pd.DataFrame({"a": [True, False, None]}, dtype="boolean")
+    psr = pd.Series([True], index=["a"], dtype="boolean")
+    with pytest.raises((TypeError, NotImplementedError)):
+        op(pdf, psr)
+    with pytest.raises((TypeError, NotImplementedError)):
+        op(cudf.from_pandas(pdf), cudf.from_pandas(psr))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable Series broadcast"
+)
+@pytest.mark.parametrize("nullable", [False, True])
+def test_frame_series_broadcast_memory(nullable):
+    dtype = "Int64" if nullable else "float64"
+    values = np.arange(16384, dtype="int64")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({i: values for i in range(32)}, dtype=dtype)
+        other = cudf.Series(range(32), dtype=dtype, index=frame.columns)
+        with statistics():
+            result = (
+                frame + other if nullable else frame.add(other, fill_value=0)
+            )
+            counts = get_statistics()
+        # Temporary GPU columns should not occupy another entire result frame.
+        assert counts.peak_bytes - counts.current_bytes < values.nbytes * 4
+        if not nullable:
+            operands, _, _ = frame._make_operands_and_index_for_binop(
+                other, "__add__", fill_value=0
+            )
+            assert all(
+                np.isscalar(right) for _, right, _, _ in operands.values()
+            )
+        assert result.iloc[-1, -1] == values[-1] + 31

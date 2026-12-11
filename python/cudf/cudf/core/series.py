@@ -810,7 +810,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         >>> series.hasnans
         True
         """
-        return self._column.has_nulls(include_nan=True)
+        return self._column.has_nulls(include_nan=self._column._nan_is_null)
 
     @_performance_tracking
     def drop(

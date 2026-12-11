@@ -1594,8 +1594,9 @@ class Index(SingleColumnFrame):
         if not self.hasnans:
             return self.copy(deep=False)
 
-        # Convert nans to nulls to be consistent with IndexedFrame.dropna
-        data_columns = [col.nans_to_nulls() for col in self._columns]
+        data_columns = [
+            col._prepare_for_null_handling() for col in self._columns
+        ]
         original_dtypes = [col.dtype for col in self._columns]
         result_columns = self._drop_nulls_columns(
             data_columns,
@@ -1825,11 +1826,18 @@ class Index(SingleColumnFrame):
 
         self_is_categorical = isinstance(self, CategoricalIndex)
         other_is_categorical = isinstance(other, CategoricalIndex)
-        if self_is_categorical and not other_is_categorical:
-            other = other.astype(self.dtype)
-            check_dtypes = True
-        elif other_is_categorical and not self_is_categorical:
-            self = self.astype(other.dtype)
+        if self_is_categorical != other_is_categorical:
+            categorical, plain = (
+                (self, other) if self_is_categorical else (other, self)
+            )
+            recoded = plain.astype(categorical.dtype)
+            # Encoding a value outside the categories introduces a missing code.
+            if (
+                recoded._column.null_count
+                and recoded._column.valid_count < plain._column.count
+            ):
+                return False
+            self, other = categorical, recoded
             check_dtypes = True
         elif (
             not self_is_categorical
@@ -2126,10 +2134,10 @@ class Index(SingleColumnFrame):
 
     notnull = notna
 
-    @cached_property
+    @property
     @_performance_tracking
     def hasnans(self) -> bool:
-        return self._column.has_nulls(include_nan=True)
+        return self._column.has_nulls(include_nan=self._column._nan_is_null)
 
     @_performance_tracking
     def argsort(

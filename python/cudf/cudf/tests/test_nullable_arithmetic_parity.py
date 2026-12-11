@@ -1,0 +1,277 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import operator
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pytest
+
+import cudf
+from cudf.core._compat import PANDAS_GE_31
+from cudf.testing import assert_eq
+
+
+@pytest.mark.parametrize(
+    "op",
+    [
+        operator.eq,
+        operator.ne,
+        operator.lt,
+        operator.le,
+        operator.gt,
+        operator.ge,
+    ],
+)
+@pytest.mark.parametrize("left_dtype", ["int64", "float64"])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "Int8",
+        "UInt64",
+        "Float32",
+        pd.ArrowDtype(pa.int32()),
+        pd.ArrowDtype(pa.float64()),
+    ],
+)
+def test_numpy_series_comparison_with_nullable_series(op, left_dtype, dtype):
+    left = pd.Series([1, 2, 3], dtype=left_dtype)
+    if left_dtype == "float64":
+        left.iloc[0] = np.nan
+    right = pd.Series([1, 2, None], dtype=dtype)
+    expected = op(left, right)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = op(cudf.from_pandas(left), cudf.from_pandas(right))
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype", ["bool", "boolean", pd.ArrowDtype(pa.bool_())]
+)
+@pytest.mark.parametrize(
+    "data", [[[True, None], [False, None]], [[None, None], [None, None]]]
+)
+def test_boolean_frame_constructor_preserves_nullable_mask(dtype, data):
+    expected = pd.DataFrame(data, dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(data, dtype=dtype)
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("source_dtype", ["str", "string"])
+@pytest.mark.parametrize("dtype", ["boolean", pd.ArrowDtype(pa.bool_())])
+@pytest.mark.parametrize("start,stop", [(0, 6), (1, 5), (2, 6)])
+def test_nullable_boolean_cast_preserves_sliced_string_mask(
+    source_dtype, dtype, start, stop
+):
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = (
+            cudf.Series(["", None, "x", "", None, "y"], dtype=source_dtype)
+            .iloc[start:stop]
+            .astype(dtype)
+        )
+    expected = pd.Series(
+        [False, None, True, False, None, True], dtype=dtype
+    ).iloc[start:stop]
+    assert_eq(actual, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 adds Series fill_value broadcasting"
+)
+@pytest.mark.parametrize("op", ["add", "sub", "mul"])
+@pytest.mark.parametrize("mismatched", [False, True])
+def test_frame_series_fill_value_preserves_both_missing(op, mismatched):
+    frame = pd.DataFrame({"a": [1.0, np.nan], "b": [np.nan, 4.0]})
+    other = pd.Series(
+        [np.nan, 2.0], index=["a", "c"] if mismatched else ["a", "b"]
+    )
+    expected = getattr(frame, op)(other, fill_value=5)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = getattr(cudf.from_pandas(frame), op)(
+            cudf.from_pandas(other), fill_value=5
+        )
+    assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize(
+    "dtype,values", [("Int64", [1, 2]), ("str", ["a", "b"])]
+)
+def test_categorical_extension_categories_equals(dtype, values):
+    categories = pd.Index(values, dtype=dtype)
+    first = pd.Series(pd.Categorical.from_codes([0, -1, 1], categories))
+    second = pd.Series(pd.Categorical.from_codes([1, -1, 0], categories))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(first)
+        assert actual.equals(cudf.from_pandas(first))
+        assert not actual.equals(cudf.from_pandas(second))
+        assert_eq(actual == values[0], first == values[0])
+        numbers = pd.Series([1, 0, 1])
+        assert_eq(cudf.from_pandas(numbers) == actual, numbers == first)
+        assert_eq(actual == cudf.from_pandas(numbers), first == numbers)
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_disjoint_categories_preserve_nullable_float_validity(op):
+    numbers = pd.Series(
+        pd.arrays.FloatingArray(
+            np.array([np.nan, np.nan, 1.0]), np.array([False, True, False])
+        )
+    )
+    categories = pd.Series(
+        pd.Categorical.from_codes([0, 0, -1], pd.Index(["x"], dtype="str"))
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = op(
+            cudf.from_pandas(numbers, nan_as_null=False),
+            cudf.from_pandas(categories),
+        )
+    assert_eq(actual, op(numbers, categories))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="nullable Series broadcast")
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_frame_comparison_with_arrow_boolean_series(compatible, op):
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series(
+        [True, False], index=frame.columns, dtype="bool[pyarrow]"
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = op(
+            cudf.DataFrame(frame),
+            cudf.Series(
+                [True, False], index=frame.columns, dtype=series.dtype
+            ),
+        )
+    assert_eq(actual, op(frame, series), check_dtype=compatible)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Series fill-value alignment"
+)
+@pytest.mark.parametrize("frame_dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "series_dtype", ["int32", "int64", "float32", "float64"]
+)
+@pytest.mark.parametrize("labels", [["y"], ["x", "y"], ["x"]])
+@pytest.mark.parametrize("op", ["add", "rsub"])
+def test_frame_series_fill_promotes_aligned_integer_operand(
+    frame_dtype, series_dtype, labels, op
+):
+    frame = pd.DataFrame(
+        {"x": [1.0, np.nan], "z": [2.0, 3.0]}, dtype=frame_dtype
+    )
+    series = pd.Series(
+        range(2, 2 + len(labels)), index=labels, dtype=series_dtype
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = getattr(cudf.from_pandas(frame), op)(
+            cudf.from_pandas(series), axis="columns", fill_value=0.5
+        )
+    assert_eq(
+        actual, getattr(frame, op)(series, axis="columns", fill_value=0.5)
+    )
+
+
+def test_numeric_categorical_series_broadcast_values():
+    pdf = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    rhs = pd.Series([10, 20], dtype="category", index=pdf.columns)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(pdf)
+        other = cudf.from_pandas(rhs)
+        if PANDAS_GE_31:
+            with pytest.raises(TypeError, match="category"):
+                pdf.add(rhs)
+            with pytest.raises(
+                NotImplementedError, match=r"cat\.categories\.dtype"
+            ):
+                frame.add(other)
+        else:
+            assert_eq(frame.add(other), pdf.add(rhs))
+        assert_eq(
+            frame.add(other.astype(other.cat.categories.dtype)),
+            pdf.add(rhs.astype(rhs.cat.categories.dtype)),
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 extension broadcasting"
+)
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("reordered", [False, True])
+def test_arrow_boolean_series_broadcast(op, compatible, reordered):
+    frame = pd.DataFrame({"b": [True, False], "a": [False, True]})
+    labels = frame.columns[::-1] if reordered else frame.columns
+    series = pd.Series([True, False], index=labels, dtype="bool[pyarrow]")
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = op(cudf.from_pandas(frame), cudf.from_pandas(series))
+    assert_eq(op(frame, series), actual)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN semantics")
+@pytest.mark.parametrize("op", [operator.eq, operator.ne, operator.lt])
+@pytest.mark.parametrize("dtype", ["float32[pyarrow]", "float64[pyarrow]"])
+def test_arrow_float_series_broadcast_preserves_stored_nan(op, dtype):
+    frame = pd.DataFrame(
+        {"nan": [0.0, 2.0], "null": [1.0, 3.0], "value": [2.0, 4.0]}
+    )
+    option = "future.distinguish_nan_and_na"
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context(option, True):
+            series = pd.Series(
+                [np.nan, pd.NA, 2.0], index=frame.columns, dtype=dtype
+            )
+            rhs = cudf.from_pandas(series)
+        with pd.option_context(option, False):
+            assert_eq(op(frame, series), op(cudf.from_pandas(frame), rhs))
+            assert_eq(series, rhs)
+
+
+@pytest.mark.parametrize("source_dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "target_dtype", [None, "Float32", "Float64", "float32[pyarrow]"]
+)
+@pytest.mark.parametrize("nan_as_null", [None, False, True])
+def test_from_pandas_float_preserves_existing_mask(
+    source_dtype, target_dtype, nan_as_null
+):
+    array = pd.arrays.FloatingArray(
+        np.array([np.nan, 0, 1.5], dtype=source_dtype),
+        np.array([False, True, False]),
+    )
+    source = pd.Series(array)
+    if target_dtype is None:
+        result = cudf.from_pandas(source, nan_as_null=nan_as_null)
+    else:
+        result = cudf.Series(
+            source, dtype=target_dtype, nan_as_null=nan_as_null
+        )
+    assert result.dtype == (
+        source.dtype
+        if target_dtype is None
+        else pd.Series(dtype=target_dtype).dtype
+    )
+    stored = result.to_arrow()
+    assert stored.is_valid().to_pylist() == [
+        nan_as_null is not True,
+        False,
+        True,
+    ]
+    assert stored[2].as_py() == 1.5
+    if nan_as_null is not True:
+        assert np.isnan(stored[0].as_py())
+
+
+@pytest.mark.parametrize(
+    "finite,expected", [(1.5, True), (1e100, False), (None, True)]
+)
+def test_float_narrowing_checks_finite_values_with_valid_nan(finite, expected):
+    values = [np.nan, np.inf, -np.inf, None, finite]
+    with cudf.option_context("mode.pandas_compatible", True):
+        column = cudf.Series(
+            values, dtype="Float64", nan_as_null=False
+        )._column
+        assert column.can_cast_safely(pd.Float32Dtype()) == expected

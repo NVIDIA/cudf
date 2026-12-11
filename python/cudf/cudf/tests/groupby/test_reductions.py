@@ -1771,3 +1771,24 @@ def test_groupby_arrow_extrema_with_valid_nan(dtype, distinguish):
             .to_pandas(),
             py_missing.groupby(keys[3:9]).median(),
         )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
+def test_arrow_group_median_with_separate_nan_and_numeric_groups():
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        frame = pd.DataFrame(
+            {
+                "key": pd.Series([1, 0, 1, 0, None, None], dtype="Int64"),
+                "value": pd.Series(
+                    [np.nan, 2, None, 4, np.nan, 5], dtype="float64[pyarrow]"
+                ),
+            }
+        )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = (
+            cudf.from_pandas(frame)
+            .groupby("key", sort=True)["value"]
+            .agg(["median", "min", "count"])
+        )
+    expected = frame.groupby("key")["value"].agg(["median", "min", "count"])
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)

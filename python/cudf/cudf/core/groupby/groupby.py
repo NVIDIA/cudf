@@ -1066,6 +1066,23 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         return offsets, key_columns, value_columns
 
+    def _group_contains_nan_and_number(self, col: ColumnBase) -> bool:
+        is_nan = col.isnan()
+        if col.null_count:
+            is_nan = is_nan.set_mask(*col.notnull().as_mask())
+        # A retained group has both kinds if it has two distinct valid flags.
+        with (
+            is_nan.access(mode="read", scope="internal"),
+            self._groupby as groupby,
+        ):
+            request = plc.groupby.GroupByRequest(
+                is_nan.plc_column,
+                [plc.aggregation.nunique(plc.types.NullPolicy.EXCLUDE)],
+            )
+            _, results = groupby.aggregate([request])
+        counts = ColumnBase.create(results[0].columns()[0], SIZE_TYPE_DTYPE)
+        return (counts == 2).any()
+
     def _aggregate(
         self, values: tuple[ColumnBase, ...], aggregations
     ) -> tuple[
@@ -1108,6 +1125,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                             agg_obj.kind == "MEDIAN"
                             and isinstance(col.dtype, pd.ArrowDtype)
                             and 0 < col.nan_count < col.valid_count
+                            and self._group_contains_nan_and_number(col)
                         ):
                             # pandas' selection algorithm depends on the
                             # positions of NaNs among the numeric values.

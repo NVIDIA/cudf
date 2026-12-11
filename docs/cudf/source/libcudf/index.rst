@@ -6,6 +6,7 @@ libcudf
    :caption: Contents:
 
    api_docs/index.rst
-   developer_guide/DEVELOPER_GUIDE
+   environment_variables
+   developer_guide/index
    md_regex
    unicode_limitations

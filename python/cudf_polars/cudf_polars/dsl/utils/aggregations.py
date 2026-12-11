@@ -17,12 +17,12 @@ import pylibcudf as plc
 from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr, ir
 from cudf_polars.dsl.expressions.base import ExecutionContext
-from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.traversal import CachingVisitor, reuse_if_unchanged, traversal
 
 if TYPE_CHECKING:
-    from collections.abc import Callable, Generator, Iterable, Sequence
+    from collections.abc import Callable, Generator, Iterable, Mapping, Sequence
 
-    from cudf_polars.typing import Schema
+    from cudf_polars.typing import GenericTransformer, Schema
 
 __all__ = ["apply_pre_evaluation", "decompose_aggs", "decompose_single_agg"]
 
@@ -77,6 +77,28 @@ def replace_nulls(col: expr.Expr, value: Any, *, is_top: bool) -> expr.Expr:
     return expr.UnaryFunction(
         col.dtype, "fill_null", (), col, expr.Literal(col.dtype, value)
     )
+
+
+def _replace_slice_with_agg(
+    node: expr.Expr,
+    rec: GenericTransformer[expr.Expr, expr.Expr, Mapping[str, expr.Agg]],
+) -> expr.Expr:
+    agg = rec.state["agg"]
+    if (
+        isinstance(node, expr.Slice)
+        and isinstance(node.children[0], expr.Col)
+        and (node.offset, node.length) == (0 if agg.name == "first" else -1, 1)
+    ):
+        (child,) = node.children
+        return expr.Agg(node.dtype, agg.name, agg.options, agg.context, child)
+    if isinstance(node, expr.UnaryFunction) and node.name == "set_sorted":
+        # Sortedness within a group does not imply sortedness across groups.
+        return node
+    if node.is_pointwise and all(
+        isinstance(c, expr.Literal) for c in node.children[1:]
+    ):
+        return reuse_if_unchanged(node, rec)
+    return node
 
 
 def decompose_single_agg(
@@ -260,6 +282,45 @@ def decompose_single_agg(
         return [(sum_agg, True)], named_expr.reconstruct(
             expr.Cast(dtype, True, expr.Col(dtype, sum_name))  # noqa: FBT003
         )
+    if (
+        isinstance(agg, expr.BooleanFunction)
+        and agg.name == expr.BooleanFunction.Name.HasNulls
+    ):
+        (child,) = agg.children
+
+        is_null_bool = expr.BooleanFunction(
+            DataType(pl.Boolean()),
+            expr.BooleanFunction.Name.IsNull,
+            (),
+            child,
+        )
+        count_dtype = DataType(pl.UInt32())
+        sum_name = next(name_generator)
+        sum_agg = expr.NamedExpr(
+            sum_name,
+            expr.Agg(
+                count_dtype,
+                "sum",
+                (),
+                context,
+                expr.Cast(count_dtype, True, is_null_bool),  # noqa: FBT003
+            ),
+        )
+        # The sum is null for an empty group or window, which has no nulls.
+        null_count = expr.UnaryFunction(
+            count_dtype,
+            "fill_null",
+            (),
+            expr.Cast(count_dtype, True, expr.Col(count_dtype, sum_name)),  # noqa: FBT003
+            expr.Literal(count_dtype, 0),
+        )
+        has_nulls = expr.BinOp(
+            agg.dtype,
+            plc.binaryop.BinaryOperator.GREATER,
+            null_count,
+            expr.Literal(count_dtype, 0),
+        )
+        return [(sum_agg, True)], named_expr.reconstruct(has_nulls)
     if isinstance(agg, expr.Col):
         # TODO: collect_list produces null for empty group in libcudf, empty list in polars.
         # But we need the nested value type, so need to track proper dtypes in our DSL.
@@ -291,6 +352,17 @@ def decompose_single_agg(
             child = agg.children[0]
         else:
             (child,) = agg.children
+        if context == ExecutionContext.GROUPBY and agg.name in {"first", "last"}:
+            # Polars plans x.f().first() as x.slice(0, 1).f().first(). Rewrite
+            # it as f(x.first()), so f runs on the same row as in Polars.
+            value = CachingVisitor(_replace_slice_with_agg, state={"agg": agg})(child)
+            if value != child:
+                return decompose_single_agg(
+                    named_expr.reconstruct(value),
+                    name_generator,
+                    is_top=is_top,
+                    context=context,
+                )
         if (
             context == ExecutionContext.GROUPBY
             and agg.name in {"first", "last"}
@@ -303,7 +375,9 @@ def decompose_single_agg(
                     is_top=False,
                     context=context,
                 )
-                if any(nested_agg for _, nested_agg in child_aggs):
+                if any(
+                    nested_agg for _, nested_agg in child_aggs
+                ):  # pragma: no cover; polars 2.1 drops scalar sort keys
                     raise NotImplementedError(
                         "Nested aggs in sorted groupby aggregation not supported"
                     )
@@ -317,6 +391,30 @@ def decompose_single_agg(
                     True,
                 )
             ], named_expr.reconstruct(expr.Col(agg.dtype, name))
+        # These reductions ignore nulls, so mask_nans gives the same result.
+        if (
+            context == ExecutionContext.GROUPBY
+            and (
+                agg.name
+                in {
+                    "max",
+                    "mean",
+                    "median",
+                    "min",
+                    "product",
+                    "quantile",
+                    "std",
+                    "sum",
+                    "var",
+                }
+                or (agg.name == "count" and not agg.options)
+            )
+            and isinstance(child, expr.UnaryFunction)
+            and child.name == "drop_nans"
+            and plc.traits.is_floating_point(child.children[0].dtype.plc_type)
+        ):
+            (child,) = child.children
+            child = expr.UnaryFunction(child.dtype, "mask_nans", (), child)
         # Fuse drop_nulls().n_unique() into nunique(null_handling=EXCLUDE)
         # rather than materializing a filtered intermediate column.
         if (
@@ -479,6 +577,8 @@ def decompose_single_agg(
                 )
                 else expr.Col(agg.dtype, name)
             )
+            if agg.name == "sum" and agg.options:
+                return [(named_expr, True)], expr.NamedExpr(name, col)
             # Polars semantics for sum differ by context:
             # - GROUPBY: sum(all-null group) => 0; sum(empty group) => 0  (fill-null)
             # - ROLLING: sum(all-null window) => null; sum(empty window) => 0 (fill only if empty)
@@ -487,7 +587,10 @@ def decompose_single_agg(
             # product uses an identity of 1 (empty/all-null product is 1 in polars).
             identity = 1 if agg.name == "product" else 0
             return [(named_expr, True)], expr.NamedExpr(
-                name, replace_nulls(col, identity, is_top=is_top)
+                name,
+                replace_nulls(
+                    col, identity, is_top=is_top or context == ExecutionContext.GROUPBY
+                ),
             )
         elif agg.name in {"mean", "median", "quantile", "std", "var"}:
             post_agg_col: expr.Expr = expr.Col(
@@ -569,6 +672,14 @@ def decompose_single_agg(
                 aggs,
                 named_expr.reconstruct(agg.reconstruct([p.value for p in posts])),
             )
+        elif all(
+            isinstance(node, expr.Literal)
+            for node in traversal([agg])
+            if not node.children
+        ) and (is_top or agg.all_pointwise()):
+            # Keep scalar expressions available for post-evaluation, including
+            # when they are operands of another grouped expression.
+            return [], named_expr
         else:
             # Or pre-evaluation if inside an aggregation.
             return (

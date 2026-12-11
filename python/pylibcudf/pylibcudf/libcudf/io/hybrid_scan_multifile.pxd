@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 from libcpp cimport bool
-from libcpp.memory cimport unique_ptr
+from libcpp.memory cimport shared_ptr, unique_ptr
 from libcpp.pair cimport pair
 from libcpp.span cimport span as std_span
 from libcpp.vector cimport vector
@@ -37,7 +37,8 @@ cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
             const parquet_reader_options& options
         ) except +libcudf_exception_handler
 
-        vector[FileMetaData] parquet_metadatas() except +libcudf_exception_handler
+        vector[shared_ptr[const_FileMetaData]] parquet_metadatas() \
+            except +libcudf_exception_handler
 
         vector[byte_range_info] page_index_byte_ranges() \
             except +libcudf_exception_handler
@@ -116,7 +117,7 @@ cdef extern from "cudf/io/experimental/hybrid_scan_multifile.hpp" \
             cudaStream_t stream
         ) except +libcudf_exception_handler
 
-        void setup_chunking_for_payload_columns(
+        void setup_chunking_for_payload_pages(
             size_t chunk_read_limit,
             size_t pass_read_limit,
             host_span[const_vector_size_type] row_group_indices,

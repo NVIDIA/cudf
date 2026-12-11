@@ -36,7 +36,7 @@ struct alignas(8) relist {
   CUDF_HOST_DEVICE constexpr inline static std::size_t alloc_size(int32_t insts,
                                                                   int32_t num_threads)
   {
-    return cudf::util::round_up_unsafe<size_t>(data_size_for(insts) * num_threads, sizeof(restate));
+    return cuda::round_up<size_t>(data_size_for(insts) * num_threads, sizeof(restate));
   }
 
   struct alignas(16) restate {
@@ -136,11 +136,6 @@ __device__ __forceinline__ reclass_device reprog_device::get_class(int32_t id) c
   return _classes[id];
 }
 
-__device__ __forceinline__ bool reprog_device::is_empty() const
-{
-  return insts_counts() == 0 || get_inst(0).type == END;
-}
-
 __device__ __forceinline__ void reprog_device::store(void* buffer) const
 {
   if (_prog_size > MAX_SHARED_MEM) { return; }
@@ -158,14 +153,14 @@ __device__ __forceinline__ void reprog_device::store(void* buffer) const
     *insts++ = _insts[idx];
 
   // add the startinst_ids array
-  ptr += cudf::util::round_up_unsafe(_insts_count * sizeof(_insts[0]), sizeof(_startinst_ids[0]));
+  ptr += cuda::round_up(_insts_count * sizeof(_insts[0]), sizeof(_startinst_ids[0]));
   auto ids               = reinterpret_cast<int32_t*>(ptr);
   result->_startinst_ids = ids;
   for (int idx = 0; idx < _starts_count; ++idx)
     *ids++ = _startinst_ids[idx];
 
   // add the classes array
-  ptr += cudf::util::round_up_unsafe(_starts_count * sizeof(int32_t), sizeof(_classes[0]));
+  ptr += cuda::round_up(_starts_count * sizeof(int32_t), sizeof(_classes[0]));
   auto classes     = reinterpret_cast<reclass_device*>(ptr);
   result->_classes = classes;
   // fill in each class
@@ -338,11 +333,14 @@ __device__ __forceinline__ match_result reprog_device::regexec(string_view const
           }
           case BOW:
           case NBOW: {
-            auto titr               = itr;
-            auto const prev_c       = pos > 0 ? *(--titr) : 0;
-            auto const word_class   = reclass_device{CCLASS_W};
-            bool const curr_is_word = word_class.is_match(c, _codepoint_flags);
-            bool const prev_is_word = word_class.is_match(prev_c, _codepoint_flags);
+            auto titr             = itr;
+            auto const prev_c     = pos > 0 ? *(--titr) : 0;
+            auto const word_class = reclass_device{CCLASS_W};
+            // inst.u1.c is non-zero if only ASCII characters are word characters
+            auto const max_c        = inst.u1.c ? char32_t{0x7F} : ~char32_t{0};
+            bool const curr_is_word = (c <= max_c) && word_class.is_match(c, _codepoint_flags);
+            bool const prev_is_word =
+              (prev_c <= max_c) && word_class.is_match(prev_c, _codepoint_flags);
             if ((curr_is_word == prev_is_word) != (inst.type == BOW)) {
               id_activate = inst.u2.next_id;
               expanded    = true;

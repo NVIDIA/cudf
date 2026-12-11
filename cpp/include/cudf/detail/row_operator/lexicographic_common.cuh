@@ -7,8 +7,9 @@
 
 #include <cudf/detail/row_operator/common_utils.cuh>
 #include <cudf/utilities/export.hpp>
+#include <cudf/utilities/traits.hpp>
 
-#include <cuda/std/type_traits>
+#include <cuda/std/concepts>
 
 #include <cmath>
 
@@ -21,7 +22,10 @@ namespace detail::row::lexicographic {
  * This relational comparator functor compares physical values rather than logical
  * elements like lists, strings, or structs. It evaluates `NaN` as not less than, equal to, or
  * greater than other values and is IEEE-754 compliant.
+ *
+ * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
  */
+template <bool EqualScale = false>
 struct physical_element_comparator {
   /**
    * @brief Operator for relational comparisons.
@@ -34,7 +38,11 @@ struct physical_element_comparator {
   __device__ constexpr cudf::detail::weak_ordering operator()(Element const lhs,
                                                               Element const rhs) const noexcept
   {
-    return cudf::detail::compare_elements(lhs, rhs);
+    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
+      return cudf::detail::compare_elements(lhs.value(), rhs.value());
+    } else {
+      return cudf::detail::compare_elements(lhs, rhs);
+    }
   }
 };
 
@@ -42,7 +50,10 @@ struct physical_element_comparator {
  * @brief Relational comparator functor that compares physical values rather than logical
  * elements like lists, strings, or structs. It evaluates `NaN` as equivalent to other `NaN`s and
  * greater than all other values.
+ *
+ * @tparam EqualScale Whether corresponding decimal values are known to have identical scales
  */
+template <bool EqualScale = false>
 struct sorting_physical_element_comparator {
   /**
    * @brief Operator for relational comparison of non-floating point values.
@@ -54,9 +65,12 @@ struct sorting_physical_element_comparator {
   template <typename Element>
   __device__ constexpr cudf::detail::weak_ordering operator()(Element const lhs,
                                                               Element const rhs) const noexcept
-    requires(not cuda::std::is_floating_point_v<Element>)
   {
-    return cudf::detail::compare_elements(lhs, rhs);
+    if constexpr (EqualScale && cudf::is_fixed_point<Element>()) {
+      return cudf::detail::compare_elements(lhs.value(), rhs.value());
+    } else {
+      return cudf::detail::compare_elements(lhs, rhs);
+    }
   }
 
   /**
@@ -66,10 +80,9 @@ struct sorting_physical_element_comparator {
    * @param rhs Second element
    * @return Relation between elements
    */
-  template <typename Element>
+  template <cuda::std::floating_point Element>
   __device__ constexpr cudf::detail::weak_ordering operator()(Element const lhs,
                                                               Element const rhs) const noexcept
-    requires(cuda::std::is_floating_point_v<Element>)
   {
     if (isnan(lhs)) {
       return isnan(rhs) ? cudf::detail::weak_ordering::EQUIVALENT

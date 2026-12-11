@@ -45,19 +45,21 @@ from cudf_polars.dsl.expressions.aggregation import Agg
 from cudf_polars.dsl.expressions.base import Col, ExecutionContext, NamedExpr
 from cudf_polars.dsl.expressions.binaryop import BinOp
 from cudf_polars.dsl.expressions.literal import Literal
-from cudf_polars.dsl.expressions.rolling import GroupedWindow
+from cudf_polars.dsl.expressions.rolling import FixedSizeRollingWindow, GroupedWindow
 from cudf_polars.dsl.expressions.ternary import Ternary
 from cudf_polars.dsl.expressions.unary import Cast, Len, UnaryFunction
 from cudf_polars.dsl.ir import Distinct, Empty, HConcat, Select
 from cudf_polars.dsl.traversal import (
     CachingVisitor,
+    traversal,
 )
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.distinct import lower_distinct
 from cudf_polars.streaming.over import _decompose_grouped_window_node
 from cudf_polars.streaming.repartition import Repartition
+from cudf_polars.streaming.rolling import FixedSizeRolling
 from cudf_polars.streaming.shuffle import Shuffle
-from cudf_polars.streaming.utils import _dynamic_planning_on
+from cudf_polars.streaming.utils import _fallback_inform
 
 if TYPE_CHECKING:
     from collections.abc import Generator, MutableMapping, Sequence
@@ -65,7 +67,7 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.expressions.base import Expr
     from cudf_polars.dsl.ir import IR
     from cudf_polars.typing import GenericTransformer, Schema
-    from cudf_polars.utils.config import ConfigOptions, StreamingExecutor
+    from cudf_polars.utils.config import ConfigOptions
 
 
 class State(TypedDict):
@@ -111,6 +113,26 @@ def hconcat_streaming_safe(shapes: Sequence[HConcatShape]) -> bool:
     return len(non_broadcast) <= 1 or all(
         shape == "row_aligned" for shape in non_broadcast
     )
+
+
+def align_hconcat_inputs(
+    inputs: Sequence[IR],
+    partition_info: MutableMapping[IR, PartitionInfo],
+    config_options: ConfigOptions,
+    *,
+    streaming_safe: bool,
+) -> list[IR]:
+    """Collapse unaligned HConcat inputs to single partitions."""
+    if streaming_safe:
+        return list(inputs)
+
+    if any(partition_info[ir].count > 1 for ir in inputs):
+        _fallback_inform(
+            "HConcat is not supported for multiple partitions.", config_options
+        )
+    result: list[IR] = [Repartition(ir.schema, ir) for ir in inputs]
+    partition_info.update((ir, PartitionInfo(count=1)) for ir in result)
+    return result
 
 
 def select(
@@ -167,11 +189,42 @@ def select(
     return columns, new_ir, partition_info
 
 
+def _common_fixed_size_overlap(exprs: Sequence[Expr]) -> tuple[int, int]:
+    """Return the row-count overlap required by fixed-size rolling exprs."""
+    preceding = following = 0
+    for node in traversal(exprs):
+        if isinstance(node, FixedSizeRollingWindow):
+            preceding = max(preceding, node.preceding - 1)
+            following = max(following, node.following)
+    return preceding, following
+
+
+def fixed_size_rolling_select(
+    exprs: Sequence[Expr],
+    input_ir: IR,
+    partition_info: MutableMapping[IR, PartitionInfo],
+    *,
+    names: Generator[str, None, None],
+) -> tuple[list[Col], IR, MutableMapping[IR, PartitionInfo]]:
+    """Select fixed-size rolling expressions using row-count overlap."""
+    named_exprs = [NamedExpr(next(names), expr) for expr in exprs]
+    preceding, following = _common_fixed_size_overlap(exprs)
+    new_ir = FixedSizeRolling(
+        {ne.name: ne.value.dtype for ne in named_exprs},
+        named_exprs,
+        True,  # noqa: FBT003
+        preceding,
+        following,
+        input_ir,
+    )
+    partition_info[new_ir] = PartitionInfo(count=partition_info[input_ir].count)
+    return [Col(ne.value.dtype, ne.name) for ne in named_exprs], new_ir, partition_info
+
+
 def _decompose_unique(
     unique: UnaryFunction,
     input_ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
-    config_options: ConfigOptions[StreamingExecutor],
     *,
     names: Generator[str, None, None],
 ) -> tuple[Expr, IR, MutableMapping[IR, PartitionInfo]]:
@@ -187,8 +240,6 @@ def _decompose_unique(
     partition_info
         A mapping from all unique IR nodes to the
         associated partitioning information.
-    config_options
-        GPUEngine configuration options.
     names
         Generator of unique names for temporaries.
 
@@ -227,7 +278,6 @@ def _decompose_unique(
         distinct_ir,
         input_ir,
         partition_info,
-        config_options,
     )
 
     return column, input_ir, partition_info
@@ -237,7 +287,6 @@ def _decompose_agg_node(
     agg: Agg | Len,
     input_ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
-    config_options: ConfigOptions,
     *,
     names: Generator[str, None, None],
 ) -> tuple[Expr, IR, MutableMapping[IR, PartitionInfo]]:
@@ -253,8 +302,6 @@ def _decompose_agg_node(
     partition_info
         A mapping from all unique IR nodes to the
         associated partitioning information.
-    config_options
-        GPUEngine configuration options.
     names
         Generator of unique names for temporaries.
 
@@ -337,7 +384,7 @@ def _decompose_agg_node(
         # TODO: Should this be a tree reduction by default?
         (child,) = agg.children
         pi = partition_info[input_ir]
-        if pi.count > 1 and [ne.value for ne in pi.partitioned_on] != [input_ir]:
+        if pi.count > 1:
             children, input_ir, partition_info = select(
                 [UnaryFunction(agg.dtype, "unique", (False,), child)],
                 input_ir,
@@ -355,7 +402,6 @@ def _decompose_agg_node(
             )
             partition_info[input_ir] = PartitionInfo(
                 count=pi.count,
-                partitioned_on=shuffle_on,
             )
 
         # Chunkwise stage
@@ -406,7 +452,6 @@ def _decompose_expr_node(
     expr: Expr,
     input_ir: IR,
     partition_info: MutableMapping[IR, PartitionInfo],
-    config_options: ConfigOptions[StreamingExecutor],
     *,
     names: Generator[str, None, None],
     hconcat_shape: HConcatShape = "row_aligned",
@@ -423,8 +468,6 @@ def _decompose_expr_node(
     partition_info
         A mapping from all unique IR nodes to the
         associated partitioning information.
-    config_options
-        GPUEngine configuration options.
     names
         Generator of unique names for temporaries.
     hconcat_shape
@@ -450,37 +493,46 @@ def _decompose_expr_node(
         partition_info[input_ir] = PartitionInfo(count=1)
         hconcat_shape = "broadcast"
 
-    partition_count = partition_info[input_ir].count
-    dynamic_planning = _dynamic_planning_on(config_options)
-
     if expr.is_pointwise:
         return expr, input_ir, partition_info, hconcat_shape
     elif isinstance(expr, Len) or (
         isinstance(expr, Agg) and expr.name in _SUPPORTED_AGGS
     ):
-        if partition_count == 1 and not dynamic_planning:
-            return expr, input_ir, partition_info, "broadcast"
         # This is a supported Agg expression.
         expr, input_ir, partition_info = _decompose_agg_node(
-            expr, input_ir, partition_info, config_options, names=names
+            expr, input_ir, partition_info, names=names
         )
         return expr, input_ir, partition_info, "broadcast"
     elif isinstance(expr, UnaryFunction) and expr.name == "drop_nulls":
         return expr, input_ir, partition_info, "unaligned"
     elif isinstance(expr, UnaryFunction) and expr.name == "unique":
-        if partition_count == 1 and not dynamic_planning:
-            return expr, input_ir, partition_info, "unaligned"
         expr, input_ir, partition_info = _decompose_unique(
             expr,
             input_ir,
             partition_info,
-            config_options,
             names=names,
         )
         return expr, input_ir, partition_info, "unaligned"
+    elif isinstance(expr, FixedSizeRollingWindow):
+        # TODO: Batch sibling fixed-size rolling expressions that share an
+        # input IR so they can reuse one overlap pass.
+        if hconcat_shape != "row_aligned":
+            columns, input_ir, partition_info = select(
+                list(expr.children),
+                input_ir,
+                partition_info,
+                names=names,
+            )
+            expr = expr.reconstruct(columns)
+        columns, input_ir, partition_info = fixed_size_rolling_select(
+            [expr],
+            input_ir,
+            partition_info,
+            names=names,
+        )
+        (expr,) = columns
+        return expr, input_ir, partition_info, hconcat_shape
     elif isinstance(expr, UnaryFunction) and expr.name == "null_count":
-        if partition_count == 1 and not dynamic_planning:
-            return expr, input_ir, partition_info, "broadcast"
         columns, input_ir, partition_info = select(
             [expr],
             input_ir,
@@ -497,17 +549,11 @@ def _decompose_expr_node(
         )
         (expr,) = columns
         return expr, input_ir, partition_info, "broadcast"
-    elif isinstance(expr, GroupedWindow) and (dynamic_planning or partition_count == 1):
-        if dynamic_planning:
-            expr, input_ir, partition_info = _decompose_grouped_window_node(
-                expr, input_ir, partition_info, config_options, names=names
-            )
-            return expr, input_ir, partition_info, "row_aligned"
-        return expr, input_ir, partition_info, hconcat_shape
-    elif partition_count == 1 and not dynamic_planning:
-        # A single-partition expression can be evaluated as-is, but it may not
-        # preserve row alignment with other decomposed expressions.
-        return expr, input_ir, partition_info, "unaligned"
+    elif isinstance(expr, GroupedWindow):
+        expr, input_ir, partition_info = _decompose_grouped_window_node(
+            expr, input_ir, partition_info, names=names
+        )
+        return expr, input_ir, partition_info, "row_aligned"
     else:
         # This is an un-supported expression - raise.
         raise NotImplementedError(
@@ -524,7 +570,6 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
             expr,
             rec.state["input_ir"],
             {rec.state["input_ir"]: rec.state["input_partition_info"]},
-            rec.state["config_options"],
             names=rec.state["unique_names"],
         )
 
@@ -537,9 +582,15 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
     # Assume the partition count is the maximum input-IR partition count
     input_ir: IR
     assert len(input_irs) > 0  # Must have at least one input IR
-    partition_count = max(partition_info[ir].count for ir in input_irs)
     unique_input_irs = [k for k in dict.fromkeys(input_irs) if not isinstance(k, Empty)]
     if len(unique_input_irs) > 1:
+        streaming_safe = hconcat_streaming_safe(hconcat_shapes)
+        unique_input_irs = align_hconcat_inputs(
+            unique_input_irs,
+            partition_info,
+            rec.state["config_options"],
+            streaming_safe=streaming_safe,
+        )
         schema: Schema = {}
         for ir in unique_input_irs:
             schema.update(ir.schema)
@@ -547,10 +598,12 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
             schema,
             True,  # noqa: FBT003
             False,  # noqa: FBT003
-            hconcat_streaming_safe(hconcat_shapes),
+            streaming_safe,
             *unique_input_irs,
         )
-        partition_info[input_ir] = PartitionInfo(count=partition_count)
+        partition_info[input_ir] = PartitionInfo(
+            count=max(partition_info[ir].count for ir in unique_input_irs)
+        )
     elif len(unique_input_irs) == 1:
         input_ir = unique_input_irs[0]
     else:
@@ -566,7 +619,6 @@ def _decompose(expr: Expr, rec: ExprDecomposer) -> DecomposedExpr:
         expr.reconstruct(children),
         input_ir,
         partition_info,
-        rec.state["config_options"],
         names=rec.state["unique_names"],
         hconcat_shape=_combine_hconcat_shapes(hconcat_shapes),
     )

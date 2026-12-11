@@ -15,12 +15,11 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/cuda_device.hpp>
 #include <rmm/device_buffer.hpp>
-#include <rmm/device_uvector.hpp>
-#include <rmm/mr/cuda_memory_resource.hpp>
+#include <rmm/mr/cuda_async_memory_resource.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
-#include <rmm/mr/pool_memory_resource.hpp>
+
+#include <cuda/buffer>
 
 #include <cstddef>
 #include <cstdint>
@@ -40,17 +39,13 @@
 namespace {
 
 /**
- * @brief Copies `column_data` into a device_uvector and wraps it as an int32 column with no nulls.
+ * @brief Copies `column_data` into a device buffer and wraps it as an int32 column with no nulls.
  */
 std::unique_ptr<cudf::column> make_column_from_span(std::span<int32_t const> column_data)
 {
   auto stream = cudf::get_default_stream();
-  rmm::device_uvector<int32_t> device_data(column_data.size(), stream);
-  CUDF_CUDA_TRY(cudaMemcpyAsync(device_data.data(),
-                                column_data.data(),
-                                column_data.size() * sizeof(int32_t),
-                                cudaMemcpyDefault,
-                                stream.get()));
+  cuda::device_buffer<int32_t> device_data(
+    stream, cudf::get_current_device_resource_ref(), column_data.begin(), column_data.end());
   // Wait for the H2D copy so the caller can reuse or destroy the source span.
   stream.sync();
   return std::make_unique<cudf::column>(
@@ -160,9 +155,7 @@ int main(int argc, char** argv)
 {
   std::string const mode = argc > 1 ? argv[1] : "device";
 
-  // A device memory pool speeds up the small allocations used to build the table.
-  rmm::mr::cuda_memory_resource cuda_mr{};
-  rmm::mr::pool_memory_resource mr{cuda_mr, rmm::percent_of_free_device_memory(50)};
+  rmm::mr::cuda_async_memory_resource mr{};
   cudf::set_current_device_resource(mr);
 
   auto input_table = make_table(5, 2);

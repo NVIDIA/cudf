@@ -7,6 +7,7 @@
 
 #include "distinct_helpers.hpp"
 
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -53,14 +54,13 @@ std::pair<cuda::device_buffer<size_type>, size_type> reduce_by_row_keep_first_la
 {
   auto output_indices =
     cuda::device_buffer<size_type>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
-  auto reduction_results = cuda::device_buffer<size_type>(
-    stream, cudf::get_current_device_resource_ref(), num_rows, cuda::no_init);
-  initialize_reduction_results(
-    reduction_results.data(), num_rows, keep, stream, cudf::get_current_device_resource_ref());
+  auto reduction_results =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), num_rows, cuda::no_init);
+  initialize_reduction_results(reduction_results.data(), num_rows, keep, stream, mr);
 
   auto set_ref = set.ref(cuco::op::insert_and_find);
 
-  thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                    cuda::counting_iterator<cudf::size_type>{0},
                    cuda::counting_iterator{num_rows},
                    [set_ref, keep, reduction_results = reduction_results.begin()] __device__(
@@ -81,8 +81,8 @@ std::pair<cuda::device_buffer<size_type>, size_type> reduce_by_row_keep_first_la
                      }
                    });
 
-  auto const output_size =
-    copy_reduction_results(reduction_results.data(), num_rows, output_indices.data(), keep, stream);
+  auto const output_size = copy_reduction_results(
+    reduction_results.data(), num_rows, output_indices.data(), keep, stream, mr);
   // Preserve the allocation and return its logical size until CCCL can resize without copying.
   // TODO: use resize() once https://github.com/NVIDIA/cccl/issues/12051 is resolved
   return {std::move(output_indices), output_size};

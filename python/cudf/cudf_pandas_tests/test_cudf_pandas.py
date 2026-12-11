@@ -479,7 +479,8 @@ def test_excel_round_trip(dataframe):
     excel_cudf_pandas.seek(0)
 
     tm.assert_frame_equal(
-        pd.read_excel(excel_pdf), xpd.read_excel(excel_cudf_pandas)
+        pd.read_excel(excel_pdf, engine="openpyxl"),
+        xpd.read_excel(excel_cudf_pandas, engine="openpyxl"),
     )
 
 
@@ -1643,7 +1644,9 @@ def test_cudf_pandas_debugging_failed(monkeypatch):
 
 
 def test_excelwriter_pathlike(tmpdir):
-    assert isinstance(pd.ExcelWriter(tmpdir.join("foo.xlsx")), os.PathLike)
+    with pd.ExcelWriter(tmpdir.join("foo.xlsx")) as writer:
+        pd.DataFrame().to_excel(writer)
+        assert isinstance(writer, os.PathLike)
 
 
 def test_is_proxy_object():

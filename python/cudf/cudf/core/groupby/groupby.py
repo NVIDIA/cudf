@@ -19,7 +19,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 from cudf.api.types import is_list_like, is_scalar
-from cudf.core._compat import uses_masked_float_validity
+from cudf.core._compat import uses_float_validity
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -626,15 +626,13 @@ class GroupBy(Serializable, Reducible, Scannable):
         # erases below.
         self._obj_original = obj
         if get_option("mode.pandas_compatible"):
-            if any(
-                uses_masked_float_validity(col.dtype) for col in obj._columns
-            ):
-                # Masked floating columns carry an independent validity bitmap.
+            if any(uses_float_validity(col.dtype) for col in obj._columns):
+                # Float extension columns carry an independent validity bitmap.
                 # A valid NaN participates in reductions even with skipna=True.
                 obj = obj._from_data_like_self(
                     obj._data._from_columns_like_self(
                         col.copy(deep=False)
-                        if uses_masked_float_validity(col.dtype)
+                        if uses_float_validity(col.dtype)
                         else col.nans_to_nulls()
                         for col in obj._columns
                     )
@@ -839,17 +837,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             .agg("size")
         )
         obj_dtype = getattr(self.obj, "dtype", None)
+        # groupby.agg currently loses the extension dtype of the size.
+        count_dtype = None
         if isinstance(obj_dtype, pd.ArrowDtype):
-            # TODO: Remove once groupby.agg preserves pandas extension dtypes.
-            arrow_dtype = pd.ArrowDtype(pa.int64())
-            if isinstance(result, Series):
-                result._column = ColumnBase.create(
-                    result._column.plc_column, arrow_dtype
-                )
-            elif "size" in result._column_names:
-                result._data["size"] = ColumnBase.create(
-                    result._data["size"].plc_column, arrow_dtype
-                )
+            count_dtype = pd.ArrowDtype(pa.int64())
         elif (
             isinstance(obj_dtype, pd.StringDtype)
             and obj_dtype.storage == "pyarrow"
@@ -862,16 +853,17 @@ class GroupBy(Serializable, Reducible, Scannable):
             # Series.groupby.size() returns Int64 for ``string[pyarrow]``
             # and for masked (Int*/UInt*/Float*/boolean) dtypes
             # (pandas GH#54132).
-            int64_dtype = pd.Int64Dtype()
+            count_dtype = pd.Int64Dtype()
+        if count_dtype is not None:
             if isinstance(result, Series):
                 result = Series._from_column(
-                    ColumnBase.create(result._column.plc_column, int64_dtype),
+                    ColumnBase.create(result._column.plc_column, count_dtype),
                     name=result.name,
                     index=result.index,
                 )
             elif "size" in result._column_names:
                 result._data["size"] = ColumnBase.create(
-                    result._data["size"].plc_column, int64_dtype
+                    result._data["size"].plc_column, count_dtype
                 )
         if not self._as_index:
             result = result.rename("size").reset_index()
@@ -4535,7 +4527,7 @@ class _Grouping(Serializable):
         self._series_key_column_names = dict(series_key_column_names or {})
         self._handle_by_or_level(by, level)
 
-        # pandas treats NaN and null group keys identically, and labels an
+        # pandas treats NumPy float NaN and null keys identically, and labels an
         # all-null object key with a float64 NaN. Externally supplied key
         # columns (e.g. a Series or array passed as ``by``) also bypass the
         # ``nans_to_nulls`` conversion applied to ``obj``. Normalize the key
@@ -4556,7 +4548,12 @@ class _Grouping(Serializable):
                 and col.null_count == len(col)
             ):
                 col = column_empty(len(col), np.dtype("float64"))
-            normalized.append(col.nans_to_nulls())
+            if not (
+                get_option("mode.pandas_compatible")
+                and uses_float_validity(col.dtype)
+            ):
+                col = col.nans_to_nulls()
+            normalized.append(col)
         self._key_columns = normalized
 
         if len(obj) and not len(self._key_columns):

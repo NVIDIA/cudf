@@ -37,8 +37,8 @@ from cudf.api.types import (
 )
 from cudf.core._compat import (
     distinguish_arrow_nan,
-    distinguish_masked_float_nan,
     uses_arrow_validity,
+    uses_float_validity,
 )
 from cudf.core._internals import (
     aggregation,
@@ -3953,7 +3953,11 @@ def as_column(
         except (pa.ArrowInvalid, pa.ArrowTypeError) as err:
             if err.args[0].startswith("Could not convert <NA>"):
                 # Preserve valid NaNs while letting pandas apply its pd.NA mask.
-                if distinguish_masked_float_nan(dtype) and not from_pandas:
+                if (
+                    uses_float_validity(dtype)
+                    and pd.options.future.distinguish_nan_and_na
+                    and not from_pandas
+                ):
                     return as_column(
                         pd.array(arbitrary, dtype=dtype), nan_as_null=False
                     )

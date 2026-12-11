@@ -28,6 +28,14 @@ def uses_masked_float_validity(dtype: object) -> bool:
     )
 
 
+def uses_float_validity(dtype: object) -> bool:
+    return uses_masked_float_validity(dtype) or (
+        PANDAS_GE_31
+        and isinstance(dtype, pd.ArrowDtype)
+        and pa.types.is_floating(dtype.pyarrow_dtype)
+    )
+
+
 def distinguish_masked_float_nan(dtype: object) -> bool:
     return (
         uses_masked_float_validity(dtype)

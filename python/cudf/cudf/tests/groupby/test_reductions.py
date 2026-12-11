@@ -1547,7 +1547,9 @@ def test_groupby_series_reduce_min_count(min_count):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
-@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float32[pyarrow]", "float64[pyarrow]"]
+)
 @pytest.mark.parametrize("method", ["sum", "prod"])
 @pytest.mark.parametrize("skipna", [True, False])
 def test_groupby_distinguishes_valid_nan_and_null(dtype, method, skipna):
@@ -1571,7 +1573,9 @@ def test_groupby_distinguishes_valid_nan_and_null(dtype, method, skipna):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
-@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float32[pyarrow]", "float64[pyarrow]"]
+)
 @pytest.mark.parametrize("create_with_distinction", [False, True])
 @pytest.mark.parametrize("read_with_distinction", [False, True])
 def test_masked_float_missingness_and_group_count(
@@ -1597,3 +1601,33 @@ def test_masked_float_missingness_and_group_count(
                 actual.groupby(cudf.Series([0, 0, 0])).count().to_pandas(),
                 expected.groupby([0, 0, 0]).count(),
             )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
+@pytest.mark.parametrize("dtype", ["Float64", "float64[pyarrow]"])
+@pytest.mark.parametrize("dropna", [False, True])
+@pytest.mark.parametrize("external", [False, True])
+@pytest.mark.parametrize("sort", [False, True])
+def test_groupby_key_preserves_float_validity(dtype, dropna, external, sort):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", True),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        keys = [np.nan, pd.NA, 1.0, np.nan]
+        expected = pd.DataFrame(
+            {"k": pd.Series(keys, dtype=dtype), "v": [1, 2, 3, 4]}
+        )
+        actual = cudf.DataFrame(
+            {"k": cudf.Series(keys, dtype=dtype), "v": [1, 2, 3, 4]}
+        )
+        expected_key = expected["k"].copy() if external else "k"
+        actual_key = actual["k"].copy() if external else "k"
+        expected = expected.groupby(expected_key, dropna=dropna, sort=sort)[
+            "v"
+        ].sum()
+        actual = (
+            actual.groupby(actual_key, dropna=dropna, sort=sort)["v"]
+            .sum()
+            .to_pandas()
+        )
+        pd.testing.assert_series_equal(actual, expected)

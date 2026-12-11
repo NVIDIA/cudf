@@ -855,6 +855,24 @@ def test_delocalize(datetime_types_as_str, limited_timezones):
     assert_eq(expect, got)
 
 
+def test_delocalize_arrow_minimum_tick():
+    zone = "Etc/GMT+1"
+    dtype = pd.ArrowDtype(pa.timestamp("ns", zone))
+    minimum = np.iinfo("int64").min
+    utc = minimum + 3600 * 10**9
+    ticks = pa.array([utc, None, utc + 1], type=pa.int64())
+    expected = pd.Series(ticks.cast(dtype.pyarrow_dtype), dtype=dtype)
+    result = cudf.Series(ticks).astype(dtype).dt.tz_localize(None)
+
+    expected_ticks = expected.dt.tz_localize(None).array.__arrow_array__()
+    assert result.to_arrow().equals(expected_ticks.combine_chunks())
+    assert result.to_arrow().cast(pa.int64()).to_pylist() == [
+        minimum,
+        None,
+        minimum + 1,
+    ]
+
+
 def test_delocalize_naive():
     # delocalizing naive datetimes should be a no-op
     psr = pd.Series(["2001-01-01"], dtype="datetime64[ns]")

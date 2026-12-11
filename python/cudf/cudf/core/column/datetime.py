@@ -1301,11 +1301,15 @@ class DatetimeTZColumn(DatetimeColumn):
         utc = self._utc_time
         local = cast("DatetimeColumn", utc + offsets)
         zero = np.timedelta64(0, "s")
-        if (
-            ((offsets > zero) & (local < utc))
-            | ((offsets < zero) & (local > utc))
-            | (local.astype(np.dtype("int64")) == np.iinfo(np.int64).min)
-        ).any():
+        out_of_bounds = ((offsets > zero) & (local < utc)) | (
+            (offsets < zero) & (local > utc)
+        )
+        if not isinstance(self.dtype, pd.ArrowDtype):
+            # Only NumPy-backed timestamps reserve the minimum tick for NaT.
+            out_of_bounds |= (
+                local.astype(np.dtype("int64")) == np.iinfo(np.int64).min
+            )
+        if out_of_bounds.any():
             raise pd.errors.OutOfBoundsDatetime(
                 "Local time is outside the supported datetime range"
             )

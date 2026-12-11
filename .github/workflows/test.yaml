@@ -521,7 +521,9 @@ jobs:
           }
   cudf-polars-run-list-update:
     needs: cudf-polars-test-summary
-    if: ${{ inputs.build_type == 'nightly' && !cancelled() && needs.cudf-polars-test-summary.result != 'skipped' }}
+    # The script reads main's run list and opens its pull request against main, so
+    # a release nightly must not run it.
+    if: ${{ inputs.branch == 'main' && inputs.build_type == 'nightly' && !cancelled() && needs.cudf-polars-test-summary.result != 'skipped' }}
     permissions:
       actions: read
       contents: write

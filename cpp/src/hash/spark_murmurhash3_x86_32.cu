@@ -68,7 +68,7 @@ void check_spark_murmurhash3_compatibility(table_view const& input)
 std::unique_ptr<column> spark_murmurhash3_x86_32(table_view const& input,
                                                  uint32_t seed,
                                                  cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 cudf::memory_resources mr)
 {
   // The hasher works in unsigned; Spark reports a signed `Int`, so the output column is INT32.
   using output_type = int32_t;
@@ -83,9 +83,9 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(table_view const& input,
   // cudf-spark-jni's check_hash_compatibility does not validate chrono units.
   check_spark_murmurhash3_compatibility(input);
 
-  auto const nullable = nullate::DYNAMIC{has_nested_nulls(input)};
-  auto const row_hasher =
-    cudf::detail::row::hash::row_hasher(input, stream, cudf::get_current_device_resource_ref());
+  auto const nullable   = nullate::DYNAMIC{has_nested_nulls(input)};
+  auto const row_hasher = cudf::detail::row::hash::row_hasher(
+    cudf::detail::row::hash::preprocessed_table::create(input, stream, mr.as_temporary()));
   auto const output_begin = output->mutable_view().begin<output_type>();
 
   // Compute the hash value for each row
@@ -108,7 +108,7 @@ std::unique_ptr<column> spark_murmurhash3_x86_32(table_view const& input,
 std::unique_ptr<column> spark_murmurhash3_x86_32(table_view const& input,
                                                  uint32_t seed,
                                                  cuda::stream_ref stream,
-                                                 rmm::device_async_resource_ref mr)
+                                                 cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::spark_murmurhash3_x86_32(input, seed, stream, mr);

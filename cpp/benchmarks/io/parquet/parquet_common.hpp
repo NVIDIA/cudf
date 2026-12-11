@@ -7,6 +7,7 @@
 
 #include <benchmarks/io/cuio_common.hpp>
 
+#include <cudf/io/types.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 
@@ -14,6 +15,7 @@
 
 #include <cstdint>
 #include <optional>
+#include <span>
 
 constexpr cudf::size_type num_cols = 64;
 
@@ -32,10 +34,13 @@ void parquet_read_common(cudf::size_type num_rows_to_read,
                          nvbench::state& state);
 
 // Writes `table` as `num_row_groups` row groups of `pages_per_row_group` pages each. The layout
-// is exact only if the number of rows is a multiple of `num_row_groups * pages_per_row_group`
+// is exact only if the number of rows is a multiple of `num_row_groups * pages_per_row_group`.
+// `encodings`, if not empty, holds the requested encoding of each column of `table`
 [[nodiscard]] cuio_source_sink_pair write_file_shape_parquet_file(
   cudf::table_view const& table,
   cudf::size_type num_row_groups,
   cudf::size_type pages_per_row_group,
   io_type source_type,
-  bool write_page_index);
+  bool write_page_index,
+  std::span<cudf::io::column_encoding const> encodings = {},
+  cudf::io::dictionary_policy dictionary_policy        = cudf::io::dictionary_policy::ADAPTIVE);

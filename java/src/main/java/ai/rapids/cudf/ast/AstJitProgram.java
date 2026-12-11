@@ -5,6 +5,7 @@
 
 package ai.rapids.cudf.ast;
 
+import ai.rapids.cudf.ColumnView;
 import ai.rapids.cudf.MemoryCleaner;
 import ai.rapids.cudf.NativeDepsLoader;
 import ai.rapids.cudf.Table;
@@ -13,11 +14,14 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 
+import static ai.rapids.cudf.ast.References.reachabilityFence;
+
 /**
  * A reusable AST JIT program specialized to an input schema.
  * Construction lowers the expressions and retrieves their JIT kernel. Subsequent calls reuse that
  * kernel with tables whose referenced columns have compatible types and nullability.
- * Callers must ensure that {@link #close()} does not overlap with {@link #computeTable(Table)}.
+ * Callers must ensure that {@link #close()} does not overlap with {@link #computeTable(Table)}
+ * or {@link #computeTable(ColumnView[])}.
  */
 public final class AstJitProgram implements AutoCloseable {
   static {
@@ -104,8 +108,40 @@ public final class AstJitProgram implements AutoCloseable {
     try {
       return new AstJitProgram(create(expressionArgs.nativeHandles, tableHandle));
     } finally {
-      CompiledExpression.reachabilityFence(schemaTable);
-      CompiledExpression.reachabilityFence(expressionArgs.expressionRefs);
+      reachabilityFence(schemaTable);
+      reachabilityFence(expressionArgs.expressionRefs);
+    }
+  }
+
+  /**
+   * Compile a reusable program from one or more JIT-compiled expressions, using the specified
+   * columns as the schema, without copying them into a {@link Table}. Behaves like
+   * {@link #compile(Table, CompiledExpression...)} on a table whose column {@code i} is
+   * {@code schemaColumns[i]}. The columns are borrowed, not retained: they, and the column vectors
+   * backing any derived views, must stay open until this method returns.
+   *
+   * @param schemaColumns non-empty columns whose referenced schema is used to compile the program,
+   *        all with the same row count
+   * @param expressions non-empty JIT-compiled expressions in output order
+   * @return a reusable AST JIT program
+   * @throws NullPointerException if the column array, a column, the expression array, or an
+   *         expression is null
+   * @throws IllegalArgumentException if no columns or no expressions are provided, the column row
+   *         counts differ, or an expression was not produced by {@link AstExpression#compileJit()}
+   * @throws IllegalStateException if a column or an expression is closed
+   * @throws ai.rapids.cudf.CudfException if JIT compilation fails
+   */
+  public static AstJitProgram compile(ColumnView[] schemaColumns,
+      CompiledExpression... expressions) {
+    long[] columnViewHandles = CompiledExpression.getColumnViewHandles(schemaColumns);
+    CompiledExpression.JitExpressionArgs expressionArgs =
+        CompiledExpression.getJitExpressionArgs(expressions);
+
+    try {
+      return new AstJitProgram(createOverViews(expressionArgs.nativeHandles, columnViewHandles));
+    } finally {
+      reachabilityFence(schemaColumns);
+      reachabilityFence(expressionArgs.expressionRefs);
     }
   }
 
@@ -134,8 +170,36 @@ public final class AstJitProgram implements AutoCloseable {
     try {
       return new Table(computeTableNative(programHandle, tableHandle));
     } finally {
-      CompiledExpression.reachabilityFence(this);
-      CompiledExpression.reachabilityFence(table);
+      reachabilityFence(this);
+      reachabilityFence(table);
+    }
+  }
+
+  /**
+   * Evaluate this program on the specified columns, without copying them into a {@link Table}.
+   * Behaves like {@link #computeTable(Table)} on a table whose column {@code i} is
+   * {@code columns[i]}. The columns are borrowed, not retained: they, and the column vectors
+   * backing any derived views, must stay open until this method returns.
+   *
+   * @param columns non-empty input columns, all with the same row count
+   * @return table containing the program outputs in expression order
+   * @throws NullPointerException if the column array or a column is null
+   * @throws IllegalArgumentException if no columns are provided or their row counts differ
+   * @throws IllegalStateException if the program or a column is closed
+   * @throws ai.rapids.cudf.CudfException if the referenced-column schema is incompatible or
+   *         evaluation fails
+   */
+  public Table computeTable(ColumnView... columns) {
+    try {
+      long[] columnViewHandles = CompiledExpression.getColumnViewHandles(columns);
+      long programHandle = cleaner.nativeHandle;
+      if (programHandle == 0) {
+        throw new IllegalStateException("AST JIT program is closed");
+      }
+      return new Table(computeTableOverViews(programHandle, columnViewHandles));
+    } finally {
+      reachabilityFence(this);
+      reachabilityFence(columns);
     }
   }
 
@@ -151,6 +215,9 @@ public final class AstJitProgram implements AutoCloseable {
   }
 
   private static native long create(long[] astHandles, long tableHandle);
+  private static native long createOverViews(long[] astHandles, long[] columnViewHandles);
   private static native long[] computeTableNative(long programHandle, long tableHandle);
+  private static native long[] computeTableOverViews(long programHandle,
+      long[] columnViewHandles);
   private static native void destroy(long handle);
 }

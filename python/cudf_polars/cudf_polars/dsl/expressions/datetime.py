@@ -19,11 +19,12 @@ import pylibcudf as plc
 
 from cudf_polars.containers import Column, DataType
 from cudf_polars.dsl.expressions.base import ExecutionContext, Expr
+from cudf_polars.dsl.utils.reshape import broadcast
 
 if TYPE_CHECKING:
     from typing import Self
 
-    from polars import polars  # type: ignore[attr-defined]
+    from polars import _plr as polars
 
     from rmm.pylibrmm.stream import Stream
 
@@ -37,6 +38,53 @@ _TIMESTAMP_TO_DURATION = {
     plc.TypeId.TIMESTAMP_MICROSECONDS: plc.TypeId.DURATION_MICROSECONDS,
     plc.TypeId.TIMESTAMP_NANOSECONDS: plc.TypeId.DURATION_NANOSECONDS,
 }
+
+# libcudf reads the weekday and month names for the "%a", "%A", "%b" and "%B"
+# specifiers from a 40 element names column, after the AM/PM strings (it yields
+# empty strings if the column is empty). Polars formats with chrono, which
+# always uses English names regardless of the process locale.
+_STRFTIME_NAMES = [
+    "AM",
+    "PM",
+    "Sunday",
+    "Monday",
+    "Tuesday",
+    "Wednesday",
+    "Thursday",
+    "Friday",
+    "Saturday",
+    "Sun",
+    "Mon",
+    "Tue",
+    "Wed",
+    "Thu",
+    "Fri",
+    "Sat",
+    "January",
+    "February",
+    "March",
+    "April",
+    "May",
+    "June",
+    "July",
+    "August",
+    "September",
+    "October",
+    "November",
+    "December",
+    "Jan",
+    "Feb",
+    "Mar",
+    "Apr",
+    "May",
+    "Jun",
+    "Jul",
+    "Aug",
+    "Sep",
+    "Oct",
+    "Nov",
+    "Dec",
+]
 
 
 def _find_tzif_dir(zone: str | None) -> str | None:
@@ -211,7 +259,7 @@ def _apply_ambiguous(
     utc_earliest: plc.Column,
     is_ambiguous: plc.Column,
     ambiguous_scalar: str | None,
-    ambiguous_column: plc.Column,
+    ambiguous_column: plc.Column | None,
     null_scalar: plc.Scalar,
     stream: Stream,
 ) -> plc.Column:
@@ -237,6 +285,7 @@ def _apply_ambiguous(
         return plc.copying.copy_if_else(
             null_scalar, utc_latest, is_ambiguous, stream=stream
         )
+    assert ambiguous_column is not None
     string_type = plc.DataType(plc.TypeId.STRING)
     allowed = plc.Column.from_iterable_of_py(
         ["earliest", "latest", "null", "raise"],
@@ -324,7 +373,7 @@ def _apply_ambiguous(
 def _apply_ambiguous_without_transitions(
     local: plc.Column,
     ambiguous_scalar: str | None,
-    ambiguous_column: plc.Column,
+    ambiguous_column: plc.Column | None,
     stream: Stream,
 ) -> plc.Column:
     unit = local.type()
@@ -376,7 +425,7 @@ def _localize(
     to_zone: str,
     tzif_dir: str,
     ambiguous_scalar: str | None,
-    ambiguous_column: plc.Column,
+    ambiguous_column: plc.Column | None,
     non_existent: str,
     stream: Stream,
 ) -> plc.Column:
@@ -519,6 +568,7 @@ _ROUNDING_FREQUENCIES = (
     (_NANOSECONDS_PER_UNIT["ns"], plc.datetime.RoundingFrequency.NANOSECOND, False),
 )
 _INT64 = plc.DataType(plc.TypeId.INT64)
+_INT64_DTYPE = DataType(pl.Int64())
 _UINT64 = plc.DataType(plc.TypeId.UINT64)
 _AST = plc.expressions.ASTOperator
 
@@ -744,6 +794,56 @@ def _plan_unit_truncate(
     if every_ticks > _MAX_TRUNCATE_TICKS:
         raise NotImplementedError(f"dt.truncate with every={every!r}")
     return _TruncatePlan(method, every_ticks, day, on_date)
+
+
+def _plan_offset_by(dtype: DataType, by: str) -> int:
+    """
+    Translate ``dt.offset_by(by)`` into a number of ticks to add.
+
+    Parameters
+    ----------
+    dtype
+        Dtype of the column being offset.
+    by
+        Duration string such as ``"40m"`` or ``"-1d1h"``.
+
+    Returns
+    -------
+    The signed tick count in the column's time unit, or in microseconds for
+    Dates. Durations finer than the time unit are rounded toward zero, as in
+    Polars.
+
+    Raises
+    ------
+    NotImplementedError
+        If the dtype or offset is unsupported, including calendar months,
+        quarters, and years, or days and weeks on a time zone aware column.
+    """
+    polars_type = dtype.polars_type
+    if isinstance(polars_type, pl.Date):
+        time_unit, time_zone = "us", None
+    elif isinstance(polars_type, pl.Datetime):
+        time_unit, time_zone = polars_type.time_unit, polars_type.time_zone
+    else:
+        raise NotImplementedError(f"dt.offset_by on {polars_type}")
+    negative = by.startswith("-")
+    parsed = _parse_duration_string(by.removeprefix("-"))
+    if parsed is None:
+        raise NotImplementedError(f"Unsupported offset: {by!r}")
+    months, weeks, days, nanoseconds = parsed
+    if months > 0:
+        raise NotImplementedError(f"dt.offset_by with calendar units: {by!r}")
+    if time_zone is not None and (weeks > 0 or days > 0):
+        raise NotImplementedError(
+            f"dt.offset_by with days or weeks on a time zone aware column: {by!r}"
+        )
+    total_nanoseconds = (7 * weeks + days) * _NANOSECONDS_PER_DAY + nanoseconds
+    # polars holds the duration in INT64 nanoseconds, where a longer one wraps
+    # before it is converted to the column's time unit.
+    if total_nanoseconds >= 2**63:
+        raise NotImplementedError(f"Offset too large to evaluate: {by!r}")
+    ticks = total_nanoseconds // _NANOSECONDS_PER_UNIT[time_unit]
+    return -ticks if negative else ticks
 
 
 def _int64_literal(value: int, stream: Stream) -> plc.expressions.Literal:
@@ -979,6 +1079,35 @@ def _truncate(column: plc.Column, plan: _TruncatePlan, stream: Stream) -> plc.Co
     )
 
 
+def _scale_ticks(
+    ticks: plc.Column, factor: int, stream: Stream, *, max_abs_ticks: int = 2**63
+) -> plc.Column:
+    """``ticks * factor`` for INT64 ``ticks``, or null where it overflows INT64."""
+    if max_abs_ticks * factor < 2**63:
+        return _wrapping(plc.binaryop.BinaryOperator.MUL, ticks, factor, stream)
+    limit = (2**63 - 1) // factor
+    column = plc.expressions.ColumnReference(0)
+    in_range = plc.transform.compute_column(
+        plc.Table([ticks]),
+        plc.expressions.Operation(
+            _AST.LOGICAL_AND,
+            plc.expressions.Operation(
+                _AST.GREATER_EQUAL, column, _int64_literal(-limit, stream)
+            ),
+            plc.expressions.Operation(
+                _AST.LESS_EQUAL, column, _int64_literal(limit, stream)
+            ),
+        ),
+        stream=stream,
+    )
+    return plc.copying.copy_if_else(
+        _wrapping(plc.binaryop.BinaryOperator.MUL, ticks, factor, stream),
+        plc.Scalar.from_py(None, _INT64, stream=stream),
+        in_range,
+        stream=stream,
+    )
+
+
 class TemporalFunction(Expr):
     class Name(IntEnum):
         """Internal and picklable representation of polars' `TemporalFunction`."""
@@ -1071,8 +1200,25 @@ class TemporalFunction(Expr):
         Name.Millennium: 1_000,
         Name.Century: 100,
     }
+    # Functions that read calendar fields; on a time-zone-aware column polars
+    # reads them from the local wall clock, not from the UTC instant.
+    _LOCAL_FIELDS: ClassVar[frozenset[Name]] = frozenset(
+        {
+            *_COMPONENT_MAP.keys(),
+            Name.Date,
+            Name.DaysInMonth,
+            Name.IsLeapYear,
+            Name.IsoYear,
+            Name.OrdinalDay,
+            Name.Quarter,
+            Name.Week,
+            *_CENTURY_MILLENNIUM_DIVISOR.keys(),
+        }
+    )
     _valid_ops: ClassVar[set[Name]] = {
         *_COMPONENT_MAP.keys(),
+        Name.Combine,
+        Name.OffsetBy,
         Name.Round,
         Name.IsLeapYear,
         Name.OrdinalDay,
@@ -1101,6 +1247,30 @@ class TemporalFunction(Expr):
         options: tuple[Any, ...],
         *children: Expr,
     ) -> None:
+        """
+        Create a temporal function expression.
+
+        Parameters
+        ----------
+        dtype
+            Result dtype.
+        name
+            Temporal function to apply.
+        options
+            Options from the polars plan. For ``Round``, ``Truncate`` and
+            ``OffsetBy`` they are replaced by the plan for the device.
+        *children
+            Expressions the function applies to.
+
+        Raises
+        ------
+        NotImplementedError
+            If the function or its arguments are not supported.
+        SchemaError
+            If an argument has the wrong dtype.
+        InvalidOperationError
+            If an argument has an invalid value.
+        """
         self.dtype = dtype
         self.options = options
         self.name = name
@@ -1142,12 +1312,35 @@ class TemporalFunction(Expr):
                 "pl.Datetime", self.children[0].dtype.polars_type
             ).time_zone
             self.tz_descs = (_get_tz_desc(from_zone), _get_tz_desc(self.options[0]))
+        elif (
+            self.name in self._LOCAL_FIELDS
+            or self.name is TemporalFunction.Name.ToString
+        ):
+            # Calendar fields and formatted datetimes use the column's local wall clock.
+            child_dtype = self.children[0].dtype.polars_type
+            if isinstance(child_dtype, pl.Datetime):
+                self.tz_descs = (_get_tz_desc(child_dtype.time_zone), None)
         elif self.name is TemporalFunction.Name.Time:
             child_dtype = self.children[0].dtype.polars_type
             if isinstance(child_dtype, pl.Datetime):
                 self.tz_descs = (_get_tz_desc(child_dtype.time_zone), None)
             elif not isinstance(child_dtype, pl.Time):
                 raise NotImplementedError(f"dt.time on {child_dtype} input")
+        elif self.name is TemporalFunction.Name.Combine:
+            date_dtype, time_dtype = (
+                child.dtype.polars_type for child in self.children
+            )
+            if not isinstance(time_dtype, (pl.Time, pl.Duration)):
+                raise NotImplementedError(f"dt.combine with {time_dtype} time input")
+            if isinstance(date_dtype, pl.Datetime):
+                self.tz_descs = (_get_tz_desc(date_dtype.time_zone), None)
+        elif self.name is TemporalFunction.Name.OffsetBy:
+            from cudf_polars.dsl.expressions.literal import Literal
+
+            by_expr = self.children[1]
+            if not isinstance(by_expr, Literal) or not isinstance(by_expr.value, str):
+                raise NotImplementedError("dt.offset_by with a non-literal offset")
+            self.options = (_plan_offset_by(self.children[0].dtype, by_expr.value),)
         elif self.name in {
             TemporalFunction.Name.Truncate,
             TemporalFunction.Name.Round,
@@ -1174,6 +1367,14 @@ class TemporalFunction(Expr):
     ) -> Column:
         """Evaluate this expression given a dataframe for context."""
         columns = [child.evaluate(df, context=context) for child in self.children]
+        if self.name in self._LOCAL_FIELDS and self.tz_descs[0] is not None:
+            (column,) = columns
+            columns = [
+                Column(
+                    _local_wall_clock(column.obj, self.tz_descs[0], df.stream),
+                    dtype=column.dtype,
+                )
+            ]
         if self.name is TemporalFunction.Name.ConvertTimeZone:
             (column,) = columns
             return Column(
@@ -1219,6 +1420,98 @@ class TemporalFunction(Expr):
                 ),
                 dtype=self.dtype,
             )
+        if self.name is TemporalFunction.Name.Combine:
+            date_column, time_column = broadcast(*columns, stream=df.stream)
+            stream = df.stream
+            unit = self.dtype.plc_type
+            date = date_column.obj
+            if date.type().id() == plc.TypeId.TIMESTAMP_DAYS:
+                days = plc.unary.cast(
+                    plc.unary.bit_cast(
+                        date, plc.DataType(plc.TypeId.INT32), stream=stream
+                    ),
+                    _INT64,
+                    stream=stream,
+                )
+            else:
+                ticks_per_day = (
+                    _NANOSECONDS_PER_DAY
+                    // _TIMESTAMP_TICK_NANOSECONDS[date.type().id()]
+                )
+                ref = plc.expressions.ColumnReference(0)
+                days = _evaluate_int64(
+                    [plc.unary.bit_cast(date, _INT64, stream=stream)],
+                    plc.expressions.Operation(
+                        _AST.FLOOR_DIV, ref, _int64_literal(ticks_per_day, stream)
+                    ),
+                    stream,
+                )
+                if 2**63 // ticks_per_day >= 2**31:
+                    in_range = plc.transform.compute_column(
+                        plc.Table([days]),
+                        plc.expressions.Operation(
+                            _AST.LOGICAL_AND,
+                            plc.expressions.Operation(
+                                _AST.GREATER_EQUAL,
+                                ref,
+                                _int64_literal(-(2**31), stream),
+                            ),
+                            plc.expressions.Operation(
+                                _AST.LESS_EQUAL,
+                                ref,
+                                _int64_literal(2**31 - 1, stream),
+                            ),
+                        ),
+                        stream=stream,
+                    )
+                    days = plc.copying.copy_if_else(
+                        days,
+                        plc.Scalar.from_py(None, _INT64, stream=stream),
+                        in_range,
+                        stream=stream,
+                    )
+            tick = _TIMESTAMP_TICK_NANOSECONDS[unit.id()]
+            midnight = _scale_ticks(
+                days, _NANOSECONDS_PER_DAY // tick, stream, max_abs_ticks=2**31
+            )
+            time = time_column.obj
+            if plc.traits.is_timestamp(time.type()):
+                time = plc.unary.bit_cast(
+                    time, plc.DataType(plc.TypeId.DURATION_NANOSECONDS), stream=stream
+                )
+            time_tick = _unit_to_nanoseconds_conversion[time.type().id()]
+            time_ticks = plc.unary.bit_cast(time, _INT64, stream=stream)
+            if time_tick > tick:
+                time_ticks = _scale_ticks(time_ticks, time_tick // tick, stream)
+            elif time_tick < tick:
+                time_ticks = _evaluate_int64(
+                    [time_ticks],
+                    plc.expressions.Operation(
+                        _AST.DIV,
+                        plc.expressions.ColumnReference(0),
+                        _int64_literal(tick // time_tick, stream),
+                    ),
+                    stream,
+                )
+            result = plc.unary.bit_cast(
+                _wrapping(
+                    plc.binaryop.BinaryOperator.ADD, midnight, time_ticks, stream
+                ),
+                unit,
+                stream=stream,
+            )
+            if (zone_desc := self.tz_descs[0]) is not None:
+                zone, tzif_dir = zone_desc
+                result = _localize(
+                    result,
+                    zone,
+                    tzif_dir,
+                    ambiguous_scalar="raise",
+                    ambiguous_column=None,
+                    non_existent="raise",
+                    stream=stream,
+                )
+            return Column(result, dtype=self.dtype)
         if self.name is TemporalFunction.Name.Time:
             (column,) = columns
             if isinstance(column.dtype.polars_type, pl.Time):
@@ -1297,6 +1590,25 @@ class TemporalFunction(Expr):
                 ),
                 dtype=self.dtype,
             )
+        elif self.name is TemporalFunction.Name.OffsetBy:
+            (column, _) = columns
+            stream = df.stream
+            values = column.astype(_INT64_DTYPE, stream=stream).obj
+            on_date = self.dtype.id() == plc.TypeId.TIMESTAMP_DAYS
+            if on_date:
+                # Polars widens Date to Datetime("us") and nulls on overflow.
+                values = _scale_ticks(
+                    values, _NANOSECONDS_PER_DAY // _NANOSECONDS_PER_UNIT["us"], stream
+                )
+            # polars adds the ticks with INT64 arithmetic, wrapping on overflow.
+            (ticks,) = self.options
+            shifted = _wrapping(plc.binaryop.BinaryOperator.ADD, values, ticks, stream)
+            shifted_column = Column(shifted, dtype=_INT64_DTYPE)
+            if on_date:
+                shifted_column = shifted_column.astype(
+                    DataType(pl.Datetime("us")), stream=stream
+                )
+            return shifted_column.astype(self.dtype, stream=stream)
         elif self.name is TemporalFunction.Name.Truncate:
             (column, _) = columns
             return Column(
@@ -1388,10 +1700,10 @@ class TemporalFunction(Expr):
                 )
             return Column(
                 plc.strings.convert.convert_datetime.from_timestamps(
-                    column.obj,
+                    _local_wall_clock(column.obj, self.tz_descs[0], df.stream),
                     format_string,
                     plc.Column.from_iterable_of_py(
-                        [], dtype=self.dtype.plc_type, stream=df.stream
+                        _STRFTIME_NAMES, dtype=self.dtype.plc_type, stream=df.stream
                     ),
                     stream=df.stream,
                 ),

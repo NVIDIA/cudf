@@ -7,10 +7,14 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import threading
 import uuid
 from pathlib import Path
 from typing import TYPE_CHECKING
+
+from rapidsmpf.memory.buffer import MemoryType
+from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 from cudf_polars import __version__
 from cudf_polars.utils.config import (
@@ -19,15 +23,29 @@ from cudf_polars.utils.config import (
 )
 
 if TYPE_CHECKING:
+    from collections.abc import Callable
     from typing import Self
 
+    from rapidsmpf.memory.buffer_resource import BufferResource, MemoryEventBatch
+    from rapidsmpf.memory.reservation_events import ReservationContext
+
+    from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
+    from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.quent._runtime import QuentSession, QuentWorkerRuntime
 
+type KnownReservationAttribution = tuple[uuid.UUID, ReservationSite]
+type ReservationContextResolver = Callable[
+    [ReservationContext], KnownReservationAttribution | None
+]
+
+_logger = logging.getLogger(__name__)
+
 __all__ = [
+    "ActorBoundQuentIRExecutionState",
     "QuentConfig",
-    "QuentIRExecutionState",
     "QuentQueryConfig",
     "QuentQueryWorkerState",
+    "UnboundQuentIRExecutionState",
     "WorkerResources",
 ]
 
@@ -126,6 +144,8 @@ class WorkerResources:
     processor_registry: _ProcessorRegistry
     device_memory_id: uuid.UUID
     device_memory_bytes: int
+    reservable_memory_ids: dict[str, uuid.UUID]
+    reservable_memory_limits: dict[str, int]
     filesystem_id: uuid.UUID
     disk_to_device_channel_id: uuid.UUID
     link_channel_ids: dict[int, uuid.UUID]
@@ -138,8 +158,15 @@ class WorkerResources:
         worker_id: uuid.UUID,
         rank: int,
         nranks: int,
+        buffer_resource: BufferResource,
     ) -> Self:
         namespace = uuid.uuid5(engine_id, f"worker:{rank}")
+        memory_types = {member.name.lower(): member for member in MemoryType}
+        available_memory_types = {
+            name: memory_type
+            for name, memory_type in memory_types.items()
+            if buffer_resource.is_reservable(memory_type)
+        }
 
         return cls(
             engine_id=engine_id,
@@ -150,6 +177,14 @@ class WorkerResources:
             processor_registry=_ProcessorRegistry(),
             device_memory_id=uuid.uuid5(namespace, "device-memory"),
             device_memory_bytes=get_total_device_memory() or 0,
+            reservable_memory_ids={
+                name: uuid.uuid5(namespace, f"reservable-memory:{name}")
+                for name in available_memory_types
+            },
+            reservable_memory_limits={
+                name: buffer_resource.memory_limit(memory_type)
+                for name, memory_type in available_memory_types.items()
+            },
             filesystem_id=uuid.uuid5(namespace, "filesystem"),
             disk_to_device_channel_id=uuid.uuid5(namespace, "disk-to-device"),
             link_channel_ids={
@@ -166,6 +201,15 @@ class WorkerResources:
             worker=self.worker_id,
             limits={"bytes": self.device_memory_bytes},
         )
+        for memory_type, memory_id in self.reservable_memory_ids.items():
+            configured_limit = self.reservable_memory_limits[memory_type]
+            context.reservable_memory_observer().handle(memory_id).declared(
+                instance_name=f"{self.instance_suffix} {memory_type} reservable memory",
+                worker=self.worker_id,
+                memory_type=memory_type,
+                limits={"bytes": max(configured_limit, 0)},
+                configured_limit=configured_limit,
+            )
         context.storage_observer().handle(self.filesystem_id).declared(
             instance_name=f"{self.instance_suffix} filesystem",
             worker=self.worker_id,
@@ -198,10 +242,64 @@ class WorkerResources:
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
 class QuentQueryWorkerState:
-    """State for one query executing on one worker."""
+    """
+    State for one query executing on one worker.
+
+    Created by :meth:`QuentWorkerRuntime.query` for a single recording session.
+    """
 
     runtime: QuentWorkerRuntime
     query_id: uuid.UUID
+    reservation_ingestor: ReservationDeltaIngestor | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
+    # Multiple actors can drain the same query's recorder concurrently.
+    _reservation_events_lock: threading.Lock = dataclasses.field(
+        default_factory=threading.Lock, init=False, compare=False, repr=False
+    )
+    reservation_context_creator: ReservationContextCreator = dataclasses.field(
+        default_factory=ReservationContextCreator, compare=False, repr=False
+    )
+    reservation_contexts: dict[KnownReservationAttribution, ReservationContext] = (
+        dataclasses.field(default_factory=dict, compare=False, repr=False)
+    )
+    reservation_attribution: dict[ReservationContext, KnownReservationAttribution] = (
+        dataclasses.field(default_factory=dict, compare=False, repr=False)
+    )
+    # Actor lookups and worker-wide drains can run on different threads.
+    reservation_contexts_lock: threading.Lock = dataclasses.field(
+        default_factory=threading.Lock, compare=False, repr=False
+    )
+
+    def create_reservation_context(
+        self, actor_id: uuid.UUID, site: ReservationSite
+    ) -> ReservationContext:
+        """Return the query's stable reservation context for this actor and site."""
+        with self.reservation_contexts_lock:
+            key = (actor_id, site)
+            if (token := self.reservation_contexts.get(key)) is None:
+                token = self.reservation_context_creator.create()
+                self.reservation_contexts[key] = token
+                self.reservation_attribution[token] = key
+            return token
+
+    def resolve_reservation_context(
+        self, token: ReservationContext
+    ) -> KnownReservationAttribution | None:
+        """Resolve a token owned by this query, including after its actor exits."""
+        with self.reservation_contexts_lock:
+            return self.reservation_attribution.get(token)
+
+    def ingest_memory_events(self, read_events: Callable[[], MemoryEventBatch]) -> None:
+        """Collect and ingest one batch with the query's attribution."""
+        if self.reservation_ingestor is not None:
+            with self._reservation_events_lock:
+                try:
+                    self.reservation_ingestor.ingest(
+                        read_events(), self.resolve_reservation_context
+                    )
+                except Exception:  # pragma: no cover
+                    _logger.warning("Failed to collect memory events", exc_info=True)
 
     def get_or_declare_processor(self, thread_ident: int) -> uuid.UUID:
         resources = self.runtime.worker_resources
@@ -211,12 +309,16 @@ class QuentQueryWorkerState:
 
 
 @dataclasses.dataclass(frozen=True, kw_only=True)
-class QuentIRExecutionState:
-    """Query-worker state bound to an Operator and, while running, an Actor."""
+class UnboundQuentIRExecutionState:
+    """
+    Quent IR execution state before entering an Actor scope.
+
+    Calling :meth:`bind_actor` adds the Actor ID and returns the corresponding
+    :class:`ActorBoundQuentIRExecutionState`.
+    """
 
     query_worker_state: QuentQueryWorkerState
     operator_id: uuid.UUID
-    actor_id: uuid.UUID | None = None
 
     @classmethod
     def from_query_worker_state(
@@ -226,3 +328,55 @@ class QuentIRExecutionState:
             query_worker_state=query_worker_state,
             operator_id=operator_id,
         )
+
+    def bind_actor(self, actor_id: uuid.UUID) -> ActorBoundQuentIRExecutionState:
+        """Return this execution state bound to an Actor."""
+        return ActorBoundQuentIRExecutionState(
+            query_worker_state=self.query_worker_state,
+            operator_id=self.operator_id,
+            actor_id=actor_id,
+        )
+
+
+@dataclasses.dataclass(frozen=True, kw_only=True)
+class ActorBoundQuentIRExecutionState:
+    """
+    Quent IR execution state bound to an Actor.
+
+    Parameters
+    ----------
+    query_worker_state
+        State for the query on the worker performing the evaluation.
+    operator_id
+        ID of the physical-plan Operator being evaluated in the current
+        IR context.
+    actor_id
+        ID of the Actor executing the Operator.
+    sequence_number
+        Sequence number of the input chunk being evaluated, when applicable.
+    content_sizes
+        Sizes of the input message's contents, when the input originated from
+        a streaming channel.
+    spillable
+        Whether the input message was spillable, when the input originated
+        from a streaming channel.
+    scan_task_node_id
+        Stable node ID of the scan task being evaluated, or None for
+        evaluations that are not the root of a scan task.
+    scan_task_node_type
+        Node type of the scan task being evaluated, or None for evaluations
+        that are not the root of a scan task.
+    io_bytes
+        Estimated number of bytes read by a scan task, used to report data
+        channel usage.
+    """
+
+    query_worker_state: QuentQueryWorkerState
+    operator_id: uuid.UUID
+    actor_id: uuid.UUID
+    sequence_number: int | None = None
+    content_sizes: tuple[int, ...] | None = None
+    spillable: bool | None = None
+    scan_task_node_id: str | None = None
+    scan_task_node_type: str | None = None
+    io_bytes: int | None = None

@@ -6,6 +6,9 @@
 #include <cudf/column/column_device_view.cuh>
 #include <cudf/detail/gather.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/lists/explode.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/table/table.hpp>
@@ -13,9 +16,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/iterator>
@@ -45,9 +46,9 @@ std::unique_ptr<table> build_table(
   column_view const& sliced_child,
   cudf::device_span<size_type const> gather_map,
   cuda::std::optional<cudf::device_span<size_type const>> explode_col_gather_map,
-  cuda::std::optional<rmm::device_uvector<size_type>> position_array,
+  cuda::std::optional<cuda::device_buffer<size_type>> position_array,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto select_iter = cuda::transform_iterator(
     cuda::counting_iterator<cudf::size_type>{0},
@@ -85,13 +86,13 @@ std::unique_ptr<table> build_table(
             [] __device__(auto i) { return i != InvalidIndex; },
             stream,
             mr)
-        : std::pair<cuda::device_buffer<std::byte>, size_type>{
+        : std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type>{
             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream), size_type{0}};
 
     columns.insert(columns.begin() + explode_column_idx,
                    std::make_unique<column>(data_type(type_to_id<size_type>()),
                                             position_size,
-                                            position_array->release(),
+                                            std::move(*position_array),
                                             std::move(nullmask.first),
                                             nullmask.second));
   }
@@ -103,11 +104,12 @@ std::unique_ptr<table> build_table(
 std::unique_ptr<table> explode(table_view const& input_table,
                                size_type const explode_column_idx,
                                cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               cudf::memory_resources mr)
 {
   lists_column_view explode_col{input_table.column(explode_column_idx)};
   auto sliced_child = explode_col.get_sliced_child(stream);
-  rmm::device_uvector<size_type> gather_map(sliced_child.size(), stream);
+  cuda::device_buffer<size_type> gather_map(
+    stream, mr.get_temporary_mr(), sliced_child.size(), cuda::no_init);
 
   // Sliced columns may require rebasing of the offsets.
   auto offsets = explode_col.offsets_begin();
@@ -121,7 +123,7 @@ std::unique_ptr<table> explode(table_view const& input_table,
   // This looks like an off-by-one bug, but what is going on here is that we need to reduce each
   // result from `lower_bound` by 1 to build the correct gather map. This can be accomplished by
   // skipping the first entry and using the result of `lower_bound` directly.
-  thrust::lower_bound(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::lower_bound(cudf::detail::exec_policy_nosync(stream, mr),
                       offsets_minus_one,
                       offsets_minus_one + explode_col.size(),
                       counting_iter,
@@ -141,11 +143,12 @@ std::unique_ptr<table> explode(table_view const& input_table,
 std::unique_ptr<table> explode_position(table_view const& input_table,
                                         size_type const explode_column_idx,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   lists_column_view explode_col{input_table.column(explode_column_idx)};
   auto sliced_child = explode_col.get_sliced_child(stream);
-  rmm::device_uvector<size_type> gather_map(sliced_child.size(), stream);
+  cuda::device_buffer<size_type> gather_map(
+    stream, mr.get_temporary_mr(), sliced_child.size(), cuda::no_init);
 
   // Sliced columns may require rebasing of the offsets.
   auto offsets = explode_col.offsets_begin();
@@ -156,13 +159,14 @@ std::unique_ptr<table> explode_position(table_view const& input_table,
     }));
   auto counting_iter = cuda::counting_iterator<cudf::size_type>{0};
 
-  rmm::device_uvector<size_type> pos(sliced_child.size(), stream, mr);
+  cuda::device_buffer<size_type> pos(
+    stream, mr.get_output_mr(), sliced_child.size(), cuda::no_init);
 
   // This looks like an off-by-one bug, but what is going on here is that we need to reduce each
   // result from `lower_bound` by 1 to build the correct gather map. This can be accomplished by
   // skipping the first entry and using the result of `lower_bound` directly.
   thrust::transform(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     counting_iter,
     counting_iter + gather_map.size(),
     gather_map.begin(),
@@ -192,7 +196,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
                                      size_type const explode_column_idx,
                                      bool include_position,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
 {
   lists_column_view explode_col{input_table.column(explode_column_idx)};
   auto sliced_child  = explode_col.get_sliced_child(stream);
@@ -200,7 +204,8 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
   auto offsets       = explode_col.offsets_begin();
 
   // number of nulls or empty lists found so far in the explode column
-  rmm::device_uvector<size_type> null_or_empty_offset(explode_col.size(), stream);
+  cuda::device_buffer<size_type> null_or_empty_offset(
+    stream, mr.get_temporary_mr(), explode_col.size(), cuda::no_init);
 
   auto null_or_empty = cuda::transform_iterator(
     cuda::counting_iterator<cudf::size_type>{0},
@@ -208,13 +213,20 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
       [offsets, offsets_size = explode_col.size() - 1] __device__(int idx) {
         return (idx > offsets_size || (offsets[idx + 1] != offsets[idx])) ? 0 : 1;
       }));
-  thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          null_or_empty,
                          null_or_empty + explode_col.size(),
                          null_or_empty_offset.begin());
 
-  auto null_or_empty_count =
-    null_or_empty_offset.size() > 0 ? null_or_empty_offset.back_element(stream) : 0;
+  size_type null_or_empty_count = 0;
+  if (!null_or_empty_offset.empty()) {
+    CUDF_CUDA_TRY(
+      cudf::detail::memcpy_async(&null_or_empty_count,
+                                 null_or_empty_offset.data() + null_or_empty_offset.size() - 1,
+                                 sizeof(size_type),
+                                 stream));
+    cudf::detail::sync_stream(stream);
+  }
   if (null_or_empty_count == 0) {
     // performance penalty to run the below loop if there are no nulls or empty lists.
     // run simple explode instead
@@ -224,9 +236,12 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
 
   auto gather_map_size = sliced_child.size() + null_or_empty_count;
 
-  rmm::device_uvector<size_type> gather_map(gather_map_size, stream);
-  rmm::device_uvector<size_type> explode_col_gather_map(gather_map_size, stream);
-  rmm::device_uvector<size_type> pos(include_position ? gather_map_size : 0, stream, mr);
+  cuda::device_buffer<size_type> gather_map(
+    stream, mr.get_temporary_mr(), gather_map_size, cuda::no_init);
+  cuda::device_buffer<size_type> explode_col_gather_map(
+    stream, mr.get_temporary_mr(), gather_map_size, cuda::no_init);
+  cuda::device_buffer<size_type> pos(
+    stream, mr.get_output_mr(), include_position ? gather_map_size : 0, cuda::no_init);
 
   // offsets + 1 here to skip the 0th offset, which removes a - 1 operation later.
   auto offsets_minus_one = cuda::transform_iterator(
@@ -243,7 +258,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
                            include_position,
                            offsets,
                            null_or_empty,
-                           offset_size = explode_col.offsets().size() - 1] __device__(auto idx) {
+                           offset_size = explode_col.size()] __device__(auto idx) {
     if (idx < sliced_child_size) {
       auto lb_idx = cuda::std::distance(
         offsets_minus_one,
@@ -257,9 +272,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
       }
     }
     if (null_or_empty[idx]) {
-      auto invalid_index          = null_or_empty_offset_p[idx] == 0
-                                      ? offsets[idx]
-                                      : offsets[idx] + null_or_empty_offset_p[idx] - 1;
+      auto invalid_index          = offsets[idx] - offsets[0] + null_or_empty_offset_p[idx] - 1;
       gather_map_p[invalid_index] = idx;
 
       explode_col_gather_map_p[invalid_index] = InvalidIndex;
@@ -272,7 +285,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
   auto loop_count = std::max(sliced_child.size(), explode_col.size());
 
   // Fill in gather map with all the child column's entries
-  thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                    counting_iter,
                    counting_iter + loop_count,
                    fill_gather_maps);
@@ -283,7 +296,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
     sliced_child,
     gather_map,
     explode_col_gather_map,
-    include_position ? std::move(pos) : cuda::std::optional<rmm::device_uvector<size_type>>{},
+    include_position ? std::move(pos) : cuda::std::optional<cuda::device_buffer<size_type>>{},
     stream,
     mr);
 }
@@ -292,12 +305,12 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
 
 /**
  * @copydoc cudf::explode(table_view const&, size_type, cuda::stream_ref,
- * rmm::device_async_resource_ref)
+ * cudf::memory_resources)
  */
 std::unique_ptr<table> explode(table_view const& input_table,
                                size_type explode_column_idx,
                                cuda::stream_ref stream,
-                               rmm::device_async_resource_ref mr)
+                               cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(input_table.column(explode_column_idx).type().id() == type_id::LIST,
@@ -307,12 +320,12 @@ std::unique_ptr<table> explode(table_view const& input_table,
 
 /**
  * @copydoc cudf::explode_position(table_view const&, size_type, cuda::stream_ref,
- * rmm::device_async_resource_ref)
+ * cudf::memory_resources)
  */
 std::unique_ptr<table> explode_position(table_view const& input_table,
                                         size_type explode_column_idx,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(input_table.column(explode_column_idx).type().id() == type_id::LIST,
@@ -322,12 +335,12 @@ std::unique_ptr<table> explode_position(table_view const& input_table,
 
 /**
  * @copydoc cudf::explode_outer(table_view const&, size_type, cuda::stream_ref,
- * rmm::device_async_resource_ref)
+ * cudf::memory_resources)
  */
 std::unique_ptr<table> explode_outer(table_view const& input_table,
                                      size_type explode_column_idx,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(input_table.column(explode_column_idx).type().id() == type_id::LIST,
@@ -337,12 +350,12 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
 
 /**
  * @copydoc cudf::explode_outer_position(table_view const&, size_type,
- * cuda::stream_ref, rmm::device_async_resource_ref)
+ * cuda::stream_ref, cudf::memory_resources)
  */
 std::unique_ptr<table> explode_outer_position(table_view const& input_table,
                                               size_type explode_column_idx,
                                               cuda::stream_ref stream,
-                                              rmm::device_async_resource_ref mr)
+                                              cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   CUDF_EXPECTS(input_table.column(explode_column_idx).type().id() == type_id::LIST,

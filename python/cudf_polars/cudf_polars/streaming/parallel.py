@@ -21,7 +21,6 @@ import cudf_polars.streaming.io
 import cudf_polars.streaming.join
 import cudf_polars.streaming.rolling
 import cudf_polars.streaming.select
-import cudf_polars.streaming.shuffle
 import cudf_polars.streaming.sort  # noqa: F401
 from cudf_polars.containers import DataType
 from cudf_polars.dsl.expr import Col, Literal, NamedExpr
@@ -44,10 +43,11 @@ from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.dispatch import lower_ir_node
 from cudf_polars.streaming.hint_sorted import HintSorted
 from cudf_polars.streaming.io import _clear_source_info_cache
+from cudf_polars.streaming.plan_metadata import PlanMetadata
 from cudf_polars.streaming.repartition import Repartition
+from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
     _contains_over,
-    _dynamic_planning_on,
     _lower_ir_fallback,
 )
 
@@ -77,6 +77,13 @@ def _(
     raise AssertionError("Cache nodes should have been removed before lowering")
 
 
+@lower_ir_node.register(Shuffle)
+def _(
+    ir: Shuffle, rec: LowerIRTransformer
+) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    raise AssertionError("Shuffle nodes must not be lowered")
+
+
 @dataclasses.dataclass
 class LoweringInfo:
     """Information produced by optimizing and lowering an IR graph."""
@@ -86,6 +93,7 @@ class LoweringInfo:
     partition_info: MutableMapping[
         IR, PartitionInfo
     ]  # Partition mapping for nodes in the lowered IR.
+    plan_metadata: PlanMetadata | None
 
 
 def remove_cache_nodes(ir: IR) -> IR:
@@ -101,7 +109,11 @@ def remove_cache_nodes(ir: IR) -> IR:
 
 
 def optimize_with_stats(
-    ir: IR, config_options: ConfigOptions[StreamingExecutor], stats: StatsCollector
+    ir: IR,
+    config_options: ConfigOptions[StreamingExecutor],
+    stats: StatsCollector,
+    *,
+    plan_metadata: PlanMetadata | None = None,
 ) -> IR:
     """
     Optimize an IR graph given some statistics.
@@ -114,6 +126,9 @@ def optimize_with_stats(
         GPUEngine configuration options.
     stats
         Pre-computed statistics.
+    plan_metadata
+        Optional place to record details about lowering / optimization
+        decisions.
 
     Returns
     -------
@@ -125,7 +140,12 @@ def optimize_with_stats(
     )
 
     ir = remove_cache_nodes(ir)
-    return optimize_join_filter_pushdown(ir, stats, config_options)
+    return optimize_join_filter_pushdown(
+        ir,
+        stats,
+        config_options,
+        plan_metadata=plan_metadata,
+    )
 
 
 def _lower_ir_graph_impl(
@@ -142,11 +162,23 @@ def _lower_ir_graph_impl(
         "rank": rank,
         "nranks": nranks,
     }
-    optimized = optimize_with_stats(ir, config_options, stats)
+    if config_options.executor.quent_context is not None:
+        plan_metadata = PlanMetadata()
+    else:
+        plan_metadata = None
+    optimized = optimize_with_stats(
+        ir,
+        config_options,
+        stats,
+        plan_metadata=plan_metadata,
+    )
     mapper: LowerIRTransformer = CachingVisitor(lower_ir_node, state=state)
     lowered, partition_info = mapper(optimized)
     return LoweringInfo(
-        optimized=optimized, lowered=lowered, partition_info=partition_info
+        optimized=optimized,
+        lowered=lowered,
+        partition_info=partition_info,
+        plan_metadata=plan_metadata,
     ), mapper
 
 
@@ -397,21 +429,16 @@ def _(
 def _(
     ir: Slice, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Check for dynamic planning - may have more partitions at runtime
-    config_options = rec.state["config_options"]
-    dynamic_planning = _dynamic_planning_on(config_options)
-
     if ir.offset == 0:
         # Taking the first N rows.
         # We don't know how large each partition is, so we reduce.
         new_node, partition_info = _lower_ir_pwise(ir, rec)
-        if partition_info[new_node].count > 1 or dynamic_planning:
-            # Collapse down to single partition
-            inter = Repartition(new_node.schema, new_node)
-            partition_info[inter] = PartitionInfo(count=1)
-            # Slice reduced partition
-            new_node = ir.reconstruct([inter])
-            partition_info[new_node] = PartitionInfo(count=1)
+        # Collapse down to single partition
+        inter = Repartition(new_node.schema, new_node)
+        partition_info[inter] = PartitionInfo(count=1)
+        # Slice reduced partition
+        new_node = ir.reconstruct([inter])
+        partition_info[new_node] = PartitionInfo(count=1)
         return new_node, partition_info
 
     # Fallback

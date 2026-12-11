@@ -21,12 +21,22 @@ namespace CUDF_EXPORT cudf {
  */
 
 /**
- * @brief An enumeration of error codes that can occur during operations.
+ * @brief Integer representation of error codes, compatible with external consumers such as Numba.
  */
-enum class [[nodiscard]] errc : cuda::std::int8_t {
+using error_int = int32_t;
+
+/**
+ * @brief Operation error codes. Zero means success. User-defined errors must be in
+ * [USER_RESERVED_BEGIN, USER_RESERVED_END). Other values are reserved for libcudf.
+ *
+ * @note error codes are ordered by severity, with lower values indicating more severe errors.
+ */
+enum class [[nodiscard]] errc : error_int {
   SUCCESS             = 0,
-  ARITHMETIC_OVERFLOW = 1,
-  DIVISION_BY_ZERO    = 2,
+  DIVISION_BY_ZERO    = 1,
+  ARITHMETIC_OVERFLOW = 2,
+  USER_RESERVED_BEGIN = 512,
+  USER_RESERVED_END   = 1536,
 };
 
 /**
@@ -40,7 +50,7 @@ enum class [[nodiscard]] errc : cuda::std::int8_t {
     case errc::SUCCESS: return "SUCCESS";
     case errc::ARITHMETIC_OVERFLOW: return "ARITHMETIC_OVERFLOW";
     case errc::DIVISION_BY_ZERO: return "DIVISION_BY_ZERO";
-    default: return "UNKNOWN_ERROR";
+    default: return "Unknown Error";
   }
 }
 

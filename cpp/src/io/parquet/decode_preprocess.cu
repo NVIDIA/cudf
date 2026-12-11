@@ -100,20 +100,21 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
       size_t const page_start_row = col.start_row + page.chunk_row;
       size_t const end_row        = min_row + num_rows;
       int const first_row         = page_start_row >= min_row ? 0 : min_row - page_start_row;
-      int const page_rows =
-        min(static_cast<size_t>(page.num_rows - first_row), end_row - (page_start_row + first_row));
+      int const page_rows         = cuda::std::min(static_cast<size_t>(page.num_rows - first_row),
+                                           end_row - (page_start_row + first_row));
       // The per-page level buffers are slices of a shared allocation, and bounds preprocessing
       // sizes each buffer to only the values inside the requested row range, so for a sliced read
       // it holds fewer than the page contains; scanning past `num_decoded_level_values` reads the
       // next page's levels. A required page has no level streams at all, so zero is its normal
       // state and the whole page is in range.
-      int const decoded_value_limit = page.num_decoded_level_values > 0
-                                        ? min(page.num_input_values, page.num_decoded_level_values)
-                                        : page.num_input_values;
+      int const decoded_value_limit =
+        page.num_decoded_level_values > 0
+          ? cuda::std::min(page.num_input_values, page.num_decoded_level_values)
+          : page.num_input_values;
       // `first_row` needs no clamp against `decoded_value_limit`: the level buffer is sized over
       // the pass's row range and a read's range is a subrange of it, so the rows asked for are
       // always within the levels decoded. The decode kernel places its output with the same value.
-      int const value_limit = min(decoded_value_limit, first_row + page_rows);
+      int const value_limit = cuda::std::min(decoded_value_limit, first_row + page_rows);
 
       // Parse the start of the level sections to see whether the page can have nulls.
       flat_nz_map_page_view view{{page, col}};
@@ -151,6 +152,8 @@ CUDF_KERNEL void __launch_bounds__(level_decode_block_size)
   if (not setup_g.walk) { return; }
 
   auto const* def = reinterpret_cast<level_t const*>(pp->lvl_decode_buf[level_type::DEFINITION]);
+  // `store_validity` writes through a global `bitmask_type*` that the compiler cannot prove does
+  // not alias `setup_g`, so these would reload from shared memory every iteration unless set here.
   int const first_row         = setup_g.first_row;
   int const value_limit       = setup_g.value_limit;
   auto* const valid_map       = setup_g.valid_map;

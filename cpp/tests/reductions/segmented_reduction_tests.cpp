@@ -17,6 +17,7 @@
 
 #include <limits>
 #include <set>
+#include <string>
 #include <utility>
 #include <vector>
 
@@ -975,8 +976,12 @@ TEST_F(SegmentedReductionTestUntyped, NUniqueNullsNonzeroOffsets)
   // values are grouped within each segment as required by nunique
   std::vector<int32_t> const values{1, 2, 2, 0, 3, 3, 0, 0, 4, 4, 5};
   std::vector<bool> const validity{1, 1, 1, 0, 1, 1, 0, 0, 1, 1, 1};
-  cudf::test::fixed_width_column_wrapper<int32_t> input(
+  cudf::test::fixed_width_column_wrapper<int32_t> const int_input(
     values.begin(), values.end(), validity.begin());
+  // strings with the same equality structure as the integer values
+  std::vector<std::string> const strings{"", "a", "a", "", "bé", "bé", "", "", "ccc", "ccc", "d"};
+  cudf::test::strings_column_wrapper const str_input(
+    strings.begin(), strings.end(), validity.begin());
   auto const agg         = cudf::make_nunique_aggregation<cudf::segmented_reduce_aggregation>();
   auto const output_type = cudf::data_type{cudf::type_id::INT32};
   for (auto const& offsets : std::vector<std::vector<cudf::size_type>>{
@@ -1006,8 +1011,10 @@ TEST_F(SegmentedReductionTestUntyped, NUniqueNullsNonzeroOffsets)
       }
       cudf::test::fixed_width_column_wrapper<int32_t> expected(
         counts.begin(), counts.end(), valid.begin());
-      auto const result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, policy);
-      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+      for (auto const& input : {cudf::column_view{int_input}, cudf::column_view{str_input}}) {
+        auto const result = cudf::segmented_reduce(input, d_offsets, *agg, output_type, policy);
+        CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, *result);
+      }
     }
   }
 }

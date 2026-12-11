@@ -27,6 +27,7 @@ namespace {
 /**
  * @brief Returns 1 if the row differs from the previous row, 0 otherwise
  *
+ * Row 0 always returns 1 and null rows return 0 under `null_policy::EXCLUDE`.
  * Segment boundaries are ignored here and are handled by `mark_segment_start_fn`.
  */
 template <typename ComparatorType>

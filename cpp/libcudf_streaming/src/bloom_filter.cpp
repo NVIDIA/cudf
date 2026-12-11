@@ -167,7 +167,8 @@ rapidsmpf::streaming::Actor bloom_filter::apply(
     std::ignore = std::move(res);
     co_await ch_out->send(
       to_message(msg.sequence_number(),
-                 std::make_unique<cudf_streaming::table_chunk>(std::move(result), chunk_stream)));
+                 std::make_unique<cudf_streaming::table_chunk>(std::move(result), chunk_stream)),
+      reservation_context);
   }
   co_await ch_out->drain(ctx_->executor());
 }

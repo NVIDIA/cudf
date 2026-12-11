@@ -197,3 +197,35 @@ def test_pandas_datetimeindex_explicit_timezone_dtype(dtype, error):
             assert actual.dtype == expected.dtype
             assert actual.name == expected.name
             assert actual._column.to_arrow().to_pylist() == expected.tolist()
+
+
+def test_utc_dtype_identity_preserved_in_pandas_mode():
+    source = pd.date_range("2020-01-01", periods=3, tz="UTC", name="dates")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DatetimeIndex(source)
+        assert actual.dtype.tz is source.dtype.tz
+        assert actual[:0].intersection(actual).freq == source.freq
+        with pytest.raises(ValueError, match="incompatible with 'tz=None'"):
+            cudf.DatetimeIndex(actual, tz=None)
+        converted = cudf.to_datetime(actual, utc=True)
+        assert converted.freq == pd.to_datetime(source, utc=True).freq
+
+
+@pytest.mark.parametrize("length,offset", [(15, 5), (1, 0), (5, 26)])
+def test_intersect_regular_imported_datetime_ranges(length, offset):
+    source = pd.date_range("2000-01-01", periods=40, freq="min")
+    left, right = source[10:25], source[offset : offset + length]
+    expected = left.intersection(right)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).intersection(cudf.from_pandas(right))
+    assert actual.freq == expected.freq
+    assert actual.dtype == expected.dtype
+    assert actual.to_numpy().tolist() == expected.to_numpy().tolist()
+
+
+def test_imported_utc_scalar_retains_column_timezone():
+    source = pd.DatetimeIndex(["2020-01-01", None], tz="UTC")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(source)
+        assert actual[0].tz is source[0].tz
+        assert actual[1] is pd.NaT

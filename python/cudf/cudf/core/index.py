@@ -3892,6 +3892,20 @@ class DatetimeIndex(Index):
         result._freq = _validate_freq(freq)
         return result
 
+    def _intersection(self, other, sort: bool | None = None) -> Index:
+        result = super()._intersection(other, sort)
+        if (
+            isinstance(result, DatetimeIndex)
+            and isinstance(other, DatetimeIndex)
+            and self.dtype == other.dtype
+            and isinstance(self.freq, pd.offsets.Tick)
+            and self.freq.n > 0
+            and self.freq == other.freq
+        ):
+            # Overlapping ranges on the same increasing tick retain their step.
+            result._freq = self.freq
+        return result
+
     def __getitem__(self, index):
         value = super().__getitem__(index)
         if isinstance(index, slice) and self._freq is not None:

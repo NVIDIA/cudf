@@ -1155,6 +1155,17 @@ class DatetimeColumn(TemporalBaseColumn):
 
 
 class DatetimeTZColumn(DatetimeColumn):
+    def element_indexing(self, index: int) -> ScalarLike:
+        value = super().element_indexing(index)
+        if (
+            isinstance(value, pd.Timestamp)
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and value.tz is not self.dtype.tz
+        ):
+            # Arrow timestamps carry a zone name, not the column's tzinfo object.
+            return value.tz_convert(self.dtype.tz)
+        return value
+
     def fillna(
         self,
         fill_value: ScalarLike | ColumnLike,

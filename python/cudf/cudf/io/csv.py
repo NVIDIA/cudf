@@ -349,9 +349,12 @@ def read_csv(
     options = reader_options(
         nrows if nrows is not None else -1, skipfooter, byte_range
     )
+    positional_usecols = False
     if usecols is not None:
-        if all(isinstance(col, int) for col in usecols):
-            options.set_use_cols_indexes(list(usecols))
+        usecols = list(usecols)
+        positional_usecols = all(isinstance(col, int) for col in usecols)
+        if positional_usecols:
+            options.set_use_cols_indexes(usecols)
         else:
             options.set_use_cols_names([str(name) for name in usecols])
 
@@ -390,7 +393,7 @@ def read_csv(
     else:
         categorical_columns = {}
     # Inferred numeric columns may contain nulls for malformed numeric text.
-    # Re-read only those categorical columns as strings to distinguish parse
+    # Re-read those categorical columns as strings to distinguish parse
     # failures from the configured NA tokens without losing their spelling.
     ambiguous = [
         name
@@ -401,8 +404,10 @@ def read_csv(
         and df._data[name].null_count
     ]
     if ambiguous:
-        options.set_use_cols_indexes([])
-        options.set_use_cols_names(ambiguous)
+        # With positional usecols, a short list of names labels the selected
+        # fields. Switching to name selection would read the leading fields.
+        if not positional_usecols:
+            options.set_use_cols_names(ambiguous)
         options.set_dtypes(
             dict.fromkeys(ambiguous, plc.DataType(plc.TypeId.STRING))
         )

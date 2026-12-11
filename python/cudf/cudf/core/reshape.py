@@ -818,8 +818,12 @@ def get_dummies(
         Names of columns to encode. If not provided, will attempt to encode all
         columns. Note this is different from pandas default behavior, which
         encodes all columns with dtype object or categorical
-    dtype : str, optional
-        Output dtype, default 'bool'
+    dtype : dtype, optional
+        Output dtype for the indicator columns. By default, Arrow-backed
+        inputs produce Arrow booleans, pandas strings using ``pd.NA``
+        produce nullable pandas booleans, and other inputs produce NumPy
+        booleans. For categorical inputs, the category dtype determines
+        the default.
 
     Examples
     --------

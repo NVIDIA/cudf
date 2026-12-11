@@ -2560,3 +2560,18 @@ def test_csv_category_preserves_unparseable_numeric_tokens(
             StringIO(data), dtype=actual_dtype, usecols=usecols
         )
     assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("dtype", ["category", {"a": "category"}])
+@pytest.mark.parametrize("rows", ["10,NA\n20,001\n", "10,1.2-\n20,001\n"])
+def test_csv_category_recovery_respects_partial_names_and_positions(
+    dtype, rows
+):
+    options = {"names": ["a"], "usecols": [1], "dtype": dtype}
+    expected = pd.read_csv(StringIO(rows), **options)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(rows), **options)
+    assert_eq(expected, actual)

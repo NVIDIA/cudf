@@ -2226,7 +2226,9 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/interval/test_interval.py::TestIntervalIndex::test_ensure_copied_data[right]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_interval.py::TestIntervalIndex::test_insert[data0]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_interval.py::test_dir": "TODO: Add a reason for failure",
-    "tests/indexes/multi/test_astype.py::test_astype": "TODO: Add a reason for failure",
+    "tests/indexes/multi/test_astype.py::test_astype": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/indexes/multi/test_constructors.py::test_create_index_existing_name": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_constructors.py::test_from_arrays_respects_none_names": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_constructors.py::test_from_frame_dtype_fidelity": "TODO: Add a reason for failure",
@@ -3684,12 +3686,6 @@ NODEIDS_THAT_FAIL = {
     else None,
     "tests/series/methods/test_map.py::test_map_empty[uint8]": "TODO: Add a reason for failure"
     if not PANDAS_GE_31
-    else None,
-    "tests/series/methods/test_map.py::test_map_result_overflows_int64[dtype0]": "TODO: Fails starting with pandas version 3.1.1 (existing map result integer overflow dtype inference, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/series/methods/test_map.py::test_map_result_overflows_int64[string[pyarrow]]": "TODO: Fails starting with pandas version 3.1.1 (existing map result integer overflow dtype inference, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
     else None,
     "tests/series/methods/test_map.py::test_map_simple_str_callables_same_as_astype[<lambda>]": "TODO: Add a reason for failure",
     "tests/series/methods/test_nlargest.py::TestSeriesNLargestNSmallest::test_nlargest_boundary_datetimelike[nsmallest-datetime64[ns]]": "TODO: Add a reason for failure",

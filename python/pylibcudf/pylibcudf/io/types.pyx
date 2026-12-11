@@ -811,9 +811,10 @@ cdef class _OpenedFile(SourceInfo):
         cdef size_t size = destination.shape[0]
         if size == 0:
             return 0
+        cdef uint8_t* dest = &destination[0]
         cdef size_t count
         with nogil:
-            count = self.file.get().host_read_range(offset, size, &destination[0])
+            count = self.file.get().host_read_range(offset, size, dest)
         return count
 
 

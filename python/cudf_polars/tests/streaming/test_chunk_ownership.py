@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -220,9 +222,19 @@ def test_evaluated_empty_struct_does_not_retain_input(ownership_context):
         should_broadcast=False,
         df=DataFrameScan({"s": dtype}, host._df, None),
     )
-    result = asyncio.run(
-        utils.evaluate_chunk(context, chunk, ir, ir_context=ir_context)
-    )
+    # This test gets its very own thread pool executor. The workers in the
+    # thread pool can hold a reference to the input function, even after we get
+    # control back. Since `assert payload()` ultimately asserts that the number
+    # of references to the input data is zero, that's a problem.
+    #
+    # Shutting down the thread pool ensures that all the work items are cleared
+    # and we know that if there are still any references, they're coming from
+    # cudf-polars, not the thread pool.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        ir_context = replace(ir_context, py_executor=executor)
+        result = asyncio.run(
+            utils.evaluate_chunk(context, chunk, ir, ir_context=ir_context)
+        )
     del chunk
 
     assert payload() is None

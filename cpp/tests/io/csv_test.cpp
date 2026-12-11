@@ -515,6 +515,30 @@ TEST_F(CsvWriterTest, UnquotedGeneratedColumnNames)
   EXPECT_EQ(std::string(output.begin(), output.end()), "021\nvalue2value\n");
 }
 
+TEST_F(CsvWriterTest, UnquotedHeaderRecordBoundary)
+{
+  auto const values = cudf::test::strings_column_wrapper{"value"};
+  auto const table  = cudf::table_view{{values, values}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .names({"first", "tailab"})
+                   .line_terminator("aba")
+                   .quoting(cudf::io::quote_style::NONE)
+                   .build();
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_names({"prefixx", "yrow"});
+  options.set_line_terminator("x,y");
+  EXPECT_THROW(cudf::io::write_csv(options), std::invalid_argument);
+  EXPECT_TRUE(output.empty());
+
+  options.set_names({"", "left<"});
+  options.set_line_terminator("<>");
+  cudf::io::write_csv(options);
+  EXPECT_EQ(std::string(output.begin(), output.end()), ",left<<>value,value<>");
+}
+
 TEST_F(CsvWriterTest, QuoteCustomTerminatorCharacters)
 {
   auto const strings = cudf::test::strings_column_wrapper{"plain", "left|", "right日", "right明"};

@@ -1907,12 +1907,20 @@ def test_csv_writer_custom_terminator_header_quote_style(quoting, header):
 
 
 @pytest.mark.parametrize(
-    "label", ["left,right", "first<>second", "line\nbreak"]
+    "labels, terminator",
+    [
+        (["left,right"], "<>"),
+        (["first<>second"], "<>"),
+        (["line\nbreak"], "<>"),
+        (["tailab"], "aba"),
+        (["café"], "éé"),
+        (["prefixx", "yrow"], "x,y"),
+    ],
 )
 @pytest.mark.parametrize("chunksize", [None, 1])
 @pytest.mark.parametrize("remote", [False, True])
 def test_csv_writer_rejects_ambiguous_unquoted_header(
-    tmp_path, label, chunksize, remote
+    tmp_path, labels, terminator, chunksize, remote
 ):
     import fsspec
 
@@ -1920,21 +1928,32 @@ def test_csv_writer_rejects_ambiguous_unquoted_header(
     path = str(tmp_path / "existing.csv")
     fs.pipe(path, b"original")
     destination = f"memory://{path}" if remote else path
-    pdf = pd.DataFrame({label: pd.date_range("2024-01-01", periods=2)})
+    pdf = pd.DataFrame(
+        {label: pd.date_range("2024-01-01", periods=2) for label in labels}
+    )
     with cudf.option_context("mode.pandas_compatible", True):
         df = cudf.from_pandas(pdf)
         kwargs = {
             "index": False,
             "quoting": csv.QUOTE_NONE,
-            "lineterminator": "<>",
+            "lineterminator": terminator,
             "chunksize": chunksize,
         }
         with pytest.raises(csv.Error, match="need to escape"):
             df.to_csv(destination, **kwargs)
         assert fs.cat(path) == b"original"
-        assert df.to_csv(header=False, **kwargs) == pdf.to_csv(
-            header=False, **kwargs
+        rows = pdf.to_csv(index=False, header=False, lineterminator="\n")
+        assert df.to_csv(header=False, **kwargs) == rows.replace(
+            "\n", terminator
         )
+
+
+def test_csv_writer_unquoted_header_with_harmless_terminator_prefix():
+    frame = cudf.DataFrame({"left<": ["value"]})
+    assert (
+        frame.to_csv(index=False, quoting=csv.QUOTE_NONE, lineterminator="<>")
+        == "left<<>value<>"
+    )
 
 
 def test_csv_writer_datetime_data(tmp_path):

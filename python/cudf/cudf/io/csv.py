@@ -1343,14 +1343,17 @@ def _plc_write_csv(
                 else (str(name) if name not in (None, "") else "")
                 for name in all_names
             ]
-            if quoting == csv.QUOTE_NONE and any(
-                sep in name
-                or "\r" in name
-                or "\n" in name
-                or (lineterminator and lineterminator in name)
-                for name in col_names
-            ):
-                raise csv.Error("need to escape, but no escapechar set")
+            if quoting == csv.QUOTE_NONE:
+                raw_header = sep.join(col_names)
+                if any(
+                    sep in name or "\r" in name or "\n" in name
+                    for name in col_names
+                ) or (
+                    lineterminator
+                    and (raw_header + lineterminator).find(lineterminator)
+                    != len(raw_header)
+                ):
+                    raise csv.Error("need to escape, but no escapechar set")
         try:
             # Map csv.QUOTE_* to QuoteStyle
             quote_style = (

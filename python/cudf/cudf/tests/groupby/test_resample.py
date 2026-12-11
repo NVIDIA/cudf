@@ -512,3 +512,39 @@ def test_selected_resampler_bool_min_count(selection, reduction, min_count):
     empty = reduction == "all" if min_count == 0 else None
     observed = reduction == "any" if min_count <= 2 else None
     assert result.to_arrow().to_pylist() == [observed, empty, empty]
+
+
+@pytest.mark.parametrize("selection", ["scalar", "list", "named"])
+@pytest.mark.parametrize("with_empty_bin", [False, True])
+@pytest.mark.parametrize("dtype", ["float64", "Float64"])
+def test_selected_resample_undefined_sum(selection, with_empty_bin, dtype):
+    dates = [
+        "2024-01-01",
+        "2024-01-01",
+        "2024-01-03" if with_empty_bin else "2024-01-02",
+    ]
+    frame = pd.DataFrame(
+        {"x": pd.array([np.inf, -np.inf, 5], dtype=dtype)},
+        index=pd.DatetimeIndex(dates),
+    )
+
+    def reduce(obj):
+        grouped = obj.resample("D")
+        if selection == "named":
+            return grouped.agg(total=("x", "sum"), lowest=("x", "min"))
+        return grouped["x" if selection == "scalar" else ["x"]].sum()
+
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context(
+            "future.distinguish_nan_and_na",
+            False,
+            "future.infer_freq_returns_offset",
+            False,
+        )
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        with np.errstate(invalid="ignore"):
+            expected = reduce(frame)
+        assert_eq(reduce(cudf.from_pandas(frame)), expected)

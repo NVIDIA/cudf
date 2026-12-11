@@ -226,6 +226,7 @@ ConfigureTest(
   PERCENT 14
 )
 
+# Extent-overflow joins and the largest streaming hash table need exclusive device memory.
 ConfigureTest(
   LARGE_JOIN_TEST join/large_join_tests.cpp
   GPUS 1
@@ -379,6 +380,7 @@ ConfigureTest(FILEPATH_SOURCE_TEST io/filepath_source_test.cpp)
 ConfigureTest(CSV_TEST io/csv_test.cpp)
 # The wide stripe-footer test launches tens of thousands of small kernels, so limit GPU sharing.
 ConfigureTest(ORC_TEST io/orc_chunked_reader_test.cu io/orc_test.cpp PERCENT 21)
+# The nested-list and row-limit tests need large device allocations to reach the reader limits.
 ConfigureTest(
   LARGE_ORC_TEST io/large_orc_tests.cu
   GPUS 1
@@ -399,6 +401,7 @@ ConfigureTest(
   io/parquet_writer_test.cpp
   PERCENT 28
 )
+# The large-list reads and oversized-row case need multi-GiB device allocations.
 ConfigureTest(
   LARGE_PARQUET_TEST io/large_parquet_tests.cu io/parquet_common.cpp io/parquet_test.cpp
   GPUS 1
@@ -493,6 +496,7 @@ ConfigureTest(
   PERCENT 14
 )
 
+# The overflow and packing boundary cases allocate multi-GiB columns and buffers.
 ConfigureTest(
   LARGE_COPYING_TEST copying/large_concatenate_tests.cpp copying/large_split_tests.cpp
   GPUS 1
@@ -633,6 +637,7 @@ ConfigureTest(
   reshape/table_to_array_tests.cpp reshape/tile_tests.cpp
 )
 
+# The flattened-size overflow case needs a multi-GiB output buffer to reach the limit.
 ConfigureTest(
   LARGE_RESHAPE_TEST reshape/large_reshape_tests.cpp
   GPUS 1

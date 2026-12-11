@@ -45,3 +45,19 @@ def test_pandas_input_byteorder_override(box, dtype):
                 cudf.DataFrame(source, dtype=dtype),
                 pd.DataFrame(source, dtype=dtype),
             )
+
+
+@pytest.mark.parametrize("rows", [[0], [1]])
+def test_pandas_non_native_rows_selected_before_cast(rows):
+    source = pd.DataFrame({"a": np.array([1.0, np.nan], dtype=">f8")})
+    kwargs = {"index": rows, "columns": ["a"], "dtype": "int64"}
+    # pandas' row selection on a non-native buffer can raise before the cast.
+    with cudf.option_context("mode.pandas_compatible", True):
+        try:
+            expected = pd.DataFrame(source, **kwargs)
+        except ValueError as err:
+            with pytest.raises(type(err)) as caught:
+                cudf.DataFrame(source, **kwargs)
+            assert str(caught.value) == str(err)
+        else:
+            assert_eq(cudf.DataFrame(source, **kwargs), expected)

@@ -109,9 +109,11 @@ def test_pandas_byteorder_native_override_stays_on_gpu(
         source = source.to_frame()
     expected = pd.DataFrame(source, dtype="float64")
     if wrapped:
-        source = (
-            xpd.DataFrame(source) if box == "frame" else xpd.Series(source)
-        )
+        with monkeypatch.context() as setup:
+            setup.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+            source = (
+                xpd.DataFrame(source) if box == "frame" else xpd.Series(source)
+            )
         assert source._fsproxy_state is _State.SLOW
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = xpd.DataFrame(source, dtype="float64")
@@ -145,7 +147,9 @@ def test_frame_projection_skips_non_native_column(
     )
     expected = pd.DataFrame(source, columns=columns)
     if wrapped:
-        source = xpd.DataFrame(source)
+        with monkeypatch.context() as setup:
+            setup.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+            source = xpd.DataFrame(source)
         assert source._fsproxy_state is _State.SLOW
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = xpd.DataFrame(source, columns=columns)

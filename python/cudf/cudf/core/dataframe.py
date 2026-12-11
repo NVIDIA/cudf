@@ -1214,6 +1214,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if isinstance(data, pd.DataFrame):
                 if columns is not None:
                     data = data.reindex(columns=columns)
+                if index is not None and any(
+                    isinstance(dt, np.dtype) and not dt.isnative
+                    for dt in data.dtypes
+                ):
+                    # pandas aligns host rows before casting non-native buffers.
+                    data = data.reindex(index=index.to_pandas())
+                    index = None
                 cols = {}
                 for i, (_, col_value) in enumerate(data.items()):
                     if (

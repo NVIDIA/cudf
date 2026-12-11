@@ -69,3 +69,16 @@ def test_negative_local_year_strftime_matches_pandas(monkeypatch):
     actual = format_values()
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 supports numeric month and day"
+)
+def test_negative_year_month_day_stays_on_gpu(monkeypatch):
+    values = np.array(["-0044-03-15", "NaT", "0001-01-02"], dtype="M8[s]")
+    with disable_module_accelerator():
+        expected = pd.Series(values).dt.strftime("%m-%d")
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    result = pd.Series(values).dt.strftime("%m-%d")
+    with disable_module_accelerator():
+        pd.testing.assert_series_equal(_slow_arg(result), expected)

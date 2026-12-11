@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -9,6 +9,7 @@
 #include <cudf/utilities/error.hpp>
 
 #include <cudf_streaming/experimental/graph_tracing.hpp>
+#include <cudf_streaming/experimental/table_actors.hpp>
 #include <cudf_streaming/table_chunk.hpp>
 
 #include <rapidsmpf/memory/buffer_resource.hpp>

@@ -1,24 +1,14 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
-
-#include <cudf/table/table.hpp>
-#include <cudf/table/table_view.hpp>
-
-#include <cudf_streaming/channel_metadata.hpp>
-
-#include <rmm/resource_ref.hpp>
-
-#include <cuda/stream>
 
 #include <rapidsmpf/communicator/communicator.hpp>
 #include <rapidsmpf/streaming/core/actor.hpp>
 
 #include <atomic>
-#include <exception>
-#include <filesystem>
+#include <cstddef>
 #include <functional>
 #include <memory>
 #include <optional>
@@ -93,7 +83,7 @@ struct collective_ids {
 };
 
 // The execution scope coordinates reservations and setup failure with other
-// ranks. Counts are in graph order, including actors that use no collectives.
+// ranks. Counts are in graph order, including automatically inserted fanout actors.
 using reserve_collective_ids = std::function<collective_ids(std::span<std::size_t const>)>;
 
 class actor_graph {
@@ -112,6 +102,7 @@ class actor_graph {
     bool has_output;
     std::size_t id_count;
     actor_origin origin{};
+    bool is_fanout = false;
   };
   actor_graph(std::vector<node> nodes, collective_ids ids, metadata_mode metadata);
 
@@ -141,23 +132,7 @@ class actor_graph_builder {
   std::size_t port(data_reference const& input) const;
   std::shared_ptr<char const> _identity = std::make_shared<char>();
   std::vector<actor_graph::node> _nodes;
+  bool _reserving_collective_ids = false;
 };
-
-using table_udf                 = std::function<std::unique_ptr<cudf::table>(
-  cudf::table_view, cuda::stream_ref, rmm::device_async_resource_ref)>;
-using table_udf_memory_estimate = std::function<std::size_t(std::size_t input_bytes)>;
-using metadata_transform        = std::function<channel_metadata(channel_metadata)>;
-
-[[nodiscard]] source_actor parquet_scan(std::vector<std::string> paths,
-                                        std::vector<std::string> columns = {});
-// A UDF enqueues work on the supplied stream and does not retain the input view.
-// The estimate covers output and temporary storage. The actor adds the cost of reloading input.
-// In metadata-first mode, transform the incoming metadata before running the UDF.
-[[nodiscard]] transform_actor map(table_udf udf,
-                                  table_udf_memory_estimate estimate,
-                                  metadata_transform transform_metadata = {});
-[[nodiscard]] sink_actor parquet_directory_sink(std::filesystem::path directory,
-                                                std::vector<std::string> column_names);
-[[nodiscard]] sink_actor discard_sink();
 
 }  // namespace cudf_streaming::experimental

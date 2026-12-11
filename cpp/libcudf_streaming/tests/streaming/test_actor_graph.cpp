@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -15,7 +15,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <cudf_streaming/experimental/actor_graph.hpp>
+#include <cudf_streaming/experimental/table_actors.hpp>
 #include <cudf_streaming/table_chunk.hpp>
 
 #ifdef CUDF_STREAMING_TEST_QUENT
@@ -190,6 +190,24 @@ TEST(ActorGraph, RejectsInvalidWiring)
   EXPECT_THROW(static_cast<void>(first.build()), cudf::logic_error);
 }
 
+TEST(ActorGraph, RejectsMutationDuringCollectiveReservation)
+{
+  graph::actor_graph_builder builder;
+  auto rows = builder.add(graph::parquet_scan({}));
+  builder.add(graph::discard_sink(), rows);
+  EXPECT_THROW(static_cast<void>(builder.build([&](auto) {
+                 builder.add(graph::discard_sink(), rows);
+                 return graph::collective_ids{};
+               })),
+               cudf::logic_error);
+  EXPECT_THROW(static_cast<void>(builder.build([&](auto) {
+                 static_cast<void>(builder.build());
+                 return graph::collective_ids{};
+               })),
+               cudf::logic_error);
+  EXPECT_NO_THROW(static_cast<void>(builder.build()));
+}
+
 TEST(ActorGraph, MetadataFirstFanoutPreservesChunks)
 {
   temp_directory temp{"actor_graph_metadata"};
@@ -350,10 +368,11 @@ TEST(ActorGraph, CollectiveReservations)
                                       },
                                       2});
     builder.add(graph::discard_sink(), rows);
+    builder.add(graph::discard_sink(), rows);
     return builder.build([&](auto counts) {
       agree_on_counts(comm, *br, counts);
       EXPECT_EQ(std::vector<std::size_t>(counts.begin(), counts.end()),
-                (std::vector<std::size_t>{2, 0}));
+                (std::vector<std::size_t>{2, 0, 0, 0}));
       std::vector<rapidsmpf::OpID> ids(
         std::accumulate(counts.begin(), counts.end(), std::size_t{}));
       std::iota(ids.begin(), ids.end(), next_id);

@@ -8,7 +8,7 @@ CUDA_VISIBLE_DEVICES=0 build/examples/example_actor_graph out key input.parquet
 
 The example writes `out/rank-0/part-N.parquet` in the single-device case. Use a fresh output path. The sink publishes complete parts and rejects existing part files.
 
-C++ callers include `<cudf_streaming/experimental/actor_graph.hpp>` and use `cudf_streaming::experimental`. Build a graph once and run it once. `map` takes a memory estimate for the UDF's output and scratch space and uses it with the cost of reloading spilled input. Under `SINGLE_MESSAGE_FIRST`, actors receive one metadata message before any chunks and a map supplies a transform for that message.
+C++ callers use `cudf_streaming::experimental`. Include `<cudf_streaming/experimental/table_actors.hpp>` for the built-in factories or `<cudf_streaming/experimental/actor_graph.hpp>` for the builder and custom actor specifications. Build a graph once and run it once. `map` takes a memory estimate for the UDF's output and scratch space and uses it with the cost of reloading spilled input. Under `SINGLE_MESSAGE_FIRST`, actors receive one metadata message before any chunks and a map supplies a transform for that message.
 
 ```cpp
 namespace graph = cudf_streaming::experimental;

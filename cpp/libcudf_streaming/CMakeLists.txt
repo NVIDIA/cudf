@@ -119,17 +119,32 @@ target_link_libraries(
   PRIVATE cuco::cuco
 )
 
-set(CUDF_STREAMING_QUENT_BRIDGE_LIBRARY "" CACHE FILEPATH "Native cuDF Quent bridge archive")
-set(CUDF_STREAMING_QUENT_BRIDGE_INCLUDE "" CACHE PATH "Generated native cuDF Quent headers")
+set(CUDF_STREAMING_QUENT_BRIDGE_LIBRARY
+    ""
+    CACHE FILEPATH "Native cuDF Quent bridge archive"
+)
+set(CUDF_STREAMING_QUENT_BRIDGE_INCLUDE
+    ""
+    CACHE PATH "Generated native cuDF Quent headers"
+)
 if(CUDF_STREAMING_QUENT_BRIDGE_LIBRARY OR CUDF_STREAMING_QUENT_BRIDGE_INCLUDE)
-  if(NOT EXISTS "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}" OR
-     NOT EXISTS "${CUDF_STREAMING_QUENT_BRIDGE_INCLUDE}/cudf-streaming-quent-bridge/gen/quent.hpp")
+  if(NOT EXISTS "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}"
+     OR NOT EXISTS
+        "${CUDF_STREAMING_QUENT_BRIDGE_INCLUDE}/cudf-streaming-quent-bridge/gen/quent.hpp"
+  )
     message(FATAL_ERROR "Set both the native Quent archive and generated include directory")
   endif()
   target_sources(cudf_streaming PRIVATE src/actor_graph_quent.cpp)
-  set_source_files_properties(src/actor_graph.cpp PROPERTIES COMPILE_DEFINITIONS CUDF_STREAMING_HAVE_QUENT)
-  set_source_files_properties(src/actor_graph_quent.cpp PROPERTIES INCLUDE_DIRECTORIES "${CUDF_STREAMING_QUENT_BRIDGE_INCLUDE}")
-  target_link_libraries(cudf_streaming PRIVATE "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}" ${CMAKE_DL_LIBS})
+  set_source_files_properties(
+    src/actor_graph.cpp PROPERTIES COMPILE_DEFINITIONS CUDF_STREAMING_HAVE_QUENT
+  )
+  set_source_files_properties(
+    src/actor_graph_quent.cpp PROPERTIES INCLUDE_DIRECTORIES
+                                         "${CUDF_STREAMING_QUENT_BRIDGE_INCLUDE}"
+  )
+  target_link_libraries(
+    cudf_streaming PRIVATE "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}" ${CMAKE_DL_LIBS}
+  )
   if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
     get_filename_component(quent_archive "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}" NAME)
     target_link_options(cudf_streaming PRIVATE "LINKER:--exclude-libs,${quent_archive}")
@@ -180,7 +195,8 @@ install(
 )
 # The experimental Cython graph binding is built separately from this library.
 install(FILES include/cudf_streaming/detail/actor_graph_bindings.hpp
-        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cudf_streaming/detail)
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cudf_streaming/detail
+)
 
 rapids_export(
   INSTALL cudf_streaming

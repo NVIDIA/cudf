@@ -1,18 +1,19 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+# ruff: noqa: INP001
 
 """Run a pointwise cuDF Polars IR fragment through the experimental graph builder."""
+
+from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from tempfile import TemporaryDirectory
 
 import polars as pl
+
 import rmm
-from cudf_polars.dsl import ir
-from cudf_polars.dsl.translate import Translator
-from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partitioning
-from cudf_polars.streaming.actor_graph.utils import _leading_order_keys, evaluate_chunk
+from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.experimental.actor_graph import (
     ActorGraphBuilder,
     MetadataMode,
@@ -20,25 +21,45 @@ from cudf_streaming.experimental.actor_graph import (
     parquet_directory_sink,
     parquet_scan,
 )
-from cudf_streaming.channel_metadata import ChannelMetadata
 from rapidsmpf.communicator.single import new_communicator
 from rapidsmpf.config import Options, get_environment_variables
 from rapidsmpf.progress_thread import ProgressThread
 from rapidsmpf.streaming.core.context import Context
 
+from cudf_polars.dsl import ir
+from cudf_polars.dsl.translate import Translator
+from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partitioning
+from cudf_polars.streaming.actor_graph.utils import (
+    _leading_order_keys,
+    evaluate_chunk,
+)
+
 
 def lower(node, builder, execution):
     """Lower this demo's local scan, row-preserving projection, and directory sink."""
     match node:
-        case ir.Scan(typ="parquet", predicate=None, row_index=None, skip_rows=0, n_rows=-1,
-                     include_file_paths=None, hive_parts=None, lake_options=None):
-            return builder.add(parquet_scan(node.paths, columns=node.with_columns or ()))
+        case ir.Scan(
+            typ="parquet",
+            predicate=None,
+            row_index=None,
+            skip_rows=0,
+            n_rows=-1,
+            include_file_paths=None,
+            hive_parts=None,
+            lake_options=None,
+        ):
+            return builder.add(
+                parquet_scan(node.paths, columns=node.with_columns or ())
+            )
         case ir.Select() if node.preserves_output_order:
             input_ordering = None
 
             async def evaluate(ctx, chunk, _metadata):
                 return await evaluate_chunk(
-                    ctx, chunk, node, ir_context=execution,
+                    ctx,
+                    chunk,
+                    node,
+                    ir_context=execution,
                     ordering_metadata=input_ordering,
                 )
 
@@ -54,9 +75,11 @@ def lower(node, builder, execution):
                 )
 
             child = lower(node.children[0], builder, execution)
-            return builder.add(map(evaluate, transform_metadata=transform_metadata), child)
+            return builder.add(
+                map(evaluate, transform_metadata=transform_metadata), child
+            )
         case ir.Sink(kind="Parquet"):
-            child, = node.children
+            (child,) = node.children
             return builder.add(
                 parquet_directory_sink(node.path, child.schema),
                 lower(child, builder, execution),
@@ -66,6 +89,7 @@ def lower(node, builder, execution):
 
 
 def main():
+    """Run the translated graph and check its Parquet output."""
     options = Options(get_environment_variables())
     with TemporaryDirectory() as scratch, ThreadPoolExecutor() as executor:
         source = Path(scratch) / "input.parquet"
@@ -77,12 +101,15 @@ def main():
         )
         query = select.sink_parquet(output, lazy=True)
         engine = pl.GPUEngine(
-            executor="streaming", raise_on_fail=True,
+            executor="streaming",
+            raise_on_fail=True,
             executor_options={"min_device_size": 1 << 30},
         )
         plan = Translator(query._ldf.visit(), engine).translate_ir()
         comm = new_communicator(options, ProgressThread())
-        with Context.from_options(comm.logger, rmm.mr.get_current_device_resource(), options) as ctx:
+        with Context.from_options(
+            comm.logger, rmm.mr.get_current_device_resource(), options
+        ) as ctx:
             builder = ActorGraphBuilder(metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST)
             execution = ir.IRExecutionContext(
                 get_cuda_stream=ctx.br().stream_pool.get_stream, py_executor=executor
@@ -93,8 +120,11 @@ def main():
         parts = sorted(output.glob("*.parquet"))
         assert len(parts) == 2, parts
         actual, expected = pl.read_parquet(parts), select.collect()
-        assert actual.schema == expected.schema and actual.equals(expected), (actual, expected)
-        print(f"Scan → Select → Sink: {actual.height} rows, {len(parts)} files, {actual.schema}")
+        assert actual.schema == expected.schema
+        assert actual.equals(expected), (actual, expected)
+        print(
+            f"Scan → Select → Sink: {actual.height} rows, {len(parts)} files, {actual.schema}"
+        )
 
 
 if __name__ == "__main__":

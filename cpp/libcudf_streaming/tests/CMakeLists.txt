@@ -85,7 +85,9 @@ target_sources(
           test_shuffler.cpp
 )
 if(CUDF_STREAMING_QUENT_BRIDGE_LIBRARY)
-  set_source_files_properties(streaming/test_actor_graph.cpp PROPERTIES COMPILE_DEFINITIONS CUDF_STREAMING_TEST_QUENT)
+  set_source_files_properties(
+    streaming/test_actor_graph.cpp PROPERTIES COMPILE_DEFINITIONS CUDF_STREAMING_TEST_QUENT
+  )
 endif()
 
 add_executable(libcudf_streaming_single_tests main/single.cpp)

@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 #pragma once
@@ -17,7 +17,7 @@ struct actor_ports {
 struct fanout_ports {
   std::shared_ptr<rapidsmpf::streaming::Channel> input;
   std::vector<std::shared_ptr<rapidsmpf::streaming::Channel>> outputs;
-  std::size_t producer;
+  std::size_t index;
 };
 
 struct graph_connections {

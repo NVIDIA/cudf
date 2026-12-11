@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 """Experimental Python bindings for assembling native and Python actors."""
@@ -59,6 +59,7 @@ cdef extern from * nogil:
     """
     #include <cudf/utilities/error.hpp>
     #include <cudf_streaming/detail/actor_graph_bindings.hpp>
+    #include <cudf_streaming/experimental/table_actors.hpp>
 
     namespace {
     namespace graph = cudf_streaming::experimental;
@@ -100,10 +101,23 @@ cdef extern from * nogil:
             {std::move(context), std::move(input), std::move(output), ids, metadata_mode});
     }
 
+    struct native_actor_spec {
+        graph::actor_factory factory;
+        std::size_t collective_id_count;
+        bool takes_input;
+        bool produces_output;
+    };
+
+    template <bool HasInput, bool HasOutput>
+    auto erase_actor_spec(graph::actor_spec<HasInput, HasOutput> actor)
+    {
+        return std::make_unique<native_actor_spec>(
+            std::move(actor.factory), actor.collective_id_count, HasInput, HasOutput);
+    }
+
     auto scan_factory(std::vector<std::string> paths, std::vector<std::string> columns)
     {
-        return std::make_unique<graph::actor_factory>(
-            graph::parquet_scan(std::move(paths), std::move(columns)).factory);
+        return erase_actor_spec(graph::parquet_scan(std::move(paths), std::move(columns)));
     }
 
     rapidsmpf::streaming::Actor bind_fanout(
@@ -116,8 +130,7 @@ cdef extern from * nogil:
 
     auto sink_factory(std::string directory, std::vector<std::string> names)
     {
-        return std::make_unique<graph::actor_factory>(
-            graph::parquet_directory_sink(std::move(directory), std::move(names)).factory);
+        return erase_actor_spec(graph::parquet_directory_sink(std::move(directory), std::move(names)));
     }
     }  // namespace
     """
@@ -133,8 +146,14 @@ cdef extern from * nogil:
         shared_ptr[cpp_Channel], vector[int32_t], MetadataMode
     ) except +ex_handler
     cpp_Actor bind_fanout(shared_ptr[cpp_Context], const cpp_fanout_ports&, MetadataMode) except +ex_handler
-    unique_ptr[cpp_actor_factory] scan_factory(vector[string], vector[string]) except +ex_handler
-    unique_ptr[cpp_actor_factory] sink_factory(string, vector[string]) except +ex_handler
+    cdef cppclass native_actor_spec:
+        cpp_actor_factory factory
+        size_t collective_id_count
+        cpp_bool takes_input
+        cpp_bool produces_output
+
+    unique_ptr[native_actor_spec] scan_factory(vector[string], vector[string]) except +ex_handler
+    unique_ptr[native_actor_spec] sink_factory(string, vector[string]) except +ex_handler
 
 
 cdef class DataReference:
@@ -147,26 +166,25 @@ cdef class DataReference:
 
 
 cdef class _NativeFactory:
-    cdef unique_ptr[cpp_actor_factory] _handle
-    cdef bint _takes_input
-    cdef bint _produces_output
+    cdef unique_ptr[native_actor_spec] _spec
 
     def __call__(self, Context context not None, Channel ch_in, Channel ch_out, ids,
                  MetadataMode metadata_mode):
         cdef shared_ptr[cpp_Channel] input_handle
         cdef shared_ptr[cpp_Channel] output_handle
         cdef vector[int32_t] collective_ids = ids
-        if not self._handle or collective_ids.size():
-            raise ValueError("Native Parquet actors require an initialized factory and no IDs")
-        if (ch_in is not None) != self._takes_input or (ch_out is not None) != self._produces_output:
-            raise ValueError("Channels do not match the native Parquet actor")
+        cdef const native_actor_spec* spec = self._spec.get()
+        if spec == NULL or collective_ids.size() != spec.collective_id_count:
+            raise ValueError("Collective IDs do not match the native actor specification")
+        if (ch_in is not None) != spec.takes_input or (ch_out is not None) != spec.produces_output:
+            raise ValueError("Channels do not match the native actor specification")
         require_default_device()
         if ch_in is not None:
             input_handle = ch_in._handle
         if ch_out is not None:
             output_handle = ch_out._handle
         return CppActor.from_handle(make_unique[cpp_Actor](bind_factory(
-            self._handle.get()[0], context._handle, input_handle,
+            spec.factory, context._handle, input_handle,
             output_handle, move(collective_ids), metadata_mode,
         )), owner=None)
 
@@ -174,20 +192,18 @@ cdef class _NativeFactory:
 def parquet_scan(paths, *, columns=()):
     """Read local Parquet files, one nonempty physical row group per chunk."""
     cdef _NativeFactory factory = _NativeFactory.__new__(_NativeFactory)
-    factory._handle = scan_factory(
+    factory._spec = scan_factory(
         [fsencode(path) for path in paths], [name.encode() for name in columns]
     )
-    factory._produces_output = True
     return factory
 
 
 def parquet_directory_sink(directory, column_names):
     """Write each input chunk to a separate local Parquet file."""
     cdef _NativeFactory factory = _NativeFactory.__new__(_NativeFactory)
-    factory._handle = sink_factory(
+    factory._spec = sink_factory(
         fsencode(directory), [name.encode() for name in column_names]
     )
-    factory._takes_input = True
     return factory
 
 
@@ -213,11 +229,9 @@ async def _map_chunks(ctx, ch_in, ch_out, evaluate, transform_metadata, metadata
 
     while (message := await ch_in.recv(ctx)) is not None:
         sequence = message.sequence_number
-        chunk = TableChunk.from_message(message, br=ctx.br())
-        result = await evaluate(ctx, chunk, input_metadata)
+        result = await evaluate(ctx, TableChunk.from_message(message, br=ctx.br()), input_metadata)
         if not isinstance(result, TableChunk):
             raise TypeError("Map evaluator must return a TableChunk")
-        del chunk
         if (await ch_out.send(ctx, Message(sequence, result))) is False:
             return
         del result
@@ -226,9 +240,13 @@ async def _map_chunks(ctx, ch_in, ch_out, evaluate, transform_metadata, metadata
 def map(evaluate, *, preserve_metadata=False, transform_metadata=None):
     """Apply an async evaluator to each chunk, keeping its sequence number.
 
-    ``evaluate(context, chunk, input_metadata)`` owns memory reservation and
-    input reload. For metadata-first graphs, explicitly preserve the initial
-    metadata or supply ``transform_metadata(context, input_metadata)``.
+    ``evaluate(context, chunk, input_metadata)`` receives the surrendered chunk
+    handle and owns input reload and memory reservation. An output may forward
+    the chunk or reuse its backing allocations. Claim spillable ownership only
+    when spilling the output can release the memory it accounts for.
+
+    For metadata-first graphs, explicitly preserve the initial metadata or
+    supply ``transform_metadata(context, input_metadata)``.
     """
     if not callable(evaluate):
         raise TypeError("Map evaluator must be callable")
@@ -325,36 +343,47 @@ cdef class ActorGraphBuilder:
     cdef list _factories
     cdef MetadataMode _metadata_mode
 
-    def __init__(self, *, MetadataMode metadata_mode=MetadataMode.NO_MESSAGES):
+    def __cinit__(self, *, MetadataMode metadata_mode=MetadataMode.NO_MESSAGES):
         self._factories = []
         self._metadata_mode = metadata_mode
 
     def add(self, factory, DataReference input=None, *, output=None, size_t collective_id_count=0):
-        """Register an actor and return its output reference, if it has one."""
+        """Register an actor and return its output reference, if it has one.
+
+        Use ``collective_id_count`` for custom callables. Native factories declare
+        their own input, output, and collective ID requirements.
+        """
         cdef const cpp_data_reference* reference = NULL
+        cdef const native_actor_spec* spec
+        cdef cpp_bool has_output
         cdef DataReference result
         if not callable(factory):
             raise TypeError("Actor factory must be callable")
         if isinstance(factory, _NativeFactory):
+            spec = (<_NativeFactory>factory)._spec.get()
+            if spec == NULL:
+                raise ValueError("Uninitialized native factory")
             if collective_id_count:
-                raise ValueError("Native Parquet actors require no collective IDs")
-            if (input is not None) != (<_NativeFactory>factory)._takes_input:
+                raise ValueError("Native factories declare their own collective ID requirements")
+            if (input is not None) != spec.takes_input:
                 raise ValueError("Input does not match the native factory")
-            if output is not None and bool(output) != (<_NativeFactory>factory)._produces_output:
+            if output is not None and bool(output) != spec.produces_output:
                 raise ValueError("Output does not match the native factory")
-            output = (<_NativeFactory>factory)._produces_output
+            output = spec.produces_output
+            collective_id_count = spec.collective_id_count
         elif output is None:
             output = True
         if input is not None:
             if not input._handle:
                 raise ValueError("Uninitialized data reference")
             reference = input._handle.get()
+        has_output = bool(output)
         result = DataReference.__new__(DataReference)
         result._handle = register_external(
-            self._handle, reference, bool(output), collective_id_count
+            self._handle, reference, has_output, collective_id_count
         )
         self._factories.append(factory)
-        return result if output else None
+        return result if has_output else None
 
     def build(self, *, collective_ids=()):
         """Assign IDs from an ordered range the caller holds through execution."""

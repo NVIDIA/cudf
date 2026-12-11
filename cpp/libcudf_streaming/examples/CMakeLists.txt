@@ -1,13 +1,15 @@
 # =============================================================================
 # cmake-format: off
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 # cmake-format: on
 # =============================================================================
 
 add_executable(example_actor_graph example_actor_graph.cpp)
 target_compile_features(example_actor_graph PRIVATE cxx_std_20)
-target_link_libraries(example_actor_graph PRIVATE cudf_streaming cudf_streaming::optional_communication)
+target_link_libraries(
+  example_actor_graph PRIVATE cudf_streaming cudf_streaming::optional_communication
+)
 
 if(CUDF_STREAMING_HAVE_MPI)
   add_executable(example_shuffle "example_shuffle.cpp")

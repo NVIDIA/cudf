@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 from __future__ import annotations
@@ -20,7 +20,13 @@ class MetadataMode(IntEnum):
 
 _Actor = CppActor | Coroutine[Any, Any, None]
 _ActorFactory = Callable[
-    [Context, Channel[TableChunk] | None, Channel[TableChunk] | None, tuple[int, ...], MetadataMode],
+    [
+        Context,
+        Channel[TableChunk] | None,
+        Channel[TableChunk] | None,
+        tuple[int, ...],
+        MetadataMode,
+    ],
     _Actor,
 ]
 _Path = str | PathLike[str]
@@ -32,7 +38,9 @@ class ActorGraph:
     def run(self, context: Context) -> None: ...
 
 class ActorGraphBuilder:
-    def __init__(self, *, metadata_mode: MetadataMode = MetadataMode.NO_MESSAGES) -> None: ...
+    def __init__(
+        self, *, metadata_mode: MetadataMode = MetadataMode.NO_MESSAGES
+    ) -> None: ...
     def add(
         self,
         factory: _ActorFactory,
@@ -43,11 +51,18 @@ class ActorGraphBuilder:
     ) -> DataReference | None: ...
     def build(self, *, collective_ids: Iterable[int] = ()) -> ActorGraph: ...
 
-def parquet_scan(paths: Iterable[_Path], *, columns: Iterable[str] = ()) -> _ActorFactory: ...
-def parquet_directory_sink(directory: _Path, column_names: Iterable[str]) -> _ActorFactory: ...
+def parquet_scan(
+    paths: Iterable[_Path], *, columns: Iterable[str] = ()
+) -> _ActorFactory: ...
+def parquet_directory_sink(
+    directory: _Path, column_names: Iterable[str]
+) -> _ActorFactory: ...
 def map(
-    evaluate: Callable[[Context, TableChunk, ChannelMetadata | None], Awaitable[TableChunk]],
+    evaluate: Callable[
+        [Context, TableChunk, ChannelMetadata | None], Awaitable[TableChunk]
+    ],
     *,
     preserve_metadata: bool = False,
-    transform_metadata: Callable[[Context, ChannelMetadata], ChannelMetadata] | None = None,
+    transform_metadata: Callable[[Context, ChannelMetadata], ChannelMetadata]
+    | None = None,
 ) -> _ActorFactory: ...

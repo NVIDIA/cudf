@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES.
+ * SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cudf_streaming/channel_metadata.hpp>
 #include <cudf_streaming/detail/actor_graph_bindings.hpp>
 #include <cudf_streaming/experimental/graph_tracing.hpp>
 
@@ -144,6 +145,7 @@ actor_graph::actor_graph(std::vector<node> nodes, collective_ids ids, metadata_m
 std::size_t actor_graph_builder::add_node(actor_graph::node node)
 {
   CUDF_EXPECTS(_identity, "Builder has already been consumed");
+  CUDF_EXPECTS(!_reserving_collective_ids, "Cannot modify a builder while reserving IDs");
   auto const index = _nodes.size();
   _nodes.push_back(std::move(node));
   return index;
@@ -197,23 +199,42 @@ data_reference actor_graph_builder::add_external(data_reference const* input,
 
 actor_graph actor_graph_builder::build(reserve_collective_ids reserve, metadata_mode metadata)
 {
+  CUDF_EXPECTS(!_reserving_collective_ids, "Cannot build recursively while reserving IDs");
   CUDF_EXPECTS(!_nodes.empty(), "An actor graph must contain actors");
-  std::vector<bool> used(_nodes.size());
+  std::vector<std::size_t> consumers(_nodes.size());
   std::vector<std::size_t> counts;
   constexpr auto max_ids = std::size_t{1} << rapidsmpf::Tag::op_id_bits;
   std::size_t count{};
   for (auto const& node : _nodes) {
-    if (node.input) { used[*node.input] = true; }
+    if (node.input) { ++consumers[*node.input]; }
     CUDF_EXPECTS(node.id_count <= max_ids - count, "Too many collective IDs");
     count += node.id_count;
     counts.push_back(node.id_count);
   }
+  // Keep registered actor indices stable for external factories and tracing.
+  std::vector<std::optional<std::size_t>> fanout_for(_nodes.size());
+  std::vector<actor_graph::node> fanouts;
   for (std::size_t i = 0; i < _nodes.size(); ++i) {
-    CUDF_EXPECTS(!_nodes[i].has_output || used[i], "Actor output has no consumer");
+    CUDF_EXPECTS(!_nodes[i].has_output || consumers[i] != 0, "Actor output has no consumer");
+    if (consumers[i] > 1) {
+      fanout_for[i] = _nodes.size() + fanouts.size();
+      fanouts.push_back({{}, i, true, 0, actor_origin{"fanout", {}}, true});
+      counts.push_back(0);
+    }
   }
 
   CUDF_EXPECTS(count == 0 || reserve, "Collective actors need a coordinated ID reservation");
-  auto ids = reserve ? reserve(counts) : collective_ids{};
+  collective_ids ids;
+  if (reserve) {
+    _reserving_collective_ids = true;
+    try {
+      ids = reserve(counts);
+    } catch (...) {
+      _reserving_collective_ids = false;
+      throw;
+    }
+    _reserving_collective_ids = false;
+  }
   CUDF_EXPECTS(ids.ids.size() == count, "Incorrect number of collective IDs");
   std::unordered_set<rapidsmpf::OpID> distinct;
   for (auto id : ids.ids) {
@@ -221,6 +242,13 @@ actor_graph actor_graph_builder::build(reserve_collective_ids reserve, metadata_
     CUDF_EXPECTS(distinct.insert(id).second, "Duplicate collective ID");
   }
 
+  _nodes.reserve(_nodes.size() + fanouts.size());
+  for (auto& node : _nodes) {
+    if (node.input && fanout_for[*node.input]) { node.input = fanout_for[*node.input]; }
+  }
+  for (auto& node : fanouts) {
+    _nodes.push_back(std::move(node));
+  }
   _identity.reset();
   return actor_graph{std::exchange(_nodes, {}), std::move(ids), metadata};
 }
@@ -251,12 +279,10 @@ detail::graph_connections actor_graph::wire(Context const& context) const
   }
   for (std::size_t i = 0; i < _nodes.size(); ++i) {
     auto& edges = outputs[i];
-    if (edges.size() == 1) {
+    if (_nodes[i].is_fanout) {
+      connections.fanouts.push_back({connections.actors[i].input, std::move(edges), i});
+    } else if (!edges.empty()) {
       connections.actors[i].output = std::move(edges.front());
-    } else if (edges.size() > 1) {
-      auto input                   = make_channel();
-      connections.actors[i].output = input;
-      connections.fanouts.push_back({std::move(input), std::move(edges), i});
     }
   }
   return connections;
@@ -279,7 +305,8 @@ void actor_graph::run(rapidsmpf::config::Options options, graph_observer* observ
 {
   detail::require_default_device();
   CUDF_EXPECTS(!_started.exchange(true), "An actor graph can only run once");
-  CUDF_EXPECTS(std::ranges::all_of(_nodes, [](auto const& node) { return bool(node.factory); }),
+  CUDF_EXPECTS(std::ranges::all_of(
+                 _nodes, [](auto const& node) { return node.is_fanout || bool(node.factory); }),
                "External actors need an embedding runner");
   auto ctx = Context::from_options(
     cudf::get_current_device_resource_ref(), rapidsmpf::Logger::from_options(options), options);
@@ -293,12 +320,11 @@ void actor_graph::run(rapidsmpf::config::Options options, graph_observer* observ
   std::vector<Actor> actors;
   for (auto& fanout : connections.fanouts) {
     fanouts.push_back(detail::make_bounded_fanout(std::move(fanout.outputs)));
-    actors.push_back(run_actor(fanouts.back(),
-                               actor_io{ctx, fanout.input, nullptr, {}, _metadata},
-                               state,
-                               nodes.size() + fanouts.size() - 1));
+    actors.push_back(run_actor(
+      fanouts.back(), actor_io{ctx, fanout.input, nullptr, {}, _metadata}, state, fanout.index));
   }
   for (std::size_t i = 0; i < nodes.size(); ++i) {
+    if (nodes[i].is_fanout) { continue; }
     auto const& ports = connections.actors[i];
     actors.push_back(
       run_actor(nodes[i].factory,
@@ -309,18 +335,9 @@ void actor_graph::run(rapidsmpf::config::Options options, graph_observer* observ
   try {
     if (observer) {
       std::vector<graph_actor_info> plan;
-      plan.reserve(nodes.size() + connections.fanouts.size());
-      std::vector<std::optional<std::size_t>> fanout_for(nodes.size());
-      for (std::size_t i = 0; i < connections.fanouts.size(); ++i) {
-        fanout_for[connections.fanouts[i].producer] = nodes.size() + i;
-      }
+      plan.reserve(nodes.size());
       for (auto const& node : nodes) {
-        auto input = node.input;
-        if (input && fanout_for[*input]) { input = fanout_for[*input]; }
-        plan.push_back({node.origin, input, node.has_output});
-      }
-      for (auto const& fanout : connections.fanouts) {
-        plan.push_back({actor_origin{"fanout", {}}, fanout.producer, true});
+        plan.push_back({node.origin, node.input, node.has_output});
       }
       observer->graph_started(*ctx, plan);
     }

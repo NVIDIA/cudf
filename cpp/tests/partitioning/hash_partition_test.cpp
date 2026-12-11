@@ -6,15 +6,19 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/column/column_factories.hpp>
-#include <cudf/detail/utilities/vector_factories.hpp>
+#include <cudf/copying.hpp>
+#include <cudf/detail/iterator.cuh>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/hashing.hpp>
 #include <cudf/partitioning.hpp>
+#include <cudf/scalar/scalar.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -23,7 +27,11 @@
 #include <cuda/devices>
 #include <cuda/iterator>
 
+#include <algorithm>
+#include <limits>
 #include <numeric>
+#include <tuple>
+#include <vector>
 
 using cudf::test::fixed_width_column_wrapper;
 using cudf::test::strings_column_wrapper;
@@ -259,6 +267,59 @@ TEST_F(HashPartition, LargePartitionCountWithNulls)
   EXPECT_EQ(output->get_column(1).null_count(), num_rows / 4);
 }
 
+TEST_F(HashPartition, ManyBlocksSlicedMixedTypes)
+{
+  // Enough rows for each thread to process several of them, with an offset in every column.
+  // TODO: The offset is eight rows so that the decimal128 data starts on a 128-byte boundary, to
+  // work around a `cub::DeviceTransform` bug on Hopper. See NVIDIA/cudf#25771 for more details.
+  cudf::size_type const num_rows = 1'000'016;
+  auto const iter                = cuda::counting_iterator<int64_t>{0};
+  auto const valids   = cuda::transform_iterator(iter, [](auto i) { return i % 7 != 0; });
+  auto const str_iter = cuda::transform_iterator(iter, [](auto i) { return std::to_string(i); });
+
+  fixed_width_column_wrapper<int64_t> row_ids(iter, iter + num_rows);
+  fixed_width_column_wrapper<int8_t, int64_t> bytes(iter, iter + num_rows, valids);
+  fixed_width_column_wrapper<int16_t, int64_t> shorts(
+    iter, iter + num_rows, cudf::test::iterators::no_nulls());
+  cudf::test::fixed_point_column_wrapper<__int128_t> decimals(
+    iter, iter + num_rows, numeric::scale_type{-2});
+  strings_column_wrapper strings(str_iter, str_iter + num_rows, valids);
+  // The decimal128 column is repeated to make the rows wide enough for more than one copy batch
+  std::vector<cudf::column_view> columns{row_ids, bytes, shorts};
+  columns.insert(columns.end(), 16, decimals);
+  columns.push_back(strings);
+  auto const input = cudf::slice(cudf::table_view(columns), {8, num_rows - 8}).front();
+
+  for (cudf::size_type const num_partitions :
+       {13, 1024, 2049, partitions_exceeding_shared_memory()}) {
+    auto [output, offsets] = cudf::hash_partition(input, {0, 1}, num_partitions);
+
+    EXPECT_EQ(static_cast<size_t>(num_partitions + 1), offsets.size());
+    EXPECT_EQ(0, offsets.front());
+    EXPECT_EQ(input.num_rows(), offsets.back());
+
+    // Every row is in the partition of its hash
+    auto const hashes = cudf::test::to_host<uint32_t>(
+                          cudf::hashing::murmurhash3_x86_32(output->view().select({0, 1}))->view())
+                          .first;
+    std::vector<cudf::size_type> expected(hashes.size());
+    std::transform(hashes.begin(), hashes.end(), expected.begin(), [&](auto hash) {
+      return hash % num_partitions;
+    });
+    std::vector<cudf::size_type> partitions(hashes.size());
+    for (cudf::size_type partition = 0; partition < num_partitions; ++partition) {
+      std::fill(partitions.begin() + offsets[partition],
+                partitions.begin() + offsets[partition + 1],
+                partition);
+    }
+    EXPECT_EQ(expected, partitions);
+
+    // Every row keeps the values of all its columns
+    auto const sorted = cudf::sort_by_key(output->view(), output->view().select({0}));
+    CUDF_TEST_EXPECT_TABLES_EQUAL(input, sorted->view());
+  }
+}
+
 TEST_F(HashPartition, MixedColumnTypes)
 {
   fixed_width_column_wrapper<float> floats({1.f, 2.f, 3.f, 4.f, 5.f, 6.f, 7.f, 8.f});
@@ -438,7 +499,7 @@ void run_fixed_width_test(size_t cols,
 
   // Make a table view of the partition numbers
   constexpr cudf::data_type dtype{cudf::type_id::INT32};
-  auto d_partitions = cudf::detail::make_device_uvector(
+  auto d_partitions = cudf::detail::make_device_buffer(
     partitions, cudf::get_default_stream(), cudf::get_current_device_resource_ref());
   cudf::column_view partitions_col(dtype, rows, d_partitions.data(), nullptr, 0);
   cudf::table_view partitions_table({partitions_col});
@@ -560,6 +621,238 @@ TEST_F(HashPartition, StructofStructWithNulls)
   // Expect same result for the hashed columns
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(first_result->get_column(0).view(),
                                  second_result->get_column(0).view());
+}
+
+// Tests for hash_partition_indices
+class HashPartitionIndices : public cudf::test::BaseFixture {};
+
+namespace {
+/**
+ * @brief Checks that `gather_map` and `offsets` group every row of `keys` by the partition that
+ * `cudf::hash_partition` assigns, and that each partition's indices increase when `stable`.
+ */
+void expect_valid_partition_indices(cudf::table_view const& keys,
+                                    cudf::column_view const& gather_map,
+                                    std::vector<cudf::size_type> const& offsets,
+                                    int num_partitions,
+                                    bool stable,
+                                    cudf::hash_id hash_function = cudf::hash_id::HASH_MURMUR3,
+                                    uint32_t seed               = cudf::DEFAULT_HASH_SEED)
+{
+  auto const num_rows = keys.num_rows();
+  ASSERT_EQ(offsets.size(), static_cast<std::size_t>(num_partitions + 1));
+  ASSERT_EQ(offsets.front(), 0);
+  ASSERT_EQ(offsets.back(), num_rows);
+  ASSERT_EQ(gather_map.size(), num_rows);
+  ASSERT_EQ(gather_map.type(), cudf::data_type{cudf::type_to_id<cudf::size_type>()});
+
+  // Partition each row's index alongside the keys to recover the partition of every row
+  auto row_ids = cudf::sequence(num_rows, cudf::numeric_scalar<cudf::size_type>(0));
+  std::vector<cudf::column_view> cols(keys.begin(), keys.end());
+  cols.push_back(row_ids->view());
+  auto key_idx = std::vector<cudf::size_type>(keys.num_columns());
+  std::iota(key_idx.begin(), key_idx.end(), 0);
+  auto [expected, expected_offsets] =
+    cudf::hash_partition(cudf::table_view(cols), key_idx, num_partitions, hash_function, seed);
+  EXPECT_EQ(expected_offsets, offsets);
+
+  auto const h_expected =
+    cudf::test::to_host<cudf::size_type>(expected->get_column(keys.num_columns()).view()).first;
+  auto const h_map = cudf::test::to_host<cudf::size_type>(gather_map).first;
+  for (int p = 0; p < num_partitions; ++p) {
+    auto actual_part =
+      std::vector<cudf::size_type>(h_map.begin() + offsets[p], h_map.begin() + offsets[p + 1]);
+    auto expected_part = std::vector<cudf::size_type>(h_expected.begin() + offsets[p],
+                                                      h_expected.begin() + offsets[p + 1]);
+    if (stable) {
+      EXPECT_TRUE(std::is_sorted(actual_part.begin(), actual_part.end())) << "partition " << p;
+    }
+    std::sort(actual_part.begin(), actual_part.end());
+    std::sort(expected_part.begin(), expected_part.end());
+    EXPECT_EQ(actual_part, expected_part) << "partition " << p;
+  }
+}
+
+std::unique_ptr<cudf::column> make_int64_keys(cudf::size_type num_rows, int64_t cardinality)
+{
+  auto iter = cudf::detail::make_counting_transform_iterator(
+    0, [cardinality](auto i) { return static_cast<int64_t>((i * 2654435761LL) % cardinality); });
+  return fixed_width_column_wrapper<int64_t>(iter, iter + num_rows).release();
+}
+}  // namespace
+
+TEST_F(HashPartitionIndices, EdgeCases)
+{
+  fixed_width_column_wrapper<int32_t> col({1, 2, 3});
+  auto const keys  = cudf::table_view({col});
+  auto const order = cudf::partition_order::STABLE;
+  EXPECT_THROW(cudf::hash_partition_indices(keys, -1, order), std::invalid_argument);
+  EXPECT_THROW(
+    cudf::hash_partition_indices(keys, std::numeric_limits<cudf::size_type>::max(), order),
+    std::invalid_argument);
+
+  auto const expect_empty = [](auto const& result, int num_partitions) {
+    EXPECT_EQ(result.first->size(), 0);
+    EXPECT_EQ(result.second, std::vector<cudf::size_type>(num_partitions + 1, 0));
+  };
+  expect_empty(cudf::hash_partition_indices(keys, 0, order), 0);
+  expect_empty(
+    cudf::hash_partition_indices(cudf::table_view(std::vector<cudf::column_view>{}), 3, order), 3);
+  expect_empty(
+    cudf::hash_partition_indices(cudf::table_view(std::vector<cudf::column_view>{}, 3), 3, order),
+    3);
+  fixed_width_column_wrapper<int32_t> empty({});
+  expect_empty(cudf::hash_partition_indices(cudf::table_view({empty}), 3, order), 3);
+}
+
+TEST_F(HashPartitionIndices, SinglePartition)
+{
+  fixed_width_column_wrapper<int32_t> col({5, 3, 8, 1});
+  auto [map, offsets] =
+    cudf::hash_partition_indices(cudf::table_view({col}), 1, cudf::partition_order::STABLE);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(map->view(), fixed_width_column_wrapper<int32_t>({0, 1, 2, 3}));
+  EXPECT_EQ(offsets, std::vector<cudf::size_type>({0, 4}));
+}
+
+struct HashPartitionIndicesParams
+  : public HashPartitionIndices,
+    public ::testing::WithParamInterface<std::tuple<int, cudf::size_type, cudf::partition_order>> {
+};
+
+TEST_P(HashPartitionIndicesParams, MatchesHashPartition)
+{
+  auto const [num_partitions, num_rows, order] = GetParam();
+  auto keys                                    = make_int64_keys(num_rows, num_rows);
+  auto const keys_view                         = cudf::table_view({keys->view()});
+  auto [map, offsets] = cudf::hash_partition_indices(keys_view, num_partitions, order);
+  expect_valid_partition_indices(
+    keys_view, map->view(), offsets, num_partitions, order == cudf::partition_order::STABLE);
+}
+
+// Partition counts span the shared-memory tile path and the global-memory fallback; row counts
+// include partial tiles and partial warps
+INSTANTIATE_TEST_SUITE_P(
+  HashPartitionIndices,
+  HashPartitionIndicesParams,
+  ::testing::Combine(::testing::Values(1, 2, 7, 64, 1024, 1536, 1537, 2048, 5000, 70000),
+                     ::testing::Values(1, 33, 4097, 100003),
+                     ::testing::Values(cudf::partition_order::STABLE,
+                                       cudf::partition_order::UNSTABLE)));
+
+TEST_F(HashPartitionIndices, SkewedKeys)
+{
+  for (auto const num_partitions : {8, 70000}) {
+    for (auto const order : {cudf::partition_order::STABLE, cudf::partition_order::UNSTABLE}) {
+      auto keys            = make_int64_keys(200000, 3);
+      auto const keys_view = cudf::table_view({keys->view()});
+      auto [map, offsets]  = cudf::hash_partition_indices(keys_view, num_partitions, order);
+      expect_valid_partition_indices(
+        keys_view, map->view(), offsets, num_partitions, order == cudf::partition_order::STABLE);
+    }
+  }
+}
+
+TEST_F(HashPartitionIndices, StringsStructsAndNulls)
+{
+  strings_column_wrapper strings({"a", "bb", "", "ccc", "a", "dddd", "bb"}, nulls_at({2, 5}));
+  fixed_width_column_wrapper<int32_t> ints({1, 2, 3, 4, 1, 6, 2}, null_at(3));
+  fixed_width_column_wrapper<int32_t> child({7, 8, 9, 7, 7, 8, 9});
+  auto structs         = structs_col({child});
+  auto const keys_view = cudf::table_view({strings, ints, structs});
+  auto [map, offsets]  = cudf::hash_partition_indices(keys_view, 3, cudf::partition_order::STABLE);
+  expect_valid_partition_indices(keys_view, map->view(), offsets, 3, true);
+}
+
+TEST_F(HashPartitionIndices, SlicedKeys)
+{
+  fixed_width_column_wrapper<int32_t> ints({10, 20, 1, 2, 3, 4, 1, 6, 2, 99, 100},
+                                           nulls_at({5, 9}));
+  strings_column_wrapper strings(
+    {"pre0", "pre1", "a", "bb", "", "ccc", "a", "dddd", "bb", "suf0", "suf1"}, nulls_at({4, 7}));
+  auto const sliced_ints    = cudf::slice(ints, {2, 9}).front();
+  auto const sliced_strings = cudf::slice(strings, {2, 9}).front();
+  auto const keys_view      = cudf::table_view({sliced_ints, sliced_strings});
+
+  for (auto const num_partitions : {4, 2048}) {
+    for (auto const order : {cudf::partition_order::STABLE, cudf::partition_order::UNSTABLE}) {
+      auto [map, offsets] = cudf::hash_partition_indices(keys_view, num_partitions, order);
+      expect_valid_partition_indices(
+        keys_view, map->view(), offsets, num_partitions, order == cudf::partition_order::STABLE);
+    }
+  }
+}
+
+TEST_F(HashPartitionIndices, ListsWithNulls)
+{
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+  lcw lists{{{1, 2}, {}, {3}, {1, 2}, {4, 5, 6}, {3}, {}}, null_at(4)};
+  auto const keys_view = cudf::table_view({lists});
+  for (auto const order : {cudf::partition_order::STABLE, cudf::partition_order::UNSTABLE}) {
+    auto [map, offsets] = cudf::hash_partition_indices(keys_view, 3, order);
+    expect_valid_partition_indices(
+      keys_view, map->view(), offsets, 3, order == cudf::partition_order::STABLE);
+  }
+}
+
+TEST_F(HashPartitionIndices, IdentityHashAndSeed)
+{
+  fixed_width_column_wrapper<int32_t> col({0, 1, 2, 3, 4, 5, 6, 7, 8, 9});
+  auto const keys_view = cudf::table_view({col});
+  auto [map, offsets]  = cudf::hash_partition_indices(
+    keys_view, 4, cudf::partition_order::STABLE, cudf::hash_id::HASH_IDENTITY);
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(
+    map->view(), fixed_width_column_wrapper<int32_t>({0, 4, 8, 1, 5, 9, 2, 6, 3, 7}));
+  EXPECT_EQ(offsets, std::vector<cudf::size_type>({0, 3, 6, 8, 10}));
+
+  auto [map1, offsets1] = cudf::hash_partition_indices(
+    keys_view, 4, cudf::partition_order::STABLE, cudf::hash_id::HASH_MURMUR3, 1);
+  expect_valid_partition_indices(
+    keys_view, map1->view(), offsets1, 4, true, cudf::hash_id::HASH_MURMUR3, 1);
+}
+
+TEST_F(HashPartitionIndices, IdentityHashFailure)
+{
+  strings_column_wrapper strings({"a", "b"});
+  EXPECT_THROW(
+    cudf::hash_partition_indices(
+      cudf::table_view({strings}), 2, cudf::partition_order::STABLE, cudf::hash_id::HASH_IDENTITY),
+    cudf::logic_error);
+}
+
+TEST_F(HashPartitionIndices, MemoryResources)
+{
+  // 8 partitions use the shared-memory tile path; 70000 use the radix sort or atomic scatter
+  for (auto const num_partitions : {8, 70000}) {
+    for (auto const order : {cudf::partition_order::STABLE, cudf::partition_order::UNSTABLE}) {
+      auto harness         = cudf::test::memory_resource_test_harness{};
+      auto stream          = cudf::test::get_default_stream();
+      auto keys            = make_int64_keys(4097, 4097);
+      auto const keys_view = cudf::table_view({keys->view()});
+
+      cudf::test::expect_api_uses_memory_resources(
+        harness,
+        [&](cudf::memory_resources mr) {
+          return cudf::hash_partition_indices(keys_view,
+                                              num_partitions,
+                                              order,
+                                              cudf::hash_id::HASH_MURMUR3,
+                                              cudf::DEFAULT_HASH_SEED,
+                                              stream,
+                                              mr);
+        },
+        [](auto const& result) { return result.first->alloc_size(); },
+        [&](auto const& result) {
+          expect_valid_partition_indices(keys_view,
+                                         result.first->view(),
+                                         result.second,
+                                         num_partitions,
+                                         order == cudf::partition_order::STABLE);
+        },
+        {cudf::test::output_allocation_expectation::EXACT,
+         cudf::test::temporary_allocation_expectation::SOME},
+        stream);
+    }
+  }
 }
 
 CUDF_TEST_PROGRAM_MAIN()

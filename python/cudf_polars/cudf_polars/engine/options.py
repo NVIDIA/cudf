@@ -22,7 +22,6 @@ from cudf_polars.engine.hardware_binding import (
 )
 from cudf_polars.utils.config import (
     UNSPECIFIED,
-    DynamicPlanningOptions,
     MaxConcurrentIOTasks,
     MemoryResourceConfig,
     Unspecified,
@@ -31,8 +30,9 @@ from cudf_polars.utils.config import (
 if TYPE_CHECKING:
     from collections.abc import Callable
 
-    from cudf_polars.quent import QuentContext
+    from cudf_polars.quent import QuentConfig
     from cudf_polars.utils.config import (
+        DynamicPlanningOptions,
         JoinFilterPushdownOptions,
         ParquetOptions,
     )
@@ -46,10 +46,6 @@ __all__: list[str] = [
 
 def _parse_remote_io_backend(value: str) -> kvikio.RemoteIOBackend:
     return kvikio.RemoteIOBackend[value.upper()]
-
-
-def _parse_reactor_dispatch(value: str) -> kvikio.RemoteReactorDispatch:
-    return kvikio.RemoteReactorDispatch[value.upper()]
 
 
 def _opt(
@@ -145,7 +141,7 @@ class StreamingOptions:
     num_streaming_threads
         Threads used to execute coroutines.
         Env: ``RAPIDSMPF_NUM_STREAMING_THREADS``.
-        Default: ``1``.
+        Default: ``4``.
         Category: rapidsmpf.
     num_streams
         CUDA streams for concurrent GPU execution.
@@ -176,7 +172,8 @@ class StreamingOptions:
     pinned_memory
         Enable pinned host memory.
         Env: ``RAPIDSMPF_PINNED_MEMORY``.
-        Default: ``True``.
+        Default: ``True`` if the system supports pinned memory resources,
+        otherwise ``False``.
         Category: rapidsmpf.
     pinned_initial_pool_size
         Initial pinned memory pool size (bytes).
@@ -193,17 +190,37 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_SPILL_DEVICE_LIMIT``.
         Default: ``"80%"``.
         Category: rapidsmpf.
+    spill_host_limit
+        Limit on the pageable host memory the RapidsMPF buffer resource may
+        reserve, per GPU, as a byte count (e.g. ``"96GiB"``) or a percentage
+        of per-GPU host memory (e.g. ``"10%"``). Independent of
+        ``pinned_max_pool_size``.
+        Env: ``RAPIDSMPF_SPILL_HOST_LIMIT``.
+        Default: unlimited.
+        Category: rapidsmpf.
     periodic_spill_check
         Interval between spill checks (e.g. ``"1ms"``).
         Env: ``RAPIDSMPF_PERIODIC_SPILL_CHECK``.
         Default: ``"1ms"``.
         Category: rapidsmpf.
-    unbounded_file_read_cache
+    disk_spill_dir
+        Directory for disk-backed buffers. When set, the RapidsMPF buffer
+        resource gets a disk memory tier whose files live in a subdirectory it
+        owns under this path.
+        Env: ``RAPIDSMPF_DISK_SPILL_DIR``.
+        Default: disabled.
+        Category: rapidsmpf.
+    experimental_unbounded_file_read_cache
         Cache file-read results in the Context's message storage.
         Accepts a memory type (``"host"``, ``"pinned"``, ``"device"``) or
-        ``"disabled"``. Primarily for benchmarking. Each file slice must be
-        read with identical parameters (see rapidsmpf docs).
-        Env: ``RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE``.
+        ``"disabled"``. The first read of a file slice is cached in the given
+        memory type and later reads of the exact same slice reuse the copy.
+        The cache is unbounded and lives as long as the Engine. Primarily for
+        benchmarking. Each file slice must always be read with identical
+        parameters, such as filters and schemas. This is not validated, and
+        differing parameters may return incorrect data.
+        Experimental: may be changed or removed without a deprecation period.
+        Env: ``CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE``.
         Default: ``"disabled"``.
         Category: rapidsmpf.
     ucxx_progress_mode
@@ -216,6 +233,17 @@ class StreamingOptions:
         Workers for the internal Python ``ThreadPoolExecutor``.
         Env: ``CUDF_POLARS__EXECUTOR__NUM_PY_EXECUTORS``.
         Default: ``8``.
+        Category: executor.
+    kvikio_nthreads
+        Number of threads in kvikio's thread pool. The pool serves local file
+        I/O under both backends, and remote I/O under ``EASY_THREADPOOL``.
+        With ``EASY_THREADPOOL`` and local files, consider setting this too:
+        the default of 256 is sized for cloud object stores, where each thread
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point.
+        Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS``, then ``KVIKIO_NTHREADS``.
+        Default: ``16`` for the ``MULTI_POLL`` backend, ``256`` for
+        ``EASY_THREADPOOL``.
         Category: executor.
     kvikio_statistics
         Collect KvikIO I/O statistics, reachable through
@@ -247,12 +275,6 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT``.
         Default: ``24``.
         Category: executor.
-    kvikio_reactor_dispatch
-        How sub-ranges of one read are distributed across reactor threads under
-        the ``MULTI_POLL`` remote I/O backend.
-        Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH``.
-        Default: ``kvikio.RemoteReactorDispatch.PER_CHUNK``.
-        Category: executor.
     kvikio_request_ceiling
         Maximum number of concurrent in-flight requests across all reactor
         threads under the ``MULTI_POLL`` remote I/O backend. 0 means unlimited.
@@ -272,6 +294,12 @@ class StreamingOptions:
         Env: ``CUDF_POLARS__EXECUTOR__FALLBACK_MODE``.
         Default: ``"warn"``.
         Category: executor.
+    rank_local_cpu_compute
+        When to evaluate operations on the CPU with Polars (``"never"``,
+        ``"on_oom"``, ``"always"``).
+        Env: ``CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE``.
+        Default: ``"never"``.
+        Category: executor.
     max_rows_per_partition
         Maximum rows per partition.
         Env: ``CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION``.
@@ -288,10 +316,12 @@ class StreamingOptions:
         Default: auto.
         Category: executor.
     dynamic_planning
-        Dynamic planning config, dict or
-        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`. ``None`` disables.
-        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING``.
-        Default: enabled.
+        Runtime planning config, dict or
+        :class:`~cudf_polars.utils.config.DynamicPlanningOptions`.
+        ``from_dict`` treats ``None`` as unspecified, as for other fields.
+        Env: ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__SAMPLE_BYTE_COUNT``
+        and ``CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING__INFER_ORDERING``.
+        Default: auto.
         Category: executor.
     join_filter_pushdown
         Config for join filter pushdown optimizations, dict or
@@ -307,6 +337,12 @@ class StreamingOptions:
         always use ``True``; passing ``False`` raises ``ValueError``.
         Env: ``CUDF_POLARS__EXECUTOR__SINK_TO_DIRECTORY``.
         Default: ``True`` (forced by the streaming engines).
+        Category: executor.
+    parallel_sink_batches
+        Run callbacks on each rank for ``sink_batches(maintain_order=False)``.
+        Enable only for callbacks safe to invoke concurrently across ranks.
+        Env: ``CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES``.
+        Default: ``False``.
         Category: executor.
     quent_context
         Quent tracing context, or ``None`` to disable tracing.
@@ -374,11 +410,15 @@ class StreamingOptions:
     spill_device_limit: str | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_SPILL_DEVICE_LIMIT"
     )
+    spill_host_limit: str | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_SPILL_HOST_LIMIT"
+    )
     periodic_spill_check: str | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_PERIODIC_SPILL_CHECK"
     )
-    unbounded_file_read_cache: str | Unspecified = _opt(
-        "rapidsmpf", "RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE"
+    disk_spill_dir: str | Unspecified = _opt("rapidsmpf", "RAPIDSMPF_DISK_SPILL_DIR")
+    experimental_unbounded_file_read_cache: str | Unspecified = _opt(
+        "rapidsmpf", "CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE"
     )
     ucxx_progress_mode: (
         Literal["polling", "thread-blocking", "thread-polling"] | Unspecified
@@ -407,11 +447,6 @@ class StreamingOptions:
     kvikio_reactor_count: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_COUNT", int
     )
-    kvikio_reactor_dispatch: kvikio.RemoteReactorDispatch | Unspecified = _opt(
-        "executor",
-        "CUDF_POLARS__EXECUTOR__KVIKIO_REACTOR_DISPATCH",
-        _parse_reactor_dispatch,
-    )
     kvikio_request_ceiling: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__KVIKIO_REQUEST_CEILING", int
     )
@@ -423,6 +458,9 @@ class StreamingOptions:
     fallback_mode: str | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__FALLBACK_MODE"
     )
+    rank_local_cpu_compute: str | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE"
+    )
     max_rows_per_partition: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__MAX_ROWS_PER_PARTITION", int
     )
@@ -432,16 +470,19 @@ class StreamingOptions:
     target_partition_size: int | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE", int
     )
-    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | None | Unspecified = (
+    dynamic_planning: dict[str, Any] | DynamicPlanningOptions | Unspecified | None = (
         _opt("executor")
     )
     join_filter_pushdown: (
-        dict[str, Any] | JoinFilterPushdownOptions | None | Unspecified
+        dict[str, Any] | JoinFilterPushdownOptions | Unspecified | None
     ) = _opt("executor")
     sink_to_directory: bool | Unspecified = _opt(
         "executor", "CUDF_POLARS__EXECUTOR__SINK_TO_DIRECTORY", parse_boolean
     )
-    quent_context: QuentContext | None | Unspecified = _opt(
+    parallel_sink_batches: bool | Unspecified = _opt(
+        "executor", "CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES", parse_boolean
+    )
+    quent_context: QuentConfig | Unspecified | None = _opt(
         "executor",
     )
 
@@ -585,20 +626,6 @@ class StreamingOptions:
             v = getattr(args, attr, None)
             return UNSPECIFIED if v is None else v
 
-        # dynamic_planning is a BooleanOptionalAction with default=None, so
-        # dyn is True only when --dynamic-planning was passed explicitly,
-        # False only for --no-dynamic-planning, and None when absent.
-        # An explicit True must be preserved (not UNSPECIFIED), otherwise an
-        # env var disabling dynamic planning would silently override it.
-        dyn = getattr(args, "dynamic_planning", None)
-        dynamic_planning: Any = (
-            UNSPECIFIED
-            if dyn is None
-            else None
-            if dyn is False
-            else DynamicPlanningOptions()
-        )
-
         # target_partition_size: canonical dest from _add_cli_args; fall back to
         # "blocksize" for legacy benchmark scripts that predate this module.
         target_partition_size = (
@@ -616,7 +643,6 @@ class StreamingOptions:
         }
         special_cased = {
             "target_partition_size": target_partition_size,
-            "dynamic_planning": dynamic_planning,
         }
         kwargs: dict[str, Any] = {
             f.name: special_cased.get(
@@ -657,7 +683,7 @@ class StreamingOptions:
             type=int,
             help=textwrap.dedent("""\
                 Number of threads used to execute coroutines. Must be > 0.
-                Env: RAPIDSMPF_NUM_STREAMING_THREADS. Built-in default: 1."""),
+                Env: RAPIDSMPF_NUM_STREAMING_THREADS. Built-in default: 4."""),
         )
         g.add_argument(
             "--num-streams",
@@ -712,7 +738,7 @@ class StreamingOptions:
             action=argparse.BooleanOptionalAction,
             help=textwrap.dedent("""\
                 Enable pinned host memory if available on the system.
-                Env: RAPIDSMPF_PINNED_MEMORY. Default: true."""),
+                Env: RAPIDSMPF_PINNED_MEMORY. Default: true if supported."""),
         )
         g.add_argument(
             "--pinned-initial-pool-size",
@@ -754,14 +780,33 @@ class StreamingOptions:
                 Env: RAPIDSMPF_PERIODIC_SPILL_CHECK. Built-in default: 1ms."""),
         )
         g.add_argument(
-            "--unbounded-file-read-cache",
-            dest="unbounded_file_read_cache",
+            "--spill-host-limit",
+            dest="spill_host_limit",
+            default=None,
+            type=str,
+            help=textwrap.dedent("""\
+                Limit on pageable host memory per GPU, as bytes (e.g. "96GiB")
+                or a percentage of per-GPU host memory (e.g. "10%%").
+                Env: RAPIDSMPF_SPILL_HOST_LIMIT. Built-in default: unlimited."""),
+        )
+        g.add_argument(
+            "--disk-spill-dir",
+            dest="disk_spill_dir",
+            default=None,
+            type=str,
+            help=textwrap.dedent("""\
+                Directory for disk-backed buffers (enables the disk memory tier).
+                Env: RAPIDSMPF_DISK_SPILL_DIR. Built-in default: disabled."""),
+        )
+        g.add_argument(
+            "--experimental-unbounded-file-read-cache",
+            dest="experimental_unbounded_file_read_cache",
             default=None,
             type=str,
             help=textwrap.dedent("""\
                 Cache file-read results in the Context's message storage.
                 One of "host", "pinned", "device", or "disabled".
-                Env: RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE. Built-in default: disabled."""),
+                Env: CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE. Built-in default: disabled."""),
         )
         g.add_argument(
             "--hardware-binding",
@@ -825,6 +870,16 @@ class StreamingOptions:
                 Env: CUDF_POLARS__EXECUTOR__FALLBACK_MODE. Built-in default: warn."""),
         )
         g.add_argument(
+            "--rank-local-cpu-compute",
+            dest="rank_local_cpu_compute",
+            default=None,
+            type=str,
+            choices=["never", "on_oom", "always"],
+            help=textwrap.dedent("""\
+                When to evaluate operations on the CPU with Polars.
+                Env: CUDF_POLARS__EXECUTOR__RANK_LOCAL_CPU_COMPUTE. Built-in default: never."""),
+        )
+        g.add_argument(
             "--max-rows-per-partition",
             dest="max_rows_per_partition",
             default=None,
@@ -851,15 +906,6 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Target IO partition size in bytes. 0 = auto.
                 Env: CUDF_POLARS__EXECUTOR__TARGET_PARTITION_SIZE. Built-in default: auto."""),
-        )
-        g.add_argument(
-            "--dynamic-planning",
-            dest="dynamic_planning",
-            default=None,
-            action=argparse.BooleanOptionalAction,
-            help=textwrap.dedent("""\
-                Enable dynamic planning. Use --no-dynamic-planning to disable.
-                Env: CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING. Built-in default: enabled."""),
         )
         g.add_argument(
             "--parquet-options",

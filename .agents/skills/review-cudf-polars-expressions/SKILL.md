@@ -5,7 +5,7 @@ description: Use when implementing or reviewing support for Polars Expressions i
 
 # Polars Expression implementation in cudf-polars
 
-This rule describes guidelines and implementation patterns for supporting Polars' Expression Python APIs in cudf-polars. A successful implementation:
+This skill gives the procedure and implementation patterns to support Polars' Expression Python APIs in cudf-polars. A successful implementation:
 
 1. Runs entirely on the GPU through cudf-polars and does not fall back to Polars on the CPU.
 2. If an expression cannot be supported or only partially supported (e.g. a parameter is unsupported), an error is raised during IR translation and not during runtime.
@@ -67,7 +67,7 @@ Start with scoping an implementation for the single partition path for cudf-pola
     4. Implement any short-circuiting opportunities by checking Column properties like the `null_count` or `size` that minimizes `pylibcudf` calls.
     5. Do not use APIs that convert the data CPU objects like `to_arrow` or `to_pylist` unless absolutely necessary.
     6. Ensure `pylibcudf` APIs calls are passed a stream object so they do not use their default stream argument.
-    7. Follow any additional guidance in `python/REVIEW_GUIDELINES.md`
+    7. Follow any additional guidance in `REVIEW_GUIDELINES.md`, `python/REVIEW_GUIDELINES.md`, `python/cudf_polars/REVIEW_GUIDELINES.md`, and, when a `pylibcudf` API is added or changed, `python/pylibcudf/REVIEW_GUIDELINES.md`. If libcudf changes too, also follow `cpp/REVIEW_GUIDELINES.md`.
 3. When raising an exception to match Polars or to note that some functionality is not supported, prefer raising these exceptions in the `__init__` method instead of the `do_evaluate` methods of the `Expr` subclasses.
 4. Ensure the `is_pointwise` on the `Expr` subclass correctly reflects if the expression is a pointwise operation.
 

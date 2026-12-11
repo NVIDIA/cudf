@@ -10,6 +10,8 @@ import os
 
 import pytest
 
+import polars as pl
+
 from cudf_polars.engine.hardware_binding import HardwareBindingPolicy
 from cudf_polars.engine.options import (
     UNSPECIFIED,
@@ -17,7 +19,12 @@ from cudf_polars.engine.options import (
     Unspecified,
     _parse_memory_resource_config,
 )
-from cudf_polars.utils.config import DynamicPlanningOptions, MemoryResourceConfig
+from cudf_polars.utils.config import (
+    ConfigOptions,
+    DynamicPlanningOptions,
+    MemoryResourceConfig,
+    StreamingExecutor,
+)
 
 # ---------------------------------------------------------------------------
 # Sentinel
@@ -123,6 +130,19 @@ def test_executor_options_sink_to_directory_absent_when_unspecified() -> None:
     assert "sink_to_directory" not in StreamingOptions().to_executor_options()
 
 
+def test_executor_options_parallel_sink_batches_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("CUDF_POLARS__EXECUTOR__PARALLEL_SINK_BATCHES", "1")
+    assert StreamingOptions().to_executor_options()["parallel_sink_batches"] is True
+    assert (
+        StreamingOptions(parallel_sink_batches=False).to_executor_options()[
+            "parallel_sink_batches"
+        ]
+        is False
+    )
+
+
 def test_executor_options_join_filter_pushdown_disabled() -> None:
     result = StreamingOptions(join_filter_pushdown=None).to_executor_options()
     assert result["join_filter_pushdown"] is None
@@ -156,7 +176,7 @@ def test_rapidsmpf_options_serialized() -> None:
         ucxx_progress_mode="thread-polling",
         log="DEBUG",
         pinned_max_pool_size="4GiB",
-        unbounded_file_read_cache="host",
+        experimental_unbounded_file_read_cache="host",
     )
     strings = opts.to_rapidsmpf_options().get_strings()
     assert strings["statistics"] == "True"
@@ -165,7 +185,7 @@ def test_rapidsmpf_options_serialized() -> None:
     assert strings["ucxx_progress_mode"] == "thread-polling"
     assert strings["log"] == "DEBUG"
     assert strings["pinned_max_pool_size"] == "4GiB"
-    assert strings["unbounded_file_read_cache"] == "host"
+    assert strings["experimental_unbounded_file_read_cache"] == "host"
 
 
 def test_rapidsmpf_options_unspecified_fields_absent() -> None:
@@ -229,9 +249,9 @@ def test_pinned_max_pool_size_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
 
 
 def test_unbounded_file_read_cache_env_var(monkeypatch: pytest.MonkeyPatch) -> None:
-    monkeypatch.setenv("RAPIDSMPF_UNBOUNDED_FILE_READ_CACHE", "host")
+    monkeypatch.setenv("CUDF_POLARS__EXPERIMENTAL_UNBOUNDED_FILE_READ_CACHE", "host")
     strings = StreamingOptions().to_rapidsmpf_options().get_strings()
-    assert strings["unbounded_file_read_cache"] == "host"
+    assert strings["experimental_unbounded_file_read_cache"] == "host"
 
 
 # ---------------------------------------------------------------------------
@@ -342,24 +362,18 @@ def test_from_argparse_renames() -> None:
     assert opts.target_partition_size == 1_000_000
 
 
-def test_from_argparse_dynamic_planning() -> None:
+@pytest.mark.parametrize("flag", ["--dynamic-planning", "--no-dynamic-planning"])
+def test_dynamic_planning_cli_removed(flag) -> None:
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    with pytest.raises(SystemExit):
+        parser.parse_args([flag])
+
+
+def test_from_dict_dynamic_planning_none_is_unspecified() -> None:
     assert isinstance(
-        StreamingOptions._from_argparse(
-            argparse.Namespace(dynamic_planning=None)
-        ).dynamic_planning,
+        StreamingOptions.from_dict({"dynamic_planning": None}).dynamic_planning,
         Unspecified,
-    )
-    assert (
-        StreamingOptions._from_argparse(
-            argparse.Namespace(dynamic_planning=True)
-        ).dynamic_planning
-        == DynamicPlanningOptions()
-    )
-    assert (
-        StreamingOptions._from_argparse(
-            argparse.Namespace(dynamic_planning=False)
-        ).dynamic_planning
-        is None
     )
 
 
@@ -380,7 +394,7 @@ def test_add_cli_args_then_from_argparse_roundtrip() -> None:
             "--raise-on-fail",
             "--pinned-max-pool-size",
             "4GiB",
-            "--unbounded-file-read-cache",
+            "--experimental-unbounded-file-read-cache",
             "host",
             "--max-concurrent-io-tasks",
             "6",
@@ -391,7 +405,7 @@ def test_add_cli_args_then_from_argparse_roundtrip() -> None:
     assert opts.log == "DEBUG"
     assert opts.raise_on_fail is True
     assert opts.pinned_max_pool_size == "4GiB"
-    assert opts.unbounded_file_read_cache == "host"
+    assert opts.experimental_unbounded_file_read_cache == "host"
     assert opts.max_concurrent_io_tasks == 6
     # Unprovided args default to None → UNSPECIFIED
     assert isinstance(opts.fallback_mode, Unspecified)
@@ -484,3 +498,89 @@ def test_hardware_binding_cli_disabled() -> None:
     args = parser.parse_args(["--hardware-binding", '{"enabled": false}'])
     opts = StreamingOptions._from_argparse(args)
     assert opts.hardware_binding == HardwareBindingPolicy(enabled=False)
+
+
+def test_rapidsmpf_options_disk_spill_dir(tmp_path) -> None:
+    opts = StreamingOptions(disk_spill_dir=str(tmp_path))
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["disk_spill_dir"] == str(tmp_path)
+
+
+def test_rapidsmpf_options_disk_spill_dir_env(
+    monkeypatch: pytest.MonkeyPatch, tmp_path
+) -> None:
+    monkeypatch.setenv("RAPIDSMPF_DISK_SPILL_DIR", str(tmp_path))
+    strings = StreamingOptions().to_rapidsmpf_options().get_strings()
+    assert strings["disk_spill_dir"] == str(tmp_path)
+
+
+def test_rapidsmpf_options_disk_spill_dir_cli(tmp_path) -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    opts = StreamingOptions._from_argparse(
+        parser.parse_args(["--disk-spill-dir", str(tmp_path)])
+    )
+    assert opts.disk_spill_dir == str(tmp_path)
+
+
+def test_rapidsmpf_options_spill_host_limit() -> None:
+    opts = StreamingOptions(spill_host_limit="96GiB")
+    strings = opts.to_rapidsmpf_options().get_strings()
+    assert strings["spill_host_limit"] == "96GiB"
+    assert (
+        "spill_host_limit"
+        not in StreamingOptions().to_rapidsmpf_options().get_strings()
+    )
+
+
+def test_rapidsmpf_options_spill_host_limit_env(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("RAPIDSMPF_SPILL_HOST_LIMIT", "10%")
+    strings = StreamingOptions().to_rapidsmpf_options().get_strings()
+    assert strings["spill_host_limit"] == "10%"
+
+
+def test_rapidsmpf_options_spill_host_limit_cli() -> None:
+    import argparse
+
+    parser = argparse.ArgumentParser()
+    StreamingOptions._add_cli_args(parser)
+    opts = StreamingOptions._from_argparse(
+        parser.parse_args(["--spill-host-limit", "64GiB"])
+    )
+    assert opts.spill_host_limit == "64GiB"
+
+
+@pytest.mark.parametrize("value", ["0", "false", "1", "true", "unused"])
+@pytest.mark.parametrize("direct", [False, True])
+def test_dynamic_planning_env_is_ignored(monkeypatch, value, direct) -> None:
+    monkeypatch.setenv("CUDF_POLARS__EXECUTOR__DYNAMIC_PLANNING", value)
+    if direct:
+        executor = StreamingExecutor()
+    else:
+        executor = ConfigOptions.from_polars_engine(
+            pl.GPUEngine(executor_options={"min_device_size": 8_000_000_000})
+        ).executor
+    assert isinstance(executor.dynamic_planning, DynamicPlanningOptions)
+
+
+@pytest.mark.parametrize("value", [None, False, 0, "off", [], object()])
+@pytest.mark.parametrize("direct", [False, True])
+def test_dynamic_planning_invalid_type(value, direct) -> None:
+    match = f"dynamic_planning must be .* instance or dict, got {type(value).__name__}"
+    if direct:
+        with pytest.raises(TypeError, match=match):
+            StreamingExecutor(dynamic_planning=value)
+    else:
+        with pytest.raises(TypeError, match=match):
+            ConfigOptions.from_polars_engine(
+                pl.GPUEngine(
+                    executor_options={
+                        "min_device_size": 8_000_000_000,
+                        "dynamic_planning": value,
+                    }
+                )
+            )

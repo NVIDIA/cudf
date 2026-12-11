@@ -29,7 +29,6 @@ import pyarrow as pa
 import pylibcudf as plc
 
 import cudf
-from cudf._lib import strings_udf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
     is_dict_like,
@@ -60,15 +59,19 @@ from cudf.core.index import Index, RangeIndex, _index_from_data, ensure_index
 from cudf.core.missing import NA
 from cudf.core.multiindex import MultiIndex
 from cudf.core.resample import _Resampler
+from cudf.core.udf.mlir_backend.strings_typing import ManagedStrArrayWrapper
 from cudf.core.udf.utils import (
-    _get_input_args_from_frame,
+    _get_columns_tuple_from_frame,
     _make_free_string_kernel,
+    _mlir_string_array_to_column,
+    _output_args_for_udf_kernel,
     _return_arr_from_dtype,
 )
 from cudf.core.window import ExponentialMovingWindow, Rolling
 from cudf.errors import MixedTypeError
 from cudf.utils import docutils, ioutils
 from cudf.utils._numba import _CUDFNumbaConfig
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
@@ -81,6 +84,7 @@ from cudf.utils.dtypes import (
     is_mixed_with_object_dtype,
     is_pandas_nullable_extension_dtype,
     is_pandas_nullable_numpy_dtype,
+    np_dtypes_to_pandas_dtypes,
 )
 from cudf.utils.performance_tracking import _performance_tracking
 from cudf.utils.utils import _warn_no_dask_cudf
@@ -100,6 +104,7 @@ if TYPE_CHECKING:
         DataFrameOrSeries,
         Dtype,
         DtypeObj,
+        NoDefault,
         ScalarLike,
     )
     from cudf.core.column.lists import ListColumn
@@ -630,6 +635,19 @@ class IndexedFrame(Frame):
         # because pandas Index doesn't implement
         # this method.
         return self.round(decimals=digits)
+
+    def _check_inplace_deprecation(
+        self, inplace: bool | NoDefault, method: str
+    ) -> bool:
+        if inplace is no_default:
+            return False
+        _warn_pandas_31_deprecation(
+            f"The inplace keyword in {type(self).__name__}.{method} is "
+            "deprecated and will be removed in a future version (PDEP-8).\n"
+            "See https://pandas.pydata.org/docs/dev/whatsnew/v3.1.0.html#deprecation-inplace "
+            "for more details."
+        )
+        return inplace
 
     def _mimic_inplace(
         self, result: Self, inplace: bool = False
@@ -1274,6 +1292,17 @@ class IndexedFrame(Frame):
         np.int64(10)
         """
         # TODO: This function does not currently support nulls.
+        ext_dtypes = []
+        for obj in (self, other):
+            if isinstance(obj, (cudf.Series, cudf.DataFrame)):
+                for col in obj._columns:
+                    if is_pandas_nullable_extension_dtype(col.dtype):
+                        if col.has_nulls():
+                            raise NotImplementedError(
+                                "dot does not support nulls in pandas "
+                                "nullable extension dtypes."
+                            )
+                        ext_dtypes.append(col.dtype)
         lhs = self.values
         result_index = None
         result_cols = None
@@ -1323,16 +1352,25 @@ class IndexedFrame(Frame):
             lhs, rhs = rhs, lhs
 
         result = lhs.dot(rhs)
+        # pandas keeps the nullable extension dtype family of the operands.
+        result_dtype = None
+        if ext_dtypes and result.ndim > 0:
+            if any(isinstance(dt, pd.ArrowDtype) for dt in ext_dtypes):
+                result_dtype = pd.ArrowDtype(pa.from_numpy_dtype(result.dtype))
+            else:
+                result_dtype = np_dtypes_to_pandas_dtypes.get(result.dtype)
         if result.ndim == 1:
             return cudf.Series(
                 result,
                 index=self.index if result_index is None else result_index,
+                dtype=result_dtype,
             )
         if result.ndim == 2:
             return cudf.DataFrame(
                 result,
                 index=self.index if result_index is None else result_index,
                 columns=result_cols,
+                dtype=result_dtype,
             )
         # 0-d result: return a numpy scalar (e.g. np.int64) to match
         # pandas' ``np.matmul(Series, Series)`` semantics rather than the
@@ -2771,7 +2809,7 @@ class IndexedFrame(Frame):
         axis: Axis = 0,
         level=None,
         ascending: bool | Iterable[bool] = True,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         kind: str = "quicksort",
         na_position: Literal["first", "last"] = "last",
         sort_remaining: bool = True,
@@ -2862,6 +2900,7 @@ class IndexedFrame(Frame):
 
             * Not supporting: kind, sort_remaining=False
         """
+        inplace = self._check_inplace_deprecation(inplace, "sort_index")
         if kind != "quicksort":
             raise NotImplementedError("kind is not yet supported")
 
@@ -3542,7 +3581,7 @@ class IndexedFrame(Frame):
         *,
         axis: Axis | None = None,
         inplace: bool = False,
-        limit: None | int = None,
+        limit: int | None = None,
         limit_area: Literal["inside", "outside", None] = None,
     ) -> Self | None:
         """
@@ -3566,7 +3605,7 @@ class IndexedFrame(Frame):
         *,
         axis: Axis | None = None,
         inplace: bool = False,
-        limit: None | int = None,
+        limit: int | None = None,
         limit_area: Literal["inside", "outside", None] = None,
     ) -> Self | None:
         """
@@ -3719,9 +3758,9 @@ class IndexedFrame(Frame):
         # Mask and data column preallocated
         ans_col = _return_arr_from_dtype(retty, len(self))
         ans_mask = as_column(True, length=len(self), dtype=np.dtype("bool"))
-        output_args = [(ans_col, ans_mask), len(self)]
-        input_args = _get_input_args_from_frame(self)
-        launch_args = output_args + input_args + list(args)
+        output_args = _output_args_for_udf_kernel(ans_col, ans_mask, len(self))
+        columns = _get_columns_tuple_from_frame(self)
+        launch_args = [*output_args, columns, tuple(args)]
         try:
             with _CUDFNumbaConfig():
                 kernel.forall(len(self))(*launch_args)
@@ -3729,13 +3768,14 @@ class IndexedFrame(Frame):
             raise RuntimeError("UDF kernel execution failed.") from e
 
         if is_dtype_obj_string(retty):
-            plc_col = strings_udf.column_from_managed_udf_string_array(ans_col)
+            plc_col = _mlir_string_array_to_column(ans_col, len(self))
             col = ColumnBase.create(
                 plc_col, dtype=dtype_from_pylibcudf_column(plc_col)
             )
             free_kernel = _make_free_string_kernel()
+            wrapped_col = ManagedStrArrayWrapper(ans_col)
             with _CUDFNumbaConfig():
-                free_kernel.forall(len(col))(ans_col, len(col))
+                free_kernel.forall(len(col))(wrapped_col, len(col))
         else:
             col = as_column(ans_col, retty)
 
@@ -3752,7 +3792,7 @@ class IndexedFrame(Frame):
         by,
         axis: Axis = 0,
         ascending: bool | Iterable[bool] = True,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         kind: str = "quicksort",
         na_position: Literal["first", "last"] = "last",
         ignore_index: bool = False,
@@ -3805,8 +3845,9 @@ class IndexedFrame(Frame):
         """
         if na_position not in {"first", "last"}:
             raise ValueError(f"invalid na_position: {na_position}")
-        if inplace:
+        if inplace is not no_default and inplace:
             raise NotImplementedError("`inplace` not currently implemented.")
+        inplace = self._check_inplace_deprecation(inplace, "sort_values")
         if kind != "quicksort":
             if kind not in {"mergesort", "heapsort", "stable"}:
                 raise AttributeError(
@@ -3911,8 +3952,10 @@ class IndexedFrame(Frame):
                 keep_index=True,
             )
         elif keep == "last":
+            # The sort order is reversed and read from the end, so nulls
+            # must go first to end up after the valid values.
             indices = self._get_columns_by_label(columns)._get_sorted_inds(
-                ascending=largest
+                ascending=largest, na_position="first"
             )
 
             if n <= 0:
@@ -4541,7 +4584,7 @@ class IndexedFrame(Frame):
         how="any",
         thresh=None,
         subset=None,
-        inplace=False,
+        inplace: bool | NoDefault = no_default,
         ignore_index: bool = False,
     ):
         """
@@ -4592,8 +4635,8 @@ class IndexedFrame(Frame):
         >>> df = cudf.DataFrame({"name": ['Alfred', 'Batman', 'Catwoman'],
         ...                    "toy": ['Batmobile', None, 'Bullwhip'],
         ...                    "born": [np.datetime64("1940-04-25"),
-        ...                             np.datetime64("NaT"),
-        ...                             np.datetime64("NaT")]})
+        ...                             np.datetime64("NaT", "ns"),
+        ...                             np.datetime64("NaT", "ns")]})
         >>> df
                name        toy                           born
         0    Alfred  Batmobile  1940-04-25 00:00:00.000000000
@@ -4637,11 +4680,12 @@ class IndexedFrame(Frame):
 
         Keep the DataFrame with valid entries in the same variable.
 
-        >>> df.dropna(inplace=True)
+        >>> df = df.dropna()
         >>> df
              name        toy       born
         0  Alfred  Batmobile 1940-04-25
         """
+        inplace = self._check_inplace_deprecation(inplace, "dropna")
         if axis in [0, "index"]:
             result = self._drop_na_rows(how=how, subset=subset, thresh=thresh)
             if ignore_index:
@@ -5419,7 +5463,7 @@ class IndexedFrame(Frame):
         index=None,
         columns=None,
         level=None,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         errors: Literal["ignore", "raise"] = "raise",
     ) -> Self | None:
         """Drop specified labels from rows or columns.
@@ -5584,6 +5628,7 @@ class IndexedFrame(Frame):
         falcon speed   320.0  250.0
                weight    1.0    0.8
         """
+        inplace = self._check_inplace_deprecation(inplace, "drop")
         if labels is not None:
             if index is not None or columns is not None:
                 raise ValueError(
@@ -6786,11 +6831,11 @@ class IndexedFrame(Frame):
 
     def convert_dtypes(
         self,
-        infer_objects: bool = True,
-        convert_string: bool = True,
-        convert_integer: bool = True,
-        convert_boolean: bool = True,
-        convert_floating: bool = True,
+        infer_objects: bool | NoDefault = no_default,
+        convert_string: bool | NoDefault = no_default,
+        convert_integer: bool | NoDefault = no_default,
+        convert_boolean: bool | NoDefault = no_default,
+        convert_floating: bool | NoDefault = no_default,
         dtype_backend=None,
     ) -> Self:
         """
@@ -6918,6 +6963,34 @@ class IndexedFrame(Frame):
                 f"dtype_backend {dtype_backend} is invalid, only "
                 "'numpy_nullable' and 'pyarrow' are allowed."
             )
+        for name, value in (
+            ("infer_objects", infer_objects),
+            ("convert_string", convert_string),
+            ("convert_integer", convert_integer),
+            ("convert_boolean", convert_boolean),
+            ("convert_floating", convert_floating),
+        ):
+            if value is not no_default:
+                _warn_pandas_31_deprecation(
+                    f"The {name} keyword in {type(self).__name__}."
+                    "convert_dtypes is deprecated and will be removed in a "
+                    "future version."
+                )
+        infer_objects = (
+            infer_objects if infer_objects is not no_default else True
+        )
+        convert_string = (
+            convert_string if convert_string is not no_default else True
+        )
+        convert_integer = (
+            convert_integer if convert_integer is not no_default else True
+        )
+        convert_boolean = (
+            convert_boolean if convert_boolean is not no_default else True
+        )
+        convert_floating = (
+            convert_floating if convert_floating is not no_default else True
+        )
         numpy_to_nullable = {
             "int8": pd.Int8Dtype(),
             "int16": pd.Int16Dtype(),

@@ -1,11 +1,12 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2021, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
 package ai.rapids.cudf;
 
 import org.junit.jupiter.api.Test;
+import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class NvtxTest {
@@ -57,5 +58,23 @@ public class NvtxTest {
     assertThrows(IllegalStateException.class, () -> {
       range.close();
     });
+  }
+
+  // Only exercises the API. Whether the scopes and counter samples reach a profiler can only be
+  // checked by running under nsys, which these tests do not do.
+  @Test
+  public void testNvtxCountersInNestedScopes() {
+    NvtxScope parent = new NvtxScope("test scope");
+    NvtxScope child = new NvtxScope("child", parent);
+    NvtxCounter ints = child.makeCounter("ints");
+    NvtxCounter doubles = child.makeCounter("doubles", NvtxCounter.Type.FLOAT64);
+    assertEquals(NvtxCounter.Type.INT64, ints.getType());
+    assertEquals(NvtxCounter.Type.FLOAT64, doubles.getType());
+    for (int i = 0; i < 10; i++) {
+      ints.sample(i);
+      doubles.sample(i / 2.0);
+    }
+    assertThrows(AssertionError.class, () -> ints.sample(1.0));
+    assertThrows(AssertionError.class, () -> doubles.sample(1L));
   }
 }

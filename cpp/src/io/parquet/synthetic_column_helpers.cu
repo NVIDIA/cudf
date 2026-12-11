@@ -8,6 +8,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/labeling/label_segments.cuh>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/utilities/error.hpp>
@@ -65,7 +66,8 @@ std::unique_ptr<cudf::column> synthesize_row_index_column(
   }
 
   // Allocate column data vector
-  auto col_data = rmm::device_uvector<column_type>(read_info.num_rows, stream, mr.get_output_mr());
+  auto col_data =
+    cuda::device_buffer<column_type>(stream, mr.get_output_mr(), read_info.num_rows, cuda::no_init);
 
   // Map global row indices in the current row-range to corresponding source-local row indices
   {
@@ -80,10 +82,10 @@ std::unique_ptr<cudf::column> synthesize_row_index_column(
     }
 
     // Copy to device
-    auto const rg_global_offsets = cudf::detail::make_device_uvector_async(
-      host_rg_global_offsets, stream, mr.get_temporary_mr());
+    auto const rg_global_offsets =
+      cudf::detail::make_device_buffer_async(host_rg_global_offsets, stream, mr.get_temporary_mr());
     auto const rg_local_offsets =
-      cudf::detail::make_device_uvector_async(host_rg_local_offsets, stream, mr.get_temporary_mr());
+      cudf::detail::make_device_buffer_async(host_rg_local_offsets, stream, mr.get_temporary_mr());
 
     // For each output row, binary search its row group and compute the (file-local) row index
     CUDF_CUDA_TRY(cub::DeviceTransform::Transform(
@@ -97,7 +99,9 @@ std::unique_ptr<cudf::column> synthesize_row_index_column(
   }
 
   return std::make_unique<cudf::column>(
-    std::move(col_data), rmm::device_buffer{0, stream, mr.get_output_mr()}, 0);
+    std::move(col_data),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr.get_output_mr()),
+    0);
 }
 
 std::unique_ptr<cudf::column> synthesize_source_index_column(
@@ -122,7 +126,8 @@ std::unique_ptr<cudf::column> synthesize_source_index_column(
   }
 
   // Allocate column data vector
-  auto col_data = rmm::device_uvector<column_type>(num_rows, stream, mr.get_output_mr());
+  auto col_data =
+    cuda::device_buffer<column_type>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
 
   // Label each output row with its source index via segment boundaries.
   {
@@ -134,14 +139,20 @@ std::unique_ptr<cudf::column> synthesize_source_index_column(
     std::inclusive_scan(
       num_rows_per_source.begin(), num_rows_per_source.end(), host_row_offsets.begin() + 1);
     auto const row_offsets =
-      cudf::detail::make_device_uvector_async(host_row_offsets, stream, mr.get_temporary_mr());
-    cudf::detail::label_segments(
-      row_offsets.begin(), row_offsets.end(), col_data.begin(), col_data.end(), stream);
+      cudf::detail::make_device_buffer_async(host_row_offsets, stream, mr.get_temporary_mr());
+    cudf::detail::label_segments(row_offsets.begin(),
+                                 row_offsets.end(),
+                                 col_data.begin(),
+                                 col_data.end(),
+                                 stream,
+                                 mr.as_temporary());
     stream.sync();
   }
 
   return std::make_unique<cudf::column>(
-    std::move(col_data), rmm::device_buffer{0, stream, mr.get_output_mr()}, 0);
+    std::move(col_data),
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr.get_output_mr()),
+    0);
 }
 
 std::unique_ptr<cudf::column> synthesize_row_group_index_column(

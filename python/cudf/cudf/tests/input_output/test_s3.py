@@ -861,6 +861,8 @@ def test_csv_streams_large_direct_s3_byte_range(
         )
     assert_eq(expected, actual)
     assert ranges[0][0] == offset - 1
-    assert offset + size <= ranges[-1][1] < len(payload) - 1
+    # The two named columns require less than 2 KiB of record lookahead.
+    assert offset + size <= ranges[-1][1] <= offset + size + 2 * 1024
+    assert ranges[-1][1] < len(payload) - 1
     assert max(last - first + 1 for first, last in ranges) <= 1 << 20
     assert all(left[1] + 1 == right[0] for left, right in pairwise(ranges))

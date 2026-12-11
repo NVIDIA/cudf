@@ -415,8 +415,9 @@ void write_chunked_begin(data_sink* out_sink,
     CUDF_EXPECTS(column_names.size() == static_cast<size_t>(table.num_columns()),
                  "Mismatch between number of column headers and table columns.");
 
-    auto const delimiter  = options.get_inter_column_delimiter();
-    auto const terminator = options.get_line_terminator();
+    auto const delimiter   = options.get_inter_column_delimiter();
+    auto const terminator  = options.get_line_terminator();
+    auto const quote_names = options.get_quoting() != cudf::io::quote_style::NONE;
 
     auto const contains_terminator_character = [&terminator](std::string const& field) {
       std::string_view remaining{terminator};
@@ -439,10 +440,10 @@ void write_chunked_begin(data_sink* out_sink,
       column_names.begin(),
       column_names.end(),
       std::ostream_iterator<std::string>(ss, std::string{delimiter}.c_str()),
-      [delimiter, &contains_terminator_character](std::string name) {
+      [delimiter, quote_names, &contains_terminator_character](std::string name) {
         char const quote = '\"';
-        if (name.empty() ||           // no header name
-            name.front() == quote) {  // header already quoted
+        if (!quote_names || name.empty() ||  // raw or empty header
+            name.front() == quote) {         // header already quoted
           return name;
         }
 

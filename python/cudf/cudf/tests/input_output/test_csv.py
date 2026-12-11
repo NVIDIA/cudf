@@ -1873,9 +1873,10 @@ def test_csv_writer_datetime_custom_terminator(terminator, chunksize):
     pdf = pd.DataFrame(
         {
             "時": pd.to_datetime(
-                ["2024-01-01", "2024-01-02 01:30"], format="mixed"
+                ["2024-01-01", "2024-01-02 01:30", "2024-01-03"],
+                format="mixed",
             ),
-            "日:": ["ordinary", 'quoted"日'],
+            "日:": ["ordinary", 'quoted"日', "前日後"],
         }
     )
     with cudf.option_context("mode.pandas_compatible", True):
@@ -1890,6 +1891,18 @@ def test_csv_writer_datetime_custom_terminator(terminator, chunksize):
         header=True,
         lineterminator=terminator,
         chunksize=chunksize,
+    )
+
+
+@pytest.mark.parametrize(
+    "quoting, header",
+    [(csv.QUOTE_MINIMAL, '"right>edge"'), (csv.QUOTE_NONE, "right>edge")],
+)
+def test_csv_writer_custom_terminator_header_quote_style(quoting, header):
+    frame = cudf.DataFrame({"right>edge": ["value"]})
+    assert (
+        frame.to_csv(index=False, lineterminator="<>", quoting=quoting)
+        == f"{header}<>value<>"
     )
 
 

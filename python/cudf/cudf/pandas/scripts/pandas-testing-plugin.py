@@ -1945,30 +1945,6 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/test_missing.py::test_indices_with_missing": "TODO: Add a reason for failure",
     "tests/groupby/test_reductions.py::test_basic_aggregations[float32]": "AssertionError: Attributes of Series are different",
     "tests/groupby/test_reductions.py::test_basic_aggregations[int32]": "AssertionError: Attributes of Series are different",
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-kurt]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-mean]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-prod]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-sem]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-skew]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-std]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-sum]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-False-var]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
     "tests/groupby/test_reductions.py::test_groupby_reductions_dont_skip_nan_with_mask[True-True-kurt]": "TODO: Fails starting with pandas version 3.1.1 (existing valid NaN FloatingArray input is skipped by grouped reductions, also on unchanged main with pandas 3.0.6)"
     if PANDAS_GE_31
     else None,

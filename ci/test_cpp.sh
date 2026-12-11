@@ -37,7 +37,7 @@ SUITEERROR=0
 
 if [[ "${RUN_LIBCUDF_TESTS}" == "true" ]]; then
     rapids-logger "Run libcudf gtests"
-    python3 ./ci/probe_libcudf_h100.py
+    python3 ./ci/run_libcudf_ci_tests.py
     SUITEERROR=$?
 fi
 

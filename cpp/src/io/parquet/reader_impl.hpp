@@ -341,6 +341,30 @@ class reader_impl {
                                       cudf::memory_resources mr);
 
   /**
+   * @brief Gather retained rows with the resources needed by the dictionary output option.
+   *
+   * Gather strings that still need dictionary encoding with the temporary resource and other
+   * columns with the output resource. The caller releases its input before encoding the strings.
+   *
+   * @param input Columns to filter
+   * @param mask Boolean retention mask (null and false rows are excluded)
+   * @return Filtered columns, with strings still unencoded
+   */
+  std::vector<std::unique_ptr<column>> filter_output_columns(table_view input,
+                                                             column_view mask) const;
+
+  /**
+   * @brief Build the output table, encoding flat STRING columns as dictionaries if requested.
+   *
+   * Dictionary columns are allocated using the output memory resource. Call after filtering so
+   * string predicates are evaluated before dictionary conversion.
+   *
+   * @param columns Columns to return, including any empty columns
+   * @return The output table
+   */
+  std::unique_ptr<table> make_output_table(std::vector<std::unique_ptr<column>> columns) const;
+
+  /**
    * @brief Allocate data buffers for the output columns.
    *
    * @param mode Value indicating if the data sources are read all at once or chunk by chunk
@@ -354,15 +378,30 @@ class reader_impl {
                         cudf::memory_resources mr);
 
   /**
-   * @brief Checks if a decoded column buffer is copied again by the dictionary encode before it
-   * is returned
+   * @brief Checks whether a decoded buffer needs further transformation before it is returned.
    *
    * @param buffer Column buffer
    * @param top_level_index Index of the top-level output column, or `std::nullopt` if nested
    * @return True if the column buffer belongs on the temporary resource
    */
   [[nodiscard]] bool is_intermediate_column(cudf::io::detail::inline_column_buffer const& buffer,
-                                            std::optional<size_t> top_level_index) const;
+                                            std::optional<size_t> top_level_index) const
+  {
+    return will_dict_encode_strings(buffer, top_level_index);
+  }
+
+  /**
+   * @brief Checks whether a flat STRING buffer is requested as dictionary output.
+   *
+   * Excludes binary output overrides. Decoded strings satisfying this predicate belong on the
+   * temporary resource until encoding, and may use direct transcode if their pages are eligible.
+   *
+   * @param buffer Column buffer
+   * @param top_level_index Index of the top-level output column, or `std::nullopt` if nested
+   * @return True if the string buffer will be converted to DICTIONARY32
+   */
+  [[nodiscard]] bool will_dict_encode_strings(cudf::io::detail::inline_column_buffer const& buffer,
+                                              std::optional<size_t> top_level_index) const;
 
   /**
    * @brief Schema used to build the top-level output column from its buffer.

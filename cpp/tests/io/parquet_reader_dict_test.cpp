@@ -194,6 +194,26 @@ cudf::test::strings_column_wrapper make_strings_with_null_row_group()
 
 struct ParquetReaderDictTest : public cudf::test::BaseFixture {};
 
+TEST_F(ParquetReaderDictTest, BinaryOutputExcludesDictionaryTranscode)
+{
+  cudf::test::strings_column_wrapper strings{"A", "é", "A", "é"};
+  auto const filepath = temp_env->get_temp_filepath("dictionary_binary.parquet");
+  write_parquet(cudf::table_view{{strings}}, filepath);
+
+  auto schema = cudf::io::reader_column_schema{};
+  schema.set_convert_binary_to_strings(false);
+  cudf::test::lists_column_wrapper<uint8_t> expected{{65}, {0xc3, 0xa9}, {65}, {0xc3, 0xa9}};
+  for (bool dictionary : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "dictionary=" << dictionary);
+    auto const options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                           .set_column_schema({schema})
+                           .output_dict_columns(dictionary)
+                           .build();
+    auto const result = cudf::io::read_parquet(options);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result.tbl->view().column(0));
+  }
+}
+
 // A flat string column that is fully dictionary-encoded in every row group should be returned
 // as a DICTIONARY32 column when `output_dict_columns` is enabled, and the decoded keys
 // should match the original input.

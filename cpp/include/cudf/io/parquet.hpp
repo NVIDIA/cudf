@@ -351,12 +351,23 @@ class parquet_reader_options {
    * When true, the reader outputs STRING columns as DICTIONARY32 encoded columns. A DICTIONARY32
    * column consists of an INT32 indices child and a STRING keys child.
    *
-   * When AST/JIT filters are set, a string column the filter references is materialized as
-   * STRING, operated on by the filter, and its filtered result is then encoded as a DICTIONARY32
+   * For non-chunked reads with AST/JIT filters, a string column referenced by the filter is
+   * materialized as STRING, operated on by the filter, and then encoded as a DICTIONARY32
    * column. Every other eligible column still takes the direct transcode fast path, and the filter
    * is applied to its DICTIONARY32 column. Such a column keeps all of its Parquet dictionary
    * entries as keys, so some keys may be unused by the surviving rows; use
    * `cudf::dictionary::remove_unused_keys` to drop them.
+   *
+   * Chunked reads (`chunked_parquet_reader` or the experimental hybrid reader's `*_chunk` APIs)
+   * do not use direct transcoding, even when chunk and pass read limits are zero. Strings are
+   * decoded, filtered, and encoded separately for each output chunk, whose keys contain only
+   * distinct surviving values.
+   *
+   * The experimental hybrid reader's filter and payload materialization APIs, including their
+   * chunked variants, instead decode strings, apply the row mask, and then dictionary-encode the
+   * surviving values. They do not use direct dictionary transcoding. Each returned column or chunk
+   * has its own keys containing only distinct surviving values. Non-chunked hybrid all-columns
+   * reads use the regular reader's transcode behavior described above.
    *
    * @return `true` if the reader returns flat string columns as DICTIONARY32 encoded columns
    */

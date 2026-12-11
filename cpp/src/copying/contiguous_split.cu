@@ -963,26 +963,12 @@ __device__ int lanes_of_tile(dst_buf_info const& tile,
 }
 
 /**
- * @brief Encodes a tile of rows of `lanes` 64-bit lanes as a lanes segment if that makes it
- * smaller, and returns whether it did.
- *
- * Each lane's reference is the smallest of its values read as signed integers. A lane whose offsets
- * need 64 bits is stored raw. Every thread of the block must call this.
+ * @brief Copies `word_count` 64-bit words starting at `bytes`, at any byte alignment, into `words`.
  */
-__device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
-                                  segment_placement const& placement,
-                                  detail::fused_for_segment* segments,
-                                  int segment_index,
-                                  std::uint8_t const* source,
-                                  dst_buf_info const& tile,
-                                  int lanes)
+__device__ void stage_tile_words(std::uint64_t* words,
+                                 std::uint8_t const* bytes,
+                                 std::size_t word_count)
 {
-  extern __shared__ std::uint64_t shared_words[];
-  std::uint64_t* const words = shared_words;
-  auto const word_count      = tile.num_elements / sizeof(std::uint64_t);
-  auto const rows            = word_count / static_cast<std::size_t>(lanes);
-
-  auto const* const bytes = source + tile.src_element_index;
   if (reinterpret_cast<std::uintptr_t>(bytes) % alignof(std::uint64_t) == 0) {
     auto const* const aligned = reinterpret_cast<std::uint64_t const*>(bytes);
     for (std::size_t i = threadIdx.x; i < word_count; i += blockDim.x) {
@@ -998,9 +984,18 @@ __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
       words[i] = word;
     }
   }
+}
 
-  __shared__ long long lane_min[max_lanes];
-  __shared__ long long lane_max[max_lanes];
+/**
+ * @brief Finds each lane's smallest and largest value as signed integers. Every thread of the
+ * block must call this.
+ */
+__device__ void reduce_lane_ranges(std::uint64_t const* words,
+                                   std::size_t word_count,
+                                   int lanes,
+                                   long long* lane_min,
+                                   long long* lane_max)
+{
   if (threadIdx.x < static_cast<unsigned int>(max_lanes)) {
     lane_min[threadIdx.x] = cuda::std::numeric_limits<long long>::max();
     lane_max[threadIdx.x] = cuda::std::numeric_limits<long long>::lowest();
@@ -1027,38 +1022,21 @@ __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
     atomicMax(&lane_max[threadIdx.x % lanes], maximum);
   }
   __syncthreads();
+}
 
-  __shared__ std::uint8_t lane_bits[max_lanes];
-  __shared__ std::size_t stream_offsets[max_lanes];
-  __shared__ std::size_t segment_bytes;
-  if (threadIdx.x == 0) {
-    auto offset = lane_header_bytes(lanes);
-    for (int lane = 0; lane < lanes; ++lane) {
-      auto const bits      = bit_width(static_cast<std::int64_t>(lane_min[lane]),
-                                  static_cast<std::int64_t>(lane_max[lane]));
-      lane_bits[lane]      = bits;
-      stream_offsets[lane] = offset;
-      offset += lane_stream_bytes(rows, bits);
-    }
-    segment_bytes = offset;
-  }
-  __syncthreads();
-  if (segment_bytes >= tile.num_elements) { return false; }
-
-  auto const wire_offset =
-    place_segment(placement, tile.dst_buf_index, segment_index == 0, segment_bytes);
-  auto* const output = wire_buffer + wire_offset;
-  if (threadIdx.x == 0) {
-    segments[segment_index] = detail::fused_for_segment{wire_offset,
-                                                        tile.dst_offset,
-                                                        0,
-                                                        static_cast<std::uint32_t>(rows),
-                                                        static_cast<std::uint8_t>(lane_bytes),
-                                                        0,
-                                                        detail::fused_for_layout::lanes,
-                                                        static_cast<std::uint8_t>(lanes)};
-  }
-
+/**
+ * @brief Writes each lane's reference and bit width, then its offsets. Every thread of the block
+ * must call this.
+ */
+__device__ void write_lanes_segment(std::uint8_t* output,
+                                    std::size_t segment_bytes,
+                                    std::uint64_t const* words,
+                                    std::size_t rows,
+                                    int lanes,
+                                    long long const* lane_min,
+                                    std::uint8_t const* lane_bits,
+                                    std::size_t const* stream_offsets)
+{
   // Zero the whole reservation first: the streams are written in whole words, and the bytes
   // between the header, the streams, and the next segment must not keep stale memory.
   auto* const output_words = reinterpret_cast<std::uint64_t*>(output);
@@ -1089,6 +1067,70 @@ __device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
         });
     }
   }
+}
+
+/**
+ * @brief Encodes a tile of rows of `lanes` 64-bit lanes as a lanes segment if that makes it
+ * smaller, and returns whether it did.
+ *
+ * Each lane's reference is the smallest of its values read as signed integers. A lane whose offsets
+ * need 64 bits is stored raw. Every thread of the block must call this.
+ */
+__device__ bool encode_lanes_tile(std::uint8_t* wire_buffer,
+                                  segment_placement const& placement,
+                                  detail::fused_for_segment* segments,
+                                  int segment_index,
+                                  std::uint8_t const* source,
+                                  dst_buf_info const& tile,
+                                  int lanes)
+{
+  extern __shared__ std::uint64_t shared_words[];
+  std::uint64_t* const words = shared_words;
+  auto const word_count      = tile.num_elements / sizeof(std::uint64_t);
+  auto const rows            = word_count / static_cast<std::size_t>(lanes);
+  stage_tile_words(words, source + tile.src_element_index, word_count);
+
+  __shared__ long long lane_min[max_lanes];
+  __shared__ long long lane_max[max_lanes];
+  reduce_lane_ranges(words, word_count, lanes, lane_min, lane_max);
+
+  __shared__ std::uint8_t lane_bits[max_lanes];
+  __shared__ std::size_t stream_offsets[max_lanes];
+  __shared__ std::size_t segment_bytes;
+  if (threadIdx.x == 0) {
+    auto offset = lane_header_bytes(lanes);
+    for (int lane = 0; lane < lanes; ++lane) {
+      auto const bits      = bit_width(static_cast<std::int64_t>(lane_min[lane]),
+                                  static_cast<std::int64_t>(lane_max[lane]));
+      lane_bits[lane]      = bits;
+      stream_offsets[lane] = offset;
+      offset += lane_stream_bytes(rows, bits);
+    }
+    segment_bytes = offset;
+  }
+  __syncthreads();
+  if (segment_bytes >= tile.num_elements) { return false; }
+
+  auto const wire_offset =
+    place_segment(placement, tile.dst_buf_index, segment_index == 0, segment_bytes);
+  if (threadIdx.x == 0) {
+    segments[segment_index] = detail::fused_for_segment{wire_offset,
+                                                        tile.dst_offset,
+                                                        0,
+                                                        static_cast<std::uint32_t>(rows),
+                                                        static_cast<std::uint8_t>(lane_bytes),
+                                                        0,
+                                                        detail::fused_for_layout::lanes,
+                                                        static_cast<std::uint8_t>(lanes)};
+  }
+  write_lanes_segment(wire_buffer + wire_offset,
+                      segment_bytes,
+                      words,
+                      rows,
+                      lanes,
+                      lane_min,
+                      lane_bits,
+                      stream_offsets);
   return true;
 }
 

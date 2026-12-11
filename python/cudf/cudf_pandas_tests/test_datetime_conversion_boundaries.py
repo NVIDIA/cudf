@@ -6,6 +6,7 @@ import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -37,4 +38,5 @@ def test_to_datetime_storage_boundaries_match_pandas(values, kwargs, box):
             xpd.to_datetime(actual_values, **kwargs)
     else:
         actual = xpd.to_datetime(actual_values, **kwargs)
+        assert actual._fsproxy_state is _State.FAST
         assert_eq(expected, actual._fsproxy_slow)

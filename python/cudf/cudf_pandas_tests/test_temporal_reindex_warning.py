@@ -6,8 +6,10 @@ import warnings
 import pandas as xpd
 import pytest
 
+import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -42,4 +44,12 @@ def test_temporal_string_reindex_warning_and_dtype(dtype, value, frame):
         results.append(result)
         recorded.append([(type(w.message), str(w.message)) for w in caught])
     assert recorded[0] == recorded[1]
+    assert results[1]._fsproxy_state is _State.SLOW
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(
+            NotImplementedError, match="Temporal string reindex fill"
+        ),
+    ):
+        source._fsproxy_fast.reindex([0, 1], fill_value=value)
     assert_eq(results[0], results[1]._fsproxy_slow)

@@ -71,5 +71,5 @@ def test_index_localization_preserves_weekly_frequency():
         "Europe/London"
     )
     assert isinstance(actual._fsproxy_wrapped, cudf.DatetimeIndex)
+    assert actual._fsproxy_wrapped.freq == expected.freq
     assert_eq(expected, actual._fsproxy_slow)
-    assert actual.freq == expected.freq

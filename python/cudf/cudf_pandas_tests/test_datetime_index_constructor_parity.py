@@ -7,6 +7,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -29,6 +30,9 @@ def test_high_precision_datetime_constructor(box, dtype):
     )
     expected = pd.DatetimeIndex(values, dtype=dtype)
     actual = xpd.DatetimeIndex(values, dtype=dtype)
+    assert actual._fsproxy_state is (
+        _State.SLOW if dtype is None else _State.FAST
+    )
     assert_eq(actual._fsproxy_slow, expected)
     assert actual.dtype == expected.dtype
 
@@ -44,5 +48,6 @@ def test_datetime_constructor_preserves_requested_frequency(frequency):
     actual = xpd.DatetimeIndex(
         xpd.date_range("2000-01-01", periods=5, freq=frequency), freq=frequency
     )
+    assert actual._fsproxy_state is _State.FAST
     assert actual.freqstr == expected.freqstr
     assert_eq(actual._fsproxy_slow, expected)

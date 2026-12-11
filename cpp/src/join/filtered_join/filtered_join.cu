@@ -11,6 +11,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/row_operator/primitive_common.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/join/filtered_join.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/null_mask.hpp>
@@ -19,8 +20,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -28,7 +27,6 @@
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
-#include <thrust/copy.h>
 #include <thrust/sequence.h>
 
 #include <cstddef>
@@ -53,19 +51,6 @@ make_filtered_join_row_bitmask(table_view const& input,
   }
   return build_row_bitmask(input, stream, mr);
 }
-
-namespace {
-
-struct gather_mask {
-  join_kind kind;
-  device_span<bool const> flagged;
-  __device__ bool operator()(size_type idx) const noexcept
-  {
-    return flagged[idx] == (kind == join_kind::LEFT_SEMI_JOIN);
-  }
-};
-
-}  // namespace
 
 filtered_join::row_operator_mode filtered_join::select_row_operator_mode(
   cudf::table_view const& table)
@@ -116,62 +101,52 @@ filtered_join::filtered_join(cudf::table_view const& right,
   }
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> filtered_join::semi_anti_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> filtered_join::semi_anti_join(
   cudf::table_view const& left, join_kind kind, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   cudf::scoped_range range{"filtered_join::semi_anti_join"};
 
-  auto const temp_mr           = cudf::get_current_device_resource_ref();
-  auto const preprocessed_left = [&left, stream, temp_mr] {
+  auto const preprocessed_left = [&left, stream, &mr] {
     cudf::scoped_range range{"filtered_join::semi_anti_join::preprocessed_left"};
-    return cudf::detail::row::equality::preprocessed_table::create(left, stream, temp_mr);
+    return cudf::detail::row::equality::preprocessed_table::create(left, stream, mr.as_temporary());
   }();
 
-  auto contains_map = cuda::device_buffer<bool>(stream, temp_mr, left.num_rows(), cuda::no_init);
+  auto contains_map =
+    cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), left.num_rows(), cuda::no_init);
   auto const contains_map_span = cudf::device_span<bool>{contains_map.data(), contains_map.size()};
   if (_right_mode == row_operator_mode::PRIMITIVE) {
     query_right_table_primitive(left, preprocessed_left, contains_map_span, stream, mr);
   } else if (_right_mode == row_operator_mode::NESTED) {
-    query_right_table_nested(
-      left, preprocessed_left, contains_map_span, stream, cudf::get_current_device_resource_ref());
+    query_right_table_nested(left, preprocessed_left, contains_map_span, stream, mr);
   } else {
     query_right_table_flat(left, preprocessed_left, contains_map_span, stream, mr);
   }
 
-  rmm::device_uvector<size_type> gather_map(left.num_rows(), stream, mr.get_output_mr());
-  auto gather_map_end = thrust::copy_if(rmm::exec_policy_nosync(stream, temp_mr),
-                                        cuda::counting_iterator<size_type>{0},
-                                        cuda::counting_iterator<size_type>{left.num_rows()},
-                                        gather_map.begin(),
-                                        gather_mask{kind, contains_map_span});
-  gather_map.resize(cuda::std::distance(gather_map.begin(), gather_map_end), stream);
-  return std::make_unique<rmm::device_uvector<size_type>>(std::move(gather_map));
+  return gather_join_matches(contains_map, kind == join_kind::LEFT_SEMI_JOIN, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> filtered_join::semi_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> filtered_join::semi_join(
   cudf::table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   // Early return for empty right or left table
   if (_right.num_rows() == 0 || left.num_rows() == 0) {
-    return std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
   }
 
   return semi_anti_join(left, join_kind::LEFT_SEMI_JOIN, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> filtered_join::anti_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> filtered_join::anti_join(
   cudf::table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   // Early return for empty left table
   if (left.num_rows() == 0) {
-    return std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
   }
   if (_right.num_rows() == 0) {
-    auto result = std::make_unique<rmm::device_uvector<cudf::size_type>>(
-      left.num_rows(), stream, mr.get_output_mr());
-    thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     result->begin(),
-                     result->end());
+    auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
+      stream, mr.get_output_mr(), left.num_rows(), cuda::no_init);
+    thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr), result->begin(), result->end());
     return result;
   }
 
@@ -200,13 +175,13 @@ filtered_join::filtered_join(cudf::table_view const& build,
 {
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> filtered_join::semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> filtered_join::semi_join(
   cudf::table_view const& probe, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   return _impl->semi_join(probe, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> filtered_join::anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> filtered_join::anti_join(
   cudf::table_view const& probe, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   return _impl->anti_join(probe, stream, mr);

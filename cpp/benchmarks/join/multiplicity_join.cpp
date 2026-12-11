@@ -15,14 +15,6 @@ void nvbench_hm_inner_join(nvbench::state& state,
                                               nvbench::enum_type<DataType>,
                                               nvbench::enum_type<Algorithm>>)
 {
-  if constexpr (!Nullable && NullEquality == cudf::null_equality::UNEQUAL) {
-    state.skip(
-      "Since the keys are not nullable, how null entries are to be compared by the join algorithm "
-      "is immaterial. Therefore, we skip running the benchmark when null equality is set to "
-      "UNEQUAL since the performance numbers will be the same as when null equality is set to "
-      "EQUAL.");
-    return;
-  }
   auto const multiplicity = static_cast<cudf::size_type>(state.get_int64("multiplicity"));
   auto const num_keys     = state.get_int64("num_keys");
   auto dtypes = cycle_dtypes(get_type_or_group(static_cast<int32_t>(DataType)), num_keys);

@@ -95,6 +95,7 @@ from cudf.core.indexed_frame import (
     IndexedFrame,
     _check_duplicate_level_names,
     _FrameIndexer,
+    _append_new_row,
     _indices_from_labels,
     doc_reset_index_template,
 )
@@ -624,8 +625,54 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
-        indexing_utils.warn_if_expanding_at(self._frame, key)
-        return super().__setitem__(key, value)
+        frame = self._frame
+        indexing_utils.warn_if_expanding_at(frame, key)
+        if (
+            not isinstance(key, tuple)
+            or len(key) != 2
+            or not is_scalar(value)
+            or isinstance(frame.index, MultiIndex)
+            or frame._data.multiindex
+        ):
+            return super().__setitem__(key, value)
+
+        row, name = key
+        new_row = row not in frame.index
+        new_column = name not in frame._data
+        if not new_row and not new_column:
+            return super().__setitem__(key, value)
+
+        index = frame.index
+        if new_row:
+            index = self._index_with_new_label(row)
+            columns = []
+            for label, col in frame._column_labels_and_values:
+                if (
+                    isinstance(col.dtype, np.dtype)
+                    and col.dtype.kind in "iu"
+                    and (not PANDAS_GE_31 or label != name)
+                ):
+                    # pandas 3.0 inserts an empty row before assigning. In
+                    # 3.1 the assigned column can retain its integer dtype.
+                    col = col.astype(np.dtype("float64"))
+                columns.append(
+                    _append_new_row(col, value, warn_if_cast=True)
+                    if label == name
+                    else col.append(column_empty(1, dtype=col.dtype))
+                )
+            data = frame._data._from_columns_like_self(columns)
+        else:
+            data = frame._data.copy()
+        if new_column:
+            dtype = as_column(value, length=1).dtype
+            if isinstance(dtype, np.dtype) and dtype.kind in "iu":
+                dtype = np.dtype("float64")
+            series = Series._from_column(
+                column_empty(len(index), dtype), index=index
+            )
+            series.loc[row] = value
+            data.insert(name, series._column)
+        frame._data, frame._index = data, index
 
 
 class _DataFrameIlocIndexer(_DataFrameIndexer):

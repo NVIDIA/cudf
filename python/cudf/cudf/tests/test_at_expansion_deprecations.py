@@ -8,6 +8,7 @@ import pytest
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.testing import assert_eq
 
 
 @pytest.mark.parametrize(
@@ -52,3 +53,17 @@ def test_at_expansion_warns_like_pandas(kind, empty, key):
         str(warning.message) for warning in expected_warnings
     ]
     assert len(actual_warnings) == int(PANDAS_GE_31 and expands)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("col", ["x", "new"])
+def test_at_expansion_preserves_unassigned_columns(col):
+    expected = pd.DataFrame({"x": [1, 2], "y": [3, 4]}, index=["a", "b"])
+    expected.index.name = "rows"
+    expected.columns.name = "fields"
+    actual = cudf.from_pandas(expected)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", DeprecationWarning)
+        expected.at["c", col] = 7
+        actual.at["c", col] = 7
+    assert_eq(expected, actual)

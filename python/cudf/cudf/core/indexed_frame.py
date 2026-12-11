@@ -279,33 +279,28 @@ class _FrameIndexer:
     def __init__(self, frame):
         self._frame = frame
 
-    def append_new_row(self, key, value, columns_df=None, column=None):
+    def _index_with_new_label(self, label):
         idx = self._frame.index
-
-        # Normalize key for tuple/list or int
-        key_val = key[0] if isinstance(key, (tuple, list)) else key
-
         if isinstance(idx, RangeIndex):
             if (
                 len(idx) > 0
-                and isinstance(key_val, int)
-                and key_val == idx[-1] + idx.step
+                and isinstance(label, int)
+                and label == idx[-1] + idx.step
             ):
-                idx_copy = cudf.RangeIndex(
+                return cudf.RangeIndex(
                     start=idx.start,
                     stop=idx.stop + idx.step,
                     step=idx.step,
                     name=idx.name,
                 )
-            else:
-                int_idx = idx._as_int_index()
-                new_index_col = _append_new_row(int_idx._column, key_val)
-                idx_copy = cudf.Index._from_column(
-                    new_index_col, name=int_idx.name
-                )
-        else:
-            new_index_col = _append_new_row(idx._column, key_val)
-            idx_copy = cudf.Index._from_column(new_index_col, name=idx.name)
+            idx = idx._as_int_index()
+        return cudf.Index._from_column(
+            _append_new_row(idx._column, label), name=idx.name
+        )
+
+    def append_new_row(self, key, value, columns_df=None, column=None):
+        key_val = key[0] if isinstance(key, (tuple, list)) else key
+        idx_copy = self._index_with_new_label(key_val)
 
         # Append value(s) to column(s) without mutating the existing
         # column object. Column objects can be shared between Series

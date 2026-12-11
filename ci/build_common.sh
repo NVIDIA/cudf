@@ -2,18 +2,26 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-setup_build_log() {
-  # Buffer workflow group markers along with diagnostics so parallel builds cannot interleave them.
-  exec > "$1" 2>&1
-  printf 'Build started at %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
-  # Buffered output receives its GitHub timestamp on replay, not when the build actually ran.
-  trap 'build_status=$?; printf "Build finished at %s (exit %s)\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${build_status}"' EXIT
-}
-
 run_logged_build() (
   local log_file=$1
   shift
-  setup_build_log "${log_file}"
+  exec > "${log_file}" 2>&1
+  printf 'Build started at %s\n' "$(date -u +%Y-%m-%dT%H:%M:%SZ)"
+
+  # Keep socket paths short and outside directories replaced by staging restoration.
+  local socket_dir
+  socket_dir=$(mktemp -d /tmp/cudf-sccache.XXXXXX)
+  export SCCACHE_SERVER_UDS="${socket_dir}/server.sock"
+  trap '
+    build_status=$?
+    if [[ -S "${SCCACHE_SERVER_UDS}" ]]; then
+      sccache --show-adv-stats || true
+      sccache --stop-server >/dev/null 2>&1 || true
+    fi
+    rm -rf "${socket_dir}"
+    # Buffered output receives its GitHub timestamp on replay, not during the build.
+    printf "Build finished at %s (exit %s)\n" "$(date -u +%Y-%m-%dT%H:%M:%SZ)" "${build_status}"
+  ' EXIT
   "$@"
 )
 
@@ -38,11 +46,8 @@ wait_for_builds() {
 }
 
 cleanup_builds() {
-  # Drain children before stopping their cache servers when a prerequisite fails.
+  # Prerequisite failures can exit before the regular waits and child cleanup.
   wait || true
-  for port in "$@"; do
-    SCCACHE_SERVER_PORT=${port} sccache --stop-server >/dev/null 2>&1 || true
-  done
 }
 
 check_cython_performance_hints() {

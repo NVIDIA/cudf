@@ -24,9 +24,6 @@ build_conda_package() (
     fi
   done
 
-  if [[ -n "${SCCACHE_SERVER_PORT:-}" ]]; then
-    sccache --stop-server >/dev/null 2>&1 || true
-  fi
   rapids-logger "Building ${package}"
   # Specifying conda:9 lowers Zstandard from its default level 15 to reduce
   # packaging time with a small package-size increase.
@@ -37,10 +34,6 @@ build_conda_package() (
 
   if [[ "${package}" == "pylibcudf" || "${package}" == "cudf_streaming" ]]; then
     check_cython_performance_hints "${package}" "${package}-build-output.log"
-  fi
-  if [[ -n "${SCCACHE_SERVER_PORT:-}" ]]; then
-    sccache --show-adv-stats
-    sccache --stop-server >/dev/null 2>&1 || true
   fi
   rm -rf "${output_dir}/build_cache"
 )

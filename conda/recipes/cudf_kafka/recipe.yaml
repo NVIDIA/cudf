@@ -40,6 +40,8 @@ build:
       - AWS_SECRET_ACCESS_KEY
       - AWS_SESSION_TOKEN
       - SCCACHE_DIST_AUTH_TOKEN
+      # Pass through without hashing the per-build socket path.
+      - SCCACHE_SERVER_UDS
     env:
       CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}
       CMAKE_CUDA_COMPILER_LAUNCHER: ${{ env.get("CMAKE_CUDA_COMPILER_LAUNCHER") }}

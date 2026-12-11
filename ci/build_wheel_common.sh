@@ -39,8 +39,6 @@ build_wheel() (
 
   cd "${package_dir}" || exit
 
-  sccache --stop-server 2>/dev/null || true
-
   rapids-logger "Building '${package_name}' wheel"
 
   local build_env_dir="/tmp/${package_name}-wheel-build-env"
@@ -69,9 +67,6 @@ build_wheel() (
   rapids-python-build-retry \
     "${rapids_build_args[@]}" \
     .
-
-  sccache --show-adv-stats
-  sccache --stop-server >/dev/null 2>&1 || true
 )
 
 build_package_wheel() {

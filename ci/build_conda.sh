@@ -15,20 +15,20 @@ python_channel_dir="${python_dir}/channel"
 log_dir="${RAPIDS_ARTIFACTS_DIR}/conda"
 mkdir -p "${log_dir}"
 
-trap 'cleanup_builds 4226 4227 4228 4229' EXIT
+trap 'cleanup_builds' EXIT
 
-export SCCACHE_SERVER_PORT=4226
-sccache --stop-server >/dev/null 2>&1 || true
-# Staging restoration replaces the work directory; keep the daemon's client cache outside it.
-XDG_CACHE_HOME="${cpp_dir}-sccache" \
-  SCCACHE_S3_KEY_PREFIX="libcudf-${RAPIDS_CONDA_ARCH}" \
-  SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE="${SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE:-true}" \
-  SCCACHE_S3_PREPROCESSOR_CACHE_KEY_PREFIX="libcudf-${RAPIDS_CONDA_ARCH}-cuda${RAPIDS_CUDA_VERSION%%.*}-conda-preprocessor-cache" \
-  sccache --start-server
+build_libcudf_conda() {
+  # Staging restoration replaces the work directory; preserve the daemon's client cache.
+  XDG_CACHE_HOME="${cpp_dir}-sccache" \
+    SCCACHE_S3_KEY_PREFIX="libcudf-${RAPIDS_CONDA_ARCH}" \
+    SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE="${SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE:-true}" \
+    SCCACHE_S3_PREPROCESSOR_CACHE_KEY_PREFIX="libcudf-${RAPIDS_CONDA_ARCH}-cuda${RAPIDS_CUDA_VERSION%%.*}-conda-preprocessor-cache" \
+    sccache --start-server
 
-run_logged_build "${log_dir}/cpp.log" \
   rattler-build build --recipe conda/recipes/libcudf --package-format conda:9 --test skip \
-    "${RATTLER_ARGS[@]}" "${RATTLER_CHANNELS[@]}" &
+    "${RATTLER_ARGS[@]}" "${RATTLER_CHANNELS[@]}"
+}
+run_logged_build "${log_dir}/cpp.log" build_libcudf_conda &
 cpp_pid=$!
 
 publish_cpp_package() {
@@ -59,7 +59,7 @@ publish_cpp_package() {
 
 publish_cpp_package libcudf
 RATTLER_CHANNELS=(--channel "${channel_dir}/libcudf" "${RATTLER_CHANNELS[@]}")
-SCCACHE_SERVER_PORT=4227 run_logged_build "${log_dir}/pylibcudf.log" \
+run_logged_build "${log_dir}/pylibcudf.log" \
   build_conda_package pylibcudf "${python_dir}/pylibcudf" &
 pylibcudf_pid=$!
 
@@ -68,7 +68,7 @@ wait_for_builds "${pylibcudf_pid}" "${log_dir}/pylibcudf.log"
 RATTLER_CHANNELS=(--channel "${python_dir}/pylibcudf" "${RATTLER_CHANNELS[@]}")
 (
   RATTLER_CHANNELS=(--channel "${channel_dir}/libcudf-streaming" "${RATTLER_CHANNELS[@]}")
-  SCCACHE_SERVER_PORT=4228 run_logged_build "${log_dir}/cudf_streaming.log" \
+  run_logged_build "${log_dir}/cudf_streaming.log" \
     build_conda_package cudf_streaming "${python_dir}/cudf_streaming"
 ) &
 streaming_pid=$!
@@ -76,7 +76,7 @@ streaming_pid=$!
 publish_cpp_package libcudf_kafka
 (
   RATTLER_CHANNELS=(--channel "${channel_dir}/libcudf_kafka" "${RATTLER_CHANNELS[@]}")
-  SCCACHE_SERVER_PORT=4229 run_logged_build "${log_dir}/cudf_kafka.log" \
+  run_logged_build "${log_dir}/cudf_kafka.log" \
     build_conda_package cudf_kafka "${python_dir}/cudf_kafka"
 ) &
 wait_for_builds \
@@ -84,7 +84,6 @@ wait_for_builds \
   "${streaming_pid}" "${log_dir}/cudf_streaming.log" \
   "$!" "${log_dir}/cudf_kafka.log"
 
-sccache --show-adv-stats
 collect_conda_packages "${python_channel_dir}" \
   "${python_dir}/pylibcudf" "${python_dir}/cudf_streaming" "${python_dir}/cudf_kafka"
 rm -rf "${cpp_dir}/build_cache" "${channel_dir}"

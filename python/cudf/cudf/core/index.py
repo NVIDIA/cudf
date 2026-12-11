@@ -826,26 +826,22 @@ class Index(SingleColumnFrame):
             self_kind = self.dtype.kind
             other_kind = other.dtype.kind
 
-            if (
-                (self_kind in "Mm" or other_kind in "Mm")
-                and self_kind != other_kind
-                and not isinstance(self.dtype, CategoricalDtype)
-                and not isinstance(other.dtype, CategoricalDtype)
-            ):
-                # datetime/timedelta + any other kind results in object
-                # dtype for union in pandas, which cudf cannot represent;
-                # the non-empty merge path already refuses these pairs.
-                # Categorical operands are excluded because the merge
-                # decategorizes them, matching pandas.
-                raise MixedTypeError("Cannot perform union with mixed types")
-            if (
-                self_kind == "M"
-                and other_kind == "M"
-                and isinstance(self.dtype, pd.DatetimeTZDtype)
-                != isinstance(other.dtype, pd.DatetimeTZDtype)
-            ):
-                # tz-naive + tz-aware results in object dtype in pandas.
-                raise MixedTypeError("Cannot perform union with mixed types")
+            if self_kind in "Mm" or other_kind in "Mm":
+                # The merge decategorizes its keys. Inspect their value
+                # dtypes before it can stringify timestamps or timedeltas.
+                left, right = (
+                    dtype.categories.dtype
+                    if isinstance(dtype, CategoricalDtype)
+                    else dtype
+                    for dtype in (self.dtype, other.dtype)
+                )
+                if left.kind != right.kind or (
+                    isinstance(left, pd.DatetimeTZDtype)
+                    != isinstance(right, pd.DatetimeTZDtype)
+                ):
+                    raise MixedTypeError(
+                        "Cannot perform union with mixed types"
+                    )
 
             if (self_kind == "b" and other_kind != "b") or (
                 self_kind != "b" and other_kind == "b"

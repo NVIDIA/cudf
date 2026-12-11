@@ -8157,12 +8157,17 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and common_dtype.kind == "M"
                 and method in {"std", "nanstd"}
             ):
-                unit = (
-                    common_dtype.unit
-                    if isinstance(common_dtype, pd.DatetimeTZDtype)
-                    else np.datetime_data(common_dtype)[0]
-                )
-                result_dtype = np.dtype(f"timedelta64[{unit}]")
+                if isinstance(common_dtype, pd.ArrowDtype):
+                    result_dtype = pd.ArrowDtype(
+                        pa.duration(common_dtype.pyarrow_dtype.unit)
+                    )
+                else:
+                    unit = (
+                        common_dtype.unit
+                        if isinstance(common_dtype, pd.DatetimeTZDtype)
+                        else np.datetime_data(common_dtype)[0]
+                    )
+                    result_dtype = np.dtype(f"timedelta64[{unit}]")
 
             if result_dtype is None and is_pandas_nullable_extension_dtype(
                 common_dtype

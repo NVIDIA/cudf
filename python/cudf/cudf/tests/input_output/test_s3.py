@@ -158,14 +158,19 @@ def test_csv_categories_use_kvikio_endpoint(
         else {"storage_options": alternate}
     )
     # The same bucket and key on the caller's endpoint identify another object.
-    cat_file = s3fs.S3FileSystem.cat_file
+    call_s3 = s3fs.S3FileSystem.call_s3
 
-    def read_object(self, path, **kwargs):
+    class AlternateBody(BytesIO):
+        async def read(self, size):
+            return super().read(size)
+
+    def read_object(self, method, *args, **kwargs):
         if self.client_kwargs.get("endpoint_url") == endpoint:
-            return b"key,cat\n300,2.1-\n400,002\n"
-        return cat_file(self, path, **kwargs)
+            assert method == "get_object"
+            return {"Body": AlternateBody(b"key,cat\n300,2.1-\n400,002\n")}
+        return call_s3(self, method, *args, **kwargs)
 
-    monkeypatch.setattr(s3fs.S3FileSystem, "cat_file", read_object)
+    monkeypatch.setattr(s3fs.S3FileSystem, "call_s3", read_object)
     with cudf.option_context(
         "mode.pandas_compatible", True, "kvikio_remote_io", True
     ):
@@ -819,3 +824,55 @@ def test_pyarrow_dataset_uses_configured_endpoint_for_create_and_append(
             )
             values = pq.read_table(paths[0], filesystem=fs).column("value")
             assert sorted(values.to_pylist()) == ([0, 1] if i == 1 else [i])
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_streams_unlimited_direct_s3_skiprows(
+    s3_bucket_public, monkeypatch
+):
+    import s3fs
+
+    name = "unlimited.csv"
+    skiprows = 140_000
+    payload = b"999,skipped\n" * skiprows + b"1,001\n2,1.2-\n"
+    s3_bucket_public.put_object(Key=name, Body=payload)
+    options = {
+        "header": None,
+        "dtype": [int, "category"],
+        "skiprows": skiprows,
+    }
+    reads = []
+    requests = []
+    call_s3 = s3fs.S3FileSystem.call_s3
+
+    class Body:
+        def __init__(self, response):
+            self.response = response
+
+        async def read(self, size):
+            reads.append(size)
+            return await self.response.read(size)
+
+        def close(self):
+            self.response.close()
+
+    def record_get(fs, method, *args, **kwargs):
+        response = call_s3(fs, method, *args, **kwargs)
+        if method == "get_object":
+            requests.append(kwargs.get("Range"))
+            response["Body"] = Body(response["Body"])
+        return response
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "call_s3", record_get)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        expected = cudf.read_csv(BytesIO(payload), **options)
+        actual = cudf.read_csv(
+            f"s3://{s3_bucket_public.name}/{name}", **options
+        )
+    assert_eq(expected, actual)
+    assert requests == [None]
+    assert len(reads) > 1 and 0 < max(reads) < len(payload)

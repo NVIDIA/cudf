@@ -2819,20 +2819,16 @@ def test_csv_category_uses_one_s3_object(
 
     monkeypatch.setattr(plc.io.csv, "read_csv", read_csv)
 
-    class Body(BytesIO):
-        async def read(self):
-            return super().read()
-
-    async def call_s3(method, **kwargs):
+    def call_s3(method, **kwargs):
         assert method == "get_object" and "Range" not in kwargs
         requests.append(method)
-        body = Body(path.read_bytes())
+        body = _CsvResponseBody(path.read_bytes())
         path.write_bytes(
             replacement_bytes if phase == "header" else original_bytes
         )
         return {"Body": body}
 
-    monkeypatch.setattr(fs, "_call_s3", call_s3)
+    monkeypatch.setattr(fs, "call_s3", call_s3)
     monkeypatch.setattr(fs, "info", lambda *args, **kwargs: {"ETag": "A"})
     expected_bytes = (
         original if phase in {"header", "one-pass"} else replacement
@@ -2855,6 +2851,11 @@ def test_csv_category_uses_one_s3_object(
         parses
         == {"header": 3, "recovery": 3, "new-schema": 2, "one-pass": 1}[phase]
     )
+
+
+class _CsvResponseBody(BytesIO):
+    async def read(self, size):
+        return super().read(size)
 
 
 @pytest.mark.skipif(
@@ -2881,9 +2882,10 @@ def test_csv_compressed_category_row_limit_one_get(
     monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda _: fs)
     events = []
 
-    def cat_file(key):
+    def get_object(method, **kwargs):
+        assert method == "get_object" and "Range" not in kwargs
         events.append("download")
-        return compressed
+        return {"Body": _CsvResponseBody(compressed)}
 
     reader = plc.io.csv.read_csv
 
@@ -2891,7 +2893,7 @@ def test_csv_compressed_category_row_limit_one_get(
         events.append("parse")
         return reader(options)
 
-    monkeypatch.setattr(fs, "cat_file", cat_file)
+    monkeypatch.setattr(fs, "call_s3", get_object)
     monkeypatch.setattr(plc.io.csv, "read_csv", read)
     with cudf.option_context(
         "mode.pandas_compatible", True, "kvikio_remote_io", True
@@ -2911,14 +2913,19 @@ def test_csv_compressed_category_row_limit_one_get(
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
-def test_csv_s3_category_older_single_get_api(tmp_path, monkeypatch):
+@pytest.mark.parametrize(
+    "complete,large", [(True, False), (True, True), (False, False)]
+)
+def test_csv_s3_category_single_get(tmp_path, monkeypatch, complete, large):
     import pylibcudf as plc
 
     s3fs = pytest.importorskip("s3fs")
     fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
     monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda _: fs)
-    monkeypatch.setattr(fs, "max_concurrency", 2, raising=False)
     data = b"id,cat\n100,1.2-\n200,001\n"
+    if large:
+        # Leave a short final block after the response rolls over to disk.
+        data = b"#" + b"x" * ((2 << 20) - 2) + b"\n" + data
     path = tmp_path / "input.csv"
     path.write_bytes(data)
     uri = "s3://bucket/input.csv"
@@ -2927,18 +2934,36 @@ def test_csv_s3_category_older_single_get_api(tmp_path, monkeypatch):
         plc.io, "SourceInfo", lambda src: info([path] if src == [uri] else src)
     )
 
-    # Some s3fs releases expose a multipart-upload concurrency setting but
-    # accept only the path in the regular whole-object read.
-    def cat_file(key):
-        assert key == "bucket/input.csv"
-        return data
+    body = _CsvResponseBody(data)
 
-    monkeypatch.setattr(fs, "cat_file", cat_file)
+    def get_object(method, **kwargs):
+        assert method == "get_object"
+        assert kwargs == {"Bucket": "bucket", "Key": "input.csv"}
+        return {
+            "Body": body,
+            "ContentLength": len(data) if complete else len(data) + 1,
+        }
+
+    monkeypatch.setattr(fs, "call_s3", get_object)
     with cudf.option_context(
         "mode.pandas_compatible", True, "kvikio_remote_io", True
     ):
-        actual = cudf.read_csv(uri, filesystem=fs, dtype=[int, "category"])
-    assert_eq(pd.read_csv(BytesIO(data), dtype={"cat": "category"}), actual)
+        if complete:
+            actual = cudf.read_csv(
+                uri, filesystem=fs, dtype=[int, "category"], comment="#"
+            )
+            assert_eq(
+                pd.read_csv(
+                    BytesIO(data), dtype={"cat": "category"}, comment="#"
+                ),
+                actual,
+            )
+        else:
+            with pytest.raises(OSError, match="Incomplete S3 object read"):
+                cudf.read_csv(
+                    uri, filesystem=fs, dtype=[int, "category"], comment="#"
+                )
+    assert body.closed
 
 
 @pytest.mark.skipif(
@@ -3157,7 +3182,7 @@ def test_csv_compressed_s3_range_rejected_before_category_discovery(
         pytest.fail("compressed ranges must be rejected before reading")
 
     monkeypatch.setattr(plc.io.csv, "read_csv", unexpected_read)
-    monkeypatch.setattr(s3fs.S3FileSystem, "cat_file", unexpected_read)
+    monkeypatch.setattr(s3fs.S3FileSystem, "call_s3", unexpected_read)
     with cudf.option_context(
         "mode.pandas_compatible", True, "kvikio_remote_io", True
     ):

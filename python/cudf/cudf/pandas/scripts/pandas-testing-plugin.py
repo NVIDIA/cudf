@@ -2022,9 +2022,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_dst[series]": "AssertionError: numpy array are different",
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_tz['US/Eastern'-index]": "AssertionError: numpy array are different",
     "tests/indexes/datetimes/methods/test_factorize.py::TestDatetimeIndexFactorize::test_factorize_tz['US/Eastern'-series]": "AssertionError: numpy array are different",
-    "tests/indexes/datetimes/methods/test_insert.py::TestInsert::test_insert_empty_preserves_freq[None]": None
-    if PANDAS_GE_31
-    else "AssertionError: assert <Week: weekday=None> is None",
     "tests/indexes/datetimes/methods/test_isocalendar.py::test_dti_timestamp_isocalendar_fields": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[ms]": "AssertionError: Series.index are different",
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[ns]": "AssertionError: Series.index are different",
@@ -2039,33 +2036,14 @@ NODEIDS_THAT_FAIL = {
     else None,
     "tests/indexes/datetimes/methods/test_unique.py::test_index_unique2": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_constructors.py::TestDatetimeIndex::test_constructor_coverage": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_constructors.py::TestDatetimeIndex::test_constructor_datetime64_tzformat[W-SUN]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_constructors.py::TestDatetimeIndex::test_constructor_dtype_tz_mismatch_raises": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/test_constructors.py::TestTimeSeries::test_constructor_int64_nocopy": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeNonTickFreq::test_date_range_freqstr_matches_offset[W-SUN-offset2]": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_ambiguous_endpoint[Europe/London]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_ambiguous_endpoint[dateutil/Europe/London]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_nonexistent_endpoint[US/Pacific-option4-2019-03-10 03:00]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_nonexistent_endpoint[US/Pacific-shift_backward-2019-03-10 01:00]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_nonexistent_endpoint[US/Pacific-shift_forward-2019-03-10 03:00]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_nonexistent_endpoint[dateutil/US/Pacific-shift_backward-2019-03-10 01:00]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_nonexistent_endpoint[dateutil/US/Pacific-shift_forward-2019-03-10 03:00]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_with_fixed_tz": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_with_fixedoffset_noname": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_over_dst[ms]": "ValueError: Inferred frequency None from passed values does not conform to passed frequency h",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_over_dst[ns]": "ValueError: Inferred frequency None from passed values does not conform to passed frequency h",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_over_dst[s]": "ValueError: Inferred frequency None from passed values does not conform to passed frequency h",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_over_dst[us]": "ValueError: Inferred frequency None from passed values does not conform to passed frequency h",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_with_different_start_end_string_format[ms]": "AssertionError: Index are different",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_with_different_start_end_string_format[ns]": "AssertionError: Index are different",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_with_different_start_end_string_format[s]": "AssertionError: Index are different",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_construct_with_different_start_end_string_format[us]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_convenience_periods[ms]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_convenience_periods[ns]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_convenience_periods[s]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_convenience_periods[us]": "AssertionError: Index are different",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_depr_lowercase_frequency[2W-2w]": "AssertionError: Index are different",
-    "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_depr_lowercase_frequency[2W-WED-2w-wed]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_end_off_offset_periods[W-MON-3-expected1]": "TODO: Fails starting with pandas version 3.1.1 (existing anchored weekly date_range end alignment, also on unchanged main with pandas 3.0.6)"
     if PANDAS_GE_31
     else None,
@@ -2075,7 +2053,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_date_range_nat": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_range_tz_dateutil": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_date_range.py::TestDateRanges::test_range_tz_pytz": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_date_range.py::TestGenRangeGeneration::test_precision_finer_than_offset": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_formats.py::TestDatetimeIndexRendering::test_dti_representation[ms]": None
     if PANDAS_GE_31
     else "assert 'DatetimeInde...US/Eastern]')' == 'DatetimeInde...', freq=None)'",
@@ -2892,15 +2869,6 @@ NODEIDS_THAT_FAIL = {
     "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_unordered_ts": "TODO: Add a reason for failure",
     "tests/plotting/test_boxplot_method.py::TestDataFramePlots::test_boxplot_legacy1_series": "TODO: Add a reason for failure",
     "tests/plotting/test_converter.py::TestRegistration::test_matplotlib_formatters": "TODO: Add a reason for failure",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_resampling_area_line_mixed[area-line]": "AssertionError: assert <Week: weekday=6> == <DateOffset: weeks=1>",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_resampling_area_line_mixed[line-area]": "AssertionError: assert <Week: weekday=6> == <DateOffset: weeks=1>",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_resampling_area_line_mixed_high_to_low[area-line]": "ValueError: You must pass a freq argument as current index has none.",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_resampling_area_line_mixed_high_to_low[line-area]": "ValueError: You must pass a freq argument as current index has none.",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_from_weekly_resampling": "ValueError: You must pass a freq argument as current index has none.",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[W]": "TODO: Fails starting with pandas version 3.1.1 (existing weekly date_range ignores the Sunday anchor and produces Friday values, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_to_weekly_resampling": "AssertionError: assert <Week: weekday=4> == <DateOffset: weeks=1>",
     "tests/reductions/test_reductions.py::TestIndexReductions::test_min_max_multiindex_result_type[False-max]": "TODO: Fails starting with pandas version 3.1.1 (existing MultiIndex reduction tuple dimensionality loss, also in 3.0.6)",
     "tests/reductions/test_reductions.py::TestIndexReductions::test_min_max_multiindex_result_type[False-min]": "TODO: Fails starting with pandas version 3.1.1 (existing MultiIndex reduction tuple dimensionality loss, also in 3.0.6)",
     "tests/reductions/test_reductions.py::TestIndexReductions::test_min_max_multiindex_result_type[True-max]": "TODO: Fails starting with pandas version 3.1.1 (existing MultiIndex reduction tuple dimensionality loss, also in 3.0.6)",
@@ -3853,51 +3821,6 @@ NODEIDS_THAT_FAIL = {
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[False]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeUnit::test_unit_rounding[True]": "TODO: Add a reason for failure",
     "tests/tools/test_to_numeric.py::test_timedelta_pyarrow": "TODO: Fails starting with pandas version 3.1.1 (existing Arrow timedelta to_numeric result dtype loss, also in 3.0.6)",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-10min-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-10min-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000000001ns-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000000001ns-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000001us-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600000001us-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600001ms-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3600001ms-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3601s-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3601s-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3h-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-3h-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-h-date_pair0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition['US/Eastern'-h-date_pair1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone-aware intraday date_range produces incorrect values across DST, also on unchanged main with pandas 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None"
-    if not PANDAS_GE_31
-    else None,
     "tests/tseries/holiday/test_calendar.py::test_calendar_2031": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_memorial_day": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_no_mlk_before_1986": "TODO: Add a reason for failure",

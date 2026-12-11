@@ -562,14 +562,20 @@ def to_csv(
             # Building writer options can also fail. Validate them before
             # opening the destination, without serializing the first chunk.
             write_chunk(
-                columns_list, BytesIO(), header=header, validate_only=True
+                columns_list,
+                plc.io.SinkInfo([BytesIO()]),
+                header=header,
+                validate_only=True,
             )
         if remote_file:
             sink = ioutils.get_IOBase_writer(stack.enter_context(sink))
-        elif local_chunked_file:
-            sink = stack.enter_context(open(sink, "wb"))
+        sink_info = (
+            plc.io.SinkInfo.open_file(sink)
+            if local_chunked_file
+            else plc.io.SinkInfo([sink])
+        )
         while True:
-            write_chunk(columns_list, sink, header=header)
+            write_chunk(columns_list, sink_info, header=header)
             del columns_list
             columns_list = next(chunks, None)
             if columns_list is None:
@@ -642,7 +648,7 @@ def _csv_arrow_timestamp_strings(col):
 def _plc_write_csv(
     table: DataFrame,
     columns_list,
-    path_or_buf=None,
+    sink_info: plc.io.SinkInfo,
     sep: str = ",",
     na_rep: str = "",
     header: bool = True,
@@ -689,7 +695,7 @@ def _plc_write_csv(
             )
             options = (
                 plc.io.csv.CsvWriterOptions.builder(
-                    plc.io.SinkInfo([path_or_buf]), plc.Table(columns)
+                    sink_info, plc.Table(columns)
                 )
                 .names(col_names)
                 .na_rep(na_rep)

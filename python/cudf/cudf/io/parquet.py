@@ -1888,9 +1888,27 @@ def to_parquet(
                 preserve_index=True if index is None else index,
             )
         else:
-            # A zero-column dataset needs a physical index field to store rows.
-            if df._num_columns == 0 and index is None:
+            if index is None and df._num_columns == 0:
+                # A zero-column dataset needs a physical field to store rows.
                 index = True
+            elif index is None and isinstance(df.index, RangeIndex):
+                partition_fields = partition_cols
+                if partition_fields is None and "partitioning" in kwargs:
+                    from pyarrow.dataset import Partitioning
+
+                    partitioning = kwargs["partitioning"]
+                    if isinstance(partitioning, Partitioning):
+                        partition_fields = partitioning.schema.names
+                    elif isinstance(partitioning, list):
+                        partition_fields = partitioning
+                # to_arrow materializes a RangeIndex under this field name.
+                index_field = "__index_level_0__"
+                if (
+                    partition_fields is not None
+                    and index_field in partition_fields
+                    and index_field not in df._data
+                ):
+                    index = True
             pa_table = df.to_arrow(preserve_index=index)
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow

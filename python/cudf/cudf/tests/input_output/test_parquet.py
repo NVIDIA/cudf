@@ -6266,3 +6266,34 @@ def test_pyarrow_native_index_only_dataset(tmp_path, index_name):
     table = pq.read_table(tmp_path)
     assert table.num_rows == 3
     pd.testing.assert_frame_equal(table.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("spec", ["columns", "arrow"])
+@pytest.mark.parametrize("data_key", [False, True])
+def test_pyarrow_dataset_partitions_by_generated_index_field(
+    tmp_path, spec, data_key
+):
+    import pyarrow.dataset as ds
+
+    key = "__index_level_0__"
+    frame = pd.DataFrame({"value": [42, 43]}, index=pd.RangeIndex(5, 9, 2))
+    if data_key:
+        frame[key] = [10, 11]
+    if spec == "columns":
+        kwargs = {"partition_cols": [key]}
+    else:
+        kwargs = {
+            "partitioning": ds.partitioning(
+                pa.schema([(key, pa.int64())]), flavor="hive"
+            )
+        }
+    storage = tmp_path / "actual"
+    cudf.from_pandas(frame).to_parquet(storage, engine="pyarrow", **kwargs)
+    parts = sorted(storage.glob(f"{key}=*/*.parquet"))
+    expected_keys = frame[key] if data_key else frame.index
+    assert {part.parent.name for part in parts} == {
+        f"{key}={i}" for i in expected_keys
+    }
+    assert sorted(
+        pq.ParquetFile(part).read()["value"][0].as_py() for part in parts
+    ) == [42, 43]

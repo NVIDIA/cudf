@@ -21,9 +21,11 @@ if TYPE_CHECKING:
     from rapidsmpf.memory.reservation_events import ReservationContext
 
     from cudf_polars.quent._context import (
-        ReservationAttribution,
+        KnownReservationAttribution,
         ReservationContextResolver,
     )
+
+type EventAttribution = KnownReservationAttribution | tuple[None, None]
 
 _MEMORY_TYPES = {member: member.name.lower() for member in MemoryType}
 _U64_MAX = 2**64 - 1
@@ -42,7 +44,7 @@ class ReservationTotal:
     """
 
     token: ReservationContext
-    attribution: ReservationAttribution
+    attribution: EventAttribution
     memory_id: uuid.UUID
     memory_type: MemoryType
     total: int
@@ -123,7 +125,7 @@ class ReservationDeltaIngestor:
     def _validate(
         self,
         token: ReservationContext,
-        attribution: ReservationAttribution | None,
+        attribution: EventAttribution | None,
         memory_type: MemoryType,
         delta: int,
     ) -> ReservationTotal | None:
@@ -164,7 +166,7 @@ class ReservationDeltaIngestor:
         self,
         timestamp: int,
         token: ReservationContext,
-        attribution: ReservationAttribution | None,
+        attribution: EventAttribution | None,
         memory_type: MemoryType,
         delta: int,
     ) -> None:
@@ -184,7 +186,7 @@ class ReservationDeltaIngestor:
                 timestamp,
                 worker=self.worker_id,
                 actor=actor,
-                site=site,
+                site=site.value if site is not None else None,
             )
             self._handles[reservation_total.key] = handle
         handle.held_at(

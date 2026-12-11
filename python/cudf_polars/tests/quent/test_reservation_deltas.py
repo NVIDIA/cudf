@@ -12,6 +12,7 @@ from rapidsmpf.memory.buffer_resource import MemoryEventBatch, ReservationEvent
 from rapidsmpf.memory.reservation_events import ReservationContextCreator
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
+from cudf_polars.quent._reservation_sites import ReservationSite
 
 if TYPE_CHECKING:
     from rapidsmpf.memory.reservation_events import ReservationContext
@@ -51,12 +52,13 @@ def test_ingests_checked_aggregate_balances_including_zero() -> None:
 
     ingestor.ingest(
         _batch((100, token, 64), (101, token, -16), (102, token, -48)),
-        {token: (actor, "evaluate.main")}.get,
+        {token: (actor, ReservationSite.EVALUATE_MAIN)}.get,
     )
 
     handle.created_at.assert_called_once_with(
         100, worker=uuid.UUID(int=1), actor=actor, site="evaluate.main"
     )
+    assert type(handle.created_at.call_args.kwargs["site"]) is str
     assert [
         call.kwargs["memory"]["data"]["bytes"] for call in handle.held_at.call_args_list
     ] == [64, 48, 0]
@@ -68,7 +70,7 @@ def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
     ingestor, handle, context = _ingestor()
     actor = uuid.uuid4()
     token = ReservationContextCreator().create()
-    resolve = {token: (actor, "evaluate.main")}.get
+    resolve = {token: (actor, ReservationSite.EVALUATE_MAIN)}.get
     ingestor.ingest(_batch((100, token, 8), (101, token, -8)), resolve)
 
     handle.released_at.assert_called_once_with(101)

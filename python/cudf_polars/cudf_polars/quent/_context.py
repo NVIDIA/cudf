@@ -33,9 +33,9 @@ if TYPE_CHECKING:
     from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.quent._runtime import QuentSession, QuentWorkerRuntime
 
-type ReservationAttribution = tuple[uuid.UUID | None, str | None]
+type KnownReservationAttribution = tuple[uuid.UUID, ReservationSite]
 type ReservationContextResolver = Callable[
-    [ReservationContext], ReservationAttribution | None
+    [ReservationContext], KnownReservationAttribution | None
 ]
 
 _logger = logging.getLogger(__name__)
@@ -260,10 +260,10 @@ class QuentQueryWorkerState:
     reservation_context_creator: ReservationContextCreator = dataclasses.field(
         default_factory=ReservationContextCreator, compare=False, repr=False
     )
-    reservation_contexts: dict[
-        tuple[uuid.UUID, ReservationSite], ReservationContext
-    ] = dataclasses.field(default_factory=dict, compare=False, repr=False)
-    reservation_attribution: dict[ReservationContext, tuple[uuid.UUID, str]] = (
+    reservation_contexts: dict[KnownReservationAttribution, ReservationContext] = (
+        dataclasses.field(default_factory=dict, compare=False, repr=False)
+    )
+    reservation_attribution: dict[ReservationContext, KnownReservationAttribution] = (
         dataclasses.field(default_factory=dict, compare=False, repr=False)
     )
     # Actor lookups and worker-wide drains can run on different threads.
@@ -280,12 +280,12 @@ class QuentQueryWorkerState:
             if (token := self.reservation_contexts.get(key)) is None:
                 token = self.reservation_context_creator.create()
                 self.reservation_contexts[key] = token
-                self.reservation_attribution[token] = (actor_id, site.value)
+                self.reservation_attribution[token] = key
             return token
 
     def resolve_reservation_context(
         self, token: ReservationContext
-    ) -> tuple[uuid.UUID, str] | None:
+    ) -> KnownReservationAttribution | None:
         """Resolve a token owned by this query, including after its actor exits."""
         with self.reservation_contexts_lock:
             return self.reservation_attribution.get(token)

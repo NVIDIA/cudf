@@ -109,15 +109,16 @@ def test_ir_execution_state_bind_actor() -> None:
     assert ir_context.maybe_reservation_context(ReservationSite.EVALUATE_MAIN) == token
     other_token = ir_context.maybe_reservation_context(ReservationSite.DATA_FORWARD)
 
+    assert other_token is not None
     assert other_token != token
-    assert state.query_worker_state.resolve_reservation_context(token) == (
-        actor_id,
-        "evaluate.main",
-    )
-    assert state.query_worker_state.resolve_reservation_context(other_token) == (
-        actor_id,
-        "data.forward",
-    )
+    for context, site in (
+        (token, ReservationSite.EVALUATE_MAIN),
+        (other_token, ReservationSite.DATA_FORWARD),
+    ):
+        attribution = state.query_worker_state.resolve_reservation_context(context)
+        assert attribution is not None
+        assert attribution[0] == actor_id
+        assert attribution[1] is site
 
 
 def test_unattributed_reservation_context() -> None:

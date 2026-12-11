@@ -243,6 +243,31 @@ def test_from_arrow_requires_metadata_conversion(source, monkeypatch):
         xpd.DataFrame.from_arrow(table)
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize("as_index", [False, True])
+def test_from_arrow_restores_timezone_from_pandas_metadata(as_index):
+    with disable_module_accelerator():
+        frame = pd.DataFrame(
+            {
+                "time": pd.date_range(
+                    "2001", periods=2, tz="US/Eastern", unit="ns"
+                ),
+                "value": [1, 2],
+            }
+        )
+        if as_index:
+            frame = frame.set_index("time")
+        table = pa.Table.from_pandas(frame)
+        i = table.schema.get_field_index("time")
+        table = table.set_column(
+            i, "time", table.column(i).cast(pa.timestamp("ns"))
+        )
+        expected = pd.DataFrame.from_arrow(table)
+    actual = xpd.DataFrame.from_arrow(table)
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
+
+
 @pytest.mark.parametrize("convert", ["as_gpu_object", "from_pandas"])
 def test_non_native_frame_explicit_gpu_handoff(convert):
     import cudf

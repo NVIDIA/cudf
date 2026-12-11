@@ -244,8 +244,7 @@ index_vector generate_merged_indices(table_view const& left_table,
   auto lhs_device_view = table_device_view::create(left_table, stream);
   auto rhs_device_view = table_device_view::create(right_table, stream);
 
-  auto d_column_order =
-    cudf::detail::make_device_buffer_async(column_order, stream, mr.as_temporary());
+  auto d_column_order = cudf::detail::make_device_buffer(column_order, stream, mr.as_temporary());
 
   if (has_nulls) {
     auto const new_null_precedence = [&]() {
@@ -259,10 +258,7 @@ index_vector generate_merged_indices(table_view const& left_table,
     }();
 
     auto d_null_precedence =
-      cudf::detail::make_device_buffer_async(new_null_precedence, stream, mr.as_temporary());
-    // Ensure this stream-ordered copy completes before the host buffers
-    // are released at the end of the block.
-    stream.sync();
+      cudf::detail::make_device_buffer(new_null_precedence, stream, mr.as_temporary());
     auto ineq_op = detail::row_lexicographic_tagged_comparator<true>(
       *lhs_device_view, *rhs_device_view, d_column_order, d_null_precedence);
     thrust::merge(cudf::detail::exec_policy_nosync(stream, mr),
@@ -273,9 +269,6 @@ index_vector generate_merged_indices(table_view const& left_table,
                   merged_indices.begin(),
                   ineq_op);
   } else {
-    // Ensure copy into d_column_order completes before the source
-    // is potentially released at the end of the function.
-    stream.sync();
     auto ineq_op = detail::row_lexicographic_tagged_comparator<false>(
       *lhs_device_view, *rhs_device_view, d_column_order, {});
     thrust::merge(cudf::detail::exec_policy_nosync(stream, mr),
@@ -287,6 +280,7 @@ index_vector generate_merged_indices(table_view const& left_table,
                   ineq_op);
   }
 
+  CUDF_CHECK_CUDA(stream.get());
   return merged_indices;
 }
 

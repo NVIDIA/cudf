@@ -1398,6 +1398,30 @@ TEST_F(CsvReaderTest, ByteRange)
   expect_column_data_equal(std::vector<int32_t>{4000, 5000, 6000}, view.column(0));
 }
 
+TEST_F(CsvReaderTest, ByteRangeSchemaOnly)
+{
+  std::string const input = "a,b\n1,x,third\n2,y,fourth\n";
+  auto const source       = cudf::io::source_info{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(input.data()), input.size()}};
+  for (bool const range_first : {true, false}) {
+    cudf::io::csv_reader_options options = cudf::io::csv_reader_options::builder(source)
+                                             .compression(cudf::io::compression_type::NONE)
+                                             .header(-1);
+    if (range_first) {
+      options.set_byte_range_offset(4);
+      options.set_byte_range_size(12);
+      options.set_nrows(0);
+    } else {
+      options.set_nrows(0);
+      options.set_byte_range_offset(4);
+      options.set_byte_range_size(12);
+    }
+    auto const result = cudf::io::read_csv(options);
+    EXPECT_EQ(result.tbl->num_rows(), 0);
+    EXPECT_EQ(result.tbl->num_columns(), 3);
+  }
+}
+
 TEST_F(CsvReaderTest, ByteRangeStrings)
 {
   std::string input = "\"a\"\n\"b\"\n\"c\"";

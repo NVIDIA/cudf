@@ -507,7 +507,8 @@ class csv_reader_options {
    */
   void set_byte_range_offset(std::size_t offset)
   {
-    if ((offset != 0) and ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1))) {
+    if ((offset != 0) and
+        ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1 and _nrows != 0))) {
       CUDF_FAIL(
         "When there is valid value in skiprows or skipfooter or nrows, offset can't have non-zero "
         "value");
@@ -522,7 +523,8 @@ class csv_reader_options {
    */
   void set_byte_range_size(std::size_t size)
   {
-    if ((size != 0) and ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1))) {
+    if ((size != 0) and
+        ((_skiprows != 0) or (_skipfooter != 0) or (_nrows != -1 and _nrows != 0))) {
       CUDF_FAIL(
         "If the value of any of skiprows, skipfooter or nrows is valid, range size cannot be "
         "non-zero.");
@@ -579,9 +581,8 @@ class csv_reader_options {
   void set_nrows(size_type nrows)
   {
     CUDF_EXPECTS((nrows == 0) or (_skipfooter == 0), "Cannot use both `nrows` and `skipfooter`");
-    if ((nrows != -1) and ((_byte_range_offset != 0) or (_byte_range_size != 0))) {
-      CUDF_FAIL(
-        "nrows can't be a non negative value if range offset and/or range size has been set");
+    if ((nrows != -1 and nrows != 0) and ((_byte_range_offset != 0) or (_byte_range_size != 0))) {
+      CUDF_FAIL("Only a zero-row schema read is supported with a byte range");
     }
 
     _nrows = nrows;

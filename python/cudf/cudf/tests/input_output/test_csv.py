@@ -3232,6 +3232,88 @@ def test_csv_positional_dtype_uses_ranged_schema(tmp_path):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+@pytest.mark.parametrize("size", [0, 1024])
+def test_csv_ranged_positional_schema_does_not_decode_values(
+    tmp_path, monkeypatch, size
+):
+    import pylibcudf as plc
+
+    path = tmp_path / "data.csv"
+    prefix = b"prefix,only\n"
+    row = b"42,text," + b"x" * 600 + b"\n"
+    path.write_bytes(prefix + row * 100)
+    original = plc.io.csv.read_csv
+    shapes = []
+
+    def record(options):
+        parsed = original(options)
+        shapes.append((parsed.tbl.num_rows(), parsed.tbl.num_columns()))
+        return parsed
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", record)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(
+            path,
+            header=None,
+            usecols=[0, 1],
+            byte_range=(len(prefix) - 1, size),
+            dtype=["int64", "category", str],
+        )
+    assert shapes[0] == (0, 3)
+    assert shapes[1:] == [(len(result), 2)]
+    assert result[0].to_arrow().to_pylist() == [42] * len(result)
+    assert len(result) == (2 if size else 100)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("outcome", ["success", "schema-error", "changed"])
+def test_csv_categorical_releases_local_source(tmp_path, monkeypatch, outcome):
+    import pylibcudf as plc
+
+    process = pytest.importorskip("psutil").Process()
+    path = tmp_path / "data.csv"
+    path.write_bytes(b"x,y\n1,abc\n")
+    reader = plc.io.csv.read_csv
+    owners = []
+
+    class Source(plc.io.SourceInfo):
+        def _open_file(self, *args, **kwargs):
+            opened = super()._open_file(*args, **kwargs)
+            owners.append(opened)
+            return opened
+
+    def rewrite(options):
+        result = reader(options)
+        path.write_bytes(b"x,y\n2,newer\n")
+        return result
+
+    monkeypatch.setattr(plc.io, "SourceInfo", Source)
+    if outcome == "changed":
+        monkeypatch.setattr(plc.io.csv, "read_csv", rewrite)
+    with cudf.option_context("mode.pandas_compatible", True):
+        if outcome == "success":
+            assert len(cudf.read_csv(path, dtype=[int, "category"])) == 1
+        else:
+            error = OSError if outcome == "changed" else ValueError
+            types = (
+                [int, "category"]
+                if outcome == "changed"
+                else [int, "category", str]
+            )
+            with pytest.raises(error) as exc:
+                cudf.read_csv(path, dtype=types)
+            assert exc.traceback
+    assert len(owners) == 1
+    assert str(path) not in {file.path for file in process.open_files()}
+    with pytest.raises(ValueError, match="closed file"):
+        owners[0].read(0, 1)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 @pytest.mark.parametrize("usecols", [None, [0], [1], [1, 2]])
 def test_csv_duplicate_header_positional_dtype(usecols):
     data = BytesIO(b"a,a,c\n1,1.2-,001\n2,003,002\n")

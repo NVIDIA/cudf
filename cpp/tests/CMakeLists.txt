@@ -467,7 +467,8 @@ ConfigureTest(
 
 # ##################################################################################################
 # * copying tests ---------------------------------------------------------------------------------
-#   Nested gathers and pack tests lose throughput when short GPU operations contend for time.
+#   Nested gathers and pack tests issue many short GPU operations. Limit sharing to keep their
+#   synchronization waits from extending the critical path.
 ConfigureTest(
   COPYING_TEST
   copying/concatenate_tests.cpp
@@ -493,7 +494,7 @@ ConfigureTest(
   copying/split_tests.cpp
   copying/utility_tests.cpp
   copying/reverse_tests.cpp
-  PERCENT 14
+  PERCENT 35
 )
 
 # The overflow and packing boundary cases allocate multi-GiB columns and buffers.

@@ -446,7 +446,8 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
         indexing_utils.validate_scalar_key(
             key, "Invalid call for scalar access (getting)!"
         )
-        indexing_utils.warn_if_expanding_at(self._frame, key)
+        if indexing_utils.is_expanding_at(self._frame, key):
+            return indexing_utils.set_at_via_loc(self._frame, key, value)
         return super().__setitem__(key, value)
 
 

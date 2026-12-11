@@ -122,38 +122,42 @@ def check_dict_or_set_indexers(key: Any) -> None:
             check_dict_or_set_indexers(sub_key)
 
 
-def warn_if_expanding_at(frame: DataFrame | Series, key: Any) -> None:
+def is_expanding_at(frame: DataFrame | Series, key: Any) -> bool:
     if not PANDAS_GE_31:
-        return
+        return False
     if isinstance(frame, cudf.DataFrame):
         if not isinstance(key, tuple) or len(key) != 2:
-            return
+            return False
         checks = [(key[0], frame.index), (key[1], frame._data.to_pandas_index)]
-        obj_type = "DataFrame"
     else:
         if isinstance(key, tuple) and len(key) == 1:
             key = key[0]
         checks = [(key, frame.index)]
-        obj_type = "Series"
     for label, axis in checks:
         try:
-            is_expanding = label not in axis
+            if label not in axis:
+                return True
         except (TypeError, ValueError):
             continue
-        if is_expanding:
-            if cudf.get_option("mode.pandas_compatible"):
-                # pandas must handle insertion before a warning or mutation:
-                # retrying a failed GPU insertion would warn a second time.
-                raise NotImplementedError(
-                    "Deprecated .at expansion requires pandas insertion semantics"
-                )
-            _warn_pandas_31_deprecation(
-                f"Setting a value on a {obj_type} via .at with a key "
-                "that does not exist in the index is deprecated "
-                "and will raise a KeyError in a future version. "
-                "Use .loc instead."
-            )
-            return
+    return False
+
+
+def warn_at_expansion(frame: DataFrame | Series) -> None:
+    _warn_pandas_31_deprecation(
+        f"Setting a value on a {type(frame).__name__} via .at with a key "
+        "that does not exist in the index is deprecated "
+        "and will raise a KeyError in a future version. "
+        "Use .loc instead."
+    )
+
+
+def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
+    # An unsupported GPU insertion can be retried by pandas. Stage it before
+    # warning so a retry or a warning raised as an error leaves the input intact.
+    candidate = frame.copy(deep=False)
+    candidate.loc[key] = value
+    warn_at_expansion(frame)
+    frame._data, frame._index = candidate._data, candidate._index
 
 
 def warn_if_expanding_multiindex(

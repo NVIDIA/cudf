@@ -628,7 +628,6 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
             key, "Invalid call for scalar access (getting)!"
         )
         frame = self._frame
-        indexing_utils.warn_if_expanding_at(frame, key)
         if (
             not isinstance(key, tuple)
             or len(key) != 2
@@ -636,6 +635,8 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
             or isinstance(frame.index, MultiIndex)
             or frame._data.multiindex
         ):
+            if indexing_utils.is_expanding_at(frame, key):
+                return indexing_utils.set_at_via_loc(frame, key, value)
             return super().__setitem__(key, value)
 
         row, name = key
@@ -673,7 +674,10 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
                 column_empty(len(index), dtype), index=index
             )
             series.loc[row] = value
+            if not len(data):
+                data.label_dtype = frame.columns.insert(0, name).dtype
             data.insert(name, series._column)
+        indexing_utils.warn_at_expansion(frame)
         frame._data, frame._index = data, index
 
 

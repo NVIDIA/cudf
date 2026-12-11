@@ -24,7 +24,8 @@ from cudf.testing import assert_eq
         ("dataframe", True, (0, "x")),
     ],
 )
-def test_at_expansion_warns_like_pandas(kind, empty, key):
+@pytest.mark.parametrize("compatible", [True, False])
+def test_at_expansion_warns_like_pandas(kind, empty, key, compatible):
     if kind == "series":
         expected = (
             pd.Series([], dtype="int64")
@@ -43,7 +44,10 @@ def test_at_expansion_warns_like_pandas(kind, empty, key):
     with warnings.catch_warnings(record=True) as expected_warnings:
         warnings.simplefilter("always")
         expected.at[key] = 7
-    with warnings.catch_warnings(record=True) as actual_warnings:
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        warnings.catch_warnings(record=True) as actual_warnings,
+    ):
         warnings.simplefilter("always")
         actual.at[key] = 7
     assert [warning.category for warning in actual_warnings] == [
@@ -72,3 +76,21 @@ def test_at_expansion_preserves_unassigned_columns(col):
         str(w.message) for w in actual_warnings
     ]
     assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 introduced .at expansion warnings"
+)
+@pytest.mark.parametrize("kind", ["series", "dataframe"])
+def test_at_expansion_warning_as_error_leaves_input_intact(kind):
+    expected = pd.Series([1]) if kind == "series" else pd.DataFrame({"a": [1]})
+    actual = cudf.from_pandas(expected)
+    key = 1 if kind == "series" else (1, "a")
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("error")
+        with pytest.raises(pd.errors.Pandas4Warning, match="Setting a value"):
+            actual.at[key] = 2
+    assert_eq(actual, expected)

@@ -1778,10 +1778,13 @@ def _existing_parquet_range_layout(fragments, df):
             layout = _parquet_range_layout(pq.read_schema(source), df)
         if df is None and layout is None:
             continue  # An ordinary index only conflicts with stored range metadata.
-        if first is unset:
+        if first is unset or (first is None and isinstance(layout, dict)):
             first = layout
-        elif isinstance(first, dict) and isinstance(layout, dict):
-            continue  # Metadata-only ranges can differ between fragments.
+        elif isinstance(first, dict) and (
+            layout is None or isinstance(layout, dict)
+        ):
+            # Omitted indexes and range descriptors add no physical fields.
+            continue
         elif first != layout:
             raise ValueError(
                 "Surviving Parquet fragments have incompatible index layouts"
@@ -1818,6 +1821,18 @@ def _parquet_range_layout(schema, df):
                 )
             ):
                 return field
+    if (
+        isinstance(df.index, RangeIndex)
+        and metadata
+        and any(
+            isinstance(field, str) and field in schema.names
+            for field in fields
+        )
+    ):
+        raise ValueError(
+            "Cannot append a RangeIndex with an incompatible physical "
+            "Parquet index field"
+        )
     return None
 
 
@@ -3374,6 +3389,15 @@ def _process_metadata(
                 and meta_data_per_column[col]["numpy_type"] == "object"
             ):
                 df._data[col] = df._data[col].astype(np.dtype("object"))
+
+    # A dataset with both range descriptors and an omitted index uses
+    # positional labels. No physical index column exists to project.
+    if (
+        range_descriptors
+        and len(range_descriptors) < len(per_file_user_data)
+        and index_col_names is None
+    ):
+        index_col = None
 
     # Set the index column
     if index_col is not None and len(index_col) > 0:

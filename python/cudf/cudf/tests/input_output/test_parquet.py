@@ -6902,3 +6902,33 @@ def test_pyarrow_range_writer_replacing_unreadable_fragments(
             frame.to_parquet(tmp_path, **kwargs)
         assert list(tmp_path.rglob("*.parquet")) == [original]
         assert original.read_bytes() == b"invalid footer"
+
+
+@pytest.mark.parametrize("physical_index", [False, True])
+def test_pyarrow_range_write_without_directory_creation(
+    tmp_path, physical_index
+):
+    first = cudf.DataFrame({"v": [1, 2]}, index=cudf.RangeIndex(10, 14, 2))
+    second = cudf.DataFrame({"v": [3, 4]}, index=cudf.RangeIndex(20, 24, 2))
+    first.to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    original = tmp_path / "a-0.parquet"
+    original_contents = original.read_bytes()
+    kwargs = {
+        "engine": "pyarrow",
+        "basename_template": "b-{i}.parquet",
+        "create_dir": False,
+        "existing_data_behavior": "delete_matching",
+    }
+    if physical_index:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            second.to_parquet(tmp_path, index=True, **kwargs)
+        assert not (tmp_path / "b-0.parquet").exists()
+    else:
+        second.to_parquet(tmp_path, **kwargs)
+        result = cudf.read_parquet(tmp_path).to_pandas().sort_index()
+        pd.testing.assert_frame_equal(
+            result, pd.concat([first.to_pandas(), second.to_pandas()])
+        )
+    assert original.read_bytes() == original_contents

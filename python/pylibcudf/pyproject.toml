@@ -40,7 +40,7 @@ test = [
     "fastavro>=0.22.9",
     "mmh3",
     "nanoarrow",
-    "numba-cuda-mlir>=0.3.0",
+    "numba-cuda-mlir>=0.6.1",
     "pandas>=3.0.0,<3.1.2dev0",
     "pyarrow>=19.0.0",
     "pytest-cov",

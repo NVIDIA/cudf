@@ -134,7 +134,9 @@ def test_from_arrow_preserves_duplicate_names(monkeypatch):
             NotImplementedFallbackError, match="unique column names"
         ):
             xpd.DataFrame.from_arrow(table)
-    actual = xpd.DataFrame.from_arrow(table)
+    with monkeypatch.context() as fallback:
+        fallback.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        actual = xpd.DataFrame.from_arrow(table)
     assert actual._fsproxy_state is _State.SLOW
     assert_eq(actual._fsproxy_wrapped, expected)
 

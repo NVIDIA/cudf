@@ -35,7 +35,7 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
-from cudf.core._compat import distinguish_arrow_nan
+from cudf.core._compat import distinguish_arrow_nan, uses_arrow_validity
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -1964,7 +1964,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         Returns a copy with null filled.
         """
-        preserve_nan = self.dtype.kind == "f" and distinguish_arrow_nan(
+        preserve_nan = self.dtype.kind == "f" and uses_arrow_validity(
             self.dtype
         )
         if not self.has_nulls(include_nan=not preserve_nan):
@@ -1986,7 +1986,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                     and is_pandas_nullable_extension_dtype(self.dtype)
                     and isinstance(fill_value, float)
                     and np.isnan(fill_value)
-                    and not preserve_nan
+                    and not distinguish_arrow_nan(self.dtype)
                 )
             ):
                 return self.copy()
@@ -2828,7 +2828,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
     def _prepare_for_null_handling(self: Self) -> Self:
         """Normalize missing NaNs before dropping or skipping nulls."""
-        if distinguish_arrow_nan(self.dtype):
+        if uses_arrow_validity(self.dtype):
             return self
         return self.nans_to_nulls()
 
@@ -3048,7 +3048,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         if (
             op in {"min", "max"}
-            and distinguish_arrow_nan(col.dtype)
+            and uses_arrow_validity(col.dtype)
             and col.dtype.kind == "f"
         ):
             # Arrow extrema ignore valid NaNs when another value exists.
@@ -3530,6 +3530,18 @@ def as_column(
                 arbitrary = arbitrary.array
             if dtype is None:
                 dtype = arbitrary.dtype
+            if (
+                nan_as_null is not True
+                and uses_arrow_validity(arbitrary.dtype)
+                and arbitrary.dtype.kind == "f"
+                and dtype == arbitrary.dtype
+            ):
+                # Import the Arrow mask even if the construction option
+                # changed after pandas created the array.
+                storage = as_column(
+                    arbitrary.__arrow_array__(), nan_as_null=False
+                )
+                return ColumnBase.create(storage.plc_column, dtype)
             if (
                 nan_as_null is False
                 and isinstance(arbitrary, pd.arrays.FloatingArray)

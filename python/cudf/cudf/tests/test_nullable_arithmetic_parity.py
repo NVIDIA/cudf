@@ -173,3 +173,24 @@ def test_frame_series_fill_promotes_aligned_integer_operand(
     assert_eq(
         actual, getattr(frame, op)(series, axis="columns", fill_value=0.5)
     )
+
+
+def test_numeric_categorical_series_broadcast_values():
+    pdf = pd.DataFrame({"a": [1, 2], "b": [3, 4]})
+    rhs = pd.Series([10, 20], dtype="category", index=pdf.columns)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(pdf)
+        other = cudf.from_pandas(rhs)
+        if PANDAS_GE_31:
+            with pytest.raises(TypeError, match="category"):
+                pdf.add(rhs)
+            with pytest.raises(
+                NotImplementedError, match=r"cat\.categories\.dtype"
+            ):
+                frame.add(other)
+        else:
+            assert_eq(frame.add(other), pdf.add(rhs))
+        assert_eq(
+            frame.add(other.astype(other.cat.categories.dtype)),
+            pdf.add(rhs.astype(rhs.cat.categories.dtype)),
+        )

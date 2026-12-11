@@ -15,7 +15,7 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
-from cudf.core._compat import distinguish_arrow_nan
+from cudf.core._compat import distinguish_arrow_nan, uses_arrow_validity
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -220,7 +220,7 @@ class NumericalColumn(NumericalBaseColumn):
 
     @property
     def _nan_is_null(self) -> bool:
-        return self.dtype.kind == "f" and not distinguish_arrow_nan(self.dtype)
+        return self.dtype.kind == "f" and not uses_arrow_validity(self.dtype)
 
     def isnull(self) -> ColumnBase:
         """Identify missing values in a Column.
@@ -654,9 +654,17 @@ class NumericalColumn(NumericalBaseColumn):
             and is_pandas_nullable_extension_dtype(out_dtype)
             and not distinguish_arrow_nan(out_dtype)
         ):
-            if lhs_dtype.kind == "f" and isinstance(lhs, NumericalColumn):
+            if (
+                lhs_dtype.kind == "f"
+                and not uses_arrow_validity(lhs_dtype)
+                and isinstance(lhs, NumericalColumn)
+            ):
                 lhs = lhs.nans_to_nulls()
-            if rhs_dtype.kind == "f" and isinstance(rhs, NumericalColumn):
+            if (
+                rhs_dtype.kind == "f"
+                and not uses_arrow_validity(rhs_dtype)
+                and isinstance(rhs, NumericalColumn)
+            ):
                 rhs = rhs.nans_to_nulls()
         lhs_binaryop: plc.Scalar | ColumnBase = (
             pa_scalar_to_plc_scalar(lhs) if isinstance(lhs, pa.Scalar) else lhs

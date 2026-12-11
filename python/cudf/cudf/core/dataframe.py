@@ -2596,7 +2596,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and fn not in {"__eq__", "__ne__"}
             ):
                 raise NotImplementedError(
-                    "Categorical broadcasting requires pandas dispatch"
+                    "Cannot broadcast a categorical Series in pandas-compatible mode. "
+                    "To operate on the category values, first cast the Series to "
+                    "its cat.categories.dtype."
                 )
             if (
                 not (self_pd_columns := self._data.to_pandas_index).equals(

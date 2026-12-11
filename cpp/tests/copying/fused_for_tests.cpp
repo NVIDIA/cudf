@@ -249,6 +249,27 @@ std::unique_ptr<cudf::column> strings_from(std::vector<std::int32_t> const& offs
   return column;
 }
 
+// Returns a strings column with 64-bit offsets that holds `rows`.
+std::unique_ptr<cudf::column> strings_with_64_bit_offsets(std::vector<std::string> const& rows)
+{
+  std::vector<std::int64_t> offsets{0};
+  std::string chars;
+  for (auto const& row : rows) {
+    chars += row;
+    offsets.push_back(static_cast<std::int64_t>(chars.size()));
+  }
+  auto const stream = cudf::get_default_stream();
+  auto column       = cudf::make_strings_column(
+    static_cast<cudf::size_type>(rows.size()),
+    cudf::test::fixed_width_column_wrapper<std::int64_t>(offsets.begin(), offsets.end()).release(),
+    cuda::device_buffer<char>(
+      stream, cudf::get_current_device_resource_ref(), chars.data(), chars.data() + chars.size()),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  stream.sync();  // The characters are copied from host memory that goes away.
+  return column;
+}
+
 std::vector<std::int32_t> row_offsets(cudf::size_type rows, std::int32_t row_bytes)
 {
   std::vector<std::int32_t> offsets(rows + 1);
@@ -417,6 +438,24 @@ TEST_F(FusedForTest, RoundTripsEveryKindOfBuffer)
         test_case.view, {rows / 3, rows / 2, rows / 2}, options, poisoned, stream());
     }
   }
+}
+
+TEST_F(FusedForTest, SplitsValidityAcrossTilesWithABitShift)
+{
+  // A validity buffer of many tiles, sliced and split at rows that are not multiples of 32, keeps
+  // its bits and null counts.
+  constexpr cudf::size_type rows = 200'003;
+  auto const values              = cudf::detail::make_counting_transform_iterator(
+    0, [](cudf::size_type i) { return static_cast<std::int64_t>(i % 1'000); });
+  auto const valid = cudf::detail::make_counting_transform_iterator(
+    0, [](cudf::size_type i) { return (i * 7) % 11 != 0 && i % 4'099 != 5; });
+  cudf::test::fixed_width_column_wrapper<std::int64_t> const column(values, values + rows, valid);
+  auto const input   = cudf::slice(cudf::table_view{{column}}, {13, rows - 3}).front();
+  auto const options = fused_for_options{1024};
+  expect_decodes_to(cudf::pack(input, stream()),
+                    cudf::experimental::pack_fused_for(input, options, stream(), mr()),
+                    stream());
+  expect_split_round_trip(input, {50'001, 50'078, 123'457}, options, mr(), stream());
 }
 
 TEST_F(FusedForTest, NarrowsEachTileToItsRange)
@@ -693,6 +732,37 @@ TEST_F(FusedForTest, NarrowsStringsColumns)
   packed = cudf::experimental::pack_fused_for(
     cudf::table_view{{varying->view()}}, options, stream(), mr());
   EXPECT_GT(count_segments(packed, stream(), has_layout(fused_for_layout::bitpacked)), 0);
+}
+
+TEST_F(FusedForTest, NarrowsSixtyFourBitStringOffsets)
+{
+  // 64-bit offsets of top-level strings are narrowed or stored as one step, and characters of
+  // one-width rows are narrowed as lanes. Those of a strings child of a struct stay raw.
+  constexpr int rows = 6'000;
+  std::vector<std::string> varying;
+  std::vector<std::string> one_width;
+  for (int i = 0; i < rows; ++i) {
+    varying.push_back(std::string(i % 13, static_cast<char>('a' + i % 26)));
+    one_width.push_back(std::string(16, static_cast<char>('a' + i % 3)));
+  }
+  std::vector<std::unique_ptr<cudf::column>> children;
+  children.push_back(strings_with_64_bit_offsets(varying));
+  cudf::test::structs_column_wrapper nested(std::move(children));
+  auto const top_varying   = strings_with_64_bit_offsets(varying);
+  auto const top_one_width = strings_with_64_bit_offsets(one_width);
+  cudf::table_view const input{{top_varying->view(), top_one_width->view(), nested}};
+  auto const options = fused_for_options{1024};
+  auto packed        = cudf::experimental::pack_fused_for(input, options, stream(), mr());
+  auto const count   = [&](fused_for_layout layout) {
+    return count_segments(packed, stream(), [layout](fused_for_segment const& segment) {
+      return segment.layout == layout && segment.logical_width == sizeof(std::int64_t);
+    });
+  };
+  EXPECT_GT(count(fused_for_layout::bitpacked), 0);  // Offsets of the varying rows
+  EXPECT_GT(count(fused_for_layout::linear), 0);     // Offsets of the one-width rows
+  EXPECT_GT(count(fused_for_layout::lanes), 0);      // Characters of the one-width rows
+  expect_decodes_to(cudf::pack(input, stream()), std::move(packed), stream());
+  expect_split_round_trip(input, {1'000, 4'001}, options, mr(), stream());
 }
 
 TEST_F(FusedForTest, LaneCountsAndRawLanesRoundTrip)

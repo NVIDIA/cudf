@@ -453,7 +453,7 @@ def read_csv(
     s3_path = None
     local_path = None
     opened_file = None
-    rerouting_enabled = False
+    rerouted = False
     if has_inferred_categories and isinstance(filepath_or_buffer, str):
         if compression == "infer":
             # A buffer or an opened datasource has no filename. Match
@@ -471,13 +471,6 @@ def read_csv(
             s3_path = filepath_or_buffer
         else:
             local_path = filepath_or_buffer
-            # With native rerouting a local filename can refer to a remote
-            # object whose version cannot be verified with a local stat.
-            rerouting_enabled = (
-                os.environ.get("LIBCUDF_MMAP_ENABLED", "OFF") == "OFF"
-                and "LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN" in os.environ
-                and "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN" in os.environ
-            )
     if has_inferred_categories and isinstance(filepath_or_buffer, BytesIO):
         filepath_or_buffer = filepath_or_buffer.getvalue()
     source_info = plc.io.SourceInfo([filepath_or_buffer])
@@ -569,12 +562,11 @@ def read_csv(
         if local_path is not None:
             # Keep one native handle through header discovery and raw recovery.
             opened_file = snapshot_files.enter_context(
-                closing(
-                    source_info._open_file(track_changes=not rerouting_enabled)
-                )
+                closing(source_info._open_file(track_changes=True))
             )
             source_info = opened_file
-        if (s3_path is not None or rerouting_enabled) and (
+            rerouted = not opened_file.tracks_changes
+        if (s3_path is not None or rerouted) and (
             discover_schema or row_limited_compressed
         ):
             if (
@@ -598,7 +590,7 @@ def read_csv(
                 )
             source_info, byte_range = snapshot()
             s3_path = None
-            rerouting_enabled = False
+            rerouted = False
 
         if isinstance(cudf_dtypes, list) and has_inferred_categories:
             # Keep positional types for the native parser. Map category metadata
@@ -727,7 +719,7 @@ def read_csv(
             return df, categorical_columns, ambiguous
 
         df, categorical_columns, ambiguous = read_data()
-        if ambiguous and (s3_path is not None or rerouting_enabled):
+        if ambiguous and (s3_path is not None or rerouted):
             # Discard the speculative KvikIO read. Column names, inferred types,
             # and null counts may all differ in the object fetched for recovery.
             del df

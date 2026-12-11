@@ -87,7 +87,9 @@ def test_open_file_survives_rename(tmp_path):
 
 
 @pytest.mark.parametrize("initial", [b"", b"abcdef"])
-def test_tracked_file_without_procfs(tmp_path, monkeypatch, initial):
+@pytest.mark.parametrize("mmap", ["ON", "OFF"])
+def test_tracked_file_without_procfs(tmp_path, monkeypatch, initial, mmap):
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", mmap)
     path = tmp_path / "data"
     path.write_bytes(initial)
     isfile = os.path.isfile

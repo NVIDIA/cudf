@@ -142,6 +142,8 @@ class kvikio_source : public datasource {
  */
 class file_source : public kvikio_source<kvikio::FileHandle> {
  public:
+  [[nodiscard]] int fd() const noexcept { return _kvikio_handle.fd(); }
+
   explicit file_source(char const* filepath) : kvikio_source{kvikio::FileHandle(filepath, "r")}
   {
     CUDF_EXPECTS(!_kvikio_handle.closed(), "KvikIO did not open the file successfully.");
@@ -415,13 +417,13 @@ class remote_file_source : public file_source {
   static constexpr bool could_be_remote_url(std::string const&) { return false; }
 };
 #endif
-}  // namespace
-
-std::unique_ptr<datasource> datasource::create(std::string const& filepath,
-                                               size_t offset,
-                                               size_t max_size_estimate,
-                                               std::optional<std::size_t> known_size)
+std::unique_ptr<datasource> open_file_source(std::string const& filepath,
+                                             size_t offset,
+                                             size_t max_size_estimate,
+                                             std::optional<std::size_t> known_size,
+                                             int& local_fd)
 {
+  local_fd                      = -1;
   auto const use_memory_mapping = [] {
     auto const policy = cudf::detail::getenv_or("LIBCUDF_MMAP_ENABLED", std::string{"OFF"});
 
@@ -478,8 +480,26 @@ std::unique_ptr<datasource> datasource::create(std::string const& filepath,
     }
 
     // `file_source` reads the file directly, without memory mapping
-    return std::make_unique<file_source>(filepath.c_str());
+    auto source = std::make_unique<file_source>(filepath.c_str());
+    local_fd    = source->fd();
+    return source;
   }
+}
+}  // namespace
+
+std::unique_ptr<datasource> datasource::create(std::string const& filepath,
+                                               size_t offset,
+                                               size_t max_size_estimate,
+                                               std::optional<std::size_t> known_size)
+{
+  int local_fd;
+  return open_file_source(filepath, offset, max_size_estimate, known_size, local_fd);
+}
+
+std::unique_ptr<datasource> detail::make_file_source_with_descriptor(filepath_source const& file,
+                                                                     int& local_fd)
+{
+  return open_file_source(file.path, 0, 0, file.size, local_fd);
 }
 
 std::unique_ptr<datasource> datasource::create(cudf::host_span<std::byte const> buffer)

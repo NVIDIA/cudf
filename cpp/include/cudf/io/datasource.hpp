@@ -462,5 +462,18 @@ std::vector<std::unique_ptr<cudf::io::datasource>> make_datasources(source_info 
                                                                     size_t max_size_estimate = 0);
 
 /** @} */  // end of group
+namespace detail {
+/**
+ * @brief Opens a file source and identifies a local non-memory-mapped file.
+ *
+ * @param file File path and optional size
+ * @param local_fd Receives a borrowed descriptor for a regular local source, or -1 otherwise.
+ * The descriptor belongs to the returned datasource.
+ * @return Opened datasource
+ */
+std::unique_ptr<datasource> make_file_source_with_descriptor(filepath_source const& file,
+                                                             int& local_fd);
+}  // namespace detail
+
 }  // namespace io
 }  // namespace CUDF_EXPORT cudf

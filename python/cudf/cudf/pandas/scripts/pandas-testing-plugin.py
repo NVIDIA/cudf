@@ -1802,7 +1802,6 @@ NODEIDS_THAT_FAIL = {
     "tests/generic/test_generic.py::TestNDFrame::test_transpose_frame": "TODO: Add a reason for failure",
     "tests/generic/test_series.py::TestSeries::test_metadata_propagation_indiv": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_relabel_with_name_match_listlike_aggfunc": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
-    "tests/groupby/aggregate/test_aggregate.py::test_agg_relabel_with_name_match_named_columns": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_str_with_kwarg_axis_1_raises[count]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_str_with_kwarg_axis_1_raises[first]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_aggregate.py::test_agg_str_with_kwarg_axis_1_raises[idxmax]": "TODO: Add a reason for failure",

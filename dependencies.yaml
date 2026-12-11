@@ -723,6 +723,7 @@ files:
     output: none
     matrix:
       cuda: ["12.9", "13.4"]
+      dependencies: ["oldest", "latest"]
       pandas_compat_version: ["3.0"]
     includes:
       - test_cudf_pandas_compat
@@ -792,8 +793,8 @@ dependencies:
     common:
       - output_types: conda
         packages:
-          # Align nvcomp version with rapids-cmake
-          - libnvcomp-dev==6.0.0.12
+          # Align nvcomp version with get_nvcomp.cmake
+          - libnvcomp-dev==6.1.0.15
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
@@ -804,16 +805,16 @@ dependencies:
               cuda: "12.*"
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp-cu12==6.0.0.12
+              - nvidia-libnvcomp-cu12==6.1.0.15
           - matrix:
               cuda: "13.*"
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp-cu13==6.0.0.12
+              - nvidia-libnvcomp-cu13==6.1.0.15
           - matrix:
               use_cuda_wheels: "true"
             packages:
-              - nvidia-libnvcomp==6.0.0.12
+              - nvidia-libnvcomp==6.1.0.15
   rapids_build_skbuild:
     common:
       - output_types: [conda, requirements, constraints, pyproject]
@@ -1399,20 +1400,30 @@ dependencies:
     common:
       - output_types: [conda]
         packages:
-          - &numba_cuda_mlir numba-cuda-mlir>=0.3.0
+          - &numba_cuda_mlir numba-cuda-mlir>=0.6.1
     specific:
       - output_types: [requirements, constraints, pyproject]
         matrices:
+          # Keep the pip-installed compiler from shadowing the system toolkit in devcontainers.
+          - matrix:
+              use_cuda_wheels: "false"
+            packages:
+              - *numba_cuda_mlir
           - matrix:
               cuda: "12.*"
               cuda_suffixed: "true"
+              use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu12]>=0.3.0
+              - numba-cuda-mlir[cu12]>=0.6.1
           - matrix:
               cuda: "13.*"
               cuda_suffixed: "true"
+              use_cuda_wheels: "true"
             packages:
-              - numba-cuda-mlir[cu13]>=0.3.0
+              - numba-cuda-mlir[cu13]>=0.6.1
+              # The CUDA 13.5 nvcc launcher can shadow the system compiler in downstream builds.
+              # Cap the metapackage rather than nvidia-cuda-nvcc to avoid pip resolver backtracking.
+              - cuda-toolkit<13.5
           # fallback to numba-cuda-mlir with no extra CUDA packages if
           # 'cuda_suffixed' isn't true
           - matrix:
@@ -1906,6 +1917,15 @@ dependencies:
           - narwhals==2.28.0
   test_cudf_pandas_compat:
     specific:
+      # https://github.com/NVIDIA/cudf/pull/25779
+      # Keep the latest-deps resolver from falling back to Numba 0.63.0b1 with NumPy 2.5.
+      - output_types: [requirements, constraints]
+        matrices:
+          - matrix: {dependencies: "latest"}
+            packages:
+              - numba>=0.64.0
+          - matrix:
+            packages:
       - output_types: [requirements, constraints]
         matrices:
           - matrix:

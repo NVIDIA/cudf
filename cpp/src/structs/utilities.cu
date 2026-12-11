@@ -215,6 +215,7 @@ namespace {
  * nulls that appear in the descendant columns due to the null mask update are not purged.
  *
  * @param null_mask Null mask to be applied to the input column
+ * @param mask_offset Index of the bit in `null_mask` corresponding to the first row of `input`
  * @param null_count Null count in the given null mask
  * @param input Column to apply the null mask to
  * @param stream CUDA stream used for device memory operations and kernel launches
@@ -222,6 +223,7 @@ namespace {
  * @return A new column with potentially new null mask
  */
 std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
+                                          size_type mask_offset,
                                           size_type null_count,
                                           std::unique_ptr<column>&& input,
                                           cuda::stream_ref stream,
@@ -237,12 +239,13 @@ std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
   auto const num_rows = input->size();
 
   if (!input->nullable()) {
-    input->set_null_mask(cudf::detail::copy_bitmask(null_mask, 0, num_rows, stream, mr),
-                         null_count);
+    input->set_null_mask(
+      cudf::detail::copy_bitmask(null_mask, mask_offset, mask_offset + num_rows, stream, mr),
+      null_count);
   } else {
     auto current_mask = input->mutable_view().null_mask();
     std::vector<bitmask_type const*> masks{null_mask, current_mask};
-    std::vector<size_type> begin_bits{0, 0};
+    std::vector<size_type> begin_bits{mask_offset, 0};
     auto const valid_count = cudf::detail::inplace_bitmask_and(
       device_span<bitmask_type>(current_mask, num_bitmask_words(num_rows)),
       masks,
@@ -268,7 +271,7 @@ std::unique_ptr<column> superimpose_nulls(bitmask_type const* null_mask,
 
   for (auto& child : content.children) {
     child =
-      superimpose_nulls(content.null_mask->data(), new_null_count, std::move(child), stream, mr);
+      superimpose_nulls(content.null_mask->data(), 0, new_null_count, std::move(child), stream, mr);
   }
   return std::make_unique<column>(
     cudf::data_type{type_id::STRUCT},
@@ -486,8 +489,35 @@ void temporary_nullable_data::emplace_back(temporary_nullable_data&& other)
   move_append(new_columns, other.new_columns);
 }
 
+namespace {
+std::unique_ptr<column> superimpose_and_sanitize_nulls_impl(bitmask_type const* null_mask,
+                                                            size_type mask_offset,
+                                                            size_type null_count,
+                                                            std::unique_ptr<column>&& input,
+                                                            cuda::stream_ref stream,
+                                                            cudf::memory_resources mr)
+{
+  if (null_mask != nullptr) {
+    input = superimpose_nulls(null_mask, mask_offset, null_count, std::move(input), stream, mr);
+  }
+
+  cudf::scoped_range purging{"purging"};
+  if (auto const input_view = input->view();
+      cudf::detail::has_nonempty_nulls(input_view, stream, mr.as_temporary())) {
+    // We can't call `purge_nonempty_nulls` for individual child column(s) that need to be
+    // sanitized. Instead, we have to call it from the top level column.
+    // This is to make sure all the columns (top level + all children) have consistent offsets.
+    // Otherwise, the sanitized children may have offsets that are different from the others and
+    // also different from the parent column, causing data corruption.
+    return cudf::detail::purge_nonempty_nulls(input_view, stream, mr);
+  }
+  return std::move(input);
+}
+}  // namespace
+
 /*
- * @copydoc cudf::structs::detail::superimpose_and_sanitize_nulls
+ * @copydoc cudf::structs::detail::superimpose_and_sanitize_nulls(bitmask_type const*, size_type,
+ * std::unique_ptr<column>&&, cuda::stream_ref, cudf::memory_resources)
  */
 std::unique_ptr<column> superimpose_and_sanitize_nulls(bitmask_type const* null_mask,
                                                        size_type null_count,
@@ -496,20 +526,25 @@ std::unique_ptr<column> superimpose_and_sanitize_nulls(bitmask_type const* null_
                                                        cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  input = superimpose_nulls(null_mask, null_count, std::move(input), stream, mr);
+  return superimpose_and_sanitize_nulls_impl(
+    null_mask, 0, null_count, std::move(input), stream, mr);
+}
 
-  nvtxRangePushA("purging");
-  if (auto const input_view = input->view(); cudf::detail::has_nonempty_nulls(input_view, stream)) {
-    // We can't call `purge_nonempty_nulls` for individual child column(s) that need to be
-    // sanitized. Instead, we have to call it from the top level column.
-    // This is to make sure all the columns (top level + all children) have consistent offsets.
-    // Otherwise, the sanitized children may have offsets that are different from the others and
-    // also different from the parent column, causing data corruption.
-    return cudf::detail::purge_nonempty_nulls(input_view, stream, mr);
-  }
-  nvtxRangePop();
-
-  return std::move(input);
+/*
+ * @copydoc cudf::structs::detail::superimpose_and_sanitize_nulls(column_view const&,
+ * std::unique_ptr<column>&&, cuda::stream_ref, cudf::memory_resources)
+ */
+std::unique_ptr<column> superimpose_and_sanitize_nulls(column_view const& parent,
+                                                       std::unique_ptr<column>&& input,
+                                                       cuda::stream_ref stream,
+                                                       cudf::memory_resources mr)
+{
+  CUDF_FUNC_RANGE();
+  CUDF_EXPECTS(parent.size() == input->size(),
+               "The parent column must have the same number of rows as the input column.",
+               std::invalid_argument);
+  return superimpose_and_sanitize_nulls_impl(
+    parent.null_mask(), parent.offset(), parent.null_count(), std::move(input), stream, mr);
 }
 
 std::vector<std::unique_ptr<column>> superimpose_and_sanitize_nulls(
@@ -524,7 +559,7 @@ std::vector<std::unique_ptr<column>> superimpose_and_sanitize_nulls(
   std::vector<std::unique_ptr<column>> purged_columns;
   for (auto& input : inputs) {
     auto const input_view = input->view();
-    auto const nullbool   = cudf::detail::has_nonempty_nulls(input_view, stream);
+    auto const nullbool   = cudf::detail::has_nonempty_nulls(input_view, stream, mr.as_temporary());
     if (nullbool) {
       purged_columns.emplace_back(cudf::detail::purge_nonempty_nulls(input_view, stream, mr));
     } else {

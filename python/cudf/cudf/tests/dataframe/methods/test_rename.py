@@ -8,6 +8,7 @@ import pytest
 
 import cudf
 from cudf.testing import assert_eq
+from cudf.testing._utils import ignore_inplace_warning
 
 
 @pytest.mark.parametrize("axis", [0, "index"])
@@ -90,6 +91,7 @@ def test_dataframe_rename_columns_reinfers_label_dtype():
     assert_eq(result, expected)
 
 
+@ignore_inplace_warning("DataFrame.rename")
 def test_dataframe_rename_duplicate_column():
     gdf = cudf.DataFrame({"a": [1, 2, 3], "b": [3, 4, 5]})
     with pytest.raises(

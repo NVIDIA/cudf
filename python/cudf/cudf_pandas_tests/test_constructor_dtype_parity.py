@@ -362,7 +362,7 @@ def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind):
 
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("offset", ["ME", "custom"])
-def test_pandas_backed_reduction_preserves_frequency(axis, offset):
+def test_pandas_backed_reduction_preserves_frequency(axis, offset, monkeypatch):
     if offset == "custom":
         offset = pd.offsets.CustomBusinessDay(holidays=["2024-03-11"])
     labels = pd.date_range(
@@ -375,7 +375,9 @@ def test_pandas_backed_reduction_preserves_frequency(axis, offset):
         index=labels if axis == 1 else None,
     )
     proxy = xpd.DataFrame._fsproxy_wrap(source, None)
-    actual = proxy.sum(axis=axis)._fsproxy_slow
+    with monkeypatch.context() as patch:
+        patch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        actual = proxy.sum(axis=axis)._fsproxy_slow
     with disable_module_accelerator():
         pd.testing.assert_series_equal(actual, source.sum(axis=axis))
     assert actual.index.freq == labels.freq

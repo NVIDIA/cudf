@@ -4787,7 +4787,7 @@ class DatetimeIndex(Index):
         >>> tz_aware
         DatetimeIndex(['2018-03-01 09:00:00-05:00', '2018-03-02 09:00:00-05:00',
                        '2018-03-03 09:00:00-05:00'],
-                      dtype='datetime64[us, America/New_York]', freq='24h')
+                      dtype='datetime64[us, America/New_York]')
 
         Ambiguous or nonexistent datetimes are converted to NaT.
 
@@ -4853,12 +4853,11 @@ class DatetimeIndex(Index):
         >>> dti
         DatetimeIndex(['2018-03-01 09:00:00-05:00', '2018-03-02 09:00:00-05:00',
                        '2018-03-03 09:00:00-05:00'],
-                      dtype='datetime64[us, America/New_York]', freq='24h')
+                      dtype='datetime64[us, America/New_York]')
         >>> dti.tz_convert("Europe/London")
-        DatetimeIndex(['2018-03-01 14:00:00+00:00',
-                       '2018-03-02 14:00:00+00:00',
+        DatetimeIndex(['2018-03-01 14:00:00+00:00', '2018-03-02 14:00:00+00:00',
                        '2018-03-03 14:00:00+00:00'],
-                      dtype='datetime64[us, Europe/London]', freq='24h')
+                      dtype='datetime64[us, Europe/London]')
         """
         result_col = self._column.tz_convert(tz)
         # Conversion preserves the UTC spacing of ticks. Calendar offsets

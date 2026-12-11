@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+import re
 
 import pandas as pd
 
@@ -192,10 +193,43 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
 )
 
+_string_contains = _FunctionProxy(
+    cudf.core.accessors.string.StringMethods.contains,
+    pd.core.strings.accessor.StringMethods.contains,
+)
+
+
+@functools.wraps(pd.core.strings.accessor.StringMethods.contains)
+def _StringMethods_contains(
+    self, pat, case=True, flags=0, na=pd.api.extensions.no_default, regex=True
+):
+    if (
+        regex
+        and isinstance(pat, str)
+        and "\\" in pat
+        and self._fsproxy_parents
+    ):
+        try:
+            re.compile(pat)
+        except re.error:
+            # A retained accessor can still wrap pandas after its parent has
+            # moved back to the GPU. Read the current parent's dtype in place.
+            parent = self._fsproxy_parents[0]._fsproxy_wrapped
+            if isinstance(parent, (cudf.Series, cudf.Index)):
+                sample = pd.Series(
+                    [""] if len(parent) else [], dtype=parent.dtype
+                )
+                sample.str.contains(
+                    pat, case=case, flags=flags, na=na, regex=regex
+                )
+    return _string_contains(self, pat, case, flags, na, regex)
+
+
 StringMethods = make_intermediate_proxy_type(
     "StringMethods",
     cudf.core.accessors.string.StringMethods,
     pd.core.strings.accessor.StringMethods,
+    additional_attributes={"contains": _StringMethods_contains},
 )
 
 ListMethods = make_intermediate_proxy_type(

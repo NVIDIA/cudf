@@ -14,6 +14,7 @@ import pytest
 import cudf
 from cudf import concat
 from cudf.api.extensions import no_default
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 from cudf.testing._utils import (
     assert_exceptions_equal,
@@ -2849,7 +2850,16 @@ def test_string_named_backreference_not_supported(klass, method):
 
 
 @pytest.mark.parametrize("klass", [pd.Series, pd.Index])
-@pytest.mark.parametrize("values", [[], ["a1"], ["a1", "b2", None]])
+@pytest.mark.parametrize(
+    "values,dtype",
+    [
+        ([], "str"),
+        (["a1"], "str"),
+        (["a1", "b2", None], "str"),
+        (["a1", "b2", None], "string"),
+        (["a1", "a1"], object),
+    ],
+)
 @pytest.mark.parametrize(
     "pat",
     [
@@ -2861,8 +2871,8 @@ def test_string_named_backreference_not_supported(klass, method):
     ],
 )
 @pytest.mark.parametrize("expand", [True, False])
-def test_string_extract_result_structure(klass, values, pat, expand):
-    ps = klass(values, name="source", dtype="str")
+def test_string_extract_result_structure(klass, values, pat, expand, dtype):
+    ps = klass(values, name="source", dtype=dtype)
     gs = cudf.from_pandas(ps)
 
     if klass is pd.Index and not expand and re.compile(pat).groups > 1:
@@ -3158,7 +3168,8 @@ def test_string_cat_input_forms(others):
                 ),
             ],
             marks=pytest.mark.xfail(
-                reason="https://github.com/NVIDIA/cudf/issues/21123"
+                not PANDAS_GE_31,
+                reason="https://github.com/NVIDIA/cudf/issues/21123",
             ),
             id="multiple-series-matching-string-index",
         ),
@@ -3175,7 +3186,8 @@ def test_string_cat_input_forms(others):
                 ),
             ],
             marks=pytest.mark.xfail(
-                reason="https://github.com/NVIDIA/cudf/issues/21123"
+                not PANDAS_GE_31,
+                reason="https://github.com/NVIDIA/cudf/issues/21123",
             ),
             id="multiple-series-partial-string-index",
         ),
@@ -3192,7 +3204,8 @@ def test_string_cat_input_forms(others):
                 ),
             ],
             marks=pytest.mark.xfail(
-                reason="https://github.com/NVIDIA/cudf/issues/21123"
+                not PANDAS_GE_31,
+                reason="https://github.com/NVIDIA/cudf/issues/21123",
             ),
             id="multiple-series-disjoint-string-index",
         ),

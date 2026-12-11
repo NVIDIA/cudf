@@ -48,24 +48,27 @@ def test_constructor_io_deprecations_through_fallback(api, kwargs):
 
 
 @pytest.mark.parametrize("zone", ["UTC", "US/Pacific"])
-def test_categorical_timezone_csv_includes_offset(zone):
+@pytest.mark.parametrize("na_rep", ["NaT", "2024-01-01", "missing"])
+def test_categorical_timezone_csv_includes_offset(zone, na_rep, monkeypatch):
     with disable_module_accelerator():
         times = pd.Series(
             pd.DatetimeIndex(["2024-11-03 10:00", None], tz=zone)
         )
         source = pd.DataFrame({"when": times.astype("category")})
-    if PANDAS_GE_31:
+    actual = xpd.DataFrame(source)
+    if PANDAS_GE_31 or na_rep != "missing":
         with disable_module_accelerator():
-            expected = source.to_csv(na_rep="missing")
-        assert xpd.DataFrame(source).to_csv(na_rep="missing") == expected
+            expected = source.to_csv(na_rep=na_rep)
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        assert actual.to_csv(na_rep=na_rep) == expected
     else:
         with (
             disable_module_accelerator(),
             pytest.raises(TypeError, match="Timestamp"),
         ):
-            source.to_csv(na_rep="missing")
+            source.to_csv(na_rep=na_rep)
         with pytest.raises(TypeError, match="Timestamp"):
-            xpd.DataFrame(source).to_csv(na_rep="missing")
+            actual.to_csv(na_rep=na_rep)
 
 
 @pytest.mark.parametrize("as_index", [False, True])

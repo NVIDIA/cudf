@@ -32,7 +32,7 @@ from cudf.core.dtypes import (
     _BaseDtype,
     dtype as cudf_dtype,
 )
-from cudf.core.index import CategoricalIndex
+from cudf.core.index import CategoricalIndex, Index
 from cudf.core.multiindex import MultiIndex
 from cudf.options import get_option
 from cudf.utils import ioutils
@@ -1090,30 +1090,24 @@ def to_csv(
                 f"{dtype} columns."
             )
 
+    writer_na_rep = na_rep
     format_datetimes = False
     if get_option("mode.pandas_compatible"):
         output_columns = [*(df.index._columns if index else ()), *df._columns]
-        for col in output_columns:
-            if isinstance(col, CategoricalColumn):
-                col = col.categories
-                if (
-                    isinstance(col, DatetimeTZColumn)
-                    and not PANDAS_GE_31
-                    and len(df)
-                    and na_rep
-                ):
-                    # pandas 3.0 parses the replacement against the categories.
-                    raise NotImplementedError(
-                        "Zoned categorical CSV replacements require pandas"
-                    )
-            format_datetimes |= isinstance(col, DatetimeColumn)
+        format_datetimes = any(
+            isinstance(
+                col.categories if isinstance(col, CategoricalColumn) else col,
+                DatetimeColumn,
+            )
+            for col in output_columns
+        )
         if format_datetimes and len(output_columns) == 1 and na_rep == "":
             # A record containing one empty field must include quote marks.
             if quoting == csv.QUOTE_NONE:
                 if output_columns[0].null_count:
                     raise csv.Error("single empty field record must be quoted")
             else:
-                na_rep = '""'
+                writer_na_rep = '""'
         if chunksize is None and format_datetimes:
             # pandas formats each chunk separately, choosing fractional
             # precision from the timestamps in that chunk.
@@ -1129,10 +1123,15 @@ def to_csv(
         df = df.copy(deep=False)
         for col_name, col in df._column_labels_and_values:
             if isinstance(col.dtype, CategoricalDtype):
-                df._data[col_name] = col.astype(col.dtype.categories.dtype)
+                df._data[col_name] = _csv_categorical_values(col, na_rep)
 
         if isinstance(df.index, CategoricalIndex):
-            df.index = df.index.astype(df.index.categories.dtype)
+            df.index = Index._from_column(
+                _csv_categorical_values(
+                    df.index._column, na_rep if index else ""
+                ),
+                name=df.index.name,
+            )
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
@@ -1144,7 +1143,7 @@ def to_csv(
         _plc_write_csv,
         df,
         sep=sep,
-        na_rep=na_rep,
+        na_rep=writer_na_rep,
         lineterminator=lineterminator,
         rows_per_chunk=rows_per_chunk,
         index=index,
@@ -1186,6 +1185,25 @@ def to_csv(
     if return_as_string:
         path_or_buf.seek(0)
         return path_or_buf.read()
+
+
+def _csv_categorical_values(col, na_rep):
+    values = col.astype(col.categories.dtype)
+    if (
+        na_rep
+        and len(col)
+        and not PANDAS_GE_31
+        and isinstance(values, DatetimeTZColumn)
+        and get_option("mode.pandas_compatible")
+    ):
+        # pandas 3.0 takes categorical codes with the replacement as a
+        # timestamp scalar. Validate that scalar without copying the column.
+        replacement = pd.array([], dtype=values.dtype).take(
+            [-1], allow_fill=True, fill_value=na_rep
+        )[0]
+        if not pd.isna(replacement):
+            values = values.fillna(replacement)
+    return values
 
 
 def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
@@ -1237,7 +1255,7 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
 
 def _csv_timezone_strings(col, fmt):
     offsets = col._utc_offsets()
-    local = col._utc_time + offsets
+    local = col._local_time_from_offsets(offsets)
     if isinstance(col.dtype, pd.ArrowDtype) or not PANDAS_GE_31:
         text = _csv_scalar_timestamp_strings(local)
     else:

@@ -1510,27 +1510,29 @@ class DatetimeTZColumn(DatetimeColumn):
         ).clip(0, None)
         return cast("TimeDeltaColumn", offsets.take(indices, nullify=True))
 
-    @functools.cached_property
-    def _local_time(self) -> DatetimeColumn:
-        """Return the local time as naive timestamps."""
-        # Perform the add on the tz-naive UTC view so the result is naive
-        # (``self + offsets`` now preserves tz by default). The local-time
-        # column must be tz-naive to represent the wall-clock values.
+    def _local_time_from_offsets(
+        self, offsets: TimeDeltaColumn
+    ) -> DatetimeColumn:
+        """Apply UTC offsets, rejecting wall times outside the timestamp range."""
         utc = self._utc_time
-        if str(self.tz) == "UTC":
-            return utc
-        offsets_from_utc = self._utc_offsets()
-        local = cast("DatetimeColumn", utc + offsets_from_utc)
+        local = cast("DatetimeColumn", utc + offsets)
         zero = np.timedelta64(0, "s")
         if (
-            ((offsets_from_utc > zero) & (local < utc))
-            | ((offsets_from_utc < zero) & (local > utc))
+            ((offsets > zero) & (local < utc))
+            | ((offsets < zero) & (local > utc))
             | (local.astype(np.dtype("int64")) == np.iinfo(np.int64).min)
         ).any():
             raise pd.errors.OutOfBoundsDatetime(
                 "Local time is outside the supported datetime range"
             )
         return local
+
+    @functools.cached_property
+    def _local_time(self) -> DatetimeColumn:
+        """Return the local time as naive timestamps."""
+        if str(self.tz) == "UTC":
+            return self._utc_time
+        return self._local_time_from_offsets(self._utc_offsets())
 
     def as_string_column(
         self, dtype: DtypeObj, *, format: str | None = None

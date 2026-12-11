@@ -380,11 +380,13 @@ def _supports_arrow_index_metadata(data, metadata):
     for col, field, info in zip(
         data.columns, data.schema, columns, strict=True
     ):
-        # cuDF can restore a native numeric frame with a range or numeric
-        # index. Other metadata can request extension dtypes or rename axes.
+        # cuDF can restore plain numeric and boolean fields. Other metadata
+        # can request extension dtypes or rename axes.
         if (
             not (
-                pa.types.is_integer(col.type) or pa.types.is_floating(col.type)
+                pa.types.is_integer(col.type)
+                or pa.types.is_floating(col.type)
+                or pa.types.is_boolean(col.type)
             )
             or info.get("numpy_type")
             != np.dtype(col.type.to_pandas_dtype()).name

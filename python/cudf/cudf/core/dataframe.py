@@ -1212,22 +1212,19 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
-                if get_option("mode.pandas_compatible") and any(
-                    isinstance(dtype, np.dtype) and not dtype.isnative
-                    for dtype in data.dtypes
-                ):
-                    raise NotImplementedError(
-                        "Non-native byte-order dtypes require pandas storage"
-                    )
-                cols = {
-                    # Pass the Series (not ``col_value.array``) so that
-                    # ``as_column`` sees the column's explicit dtype. For an
-                    # object-dtype string column with nulls this preserves
-                    # ``object`` rather than inferring ``str`` in
-                    # pandas-compatible mode, matching ``cudf.Series(col)``.
-                    i: as_column(col_value, nan_as_null=nan_as_null)
-                    for i, (_, col_value) in enumerate(data.items())
-                }
+                cols = {}
+                for i, (_, col_value) in enumerate(data.items()):
+                    if (
+                        isinstance(col_value.dtype, np.dtype)
+                        and not col_value.dtype.isnative
+                    ):
+                        cols[i] = Series(
+                            col_value, dtype=dtype, nan_as_null=nan_as_null
+                        )._column
+                    else:
+                        # Passing the Series retains explicit object dtype for
+                        # string columns with nulls in pandas-compatible mode.
+                        cols[i] = as_column(col_value, nan_as_null=nan_as_null)
                 new_idx = from_pandas(data.index, nan_as_null=nan_as_null)
                 df = type(self)._from_data(cols, new_idx)
                 # Checks duplicate columns and sets column metadata
@@ -1238,7 +1235,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             second_columns = columns
         elif isinstance(data, (Series, pd.Series)):
             if isinstance(data, pd.Series):
-                data = Series(data, nan_as_null=nan_as_null)
+                data = Series(data, dtype=dtype, nan_as_null=nan_as_null)
             index, second_index = data.index, index
             # Series.name is not None and Series.name in columns
             #   -> align

@@ -11,12 +11,14 @@ import pickle
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
 # fails without this pyarrow.dataset import
 # I suspect it relates to pyarrow's pandas-shim that gets imported
 # with this module https://github.com/NVIDIA/cudf/issues/14521#issue-2015198786
 import pyarrow.dataset as ds  # noqa: F401
+from pandas._config import using_string_dtype
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
 from pandas.compat._optional import import_optional_dependency
@@ -309,9 +311,42 @@ def _slow_to_fast_dataframe(slow):
         for dtype in slow.dtypes
     ):
         raise AttributeError(
-            "Non-native byte-order DataFrames cannot use GPU storage"
+            "Non-native byte-order DataFrames cannot use GPU storage. Cast non-native columns to native byte order first."
         )
     return cudf.from_pandas(slow)
+
+
+def _dataframe_from_arrow(data):
+    if (
+        not isinstance(data, pa.Table)
+        or data.schema.pandas_metadata is not None
+    ):
+        raise NotImplementedError(
+            "Arrow conversion requires pandas schema handling"
+        )
+    for col in data.columns:
+        typ = col.type
+        if (
+            pa.types.is_floating(typ)
+            or pa.types.is_integer(typ)
+            or pa.types.is_boolean(typ)
+            and not col.null_count
+            or (pa.types.is_string(typ) or pa.types.is_large_string(typ))
+            and using_string_dtype()
+            or pa.types.is_timestamp(typ)
+            and typ.tz is None
+            or pa.types.is_duration(typ)
+        ):
+            continue
+        raise NotImplementedError(
+            "Arrow conversion requires pandas dtype handling"
+        )
+    result = cudf.DataFrame.from_arrow(data)
+    # pandas promotes plain Arrow integer columns containing nulls to float.
+    for name, col in zip(data.column_names, data.columns, strict=True):
+        if pa.types.is_integer(col.type) and col.null_count:
+            result._data[name] = result._data[name].astype(np.dtype("float64"))
+    return result
 
 
 DataFrame = make_final_proxy_type(
@@ -337,8 +372,11 @@ DataFrame = make_final_proxy_type(
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "plot": _FastSlowAttribute("plot", private=True),
         "sparse": _FastSlowAttribute("sparse", private=True),
-        # pandas' Arrow constructor applies its own dtype conversion policy.
-        "from_arrow": _FastSlowAttribute("from_arrow", private=PANDAS_GE_31),
+        "from_arrow": staticmethod(
+            _FunctionProxy(_dataframe_from_arrow, pd.DataFrame.from_arrow)
+        )
+        if PANDAS_GE_31
+        else _FastSlowAttribute("from_arrow"),
         "expanding": _FastSlowAttribute("expanding", private=True),
         "_AXIS_LEN": _FastSlowAttribute("_AXIS_LEN", private=True),
         "_AXIS_TO_AXIS_NUMBER": _FastSlowAttribute(

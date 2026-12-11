@@ -742,24 +742,107 @@ class DatetimeColumn(TemporalBaseColumn):
         )
 
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
+        if format is None and cudf.get_option("mode.pandas_compatible"):
+            return self.as_string_column(dtype)
+        return self._strftime_local(format, dtype, tz_aware=False)
+
+    def _strftime_local(
+        self, format: str, dtype: DtypeObj, *, tz_aware: bool
+    ) -> StringColumn:
         if len(self) == 0:
             return super().strftime(format, dtype)
+        if cudf.get_option(
+            "mode.pandas_compatible"
+        ) and self.null_count == len(self):
+            return cast("StringColumn", column_empty(len(self), dtype))
         if (
             cudf.get_option("mode.pandas_compatible")
+            and not isinstance(self.dtype, pd.ArrowDtype)
             and self.time_unit != "ns"
-            and self.null_count < len(self)
-            and not (
-                PANDAS_GE_31 and re.fullmatch(r"(?:[^%]|%[%mdHMS])*", format)
-            )
         ):
             unit = cast('Literal["s", "ms", "us"]', self.time_unit)
-            lower = int(np.datetime64("0000-01-01", unit).astype(np.int64))
-            if self._calendar_time.astype(np.dtype(np.int64)).min() < lower:
-                # pandas uses different year padding and restricts some
-                # directives for dates outside the Python datetime range.
-                raise NotImplementedError(
-                    "Formatting dates before year 0 is not supported"
+            ticks = self.astype(np.dtype("int64"))
+            lo, hi = ticks.minmax()
+            first = int(np.datetime64("0001-01-01", unit).astype(np.int64))
+            last = int(np.datetime64("10000-01-01", unit).astype(np.int64))
+            basic = (
+                format
+                in (
+                    "%Y-%m-%d",
+                    "%Y-%m-%d %H:%M:%S",
+                    "%Y-%m-%d %H:%M:%S.%f",
                 )
+                and not tz_aware
+            )
+            if (
+                lo < first
+                or hi >= last
+                or (
+                    basic
+                    and not PANDAS_GE_31
+                    and lo
+                    < int(np.datetime64("1000-01-01", unit).astype(np.int64))
+                )
+            ):
+                if not (
+                    basic
+                    or PANDAS_GE_31
+                    and re.fullmatch(r"(?:[^%]|%[%YmdHMSfN])*(?:%)?", format)
+                ):
+                    raise NotImplementedError(
+                        "strftime not yet supported for these dates and format"
+                    )
+                # Shift into a representative Gregorian cycle so libcudf's
+                # int16 calendar year also works for distant dates. Avoid
+                # subtracting a positive origin from a minimum int64 tick.
+                day = 86_400 * (
+                    1_000_000_000 // unit_to_nanoseconds_conversion[unit]
+                )
+                origin = int(np.datetime64("2000-01-01", "D").astype(np.int64))
+                cycle = 146_097 * day
+                years = ((ticks // day - origin) // 146_097) * 400
+                shifted = (
+                    ((ticks % cycle - origin * day) % cycle) + origin * day
+                ).astype(self.dtype)
+                return cast("DatetimeColumn", shifted)._strftime_year(
+                    format, dtype, years
+                )
+        return self._strftime_native(format, dtype)
+
+    def _strftime_year(
+        self, format: str, dtype: DtypeObj, years: ColumnBase
+    ) -> StringColumn:
+        # Keep escaped percent signs literal and substitute only real %Y
+        # directives. pandas 3.1 counts a negative sign in the field width.
+        chunks = [""]
+        for part in re.split(r"(%(?:.|$))", format, flags=re.DOTALL):
+            if part == "%Y":
+                chunks.append("")
+            else:
+                chunks[-1] += {"%N": "%9f", "%": "%%"}.get(part, part)
+        if len(chunks) == 1 and format:
+            return self._strftime_native(chunks[0], dtype)
+        year = (
+            self._get_dt_field(plc.datetime.DatetimeComponent.YEAR) + years
+        ).astype(pd.StringDtype(na_value=np.nan))
+        if PANDAS_GE_31:
+            year = cast("StringColumn", year).zfill(4)
+        parts = (
+            [] if format else [cast("StringColumn", year).slice_strings(0, 0)]
+        )
+        for i, chunk in enumerate(chunks):
+            if i:
+                parts.append(year)
+            if chunk:
+                parts.append(self._strftime_native(chunk, dtype))
+        result = parts[0]
+        for part in parts[1:]:
+            result = result + part
+        return cast(
+            "StringColumn", ColumnBase.create(result.plc_column, dtype)
+        )
+
+    def _strftime_native(self, format: str, dtype: DtypeObj) -> StringColumn:
         if re.search("%[aAbB]", format):
             names = self._strftime_names
         else:
@@ -820,6 +903,15 @@ class DatetimeColumn(TemporalBaseColumn):
                 format = format.split(" ")[0]
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
             dtype = np.dtype("object")
+        if cudf.get_option("mode.pandas_compatible") and format.endswith(
+            ("%3f", "%6f")
+        ):
+            fraction = self.strftime(format[:-3] + "%f", dtype)
+            return (
+                fraction.slice_strings(0, -3)
+                if format.endswith("%3f")
+                else fraction
+            )
         return self.strftime(format, dtype)
 
     def _binaryop(self, other: ColumnBinaryOperand, op: str) -> ColumnBase:
@@ -1371,7 +1463,26 @@ class DatetimeTZColumn(DatetimeColumn):
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:
             return super().strftime(format, dtype)
+        if format is None and cudf.get_option("mode.pandas_compatible"):
+            raise NotImplementedError(
+                "Default timezone-aware formatting requires pandas"
+            )
         if re.search(r"(?<!%)%[zZ]", format):
+            if (
+                cudf.get_option("mode.pandas_compatible")
+                and self.time_unit != "ns"
+                and self.null_count < len(self)
+            ):
+                unit = cast('Literal["s", "ms", "us"]', self.time_unit)
+                lo, hi = self._local_time.astype(np.dtype("int64")).minmax()
+                if lo < int(
+                    np.datetime64("0001-01-01", unit).astype(np.int64)
+                ) or hi >= int(
+                    np.datetime64("10000-01-01", unit).astype(np.int64)
+                ):
+                    raise NotImplementedError(
+                        "strftime not yet supported for these dates and format"
+                    )
             # The cudf strftime kernel operates on raw timestamps and has no
             # knowledge of the column's timezone, so it would format ``%z`` as
             # ``+0000`` and ``%Z`` as ``UTC``. Materialize through pandas to
@@ -1384,7 +1495,7 @@ class DatetimeTZColumn(DatetimeColumn):
             )
         # No tz designator in the format; formatting on the local-time view
         # (wall-clock, tz-naive) produces the right answer.
-        return self._local_time.strftime(format, dtype)
+        return self._local_time._strftime_local(format, dtype, tz_aware=True)
 
     def as_datetime_column(
         self, dtype: pd.ArrowDtype | pd.DatetimeTZDtype

@@ -5348,6 +5348,15 @@ class DatetimeProperties(BaseDatelikeProperties):
             even if ``%z`` is not specified.
         """
 
+        if (
+            date_format is None
+            and cudf.get_option("mode.pandas_compatible")
+            and not isinstance(self.series.dtype, pd.ArrowDtype)
+        ):
+            return self._return_result_like_self(
+                self.series._column.strftime(None, dtype=DEFAULT_STRING_DTYPE)
+            )
+
         if not isinstance(date_format, str):
             raise TypeError(
                 f"'date_format' must be str, not {type(date_format)}"

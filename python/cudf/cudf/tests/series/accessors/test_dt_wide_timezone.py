@@ -7,6 +7,7 @@ import pyarrow as pa
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
 
 
@@ -108,3 +109,35 @@ def test_format_negative_years_native(unit, fmt, expected):
     assert (
         cudf.Series(values).dt.strftime(fmt).to_arrow().to_pylist() == expected
     )
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+@pytest.mark.parametrize(
+    "fmt", [None, "%Y-%m-%d", "%Y-%m-%d %H:%M:%S.%f", "%Y/%%Y/%Y %f %N"]
+)
+def test_strftime_mixed_astronomical_years(unit, fmt):
+    values = np.array(
+        [
+            "-40000-03-01",
+            "-0020-02-29",
+            "0000-01-01",
+            "0020-01-02",
+            "2024-05-06T08:09:10.123",
+            "44000-02-29",
+            "NaT",
+        ],
+        dtype=f"datetime64[{unit}]",
+    )
+    expected = pd.DatetimeIndex(values)
+    actual = cudf.DatetimeIndex(values)
+    with cudf.option_context("mode.pandas_compatible", True):
+        if not PANDAS_GE_31 and fmt == "%Y/%%Y/%Y %f %N":
+            for source in (expected, actual):
+                with pytest.raises(
+                    NotImplementedError, match="strftime not yet supported"
+                ):
+                    source.strftime(fmt)
+            return
+        pd.testing.assert_index_equal(
+            actual.strftime(fmt).to_pandas(), expected.strftime(fmt)
+        )

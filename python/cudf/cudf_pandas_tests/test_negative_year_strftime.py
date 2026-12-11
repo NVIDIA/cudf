@@ -6,11 +6,7 @@ import pandas as pd
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31
-from cudf.pandas.fast_slow_proxy import (
-    NotImplementedFallbackError,
-    TypeFallbackError,
-    _slow_arg,
-)
+from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError, _slow_arg
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
@@ -22,18 +18,7 @@ def test_negative_year_strftime_matches_pandas(unit, format, monkeypatch):
     )
     with disable_module_accelerator():
         expected = pd.Series(values).dt.strftime(format)
-    if PANDAS_GE_31:
-        with monkeypatch.context() as strict:
-            strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-            expected_error = (
-                TypeFallbackError
-                if format is None
-                else NotImplementedFallbackError
-            )
-            with pytest.raises(
-                expected_error, match="function called was strftime"
-            ):
-                pd.Series(values).dt.strftime(format)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = pd.Series(values).dt.strftime(format)
 
     with disable_module_accelerator():
@@ -60,12 +45,7 @@ def test_negative_local_year_strftime_matches_pandas(monkeypatch):
 
     with disable_module_accelerator():
         expected = format_values()
-    with monkeypatch.context() as strict:
-        strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
-        with pytest.raises(
-            NotImplementedFallbackError, match="Formatting dates before year 0"
-        ):
-            format_values()
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     actual = format_values()
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
@@ -82,3 +62,21 @@ def test_negative_year_month_day_stays_on_gpu(monkeypatch):
     result = pd.Series(values).dt.strftime("%m-%d")
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(result), expected)
+
+
+@pytest.mark.parametrize("fmt", ["%z", "%Z", "%j"])
+def test_unsupported_historical_timezone_format_stops_before_host(
+    fmt, monkeypatch
+):
+    values = np.array(["-0020-01-01", "2024-01-01", "NaT"], dtype="M8[s]")
+    source = pd.Series(values).dt.tz_localize("UTC")
+    with monkeypatch.context() as strict:
+        strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(
+            NotImplementedFallbackError, match="strftime not yet supported"
+        ):
+            source.dt.strftime(fmt)
+    with pytest.raises(
+        NotImplementedError, match="strftime not yet supported"
+    ):
+        source.dt.strftime(fmt)

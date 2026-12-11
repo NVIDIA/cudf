@@ -13,6 +13,8 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <stdexcept>
+
 namespace cudf::detail {
 namespace {
 
@@ -144,6 +146,9 @@ std::unique_ptr<column> optimized_unbounded_window(table_view const& group_keys,
                                                    cuda::stream_ref stream,
                                                    cudf::memory_resources mr)
 {
+  CUDF_EXPECTS(cudf::detail::get_nan_semantics(aggr) != nan_semantics::TOTALLY_ORDERED,
+               "Rolling windows do not yet support nan_semantics::TOTALLY_ORDERED.",
+               std::invalid_argument);
   return group_keys.num_columns() > 0
            ? aggregation_based_rolling_window(group_keys, input, aggr, stream, mr)
            : reduction_based_rolling_window(input, aggr, stream, mr);

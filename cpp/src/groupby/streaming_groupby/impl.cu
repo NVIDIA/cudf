@@ -175,6 +175,10 @@ void validate_requests(host_span<streaming_aggregation_request const> requests)
                  "Unsupported aggregation kind for streaming groupby. "
                  "ARGMIN/ARGMAX are not supported because row indices are batch-local.",
                  std::invalid_argument);
+    CUDF_EXPECTS(
+      cudf::detail::get_nan_semantics(*req.aggregation) != nan_semantics::TOTALLY_ORDERED,
+      "Streaming groupby does not yet support nan_semantics::TOTALLY_ORDERED.",
+      std::invalid_argument);
   }
 }
 

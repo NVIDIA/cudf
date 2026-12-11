@@ -21,6 +21,7 @@
 #include <cstdint>
 #include <limits>
 #include <source_location>
+#include <stdexcept>
 #include <string>
 #include <type_traits>
 #include <vector>
@@ -259,4 +260,24 @@ TYPED_TEST(GroupbyMinMaxNaNTest, Scan)
     keys, vals, expect_keys, vals_col{T{1}, NaN, NaN, NaN, T{2}, T{1}, T{1}}, std::move(min_agg));
   test_single_scan(
     keys, vals, expect_keys, vals_col{T{1}, NaN, NaN, NaN, T{2}, T{2}, T{3}}, std::move(max_agg));
+}
+
+TYPED_TEST(GroupbyMinMaxNaNTest, TotallyOrderedNotSupported)
+{
+  using T          = TypeParam;
+  auto const keys  = cudf::test::fixed_width_column_wrapper<int32_t>{0, 0, 1};
+  auto const vals  = cudf::test::fixed_width_column_wrapper<T>{T{1}, T{2}, T{3}};
+  auto const order = cudf::nan_semantics::TOTALLY_ORDERED;
+  cudf::groupby::groupby gb(cudf::table_view{{keys}});
+
+  std::vector<cudf::groupby::aggregation_request> requests(1);
+  requests[0].values = vals;
+  requests[0].aggregations.push_back(cudf::make_min_aggregation<cudf::groupby_aggregation>(order));
+  EXPECT_THROW(gb.aggregate(requests), std::invalid_argument);
+
+  std::vector<cudf::groupby::scan_request> scan_requests(1);
+  scan_requests[0].values = vals;
+  scan_requests[0].aggregations.push_back(
+    cudf::make_max_aggregation<cudf::groupby_scan_aggregation>(order));
+  EXPECT_THROW(gb.scan(scan_requests), std::invalid_argument);
 }

@@ -19,6 +19,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 from cudf.api.types import is_list_like, is_scalar
+from cudf.core._compat import distinguish_masked_float_nan
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -625,7 +626,21 @@ class GroupBy(Serializable, Reducible, Scannable):
         # erases below.
         self._obj_original = obj
         if get_option("mode.pandas_compatible"):
-            obj = obj.nans_to_nulls()
+            if any(
+                distinguish_masked_float_nan(col.dtype) for col in obj._columns
+            ):
+                # Masked floating columns carry an independent validity bitmap.
+                # A valid NaN participates in reductions even with skipna=True.
+                obj = obj._from_data_like_self(
+                    obj._data._from_columns_like_self(
+                        col.copy(deep=False)
+                        if distinguish_masked_float_nan(col.dtype)
+                        else col.nans_to_nulls()
+                        for col in obj._columns
+                    )
+                )
+            else:
+                obj = obj.nans_to_nulls()
         self.obj = obj
         self._as_index = as_index
         self._by = by.copy(deep=True) if isinstance(by, _Grouping) else by

@@ -19,3 +19,11 @@ def distinguish_arrow_nan(dtype: object) -> bool:
     return (
         uses_arrow_validity(dtype) and pd.options.future.distinguish_nan_and_na
     )
+
+
+def distinguish_masked_float_nan(dtype: object) -> bool:
+    return (
+        PANDAS_GE_31
+        and isinstance(dtype, (pd.Float32Dtype, pd.Float64Dtype))
+        and pd.options.future.distinguish_nan_and_na
+    )

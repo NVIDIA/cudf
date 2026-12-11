@@ -15,7 +15,11 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
-from cudf.core._compat import distinguish_arrow_nan, uses_arrow_validity
+from cudf.core._compat import (
+    distinguish_arrow_nan,
+    distinguish_masked_float_nan,
+    uses_arrow_validity,
+)
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -947,7 +951,9 @@ class NumericalColumn(NumericalBaseColumn):
             return self
 
         if cudf.get_option("mode.pandas_compatible"):
-            preserve_arrow_nan = distinguish_arrow_nan(dtype)
+            preserve_nan = distinguish_arrow_nan(
+                dtype
+            ) or distinguish_masked_float_nan(dtype)
             if (
                 is_pandas_nullable_extension_dtype(self.dtype)
                 and isinstance(dtype, np.dtype)
@@ -962,7 +968,7 @@ class NumericalColumn(NumericalBaseColumn):
                 not is_pandas_nullable_extension_dtype(self.dtype)
                 and is_pandas_nullable_extension_dtype(dtype)
                 and dtype.kind == "f"
-                and not preserve_arrow_nan
+                and not preserve_nan
             ):
                 res = self.nans_to_nulls().cast(dtype=dtype)
                 res._dtype = dtype
@@ -986,7 +992,7 @@ class NumericalColumn(NumericalBaseColumn):
                     is_pandas_nullable_extension_dtype(dtype)
                     and isinstance(self.dtype, np.dtype)
                     and self.dtype.kind == "f"
-                    and not preserve_arrow_nan
+                    and not preserve_nan
                 ):
                     # NaNs must become nulls before viewing as a masked dtype.
                     res = self.nans_to_nulls()

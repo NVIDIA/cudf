@@ -6,6 +6,7 @@ import pandas as pd
 import pytest
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq, assert_groupby_results_equal, assert_neq
 from cudf.testing._utils import assert_exceptions_equal
 
@@ -1543,3 +1544,23 @@ def test_groupby_series_reduce_min_count(min_count):
         got = gsr.groupby(gkeys).sum(min_count=min_count)
     expect = psr.groupby(pkeys).sum(min_count=min_count)
     assert_eq(expect, got)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize("method", ["sum", "prod"])
+def test_groupby_distinguishes_valid_nan_and_null(dtype, method):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", True),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        values = [1.0, np.nan, 3.0, pd.NA]
+        expected = pd.Series(values, dtype=dtype)
+        actual = cudf.Series(values, dtype=dtype)
+        pd.testing.assert_series_equal(actual.to_pandas(), expected)
+        keys = [0, 0, 1, 1]
+        expected = getattr(expected.groupby(keys), method)(skipna=False)
+        actual = getattr(actual.groupby(cudf.Series(keys)), method)(
+            skipna=False
+        )
+        pd.testing.assert_series_equal(actual.to_pandas(), expected)

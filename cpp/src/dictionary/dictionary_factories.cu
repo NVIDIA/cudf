@@ -23,7 +23,7 @@ struct dispatch_create_indices {
   template <cudf::concepts::index_type IndexType>
   std::unique_ptr<column> operator()(column_view const& indices,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr)
+                                     cudf::memory_resources mr)
   {
     CUDF_EXPECTS(
       cudf::is_signed<IndexType>(), "indices must be a signed type", std::invalid_argument);
@@ -32,9 +32,7 @@ struct dispatch_create_indices {
     return std::make_unique<column>(indices_view, stream, mr);
   }
   template <typename IndexType>
-  std::unique_ptr<column> operator()(column_view const&,
-                                     cuda::stream_ref,
-                                     rmm::device_async_resource_ref)
+  std::unique_ptr<column> operator()(column_view const&, cuda::stream_ref, cudf::memory_resources)
   {
     CUDF_FAIL("indices must be an integer type.");
   }
@@ -44,7 +42,7 @@ struct dispatch_create_indices {
 std::unique_ptr<column> make_dictionary_column(column_view const& keys_column,
                                                column_view const& indices_column,
                                                cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cudf::memory_resources mr)
 {
   CUDF_EXPECTS(!keys_column.has_nulls(), "keys column must not have nulls", std::invalid_argument);
 
@@ -60,7 +58,7 @@ std::unique_ptr<column> make_dictionary_column(column_view const& keys_column,
   children.emplace_back(std::move(keys_copy));
   return std::make_unique<column>(data_type{type_id::DICTIONARY32},
                                   indices_column.size(),
-                                  rmm::device_buffer{0, stream, mr},
+                                  cuda::device_buffer<std::byte>{stream, mr.get_output_mr()},
                                   std::move(null_mask),
                                   null_count,
                                   std::move(children));
@@ -82,12 +80,14 @@ std::unique_ptr<column> make_dictionary_column(std::unique_ptr<column> keys_colu
   std::vector<std::unique_ptr<column>> children;
   children.emplace_back(std::move(indices_column));
   children.emplace_back(std::move(keys_column));
-  return std::make_unique<column>(data_type{type_id::DICTIONARY32},
-                                  count,
-                                  rmm::device_buffer{},
-                                  std::move(null_mask),
-                                  null_count,
-                                  std::move(children));
+  return std::make_unique<column>(
+    data_type{type_id::DICTIONARY32},
+    count,
+    cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                   cudf::get_current_device_resource_ref()},
+    std::move(null_mask),
+    null_count,
+    std::move(children));
 }
 
 namespace {
@@ -122,7 +122,7 @@ struct make_signed_fn {
 std::unique_ptr<column> make_dictionary_column(std::unique_ptr<column> keys,
                                                std::unique_ptr<column> indices,
                                                cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cudf::memory_resources mr)
 {
   CUDF_EXPECTS(!keys->has_nulls(), "keys column must not have nulls", std::invalid_argument);
 
@@ -141,7 +141,7 @@ std::unique_ptr<column> make_dictionary_column(std::unique_ptr<column> keys,
     if (new_type == indices_type || cudf::size_of(new_type) == cudf::size_of(indices_type)) {
       return std::make_unique<column>(new_type,
                                       indices_size,
-                                      std::move(*(contents.data.release())),
+                                      std::move(*(contents.data)),
                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                       0);
     }
@@ -150,10 +150,8 @@ std::unique_ptr<column> make_dictionary_column(std::unique_ptr<column> keys,
     return cudf::detail::cast(cast_view, new_type, stream, mr);
   }();
 
-  return make_dictionary_column(std::move(keys),
-                                std::move(indices_column),
-                                std::move(*(contents.null_mask.release())),
-                                null_count);
+  return make_dictionary_column(
+    std::move(keys), std::move(indices_column), std::move(*(contents.null_mask)), null_count);
 }
 
 }  // namespace cudf

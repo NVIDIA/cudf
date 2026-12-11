@@ -15,6 +15,7 @@
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_uvector.hpp>
@@ -22,7 +23,7 @@
 
 #include <cub/block/block_reduce.cuh>
 #include <cuda/buffer>
-#include <cuda/std/algorithm>
+#include <cuda/std/algorithm.max.h>
 #include <cuda/std/cstdint>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -46,11 +47,13 @@ using hash_csr_primitive_equal = primitive_pair_equal;
 using hash_csr_non_nested_equal =
   pair_equal<decltype(std::declval<cudf::detail::row::equality::two_table_comparator const&>()
                         .template equal_to<false>(std::declval<hash_csr_dynamic_nulls>(),
-                                                  std::declval<null_equality>()))>;
+                                                  std::declval<null_equality>(),
+                                                  hash_csr_physical_equality_comparator{}))>;
 using hash_csr_nested_equal =
   pair_equal<decltype(std::declval<cudf::detail::row::equality::two_table_comparator const&>()
                         .template equal_to<true>(std::declval<hash_csr_dynamic_nulls>(),
-                                                 std::declval<null_equality>()))>;
+                                                 std::declval<null_equality>(),
+                                                 hash_csr_physical_equality_comparator{}))>;
 
 constexpr thread_index_type hash_csr_block_size = 256;
 constexpr thread_index_type hash_csr_warps_per_block =
@@ -339,7 +342,7 @@ CUDF_EXTERN_HASH_CSR_PROBE_COUNT(true, hash_csr_nested_equal, hash_csr_row_hashe
  * @return One offset per probe row plus the end offset, and the total number of output pairs
  */
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
-  device_span<size_type const> match_counts, cuda::stream_ref stream);
+  device_span<size_type const> match_counts, cuda::stream_ref stream, cudf::memory_resources mr);
 
 /**
  * @brief Emits the row index pairs of the probe rows from their output offsets and matching
@@ -357,6 +360,6 @@ hash_csr_retrieve(bool is_outer,
                   size_type left_index_offset,
                   std::size_t extra_capacity,
                   cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr);
+                  cudf::memory_resources mr);
 
 }  // namespace cudf::detail

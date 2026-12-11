@@ -37,7 +37,7 @@ struct find_index_fn {
   std::unique_ptr<scalar> operator()(dictionary_column_view const& input,
                                      scalar const& key,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
+                                     cudf::memory_resources mr) const
     requires(not cudf::concepts::dictionary<Element> and not cudf::concepts::nested<Element>)
   {
     auto const num_keys = input.keys_size();
@@ -52,7 +52,7 @@ struct find_index_fn {
     using ScalarType = cudf::scalar_type_t<Element>;
     auto const find_key =
       get_scalar_device_view(static_cast<ScalarType&>(const_cast<scalar&>(key)));
-    auto keys_view  = column_device_view::create(input.keys(), stream);
+    auto keys_view  = column_device_view::create(input.keys(), stream, mr.as_temporary());
     auto const keys = keys_view->begin<Element>();
 
     auto result   = std::make_unique<numeric_scalar<size_type>>(-1, true, stream, mr);
@@ -60,8 +60,8 @@ struct find_index_fn {
     auto tmp_size = std::size_t{0};
     CUDF_CUDA_TRY(cub::DeviceFind::FindIf(
       nullptr, tmp_size, keys, result->data(), find_fn, num_keys, stream.get()));
-    auto tmp = cuda::device_buffer<std::byte>(
-      stream, cudf::get_current_device_resource_ref(), tmp_size, cuda::no_init);
+    auto tmp =
+      cuda::device_buffer<std::byte>(stream, mr.get_temporary_mr(), tmp_size, cuda::no_init);
     CUDF_CUDA_TRY(cub::DeviceFind::FindIf(
       tmp.data(), tmp_size, keys, result->data(), find_fn, num_keys, stream.get()));
     if (result->value(stream) == num_keys) { result->set_valid_async(false, stream); }
@@ -72,7 +72,7 @@ struct find_index_fn {
   std::unique_ptr<scalar> operator()(dictionary_column_view const&,
                                      scalar const&,
                                      cuda::stream_ref,
-                                     rmm::device_async_resource_ref) const
+                                     cudf::memory_resources) const
     requires(cudf::concepts::dictionary<Element> or cudf::concepts::nested<Element>)
   {
     CUDF_FAIL(
@@ -85,7 +85,7 @@ struct find_index_fn {
 std::unique_ptr<scalar> get_index(dictionary_column_view const& dictionary,
                                   scalar const& key,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   if (dictionary.is_empty()) {
     return std::make_unique<numeric_scalar<int32_t>>(0, false, stream, mr);
@@ -101,7 +101,7 @@ std::unique_ptr<scalar> get_index(dictionary_column_view const& dictionary,
 std::unique_ptr<scalar> get_index(dictionary_column_view const& dictionary,
                                   scalar const& key,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::get_index(dictionary, key, stream, mr);

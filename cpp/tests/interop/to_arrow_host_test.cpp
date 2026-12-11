@@ -20,6 +20,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 
 #include <cuda/iterator>
 
@@ -27,6 +28,7 @@
 #include <cstdint>
 #include <numeric>
 #include <string_view>
+#include <tuple>
 
 using vector_of_columns = std::vector<std::unique_ptr<cudf::column>>;
 
@@ -41,13 +43,13 @@ bool is_valid(void const* validity_buffer, cudf::size_type index)
 }  // namespace
 
 struct BaseToArrowHostFixture : public cudf::test::BaseFixture {
-  template <typename T>
+  template <cudf::concepts::fixed_width T>
   void compare_subset(ArrowArrayView const* expected,
                       int64_t start_offset_expected,
                       ArrowArrayView const* actual,
                       int64_t start_offset_actual,
                       int64_t length)
-    requires(cudf::is_fixed_width<T>() and !std::is_same_v<T, bool>)
+    requires(not cudf::concepts::boolean<T>)
   {
     for (int64_t i = 0; i < length; ++i) {
       bool const is_null = ArrowArrayViewIsNull(expected, start_offset_expected + i);
@@ -61,13 +63,12 @@ struct BaseToArrowHostFixture : public cudf::test::BaseFixture {
     }
   }
 
-  template <typename T>
+  template <cudf::concepts::string_view T>
   void compare_subset(ArrowArrayView const* expected,
                       int64_t start_offset_expected,
                       ArrowArrayView const* actual,
                       int64_t start_offset_actual,
                       int64_t length)
-    requires(std::is_same_v<T, cudf::string_view>)
   {
     for (int64_t i = 0; i < length; ++i) {
       bool const is_null = ArrowArrayViewIsNull(expected, start_offset_expected + i);
@@ -333,6 +334,19 @@ TEST_F(ToArrowHostDeviceTest, Nullable)
   auto const after  = roundtripped->view().column(0);
 
   EXPECT_TRUE(after.nullable());
+}
+
+TEST_F(ToArrowHostDeviceTest, ListMetadataWithOneChild)
+{
+  // The child metadata of a list has one entry per child, offsets and element, or none
+  auto const lists = cudf::test::lists_column_wrapper<int32_t>{{1, 2}, {3}};
+  auto const tv    = cudf::table_view{{lists}};
+  auto meta        = cudf::column_metadata{"a"};
+  EXPECT_NO_THROW(std::ignore = cudf::to_arrow_schema(tv, std::vector{meta}));
+  meta.children_meta.emplace_back("offsets");
+  EXPECT_THROW(std::ignore = cudf::to_arrow_schema(tv, std::vector{meta}), cudf::logic_error);
+  meta.children_meta.emplace_back("element");
+  EXPECT_NO_THROW(std::ignore = cudf::to_arrow_schema(tv, std::vector{meta}));
 }
 
 TEST_F(ToArrowHostDeviceTest, EmptyDictionary)

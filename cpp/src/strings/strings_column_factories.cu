@@ -11,8 +11,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/utility>
@@ -23,7 +21,7 @@ namespace cudf {
 namespace strings::detail {
 
 CUDF_EXPORT std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_column(
-  device_span<size_type const> sizes, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  device_span<size_type const> sizes, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   return make_offsets_child_column(sizes.begin(), sizes.end(), stream, mr);
 }
@@ -31,7 +29,7 @@ CUDF_EXPORT std::pair<std::unique_ptr<column>, int64_t> make_offsets_child_colum
 std::vector<std::unique_ptr<column>> make_strings_column_batch(
   std::vector<cudf::device_span<string_index_pair const>> const& input,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   std::vector<std::pair<string_index_pair const*, size_type>> ranges;
   ranges.reserve(input.size());
@@ -47,7 +45,7 @@ std::vector<std::unique_ptr<column>> make_strings_column_batch(
 std::unique_ptr<column> make_strings_column(
   device_span<cuda::std::pair<char const*, size_type> const> strings,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return cudf::strings::detail::make_strings_column(strings.begin(), strings.end(), stream, mr);
@@ -56,7 +54,7 @@ std::unique_ptr<column> make_strings_column(
 std::vector<std::unique_ptr<column>> make_strings_column_batch(
   std::vector<cudf::device_span<cuda::std::pair<char const*, size_type> const>> const& input,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return cudf::strings::detail::make_strings_column_batch(input, stream, mr);
@@ -79,7 +77,7 @@ struct string_view_to_pair {
 std::unique_ptr<column> make_strings_column(device_span<string_view const> string_views,
                                             string_view null_placeholder,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
@@ -91,7 +89,7 @@ std::unique_ptr<column> make_strings_column(device_span<string_view const> strin
 
 std::unique_ptr<column> make_strings_column(size_type num_strings,
                                             std::unique_ptr<column> offsets_column,
-                                            rmm::device_buffer&& chars_buffer,
+                                            cuda::device_buffer<char>&& chars_buffer,
                                             size_type null_count,
                                             cuda::device_buffer<cudf::bitmask_type>&& null_mask)
 {
@@ -114,8 +112,8 @@ std::unique_ptr<column> make_strings_column(size_type num_strings,
 }
 
 std::unique_ptr<column> make_strings_column(size_type num_strings,
-                                            rmm::device_uvector<size_type>&& offsets,
-                                            rmm::device_uvector<char>&& chars,
+                                            cuda::device_buffer<size_type>&& offsets,
+                                            cuda::device_buffer<char>&& chars,
                                             cuda::device_buffer<cudf::bitmask_type>&& null_mask,
                                             size_type null_count)
 {
@@ -132,7 +130,7 @@ std::unique_ptr<column> make_strings_column(size_type num_strings,
   auto offsets_column = std::make_unique<column>(  //
     data_type{type_id::INT32},
     offsets_size,
-    offsets.release(),
+    std::move(offsets).template as_bytes<std::byte>(),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
     0);
 
@@ -142,7 +140,7 @@ std::unique_ptr<column> make_strings_column(size_type num_strings,
 
   return std::make_unique<column>(data_type{type_id::STRING},
                                   num_strings,
-                                  chars.release(),
+                                  std::move(chars),
                                   std::move(null_mask),
                                   null_count,
                                   std::move(children));

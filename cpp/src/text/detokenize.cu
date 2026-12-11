@@ -101,7 +101,8 @@ cuda::device_buffer<cudf::size_type> create_token_row_offsets(
     cudf::detail::count_if(cuda::counting_iterator<cudf::size_type>{0},
                            cuda::counting_iterator<cudf::size_type>{tokens_counts},
                            fn,
-                           stream);
+                           stream,
+                           mr.as_temporary());
 
   auto tokens_offsets = cuda::device_buffer<cudf::size_type>(
     stream, mr.get_output_mr(), output_count + 1, cuda::no_init);
@@ -110,7 +111,8 @@ cuda::device_buffer<cudf::size_type> create_token_row_offsets(
                               cuda::counting_iterator<cudf::size_type>{tokens_counts},
                               tokens_offsets.begin(),
                               fn,
-                              stream);
+                              stream,
+                              mr.as_temporary());
 
   // set the last element to the total number of tokens
   cudf::detail::cuda_memcpy<cudf::size_type>(
@@ -140,11 +142,11 @@ std::unique_ptr<cudf::column> detokenize(cudf::strings_column_view const& string
   if (tokens_counts == 0)  // if no input strings, return an empty column
     return cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING});
 
-  auto const temp_mr  = mr.get_temporary_mr();
-  auto strings_column = cudf::column_device_view::create(strings.parent(), stream, temp_mr);
+  auto strings_column =
+    cudf::column_device_view::create(strings.parent(), stream, mr.as_temporary());
   // the indices may not be in order so we need to build a sorted map
-  auto sorted_rows =
-    cudf::detail::stable_sorted_order(cudf::table_view({row_indices}), {}, {}, stream, temp_mr);
+  auto sorted_rows = cudf::detail::stable_sorted_order(
+    cudf::table_view({row_indices}), {}, {}, stream, mr.as_temporary());
   auto const d_row_map = sorted_rows->view().data<cudf::size_type>();
 
   // create offsets for the tokens for each output string
@@ -158,13 +160,13 @@ std::unique_ptr<cudf::column> detokenize(cudf::strings_column_view const& string
     detokenizer_fn{*strings_column, d_row_map, tokens_offsets.data(), d_separator},
     output_count,
     stream,
-    mr.get_output_mr());
+    mr);
 
   // make the output strings column from the offsets and chars column
   return cudf::make_strings_column(
     output_count,
     std::move(offsets_column),
-    chars.release(),
+    std::move(chars),
     0,
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr));
 }

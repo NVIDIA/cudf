@@ -10,6 +10,7 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/get_value.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/detail/char_tables.hpp>
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/detail/utilities.hpp>
@@ -17,9 +18,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/stream>
 #include <thrust/transform.h>
@@ -33,11 +32,12 @@ namespace {
 
 void populate_string_views(strings_column_view input,
                            device_span<string_view> output,
-                           cuda::stream_ref stream)
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
-  auto d_strings = column_device_view::create(input.parent(), stream);
+  auto d_strings = column_device_view::create(input.parent(), stream, mr.as_temporary());
 
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>{0},
                     cuda::counting_iterator<size_type>{input.size()},
                     output.begin(),
@@ -59,10 +59,11 @@ void populate_string_views(strings_column_view input,
  * @copydoc create_string_vector_from_column
  */
 cuda::device_buffer<string_view> create_string_vector_from_column(
-  cudf::strings_column_view const input, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  cudf::strings_column_view const input, cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto strings_vector = cuda::device_buffer<string_view>(stream, mr, input.size(), cuda::no_init);
-  populate_string_views(input, strings_vector, stream);
+  auto strings_vector =
+    cuda::device_buffer<string_view>(stream, mr.get_output_mr(), input.size(), cuda::no_init);
+  populate_string_views(input, strings_vector, stream, mr);
   return strings_vector;
 }
 
@@ -72,7 +73,7 @@ cuda::device_buffer<string_view> create_string_vector_from_column(
 std::unique_ptr<column> create_offsets_child_column(int64_t chars_bytes,
                                                     size_type count,
                                                     cuda::stream_ref stream,
-                                                    rmm::device_async_resource_ref mr)
+                                                    cudf::memory_resources mr)
 {
   auto const threshold = get_offset64_threshold();
   if (!is_large_strings_enabled()) {
@@ -211,15 +212,11 @@ std::pair<int64_t, int64_t> get_first_and_last_offset(cudf::strings_column_view 
 
 }  // namespace detail
 
-rmm::device_uvector<string_view> create_string_vector_from_column(
-  cudf::strings_column_view const strings,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+cuda::device_buffer<string_view> create_string_vector_from_column(
+  cudf::strings_column_view const strings, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  auto strings_vector = rmm::device_uvector<string_view>(strings.size(), stream, mr);
-  detail::populate_string_views(strings, strings_vector, stream);
-  return strings_vector;
+  return detail::create_string_vector_from_column(strings, stream, mr);
 }
 
 int64_t get_offset64_threshold() { return detail::get_offset64_threshold(); }

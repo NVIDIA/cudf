@@ -8,11 +8,14 @@
  * @brief cuDF-IO ORC writer class implementation
  */
 
+#include "calendar.cuh"
 #include "io/comp/compression.hpp"
 #include "io/orc/orc_gpu.hpp"
 #include "io/statistics/column_statistics.cuh"
+#include "orc_error.cuh"
 #include "writer_impl.hpp"
 
+#include <cudf/column/column.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.cuh>
 #include <cudf/detail/null_mask.hpp>
@@ -42,6 +45,7 @@
 #include <cuda/cmath>
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/algorithm.min.h>
 #include <cuda/std/climits>
 #include <cuda/std/limits>
 #include <cuda/std/optional>
@@ -218,6 +222,7 @@ class orc_column_view {
 
   void add_child(uint32_t child_idx) { children.emplace_back(child_idx); }
 
+  [[nodiscard]] auto const& view() const noexcept { return cudf_column; }
   auto type() const noexcept { return cudf_column.type(); }
   auto is_string() const noexcept { return cudf_column.type().id() == type_id::STRING; }
 
@@ -325,6 +330,9 @@ struct orc_table_view {
   cuda::device_buffer<orc_column_device_view> d_columns;
   std::vector<uint32_t> string_column_indices;
   cuda::device_buffer<uint32_t> d_string_column_indices;
+  std::vector<rmm::device_uvector<int32_t>> rebased_dates;
+  // Keep selectively compacted input alive through statistics persistence and sink writes.
+  std::vector<std::unique_ptr<column>> compacted_columns;
 
   [[nodiscard]] auto num_columns() const noexcept { return columns.size(); }
   [[nodiscard]] size_type num_rows() const noexcept
@@ -400,12 +408,16 @@ intermediate_statistics::intermediate_statistics(orc_table_view const& table,
 
 void persisted_statistics::persist(uint64_t num_table_rows,
                                    single_write_mode write_mode,
+                                   bool has_owned_input,
                                    intermediate_statistics&& intermediate_stats,
                                    cuda::stream_ref stream)
 {
   // Allocate before modifying any state
   std::optional<cuda::device_buffer<char>> string_pool;
-  if (num_table_rows > 0 and write_mode == single_write_mode::NO) {
+  // String statistics point into the input data. Copy them unless that data outlives the writer:
+  // chunked writes release their input between calls, and writer-owned (compacted) input is
+  // released at the end of each write, before the file footer statistics are merged.
+  if (num_table_rows > 0 and (write_mode == single_write_mode::NO or has_owned_input)) {
     // persist the strings in the chunks into a string pool and update pointers
     auto const num_chunks = static_cast<int>(intermediate_stats.stripe_stat_chunks.size());
     // min offset and max offset + 1 for total size
@@ -1292,7 +1304,6 @@ std::vector<StripeInformation> gather_stripes(size_t num_index_streams,
   }
 
   strm_desc->host_to_device_async(stream);
-  // TODO: use cub::DeviceMemcpy::Batched
   compact_orc_data_streams(*strm_desc, enc_data->streams, stream);
   strm_desc->device_to_host_async(stream);
   enc_data->streams.device_to_host(stream);
@@ -1328,6 +1339,7 @@ cudf::detail::hostdevice_vector<uint8_t> allocate_and_encode_blobs(
   cudf::detail::hostdevice_vector<statistics_merge_group>& stats_merge_groups,
   device_span<statistics_chunk const> stat_chunks,
   int num_stat_blobs,
+  bool write_legacy_timestamp_bounds,
   cuda::stream_ref stream)
 {
   // figure out the buffer size needed for protobuf format
@@ -1349,6 +1361,7 @@ cudf::detail::hostdevice_vector<uint8_t> allocate_and_encode_blobs(
                         stats_merge_groups.device_ptr(),
                         stat_chunks.data(),
                         num_stat_blobs,
+                        write_legacy_timestamp_bounds,
                         stream);
   stats_merge_groups.device_to_host_async(stream);
   blobs.device_to_host(stream);
@@ -1366,7 +1379,7 @@ cudf::detail::hostdevice_vector<uint8_t> allocate_and_encode_blobs(
     case TypeKind::FLOAT: return dtype_float32;
     case TypeKind::DOUBLE: return dtype_float64;
     case TypeKind::STRING: return dtype_string;
-    case TypeKind::DATE: return dtype_int32;
+    case TypeKind::DATE: return dtype_date32;
     case TypeKind::TIMESTAMP: return dtype_timestamp64;
     case TypeKind::DECIMAL: return dtype_decimal64;
     default: return dtype_none;
@@ -1376,15 +1389,19 @@ cudf::detail::hostdevice_vector<uint8_t> allocate_and_encode_blobs(
 /**
  * @brief Returns column statistics in an intermediate format.
  *
+ * Timestamp statistics are gathered from the writer's wall clock rather than the input instants.
+ *
  * @param stats_freq Frequency of statistics to be included in the output file
  * @param orc_table Table information to be written
  * @param segmentation stripe and rowgroup ranges
+ * @param timezone Timezone the file is written in
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @return The statistic information
  */
 intermediate_statistics gather_statistic_blobs(statistics_freq const stats_freq,
                                                orc_table_view const& orc_table,
                                                file_segmentation const& segmentation,
+                                               writer_timezone const& timezone,
                                                cuda::stream_ref stream)
 {
   auto const num_rowgroup_blobs     = segmentation.rowgroups.count();
@@ -1405,11 +1422,21 @@ intermediate_statistics gather_statistic_blobs(statistics_freq const stats_freq,
   auto rowgroup_stat_merge = rowgroup_merge.host_ptr();
   auto stripe_stat_merge   = stripe_merge.host_ptr();
 
+  // Empty when writing UTC, which leaves the input instants on the wall clock already
+  auto const transitions  = timezone.ut_offsets(stream);
+  auto const d_ut_offsets = timezone.is_utc(stream)
+                              ? ut_offset_table{}
+                              : ut_offset_table{transitions.column(0).data<timestamp_s>(),
+                                                transitions.column(1).data<duration_s>(),
+                                                transitions.num_rows()};
+
   for (auto const& column : orc_table.columns) {
     stats_column_desc* desc = &stat_desc[column.index()];
     desc->stats_dtype       = kind_to_stats_type(column.orc_kind());
     desc->num_rows          = column.size();
     desc->num_values        = column.size();
+    // Only timestamp statistics read the offsets, but every descriptor is set, to leave none unset
+    desc->ut_offsets = d_ut_offsets;
     if (desc->stats_dtype == dtype_timestamp64) {
       // Timestamp statistics are in milliseconds
       switch (column.scale()) {
@@ -1483,8 +1510,8 @@ intermediate_statistics gather_statistic_blobs(statistics_freq const stats_freq,
   auto rowgroup_blobs = [&]() -> std::vector<col_stats_blob> {
     if (not is_granularity_rowgroup) { return {}; }
 
-    cudf::detail::hostdevice_vector<uint8_t> blobs =
-      allocate_and_encode_blobs(rowgroup_merge, rowgroup_chunks, num_rowgroup_blobs, stream);
+    cudf::detail::hostdevice_vector<uint8_t> blobs = allocate_and_encode_blobs(
+      rowgroup_merge, rowgroup_chunks, num_rowgroup_blobs, timezone.is_utc(stream), stream);
 
     std::vector<col_stats_blob> rowgroup_blobs(num_rowgroup_blobs);
     for (size_t i = 0; i < num_rowgroup_blobs; i++) {
@@ -1507,13 +1534,17 @@ intermediate_statistics gather_statistic_blobs(statistics_freq const stats_freq,
  *
  * @param footer ORC footer containing stripe and type information
  * @param per_chunk_stats Persisted per-chunk statistics from `gather_statistic_blobs`
+ * @param timezone Timezone the file is written in
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @return The encoded statistic blobs
  */
 encoded_footer_statistics finish_statistic_blobs(Footer const& footer,
                                                  persisted_statistics& per_chunk_stats,
+                                                 writer_timezone const& timezone,
                                                  cuda::stream_ref stream)
 {
+  auto const write_legacy_timestamp_bounds = timezone.is_utc(stream);
+
   auto stripe_size_iter = cuda::transform_iterator(per_chunk_stats.stripe_stat_merge.begin(),
                                                    [](auto const& s) { return s.size(); });
 
@@ -1545,8 +1576,8 @@ encoded_footer_statistics finish_statistic_blobs(Footer const& footer,
     stats_merge.host_to_device_async(stream);
 
     // Encode and return
-    cudf::detail::hostdevice_vector<uint8_t> hd_file_blobs =
-      allocate_and_encode_blobs(stats_merge, d_stat_chunks, num_file_blobs, stream);
+    cudf::detail::hostdevice_vector<uint8_t> hd_file_blobs = allocate_and_encode_blobs(
+      stats_merge, d_stat_chunks, num_file_blobs, write_legacy_timestamp_bounds, stream);
 
     // Copy blobs to host (actual size)
     std::vector<col_stats_blob> file_blobs(num_file_blobs);
@@ -1598,8 +1629,12 @@ encoded_footer_statistics finish_statistic_blobs(Footer const& footer,
   auto const d_srcs = cudf::detail::make_device_buffer_async(h_srcs, stream, mr);
   auto const d_dsts = cudf::detail::make_device_buffer_async(h_dsts, stream, mr);
   auto const d_lens = cudf::detail::make_device_buffer_async(h_lens, stream, mr);
-  cudf::detail::batched_memcpy_async(
-    d_srcs.begin(), d_dsts.begin(), d_lens.begin(), d_srcs.size(), stream);
+  cudf::detail::batched_memcpy_async(d_srcs.begin(),
+                                     d_dsts.begin(),
+                                     d_lens.begin(),
+                                     d_srcs.size(),
+                                     stream,
+                                     cudf::get_current_device_resource_ref());
 
   auto file_stats_merge =
     cudf::detail::make_host_vector<statistics_merge_group>(num_file_blobs, stream);
@@ -1621,8 +1656,8 @@ encoded_footer_statistics finish_statistic_blobs(Footer const& footer,
   detail::merge_group_statistics<detail::io_file_format::ORC>(
     file_stat_chunks, stat_chunks.data(), d_file_stats_merge, num_file_blobs, stream);
 
-  cudf::detail::hostdevice_vector<uint8_t> blobs =
-    allocate_and_encode_blobs(stats_merge, stat_chunks, num_blobs, stream);
+  cudf::detail::hostdevice_vector<uint8_t> blobs = allocate_and_encode_blobs(
+    stats_merge, stat_chunks, num_blobs, write_legacy_timestamp_bounds, stream);
 
   auto stripe_stat_merge = stats_merge.host_ptr();
 
@@ -2151,6 +2186,95 @@ hostdevice_2dvector<rowgroup_rows> calculate_rowgroup_bounds(orc_table_view cons
   return rowgroup_bounds;
 }
 
+/**
+ * @brief Compact sliced DATE inputs before allocating rebased data.
+ *
+ * Return both the owning columns and their table view so ownership remains explicit.
+ */
+[[nodiscard]] auto compact_legacy_date_inputs(table_view const& input,
+                                              orc_table_view const& orc_table,
+                                              host_2dspan<rowgroup_rows const> bounds,
+                                              cuda::stream_ref stream)
+{
+  std::vector<bool> compact(input.num_columns(), false);
+  size_type root_index = -1;
+  for (auto const& col : orc_table.columns) {
+    if (not col.is_child()) { ++root_index; }
+    if (col.orc_kind() != DATE) { continue; }
+    auto const begin = bounds[0][col.index()].begin;
+    auto const end   = bounds[bounds.size().first - 1][col.index()].end;
+    if (begin != end and (col.view().offset() != 0 or begin != 0 or end != col.size())) {
+      compact[root_index] = true;
+    }
+  }
+  std::vector<std::unique_ptr<column>> owned_columns;
+  std::vector<column_view> views(input.begin(), input.end());
+  for (size_type index = 0; index < input.num_columns(); ++index) {
+    if (not compact[index]) { continue; }
+    auto& compacted = owned_columns.emplace_back(std::make_unique<column>(
+      input.column(index), stream, cudf::get_current_device_resource_ref()));
+    views[index]    = compacted->view();
+  }
+  return std::pair{std::move(owned_columns), table_view{views}};
+}
+
+/**
+ * @brief Rebase DATE leaves before encoding and statistics, preserving their null masks.
+ *
+ * Sliced DATE inputs are compacted before this function is called.
+ * Invalid dates share one device error flag, checked after processing all DATE leaves.
+ */
+void rebase_date_columns(orc_table_view& orc_table,
+                         host_2dspan<rowgroup_rows const> bounds,
+                         cuda::stream_ref stream)
+{
+  for (auto const& col : orc_table.columns) {
+    CUDF_EXPECTS(col.orc_kind() != TIMESTAMP,
+                 "Legacy ORC calendar does not support TIMESTAMP columns");
+  }
+  if (orc_table.num_rows() == 0) { return; }
+  kernel_error error_status(stream, cudf::get_current_device_resource_ref());
+  for (auto const& col : orc_table.columns) {
+    if (col.orc_kind() != DATE) { continue; }
+    auto const& view = col.view();
+    auto const begin = bounds[0][col.index()].begin;
+    auto const end   = bounds[bounds.size().first - 1][col.index()].end;
+    if (begin == end) { continue; }
+    auto& data         = orc_table.rebased_dates.emplace_back(view.size(), stream);
+    auto const columns = device_span<orc_column_device_view>{orc_table.d_columns};
+    auto const mask    = view.null_mask();
+    thrust::for_each_n(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+                       cuda::counting_iterator<size_type>{0},
+                       view.size(),
+                       [columns,
+                        idx = col.index(),
+                        mask,
+                        out          = data.data(),
+                        error_status = error_status.data()] __device__(auto row) -> void {
+                         auto const& column = columns[idx];
+                         if (not bit_value_or(mask, row, true)) {
+                           out[row] = 0;
+                           return;
+                         }
+                         auto const original = column.element<int32_t>(row);
+                         auto const rebased  = proleptic_to_hybrid_days(original);
+                         out[row]            = static_cast<int32_t>(rebased);
+                         if (not is_representable_as_hybrid_date(original, rebased)) {
+                           set_error(error_status, error_code::UNREPRESENTABLE_DATE);
+                         }
+                       });
+    auto const rebased_view = column_device_view::create(
+      column_view{view.type(), view.size(), data.data(), mask, view.null_count()}, stream);
+    cudf::detail::device_single_thread(
+      [columns, idx = col.index(), rebased = *rebased_view] __device__() {
+        static_cast<column_device_view&>(columns[idx]) = rebased;
+      },
+      stream);
+  }
+  CUDF_EXPECTS(error_status.value_sync(stream) == 0,
+               "DATE cannot be represented losslessly in the legacy ORC calendar");
+}
+
 // returns host vector of per-rowgroup sizes
 encoder_decimal_info decimal_chunk_sizes(orc_table_view& orc_table,
                                          file_segmentation const& segmentation,
@@ -2530,6 +2654,7 @@ struct stripe_stream_size_less {
  * @param max_stripe_size Maximum size of stripes in the output file
  * @param row_index_stride The row index stride
  * @param timezone Timezone that the written timestamps are relative to
+ * @param calendar Calendar used for DATE encoding and statistics
  * @param enable_dictionary Whether dictionary is enabled
  * @param sort_dictionaries Whether to sort the dictionaries
  * @param compression The compression format
@@ -2546,6 +2671,7 @@ auto convert_table_to_orc_data(table_view const& input,
                                stripe_size_limits max_stripe_size,
                                size_type row_index_stride,
                                writer_timezone const& timezone,
+                               CalendarKind calendar,
                                bool enable_dictionary,
                                bool sort_dictionaries,
                                compression_type compression,
@@ -2556,14 +2682,26 @@ auto convert_table_to_orc_data(table_view const& input,
                                data_sink const& out_sink,
                                cuda::stream_ref stream)
 {
-  auto const input_tview = table_device_view::create(input, stream);
-
-  auto orc_table = make_orc_table_view(input, *input_tview, table_meta, stream);
+  auto input_tview     = table_device_view::create(input, stream);
+  auto orc_table       = make_orc_table_view(input, *input_tview, table_meta, stream);
+  auto rowgroup_bounds = calculate_rowgroup_bounds(orc_table, row_index_stride, stream);
+  if (calendar == CalendarKind::JULIAN_GREGORIAN and orc_table.num_rows() != 0) {
+    auto [compacted_columns, compacted_input] =
+      compact_legacy_date_inputs(input, orc_table, rowgroup_bounds.host_view(), stream);
+    if (not compacted_columns.empty()) {
+      input_tview     = table_device_view::create(compacted_input, stream);
+      orc_table       = make_orc_table_view(compacted_input, *input_tview, table_meta, stream);
+      rowgroup_bounds = calculate_rowgroup_bounds(orc_table, row_index_stride, stream);
+    }
+    orc_table.compacted_columns = std::move(compacted_columns);
+  }
 
   // This is unused but it holds memory buffers for later access thus needs to be kept alive.
   [[maybe_unused]] auto const pd_masks = init_pushdown_null_masks(orc_table, stream);
 
-  auto rowgroup_bounds = calculate_rowgroup_bounds(orc_table, row_index_stride, stream);
+  if (calendar == CalendarKind::JULIAN_GREGORIAN) {
+    rebase_date_columns(orc_table, rowgroup_bounds.host_view(), stream);
+  }
 
   [[maybe_unused]] auto const rg_char_counts_data =
     set_rowgroup_char_counts(orc_table, rowgroup_bounds, stream);
@@ -2699,7 +2837,8 @@ auto convert_table_to_orc_data(table_view const& input,
 
   auto bounce_buffer = cudf::detail::make_pinned_vector_async<uint8_t>(max_out_stream_size, stream);
 
-  auto intermediate_stats = gather_statistic_blobs(stats_freq, orc_table, segmentation, stream);
+  auto intermediate_stats =
+    gather_statistic_blobs(stats_freq, orc_table, segmentation, timezone, stream);
 
   return std::tuple{std::move(enc_data),
                     std::move(segmentation),
@@ -2726,6 +2865,21 @@ duration_s writer_timezone::compute_base_epoch(std::string_view timezone)
   return base_epoch_in_timezone(timezone);
 }
 
+table_view writer_timezone::ut_offsets(cuda::stream_ref stream) const
+{
+  if (transitions == nullptr) {
+    transitions = cudf::detail::make_timezone_transition_table(
+      {}, name, stream, cudf::get_current_device_resource_ref());
+  }
+
+  return transitions->view();
+}
+
+bool writer_timezone::is_utc(cuda::stream_ref stream) const
+{
+  return ut_offsets(stream).num_rows() == 0;
+}
+
 writer_timezone::writer_timezone(std::string timezone)
   : name{std::move(timezone)}, base_epoch{compute_base_epoch(name)}
 {
@@ -2748,6 +2902,9 @@ writer::impl::impl(std::unique_ptr<data_sink> sink,
     _timezone(options.get_writer_timezone()),
     _out_sink(std::move(sink))
 {
+  if (options.get_calendar_kind() != CalendarKind::UNKNOWN_CALENDAR) {
+    _footer.calendar = options.get_calendar_kind();
+  }
   if (options.get_metadata()) {
     _table_meta = std::make_unique<table_input_metadata>(*options.get_metadata());
   }
@@ -2772,6 +2929,9 @@ writer::impl::impl(std::unique_ptr<data_sink> sink,
     _timezone(options.get_writer_timezone()),
     _out_sink(std::move(sink))
 {
+  if (options.get_calendar_kind() != CalendarKind::UNKNOWN_CALENDAR) {
+    _footer.calendar = options.get_calendar_kind();
+  }
   if (options.get_metadata()) {
     _table_meta = std::make_unique<table_input_metadata>(*options.get_metadata());
   }
@@ -2820,6 +2980,7 @@ void writer::impl::write(table_view const& input)
                               _max_stripe_size,
                               _row_index_stride,
                               _timezone,
+                              _footer.calendar.value_or(CalendarKind::PROLEPTIC_GREGORIAN),
                               _enable_dictionary,
                               _sort_dictionaries,
                               _compression,
@@ -2846,8 +3007,11 @@ void writer::impl::write(table_view const& input)
 
   // Everything that may run out of memory happens before output starts, so failures up to here
   // are retryable.
-  _persisted_stripe_statistics.persist(
-    orc_table.num_rows(), _single_write_mode, std::move(intermediate_stats), _stream);
+  _persisted_stripe_statistics.persist(orc_table.num_rows(),
+                                       _single_write_mode,
+                                       not orc_table.compacted_columns.empty(),
+                                       std::move(intermediate_stats),
+                                       _stream);
 
   // Output may be partially written from here on.
   _state = writer_state::FAILED;
@@ -3028,7 +3192,7 @@ void writer::impl::close()
 
   std::optional<encoded_footer_statistics> statistics;
   if (_stats_freq != statistics_freq::STATISTICS_NONE) {
-    statistics = finish_statistic_blobs(_footer, _persisted_stripe_statistics, _stream);
+    statistics = finish_statistic_blobs(_footer, _persisted_stripe_statistics, _timezone, _stream);
   }
 
   // Output may be partially written from here on.
@@ -3081,6 +3245,15 @@ void writer::impl::close()
   }
 
   _persisted_stripe_statistics.clear();
+
+  // Some callers pass TIMESTAMP data already rebased to the legacy calendar.
+  // Without an explicit choice, preserve the reader's existing calendar fallback for such files.
+  if (not _footer.calendar.has_value() and
+      std::none_of(_footer.types.begin(), _footer.types.end(), [](auto const& type) {
+        return type.kind == TIMESTAMP;
+      })) {
+    _footer.calendar = CalendarKind::PROLEPTIC_GREGORIAN;
+  }
 
   _footer.contentLength = _out_sink->bytes_written();
   std::transform(

@@ -19,6 +19,7 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
+#include <cuda/std/concepts>
 #include <cuda/std/limits>
 #include <cuda/std/tuple>
 #include <thrust/transform.h>
@@ -41,7 +42,7 @@ struct host_udf_reduction_example : cudf::reduce_host_udf {
     cudf::data_type output_dtype,
     std::optional<std::reference_wrapper<cudf::scalar const>> init,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override
+    cudf::memory_resources mr) const override
   {
     return cudf::double_type_dispatcher(
       input.type(), output_dtype, reduce_fn{}, input, output_dtype, init, stream, mr);
@@ -63,24 +64,20 @@ struct host_udf_reduction_example : cudf::reduce_host_udf {
     using InputType  = double;
     using OutputType = int64_t;
 
-    template <typename T,
-              typename U,
-              typename... Args,
-              CUDF_ENABLE_IF(!std::is_same_v<InputType, T> || !std::is_same_v<OutputType, U>)>
+    template <typename T, typename U, typename... Args>
+      requires(not cuda::std::same_as<InputType, T> or not cuda::std::same_as<OutputType, U>)
     std::unique_ptr<cudf::scalar> operator()(Args...) const
     {
       CUDF_FAIL("Unsupported input/output type.");
     }
 
-    template <typename T,
-              typename U,
-              CUDF_ENABLE_IF(std::is_same_v<InputType, T>&& std::is_same_v<OutputType, U>)>
+    template <cuda::std::same_as<InputType> T, cuda::std::same_as<OutputType> U>
     [[nodiscard]] std::unique_ptr<cudf::scalar> operator()(
       cudf::column_view const& input,
       cudf::data_type output_dtype,
       std::optional<std::reference_wrapper<cudf::scalar const>> init,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const
+      cudf::memory_resources mr) const
     {
       CUDF_EXPECTS(output_dtype == cudf::data_type{cudf::type_to_id<OutputType>()},
                    "Invalid output type.");
@@ -98,13 +95,14 @@ struct host_udf_reduction_example : cudf::reduce_host_udf {
         return InputType{0};
       }();
 
-      auto const input_dv_ptr = cudf::column_device_view::create(input, stream);
-      auto const result       = thrust::transform_reduce(rmm::exec_policy_nosync(stream),
-                                                   cuda::counting_iterator<cudf::size_type>{0},
-                                                   cuda::counting_iterator{input.size()},
-                                                   transform_fn{*input_dv_ptr},
-                                                   static_cast<OutputType>(init_value),
-                                                   cuda::std::plus<>{});
+      auto const input_dv_ptr = cudf::column_device_view::create(input, stream, mr.as_temporary());
+      auto const result =
+        thrust::transform_reduce(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+                                 cuda::counting_iterator<cudf::size_type>{0},
+                                 cuda::counting_iterator{input.size()},
+                                 transform_fn{*input_dv_ptr},
+                                 static_cast<OutputType>(init_value),
+                                 cuda::std::plus<>{});
 
       auto output = cudf::make_numeric_scalar(output_dtype, stream, mr);
       static_cast<cudf::scalar_type_t<OutputType>*>(output.get())->set_value(result, stream);
@@ -176,7 +174,7 @@ struct host_udf_segmented_reduction_example : cudf::segmented_reduce_host_udf {
     cudf::null_policy null_handling,
     std::optional<std::reference_wrapper<cudf::scalar const>> init,
     cuda::stream_ref stream,
-    rmm::device_async_resource_ref mr) const override
+    cudf::memory_resources mr) const override
   {
     return cudf::double_type_dispatcher(input.type(),
                                         output_dtype,
@@ -206,18 +204,14 @@ struct host_udf_segmented_reduction_example : cudf::segmented_reduce_host_udf {
     using InputType  = double;
     using OutputType = int64_t;
 
-    template <typename T,
-              typename U,
-              typename... Args,
-              CUDF_ENABLE_IF(!std::is_same_v<InputType, T> || !std::is_same_v<OutputType, U>)>
+    template <typename T, typename U, typename... Args>
+      requires(not cuda::std::same_as<InputType, T> or not cuda::std::same_as<OutputType, U>)
     std::unique_ptr<cudf::column> operator()(Args...) const
     {
       CUDF_FAIL("Unsupported input/output type.");
     }
 
-    template <typename T,
-              typename U,
-              CUDF_ENABLE_IF(std::is_same_v<InputType, T>&& std::is_same_v<OutputType, U>)>
+    template <cuda::std::same_as<InputType> T, cuda::std::same_as<OutputType> U>
     std::unique_ptr<cudf::column> operator()(
       cudf::column_view const& input,
       cudf::device_span<cudf::size_type const> offsets,
@@ -225,7 +219,7 @@ struct host_udf_segmented_reduction_example : cudf::segmented_reduce_host_udf {
       cudf::null_policy null_handling,
       std::optional<std::reference_wrapper<cudf::scalar const>> init,
       cuda::stream_ref stream,
-      rmm::device_async_resource_ref mr) const
+      cudf::memory_resources mr) const
     {
       CUDF_EXPECTS(output_dtype == cudf::data_type{cudf::type_to_id<OutputType>()},
                    "Invalid output type.");
@@ -248,16 +242,16 @@ struct host_udf_segmented_reduction_example : cudf::segmented_reduce_host_udf {
         return InputType{0};
       }();
 
-      auto const input_dv_ptr = cudf::column_device_view::create(input, stream);
+      auto const input_dv_ptr = cudf::column_device_view::create(input, stream, mr.as_temporary());
       auto output             = cudf::make_numeric_column(
-        output_dtype, num_segments, cudf::mask_state::UNALLOCATED, stream);
+        output_dtype, num_segments, cudf::mask_state::UNALLOCATED, stream, mr.as_temporary());
 
       // Store row index if it is valid, otherwise store a negative value denoting a null row.
       cuda::device_buffer<cudf::size_type> valid_idx(
-        stream, cudf::get_current_device_resource_ref(), num_segments, cuda::no_init);
+        stream, mr.get_temporary_mr(), num_segments, cuda::no_init);
 
       thrust::transform(
-        rmm::exec_policy_nosync(stream),
+        rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
         cuda::counting_iterator<cudf::size_type>{0},
         cuda::counting_iterator{num_segments},
         cuda::make_zip_iterator(output->mutable_view().begin<OutputType>(), valid_idx.begin()),

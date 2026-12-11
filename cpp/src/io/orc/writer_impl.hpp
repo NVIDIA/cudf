@@ -184,8 +184,21 @@ struct persisted_statistics {
     num_rows = 0;
   }
 
+  /**
+   * @brief Persists the intermediate statistics until the file footer is written.
+   *
+   * String min/max values are copied into an owned pool unless they reference user input that is
+   * guaranteed to outlive the writer (single-write mode without writer-owned input copies).
+   *
+   * @param num_table_rows Number of rows in the written table
+   * @param write_mode Whether this is a single-write (one-shot) or chunked writer
+   * @param has_owned_input Whether the statistics may reference input data owned by the writer
+   * @param intermediate_stats Statistics to persist
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   */
   void persist(uint64_t num_table_rows,
                single_write_mode write_mode,
+               bool has_owned_input,
                intermediate_statistics&& intermediate_stats,
                cuda::stream_ref stream);
 
@@ -217,6 +230,25 @@ struct writer_timezone {
   duration_s const base_epoch;
 
   /**
+   * @brief Returns this timezone's offsets from UT over time, reading them on the first call.
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   * @return Transition table, as returned by `make_timezone_transition_table`; empty when writing
+   * UTC, where the wall clock and the input instants coincide
+   */
+  table_view ut_offsets(cuda::stream_ref stream) const;
+
+  /**
+   * @brief Returns whether this timezone's wall clock coincides with the instants it is given.
+   *
+   * True for UTC and for aliases whose offset from UT is zero throughout, which have no transition
+   * to apply.
+   *
+   * @param stream CUDA stream used for device memory operations and kernel launches
+   */
+  [[nodiscard]] bool is_utc(cuda::stream_ref stream) const;
+
+  /**
    * @brief Resolves a timezone name into the epoch that timestamps are encoded relative to.
    *
    * Uses `base_epoch_in_timezone`, so the writer and the reader resolve the epoch the same way.
@@ -229,6 +261,8 @@ struct writer_timezone {
 
  private:
   [[nodiscard]] static duration_s compute_base_epoch(std::string_view timezone);
+
+  mutable std::unique_ptr<cudf::table> transitions;
 };
 
 enum class writer_state {

@@ -13,9 +13,9 @@
 #include <cudf/detail/groupby/groupby_helper.hpp>
 #include <cudf/detail/labeling/label_segments.cuh>
 #include <cudf/detail/sorting.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/span.hpp>
-
-#include <rmm/exec_policy.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -30,7 +30,10 @@
 
 #include <algorithm>
 #include <cstddef>
+#include <cstdint>
+#include <iterator>
 #include <utility>
+#include <vector>
 
 namespace cudf::groupby::detail {
 
@@ -44,6 +47,21 @@ size_type compact_group_offsets(bool* flags,
   auto const end =
     cudf::detail::copy_if(begin, begin + size, flags, offsets, cuda::std::identity{}, stream, mr);
   return static_cast<size_type>(end - offsets);
+}
+
+std::vector<column_view> as_integer_keys(table_view const& keys)
+{
+  std::vector<column_view> columns;
+  columns.reserve(keys.num_columns());
+  std::transform(keys.begin(), keys.end(), std::back_inserter(columns), [](column_view const& col) {
+    if (!cudf::is_chrono(col.type()) && !cudf::is_fixed_point(col.type())) { return col; }
+    switch (cudf::size_of(col.type())) {
+      case sizeof(int32_t): return cudf::bit_cast(col, data_type{type_id::INT32});
+      case sizeof(int64_t): return cudf::bit_cast(col, data_type{type_id::INT64});
+      default: return col;
+    }
+  });
+  return columns;
 }
 
 namespace {
@@ -64,7 +82,7 @@ void stabilize_rows(hash::grouped_keys& groups,
   auto const size       = static_cast<size_type>(groups.grouped_rows->size());
   // HashCSR determines group membership. Stably sorting those group IDs in input-row order
   // preserves the existing group offsets while restoring input order within each group.
-  auto const policy       = rmm::exec_policy_nosync(stream, mr.get_temporary_mr());
+  auto const policy       = cudf::detail::exec_policy_nosync(stream, mr);
   auto const filtered     = size != num_rows;
   auto const store_labels = keep_labels && !groups.group_labels;
   auto input_labels =
@@ -110,15 +128,13 @@ void stabilize_rows(hash::grouped_keys& groups,
   // exclusions, retain its exact-sized allocation for the sorted prefix instead.
   auto alternate_rows = cuda::device_buffer<size_type>(
     stream, mr.get_temporary_mr(), filtered ? num_rows : 0, cuda::no_init);
-  auto const end_bit =
-    cuda::std::bit_width(static_cast<cuda::std::uint32_t>(filtered ? num_groups : num_groups - 1));
-  auto const sorted = hash::sort_pairs(
+  auto const sorted = hash::sort_by_label(
     {row_labels, ordered_rows.data()},
     {row_labels == input_labels.data() ? ordered_labels.data() : input_labels.data(),
      filtered ? alternate_rows.data() : groups.grouped_rows->data()},
     num_rows,
-    0,
-    end_bit,
+    num_groups,
+    filtered,
     stream,
     mr);
   if (filtered) {
@@ -186,7 +202,7 @@ void groupby_helper::build_groups(bool need_grouped_rows,
 
   // Sorted keys already form contiguous groups in input order, so adjacent equality identifies
   // boundaries without sorting or hashing.
-  auto const policy = rmm::exec_policy_nosync(stream, mr.get_temporary_mr());
+  auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
   auto const size   = _keys.num_rows();
   auto rows = cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), size, cuda::no_init);
   thrust::sequence(policy, rows.begin(), rows.end(), size_type{0});
@@ -194,8 +210,8 @@ void groupby_helper::build_groups(bool need_grouped_rows,
     stream, mr.get_temporary_mr(), static_cast<std::size_t>(size) + 1, cuda::no_init);
   auto const num_groups = size == 0 ? size_type{0}
                           : cudf::detail::has_nested_columns(_keys)
-                            ? compute_nested_group_offsets(_keys, offsets, stream)
-                            : compute_group_offsets<false>(_keys, offsets, stream);
+                            ? compute_nested_group_offsets(_keys, offsets, stream, mr)
+                            : compute_group_offsets<false>(_keys, offsets, stream, mr);
   thrust::fill_n(policy, offsets.data() + num_groups, 1, size);
   // The first row of each group is its representative input row, which the group offset already
   // identifies.
@@ -274,7 +290,7 @@ device_span<size_type const> groupby_helper::group_labels(cuda::stream_ref strea
     if (!labels.empty()) {
       auto const offsets = group_offsets(stream, mr);
       cudf::detail::label_segments(
-        offsets.begin(), offsets.end(), labels.begin(), labels.end(), stream);
+        offsets.begin(), offsets.end(), labels.begin(), labels.end(), stream, mr.as_temporary());
     }
   }
   return *_groups->group_labels;
@@ -284,7 +300,7 @@ device_span<size_type const> groupby_helper::input_labels(cuda::stream_ref strea
                                                           cudf::memory_resources mr)
 {
   if (_input_labels) { return *_input_labels; }
-  auto const policy  = rmm::exec_policy_nosync(stream, mr.get_temporary_mr());
+  auto const policy  = cudf::detail::exec_policy_nosync(stream, mr);
   auto const& labels = group_labels(stream, mr);
   auto input         = std::make_unique<cuda::device_buffer<size_type>>(
     stream, mr.get_temporary_mr(), _keys.num_rows(), cuda::no_init);

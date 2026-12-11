@@ -6,6 +6,7 @@
 #pragma once
 
 #include "io/statistics/statistics.cuh"
+#include "io/utilities/kernel_error.hpp"
 #include "orc.hpp"
 
 #include <cudf/detail/cuco_helpers.hpp>
@@ -116,10 +117,11 @@ struct column_desc {
   uint32_t rowgroup_id;                    // row group position
   ColumnEncodingKind encoding_kind;        // column encoding kind
   TypeKind type_kind;                      // column data type
-  uint8_t dtype_len;          // data type length (for types that can be mapped to different sizes)
-  type_id dtype_id;           // TODO
-  int32_t decimal_scale;      // number of fractional decimal digits for decimal type
-  type_id timestamp_type_id;  // output timestamp type id (type_id::EMPTY by default)
+  uint8_t dtype_len;  // data type length (for types that can be mapped to different sizes)
+  bool convert_dates_to_proleptic;  // explicitly marked hybrid DATE values
+  type_id dtype_id;                 // output column type id
+  int32_t decimal_scale;            // number of fractional decimal digits for decimal type
+  type_id timestamp_type_id;        // output timestamp type id (type_id::EMPTY by default)
   column_validity_info parent_validity_info;  // consists of parent column valid_map and null count
   uint32_t* parent_null_count_prefix_sums;  // per-stripe prefix sums of parent column's null count
 };
@@ -305,6 +307,7 @@ void parse_row_group_index(row_group* row_groups,
  * @param[in] first_row Crop all rows below first_row
  * @param[in] row_groups Row group descriptors [rowgroup][column], empty if the row index is unused
  * @param[in] level Nesting level being decoded
+ * @param[out] error_status Sticky bitmask of errors during decode
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  */
 void decode_nulls_and_string_dictionaries(column_desc* chunks,
@@ -314,6 +317,7 @@ void decode_nulls_and_string_dictionaries(column_desc* chunks,
                                           int64_t first_row,
                                           device_2dspan<row_group> row_groups,
                                           size_t level,
+                                          kernel_error::pointer error_status,
                                           cuda::stream_ref stream);
 
 /**
@@ -330,7 +334,7 @@ void decode_nulls_and_string_dictionaries(column_desc* chunks,
  * @param[in] num_rowgroups Number of row groups in row index data
  * @param[in] rowidx_stride Row index stride
  * @param[in] level Current nesting level being processed
- * @param[out] error_count Number of errors during decode
+ * @param[out] error_status Sticky bitmask of errors during decode
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  */
 void decode_column_data(column_desc* chunks,
@@ -344,7 +348,7 @@ void decode_column_data(column_desc* chunks,
                         int64_t num_rowgroups,
                         size_type rowidx_stride,
                         size_t level,
-                        size_type* error_count,
+                        kernel_error::pointer error_status,
                         cuda::stream_ref stream);
 
 /**
@@ -482,12 +486,15 @@ void orc_init_statistics_buffersize(statistics_merge_group* groups,
  * @param[in,out] groups Statistics merge groups
  * @param[in,out] chunks Statistics data
  * @param[in] statistics_count Number of statistics buffers
+ * @param[in] write_legacy_timestamp_bounds Whether to write the pre-ORC-135 `minimum` and
+ * `maximum` timestamp fields alongside `minimumUtc` and `maximumUtc`
  * @param[in] stream CUDA stream used for device memory operations and kernel launches
  */
 void orc_encode_statistics(uint8_t* blob_bfr,
                            statistics_merge_group* groups,
                            statistics_chunk const* chunks,
                            uint32_t statistics_count,
+                           bool write_legacy_timestamp_bounds,
                            cuda::stream_ref stream);
 
 /**

@@ -12,17 +12,17 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/structs/utilities.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/scalar/scalar_device_view.cuh>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/std/concepts>
+#include <cuda/std/optional>
 #include <cuda/stream>
 #include <thrust/transform.h>
 
@@ -40,9 +40,7 @@ namespace {
 struct scalar_as_column_view {
   using return_type = typename std::pair<column_view, std::unique_ptr<column>>;
   template <cudf::concepts::fixed_width T>
-  return_type operator()(scalar const& s,
-                         cuda::stream_ref stream,
-                         rmm::device_async_resource_ref mr)
+  return_type operator()(scalar const& s, cuda::stream_ref stream, cudf::memory_resources mr)
   {
     auto& h_scalar_type_view = static_cast<cudf::scalar_type_t<T>&>(const_cast<scalar&>(s));
 
@@ -57,12 +55,17 @@ struct scalar_as_column_view {
     auto null_mask = cudf::detail::create_null_mask(1, cudf::mask_state::ALL_NULL, stream, mr);
     auto const* null_mask_ptr = null_mask.data();
     auto aux_col              = std::make_unique<column>(
-      data_type{type_id::INT8}, 0, rmm::device_buffer{}, std::move(null_mask), 1);
+      data_type{type_id::INT8},
+      0,
+      cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                                  cudf::get_current_device_resource_ref()},
+      std::move(null_mask),
+      1);
     auto col_v = column_view(s.type(), 1, h_scalar_type_view.data(), null_mask_ptr, 1);
     return std::pair{col_v, std::move(aux_col)};
   }
   template <typename T>
-  return_type operator()(scalar const&, cuda::stream_ref, rmm::device_async_resource_ref)
+  return_type operator()(scalar const&, cuda::stream_ref, cudf::memory_resources)
   {
     CUDF_FAIL("Unsupported type");
   }
@@ -70,7 +73,7 @@ struct scalar_as_column_view {
 // specialization for cudf::string_view
 template <>
 scalar_as_column_view::return_type scalar_as_column_view::operator()<cudf::string_view>(
-  scalar const& s, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  scalar const& s, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   using T                  = cudf::string_view;
   auto& h_scalar_type_view = static_cast<cudf::scalar_type_t<T>&>(const_cast<scalar&>(s));
@@ -96,19 +99,21 @@ scalar_as_column_view::return_type scalar_as_column_view::operator()<cudf::strin
     s.type(), 1, h_scalar_type_view.data(), null_mask_ptr, 1, 0, {offsets_column->view()});
   std::vector<std::unique_ptr<column>> children;
   children.push_back(std::move(offsets_column));
-  auto aux_col = std::make_unique<column>(data_type{type_id::INT8},
-                                          0,
-                                          rmm::device_buffer{},
-                                          std::move(null_mask),
-                                          1,
-                                          std::move(children));
+  auto aux_col =
+    std::make_unique<column>(data_type{type_id::INT8},
+                             0,
+                             cuda::device_buffer<std::byte>{
+                               cudf::get_default_stream(), cudf::get_current_device_resource_ref()},
+                             std::move(null_mask),
+                             1,
+                             std::move(children));
   return std::pair{col_v, std::move(aux_col)};
 }
 
 // specializing for struct column
 template <>
 scalar_as_column_view::return_type scalar_as_column_view::operator()<cudf::struct_view>(
-  scalar const& s, cuda::stream_ref stream, rmm::device_async_resource_ref mr)
+  scalar const& s, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   auto col = make_column_from_scalar(s, 1, stream, mr);
   return std::pair{col->view(), std::move(col)};
@@ -123,10 +128,7 @@ scalar_as_column_view::return_type scalar_as_column_view::operator()<cudf::struc
  * @return        pair with column_view and column containing any auxiliary data to create
  * column_view from scalar
  */
-auto scalar_to_column_view(
-  scalar const& scal,
-  cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+auto scalar_to_column_view(scalar const& scal, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   return type_dispatcher(scal.type(), scalar_as_column_view{}, scal, stream, mr);
 }
@@ -203,13 +205,14 @@ struct null_considering_binop {
                         cudf::size_type col_size,
                         cuda::stream_ref stream,
                         CompareFunc cfunc,
-                        OutT* out_col) const
+                        OutT* out_col,
+                        cudf::memory_resources mr) const
   {
     // Create binop functor instance
     compare_functor<LhsViewT, RhsViewT, OutT, CompareFunc> binop_func{lhsv, rhsv, cfunc};
 
     // Execute it on every element
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<cudf::size_type>{0},
                       cuda::counting_iterator{col_size},
                       out_col,
@@ -224,7 +227,7 @@ struct null_considering_binop {
                                      data_type output_type,
                                      cudf::size_type col_size,
                                      cuda::stream_ref stream,
-                                     rmm::device_async_resource_ref mr) const
+                                     cudf::memory_resources mr) const
   {
     // Create device views for inputs
     auto const lhs_dev_view = get_device_view(lhs);
@@ -235,7 +238,7 @@ struct null_considering_binop {
 
     // Shallow copy of the resultant strings
     cuda::device_buffer<cudf::string_view> out_col_strings(
-      stream, cudf::get_current_device_resource_ref(), col_size, cuda::no_init);
+      stream, mr.get_temporary_mr(), col_size, cuda::no_init);
 
     // Invalid output column strings - null rows
     cudf::string_view const invalid_str{nullptr, 0};
@@ -244,21 +247,19 @@ struct null_considering_binop {
     auto minmax_func = cuda::proclaim_return_type<cudf::string_view>(
       [op, invalid_str] __device__(
         bool lhs_valid, bool rhs_valid, cudf::string_view lhs_value, cudf::string_view rhs_value) {
-        if (!lhs_valid && !rhs_valid)
-          return invalid_str;
-        else if (lhs_valid && rhs_valid) {
-          return (op == binary_operator::NULL_MAX)
-                   ? cuda::maximum<cudf::string_view>()(lhs_value, rhs_value)
-                   : cuda::minimum<cudf::string_view>()(lhs_value, rhs_value);
-        } else if (lhs_valid)
-          return lhs_value;
-        else
-          return rhs_value;
+        auto const lhs    = lhs_valid ? cuda::std::optional{lhs_value} : cuda::std::nullopt;
+        auto const rhs    = rhs_valid ? cuda::std::optional{rhs_value} : cuda::std::nullopt;
+        auto const result = op == binary_operator::NULL_MAX ? cudf::detail::ops::null_max(lhs, rhs)
+                                                            : cudf::detail::ops::null_min(lhs, rhs);
+        if (!result.has_value()) { return invalid_str; }
+        // A valid empty string may carry a null data pointer, which make_strings_column would
+        // treat as the null placeholder. Normalize it to the canonical (non-null) empty string.
+        return result->empty() ? cudf::string_view{} : *result;
       });
 
     // Populate output column
     populate_out_col(
-      lhs_dev_view, rhs_dev_view, col_size, stream, minmax_func, out_col_strings.data());
+      lhs_dev_view, rhs_dev_view, col_size, stream, minmax_func, out_col_strings.data(), mr);
 
     // Create an output column with the resultant strings
     return cudf::make_strings_column(out_col_strings, invalid_str, stream, mr);
@@ -272,7 +273,7 @@ std::unique_ptr<column> string_null_min_max(scalar const& lhs,
                                             binary_operator op,
                                             data_type output_type,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   // hard-coded to only work with cudf::string_view so we don't explode compile times
   CUDF_EXPECTS(lhs.type().id() == cudf::type_id::STRING, "Invalid/Unsupported lhs datatype");
@@ -280,7 +281,7 @@ std::unique_ptr<column> string_null_min_max(scalar const& lhs,
   CUDF_EXPECTS(op == binary_operator::NULL_MAX or op == binary_operator::NULL_MIN,
                "Unsupported binary operation");
   if (rhs.is_empty()) return cudf::make_empty_column(output_type);
-  auto rhs_device_view = cudf::column_device_view::create(rhs, stream);
+  auto rhs_device_view = cudf::column_device_view::create(rhs, stream, mr.get_temporary_mr());
   return null_considering_binop{}(lhs, *rhs_device_view, op, output_type, rhs.size(), stream, mr);
 }
 
@@ -289,7 +290,7 @@ std::unique_ptr<column> string_null_min_max(column_view const& lhs,
                                             binary_operator op,
                                             data_type output_type,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   // hard-coded to only work with cudf::string_view so we don't explode compile times
   CUDF_EXPECTS(lhs.type().id() == cudf::type_id::STRING, "Invalid/Unsupported lhs datatype");
@@ -297,7 +298,7 @@ std::unique_ptr<column> string_null_min_max(column_view const& lhs,
   CUDF_EXPECTS(op == binary_operator::NULL_MAX or op == binary_operator::NULL_MIN,
                "Unsupported binary operation");
   if (lhs.is_empty()) return cudf::make_empty_column(output_type);
-  auto lhs_device_view = cudf::column_device_view::create(lhs, stream);
+  auto lhs_device_view = cudf::column_device_view::create(lhs, stream, mr.get_temporary_mr());
   return null_considering_binop{}(*lhs_device_view, rhs, op, output_type, lhs.size(), stream, mr);
 }
 
@@ -306,7 +307,7 @@ std::unique_ptr<column> string_null_min_max(column_view const& lhs,
                                             binary_operator op,
                                             data_type output_type,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   // hard-coded to only work with cudf::string_view so we don't explode compile times
   CUDF_EXPECTS(lhs.type().id() == cudf::type_id::STRING, "Invalid/Unsupported lhs datatype");
@@ -315,8 +316,8 @@ std::unique_ptr<column> string_null_min_max(column_view const& lhs,
                "Unsupported binary operation");
   CUDF_EXPECTS(lhs.size() == rhs.size(), "Column sizes do not match");
   if (lhs.is_empty()) return cudf::make_empty_column(output_type);
-  auto lhs_device_view = cudf::column_device_view::create(lhs, stream);
-  auto rhs_device_view = cudf::column_device_view::create(rhs, stream);
+  auto lhs_device_view = cudf::column_device_view::create(lhs, stream, mr.as_temporary());
+  auto rhs_device_view = cudf::column_device_view::create(rhs, stream, mr.as_temporary());
   return null_considering_binop{}(
     *lhs_device_view, *rhs_device_view, op, output_type, lhs.size(), stream, mr);
 }
@@ -327,48 +328,49 @@ void operator_dispatcher(mutable_column_view& out,
                          bool is_lhs_scalar,
                          bool is_rhs_scalar,
                          binary_operator op,
+                         nan_semantics semantics,
                          cuda::stream_ref stream)
 {
   // clang-format off
 switch (op) {
-case binary_operator::ADD:                  apply_binary_op<ops::Add>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::SUB:                  apply_binary_op<ops::Sub>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::MUL:                  apply_binary_op<ops::Mul>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::DIV:                  apply_binary_op<ops::Div>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::TRUE_DIV:             apply_binary_op<ops::TrueDiv>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::FLOOR_DIV:            apply_binary_op<ops::FloorDiv>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::MOD:                  apply_binary_op<ops::Mod>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::PYMOD:                apply_binary_op<ops::PyMod>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::POW:                  apply_binary_op<ops::Pow>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::INT_POW:               apply_binary_op<ops::IntPow>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
+case binary_operator::ADD:                  apply_binary_op<ops::Add>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::SUB:                  apply_binary_op<ops::Sub>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::MUL:                  apply_binary_op<ops::Mul>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::DIV:                  apply_binary_op<ops::Div>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::TRUE_DIV:             apply_binary_op<ops::TrueDiv>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::FLOOR_DIV:            apply_binary_op<ops::FloorDiv>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::MOD:                  apply_binary_op<ops::Mod>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::PYMOD:                apply_binary_op<ops::PyMod>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::POW:                  apply_binary_op<ops::Pow>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::INT_POW:               apply_binary_op<ops::IntPow>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
 case binary_operator::EQUAL:
 case binary_operator::NOT_EQUAL:
 if(out.type().id() != type_id::BOOL8) CUDF_FAIL("Output type of Comparison operator should be bool type");
-dispatch_equality_op(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, op, stream); break;
-case binary_operator::LESS:                 apply_binary_op<ops::Less>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::GREATER:              apply_binary_op<ops::Greater>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::LESS_EQUAL:           apply_binary_op<ops::LessEqual>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::GREATER_EQUAL:        apply_binary_op<ops::GreaterEqual>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::BITWISE_AND:          apply_binary_op<ops::BitwiseAnd>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::BITWISE_OR:           apply_binary_op<ops::BitwiseOr>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::BITWISE_XOR:          apply_binary_op<ops::BitwiseXor>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::LOGICAL_AND:          apply_binary_op<ops::LogicalAnd>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::LOGICAL_OR:           apply_binary_op<ops::LogicalOr>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
+dispatch_equality_op(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, op, semantics, stream); break;
+case binary_operator::LESS:                 apply_binary_op<ops::Less>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::GREATER:              apply_binary_op<ops::Greater>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::LESS_EQUAL:           apply_binary_op<ops::LessEqual>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::GREATER_EQUAL:        apply_binary_op<ops::GreaterEqual>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::BITWISE_AND:          apply_binary_op<ops::BitwiseAnd>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::BITWISE_OR:           apply_binary_op<ops::BitwiseOr>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::BITWISE_XOR:          apply_binary_op<ops::BitwiseXor>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::LOGICAL_AND:          apply_binary_op<ops::LogicalAnd>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::LOGICAL_OR:           apply_binary_op<ops::LogicalOr>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
 /*
 case binary_operator::GENERIC_BINARY:      // Cannot be compiled, should be called by jit::binary_operation
 */
-case binary_operator::SHIFT_LEFT:           apply_binary_op<ops::ShiftLeft>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::SHIFT_RIGHT:          apply_binary_op<ops::ShiftRight>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::SHIFT_RIGHT_UNSIGNED: apply_binary_op<ops::ShiftRightUnsigned>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::LOG_BASE:             apply_binary_op<ops::LogBase>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::ATAN2:                apply_binary_op<ops::ATan2>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::PMOD:                 apply_binary_op<ops::PMod>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::NULL_EQUALS:          apply_binary_op<ops::NullEquals>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::NULL_NOT_EQUALS:      apply_binary_op<ops::NullNotEquals>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::NULL_MAX:             apply_binary_op<ops::NullMax>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::NULL_MIN:             apply_binary_op<ops::NullMin>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::NULL_LOGICAL_AND:     apply_binary_op<ops::NullLogicalAnd>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
-case binary_operator::NULL_LOGICAL_OR:      apply_binary_op<ops::NullLogicalOr>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, stream); break;
+case binary_operator::SHIFT_LEFT:           apply_binary_op<ops::ShiftLeft>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::SHIFT_RIGHT:          apply_binary_op<ops::ShiftRight>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::SHIFT_RIGHT_UNSIGNED: apply_binary_op<ops::ShiftRightUnsigned>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::LOG_BASE:             apply_binary_op<ops::LogBase>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::ATAN2:                apply_binary_op<ops::ATan2>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::PMOD:                 apply_binary_op<ops::PMod>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::NULL_EQUALS:          apply_binary_op<ops::NullEquals>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::NULL_NOT_EQUALS:      apply_binary_op<ops::NullNotEquals>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::NULL_MAX:             apply_binary_op<ops::NullMax>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::NULL_MIN:             apply_binary_op<ops::NullMin>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::NULL_LOGICAL_AND:     apply_binary_op<ops::NullLogicalAnd>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
+case binary_operator::NULL_LOGICAL_OR:      apply_binary_op<ops::NullLogicalOr>(out, lhs, rhs, is_lhs_scalar, is_rhs_scalar, semantics, stream); break;
 default:;
 }
   // clang-format on
@@ -379,29 +381,37 @@ void binary_operation(mutable_column_view& out,
                       column_view const& lhs,
                       column_view const& rhs,
                       binary_operator op,
-                      cuda::stream_ref stream)
+                      nan_semantics semantics,
+                      cuda::stream_ref stream,
+                      cudf::memory_resources)
 {
-  operator_dispatcher(out, lhs, rhs, false, false, op, stream);
+  operator_dispatcher(out, lhs, rhs, false, false, op, semantics, stream);
 }
 // scalar_vector
 void binary_operation(mutable_column_view& out,
                       scalar const& lhs,
                       column_view const& rhs,
                       binary_operator op,
-                      cuda::stream_ref stream)
+                      nan_semantics semantics,
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
-  auto [lhsv, aux] = scalar_to_column_view(lhs, stream);
-  operator_dispatcher(out, lhsv, rhs, true, false, op, stream);
+  auto const temp_mr = mr.get_temporary_mr();
+  auto [lhsv, aux]   = scalar_to_column_view(lhs, stream, cudf::memory_resources{temp_mr, temp_mr});
+  operator_dispatcher(out, lhsv, rhs, true, false, op, semantics, stream);
 }
 // vector_scalar
 void binary_operation(mutable_column_view& out,
                       column_view const& lhs,
                       scalar const& rhs,
                       binary_operator op,
-                      cuda::stream_ref stream)
+                      nan_semantics semantics,
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
-  auto [rhsv, aux] = scalar_to_column_view(rhs, stream);
-  operator_dispatcher(out, lhs, rhsv, false, true, op, stream);
+  auto const temp_mr = mr.get_temporary_mr();
+  auto [rhsv, aux]   = scalar_to_column_view(rhs, stream, cudf::memory_resources{temp_mr, temp_mr});
+  operator_dispatcher(out, lhs, rhsv, false, true, op, semantics, stream);
 }
 
 namespace detail {
@@ -411,7 +421,8 @@ void apply_sorting_struct_binary_op(mutable_column_view& out,
                                     bool is_lhs_scalar,
                                     bool is_rhs_scalar,
                                     binary_operator op,
-                                    cuda::stream_ref stream)
+                                    cuda::stream_ref stream,
+                                    cudf::memory_resources mr)
 {
   CUDF_EXPECTS(lhs.type().id() == type_id::STRUCT && rhs.type().id() == type_id::STRUCT,
                "Both columns must be struct columns");
@@ -432,7 +443,8 @@ void apply_sorting_struct_binary_op(mutable_column_view& out,
         is_rhs_scalar,
         op,
         cudf::detail::row::equality::nan_equal_physical_equality_comparator{},
-        stream);
+        stream,
+        mr);
       break;
     case binary_operator::LESS:
       detail::apply_struct_binary_op<ops::Less>(
@@ -442,7 +454,8 @@ void apply_sorting_struct_binary_op(mutable_column_view& out,
         is_lhs_scalar,
         is_rhs_scalar,
         cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
-        stream);
+        stream,
+        mr);
       break;
     case binary_operator::GREATER:
       detail::apply_struct_binary_op<ops::Greater>(
@@ -452,7 +465,8 @@ void apply_sorting_struct_binary_op(mutable_column_view& out,
         is_lhs_scalar,
         is_rhs_scalar,
         cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
-        stream);
+        stream,
+        mr);
       break;
     case binary_operator::LESS_EQUAL:
       detail::apply_struct_binary_op<ops::LessEqual>(
@@ -462,7 +476,8 @@ void apply_sorting_struct_binary_op(mutable_column_view& out,
         is_lhs_scalar,
         is_rhs_scalar,
         cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
-        stream);
+        stream,
+        mr);
       break;
     case binary_operator::GREATER_EQUAL:
       detail::apply_struct_binary_op<ops::GreaterEqual>(
@@ -472,7 +487,8 @@ void apply_sorting_struct_binary_op(mutable_column_view& out,
         is_lhs_scalar,
         is_rhs_scalar,
         cudf::detail::row::lexicographic::sorting_physical_element_comparator{},
-        stream);
+        stream,
+        mr);
       break;
     default: CUDF_FAIL("Unsupported operator for structs");
   }

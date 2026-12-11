@@ -102,7 +102,6 @@ def test_rolling_preserves_index_ordering_metadata(spmd_engine_factory) -> None:
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )
@@ -140,7 +139,6 @@ def test_fixed_size_rolling_with_ordered_passthrough_metadata(
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )
@@ -323,6 +321,17 @@ def test_rolling_multirank_spmd(spmd_engine, tmp_path, kind) -> None:
         _write_rolling_source(source)
     source = _share_source_path(spmd_engine, source)
     _assert_rolling_result(spmd_engine, source, kind, "-2i")
+
+
+@pytest.mark.engine_params(["ray"])
+@pytest.mark.parametrize("kind", ["range", "count"])
+def test_rolling_multirank_ray(streaming_engine_factory, tmp_path, kind) -> None:
+    engine = streaming_engine_factory(
+        StreamingOptions(max_rows_per_partition=2, target_partition_size=32)
+    )
+    source = tmp_path / "rolling.parquet"
+    _write_rolling_source(source)
+    _assert_rolling_result(engine, source, kind, "-2i")
 
 
 @pytest.mark.spmd
@@ -542,25 +551,6 @@ def test_over_select(engine, expr):
         }
     )
     assert_gpu_result_equal(df.select(expr), engine=engine, check_row_order=True)
-
-
-def test_over_select_static_planning_falls_back(spmd_engine_factory) -> None:
-    engine = spmd_engine_factory(
-        StreamingOptions(
-            max_rows_per_partition=2,
-            dynamic_planning=None,
-            fallback_mode="warn",
-        )
-    )
-    df = pl.LazyFrame({"g": [1, 1, 2, 2, 2, 1], "x": [1, 2, 3, 4, 5, 6]})
-    q = df.select(pl.col("x").sum().over("g"))
-
-    with warns_on_spmd(
-        engine,
-        UserWarning,
-        match="This selection is not supported for multiple partitions.",
-    ):
-        assert_gpu_result_equal(q, engine=engine, check_row_order=True)
 
 
 def test_rolling_sum_over(engine):

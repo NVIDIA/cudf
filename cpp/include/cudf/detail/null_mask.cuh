@@ -8,6 +8,7 @@
 #include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/cuda.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -16,8 +17,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cooperative_groups.h>
 #include <cub/block/block_reduce.cuh>
@@ -238,7 +237,7 @@ size_type inplace_bitmask_binop(Binop op,
                                 cudf::memory_resources mr);
 
 template <typename Binop>
-rmm::device_uvector<size_type> inplace_segmented_bitmask_binop(
+cuda::device_buffer<size_type> inplace_segmented_bitmask_binop(
   Binop op,
   device_span<bitmask_type*> dest_masks,
   size_type dest_mask_size,
@@ -402,7 +401,7 @@ size_type inplace_bitmask_binop(Binop op,
  * to each segment after the AND operation
  */
 template <typename Binop>
-rmm::device_uvector<size_type> inplace_segmented_bitmask_binop(
+cuda::device_buffer<size_type> inplace_segmented_bitmask_binop(
   Binop op,
   device_span<bitmask_type*> dest_masks,
   size_type dest_mask_size,
@@ -426,7 +425,7 @@ rmm::device_uvector<size_type> inplace_segmented_bitmask_binop(
 
   auto const num_segments = static_cast<size_type>(segment_offsets.size() - 1);
   // The kernel accumulates into the null counts, so they have to start at zero
-  auto d_null_counts = cudf::detail::make_zeroed_device_uvector_async<size_type>(
+  auto d_null_counts = cudf::detail::make_zeroed_device_buffer_async<size_type>(
     num_segments, stream, mr.get_output_mr());
   auto const temp_mr = mr.get_temporary_mr();
   auto d_masks       = cudf::detail::make_device_buffer_async(masks, stream, temp_mr);
@@ -440,13 +439,14 @@ rmm::device_uvector<size_type> inplace_segmented_bitmask_binop(
     cudf::detail::div_rounding_up_safe<int>(dest_mask_size, block_size);
 
   // The number of waves was chosen empirically based on Parquet and segmented bitmask benchmarks.
-  auto constexpr target_waves    = 8;
-  auto blocks_per_multiprocessor = int{};
-  CUDF_CUDA_TRY(cudaOccupancyMaxActiveBlocksPerMultiprocessor(
-    &blocks_per_multiprocessor, segmented_offset_bitmask_binop<block_size, Binop>, block_size, 0));
+  auto constexpr target_waves = 8;
   auto const block_budget_per_segment =
-    target_waves * blocks_per_multiprocessor * cudf::detail::num_multiprocessors() / num_segments;
-  auto const blocks_per_segment = std::clamp(block_budget_per_segment, 1, blocks_to_cover_segment);
+    target_waves *
+    cudf::detail::max_resident_blocks(segmented_offset_bitmask_binop<block_size, Binop>,
+                                      block_size) /
+    num_segments;
+  auto const blocks_per_segment = static_cast<int>(
+    std::clamp<thread_index_type>(block_budget_per_segment, 1, blocks_to_cover_segment));
 
   segmented_offset_bitmask_binop<block_size>
     <<<num_segments * blocks_per_segment, block_size, 0, stream.get()>>>(op,
@@ -558,7 +558,7 @@ struct popcount {
 
 // Count set/unset bits in a segmented null mask, using offset iterators accessible by the device.
 template <typename OffsetIterator>
-rmm::device_uvector<size_type> segmented_count_bits(bitmask_type const* bitmask,
+cuda::device_buffer<size_type> segmented_count_bits(bitmask_type const* bitmask,
                                                     OffsetIterator first_bit_indices_begin,
                                                     OffsetIterator first_bit_indices_end,
                                                     OffsetIterator last_bit_indices_begin,
@@ -569,7 +569,8 @@ rmm::device_uvector<size_type> segmented_count_bits(bitmask_type const* bitmask,
   auto const num_ranges =
     static_cast<size_type>(std::distance(first_bit_indices_begin, first_bit_indices_end));
   auto const temp_mr = mr.get_temporary_mr();
-  rmm::device_uvector<size_type> d_bit_counts(num_ranges, stream, mr.get_output_mr());
+  cuda::device_buffer<size_type> d_bit_counts(
+    stream, mr.get_output_mr(), num_ranges, cuda::no_init);
 
   auto num_set_bits_in_word = cuda::transform_iterator(bitmask, popcount{});
   auto first_word_indices =
@@ -606,7 +607,7 @@ rmm::device_uvector<size_type> segmented_count_bits(bitmask_type const* bitmask,
         auto const end   = cuda::std::get<1>(segment);
         return end - begin;
       }));
-    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       segment_length_iterator,
                       segment_length_iterator + num_ranges,
                       d_bit_counts.data(),
@@ -714,7 +715,7 @@ std::vector<size_type> segmented_count_bits(
   auto const first_bit_indices_end = first_bit_indices_begin + num_segments;
   auto last_bit_indices_begin      = cuda::transform_iterator(
     cuda::counting_iterator<cudf::size_type>{0}, index_alternator{true, d_indices.data()});
-  rmm::device_uvector<size_type> d_bit_counts =
+  cuda::device_buffer<size_type> d_bit_counts =
     cudf::detail::segmented_count_bits(bitmask,
                                        first_bit_indices_begin,
                                        first_bit_indices_end,

@@ -20,8 +20,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/buffer>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -110,7 +108,7 @@ std::unique_ptr<column> filter_characters(
   filter_type keep_characters,
   string_scalar const& replacement,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   size_type strings_count = strings.size();
   if (strings_count == 0) return make_empty_column(type_id::STRING);
@@ -125,9 +123,9 @@ std::unique_ptr<column> filter_characters(
       return char_range{entry.first, entry.second};
     });
   cuda::device_buffer<char_range> table =
-    cudf::detail::make_device_buffer(htable, stream, cudf::get_current_device_resource_ref());
+    cudf::detail::make_device_buffer(htable, stream, mr.as_temporary());
 
-  auto d_strings = column_device_view::create(strings.parent(), stream);
+  auto d_strings = column_device_view::create(strings.parent(), stream, mr.as_temporary());
 
   // this utility calls the strip_fn to build the offsets and chars columns
   filter_fn ffn{*d_strings, keep_characters, table.cbegin(), table.cend(), d_replacement};
@@ -135,7 +133,7 @@ std::unique_ptr<column> filter_characters(
 
   return make_strings_column(strings_count,
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              strings.null_count(),
                              cudf::detail::copy_bitmask(strings.parent(), stream, mr));
 }
@@ -151,7 +149,7 @@ std::unique_ptr<column> filter_characters(
   filter_type keep_characters,
   string_scalar const& replacement,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::filter_characters(

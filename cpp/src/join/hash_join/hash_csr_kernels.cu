@@ -13,7 +13,9 @@
 
 #include <cooperative_groups.h>
 #include <cuda/iterator>
-#include <cuda/std/algorithm>
+#include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
+#include <cuda/std/algorithm.upper_bound.h>
 
 namespace cudf::detail {
 namespace {
@@ -121,17 +123,16 @@ struct padded_counts {
 }  // namespace
 
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
-  device_span<size_type const> match_counts, cuda::stream_ref stream)
+  device_span<size_type const> match_counts, cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto const temp_mr  = cudf::get_current_device_resource_ref();
   auto const num_rows = static_cast<size_type>(match_counts.size());
   // 64-bit indices keep the end offset's index in range when there are INT32_MAX probe rows
   auto const sizes = cuda::transform_iterator(cuda::counting_iterator<cuda::std::int64_t>{0},
                                               padded_counts{match_counts.data(), num_rows});
   cuda::device_buffer<cuda::std::int64_t> offsets(
-    stream, temp_mr, match_counts.size() + 1, cuda::no_init);
+    stream, mr.get_output_mr(), match_counts.size() + 1, cuda::no_init);
   auto const output_size = cudf::detail::sizes_to_offsets(
-    sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, temp_mr);
+    sizes, sizes + num_rows + 1, offsets.begin(), 0, stream, mr.as_temporary());
   return {std::move(offsets), static_cast<std::size_t>(output_size)};
 }
 
@@ -145,14 +146,14 @@ hash_csr_retrieve(bool is_outer,
                   size_type left_index_offset,
                   std::size_t extra_capacity,
                   cuda::stream_ref stream,
-                  rmm::device_async_resource_ref mr)
+                  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(offsets.size() == probe_groups.size() + 1,
                "Need one offset per probe row plus the end offset");
-  auto left_indices =
-    std::make_unique<rmm::device_uvector<size_type>>(output_size + extra_capacity, stream, mr);
-  auto right_indices =
-    std::make_unique<rmm::device_uvector<size_type>>(output_size + extra_capacity, stream, mr);
+  auto left_indices = std::make_unique<rmm::device_uvector<size_type>>(
+    output_size + extra_capacity, stream, mr.get_output_mr());
+  auto right_indices = std::make_unique<rmm::device_uvector<size_type>>(
+    output_size + extra_capacity, stream, mr.get_output_mr());
   left_indices->resize(output_size, stream);
   right_indices->resize(output_size, stream);
   cudf::prefetch::detail::prefetch(*left_indices, stream);

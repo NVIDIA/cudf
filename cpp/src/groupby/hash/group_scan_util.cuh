@@ -19,8 +19,10 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/structs/utilities.hpp>
 #include <cudf/detail/utilities/cast_functor.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/structs/struct_view.hpp>
+#include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -29,8 +31,6 @@
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
 #include <cuda/iterator>
@@ -60,12 +60,11 @@ template <aggregation::Kind K>
 struct group_scan_dispatcher {
   template <typename T>
   std::unique_ptr<column> operator()(column_view const& values,
-                                     size_type num_groups,
                                      cudf::device_span<cudf::size_type const> group_labels,
                                      cuda::stream_ref stream,
                                      cudf::memory_resources mr)
   {
-    return group_scan_functor<K, T>::invoke(values, num_groups, group_labels, stream, mr);
+    return group_scan_functor<K, T>::invoke(values, group_labels, stream, mr);
   }
 };
 
@@ -90,7 +89,6 @@ template <aggregation::Kind K, typename T>
   requires(is_group_scan_supported<K, T>())
 struct group_scan_functor<K, T> {
   static std::unique_ptr<column> invoke(column_view const& values,
-                                        size_type num_groups,
                                         cudf::device_span<cudf::size_type const> group_labels,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
@@ -115,7 +113,7 @@ struct group_scan_functor<K, T> {
 
     // Perform segmented scan.
     auto const do_scan = [&](auto const& inp_iter, auto const& out_iter, auto const& binop) {
-      thrust::inclusive_scan_by_key(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+      thrust::inclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
                                     group_labels.begin(),
                                     group_labels.end(),
                                     inp_iter,
@@ -143,7 +141,6 @@ template <aggregation::Kind K>
   requires(is_group_scan_supported<K, cudf::string_view>())
 struct group_scan_functor<K, cudf::string_view> {
   static std::unique_ptr<column> invoke(column_view const& values,
-                                        size_type num_groups,
                                         cudf::device_span<cudf::size_type const> group_labels,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
@@ -160,7 +157,7 @@ struct group_scan_functor<K, cudf::string_view> {
 
     // Perform segmented scan.
     auto const do_scan = [&](auto const& inp_iter, auto const& out_iter, auto const& binop) {
-      thrust::inclusive_scan_by_key(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+      thrust::inclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
                                     group_labels.begin(),
                                     group_labels.end(),
                                     inp_iter,
@@ -190,7 +187,6 @@ template <aggregation::Kind K>
   requires(is_group_scan_supported<K, cudf::struct_view>())
 struct group_scan_functor<K, cudf::struct_view> {
   static std::unique_ptr<column> invoke(column_view const& values,
-                                        size_type num_groups,
                                         cudf::device_span<cudf::size_type const> group_labels,
                                         cuda::stream_ref stream,
                                         cudf::memory_resources mr)
@@ -204,38 +200,37 @@ struct group_scan_functor<K, cudf::struct_view> {
     scan_struct_argminmax(
       values, group_labels, gather_map.data(), K == aggregation::MIN, stream, mr);
 
-    //
-    // Gather the children elements of the prefix min/max struct elements first.
-    //
-    // Typically, we should use `get_sliced_child` for each child column to properly handle the
-    // input if it is a sliced view. However, since the input to this function is just generated
-    // from groupby internal APIs which is never a sliced view, we just use `child_begin` and
-    // `child_end` iterators for simplicity.
-    auto scanned_children =
-      cudf::detail::gather(
-        table_view(std::vector<column_view>{values.child_begin(), values.child_end()}),
-        gather_map,
-        cudf::out_of_bounds_policy::DONT_CHECK,
-        cudf::negative_index_policy::NOT_ALLOWED,
-        stream,
-        mr)
-        ->release();
+    // Gather the children elements of the prefix min/max struct elements first. Presorted values
+    // may be a sliced view, so gather from the children sliced like the parent.
+    auto const structs_values = structs_column_view{values};
+    auto sliced_children      = std::vector<column_view>{};
+    for (size_type i = 0; i < values.num_children(); ++i) {
+      sliced_children.push_back(structs_values.get_sliced_child(i, stream));
+    }
+    auto scanned_children = cudf::detail::gather(table_view(sliced_children),
+                                                 gather_map,
+                                                 cudf::out_of_bounds_policy::DONT_CHECK,
+                                                 cudf::negative_index_policy::NOT_ALLOWED,
+                                                 stream,
+                                                 mr)
+                              ->release();
 
     // After gathering the children elements, we need to push down nulls from the root structs
-    // column to them.
+    // column to them. The copied null mask starts at the first row of a sliced view.
+    auto null_mask = cudf::detail::copy_bitmask(values, stream, mr);
     if (values.has_nulls()) {
       for (std::unique_ptr<column>& child : scanned_children) {
         child = structs::detail::superimpose_and_sanitize_nulls(
-          values.null_mask(), values.null_count(), std::move(child), stream, mr.get_output_mr());
+          null_mask.data(), values.null_count(), std::move(child), stream, mr);
       }
     }
 
     return create_structs_hierarchy(values.size(),
                                     std::move(scanned_children),
                                     values.null_count(),
-                                    cudf::detail::copy_bitmask(values, stream, mr.get_output_mr()),
+                                    std::move(null_mask),
                                     stream,
-                                    mr.get_output_mr());
+                                    mr);
   }
 };
 

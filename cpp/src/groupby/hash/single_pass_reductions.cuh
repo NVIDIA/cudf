@@ -29,7 +29,6 @@
 
 #include <cuda/buffer>
 #include <cuda/iterator>
-#include <cuda/std/algorithm>
 #include <cuda/std/cstdint>
 #include <cuda/std/functional>
 #include <cuda/std/tuple>
@@ -172,7 +171,7 @@ template <aggregation::Kind K>
 struct grouped_reduction_fn {
   template <typename T>
     requires(is_reduction_supported<T>(K) &&
-             (K == aggregation::SUM || K == aggregation::PRODUCT ||
+             (K == aggregation::SUM || K == aggregation::MEAN || K == aggregation::PRODUCT ||
               K == aggregation::SUM_OF_SQUARES || K == aggregation::MIN || K == aggregation::MAX))
   std::unique_ptr<column> operator()(reduction_context const& ctx,
                                      cuda::stream_ref stream,
@@ -291,12 +290,8 @@ struct grouped_reduction_fn {
     std::vector<std::unique_ptr<column>> children;
     children.push_back(std::move(sum_child));
     children.push_back(std::move(overflow_child));
-    return create_structs_hierarchy(ctx.num_groups,
-                                    std::move(children),
-                                    null_count,
-                                    std::move(null_mask),
-                                    stream,
-                                    mr.get_output_mr());
+    return create_structs_hierarchy(
+      ctx.num_groups, std::move(children), null_count, std::move(null_mask), stream, mr);
   }
 
   template <typename T>

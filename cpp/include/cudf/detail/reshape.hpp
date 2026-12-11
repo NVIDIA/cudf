@@ -29,14 +29,15 @@ std::unique_ptr<table> tile(table_view const& input,
  */
 std::unique_ptr<column> interleave_columns(table_view const& input,
                                            cuda::stream_ref,
-                                           rmm::device_async_resource_ref mr);
+                                           cudf::memory_resources mr);
 
 /**
  * @copydoc cudf::table_to_array
  */
 void table_to_array(table_view const& input,
                     device_span<cuda::std::byte> output,
-                    cuda::stream_ref stream = cudf::get_default_stream());
+                    cuda::stream_ref stream,
+                    cudf::memory_resources mr);
 
 }  // namespace detail
 }  // namespace cudf

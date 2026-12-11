@@ -10,11 +10,11 @@
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/utilities/batched_memcpy.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
-
-#include <rmm/exec_policy.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/functional>
 #include <cuda/iterator>
+#include <cuda/std/algorithm.min.h>
 
 namespace cudf::io::parquet::detail {
 
@@ -82,17 +82,19 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
   bool const has_repetition = s->setup.col.max_level[level_type::REPETITION] > 0;
   bool const process_nulls  = should_process_nulls(s);
 
-  auto const data_len   = cuda::std::distance(s->stream.data_start, s->stream.data_end);
-  auto const num_values = data_len / s->output_cvt.dtype_len_in;
+  auto const data_len = cuda::std::distance(s->stream.data_start, s->stream.data_end);
 
-  // Check malformed BYTE_STREAM_SPLIT pages
-  if (s->output_cvt.dtype_len_in <= 0 or data_len <= 0) {
+  // Check malformed BYTE_STREAM_SPLIT pages. Pages without non-null values have no value data, so
+  // the data stream size is checked below against each value read.
+  if (s->output_cvt.dtype_len_in <= 0) {
     cg::invoke_one(block, [&]() {
       set_error(static_cast<kernel_error::value_type>(decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE),
                 error_code);
     });
     return;
   }
+
+  auto const num_values = data_len / s->output_cvt.dtype_len_in;
 
   PageNestingDecodeInfo* nesting_info_base = s->nesting.nesting_info;
 
@@ -132,11 +134,13 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
       gpuDecodeLevels<lvl_buf_size, level_t>(s, sb, target_pos, rep, def, warp);
     } else {
       // WARP1..WARP3: Decode values
-      Type const dtype = s->setup.col.physical_type;
       src_pos += block.thread_rank() - warp.size();
 
       // The position in the output column/buffer
-      int dst_pos = sb->nz_idx[rolling_index<rolling_buf_size>(src_pos)];
+      // Only read nz_idx for positions below target_pos: warp 0 may be concurrently writing the
+      // entries at and beyond target_pos for the next iteration.
+      int dst_pos = 0;
+      if (src_pos < target_pos) { dst_pos = sb->nz_idx[rolling_index<rolling_buf_size>(src_pos)]; }
 
       // for the flat hierarchy case we will be reading from the beginning of the value stream,
       // regardless of the value of first_row. so adjust our destination offset accordingly.
@@ -153,65 +157,48 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 
       // target_pos will always be properly bounded by num_rows, but dst_pos may be negative (values
       // before first_row) in the flat hierarchy case.
-      if (src_pos < target_pos && dst_pos >= 0) {
-        // src_pos represents the logical row position we want to read from. But in the case of
-        // nested hierarchies, there is no 1:1 mapping of rows to values.  So our true read position
-        // has to take into account the # of values we have to skip in the page to get to the
-        // desired logical row.  For flat hierarchies, skipped_leaf_values will always be 0.
-        uint32_t val_src_pos = src_pos + skipped_leaf_values;
+      if (src_pos < target_pos) {
+        if (src_pos + skipped_leaf_values >= num_values) {
+          s->set_error_code(decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE);
+        } else if (dst_pos >= 0) {
+          // src_pos represents the logical row position we want to read from. But in the case of
+          // nested hierarchies, there is no 1:1 mapping of rows to values.  So our true read
+          // position has to take into account the # of values we have to skip in the page to get to
+          // the desired logical row.  For flat hierarchies, skipped_leaf_values will always be 0.
+          uint32_t val_src_pos = src_pos + skipped_leaf_values;
 
-        // nesting level that is storing actual leaf values
-        int leaf_level_index = s->setup.col.max_nesting_depth - 1;
+          // nesting level that is storing actual leaf values
+          int leaf_level_index = s->setup.col.max_nesting_depth - 1;
 
-        uint32_t dtype_len = s->output_cvt.dtype_len;
-        uint8_t const* src = s->stream.data_start + val_src_pos;
-        uint8_t* dst =
-          nesting_info_base[leaf_level_index].data_out + static_cast<size_t>(dst_pos) * dtype_len;
-        auto const is_decimal = s->setup.col.logical_type.has_value() and
-                                s->setup.col.logical_type->type == LogicalType::DECIMAL;
+          uint32_t dtype_len = s->output_cvt.dtype_len;
+          uint8_t const* src = s->stream.data_start + val_src_pos;
+          uint8_t* dst =
+            nesting_info_base[leaf_level_index].data_out + static_cast<size_t>(dst_pos) * dtype_len;
+          auto const is_decimal = s->setup.col.logical_type.has_value() and
+                                  s->setup.col.logical_type->type == LogicalType::DECIMAL;
 
-        // Note: non-decimal FIXED_LEN_BYTE_ARRAY will be handled in the string reader
-        if (is_decimal) {
-          switch (dtype) {
-            case Type::INT32: gpuOutputByteStreamSplit<int32_t>(dst, src, num_values); break;
-            case Type::INT64: gpuOutputByteStreamSplit<int64_t>(dst, src, num_values); break;
-            case Type::FIXED_LEN_BYTE_ARRAY:
-              if (s->output_cvt.dtype_len_in <= sizeof(int32_t)) {
-                *reinterpret_cast<int32_t*>(dst) =
-                  decode_big_endian_decimal<int32_t>(src, s->output_cvt.dtype_len_in, num_values);
-                break;
-              } else if (s->output_cvt.dtype_len_in <= sizeof(int64_t)) {
-                *reinterpret_cast<int64_t*>(dst) =
-                  decode_big_endian_decimal<int64_t>(src, s->output_cvt.dtype_len_in, num_values);
-                break;
-              } else if (s->output_cvt.dtype_len_in <= sizeof(__int128_t)) {
-                *reinterpret_cast<__int128_t*>(dst) = decode_big_endian_decimal<__int128_t>(
-                  src, s->output_cvt.dtype_len_in, num_values);
-                break;
-              }
-              // unsupported decimal precision
-              [[fallthrough]];
-
-            default: s->set_error_code(decode_error::UNSUPPORTED_ENCODING);
-          }
-        } else if (dtype_len == 8) {
-          if (s->output_cvt.dtype_len_in == 4) {
-            // Reading INT32 TIME_MILLIS into 64-bit DURATION_MILLISECONDS
-            // TIME_MILLIS is the only duration type stored as int32:
-            // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#deprecated-time-convertedtype
+          // Note: non-decimal FIXED_LEN_BYTE_ARRAY will be handled in the string reader
+          if (is_decimal) {
+            read_byte_stream_split_decimal(s, src, num_values, dst);
+          } else if (dtype_len == 8) {
+            if (s->output_cvt.dtype_len_in == 4) {
+              // Reading INT32 TIME_MILLIS into 64-bit DURATION_MILLISECONDS
+              // TIME_MILLIS is the only duration type stored as int32:
+              // https://github.com/apache/parquet-format/blob/master/LogicalTypes.md#deprecated-time-convertedtype
+              gpuOutputByteStreamSplit<int32_t>(dst, src, num_values);
+              // zero out most significant bytes
+              memset(dst + 4, 0, 4);
+            } else if (s->output_cvt.ts_scale) {
+              gpuOutputSplitInt64Timestamp(
+                reinterpret_cast<int64_t*>(dst), src, num_values, s->output_cvt.ts_scale);
+            } else {
+              gpuOutputByteStreamSplit<int64_t>(dst, src, num_values);
+            }
+          } else if (dtype_len == 4) {
             gpuOutputByteStreamSplit<int32_t>(dst, src, num_values);
-            // zero out most significant bytes
-            memset(dst + 4, 0, 4);
-          } else if (s->output_cvt.ts_scale) {
-            gpuOutputSplitInt64Timestamp(
-              reinterpret_cast<int64_t*>(dst), src, num_values, s->output_cvt.ts_scale);
           } else {
-            gpuOutputByteStreamSplit<int64_t>(dst, src, num_values);
+            s->set_error_code(decode_error::UNSUPPORTED_ENCODING);
           }
-        } else if (dtype_len == 4) {
-          gpuOutputByteStreamSplit<int32_t>(dst, src, num_values);
-        } else {
-          s->set_error_code(decode_error::UNSUPPORTED_ENCODING);
         }
       }
       // Only the first thread in the warp 1 updates src_pos
@@ -376,7 +363,10 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
       src_pos += block.thread_rank() - first_out_thread_id;
 
       // the position in the output column/buffer
-      int dst_pos = sb->nz_idx[rolling_index<rolling_buf_size>(src_pos)];
+      // Only read nz_idx for positions below target_pos: warp 0 may be concurrently writing the
+      // entries at and beyond target_pos for the next iteration.
+      int dst_pos = 0;
+      if (src_pos < target_pos) { dst_pos = sb->nz_idx[rolling_index<rolling_buf_size>(src_pos)]; }
 
       // for the flat hierarchy case we will be reading from the beginning of the value stream,
       // regardless of the value of first_row. so adjust our destination offset accordingly.
@@ -409,40 +399,18 @@ CUDF_KERNEL void __launch_bounds__(decode_block_size)
 
         if (dtype == Type::BYTE_ARRAY) {
           if (is_decimal) {
-            auto const [ptr, len]        = gpuGetStringData(s, sb, val_src_pos);
-            auto const bytes             = reinterpret_cast<uint8_t const*>(ptr);
-            auto const decimal_precision = s->setup.col.logical_type->precision();
-            if (decimal_precision <= MAX_DECIMAL32_PRECISION) {
-              *static_cast<int32_t*>(dst) = decode_big_endian_decimal<int32_t>(bytes, len);
-            } else if (decimal_precision <= MAX_DECIMAL64_PRECISION) {
-              *static_cast<int64_t*>(dst) = decode_big_endian_decimal<int64_t>(bytes, len);
-            } else {
-              *static_cast<__int128_t*>(dst) = decode_big_endian_decimal<__int128_t>(bytes, len);
-            }
+            auto const str = gpuGetStringData(s, sb, val_src_pos);
+            store_decimal(dst, dtype_len, [&]<typename T>() {
+              return decode_big_endian_decimal<T>(reinterpret_cast<uint8_t const*>(str.first),
+                                                  str.second);
+            });
           } else {
             gpuOutputString(s, sb, val_src_pos, dst);
           }
         } else if (dtype == Type::BOOLEAN) {
           read_boolean(sb, val_src_pos, static_cast<uint8_t*>(dst));
         } else if (is_decimal) {
-          switch (dtype) {
-            case Type::INT32:
-              read_fixed_width_value_fast(s, sb, val_src_pos, static_cast<uint32_t*>(dst));
-              break;
-            case Type::INT64:
-              read_fixed_width_value_fast(s, sb, val_src_pos, static_cast<uint2*>(dst));
-              break;
-            default:
-              if (s->output_cvt.dtype_len_in <= sizeof(int32_t)) {
-                read_fixed_width_byte_array_as_int(s, sb, val_src_pos, static_cast<int32_t*>(dst));
-              } else if (s->output_cvt.dtype_len_in <= sizeof(int64_t)) {
-                read_fixed_width_byte_array_as_int(s, sb, val_src_pos, static_cast<int64_t*>(dst));
-              } else {
-                read_fixed_width_byte_array_as_int(
-                  s, sb, val_src_pos, static_cast<__int128_t*>(dst));
-              }
-              break;
-          }
+          read_fixed_width_decimal(s, sb, val_src_pos, dst);
         } else if (dtype == Type::FIXED_LEN_BYTE_ARRAY) {
           gpuOutputString(s, sb, val_src_pos, dst);
         } else if (dtype == Type::INT96) {
@@ -500,7 +468,8 @@ struct mask_tform {
 }  // anonymous namespace
 
 uint32_t get_aggregated_decode_kernel_mask(cudf::detail::hostdevice_span<PageInfo const> pages,
-                                           cuda::stream_ref stream)
+                                           cuda::stream_ref stream,
+                                           cudf::memory_resources mr)
 {
   // determine which kernels to invoke
   return cudf::detail::transform_reduce(pages.device_begin(),
@@ -508,7 +477,8 @@ uint32_t get_aggregated_decode_kernel_mask(cudf::detail::hostdevice_span<PageInf
                                         mask_tform{},
                                         uint32_t{0},
                                         cuda::std::bit_or<uint32_t>{},
-                                        stream);
+                                        stream,
+                                        mr.as_temporary());
 }
 
 /**
@@ -571,11 +541,11 @@ void decode_split_page_data(cudf::detail::hostdevice_span<PageInfo> pages,
 
 void write_final_offsets(host_span<size_type const> offsets,
                          host_span<size_type* const> buff_addrs,
-                         cuda::stream_ref stream)
+                         cuda::stream_ref stream,
+                         cudf::memory_resources mr)
 {
   // Copy offsets to device and create an iterator
-  auto d_src_data = cudf::detail::make_device_buffer_async(
-    offsets, stream, cudf::get_current_device_resource_ref());
+  auto d_src_data = cudf::detail::make_device_buffer_async(offsets, stream, mr.as_temporary());
   // Iterator for the source (scalar) data
   auto src_iter = cuda::transform_iterator(
     cuda::counting_iterator<std::size_t>{0},
@@ -583,14 +553,13 @@ void write_final_offsets(host_span<size_type const> offsets,
       [src = d_src_data.data()] __device__(std::size_t i) { return src + i; }));
 
   // Copy buffer addresses to device and create an iterator
-  auto d_dst_addrs = cudf::detail::make_device_buffer_async(
-    buff_addrs, stream, cudf::get_current_device_resource_ref());
+  auto d_dst_addrs = cudf::detail::make_device_buffer_async(buff_addrs, stream, mr.as_temporary());
   // size_iter is simply a constant iterator of sizeof(size_type) bytes.
   auto size_iter = cuda::make_constant_iterator(sizeof(size_type));
 
   // Copy offsets to buffers in batched manner.
   cudf::detail::batched_memcpy_async(
-    src_iter, d_dst_addrs.begin(), size_iter, offsets.size(), stream);
+    src_iter, d_dst_addrs.begin(), size_iter, offsets.size(), stream, mr.as_temporary());
 }
 
 }  // namespace cudf::io::parquet::detail

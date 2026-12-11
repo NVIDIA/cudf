@@ -17,8 +17,6 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/buffer>
 #include <cuda/std/utility>
 #include <cuda/stream>
@@ -82,7 +80,7 @@ std::unique_ptr<column> translate(
   strings_column_view const& strings,
   std::span<std::pair<char_utf8, char_utf8> const> const& chars_table,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   if (strings.is_empty()) return make_empty_column(type_id::STRING);
 
@@ -99,16 +97,16 @@ std::unique_ptr<column> translate(
   });
   // copy translate table to device memory
   cuda::device_buffer<translate_table> table =
-    cudf::detail::make_device_buffer(htable, stream, cudf::get_current_device_resource_ref());
+    cudf::detail::make_device_buffer(htable, stream, mr.as_temporary());
 
-  auto d_strings = column_device_view::create(strings.parent(), stream);
+  auto d_strings = column_device_view::create(strings.parent(), stream, mr.as_temporary());
 
   auto [offsets_column, chars] = make_strings_children(
     translate_fn{*d_strings, table.cbegin(), table.cend()}, strings.size(), stream, mr);
 
   return make_strings_column(strings.size(),
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              strings.null_count(),
                              cudf::detail::copy_bitmask(strings.parent(), stream, mr));
 }
@@ -120,7 +118,7 @@ std::unique_ptr<column> translate(
 std::unique_ptr<column> translate(strings_column_view const& input,
                                   std::span<std::pair<uint32_t, uint32_t> const> chars_table,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::translate(input, chars_table, stream, mr);
@@ -129,7 +127,7 @@ std::unique_ptr<column> translate(strings_column_view const& input,
 std::unique_ptr<column> translate(strings_column_view const& input,
                                   std::vector<std::pair<uint32_t, uint32_t>> const& chars_table,
                                   cuda::stream_ref stream,
-                                  rmm::device_async_resource_ref mr)
+                                  cudf::memory_resources mr)
 {
   return detail::translate(input, std::span{chars_table}, stream, mr);
 }

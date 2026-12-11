@@ -15,6 +15,7 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/data_sink.hpp>
 #include <cudf/io/detail/json.hpp>
@@ -31,6 +32,7 @@
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/tuple>
 #include <thrust/tabulate.h>
@@ -48,7 +50,7 @@ std::unique_ptr<column> make_strings_column_from_host(host_span<std::string cons
 {
   std::string const host_chars =
     std::accumulate(host_strings.begin(), host_strings.end(), std::string(""));
-  auto d_chars = cudf::detail::make_device_uvector_async(
+  auto d_chars = cudf::detail::make_device_buffer_async(
     host_span<char const>{host_chars}, stream, cudf::get_current_device_resource_ref());
   std::vector<cudf::size_type> offsets(host_strings.size() + 1, 0);
   std::transform_inclusive_scan(host_strings.begin(),
@@ -57,12 +59,12 @@ std::unique_ptr<column> make_strings_column_from_host(host_span<std::string cons
                                 std::plus<cudf::size_type>{},
                                 [](auto& str) { return str.size(); });
   auto d_offsets = std::make_unique<cudf::column>(
-    cudf::detail::make_device_uvector(offsets, stream, cudf::get_current_device_resource_ref()),
+    cudf::detail::make_device_buffer(offsets, stream, cudf::get_current_device_resource_ref()),
     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
     0);
   return cudf::make_strings_column(host_strings.size(),
                                    std::move(d_offsets),
-                                   d_chars.release(),
+                                   std::move(d_chars),
                                    0,
                                    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 }
@@ -97,7 +99,7 @@ std::unique_ptr<column> make_column_names_column(host_span<column_name_info cons
 
 std::unique_ptr<column> timestamp_to_strings(column_view const& column,
                                              cuda::stream_ref stream,
-                                             rmm::device_async_resource_ref mr)
+                                             cudf::memory_resources mr)
 {
   auto format = [&]() {
     switch (column.type().id()) {
@@ -118,7 +120,7 @@ std::unique_ptr<column> timestamp_to_strings(column_view const& column,
 
 std::unique_ptr<column> duration_to_strings(column_view const& column,
                                             cuda::stream_ref stream,
-                                            rmm::device_async_resource_ref mr)
+                                            cudf::memory_resources mr)
 {
   auto duration_string = cudf::io::detail::csv::pandas_format_durations(column, stream, mr);
   auto d_column        = column_device_view::create(duration_string->view(), stream);
@@ -135,7 +137,7 @@ std::unique_ptr<column> duration_to_strings(column_view const& column,
 std::unique_ptr<column> string_to_strings(column_view const& column,
                                           bool escaped_utf8,
                                           cuda::stream_ref stream,
-                                          rmm::device_async_resource_ref mr)
+                                          cudf::memory_resources mr)
 {
   auto d_column = column_device_view::create(column, stream);
   return make_escaped_json_strings(*d_column,
@@ -151,7 +153,7 @@ std::unique_ptr<column> string_to_strings(column_view const& column,
 std::unique_ptr<column> leaf_column_to_strings(column_view const& column,
                                                json_writer_options const& options,
                                                cuda::stream_ref stream,
-                                               rmm::device_async_resource_ref mr)
+                                               cudf::memory_resources mr)
 {
   if (column.type().id() == type_id::STRING) {
     return string_to_strings(column, options.is_enabled_utf8_escaped(), stream, mr);
@@ -191,7 +193,7 @@ host_span<column_name_info const> child_column_names(
 struct column_to_strings_fn {
   explicit column_to_strings_fn(json_writer_options const& options,
                                 cuda::stream_ref stream,
-                                rmm::device_async_resource_ref mr)
+                                cudf::memory_resources mr)
     : options_(options),
       stream_(stream),
       mr_(std::move(mr)),
@@ -319,7 +321,7 @@ struct column_to_strings_fn {
  private:
   json_writer_options const& options_;
   cuda::stream_ref stream_;
-  rmm::device_async_resource_ref mr_;
+  cudf::memory_resources mr_;
   string_scalar const narep;
   string_scalar const struct_value_separator;
   string_scalar const struct_row_begin_wrap;

@@ -7,6 +7,7 @@
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
@@ -39,6 +40,7 @@
 #include <limits>
 #include <memory>
 #include <numeric>
+#include <random>
 #include <stdexcept>
 #include <thread>
 #include <tuple>
@@ -79,8 +81,8 @@ std::unique_ptr<cudf::table> join_and_gather(
   std::vector<cudf::size_type> const& left_on,
   std::vector<cudf::size_type> const& right_on,
   cudf::null_equality compare_nulls,
-  cuda::stream_ref stream           = cudf::get_default_stream(),
-  rmm::device_async_resource_ref mr = cudf::get_current_device_resource_ref())
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref())
 {
   auto left_selected  = left_input.select(left_on);
   auto right_selected = right_input.select(right_on);
@@ -118,7 +120,7 @@ std::unique_ptr<cudf::table> inner_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         cudf::sort_merge_join obj(right, cudf::sorted::NO, compare_nulls, stream);
         return obj.inner_join(left, stream, mr);
       },
@@ -133,7 +135,7 @@ std::unique_ptr<cudf::table> inner_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         cudf::sort_merge_join obj(right, cudf::sorted::YES, compare_nulls, stream);
         return obj.inner_join(left, stream, mr);
       },
@@ -148,7 +150,7 @@ std::unique_ptr<cudf::table> inner_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         cudf::hash_join hash_joiner(right, compare_nulls, stream);
         auto match_ctx = hash_joiner.inner_join_match_context(left, stream, mr);
         auto part_ctx  = cudf::join_partition_context{
@@ -166,7 +168,7 @@ std::unique_ptr<cudf::table> inner_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         std::vector<cudf::size_type> right_key_indices(right.num_columns());
         std::iota(right_key_indices.begin(), right_key_indices.end(), 0);
 
@@ -200,7 +202,7 @@ std::unique_ptr<cudf::table> inner_join(
        cudf::table_view const& right,
        cudf::null_equality compare_nulls,
        cuda::stream_ref stream,
-       rmm::device_async_resource_ref mr) {
+       cudf::memory_resources mr) {
       return cudf::inner_join(left, right, compare_nulls, stream, mr);
     },
     left_input,
@@ -243,7 +245,7 @@ std::unique_ptr<cudf::table> left_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         cudf::sort_merge_join obj(right, cudf::sorted::NO, compare_nulls, stream);
         return obj.left_join(left, stream, mr);
       },
@@ -258,7 +260,7 @@ std::unique_ptr<cudf::table> left_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         cudf::sort_merge_join obj(right, cudf::sorted::YES, compare_nulls, stream);
         return obj.left_join(left, stream, mr);
       },
@@ -273,7 +275,7 @@ std::unique_ptr<cudf::table> left_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         cudf::hash_join hash_joiner(right, compare_nulls, stream);
         auto match_ctx = hash_joiner.left_join_match_context(left, stream, mr);
         auto part_ctx  = cudf::join_partition_context{
@@ -291,7 +293,7 @@ std::unique_ptr<cudf::table> left_join(
        cudf::table_view const& right,
        cudf::null_equality compare_nulls,
        cuda::stream_ref stream,
-       rmm::device_async_resource_ref mr) {
+       cudf::memory_resources mr) {
       return cudf::left_join(left, right, compare_nulls, stream, mr);
     },
     left_input,
@@ -315,7 +317,7 @@ std::unique_ptr<cudf::table> full_join(
          cudf::table_view const& right,
          cudf::null_equality compare_nulls,
          cuda::stream_ref stream,
-         rmm::device_async_resource_ref mr) {
+         cudf::memory_resources mr) {
         cudf::hash_join hash_joiner(right, compare_nulls, stream);
         auto match_ctx = hash_joiner.full_join_match_context(left, stream, mr);
         auto part_ctx  = cudf::join_partition_context{
@@ -340,7 +342,7 @@ std::unique_ptr<cudf::table> full_join(
        cudf::table_view const& right,
        cudf::null_equality compare_nulls,
        cuda::stream_ref stream,
-       rmm::device_async_resource_ref mr) {
+       cudf::memory_resources mr) {
       return cudf::full_join(left, right, compare_nulls, stream, mr);
     },
     full_input,
@@ -1096,6 +1098,69 @@ TEST_F(JoinTest, SortMergeInnerJoinMatchContextMemoryResource)
   EXPECT_GT(mr.get_bytes_counter().peak, 0);
   expect_match_counts_equal(match_context->match_counts(), {1, 0, 2, 1, 2}, stream);
   EXPECT_EQ(match_context->output_size(), 6);
+}
+
+TEST_F(JoinTest, SortMergeJoinMemoryResources)
+{
+  column_wrapper<int32_t> left_key{{3, 1, 2, 0, 2}, {true, true, true, true, false}};
+  column_wrapper<int32_t> right_key{{2, 2, 0, 4, 3}, {true, true, false, true, true}};
+  auto const left   = cudf::table_view{{left_key}};
+  auto const right  = cudf::table_view{{right_key}};
+  auto const stream = cudf::get_default_stream();
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  auto obj       = [&] {
+    auto guard  = resources.fail_on_current_device_resource_use();
+    auto result = std::make_unique<cudf::sort_merge_join>(
+      right, cudf::sorted::NO, cudf::null_equality::UNEQUAL, stream, resources.resources());
+    resources.synchronize(stream);
+    return result;
+  }();
+  resources.expect_output_allocations_live(stream);
+  resources.expect_temporary_allocation_activity(stream);
+  resources.expect_temporary_allocations_released(stream);
+
+  // The preprocessed left table is kept in the returned context, so it comes from the output
+  // resource.
+  auto context_output_mr =
+    rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  auto context_temporary_mr =
+    rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  auto match_context = obj->inner_join_match_context(
+    left, stream, cudf::memory_resources{context_output_mr, context_temporary_mr});
+  EXPECT_GT(context_output_mr.get_bytes_counter().value, 0);
+  EXPECT_EQ(context_temporary_mr.get_bytes_counter().value, 0);
+  expect_match_counts_equal(match_context->match_counts(), {1, 0, 2, 0, 0}, stream);
+
+  auto size_output_mr =
+    rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  auto size_temporary_mr =
+    rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  EXPECT_EQ(
+    match_context->output_size(stream, cudf::memory_resources{size_output_mr, size_temporary_mr}),
+    3);
+  EXPECT_EQ(size_output_mr.get_bytes_counter().peak, 0);
+  EXPECT_GT(size_temporary_mr.get_bytes_counter().peak, 0);
+  EXPECT_EQ(size_temporary_mr.get_bytes_counter().value, 0);
+}
+
+TEST_F(JoinTest, SortMergeJoinNestedListMemoryResources)
+{
+  using lists = cudf::test::lists_column_wrapper<int32_t>;
+  using cudf::test::iterators::null_at;
+  // Filter out every row so this exercises nested mask reduction but not list gather (#25203).
+  lists child{{{2}, null_at(0)}, {{3}, null_at(0)}};
+  auto right_key    = cudf::test::structs_column_wrapper{{child}};
+  auto const right  = cudf::table_view{{right_key}};
+  auto const stream = cudf::get_default_stream();
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  auto guard     = resources.fail_on_current_device_resource_use();
+  cudf::sort_merge_join obj(
+    right, cudf::sorted::YES, cudf::null_equality::UNEQUAL, stream, resources.resources());
+  resources.expect_output_allocations_live(stream);
+  resources.expect_temporary_allocation_activity(stream);
+  resources.expect_temporary_allocations_released(stream);
 }
 
 TEST_F(JoinTest, SortMergeInnerJoinSizePerRowWithNulls)
@@ -2533,6 +2598,44 @@ TEST_F(JoinTest, HashJoinMemoryResource)
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*sorted_gold, *sorted_result);
 }
 
+TEST_F(JoinTest, HashJoinMemoryResources)
+{
+  column_wrapper<int32_t> right_0{{2, 2, 0, 4, 3}, {true, true, false, true, true}};
+  column_wrapper<int32_t> right_1{{1, 1, 1, 1, 1}, {true, false, true, true, true}};
+  column_wrapper<int32_t> left_0{{3, 1, 2, 0, 2}};
+  column_wrapper<int32_t> left_1{{1, 1, 1, 1, 1}};
+  auto const left   = cudf::table_view{{left_0, left_1}};
+  auto const right  = cudf::table_view{{right_0, right_1}};
+  auto const stream = cudf::get_default_stream();
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  auto hash_join = [&] {
+    auto guard  = resources.fail_on_current_device_resource_use();
+    auto result = std::make_unique<cudf::hash_join>(right,
+                                                    cudf::nullable_join::YES,
+                                                    cudf::null_equality::UNEQUAL,
+                                                    0.5,
+                                                    stream,
+                                                    resources.resources());
+    resources.synchronize(stream);
+    return result;
+  }();
+  resources.expect_output_allocations_live(stream);
+  resources.expect_temporary_allocation_activity(stream);
+  resources.expect_temporary_allocations_released(stream);
+
+  auto size_output_mr =
+    rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  auto size_temporary_mr =
+    rmm::mr::statistics_resource_adaptor(cudf::get_current_device_resource_ref());
+  auto const size_mr = cudf::memory_resources{size_output_mr, size_temporary_mr};
+  EXPECT_EQ(hash_join->inner_join_size(left, stream, size_mr), 3);
+  EXPECT_EQ(hash_join->left_join_size(left, stream, size_mr), 5);
+  EXPECT_EQ(size_output_mr.get_bytes_counter().peak, 0);
+  EXPECT_GT(size_temporary_mr.get_bytes_counter().peak, 0);
+  EXPECT_EQ(size_temporary_mr.get_bytes_counter().value, 0);
+}
+
 TEST_F(JoinTest, HashJoinInnerMatchContext)
 {
   // Test inner join match context functionality with multiple matches and nulls
@@ -3293,7 +3396,7 @@ struct JoinParameterizedTestLists : public JoinTestLists,
                           cudf::table_view const& right,
                           cudf::null_equality compare_nulls,
                           cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr) -> JoinResult {
+                          cudf::memory_resources mr) -> JoinResult {
       cudf::sort_merge_join obj(right, cudf::sorted::NO, compare_nulls, stream);
       return obj.inner_join(left, stream, mr);
     };
@@ -3313,7 +3416,7 @@ struct JoinParameterizedTestLists : public JoinTestLists,
                           cudf::table_view const& right,
                           cudf::null_equality compare_nulls,
                           cuda::stream_ref stream,
-                          rmm::device_async_resource_ref mr) -> JoinResult {
+                          cudf::memory_resources mr) -> JoinResult {
       cudf::sort_merge_join obj(right, cudf::sorted::NO, compare_nulls, stream);
       return obj.left_join(left, stream, mr);
     };
@@ -3470,6 +3573,38 @@ TEST_F(SortMergeJoinThreadSafetyTest, ConcurrentPartitionedJoins)
   }
 }
 
+TEST_F(JoinTest, HashJoinPartitionedRetrieveMemoryResources)
+{
+  auto const left_keys  = column_wrapper<int32_t>{{3, 1, 2}};
+  auto const right_keys = column_wrapper<int32_t>{{2, 3, 1}};
+  auto const left       = cudf::table_view{{left_keys}};
+  auto const right      = cudf::table_view{{right_keys}};
+  auto const stream     = cudf::test::get_default_stream();
+  auto const join       = cudf::hash_join(right, cudf::null_equality::EQUAL, stream);
+  auto context          = cudf::join_partition_context{
+    std::make_unique<cudf::join_match_context>(join.inner_join_match_context(left, stream)), 1, 3};
+  auto const expected_left  = column_wrapper<cudf::size_type>{1, 2};
+  auto const expected_right = column_wrapper<cudf::size_type>{2, 0};
+  auto harness              = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) { return join.partitioned_inner_join(context, stream, mr); },
+    [](auto const& result) {
+      return sizeof(cudf::size_type) * (result.first->capacity() + result.second->capacity());
+    },
+    [&](auto const& result) {
+      auto const left_indices =
+        cudf::column_view{cudf::device_span<cudf::size_type const>{*result.first}};
+      auto const right_indices =
+        cudf::column_view{cudf::device_span<cudf::size_type const>{*result.second}};
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_left, left_indices);
+      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_right, right_indices);
+    },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+}
+
 TEST_F(JoinTest, HashJoinPartitionedInnerJoin)
 {
   column_wrapper<int32_t> col0_0{{3, 1, 2, 0, 2}};
@@ -3554,18 +3689,6 @@ TEST_F(JoinTest, HashJoinPartitionedInnerJoin)
   EXPECT_THROW(std::ignore = sort_merge_joiner.partitioned_inner_join(
                  cudf::join_partition_context{nullptr, 0, 0}, stream, mr),
                std::invalid_argument);
-
-  // A caller-constructed context probes each partition again
-  // TODO: Remove this case with the deprecated constructor in 27.02 (#20958).
-  auto counts =
-    std::make_unique<rmm::device_uvector<cudf::size_type>>(cudf::detail::make_device_uvector_async(
-      part_ctx.left_table_context->match_counts(), stream, mr));
-#pragma GCC diagnostic push
-#pragma GCC diagnostic ignored "-Wdeprecated-declarations"
-  auto uncached_ctx = cudf::join_partition_context{
-    std::make_unique<cudf::join_match_context>(t0.select(left_on), std::move(counts)), 0, 0};
-#pragma GCC diagnostic pop
-  expect_row_by_row_equal(uncached_ctx);
 }
 
 TEST_F(JoinTest, HashJoinPartitionedLeftJoin)
@@ -3902,6 +4025,217 @@ TEST_F(JoinTest, HashJoinPartitionedSlicedMultiBlock)
   auto concat_sort  = cudf::gather(concat->view(), *concat_order);
 
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*expected_sort, *concat_sort);
+}
+
+// sort_merge_join has faster paths for a single non-null 32- or 64-bit integer or chrono key and
+// for right tables whose keys are all distinct. These tests compare them with hash_join.
+struct SortMergeJoinKeyShapeTest : public JoinTest {
+  void expect_matches_hash_join(cudf::table_view const& left,
+                                cudf::table_view const& right,
+                                cudf::null_equality compare_nulls = cudf::null_equality::EQUAL,
+                                std::vector<cudf::sorted> const& right_sortedness = {
+                                  cudf::sorted::NO, cudf::sorted::YES})
+  {
+    cudf::hash_join hash_joiner(right, compare_nulls);
+    auto const expected_inner = hash_joiner.inner_join(left);
+    auto const expected_left  = hash_joiner.left_join(left);
+    for (auto const is_right_sorted : right_sortedness) {
+      SCOPED_TRACE(is_right_sorted == cudf::sorted::YES ? "right sorted" : "right unsorted");
+      cudf::sort_merge_join joiner(right, is_right_sorted, compare_nulls);
+      {
+        SCOPED_TRACE("inner join");
+        auto const [gold, result] = gather_maps_as_tables(
+          cudf::column_view{cudf::device_span<cudf::size_type const>{*expected_inner.first}},
+          cudf::column_view{cudf::device_span<cudf::size_type const>{*expected_inner.second}},
+          joiner.inner_join(left));
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*gold, *result);
+      }
+      {
+        SCOPED_TRACE("left join");
+        auto const [gold, result] = gather_maps_as_tables(
+          cudf::column_view{cudf::device_span<cudf::size_type const>{*expected_left.first}},
+          cudf::column_view{cudf::device_span<cudf::size_type const>{*expected_left.second}},
+          joiner.left_join(left));
+        CUDF_TEST_EXPECT_TABLES_EQUIVALENT(*gold, *result);
+      }
+    }
+  }
+};
+
+namespace {
+
+/// Sorted keys `0, step, 2 * step, ...`, each repeated `repeats` times.
+template <typename T>
+std::vector<T> sorted_keys(cudf::size_type num_keys, int step, int repeats)
+{
+  std::vector<T> keys;
+  for (cudf::size_type i = 0; i < num_keys; ++i) {
+    keys.insert(keys.end(), repeats, static_cast<T>(i * step));
+  }
+  return keys;
+}
+
+/// `num_rows` keys drawn from `[lo, hi]`, so some miss a right table built by `sorted_keys`.
+template <typename T>
+std::vector<T> random_keys(cudf::size_type num_rows, int lo, int hi)
+{
+  std::mt19937 engine{12345};
+  std::uniform_int_distribution<int> dist{lo, hi};
+  std::vector<T> keys(num_rows);
+  std::generate(keys.begin(), keys.end(), [&] { return static_cast<T>(dist(engine)); });
+  return keys;
+}
+
+}  // namespace
+
+TEST_F(SortMergeJoinKeyShapeTest, DistinctIntegerRightKeys)
+{
+  auto const right_keys = sorted_keys<int32_t>(5000, 3, 1);
+  auto const left_keys  = random_keys<int32_t>(20000, -10, 16000);
+  column_wrapper<int32_t> right(right_keys.begin(), right_keys.end());
+  column_wrapper<int32_t> left(left_keys.begin(), left_keys.end());
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, SlicedKeys)
+{
+  auto const right_keys = sorted_keys<int32_t>(3000, 2, 1);
+  auto const left_keys  = random_keys<int32_t>(10000, -10, 6100);
+  column_wrapper<int32_t> right(right_keys.begin(), right_keys.end());
+  column_wrapper<int32_t> left(left_keys.begin(), left_keys.end());
+  auto const sliced_right = cudf::slice(right, {100, 2900})[0];
+  auto const sliced_left  = cudf::slice(left, {7, 9000})[0];
+  expect_matches_hash_join(cudf::table_view{{sliced_left}}, cudf::table_view{{sliced_right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, SlicedAndNestedKeysNullsUnequal)
+{
+  auto const check = [&](cudf::column_view const& left, cudf::column_view const& right) {
+    expect_matches_hash_join(cudf::table_view{{left}},
+                             cudf::table_view{{right}},
+                             cudf::null_equality::UNEQUAL,
+                             {cudf::sorted::NO});
+  };
+  // Struct field nulls inside and outside the slices
+  {
+    column_wrapper<int32_t> left_field{{0, 1, 2, 3, 4, 5, 6, 7},
+                                       {true, false, true, true, false, true, true, true}};
+    column_wrapper<int32_t> right_field{{2, 3, 4, 5, 6, 7}, {true, true, true, true, false, true}};
+    cudf::test::structs_column_wrapper left{{left_field}};
+    cudf::test::structs_column_wrapper right{{right_field}};
+    check(cudf::slice(left, {2, 6})[0], cudf::slice(right, {0, 4})[0]);
+  }
+  // Null list elements inside and outside the slices
+  {
+    lcw left{{0}, {{1, 0}, null_at(1)}, {2}, {3}, {{4, 0}, null_at(1)}, {5}};
+    lcw right{{{9, 0}, null_at(1)}, {2}, {3}, {5}};
+    check(cudf::slice(left, {2, 6})[0], cudf::slice(right, {1, 4})[0]);
+  }
+  // A null two levels below the key column
+  {
+    lcw keys{{{0}, {1}}, {{{2, 0}, null_at(1)}, {3}}, {{4}, {5}}};
+    check(keys, keys);
+  }
+  // A list field of a struct key
+  {
+    lcw field{{1}, {}, {{2, 0}, null_at(1)}};
+    cudf::test::structs_column_wrapper keys{{field}};
+    check(keys, keys);
+  }
+  // A NaN field is not a null
+  {
+    column_wrapper<double> field{{1.0, std::numeric_limits<double>::quiet_NaN(), 3.0},
+                                 {true, true, false}};
+    cudf::test::structs_column_wrapper keys{{field}};
+    check(keys, keys);
+  }
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, TimestampKeys)
+{
+  using T               = cudf::timestamp_s;
+  auto const right_keys = sorted_keys<T::rep>(1000, 5, 1);
+  auto const left_keys  = random_keys<T::rep>(5000, 0, 5100);
+  cudf::test::fixed_width_column_wrapper<T, T::rep> right(right_keys.begin(), right_keys.end());
+  cudf::test::fixed_width_column_wrapper<T, T::rep> left(left_keys.begin(), left_keys.end());
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, Date32Keys)
+{
+  using T               = cudf::timestamp_D;
+  auto const right_keys = sorted_keys<T::rep>(1000, 5, 1);
+  auto const left_keys  = random_keys<T::rep>(5000, 0, 5100);
+  cudf::test::fixed_width_column_wrapper<T, T::rep> right(right_keys.begin(), right_keys.end());
+  cudf::test::fixed_width_column_wrapper<T, T::rep> left(left_keys.begin(), left_keys.end());
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, UnsignedKeysAcrossSignBit)
+{
+  auto const base = uint64_t{1} << 63;
+  auto right_keys = sorted_keys<uint64_t>(2000, 3, 1);
+  auto left_keys  = random_keys<uint64_t>(10000, 0, 6100);
+  for (auto& key : right_keys) {
+    key += base - 3000;
+  }
+  for (auto& key : left_keys) {
+    key += base - 3000;
+  }
+  column_wrapper<uint64_t> right(right_keys.begin(), right_keys.end());
+  column_wrapper<uint64_t> left(left_keys.begin(), left_keys.end());
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, NoMatches)
+{
+  auto const right_keys = sorted_keys<int64_t>(1000, 1, 1);
+  auto const left_keys  = random_keys<int64_t>(5000, 5000, 6000);
+  column_wrapper<int64_t> right(right_keys.begin(), right_keys.end());
+  column_wrapper<int64_t> left(left_keys.begin(), left_keys.end());
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, Int16Keys)
+{
+  auto const right_keys = sorted_keys<int16_t>(1000, 3, 1);
+  auto const left_keys  = random_keys<int16_t>(5000, -10, 3100);
+  column_wrapper<int16_t> right(right_keys.begin(), right_keys.end());
+  column_wrapper<int16_t> left(left_keys.begin(), left_keys.end());
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, FloatingPointKeys)
+{
+  auto const right_keys = sorted_keys<double>(1000, 3, 1);
+  auto const left_keys  = random_keys<double>(5000, -10, 3100);
+  column_wrapper<double> right(right_keys.begin(), right_keys.end());
+  column_wrapper<double> left(left_keys.begin(), left_keys.end());
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, StringKeys)
+{
+  cudf::test::strings_column_wrapper right({"a", "b", "c", "e"});
+  cudf::test::strings_column_wrapper left({"b", "d", "a", "a", "z", "e"});
+  expect_matches_hash_join(cudf::table_view{{left}}, cudf::table_view{{right}});
+}
+
+TEST_F(SortMergeJoinKeyShapeTest, NullableDistinctRightKeys)
+{
+  auto const right_keys = sorted_keys<int32_t>(1000, 2, 1);
+  auto const left_keys  = random_keys<int32_t>(5000, -10, 2100);
+  std::vector<bool> valid(left_keys.size());
+  for (std::size_t i = 0; i < valid.size(); ++i) {
+    valid[i] = i % 7 != 3;
+  }
+  column_wrapper<int32_t> right(right_keys.begin(), right_keys.end(), valid.begin());
+  column_wrapper<int32_t> left(left_keys.begin(), left_keys.end(), valid.begin());
+  for (auto const compare_nulls : {cudf::null_equality::EQUAL, cudf::null_equality::UNEQUAL}) {
+    // With nulls interleaved, the right keys are not in sorted order.
+    expect_matches_hash_join(
+      cudf::table_view{{left}}, cudf::table_view{{right}}, compare_nulls, {cudf::sorted::NO});
+  }
 }
 
 CUDF_TEST_PROGRAM_MAIN()

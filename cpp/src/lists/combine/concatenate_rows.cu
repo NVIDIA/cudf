@@ -17,8 +17,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/exec_policy.hpp>
-
 #include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
@@ -65,8 +63,9 @@ generate_regrouped_offsets_and_null_mask(table_device_view const& input,
                                          concatenate_null_policy null_policy,
                                          device_span<size_type const> row_null_counts,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
+  cudf::memory_resources mrs{mr};
   // outgoing offsets.
   auto offsets = cudf::make_fixed_width_column(
     data_type{type_id::INT32}, input.num_rows() + 1, mask_state::UNALLOCATED, stream, mr);
@@ -107,7 +106,8 @@ generate_regrouped_offsets_and_null_mask(table_device_view const& input,
                                     cuda::make_discard_iterator(),
                                     offsets->mutable_view().begin<int32_t>(),
                                     cuda::std::plus<size_type>(),
-                                    stream);
+                                    stream,
+                                    mrs.as_temporary());
 
   // convert to offsets
   auto total_size =
@@ -154,10 +154,11 @@ generate_regrouped_offsets_and_null_mask(table_device_view const& input,
 }
 
 cuda::device_buffer<size_type> generate_null_counts(table_device_view const& input,
-                                                    cuda::stream_ref stream)
+                                                    cuda::stream_ref stream,
+                                                    cudf::memory_resources mr)
 {
   cuda::device_buffer<size_type> null_counts(
-    stream, cudf::get_current_device_resource_ref(), input.num_rows(), cuda::no_init);
+    stream, mr.get_output_mr(), input.num_rows(), cuda::no_init);
 
   auto keys =
     cuda::transform_iterator(cuda::counting_iterator<std::size_t>{0},
@@ -180,7 +181,8 @@ cuda::device_buffer<size_type> generate_null_counts(table_device_view const& inp
                                     cuda::make_discard_iterator(),
                                     null_counts.data(),
                                     cuda::std::plus<size_type>(),
-                                    stream);
+                                    stream,
+                                    mr.as_temporary());
 
   return null_counts;
 }
@@ -195,7 +197,7 @@ cuda::device_buffer<size_type> generate_null_counts(table_device_view const& inp
 std::unique_ptr<column> concatenate_rows(table_view const& input,
                                          concatenate_null_policy null_policy,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   CUDF_EXPECTS(input.num_columns() > 0, "The input table must have at least one column.");
 
@@ -218,7 +220,7 @@ std::unique_ptr<column> concatenate_rows(table_view const& input,
   // concatenate the input table into one column.
   std::vector<column_view> cols(input.num_columns());
   std::copy(input.begin(), input.end(), cols.begin());
-  auto concat = cudf::detail::concatenate(cols, stream, cudf::get_current_device_resource_ref());
+  auto concat = cudf::detail::concatenate(cols, stream, mr.as_temporary());
 
   // whether or not we should be generating a null mask at all
   auto const build_null_mask = concat->has_nulls();
@@ -227,10 +229,10 @@ std::unique_ptr<column> concatenate_rows(table_view const& input,
 
   // if the output needs a null mask, generate a vector of null counts per row of input, where the
   // count is the number of columns that contain a null for a given row.
-  auto row_null_counts = build_null_mask
-                           ? generate_null_counts(*input_dv, stream)
-                           : cuda::device_buffer<size_type>{
-                               stream, cudf::get_current_device_resource_ref(), 0, cuda::no_init};
+  auto row_null_counts =
+    build_null_mask
+      ? generate_null_counts(*input_dv, stream, mr.as_temporary())
+      : cuda::device_buffer<size_type>{stream, mr.get_temporary_mr(), 0, cuda::no_init};
 
   // if we have nulls, overlay an appropriate null mask onto the
   // concatenated column so that gather() sanitizes out the child data of rows that will ultimately
@@ -252,7 +254,7 @@ std::unique_ptr<column> concatenate_rows(table_view const& input,
               return row_null_counts[row_index] != num_columns;
             }),
           stream,
-          cudf::get_current_device_resource_ref());
+          mr.as_temporary());
       }
       // NULLIFY_OUTPUT_ROW.  Output row is nullfied if any input row is null
       return cudf::detail::valid_if(
@@ -265,7 +267,7 @@ std::unique_ptr<column> concatenate_rows(table_view const& input,
             return row_null_counts[row_index] == 0;
           }),
         stream,
-        cudf::get_current_device_resource_ref());
+        mr.as_temporary());
     }();
     concat->set_null_mask(std::move(null_mask), null_count);
   }
@@ -314,7 +316,7 @@ std::unique_ptr<column> concatenate_rows(table_view const& input,
 std::unique_ptr<column> concatenate_rows(table_view const& input,
                                          concatenate_null_policy null_policy,
                                          cuda::stream_ref stream,
-                                         rmm::device_async_resource_ref mr)
+                                         cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   return detail::concatenate_rows(input, null_policy, stream, mr);

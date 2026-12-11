@@ -2928,10 +2928,21 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and other.dtype.kind in "biuf"
             )
             if nullable_series:
+                bitwise = fn in {"__and__", "__or__", "__xor__"}
                 for col in lhs.columns:
                     if col.dtype.kind != "b" and other.dtype.kind != "b":
                         continue
-                    if fn in {"__and__", "__or__", "__xor__"} and (
+                    if (
+                        bitwise
+                        and col.dtype == np.dtype(bool)
+                        and isinstance(other.dtype, pd.ArrowDtype)
+                        and other.dtype.kind == "b"
+                        and self_pd_columns.equals(other_pd_index)
+                        and not col.has_nulls()
+                        and not other._column.has_nulls()
+                    ):
+                        continue
+                    if bitwise and (
                         col.dtype.kind != other.dtype.kind
                         or isinstance(col.dtype, pd.ArrowDtype)
                         or isinstance(other.dtype, pd.ArrowDtype)
@@ -3046,6 +3057,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     )
                 # Preserve extension dtype and nulls while broadcasting each
                 # value, matching pandas' extension-array operands.
+                values = (
+                    other.to_arrow()
+                    if isinstance(other.dtype, pd.ArrowDtype)
+                    and other.dtype.kind == "f"
+                    else other.to_pandas().array
+                )
                 rhs_values = (
                     _BroadcastScalar(
                         value,
@@ -3069,9 +3086,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             else other.dtype
                         ),
                     )
-                    for name, value in zip(
-                        other_pd_index, other.to_pandas().array, strict=True
-                    )
+                    for name, value in zip(other_pd_index, values, strict=True)
                 )
             else:
                 rhs_values = other.to_numpy()

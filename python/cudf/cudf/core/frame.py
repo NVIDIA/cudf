@@ -42,11 +42,13 @@ from cudf.core.dtype.validators import (
 from cudf.core.mixins import BinaryOperand, Scannable
 from cudf.utils.dtypes import (
     _is_dtypes_object_mixed_with_bool_with_numeric_or_datetime_with_timedelta,
+    cudf_dtype_to_pa_type,
     dtype_from_pylibcudf_column,
     find_common_type,
     is_pandas_nullable_extension_dtype,
 )
 from cudf.utils.performance_tracking import _performance_tracking
+from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.utils import _array_ufunc, _warn_no_dask_cudf
 
 if TYPE_CHECKING:
@@ -71,6 +73,12 @@ class _BroadcastScalar(NamedTuple):
     dtype: DtypeObj
 
     def to_column(self, size: int) -> ColumnBase:
+        if isinstance(self.value, pa.Scalar):
+            scalar = self.value.cast(cudf_dtype_to_pa_type(self.dtype))
+            return ColumnBase.create(
+                plc.Column.from_scalar(pa_scalar_to_plc_scalar(scalar), size),
+                self.dtype,
+            )
         return as_column(self.value, dtype=self.dtype, length=size)
 
 

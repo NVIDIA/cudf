@@ -194,3 +194,37 @@ def test_numeric_categorical_series_broadcast_values():
             frame.add(other.astype(other.cat.categories.dtype)),
             pdf.add(rhs.astype(rhs.cat.categories.dtype)),
         )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 extension broadcasting"
+)
+@pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
+@pytest.mark.parametrize("compatible", [False, True])
+def test_arrow_boolean_series_broadcast(op, compatible):
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series(
+        [True, False], index=frame.columns, dtype="bool[pyarrow]"
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = op(cudf.from_pandas(frame), cudf.from_pandas(series))
+    assert_eq(op(frame, series), actual)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN semantics")
+@pytest.mark.parametrize("op", [operator.eq, operator.ne, operator.lt])
+@pytest.mark.parametrize("dtype", ["float32[pyarrow]", "float64[pyarrow]"])
+def test_arrow_float_series_broadcast_preserves_stored_nan(op, dtype):
+    frame = pd.DataFrame(
+        {"nan": [0.0, 2.0], "null": [1.0, 3.0], "value": [2.0, 4.0]}
+    )
+    option = "future.distinguish_nan_and_na"
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context(option, True):
+            series = pd.Series(
+                [np.nan, pd.NA, 2.0], index=frame.columns, dtype=dtype
+            )
+            rhs = cudf.from_pandas(series)
+        with pd.option_context(option, False):
+            assert_eq(op(frame, series), op(cudf.from_pandas(frame), rhs))
+            assert_eq(series, rhs)

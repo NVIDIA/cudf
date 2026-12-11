@@ -2609,10 +2609,15 @@ aggregate_reader_metadata::select_columns(
     // reference if the no filter column names provided.
     std::vector<std::reference_wrapper<std::vector<std::string> const>> const column_names{
       *use_names, filter_columns_names.has_value() ? *filter_columns_names : empty_names};
+    // Column names derived from column indices are the file's exact names, so match them
+    // case-sensitively to keep the indexed column when another column differs only in case
+    auto const is_selected_by_index = selection_mode == column_selection_mode::BY_INDEX;
     for (auto const& used_column_names : column_names) {
+      auto const match_case =
+        case_sensitive_names or (is_selected_by_index and &used_column_names.get() == &*use_names);
       for (auto const& selected_path : used_column_names.get()) {
         auto found_path = std::ranges::find_if(all_paths, [&](path_info& valid_path) {
-          return are_column_paths_equal(valid_path.full_path, selected_path, case_sensitive_names);
+          return are_column_paths_equal(valid_path.full_path, selected_path, match_case);
         });
         // Ensure that selected path matches a path in all_paths
         CUDF_EXPECTS(
@@ -2691,8 +2696,13 @@ aggregate_reader_metadata::select_columns(
 
     // Map the column's schema_idx across the rest of the data sources and propagate nullability.
     for (auto& col : selected_columns) {
+      // Top-level names are the file's exact names here, so prefer an exact match
+      auto const exact_match = std::ranges::find_if(
+        root.children_idx, [&](int idx) { return get_schema(idx).name == col.name; });
       auto const top_level_col_schema_idx =
-        schema_lookup.find_schema_child_by_name(root_idx, col.name);
+        exact_match != root.children_idx.end()
+          ? *exact_match
+          : schema_lookup.find_schema_child_by_name(root_idx, col.name);
       map_column_across_sources(&col, col.name, top_level_col_schema_idx);
       if (build_column(&col, top_level_col_schema_idx, output_columns, false)) {
         output_column_schemas.push_back(top_level_col_schema_idx);

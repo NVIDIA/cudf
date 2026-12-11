@@ -8323,6 +8323,40 @@ TEST_F(ParquetReaderTest, DuplicateColumnSelection)
   }
 }
 
+TEST_F(ParquetReaderTest, CaseInsensitiveColumnIndexSelection)
+{
+  auto col0 = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 3, 4, 5};
+  auto col1 = cudf::test::strings_column_wrapper{"a", "b", "c", "d", "e"};
+  cudf::table_view tbl{{col0, col1}};
+
+  auto filepath =
+    write_parquet_temp_file(tbl, "CaseInsensitiveColumnIndexSelection.parquet", {"a", "A"});
+
+  auto const read_indices = [&](std::vector<cudf::size_type> const& indices) {
+    auto const read_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+        .case_sensitive_names(false)
+        .column_indices(indices)
+        .build();
+    return cudf::io::read_parquet(read_opts);
+  };
+
+  {
+    auto const result = read_indices({1});
+    ASSERT_EQ(result.tbl->num_columns(), 1);
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(result.tbl->get_column(0), col1);
+  }
+
+  {
+    auto const result = read_indices({1, 0});
+    ASSERT_EQ(result.tbl->num_columns(), 2);
+    EXPECT_EQ(result.metadata.schema_info[0].name, "A");
+    EXPECT_EQ(result.metadata.schema_info[1].name, "a");
+    CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view(), tbl.select({1, 0}));
+  }
+}
+
 template <typename T>
 struct ParquetFilterPushdownTimestampPrecisions : public ParquetReaderTest {};
 using SupportedTimestampTypes =

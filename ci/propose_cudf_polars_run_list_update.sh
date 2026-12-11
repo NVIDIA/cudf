@@ -23,30 +23,19 @@ branch=${PROPOSAL_BRANCH:-ci/auto-update-gpu-run-list}
 run_list=ci/cudf_polars/gpu_test_run_list.json
 work=$(mktemp -d)
 
-# Reads from the API can fail for reasons that say nothing about the artifact, such
-# as a 502 or a rate limit. Retry them, and fail the job when they keep failing.
-retry() {
-    local attempt
-    for attempt in 1 2 3; do
-        "$@" && return 0
-        sleep $((attempt * 5))
-    done
-    return 1
-}
-
 # A rerun of only the failed jobs does not repeat the diagnostics job, so the
 # current attempt may have none: use the newest attempt that has one. An attempt
-# is skipped only when the run has no artifact of that name. If the artifact
-# exists and its download fails, the job fails: an older attempt must not stand in
-# for the newest audit.
-artifact_names=$(retry gh api --paginate \
+# is skipped only when the run has no artifact of that name. If the listing or the
+# download of an existing artifact fails, the job fails: an older attempt must not
+# stand in for the newest audit.
+artifact_names=$(gh api --paginate \
     "repos/${GITHUB_REPOSITORY}/actions/runs/${GITHUB_RUN_ID}/artifacts?per_page=100" \
     --jq '.artifacts[] | select(.expired | not) | .name')
 artifact=
 for ((attempt = GITHUB_RUN_ATTEMPT; attempt >= 1; attempt--)); do
     name=${AUDIT_ARTIFACT_PREFIX}-${attempt}
     if grep -Fxq "${name}" <<< "${artifact_names}"; then
-        retry gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" \
+        gh run download "${GITHUB_RUN_ID}" --repo "${GITHUB_REPOSITORY}" \
             --name "${name}" --dir "${work}"
         artifact=${name}
         break

@@ -17,11 +17,18 @@ import pyarrow as pa
 import pylibcudf as plc
 
 from cudf.api.types import is_integer, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column.column import ColumnBase, as_column
 from cudf.core.dataframe import DataFrame
 from cudf.core.index import DatetimeIndex, Index, ensure_index
 from cudf.core.series import Series
-from cudf.utils.dtypes import DEFAULT_STRING_DTYPE, dtype_from_pylibcudf_column
+from cudf.options import get_option
+from cudf.utils._warnings import _warn_pandas_31_deprecation
+from cudf.utils.dtypes import (
+    DEFAULT_STRING_DTYPE,
+    dtype_from_pylibcudf_column,
+    find_common_type,
+)
 from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.temporal import infer_format, unit_to_nanoseconds_conversion
 
@@ -63,6 +70,7 @@ _unit_dtype_map = {
     "h": "datetime64[s]",
     "s": "datetime64[s]",
     "D": "datetime64[s]",
+    "W": "datetime64[s]",
 }
 
 
@@ -198,6 +206,40 @@ def to_datetime(
             f"{['ignore', 'raise', 'coerce', 'warn']}, found: "
             f"{errors}"
         )
+    elif (
+        errors == "coerce"
+        and isinstance(arg, (list, tuple))
+        and all(isinstance(val, np.datetime64) for val in arg)
+        and any(np.datetime_data(val.dtype)[1] != 1 for val in arg)
+    ):
+        # pandas 3.0 interpreted multiplier values as ticks of the base
+        # unit. In 3.1 these elements are invalid and coerce to NaT.
+        normalized = []
+        for value in arg:
+            unit_name, multiplier = np.datetime_data(value.dtype)
+            if multiplier != 1:
+                value = (
+                    np.datetime64("NaT", "s")
+                    if PANDAS_GE_31
+                    else value.view(f"datetime64[{unit_name}]")
+                )
+            if np.datetime_data(value.dtype)[0] in {"ps", "fs", "as"}:
+                value = value.astype("M8[ns]")
+            normalized.append(value)
+        # Select a pandas-supported resolution before materializing the
+        # array. Older NumPy versions wrap overflowing promotions, while
+        # newer releases raise. Leave either result as NaT.
+        target = find_common_type(
+            [np.dtype("M8[s]"), *(x.dtype for x in normalized)]
+        )
+        arg = np.full(len(normalized), "NaT", dtype=target)
+        for i, value in enumerate(normalized):
+            try:
+                converted = value.astype(target)
+                if converted.astype(value.dtype) == value:
+                    arg[i] = converted
+            except OverflowError:
+                continue
     elif errors in {"ignore", "coerce"} and not is_scalar(arg):
         raise NotImplementedError(
             f"{errors=} is not implemented when arg is not scalar-like"
@@ -253,10 +295,9 @@ def to_datetime(
                     "<class 'decimal.Decimal'> is not convertible to datetime"
                 )
 
-    if unit in ("Y", "M"):
-        # cuDF does not support calendrical addition for to_datetime
-        # with unit='Y' or 'M'. Defer to pandas via the cudf.pandas
-        # fast/slow proxy fallback.
+    if unit in ("Y", "M") or (PANDAS_GE_31 and unit in ("ps", "fs", "as")):
+        # Calendrical addition and pandas 3.1's subnanosecond unit inference
+        # require the original parser. Defer through cudf.pandas fallback.
         raise NotImplementedError(
             f"unit={unit!r} is not supported in cudf.to_datetime"
         )
@@ -366,14 +407,24 @@ def to_datetime(
             return Series._from_column(col, index=arg.index)
         else:
             col = _process_col(
-                col=as_column(arg),
+                col=as_column(
+                    arg.array if isinstance(arg, pd.DatetimeIndex) else arg
+                ),
                 unit=unit,
                 dayfirst=dayfirst,
                 format=format,
                 utc=utc,
             )
             if isinstance(arg, (Index, pd.Index)):
-                return DatetimeIndex._from_column(col, name=arg.name)
+                freq = (
+                    arg.freq
+                    if isinstance(arg, (DatetimeIndex, pd.DatetimeIndex))
+                    and not (utc and isinstance(arg.dtype, pd.DatetimeTZDtype))
+                    else None
+                )
+                return DatetimeIndex._from_column(
+                    col, name=arg.name, freq=freq
+                )
             elif isinstance(arg, (Series, pd.Series)):
                 return Series._from_column(
                     col, name=arg.name, index=ensure_index(arg.index)
@@ -382,6 +433,8 @@ def to_datetime(
                 return col.element_indexing(0)
             else:
                 return Index._from_column(col)
+    except Warning:
+        raise
     except Exception as e:
         if errors == "raise":
             raise e
@@ -406,8 +459,81 @@ def _process_col(
     format: str | None,
     utc: bool,
 ):
+    if (
+        PANDAS_GE_31
+        and format is not None
+        and col.dtype.kind in "ifu"
+        and (
+            col
+            != (
+                float(np.iinfo(np.int64).min)
+                if col.dtype.kind == "f"
+                else np.iinfo(np.int64).min
+            )
+        ).any()
+    ):
+        _warn_pandas_31_deprecation(
+            "Parsing integer or float values with a format in "
+            "to_datetime is deprecated. In a future version these "
+            "will be interpreted as epochs via the 'unit' keyword "
+            "instead. Cast them to strings first to retain the "
+            "current behavior."
+        )
+    if (
+        col.dtype.kind in "iuf"
+        and unit is not None
+        and unit not in _unit_dtype_map
+    ):
+        raise ValueError(f"Unrecognized unit {unit}")
     if col.dtype.kind == "f":
-        if unit not in (None, "ns"):
+        if (
+            (PANDAS_GE_31 or get_option("mode.pandas_compatible"))
+            and unit in (None, "ns")
+            and format is None
+            and ((col >= float(2**63)) | (col < float(-(2**63)))).any()
+        ):
+            if PANDAS_GE_31:
+                raise pd.errors.OutOfBoundsDatetime(
+                    "cannot convert input with unit 'ns'"
+                )
+            # pandas 3.0's integer conversion varies with the platform.
+            # Probe its scalar boundary semantics without transferring the input.
+            pd.to_datetime(np.array([float(2**63)]), unit="ns")
+        if unit is not None and format is None:
+            integer_values = col.nans_to_nulls()
+            if integer_values.is_all_null or integer_values.can_cast_safely(
+                np.dtype("int64")
+            ):
+                return _process_col(
+                    integer_values.astype(np.dtype("int64")),
+                    unit=unit,
+                    dayfirst=dayfirst,
+                    format=format,
+                    utc=utc,
+                )
+        if unit == "W" and format is None:
+            # Scale whole weeks as integers so that fractional nanoseconds
+            # are not rounded away when the epoch is far from zero.
+            factor = unit_to_nanoseconds_conversion[unit]
+            limits = np.iinfo(np.int64)
+            valid = (col != float(limits.min)).fillna(False)
+            col = col.nans_to_nulls()
+            col = col.where(valid, None, inplace=False)
+            week_limit = int(limits.max) // factor + 1
+            if ((col >= week_limit) | (col <= -week_limit)).any():
+                raise pd.errors.OutOfBoundsDatetime(
+                    "cannot convert input with unit 'W'"
+                )
+            whole = col.astype(np.dtype("int64"))
+            fraction = (col - whole).round(14)
+            col = whole * factor + (fraction * factor).astype(
+                np.dtype("int64")
+            )
+            if (((whole > 0) & (col < 0)) | ((whole < 0) & (col >= 0))).any():
+                raise pd.errors.OutOfBoundsDatetime(
+                    "cannot convert input with unit 'W'"
+                )
+        elif unit not in (None, "ns"):
             col = col * unit_to_nanoseconds_conversion[unit]
 
         if format is not None:
@@ -431,12 +557,34 @@ def _process_col(
             col = col.astype(dtype=np.dtype("datetime64[ns]"))
 
     elif col.dtype.kind in "iu":
-        if unit in ("D", "h", "m"):
+        if (
+            PANDAS_GE_31
+            and col.dtype.kind == "u"
+            and unit in (None, "ns")
+            and format is None
+            and (col > np.iinfo(np.int64).max).any()
+        ):
+            raise pd.errors.OutOfBoundsDatetime(
+                "cannot convert input with unit 'ns'"
+            )
+        if format is None and col.dtype == np.dtype("int64"):
+            if col.offset:
+                # set_mask interprets bits from the column's physical offset.
+                col = col.copy()
+            valid = (col != np.iinfo(np.int64).min).fillna(False)
+            col = col.set_mask(*valid.as_mask())
+        if unit in ("W", "D", "h", "m"):
             factor = (
                 unit_to_nanoseconds_conversion[unit]
-                / unit_to_nanoseconds_conversion["s"]
+                // unit_to_nanoseconds_conversion["s"]
             )
-            col = col * factor
+            if (col > int(np.iinfo(np.int64).max) // factor).any() or (
+                col <= int(np.iinfo(np.int64).min) // factor
+            ).any():
+                raise pd.errors.OutOfBoundsDatetime(
+                    f"cannot convert input with unit '{unit}'"
+                )
+            col = col.astype(np.dtype("int64")) * factor
 
         if format is not None:
             if unit is None:
@@ -450,20 +598,18 @@ def _process_col(
             elif unit is None:
                 unit = "ns"
 
-            col = col.astype(
-                dtype=np.dtype(
-                    _unit_dtype_map.get(unit, _unit_dtype_map["us"])
-                )
-            )
+            col = col.astype(dtype=np.dtype(_unit_dtype_map[unit]))
+            if PANDAS_GE_31 and unit not in {"us", "ns"}:
+                col = col.as_datetime_column(np.dtype("datetime64[us]"))
 
     elif col.dtype.kind == "O":
-        if col.is_all_null:
+        if col.is_all_null or (col.isnull() | (col == "NaT")).all():
             # Pandas converts all-null inputs to NaT at second precision
             # regardless of `unit`/`format`; mirror that here without
             # routing through the int/float path (which would land on
             # the [ns]/[us] defaults).
-            return col.astype(np.dtype("datetime64[s]"))
-        if unit not in (None, "ns"):
+            col = col.astype(np.dtype("datetime64[s]"))
+        elif unit not in (None, "ns"):
             try:
                 col = col.astype(np.dtype(np.int64))
             except ValueError:
@@ -476,48 +622,81 @@ def _process_col(
                 utc=utc,
             )
         else:
-            if format is not None and "f" in format and unit is None:
-                col_us = col.strptime(
-                    dtype=np.dtype(_unit_dtype_map["us"]), format=format
+            target_unit = unit or "us"
+            if format is None:
+                present = col.apply_retention_mask(
+                    col.notnull() & (col != "NaT")
                 )
-                try:
-                    col_ns = col.strptime(
-                        dtype=np.dtype(_unit_dtype_map["ns"]), format=format
+                format = infer_format(
+                    present.element_indexing(0), dayfirst=dayfirst
+                )
+                subsecond = re.search(r"%(\d+)f", format)
+                if subsecond is not None:
+                    width = int(subsecond[1])
+                    mixed = (
+                        present.count_characters().distinct_count(dropna=True)
+                        > 1
                     )
-                except pd.errors.OutOfBoundsDatetime:
-                    # Values beyond the nanosecond Timestamp range: keep
-                    # microsecond precision, like pandas' unit inference.
-                    col = col_us
-                else:
-                    res = col_ns != col_us
-                    if res.any():
-                        col = col_ns
-                    else:
-                        col = col_us
-            else:
-                if format is None:
-                    format = infer_format(
-                        element=col.element_indexing(0),
-                        dayfirst=dayfirst,
-                    )
-                target_unit = unit
-                if unit is None:
-                    # pandas infers nanosecond precision from strings with
-                    # more than 6 fractional-second digits
-                    subsecond = re.search(r"%(\d)f", format)
-                    if subsecond is not None and int(subsecond.group(1)) > 6:
+                    if mixed:
+                        # Pad short fractions before truncating long ones so
+                        # libcudf validates each row with the same format.
+                        width = (
+                            9
+                            if width > 6
+                            or col.contains_re(r"\.[0-9]{7}", 0).any()
+                            else 6
+                        )
+                        col = col.replace_with_backrefs(
+                            r"(\.[0-9]+)", "${1}" + "0" * width
+                        )
+                    if width > 9 or mixed:
+                        width = min(width, 9)
+                        col = col.replace_with_backrefs(
+                            rf"(\.[0-9]{{{width}}})[0-9]+", r"\1"
+                        )
+                        format = (
+                            format[: subsecond.start()]
+                            + f"%{width}f"
+                            + format[subsecond.end() :]
+                        )
+                    if unit is None and width > 6:
                         target_unit = "ns"
-                col = col.strptime(
-                    dtype=np.dtype(
-                        _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])  # type: ignore[arg-type]
-                    ),
-                    format=format,
+            elif unit is None and re.search(r"%[7-9]f", format):
+                # libcudf stops at the end of the format even if input
+                # remains. An explicit final literal forces it to check
+                # whether six fractional digits consume the whole field.
+                us_format = re.sub(r"%[7-9]f", "%6f", format)
+                fits_us = (col + "|").is_timestamp(us_format + "|") | (
+                    col == "NaT"
                 )
+                if fits_us.all():
+                    format = us_format
+                else:
+                    target_unit = "ns"
+            col = col.strptime(
+                dtype=np.dtype(
+                    _unit_dtype_map.get(target_unit, _unit_dtype_map["us"])
+                ),
+                format=format,
+                allow_nat_sentinel=target_unit == "ns" and not PANDAS_GE_31,
+            )
+        if (
+            PANDAS_GE_31
+            and col.dtype == np.dtype("datetime64[ns]")
+            and (col.astype(np.dtype("int64")) == np.iinfo(np.int64).min).any()
+        ):
+            # The reserved NaT storage value cannot represent a parsed date.
+            # Literal "NaT" and missing inputs already carry a null mask.
+            raise pd.errors.OutOfBoundsDatetime(
+                "Out of bounds nanosecond timestamp"
+            )
     elif col.dtype.kind != "M":
         raise TypeError(
             f"dtype {col.dtype} cannot be converted to {_unit_dtype_map.get(unit, _unit_dtype_map['us'])}"  # type: ignore[arg-type]
         )
-    if utc and not isinstance(col.dtype, pd.DatetimeTZDtype):
+    if utc:
+        if isinstance(col.dtype, pd.DatetimeTZDtype):
+            return col.tz_convert("UTC")
         return col.tz_localize("UTC")
     return col
 

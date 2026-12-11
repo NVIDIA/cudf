@@ -2980,3 +2980,17 @@ def test_concat_iterator_inputs(wrapper, ignore_index):
         lfunc_args_and_kwargs=([], {"objs": wrapper([])}),
         rfunc_args_and_kwargs=([], {"objs": wrapper([])}),
     )
+
+
+@pytest.mark.parametrize("empty_first", [True, False])
+def test_concat_empty_timezone_and_timedelta(empty_first):
+    dt = pd.DataFrame({"value": pd.Series([], dtype="datetime64[ns, UTC]")})
+    td = pd.DataFrame({"value": [pd.Timedelta(1, unit="ns")]})
+    inputs = [dt, td] if empty_first else [td, dt]
+    assert pd.concat(inputs)["value"].dtype == object
+    frames = [cudf.from_pandas(frame) for frame in inputs]
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(NotImplementedError, match="object dtype"),
+    ):
+        cudf.concat(frames)

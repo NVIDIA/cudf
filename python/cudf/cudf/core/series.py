@@ -417,7 +417,7 @@ class _SeriesLocIndexer(_FrameIndexer):
                     )
                 aligned = arg.reindex(self._frame.index)
                 return Series._from_column(aligned._column)
-            col = as_column(arg)
+            col = indexing_utils._as_indexer_column(self._frame.index, arg)
             if col.dtype.kind == "b":
                 return Series._from_column(col)
             else:
@@ -429,6 +429,10 @@ class _SeriesLocIndexer(_FrameIndexer):
                         indices[indices.isnull()].index.to_pandas().tolist()
                     )
                     raise KeyError(f"{missing} not in the index.")
+                if self._frame.index.dtype.kind == "M":
+                    indexing_utils._warn_pandas_31_date_indexer(
+                        arg, infer=True
+                    )
                 return indices
 
 
@@ -4173,7 +4177,7 @@ class DatetimeProperties(BaseDatelikeProperties):
     1   2000-06-30
     2   2000-09-30
     dtype: datetime64[ns]
-    >>> weekday_series.dt.weekday
+    >>> weekday_series.dt.day_of_week
     0    4
     1    4
     2    5
@@ -4410,7 +4414,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         7   2017-01-07
         8   2017-01-08
         dtype: datetime64[ns]
-        >>> datetime_series.dt.weekday
+        >>> datetime_series.dt.day_of_week
         0    5
         1    6
         2    0
@@ -4422,11 +4426,15 @@ class DatetimeProperties(BaseDatelikeProperties):
         8    6
         dtype: int16
         """
+        _warn_pandas_31_deprecation(
+            "Series.dt.weekday is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_week instead."
+        )
         return self._return_result_like_self(self.series._column.weekday)
 
     @property
     @_performance_tracking
-    def dayofweek(self) -> Series:
+    def day_of_week(self) -> Series:
         """
         The day of the week with Monday=0, Sunday=6.
 
@@ -4447,7 +4455,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         7   2017-01-07
         8   2017-01-08
         dtype: datetime64[ns]
-        >>> datetime_series.dt.dayofweek
+        >>> datetime_series.dt.day_of_week
         0    5
         1    6
         2    0
@@ -4470,7 +4478,13 @@ class DatetimeProperties(BaseDatelikeProperties):
         res = res.astype(get_dtype_of_same_kind(self.series.dtype, target))
         return self._return_result_like_self(res)
 
-    day_of_week = dayofweek
+    @property
+    def dayofweek(self) -> Series:
+        _warn_pandas_31_deprecation(
+            "Series.dt.dayofweek is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_week instead."
+        )
+        return self.day_of_week
 
     @property
     @_performance_tracking
@@ -4496,7 +4510,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         7   2017-01-07
         8   2017-01-08
         dtype: datetime64[ns]
-        >>> datetime_series.dt.dayofyear
+        >>> datetime_series.dt.day_of_year
         0    366
         1      1
         2      2
@@ -4508,6 +4522,10 @@ class DatetimeProperties(BaseDatelikeProperties):
         8      8
         dtype: int16
         """
+        _warn_pandas_31_deprecation(
+            "Series.dt.dayofyear is deprecated and will be removed in a "
+            "future version. Use Series.dt.day_of_year instead."
+        )
         return self._return_result_like_self(self.series._column.day_of_year)
 
     @property
@@ -4807,7 +4825,13 @@ class DatetimeProperties(BaseDatelikeProperties):
         res = self.series._column.days_in_month
         return self._return_result_like_self(res)
 
-    daysinmonth = days_in_month
+    @property
+    def daysinmonth(self) -> Series:
+        _warn_pandas_31_deprecation(
+            "Series.dt.daysinmonth is deprecated and will be removed in a "
+            "future version. Use Series.dt.days_in_month instead."
+        )
+        return self.days_in_month
 
     @property
     def tz(self) -> str | None:
@@ -5170,6 +5194,15 @@ class DatetimeProperties(BaseDatelikeProperties):
             Timezone-aware datetimes will always be represented as UTC
             even if ``%z`` is not specified.
         """
+
+        if (
+            date_format is None
+            and cudf.get_option("mode.pandas_compatible")
+            and not isinstance(self.series.dtype, pd.ArrowDtype)
+        ):
+            return self._return_result_like_self(
+                self.series._column.strftime(None, dtype=DEFAULT_STRING_DTYPE)
+            )
 
         if not isinstance(date_format, str):
             raise TypeError(

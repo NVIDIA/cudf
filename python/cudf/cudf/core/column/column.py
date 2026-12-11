@@ -35,6 +35,7 @@ from cudf.api.types import (
     is_dtype_equal,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import (
     aggregation,
     copying,
@@ -462,7 +463,10 @@ def _wrap_and_validate(col: plc.Column, dtype: DtypeObj) -> plc.Column:
             plc.TypeId.TIMESTAMP_NANOSECONDS,
         }
         if isinstance(dtype, pd.DatetimeTZDtype):
-            if dtype != get_compatible_timezone(dtype):
+            if (
+                dtype.tz is not datetime.timezone.utc
+                and dtype != get_compatible_timezone(dtype)
+            ):
                 raise ValueError(
                     f"DatetimeTZDtype {dtype} has a non-zoneinfo timezone. "
                     "Normalize with get_compatible_timezone before calling "
@@ -3508,8 +3512,22 @@ def as_column(
                 arbitrary = arbitrary.array
             if dtype is None:
                 dtype = arbitrary.dtype
+            pa_array = pa.array(arbitrary, from_pandas=True)
+            if (
+                cudf.get_option("mode.pandas_compatible")
+                and isinstance(dtype, pd.ArrowDtype)
+                and pa.types.is_timestamp(pa_array.type)
+                and pa_array.type.tz is not None
+                and pa_array.null_count != len(pa_array)
+            ):
+                # Populated pandas Arrow timestamps require Arrow-specific
+                # formatting and reductions that cuDF does not yet provide.
+                raise NotImplementedError(
+                    "Importing populated timezone-aware pandas Arrow timestamps "
+                    "in pandas-compatible mode is not supported."
+                )
             return as_column(
-                pa.array(arbitrary, from_pandas=True),
+                pa_array,
                 nan_as_null=nan_as_null,
                 dtype=dtype,
                 length=length,
@@ -3692,7 +3710,16 @@ def as_column(
         elif isinstance(arbitrary, (pd.Timestamp, pd.Timedelta)):
             arbitrary = arbitrary.to_numpy()
         elif isinstance(arbitrary, (np.datetime64, np.timedelta64)):
-            unit = np.datetime_data(arbitrary.dtype)[0]
+            unit, multiplier = np.datetime_data(arbitrary.dtype)
+            if PANDAS_GE_31 and multiplier != 1 and not np.isnat(arbitrary):
+                if dtype is None:
+                    raise ValueError(
+                        f"np.{type(arbitrary).__name__} objects with units containing a multiplier "
+                        "are not supported"
+                    )
+                arbitrary = arbitrary.astype(
+                    np.dtype(f"{arbitrary.dtype.kind}8[{unit}]")
+                )
             if unit not in {"s", "ms", "us", "ns"}:
                 arbitrary = arbitrary.astype(
                     np.dtype(f"{arbitrary.dtype.kind}8[s]")
@@ -3941,6 +3968,10 @@ def as_column(
                 isinstance(
                     element,
                     (datetime.datetime, datetime.timedelta, pd.Interval),
+                )
+                or (
+                    PANDAS_GE_31
+                    and isinstance(element, (np.datetime64, np.timedelta64))
                 )
                 or element is pd.NaT
             ):

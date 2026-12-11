@@ -855,4 +855,31 @@ TEST_F(HashPartitionIndices, MemoryResources)
   }
 }
 
+TEST_F(HashPartitionIndices, NullableListMemoryResources)
+{
+  using lcw         = cudf::test::lists_column_wrapper<int32_t>;
+  auto const lists  = lcw{{{1, 2}, {}, {3}, {1, 2}, {4, 5, 6}, {3}, {}}, null_at(4)};
+  auto const keys   = cudf::table_view{{lists}};
+  auto const stream = cudf::test::get_default_stream();
+  auto harness      = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::hash_partition_indices(keys,
+                                          3,
+                                          cudf::partition_order::STABLE,
+                                          cudf::hash_id::HASH_MURMUR3,
+                                          cudf::DEFAULT_HASH_SEED,
+                                          stream,
+                                          mr);
+    },
+    [](auto const& result) { return result.first->alloc_size(); },
+    [&](auto const& result) {
+      expect_valid_partition_indices(keys, result.first->view(), result.second, 3, true);
+    },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+}
+
 CUDF_TEST_PROGRAM_MAIN()

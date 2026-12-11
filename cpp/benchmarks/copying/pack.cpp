@@ -13,6 +13,7 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <rmm/device_buffer.hpp>
 #include <rmm/mr/pinned_host_memory_resource.hpp>
 #include <rmm/resource_ref.hpp>
 
@@ -95,16 +96,44 @@ void bench_fused_for_pack(nvbench::state& state)
   auto const table      = setup_bench(state);
   auto const table_view = table->view();
   auto stream           = cudf::get_default_stream();
-  set_throughput_counters(state, *table);
+  auto const mr         = cudf::get_current_device_resource_ref();
+  // The pack reads the table and writes the encoded bytes.
+  state.add_global_memory_reads<nvbench::int8_t>(table->alloc_size());
+  state.add_global_memory_writes<nvbench::int8_t>(
+    cudf::experimental::pack_fused_for(table_view, {}, stream, mr).gpu_data->size());
 
   auto const mem_stats_logger = cudf::memory_stats_logger();
-  auto const mr               = cudf::get_current_device_resource_ref();
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch&) {
     std::ignore = cudf::experimental::pack_fused_for(table_view, {}, stream, mr);
   });
 
   state.add_buffer_size(
     mem_stats_logger.peak_memory_usage(), "peak_memory_usage", "peak_memory_usage");
+}
+
+/**
+ * @brief Decodes a fused frame-of-reference payload into ordinary packed columns.
+ */
+void bench_fused_for_decode(nvbench::state& state)
+{
+  auto const table  = setup_bench(state);
+  auto stream       = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+  auto const packed = cudf::experimental::pack_fused_for(table->view(), {}, stream, mr);
+  state.add_global_memory_reads<nvbench::int8_t>(packed.gpu_data->size());
+  state.add_global_memory_writes<nvbench::int8_t>(
+    cudf::experimental::get_fused_for_info(*packed.metadata).decoded_size);
+
+  state.exec(nvbench::exec_tag::sync | nvbench::exec_tag::timer,
+             [&](nvbench::launch&, auto& timer) {
+               // The decode takes its payload, so each run decodes a copy made before the timer.
+               cudf::packed_columns payload{
+                 std::make_unique<std::vector<std::uint8_t>>(*packed.metadata),
+                 std::make_unique<rmm::device_buffer>(*packed.gpu_data, stream, mr)};
+               timer.start();
+               std::ignore = cudf::experimental::decode_fused_for(std::move(payload), stream, mr);
+               timer.stop();
+             });
 }
 
 }  // namespace
@@ -127,6 +156,12 @@ NVBENCH_BENCH(bench_host_pack)
 
 NVBENCH_BENCH(bench_fused_for_pack)
   .set_name("fused_for_pack")
+  .add_int64_axis("num_rows", {1024, 16384, 262144, 4194304})
+  .add_int64_axis("num_cols", {1, 8})
+  .add_float64_axis("nulls", {0.0, 0.3});
+
+NVBENCH_BENCH(bench_fused_for_decode)
+  .set_name("fused_for_decode")
   .add_int64_axis("num_rows", {1024, 16384, 262144, 4194304})
   .add_int64_axis("num_cols", {1, 8})
   .add_float64_axis("nulls", {0.0, 0.3});

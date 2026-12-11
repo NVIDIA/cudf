@@ -9,6 +9,7 @@ import textwrap
 import warnings
 from collections.abc import Mapping
 from functools import cached_property, singledispatch
+from operator import itemgetter
 from typing import TYPE_CHECKING, Any, Literal, cast
 
 import cupy as cp
@@ -1089,6 +1090,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         included_aggregations = []
         column_included = []
         requests = []
+        request_values = []
         result_columns: list[list[plc.Column]] = []
 
         for i, (col, aggs) in enumerate(
@@ -1109,13 +1111,34 @@ class GroupBy(Serializable, Reducible, Scannable):
                     or agg_obj.kind in valid_aggregations
                 ):
                     included_aggregations_i.append((agg, agg_obj.kind))
-                    col_aggregations.append(agg_obj.plc_obj)
+                    # pandas initializes masked floating extrema with +/-inf.
+                    # A valid NaN leaves the accumulator unchanged, including
+                    # when the first (or every) group value is a NaN.
+                    replacement = None
+                    if (
+                        agg_obj.kind in {"MIN", "MAX"}
+                        and uses_masked_float_validity(col.dtype)
+                        and get_option("mode.pandas_compatible")
+                        and col.nan_count
+                    ):
+                        replacement = (
+                            np.inf if agg_obj.kind == "MIN" else -np.inf
+                        )
+                    col_aggregations.append((replacement, agg_obj.plc_obj))
             included_aggregations.append(included_aggregations_i)
             result_columns.append([])
-            if col_aggregations:
+            for replacement, batch in itertools.groupby(
+                col_aggregations, itemgetter(0)
+            ):
+                input_col = (
+                    col
+                    if replacement is None
+                    else col.where(col.notnan(), replacement, inplace=False)
+                )
+                request_values.append(input_col)
                 requests.append(
                     plc.groupby.GroupByRequest(
-                        col.plc_column, col_aggregations
+                        input_col.plc_column, [agg for _, agg in batch]
                     )
                 )
                 column_included.append(i)
@@ -1126,7 +1149,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
 
         key_dtypes = [col.dtype for col in self.grouping._key_columns]
-        with access_columns(*values, mode="read", scope="internal"):
+        with access_columns(*request_values, mode="read", scope="internal"):
             with self._groupby as plc_groupby:
                 keys, results = (
                     plc_groupby.scan(requests)
@@ -1135,7 +1158,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 )
 
         for i, result in zip(column_included, results, strict=True):
-            result_columns[i] = result.columns()
+            result_columns[i].extend(result.columns())
 
         return (
             result_columns,
@@ -1432,13 +1455,16 @@ class GroupBy(Serializable, Reducible, Scannable):
                     and uses_masked_float_validity(result_col.dtype)
                 ):
                     if (
-                        agg_kind in {"MEAN", "STD", "VAR"}
+                        agg_kind in {"MEAN", "MEDIAN", "STD", "VAR"}
                         and result_col.dtype != orig_dtype
                     ):
                         result_col = result_col.astype(orig_dtype)
                     # pandas applies the current construction policy to the
                     # new floating result, independently of the input mask.
-                    if not pd.options.future.distinguish_nan_and_na:
+                    if (
+                        agg_kind == "MEDIAN"
+                        or not pd.options.future.distinguish_nan_and_na
+                    ):
                         result_col = result_col.nans_to_nulls()
                 data[key] = result_col
         # Preserve the column axis label-dtype/level_names from the source

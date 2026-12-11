@@ -1744,6 +1744,26 @@ def to_parquet(
                 "partition_offsets will be ignored when engine is not cudf"
             )
 
+        if (
+            engine == "pyarrow"
+            and get_option("mode.pandas_compatible")
+            and df._num_columns == 0
+        ):
+            # PyArrow's dataset writer emits no file for an empty schema.
+            # The pandas PyArrow backend writes a valid footer and retains
+            # the row index and column levels.
+            return df.to_pandas().to_parquet(
+                path,
+                engine=engine,
+                compression=compression,
+                index=index,
+                partition_cols=partition_cols,
+                storage_options=storage_options,
+                filesystem=filesystem,
+                *args,
+                **kwargs,
+            )
+
         # If index is empty set it to the expected default value of True
         if index is None:
             index = True

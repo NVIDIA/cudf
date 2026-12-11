@@ -2206,7 +2206,6 @@ NODEIDS_THAT_FAIL = {
     "tests/io/test_parquet.py::TestBasic::test_read_empty_array[float]": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestBasic::test_read_empty_array[object]": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestBasic::test_read_empty_array[string]": "TODO: Add a reason for failure",
-    "tests/io/test_parquet.py::TestParquetPyArrow::test_empty_dataframe": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestParquetPyArrow::test_read_dtype_backend_pyarrow_config": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestParquetPyArrow::test_roundtrip_decimal": "TODO: Add a reason for failure",
     "tests/io/test_pickle.py::test_pickles": "TODO: Add a reason for failure",

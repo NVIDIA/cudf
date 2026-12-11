@@ -5852,6 +5852,26 @@ def test_parquet_writer_pathlike_explicit_filesystem(tmp_path):
     assert_eq(cudf.read_parquet(str(path), filesystem=fs), df)
 
 
+@pytest.mark.parametrize("use_buffer", [False, True])
+@pytest.mark.parametrize("row_count", [0, 2])
+def test_pyarrow_empty_column_multiindex_writes_parquet(
+    tmp_path, use_buffer, row_count
+):
+    expected = pd.DataFrame(
+        index=pd.RangeIndex(row_count, name="row"),
+        columns=pd.MultiIndex(levels=[["unused"], []], codes=[[], []]),
+    )
+    destination = BytesIO() if use_buffer else tmp_path / "empty.parquet"
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(expected).to_parquet(destination, engine="pyarrow")
+    reference = BytesIO()
+    expected.to_parquet(reference, engine="pyarrow")
+    pd.testing.assert_frame_equal(
+        pq.read_table(destination).to_pandas(),
+        pq.read_table(reference).to_pandas(),
+    )
+
+
 def test_parquet_pyarrow_engine_native_filesystem(tmp_path):
     from pyarrow import fs as pa_fs
 

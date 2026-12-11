@@ -88,6 +88,10 @@ class _BlockState(IntEnum):
     TO_FAST = 1
     TO_FAST_ON_MIXED_TYPE_ERROR = 2
     TO_FAST_DUE_TO_MIXED_TYPE_ERROR = 3
+    TO_FAST_DUE_TO_UNSUPPORTED_OBSERVED = 4
+
+
+_GROUPBY_OBSERVED_ERROR = "observed parameter is not yet implemented"
 
 
 class _Unusable:
@@ -864,6 +868,13 @@ class _FastSlowProxy:
                 raise cudf.errors.MixedTypeError(
                     "Slow-to-fast transfer is blocked due to mixed types"
                 )
+            if (
+                transfer_block
+                is _BlockState.TO_FAST_DUE_TO_UNSUPPORTED_OBSERVED
+                and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+                and not _env_get_bool("LOG_FAST_FALLBACK", False)
+            ):
+                raise NotImplementedError(_GROUPBY_OBSERVED_ERROR)
 
         try:
             self._fsproxy_wrapped = self._fsproxy_slow_to_fast()
@@ -1514,7 +1525,22 @@ def _fast_slow_function_call(
     fast = False
     block_transfer_to_fast = False
     skipped_fast = False
+    unsupported_observed = False
     try:
+        if (
+            func is call_operator
+            and args[2]
+            and args[2].get("observed") is False
+            and (
+                args[0]._fsproxy_fast is cudf.DataFrame.groupby
+                or args[0]._fsproxy_fast is cudf.Series.groupby
+            )
+            and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+            and not _env_get_bool("LOG_FAST_FALLBACK", False)
+        ):
+            # cuDF rejects this option regardless of the grouping keys or data.
+            unsupported_observed = True
+            raise NotImplementedError(_GROUPBY_OBSERVED_ERROR)
         if (
             func is call_operator
             and type(args[0]._fsproxy_fast) is _Unusable
@@ -1586,6 +1612,11 @@ def _fast_slow_function_call(
             with disable_module_accelerator():
                 result = func(*slow_args, **slow_kwargs)
     result = _maybe_wrap_result(result, func, *args, **kwargs)
+    if unsupported_observed and isinstance(result, _IntermediateProxy):
+        # Replaying this grouping on GPU would reject the same option.
+        result.set_transfer_block_state(
+            _BlockState.TO_FAST_DUE_TO_UNSUPPORTED_OBSERVED
+        )
     if (block_transfer_to_fast or skipped_fast) and isinstance(
         result, _FastSlowProxy
     ):

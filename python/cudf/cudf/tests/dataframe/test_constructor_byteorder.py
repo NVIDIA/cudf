@@ -68,3 +68,13 @@ def test_pandas_non_native_rows_use_native_selection_in_default_mode():
     with cudf.option_context("mode.pandas_compatible", False):
         actual = cudf.DataFrame(source, index=[1])
     assert_eq(actual, pd.DataFrame({"a": [2.0]}, index=[1]))
+
+
+@pytest.mark.parametrize("dtype", [">i4", ">f8"])
+def test_from_pandas_normalizes_non_native_series(dtype):
+    source = pd.Series(np.array([1, 256], dtype=dtype), name="value")
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(source)
+    pd.testing.assert_series_equal(
+        result.to_pandas(), source.astype(np.dtype(dtype).newbyteorder("="))
+    )

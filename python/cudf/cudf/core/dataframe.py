@@ -9624,13 +9624,10 @@ def from_pandas(obj, nan_as_null=no_default):
     if isinstance(obj, pd.DataFrame):
         return DataFrame(obj, nan_as_null=nan_as_null)
     elif isinstance(obj, pd.Series):
-        if (
-            get_option("mode.pandas_compatible")
-            and isinstance(obj.dtype, np.dtype)
-            and not obj.dtype.isnative
-        ):
-            raise AttributeError(
-                "Non-native byte-order Series cannot use GPU storage"
+        dtype = obj.dtype
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            return Series(
+                obj, dtype=dtype.newbyteorder("="), nan_as_null=nan_as_null
             )
         return Series(obj, nan_as_null=nan_as_null)
     # This carveout for cudf.pandas is undesirable, but fixes crucial issues

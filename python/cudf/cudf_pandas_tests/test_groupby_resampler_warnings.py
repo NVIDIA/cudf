@@ -56,13 +56,16 @@ def test_resampler_tuple_warning(tuple_column):
         assert_eq(results[0], results[1]._fsproxy_slow)
 
 
-def test_groupby_duplicate_level_name_warning():
+def test_groupby_duplicate_level_name_warning(monkeypatch):
+    if PANDAS_GE_31:
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     recorded = []
     results = []
     for module in (pd, xpd):
         index = module.MultiIndex.from_tuples(
-            [(1, 1), (1, 2), (1, 3)], names=["f", "f"]
+            [(1, 10), (1, 20), (2, 30)], names=[1, 0]
         )
+        index.names = ["f", "f"]
         source = module.DataFrame(
             {"a": [1, 1, 2], "b": [3, 4, 5]}, index=index
         )

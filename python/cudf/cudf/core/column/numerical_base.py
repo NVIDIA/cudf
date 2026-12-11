@@ -142,7 +142,11 @@ class NumericalBaseColumn(ColumnBase, Scannable):
         m2 = self.var(ddof=0)
 
         if m2 == 0:
-            return np.float64(np.nan if PANDAS_GE_31 else 0)
+            return (
+                _get_nan_for_dtype(self.dtype)
+                if PANDAS_GE_31
+                else np.float64(0)
+            )
 
         unbiased_coef = ((n * (n - 1)) ** 0.5) / (n - 2)
         skew = unbiased_coef * m3 / (m2 ** (3 / 2))

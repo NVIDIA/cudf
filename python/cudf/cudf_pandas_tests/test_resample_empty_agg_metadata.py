@@ -18,12 +18,14 @@ pd = xpd._fsproxy_slow
     not PANDAS_GE_31, reason="pandas 3.1 empty dict resampling columns"
 )
 @pytest.mark.parametrize("func", [[], {}])
-def test_series_resample_empty_aggregation_column_metadata(func):
+def test_series_resample_empty_aggregation_column_metadata(func, monkeypatch):
     index = pd.date_range("2000", periods=3)
     expected = (
         pd.Series([1, 2, 3], index=index, name="a").resample("D").agg(func)
     )
-    actual = (
-        xpd.Series([1, 2, 3], index=index, name="a").resample("D").agg(func)
-    )
+    resampler = xpd.Series(
+        [1, 2, 3], index=xpd.date_range("2000", periods=3), name="a"
+    ).resample("D")
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = resampler.agg(func)
     assert_eq(expected, actual._fsproxy_slow)

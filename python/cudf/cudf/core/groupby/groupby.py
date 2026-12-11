@@ -1636,6 +1636,7 @@ class GroupBy(Serializable, Reducible, Scannable):
 
     def _scan(self, op: str, *args, **kwargs):
         """{op_name} for each group."""
+        result = self.agg(op)
         if op in {"cummin", "cummax"} and kwargs.keys() - {
             "numeric_only",
             "skipna",
@@ -1644,7 +1645,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 f"Passing additional arguments to GroupBy.{op} is deprecated "
                 "and will be removed in a future version of pandas."
             )
-        return self.agg(op)
+        return result
 
     def _has_string_value_column(self) -> bool:
         from cudf.core.series import Series
@@ -4677,9 +4678,7 @@ class _Grouping(Serializable):
                         "level number instead."
                     )
                     level = self._obj.index.names.index(by)
-                    self._key_columns.append(
-                        self._obj.index.get_level_values(level)._column
-                    )
+                    self._key_columns.append(self._obj.index._columns[level])
                 else:
                     self._key_columns.append(self._obj.index._data[by])
             else:

@@ -493,11 +493,15 @@ class StringColumn(ColumnBase, Scannable):
                     return False
             elif not isinstance(self.dtype, pd.ArrowDtype):
                 return False
-        # Five day digits fit at every supported resolution. Requiring a
-        # complete unsigned clock avoids partial matches and differing sign
-        # conventions between the libcudf and pandas duration parsers.
-        pattern = r"[0-9]{1,5} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z"
-        return self.matches_re(pattern, 0).all()
+        # Both parsers use a nanosecond intermediate. For the longest
+        # canonical clocks, their numeric order is their lexical order.
+        pattern = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z"
+        if not self.matches_re(pattern, 0).all():
+            return False
+        latest = "106751 days 23:47:16"
+        return not (
+            (self.count_characters() == len(latest)) & (self > latest)
+        ).any()
 
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
         if PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype):

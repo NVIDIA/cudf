@@ -183,6 +183,12 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_MAX_RESERVATION_EVENTS``.
         Default: ``1000000``.
         Category: rapidsmpf.
+    max_spill_events
+        Maximum spill-event records retained between drains while recording.
+        Additional events are dropped and counted.
+        Env: ``RAPIDSMPF_MAX_SPILL_EVENTS``.
+        Default: ``1000000``.
+        Category: rapidsmpf.
     pinned_memory
         Enable pinned host memory.
         Env: ``RAPIDSMPF_PINNED_MEMORY``.
@@ -417,6 +423,9 @@ class StreamingOptions:
     )
     max_reservation_events: int | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_MAX_RESERVATION_EVENTS", int
+    )
+    max_spill_events: int | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MAX_SPILL_EVENTS", int
     )
     pinned_memory: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_PINNED_MEMORY", parse_boolean
@@ -768,6 +777,15 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Maximum reservation-event records retained between drains.
                 Env: RAPIDSMPF_MAX_RESERVATION_EVENTS. Built-in default: 1000000."""),
+        )
+        g.add_argument(
+            "--max-spill-events",
+            dest="max_spill_events",
+            default=None,
+            type=int,
+            help=textwrap.dedent("""\
+                Maximum spill-event records retained between drains.
+                Env: RAPIDSMPF_MAX_SPILL_EVENTS. Built-in default: 1000000."""),
         )
         g.add_argument(
             "--pinned-memory",

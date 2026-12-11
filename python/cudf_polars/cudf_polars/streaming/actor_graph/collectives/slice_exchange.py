@@ -204,7 +204,7 @@ class SparseExchange:
         if source not in self._pending_sources:
             raise ValueError(f"Unexpected or repeated source rank {source}")
         assert self._exchange is not None
-        result = ChunkStore(self.context)
+        result = ChunkStore(self.context, reservation_context=self.reservation_context)
         try:
             for packed in self._exchange.extract(source):
                 result.insert(

@@ -14,6 +14,7 @@ import threading
 from typing import TYPE_CHECKING
 
 from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
+from cudf_polars.quent._spill_events import SpillEventIngestor
 from cudf_polars.utils.cleanup import run_cleanup_steps
 
 if TYPE_CHECKING:
@@ -233,6 +234,7 @@ class QuentWorkerRuntime:
     worker_resources: WorkerResources
     worker_handle: quent_bindings.WorkerInitHandle | None
     _dropped_reservation_event_count: int = dataclasses.field(default=0, init=False)
+    _dropped_spill_event_count: int = dataclasses.field(default=0, init=False)
 
     @classmethod
     def create(
@@ -269,7 +271,9 @@ class QuentWorkerRuntime:
         except BaseException:  # pragma: no cover
             if worker_handle is not None:
                 with contextlib.suppress(Exception):
-                    worker_handle.exit(dropped_reservation_event_count=0)
+                    worker_handle.exit(
+                        dropped_reservation_event_count=0, dropped_spill_event_count=0
+                    )
             with contextlib.suppress(Exception):
                 session.close()
             raise
@@ -304,32 +308,97 @@ class QuentWorkerRuntime:
         """Scope one query executing on this worker."""
         from cudf_polars.quent._context import QuentQueryWorkerState
 
-        ingestor = ReservationDeltaIngestor(
+        reservation_ingestor = ReservationDeltaIngestor(
             self.session.binding_context,
             self.worker_resources.worker_id,
             self.worker_resources.reservable_memory_ids,
         )
+        spill_ingestor = SpillEventIngestor(
+            self.session.binding_context,
+            self.worker_resources.worker_id,
+            self.worker_resources.spill_channel_ids,
+        )
         state = QuentQueryWorkerState(
-            runtime=self, query_id=query_id, reservation_ingestor=ingestor
+            runtime=self,
+            query_id=query_id,
+            reservation_ingestor=reservation_ingestor,
+            spill_ingestor=spill_ingestor,
         )
         try:
             buffer_resource.start_memory_event_recording()
         except Exception:  # pragma: no cover
             _logger.warning("Failed to start memory event recording", exc_info=True)
-            yield dataclasses.replace(state, reservation_ingestor=None)
+            yield dataclasses.replace(
+                state, reservation_ingestor=None, spill_ingestor=None
+            )
             return
         try:
             yield state
         finally:
             try:
                 state.ingest_memory_events(buffer_resource.stop_memory_event_recording)
-                ingestor.close()
+                reservation_ingestor.close()
             except Exception:  # pragma: no cover
                 _logger.warning(
                     "Quent query reservation finalization failed", exc_info=True
                 )
             finally:
-                self._dropped_reservation_event_count += ingestor.dropped_event_count
+                self._dropped_reservation_event_count += (
+                    reservation_ingestor.dropped_event_count
+                )
+                self._dropped_spill_event_count += spill_ingestor.dropped_event_count
+
+    @contextlib.contextmanager
+    def root_actor(
+        self,
+        state: QuentQueryWorkerState,
+        operator_id: uuid.UUID,
+        buffer_resource: BufferResource,
+    ) -> Iterator[ActorBoundQuentIRExecutionState]:
+        """Attribute result materialization after the actor network finishes."""
+        # `execute_ir_on_rank` runs the streaming network, which results in
+        # a bunch of Message[TableChunk] objects sitting in the output channel.
+        # The contents of these messages can, in theory, be spilled, and we'd
+        # like to know when that happens.
+        #
+        # However, we're *outside* the streaming actor network, and so our usual
+        # tools like `shutdown_on_error()` to trace Actor setup, execution, and
+        # shutdown aren't available. We'll mimic just a small bit of that here,
+        # enough to ensure that we have an Actor for the final root node Operator
+        # with some meaningful telemetry.
+        from cudf_polars.quent._context import UnboundQuentIRExecutionState
+
+        assert _quent is not None
+        actor_id = _quent.now_v7()
+        bound = UnboundQuentIRExecutionState.from_query_worker_state(
+            state, operator_id
+        ).bind_actor(actor_id)
+        running = (
+            self.session.binding_context.actor_observer()
+            .handle(actor_id)
+            .started(operator=operator_id, worker=self.worker_resources.worker_id)
+            .running()
+        )
+        values: quent_bindings.OperatorStatisticsDict = {
+            "input_bytes": 0,
+            "output_bytes": 0,
+            "output_rows": None,
+            "chunk_count": 0,
+            "duplicated": False,
+            "decision": None,
+        }
+        error: BaseException | None = None
+        try:
+            yield bound
+        except BaseException as caught:
+            error = caught
+            raise
+        finally:
+            state.ingest_memory_events(buffer_resource.drain_memory_events)
+            if error is None:
+                running.completed(values=values)
+            else:
+                running.failed(error=str(error), values=values)
 
     def emit_physical_plan(
         self,
@@ -441,6 +510,7 @@ class QuentWorkerRuntime:
             steps.append(
                 lambda: worker_handle.exit(
                     dropped_reservation_event_count=self._dropped_reservation_event_count,
+                    dropped_spill_event_count=self._dropped_spill_event_count,
                 )
             )
         steps.append(self.session.close)

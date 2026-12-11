@@ -104,6 +104,7 @@ struct WorkerData {
     engine_id: Option<Uuid>,
     instance_name: Option<String>,
     dropped_reservation_event_count: u64,
+    dropped_spill_event_count: u64,
     exited: bool,
 }
 
@@ -122,9 +123,11 @@ impl EntityEventAccumulator for WorkerData {
             }
             WorkerEvent::Exit {
                 dropped_reservation_event_count,
+                dropped_spill_event_count,
                 ..
             } => {
                 self.dropped_reservation_event_count = dropped_reservation_event_count;
+                self.dropped_spill_event_count = dropped_spill_event_count;
                 self.exited = true;
             }
         }
@@ -138,6 +141,10 @@ entity_impl!(Worker);
 impl Worker {
     pub(super) fn dropped_reservation_event_count(&self) -> u64 {
         self.0.accumulator().dropped_reservation_event_count
+    }
+
+    pub(super) fn dropped_spill_event_count(&self) -> u64 {
+        self.0.accumulator().dropped_spill_event_count
     }
 }
 

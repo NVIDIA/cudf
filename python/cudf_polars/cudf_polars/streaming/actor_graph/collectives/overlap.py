@@ -904,7 +904,9 @@ class OverlapInput[BufferedChunkT: BufferedChunk]:
         policy = self.policy
         if not isinstance(policy, (RangeOverlapPolicy, RowCountOverlapPolicy)):
             raise TypeError(f"Unsupported overlap policy: {type(policy).__name__}")
-        buffer = ChunkStore(self.context)
+        buffer = ChunkStore(
+            self.context, reservation_context=policy.reservation_context
+        )
         try:
             if isinstance(policy, RangeOverlapPolicy):
                 summary, host_values = await self._buffer_range_input(buffer, policy)
@@ -1204,7 +1206,9 @@ class OverlapInput[BufferedChunkT: BufferedChunk]:
         destinations = tuple(sorted(set(destinations)))
         if not (sources or destinations):
             return _PreparedInput(source_buffer, None, sources, host_values)
-        output = ChunkStore(self.context)
+        output = ChunkStore(
+            self.context, reservation_context=policy.reservation_context
+        )
         exchange = SparseExchange(
             self.context,
             self.comm,

@@ -31,18 +31,33 @@ use crate::{
     generated::CudfPolarsEvent,
     model::CudfPolarsModel,
     resource::{DeclaredResource, DeclaredResourceGroup},
+    spill::SpillSpan,
 };
 
-fn add_dropped_reservation_event_count(
+/// Worker telemetry counters reported as engine attributes when nonzero.
+#[derive(Clone, Copy, Default)]
+struct DroppedEventCounts {
+    reservation: u64,
+    spill: u64,
+}
+
+fn add_dropped_event_counts(
     attributes: &mut Vec<DynamicAttribute>,
-    counts: impl Iterator<Item = u64>,
+    counts: impl Iterator<Item = DroppedEventCounts>,
 ) {
-    let count = counts.fold(0_u64, u64::saturating_add);
-    if count != 0 {
-        attributes.push(DynamicAttribute::u64(
-            "dropped_reservation_event_count",
-            count,
-        ));
+    let total = counts.fold(DroppedEventCounts::default(), |total, counts| {
+        DroppedEventCounts {
+            reservation: total.reservation.saturating_add(counts.reservation),
+            spill: total.spill.saturating_add(counts.spill),
+        }
+    });
+    for (key, count) in [
+        ("dropped_reservation_event_count", total.reservation),
+        ("dropped_spill_event_count", total.spill),
+    ] {
+        if count != 0 {
+            attributes.push(DynamicAttribute::u64(key, count));
+        }
     }
 }
 
@@ -55,6 +70,8 @@ pub struct CudfPolarsUiAnalyzer {
     pub(super) evaluate_indices: HashMap<Uuid, usize>,
     pub(super) occupancies: Vec<crate::reservation::OccupancySpan>,
     pub(super) occupancy_indices: HashMap<Uuid, usize>,
+    pub(super) spills: Vec<SpillSpan>,
+    pub(super) spill_indices: HashMap<Uuid, usize>,
     pub(super) resources: HashMap<Uuid, DeclaredResource>,
     pub(super) resource_groups: HashMap<Uuid, DeclaredResourceGroup>,
 }
@@ -85,6 +102,12 @@ impl CudfPolarsUiAnalyzer {
         self.occupancy_indices
             .get(&id)
             .and_then(|&index| self.occupancies.get(index))
+    }
+
+    pub(super) fn spill(&self, id: Uuid) -> Option<&SpillSpan> {
+        self.spill_indices
+            .get(&id)
+            .and_then(|&index| self.spills.get(index))
     }
 
     pub(super) fn is_known_resource_group(&self, group_id: Uuid, engine_id: Uuid) -> bool {

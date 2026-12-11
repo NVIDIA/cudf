@@ -8,15 +8,15 @@ use quent_events::Event;
 use quent_query_engine_analyzer::{OperatorEntityMut, QueryEngineModelMut};
 use uuid::Uuid;
 
-use super::{CudfPolarsUiAnalyzer, add_dropped_reservation_event_count};
+use super::{CudfPolarsUiAnalyzer, DroppedEventCounts, add_dropped_event_counts};
 use crate::{
     actor::{ActorBuilder, ActorSpan},
     evaluate::{EvaluateBuilder, EvaluateSpan},
     generated::{
         ActorEvent, CudfPolarsEvent, DataChannelEvent, DeviceMemoryEvent, EngineEvent,
         EvaluateEvent, OperatorEvent, PlanEvent, PortEvent, ProcessorEvent, QueryEvent,
-        QueryGroupEvent, ReservableMemoryEvent, ReservationOccupancyEvent, StorageEvent,
-        ThreadPoolEvent, WorkerEvent,
+        QueryGroupEvent, ReservableMemoryEvent, ReservationOccupancyEvent, SpillEvent,
+        StorageEvent, ThreadPoolEvent, WorkerEvent,
     },
     model::CudfPolarsModelBuilder,
     reservation::build_occupancies,
@@ -24,6 +24,7 @@ use crate::{
         DATA_CHANNEL_RESOURCE_TYPE, DEVICE_MEMORY_RESOURCE_TYPE, DeclaredResource,
         DeclaredResourceGroup, PROCESSOR_RESOURCE_TYPE, reservable_memory_resource_type,
     },
+    spill::{SpillBuilder, SpillSpan},
 };
 
 impl CudfPolarsUiAnalyzer {
@@ -36,6 +37,8 @@ impl CudfPolarsUiAnalyzer {
         let mut actor_builders = HashMap::<Uuid, ActorBuilder>::new();
         let mut actor_operator_ids = HashMap::new();
         let mut evaluate_builders = HashMap::<Uuid, EvaluateBuilder>::new();
+        let mut spill_builders = HashMap::<Uuid, SpillBuilder>::new();
+        let mut unspill_channels = HashSet::new();
         let mut resources = HashMap::new();
         let mut resource_groups = HashMap::new();
         let mut occupancy_events = Vec::new();
@@ -70,6 +73,12 @@ impl CudfPolarsUiAnalyzer {
                         .or_default()
                         .push(event.timestamp, evaluate_event);
                 }
+                CudfPolarsEvent::Spill(spill_event) => {
+                    spill_builders
+                        .entry(event.id)
+                        .or_default()
+                        .push(event.timestamp, spill_event);
+                }
                 CudfPolarsEvent::ThreadPool(ThreadPoolEvent::Declared {
                     instance_name,
                     worker,
@@ -101,9 +110,13 @@ impl CudfPolarsUiAnalyzer {
                 }
                 CudfPolarsEvent::DataChannel(DataChannelEvent::Declared {
                     instance_name,
+                    channel_type,
                     worker,
                     ..
                 }) => {
+                    if channel_type == "unspill" {
+                        unspill_channels.insert(event.id);
+                    }
                     resources.insert(
                         event.id,
                         DeclaredResource {
@@ -168,6 +181,22 @@ impl CudfPolarsUiAnalyzer {
                 Err(error) => Some(Err(error)),
             })
             .collect::<AnalyzerResult<Vec<_>>>()?;
+        let mut spills: Vec<SpillSpan> = spill_builders
+            .into_iter()
+            .filter_map(
+                |(id, builder)| match builder.try_build(id, &unspill_channels) {
+                    Ok(spill) => Some(Ok(spill)),
+                    Err(AnalyzerError::IncompleteEntity(_)) => None,
+                    Err(error) => Some(Err(error)),
+                },
+            )
+            .collect::<AnalyzerResult<Vec<_>>>()?;
+        spills.sort_by_key(|spill| (spill.span.start(), spill.id));
+        let spill_indices = spills
+            .iter()
+            .enumerate()
+            .map(|(index, spill)| (spill.id, index))
+            .collect();
         let mut model = builder.try_build()?;
         for actor in &actors {
             if let Ok(operator) = model.operator_mut(actor.operator_id) {
@@ -194,6 +223,8 @@ impl CudfPolarsUiAnalyzer {
             evaluate_indices,
             occupancies,
             occupancy_indices,
+            spills,
+            spill_indices,
             resources,
             resource_groups,
         })
@@ -236,14 +267,21 @@ impl CudfPolarsUiAnalyzer {
                 }
                 CudfPolarsEvent::Worker(WorkerEvent::Exit {
                     dropped_reservation_event_count,
+                    dropped_spill_event_count,
                     ..
                 }) => {
-                    dropped_counts.insert(event.id, dropped_reservation_event_count);
+                    dropped_counts.insert(
+                        event.id,
+                        DroppedEventCounts {
+                            reservation: dropped_reservation_event_count,
+                            spill: dropped_spill_event_count,
+                        },
+                    );
                 }
                 _ => {}
             }
         }
-        add_dropped_reservation_event_count(
+        add_dropped_event_counts(
             &mut engine.custom_attributes,
             worker_ids
                 .into_iter()
@@ -296,7 +334,10 @@ fn events_for_engine(
                 CudfPolarsEvent::ReservationOccupancy(ReservationOccupancyEvent::Created {
                     worker,
                     ..
-                }) => Some(worker.target),
+                })
+                | CudfPolarsEvent::Spill(SpillEvent::Transferring { worker, .. }) => {
+                    Some(worker.target)
+                }
                 _ => None,
             };
             parent_id.map(|parent_id| (event.id, parent_id))

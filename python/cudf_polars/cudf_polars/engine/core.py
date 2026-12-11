@@ -726,13 +726,20 @@ def execute_ir_on_rank(
             raise
 
     messages = output.release()
-    chunks = [
-        TableChunk.from_message(msg, br=ctx.br()).make_available_and_spill(
-            ctx.br(), allow_overbooking=True
-        )
-        for msg in messages
-    ]
-    if chunks:
+    if messages:
+        br = ctx.br()
+        with ir_context.maybe_result_materialization_context(
+            ir,
+            br,
+            quent_query_worker_state=quent_query_worker_state,
+            quent_operator_map=quent_operator_map,
+        ) as materialize_context:
+            chunks = [
+                TableChunk.from_message(msg, br=br).make_available_and_spill(
+                    br, allow_overbooking=True, reservation_context=materialize_context
+                )
+                for msg in messages
+            ]
         dfs = [chunk_to_frame(chunk, ir) for chunk in chunks]
         df = _concat(*dfs, context=ir_context)
     else:

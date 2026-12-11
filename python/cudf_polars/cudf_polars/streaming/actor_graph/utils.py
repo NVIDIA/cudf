@@ -95,9 +95,12 @@ _logger = logging.getLogger(__name__)
 class ChunkStore:
     """Ordered spillable buffer for Messages."""
 
-    def __init__(self, ctx: Context) -> None:
+    def __init__(
+        self, ctx: Context, *, reservation_context: ReservationContext | None
+    ) -> None:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
+        self._reservation_context = reservation_context
 
     def __enter__(self) -> ChunkStore:
         """Return this store for scoped use."""
@@ -119,7 +122,9 @@ class ChunkStore:
 
     def insert(self, msg: Message) -> None:
         """Insert a message into the store."""
-        self._mids.append(self._store.insert(msg))
+        self._mids.append(
+            self._store.insert(msg, reservation_context=self._reservation_context)
+        )
 
     def __iter__(self) -> Generator[Message, None, None]:
         """Yield messages in insertion order, draining the store."""
@@ -1271,6 +1276,8 @@ class ChunkSampler:
     async def store_sample(
         self,
         ch_in: Channel[TableChunk],
+        *,
+        reservation_context: ReservationContext | None,
     ) -> ChunkStore:
         """
         Store chunks from a channel.
@@ -1279,12 +1286,14 @@ class ChunkSampler:
         ----------
         ch_in
             Channel to store
+        reservation_context
+            Attribution for spills from the sample store.
 
         Returns
         -------
         ChunkStore containing the chunks from the channel.
         """
-        chunks = ChunkStore(self.context)
+        chunks = ChunkStore(self.context, reservation_context=reservation_context)
         while (msg := await ch_in.recv(self.context)) is not None:
             chunk = TableChunk.from_message(msg, br=self.context.br())
             chunks.insert(Message(msg.sequence_number, chunk))
@@ -1305,7 +1314,7 @@ class ChunkSampler:
                 self.sample_channel(
                     ch_sampled, reservation_context=channel_reservation_context
                 ),
-                self.store_sample(ch_sampled),
+                self.store_sample(ch_sampled, reservation_context=reservation_context),
             ]
         else:
             ch_cardinality_input: Channel[TableChunk] = self.context.create_channel()
@@ -1327,7 +1336,7 @@ class ChunkSampler:
                     self.cardinality_columns,
                     reservation_context=reservation_context,
                 ),
-                self.store_sample(ch_sampled),
+                self.store_sample(ch_sampled, reservation_context=reservation_context),
                 ch_cardinality.recv(self.context),
             ]
 

@@ -27,6 +27,9 @@ def test_extract_index_capture_group_validation(klass, expand, pattern):
     actual = getattr(xpd, klass)(values)
     if klass == "Index" and not expand and pattern == r"([AB])([123])":
         message = "only one regex group is supported with Index"
+        assert actual._fsproxy_state is _State.FAST
+        with pytest.raises(ValueError, match=message):
+            actual._fsproxy_fast.str.extract(pattern, expand=expand)
         with pytest.raises(ValueError, match=message):
             actual.str.extract(pattern, expand=expand)
     else:

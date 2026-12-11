@@ -22,3 +22,18 @@ def test_arrow_string_result_dtype(data, method, pa_type):
     result = getattr(cudf.from_pandas(source).str, method)("b")
 
     assert_eq(result, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="Arrow partition validation changed in pandas 3.1"
+)
+@pytest.mark.parametrize("values", [[], [None]])
+@pytest.mark.parametrize("arrow_dtype", [pa.string(), pa.large_string()])
+def test_arrow_partition_empty_separator(values, arrow_dtype):
+    source = pd.Series(values, dtype=pd.ArrowDtype(arrow_dtype))
+    for series in (source, cudf.from_pandas(source)):
+        with pytest.raises(ValueError, match="empty separator"):
+            series.str.partition("")
+    assert_eq(
+        source.str.rpartition(""), cudf.from_pandas(source).str.rpartition("")
+    )

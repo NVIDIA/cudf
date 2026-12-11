@@ -490,6 +490,7 @@ def _construct_index(cls, args, kwargs):
         if (
             dtype is None
             and isinstance(data, (list, tuple))
+            and any(isinstance(value, datetime.date) for value in data)
             and cudf.api.types.infer_dtype(data, skipna=True) == "date"
         ):
             # pandas keeps Python dates in an object Index. Inferring GPU

@@ -8,6 +8,7 @@ from libc.stdint cimport int32_t, int64_t, uint8_t
 
 from libcpp cimport bool
 from libcpp.memory cimport unique_ptr, make_unique
+from libcpp.optional cimport optional
 from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -112,6 +113,16 @@ cdef vector[cpp_FileMetaData*] _parquet_metadata_ptrs(
         )
 
     return metadata_ptrs
+
+
+cdef vector[string] _encode_dict32_encoded_columns(list col_names) except *:
+    cdef vector[string] vec
+    vec.reserve(len(col_names))
+    for name in col_names:
+        if not isinstance(name, str):
+            raise TypeError("Dictionary32 column names must be strings")
+        vec.push_back(name.encode())
+    return vec
 
 
 cdef class ParquetReaderOptions:
@@ -374,31 +385,55 @@ cdef class ParquetReaderOptions:
         """
         return self.c_obj.is_enabled_prepend_source_index_column()
 
-    cpdef void enable_output_dict_columns(self, bool val):
+    cpdef void set_dict32_encoded_columns(self, list col_names: list[str]):
         """
-        Sets whether to return flat string columns as DICTIONARY32 columns.
+        Sets names of top-level string columns to read as DICTIONARY32 columns.
+
+        An empty list reads all flat string columns as DICTIONARY32 columns.
+        Reading raises a ``TypeError`` if a name matches a selected column
+        that is not a flat string column. Names that do not match a column
+        selected for output, including a column used only by the filter, are
+        ignored unless ``ignore_missing_columns`` is set to ``False``, in
+        which case reading raises a ``ValueError``.
 
         Parameters
         ----------
-        val : bool
-            Enables returning flat string columns as DICTIONARY32 columns
+        col_names : list[str]
+            Names of top-level string columns, or an empty list for all flat
+            string columns
+
+        Raises
+        ------
+        TypeError
+            If any name is not a string.
 
         Returns
         -------
         None
         """
-        self.c_obj.enable_output_dict_columns(val)
+        self.c_obj.set_dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
 
-    cpdef bool is_enabled_output_dict_columns(self):
+    cpdef list get_dict32_encoded_columns(self):
         """
-        Returns whether flat string columns are returned as DICTIONARY32 columns.
+        Returns configured names of columns to read as DICTIONARY32 columns.
+
+        The names are returned as set, including names that do not match an
+        output column or that match a non-string or nested column.
 
         Returns
         -------
-        bool
-            Whether flat string columns are returned as DICTIONARY32 columns
+        list[str] | None
+            Configured names of columns to read as DICTIONARY32 columns. An
+            empty list means all flat string columns, and ``None`` means no
+            columns.
         """
-        return self.c_obj.is_enabled_output_dict_columns()
+        cdef optional[vector[string]] names = (
+            self.c_obj.get_dict32_encoded_columns()
+        )
+        if not names.has_value():
+            return None
+        return [name.decode() for name in names.value()]
+
 
 cdef class ParquetReaderOptionsBuilder:
     """Builder to build options for ``read_parquet``."""
@@ -631,21 +666,35 @@ cdef class ParquetReaderOptionsBuilder:
         self.c_obj.prepend_source_index_column(val)
         return self
 
-    cpdef ParquetReaderOptionsBuilder output_dict_columns(self, bool val):
+    cpdef ParquetReaderOptionsBuilder dict32_encoded_columns(
+        self, list col_names: list[str]
+    ):
         """
-        Sets whether to return flat string columns as DICTIONARY32 columns.
+        Sets names of top-level string columns to read as DICTIONARY32 columns.
+
+        An empty list reads all flat string columns as DICTIONARY32 columns.
+        Reading raises a ``TypeError`` if a name matches a selected column
+        that is not a flat string column. Names that do not match a column
+        selected for output, including a column used only by the filter, are
+        ignored unless ``ignore_missing_columns`` is set to ``False``, in
+        which case reading raises a ``ValueError``.
 
         Parameters
         ----------
-        val : bool
-            ``True`` to return flat string columns as DICTIONARY32 columns,
-            ``False`` otherwise (default).
+        col_names : list[str]
+            Names of top-level string columns, or an empty list for all flat
+            string columns
+
+        Raises
+        ------
+        TypeError
+            If any name is not a string.
 
         Returns
         -------
         ParquetReaderOptionsBuilder
         """
-        self.c_obj.output_dict_columns(val)
+        self.c_obj.dict32_encoded_columns(_encode_dict32_encoded_columns(col_names))
         return self
 
     cpdef ParquetReaderOptionsBuilder decimal_width(self, type_id width):

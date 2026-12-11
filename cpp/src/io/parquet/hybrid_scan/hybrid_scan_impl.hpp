@@ -398,6 +398,17 @@ class hybrid_scan_reader_impl : public parquet::detail::reader_impl {
   void select_columns(read_columns_mode columns_mode, parquet_reader_options const& options);
 
   /**
+   * @brief Sets which output buffers of the read mode should be output as DICTIONARY32 columns.
+   */
+  void initialize_output_dict_column_indices(read_columns_mode columns_mode,
+                                             parquet_reader_options const& options);
+
+  /**
+   * @brief Returns the names of the top-level columns in the file schema.
+   */
+  [[nodiscard]] std::vector<std::string> top_level_column_names() const;
+
+  /**
    * @brief Get the byte ranges for the input column chunks
    *
    * @param row_group_indices The row groups indices to read

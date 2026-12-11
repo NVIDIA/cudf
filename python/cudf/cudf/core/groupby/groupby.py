@@ -1490,6 +1490,17 @@ class GroupBy(Serializable, Reducible, Scannable):
                         )
 
                 result_col = ColumnBase.create(plc_result, create_dtype)
+                if (
+                    isinstance(self.grouping, _ResampleGrouping)
+                    and agg_kind in {"SUM", "PRODUCT"}
+                    and result_col.null_count
+                ):
+                    # libcudf marks an all-null reduction null but leaves
+                    # arithmetic NaNs valid. Apply the identity before pandas
+                    # dtype conversion can turn those NaNs into missing values.
+                    result_col = self.grouping._fill_reduction_identity(
+                        result_col, agg_kind, result_col.is_valid()
+                    )
                 if agg == "cumcount":
                     # pandas 0-indexes cumulative count, see
                     # https://github.com/NVIDIA/cudf/issues/10237

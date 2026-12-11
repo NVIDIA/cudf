@@ -228,9 +228,26 @@ class SeriesResampler(_Resampler, SeriesGroupBy):
 class _ResampleGrouping(_Grouping):
     bin_labels: Index
 
+    _reduction_identities = {
+        "SUM": 0,
+        "STRING_SUM": "",
+        "SIZE": 0,
+        "COUNT": 0,
+        "NUNIQUE": 0,
+        "PRODUCT": 1,
+        "ANY": False,
+        "ALL": True,
+    }
+
     @property
     def _selection_keys(self):
         return self
+
+    def _fill_reduction_identity(self, col, kind, keep):
+        value = self._reduction_identities[kind]
+        if kind == "SUM" and col.dtype.kind == "m":
+            value = pd.Timedelta(0)
+        return col.where(keep, value, inplace=True)
 
     def _complete_reduction(self, result, func, *, min_count=0):
         # Selected columns return a GroupBy, but their reduced results still
@@ -238,18 +255,11 @@ class _ResampleGrouping(_Grouping):
         index = cudf.DatetimeIndex._from_column(
             self.bin_labels._column, name=self.names[0], freq=self._freq
         )
-        neutral = {
-            "SUM": 0,
-            "STRING_SUM": None if min_count > 0 else "",
-            "SIZE": 0,
-            "COUNT": 0,
-            "NUNIQUE": 0,
-            "PRODUCT": 1,
-            "ANY": False,
-            "ALL": True,
-        }
         if isinstance(func, str):
-            result = result.reindex(index, fill_value=neutral[func.upper()])
+            fill = self._reduction_identities[func.upper()]
+            if func == "string_sum" and min_count > 0:
+                fill = None
+            result = result.reindex(index, fill_value=fill)
         elif len(result) == len(index):
             result = result.sort_index()
         else:
@@ -262,9 +272,9 @@ class _ResampleGrouping(_Grouping):
             for (name, col), kind in zip(
                 result._column_labels_and_values, func, strict=True
             ):
-                if kind in neutral:
-                    result._data[name] = col.where(
-                        observed, neutral[kind], inplace=True
+                if kind in self._reduction_identities:
+                    result._data[name] = self._fill_reduction_identity(
+                        col, kind, observed
                     )
         result.index = index
         return result

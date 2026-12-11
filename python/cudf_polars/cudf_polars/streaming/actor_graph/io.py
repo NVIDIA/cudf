@@ -13,6 +13,7 @@ from contextlib import nullcontext
 from typing import TYPE_CHECKING, Any, cast
 
 import polars as pl
+from polars.io.plugins import IOSourceScanFunction
 
 import pylibcudf as plc
 from cudf_streaming.channel_metadata import ChannelMetadata
@@ -68,7 +69,6 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.streaming.base import (
         IOPartitionPlan,
-        PartitionInfo,
     )
     from cudf_polars.streaming.io import ScanTask
     from cudf_polars.streaming.partitioning_requests import PartitioningRequest
@@ -208,7 +208,6 @@ async def dataframescan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -322,7 +321,6 @@ async def dataframescan_node(
         async with shutdown_on_error(
             context,
             chs_aux=lineariser.input_channels,
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
@@ -367,32 +365,26 @@ def _(
 
 def _find_rank_aware_source(scan_fn: Callable[..., Any]) -> RankAwareSource | None:
     """
-    Return the :class:`RankAwareSource` captured by a registered IO source function.
+    Return the :class:`RankAwareSource` registered by a Polars IO source function.
 
     Parameters
     ----------
     scan_fn
         Python scan function exported by Polars for a ``PythonScan`` node. For
         sources created with :func:`polars.io.plugins.register_io_source`, this
-        is the wrapper function that captures the original user-provided source.
+        satisfies :class:`polars.io.plugins.IOSourceScanFunction` and exposes
+        the user-provided source as ``io_source``.
 
     Returns
     -------
-    The captured `RankAwareSource`, or ``None`` if the IO source function does not
-    capture one directly (a plain or wrapped source, treated as rank-unaware).
-
-    Notes
-    -----
-    This reaches into Polars' ``register_io_source`` closure layout (the captured
-    source object). It is the only available hook today. When Polars exposes a
-    supported way to thread state into a source this should move to it. See
-    https://github.com/NVIDIA/cudf/issues/22917.
+    The registered `RankAwareSource`, or ``None`` if the scan function is not a
+    registered IO source or does not hold one directly (a plain or wrapped
+    source, treated as rank-unaware).
     """
-    for cell in getattr(scan_fn, "__closure__", ()):
-        source = cell.cell_contents
-        if isinstance(source, RankAwareSource):
-            return source
-    return None
+    if not isinstance(scan_fn, IOSourceScanFunction):
+        return None
+    source = scan_fn.io_source
+    return source if isinstance(source, RankAwareSource) else None
 
 
 async def _process_and_send_chunk(
@@ -432,8 +424,9 @@ async def _process_and_send_chunk(
         )
     ):
         df = await ir_context.to_thread(process)
+    # A GPU source can keep its frame alive after yielding it.
     chunk_out = TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
+        df.table, df.stream, exclusive_view=df is not chunk, br=context.br()
     )
     del df
     await send_chunk(context, ch_out, chunk_out, seq_num, tracer=tracer)
@@ -466,7 +459,6 @@ async def python_scan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -683,7 +675,6 @@ async def scan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -761,7 +752,6 @@ async def scan_node(
         async with shutdown_on_error(
             context,
             chs_aux=lineariser.input_channels,
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
@@ -802,9 +792,7 @@ def _(
             global_chunk_count=partition_info.count,
             partitioning_requests=rec.state["partitioning_requests"].get(ir, ()),
             collective_id=rec.state["collective_id_map"][ir][0],
-            infer_ordering=(
-                dynamic_planning is not None and dynamic_planning.infer_ordering
-            ),
+            infer_ordering=(dynamic_planning.infer_ordering),
             num_producers=num_producers,
             estimated_chunk_bytes=(
                 plan.estimated_chunk_bytes or executor.target_partition_size
@@ -897,7 +885,6 @@ async def callback_sink_actor(
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
     ):
         metadata = await recv_metadata(ch_in, context)
         await send_metadata(
@@ -1005,8 +992,6 @@ async def sink_node(
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
     ch_out: Channel[TableChunk],
-    partition_info: PartitionInfo,
-    collective_id: int,
 ) -> None:
     """
     Sink node for rapidsmpf - writes data chunks to a file.
@@ -1025,24 +1010,16 @@ async def sink_node(
         The input ChannelPair.
     ch_out
         The output ChannelPair for returning an empty result DataFrame.
-    partition_info
-        The partition information.
-    collective_id
-        The collective ID for this operation, used for AllGather
-        reduction of the chunk count.
     """
     child_ir = ir.children[0]
 
     suffix = ir.sink.kind.lower()
-    # safety-net, if count is too low, we might get conflicts
-    # with other files.
 
     async with shutdown_on_error(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
         metadata = await recv_metadata(ch_in, context)
@@ -1146,8 +1123,6 @@ def _(
             ir_context,
             channels[ir.children[0]].reserve_output_slot(),
             channels[ir].reserve_input_slot(),
-            rec.state["partition_info"][ir],
-            rec.state["collective_id_map"][ir][0],
         )
     ]
 

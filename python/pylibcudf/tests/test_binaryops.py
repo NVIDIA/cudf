@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import math
@@ -754,3 +754,30 @@ def test_binaryops(tests):
         expect = py_op(pa_lhs, pa_rhs).cast(py_outtype)
         got = get_result()
         assert_column_eq(expect, got)
+
+
+@pytest.mark.parametrize(
+    "lhs, rhs",
+    [
+        (pa.array([1.0, math.nan]), pa.array([math.nan, math.nan])),
+        (pa.array([1.0, math.nan]), pa.scalar(math.nan)),
+        (pa.scalar(math.nan), pa.array([1.0, math.nan])),
+    ],
+    ids=["column-column", "column-scalar", "scalar-column"],
+)
+def test_binaryop_nan_semantics(lhs, rhs):
+    lhs, rhs = (
+        plc.Scalar.from_arrow(x)
+        if isinstance(x, pa.Scalar)
+        else plc.Column.from_arrow(x)
+        for x in (lhs, rhs)
+    )
+    op = plc.binaryop.BinaryOperator.EQUAL
+    bool_type = plc.DataType(plc.TypeId.BOOL8)
+
+    got = plc.binaryop.binary_operation(lhs, rhs, op, bool_type)
+    assert_column_eq(pa.array([False, False]), got)
+    got = plc.binaryop.binary_operation(
+        lhs, rhs, op, bool_type, plc.types.NanSemantics.TOTALLY_ORDERED
+    )
+    assert_column_eq(pa.array([False, True]), got)

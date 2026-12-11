@@ -8,7 +8,8 @@ import operator
 from functools import reduce
 from typing import TYPE_CHECKING
 
-from cudf_polars.dsl.ir import ConditionalJoin, Join, Projection, Slice
+from cudf_polars.dsl.expr import Col
+from cudf_polars.dsl.ir import AsofJoin, ConditionalJoin, Join, Projection, Slice
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.streaming.base import PartitionInfo
 from cudf_polars.streaming.dispatch import lower_ir_node
@@ -20,9 +21,7 @@ from cudf_polars.streaming.filter_hint import (
     PushdownFilterHint,
 )
 from cudf_polars.streaming.repartition import Repartition
-from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.streaming.utils import (
-    _dynamic_planning_on,
     _fallback_inform,
     _lower_ir_fallback,
 )
@@ -30,131 +29,21 @@ from cudf_polars.streaming.utils import (
 if TYPE_CHECKING:
     from collections.abc import MutableMapping
 
-    from cudf_polars.dsl.expr import NamedExpr
     from cudf_polars.dsl.ir import IR
     from cudf_polars.streaming.filter_hint import JoinSide
     from cudf_polars.streaming.parallel import LowerIRTransformer
 
 
-def _maybe_shuffle_frame(
-    frame: IR,
-    on: tuple[NamedExpr, ...],
-    partition_info: MutableMapping[IR, PartitionInfo],
-    output_count: int,
-) -> IR:
-    # Shuffle `frame` if it isn't already shuffled.
-    if (
-        partition_info[frame].partitioned_on == on
-        and partition_info[frame].count == output_count
-    ):
-        # Already shuffled
-        return frame
-    else:
-        # Insert new Shuffle node
-        frame = Shuffle(
-            frame.schema,
-            on,
-            frame,
-        )
-        partition_info[frame] = PartitionInfo(
-            count=output_count,
-            partitioned_on=on,
-        )
-        return frame
-
-
-def _make_hash_join(
-    ir: Join,
-    output_count: int,
-    partition_info: MutableMapping[IR, PartitionInfo],
-    left: IR,
-    right: IR,
-) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    # Shuffle left and right dataframes (if necessary)
-    left = _maybe_shuffle_frame(
-        left,
-        ir.left_on,
-        partition_info,
-        output_count,
-    )
-    right = _maybe_shuffle_frame(
-        right,
-        ir.right_on,
-        partition_info,
-        output_count,
-    )
-    # Reconstruct with the lowered and possibly shuffled children.
-    ir = ir.reconstruct([left, right])
-
-    # Record new partitioning info
-    partitioned_on: tuple[NamedExpr, ...] = ()
-    if ir.left_on == ir.right_on or (ir.options[0] in ("Left", "Semi", "Anti")):
-        partitioned_on = ir.left_on
-    elif ir.options[0] == "Right":
-        partitioned_on = ir.right_on
-    partition_info[ir] = PartitionInfo(
-        count=output_count,
-        partitioned_on=partitioned_on,
-    )
-
-    return ir, partition_info
-
-
-def _should_bcast_join(
-    ir: Join,
-    left: IR,
-    right: IR,
-    partition_info: MutableMapping[IR, PartitionInfo],
-    output_count: int,
-    broadcast_limit: int,
-    target_partition_size: int,
-) -> bool:
-    # Decide if a broadcast join is appropriate.
-    if partition_info[left].count >= partition_info[right].count:
-        small_count = partition_info[right].count
-        large = left
-        large_on = ir.left_on
-    else:
-        small_count = partition_info[left].count
-        large = right
-        large_on = ir.right_on
-
-    # Avoid the broadcast if the "large" table is already shuffled
-    large_shuffled = (
-        partition_info[large].partitioned_on == large_on
-        and partition_info[large].count == output_count
-    )
-
-    # Derive a partition-count threshold: how many target-sized partitions fit
-    # in the broadcast byte budget?
-    bcast_partition_threshold = broadcast_limit // target_partition_size
-
-    return (
-        not large_shuffled
-        and small_count <= bcast_partition_threshold
-        and (
-            ir.options[0] == "Inner"
-            or (ir.options[0] in ("Left", "Semi", "Anti") and large == left)
-            or (ir.options[0] == "Right" and large == right)
-        )
-    )
-
-
-def _make_bcast_join(
-    ir: Join,
-    output_count: int,
-    partition_info: MutableMapping[IR, PartitionInfo],
-    left: IR,
-    right: IR,
-) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    new_node = ir.reconstruct([left, right])
-    partition_info[new_node] = PartitionInfo(count=output_count)
-    return new_node, partition_info
-
-
 def _has_non_pointwise_keys(ir: Join) -> bool:
     keys = [ne.value for keys in (ir.left_on, ir.right_on) for ne in keys]
     return not all(expr.is_pointwise for expr in traversal(keys))
+
+
+def _has_direct_asof_on(ir: AsofJoin) -> bool:
+    return all(
+        isinstance(on.value, Col) and on.name == on.value.name
+        for on in (ir.left_on, ir.right_on)
+    )
 
 
 def is_direct_join_prefilter(ir: IR) -> bool:
@@ -179,10 +68,7 @@ def lower_join_with_prefilters(
         operator.or_, target_partition_info
     )
 
-    if all(
-        isinstance(target, Repartition) and partition_info[target].count == 1
-        for target in lowered_targets
-    ):
+    if all(isinstance(target, Repartition) for target in lowered_targets):
         # This join will execute partition-wise, so its optional prefilters
         # are unnecessary. Moreover, the piecewise join special case
         # execution at runtime never has a chance to shut down prefilter
@@ -283,12 +169,9 @@ def lower_join_with_prefilters(
 def _(
     ir: PushdownFilterHint, rec: LowerIRTransformer
 ) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
-    """Preserve optional filters for dynamic execution, otherwise discard them."""
+    """Preserve optional filters for dynamic execution."""
     target, domain = ir.children
     target, partition_info = rec(target)
-    if not _dynamic_planning_on(rec.state["config_options"]):
-        return target, partition_info
-
     domain, domain_partition_info = rec(domain)
     partition_info.update(domain_partition_info)
     lowered = ir.reconstruct((target, domain))
@@ -308,7 +191,6 @@ def _(
         )
 
     config_options = rec.state["config_options"]
-    dynamic_planning = _dynamic_planning_on(config_options)
 
     # Lower children
     left, right = ir.children
@@ -320,17 +202,16 @@ def _(
     left_count = pi_left[left].count
     right_count = pi_right[right].count
     output_count = max(left_count, right_count)
-    if output_count > 1 or dynamic_planning:
-        if left_count < right_count:
-            left = Repartition(left.schema, left)
-            pi_left[left] = PartitionInfo(count=1)
-        else:
-            right = Repartition(right.schema, right)
-            pi_right[right] = PartitionInfo(count=1)
-        _fallback_inform(
-            "ConditionalJoin not supported for multiple partitions.",
-            config_options,
-        )
+    if left_count < right_count:
+        left = Repartition(left.schema, left)
+        pi_left[left] = PartitionInfo(count=1)
+    else:
+        right = Repartition(right.schema, right)
+        pi_right[right] = PartitionInfo(count=1)
+    _fallback_inform(
+        "ConditionalJoin not supported for multiple partitions.",
+        config_options,
+    )
 
     # Reconstruct and return
     new_node = ir.reconstruct([left, right])
@@ -362,12 +243,9 @@ def _(
         )
         return rec(Slice(ir.schema, offset, length, new_join))
 
-    config_options = rec.state["config_options"]
-    dynamic_planning = _dynamic_planning_on(config_options)
     has_non_pointwise_keys = _has_non_pointwise_keys(ir)
     if (
-        dynamic_planning
-        and ir.options[0] != "Cross"
+        ir.options[0] != "Cross"
         and ir.options[5] == "none"
         and ir.predicate is None
         and not has_non_pointwise_keys
@@ -390,64 +268,61 @@ def _(
 
     left, right = children[:2]
     output_count = max(partition_info[left].count, partition_info[right].count)
-    if output_count == 1 and not dynamic_planning:
-        new_node = ir.reconstruct(children)
-        partition_info[new_node] = PartitionInfo(count=1)
-        return new_node, partition_info
-    elif ir.options[0] == "Cross":  # pragma: no cover
+    if ir.options[0] == "Cross":  # pragma: no cover
         return _lower_ir_fallback(
             ir, rec, msg="Cross join not support for multiple partitions."
         )
 
     maintain_order = ir.options[5]
-    if maintain_order != "none" and (output_count > 1 or dynamic_planning):
+    if maintain_order != "none":
         return _lower_ir_fallback(
             ir,
             rec,
             msg=f"Join({maintain_order=}) not supported for multiple partitions.",
         )
 
-    # Check for dynamic planning - defer broadcast vs shuffle decision to runtime
-    if dynamic_planning:  # pragma: no cover; Requires rapidsmpf runtime
-        if has_non_pointwise_keys:
-            return _lower_ir_fallback(
-                ir,
-                rec,
-                msg="Multi-partition Join not supported for non-pointwise key expressions.",
-            )
-        new_node = ir.reconstruct(children)
-        partition_info[new_node] = PartitionInfo(count=output_count)
-        return new_node, partition_info
-
-    if _should_bcast_join(
-        ir,
-        left,
-        right,
-        partition_info,
-        output_count,
-        config_options.executor.broadcast_limit,
-        config_options.executor.target_partition_size,
-    ):
-        # Create a broadcast join
-        return _make_bcast_join(
-            ir,
-            output_count,
-            partition_info,
-            left,
-            right,
-        )
-    elif has_non_pointwise_keys:
+    if has_non_pointwise_keys:
         return _lower_ir_fallback(
             ir,
             rec,
             msg="Multi-partition Join not supported for non-pointwise key expressions.",
         )
-    else:
-        # Create a hash join
-        return _make_hash_join(
-            ir,
-            output_count,
-            partition_info,
-            left,
-            right,
+    new_node = ir.reconstruct(children)
+    partition_info[new_node] = PartitionInfo(count=output_count)
+    return new_node, partition_info
+
+
+@lower_ir_node.register(AsofJoin)
+def _(
+    ir: AsofJoin, rec: LowerIRTransformer
+) -> tuple[IR, MutableMapping[IR, PartitionInfo]]:
+    if (zlice := ir.options[0]) is not None:
+        # TODO: Push this slice into the left input when doing so preserves
+        # global row selection and key evaluation/validation.
+        offset, length = zlice
+        new_join = AsofJoin(
+            ir.schema,
+            ir.left_on,
+            ir.right_on,
+            ir.left_by,
+            ir.right_by,
+            (None, *ir.options[1:]),
+            *ir.children,
         )
+        return rec(Slice(ir.schema, offset, length, new_join))
+
+    if not _has_direct_asof_on(ir):
+        return _lower_ir_fallback(
+            ir, rec, msg="As-of join on expressions uses single-partition fallback."
+        )
+
+    children, child_partition_info = zip(
+        *(rec(child) for child in ir.children), strict=True
+    )
+    partition_info = reduce(operator.or_, child_partition_info)
+    left = children[0]
+    new_node = ir.reconstruct(children)
+    partition_info[new_node] = PartitionInfo(
+        count=partition_info[left].count,
+    )
+    return new_node, partition_info

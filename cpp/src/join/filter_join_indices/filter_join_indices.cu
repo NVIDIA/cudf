@@ -18,10 +18,11 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/join/join.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/buffer_factories.hpp>
 #include <cudf/detail/utilities/cuda.cuh>
 #include <cudf/detail/utilities/dispatchers.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
-#include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/table/table_view.hpp>
@@ -112,8 +113,8 @@ filter_join_indices(cudf::table_view const& left,
   if (left_indices.empty()) { return make_empty_result(); }
 
   if (join_kind == join_kind::FULL_JOIN) {
-    auto left_maps = full_to_left_join_indices(
-      left_indices, right_indices, stream, cudf::get_current_device_resource_ref());
+    auto left_maps =
+      full_to_left_join_indices(left_indices, right_indices, stream, mr.as_temporary());
     auto filtered_left =
       cudf::detail::filter_join_indices(left,
                                         right,
@@ -138,7 +139,6 @@ filter_join_indices(cudf::table_view const& left,
     return finalize_full_join(std::move(filtered_left),
                               left.num_rows(),
                               right.num_rows(),
-                              std::nullopt,
                               stream,
                               mr,
                               unmatched_right_count);
@@ -148,8 +148,8 @@ filter_join_indices(cudf::table_view const& left,
   auto const has_nulls = predicate.may_evaluate_null(left, right, stream);
 
   // Create expression parser
-  auto const parser = ast::detail::expression_parser{
-    predicate, left, right, has_nulls, stream, cudf::get_current_device_resource_ref()};
+  auto const parser =
+    ast::detail::expression_parser{predicate, left, right, has_nulls, stream, mr.as_temporary()};
 
   CUDF_EXPECTS(parser.output_type().id() == type_id::BOOL8,
                "The predicate expression must produce a Boolean output",
@@ -159,12 +159,12 @@ filter_join_indices(cudf::table_view const& left,
   auto const has_complex_type = parser.has_complex_type();
 
   // Create device views of tables
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   // Allocate array to store predicate evaluation results
-  auto predicate_results = cuda::device_buffer<bool>(
-    stream, cudf::get_current_device_resource_ref(), left_indices.size(), cuda::no_init);
+  auto predicate_results =
+    cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), left_indices.size(), cuda::no_init);
 
   // Configure kernel parameters with dynamic shared memory calculation
   int device_id;
@@ -280,7 +280,7 @@ filter_join_indices(cudf::table_view const& left,
       filter_passing_probing_scheme_type{filter_passing_hash_type{0}, filter_passing_hash_type{1}},
       {},
       {},
-      {},
+      rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
       stream.get()};
 
     auto predicate_func = [predicate_results_ptr] __device__(std::size_t idx) -> bool {
@@ -299,8 +299,7 @@ filter_join_indices(cudf::table_view const& left,
       if (output_size.has_value()) { return *output_size - num_invalid; }
       // CUB APIs are used instead of Thrust to enable 64-bit operations on index vectors of size
       // greater than integer limits
-      cudf::detail::device_scalar<std::size_t> d_num_valid(stream,
-                                                           cudf::get_current_device_resource_ref());
+      cudf::detail::device_scalar<std::size_t> d_num_valid(stream, mr.get_temporary_mr());
       auto const predicate_it =
         cuda::transform_iterator{predicate_results_ptr,
                                  cuda::proclaim_return_type<std::size_t>(
@@ -313,7 +312,7 @@ filter_join_indices(cudf::table_view const& left,
                              left_indices.size(),
                              stream.get());
       cuda::device_buffer<std::byte> temp_storage(
-        stream, cudf::get_current_device_resource_ref(), temp_storage_bytes, cuda::no_init);
+        stream, mr.get_temporary_mr(), temp_storage_bytes, cuda::no_init);
       cub::DeviceReduce::Sum(temp_storage.data(),
                              temp_storage_bytes,
                              predicate_it,
@@ -375,7 +374,7 @@ filter_join_indices(cudf::table_view const& left,
   }
 }
 
-std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_output_size(cudf::table_view const& left,
                                 cudf::table_view const& right,
                                 cudf::device_span<size_type const> left_indices,
@@ -396,7 +395,7 @@ filter_join_indices_output_size(cudf::table_view const& left,
     std::invalid_argument);
 
   auto empty_counts = [&]() {
-    return std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr());
   };
 
   if (left_indices.empty()) { return {0, empty_counts()}; }
@@ -404,8 +403,8 @@ filter_join_indices_output_size(cudf::table_view const& left,
 
   auto const has_nulls = predicate.may_evaluate_null(left, right, stream);
 
-  auto const parser = ast::detail::expression_parser{
-    predicate, left, right, has_nulls, stream, cudf::get_current_device_resource_ref()};
+  auto const parser =
+    ast::detail::expression_parser{predicate, left, right, has_nulls, stream, mr.as_temporary()};
 
   CUDF_EXPECTS(parser.output_type().id() == type_id::BOOL8,
                "The predicate expression must produce a Boolean output",
@@ -413,8 +412,8 @@ filter_join_indices_output_size(cudf::table_view const& left,
 
   auto const has_complex_type = parser.has_complex_type();
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   detail::grid_1d const config(left_indices.size(), DEFAULT_JOIN_BLOCK_SIZE);
   auto const shmem_per_block = parser.shmem_per_thread * DEFAULT_JOIN_BLOCK_SIZE;
@@ -424,10 +423,10 @@ filter_join_indices_output_size(cudf::table_view const& left,
       ? static_cast<std::size_t>(left.num_rows()) + right.num_rows()
       : (join_kind == join_kind::LEFT_JOIN ? static_cast<std::size_t>(left.num_rows())
                                            : left_indices.size());
-  auto output_counts = join_kind != join_kind::INNER_JOIN
-                         ? cudf::detail::make_zeroed_device_uvector_async<size_type>(
-                             counts_size, stream, mr.get_output_mr())
-                         : rmm::device_uvector<size_type>(counts_size, stream, mr.get_output_mr());
+  auto output_counts =
+    join_kind != join_kind::INNER_JOIN
+      ? cudf::detail::make_zeroed_device_buffer_async<size_type>(counts_size, stream, mr)
+      : cuda::device_buffer<size_type>(stream, mr.get_output_mr(), counts_size, cuda::no_init);
 
   cudf::detail::dispatch_bool(has_nulls, [&](auto has_nulls_c) {
     cudf::detail::dispatch_bool(has_complex_type, [&](auto has_complex_c) {
@@ -447,7 +446,7 @@ filter_join_indices_output_size(cudf::table_view const& left,
   });
 
   if (join_kind == join_kind::LEFT_JOIN) {
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       output_counts.begin(),
                       output_counts.end(),
                       output_counts.begin(),
@@ -458,7 +457,7 @@ filter_join_indices_output_size(cudf::table_view const& left,
   if (join_kind == join_kind::FULL_JOIN) {
     auto const counts    = output_counts.data();
     auto const left_size = static_cast<std::size_t>(left.num_rows());
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<std::size_t>{0},
                       cuda::counting_iterator<std::size_t>{counts_size},
                       output_counts.begin(),
@@ -468,13 +467,12 @@ filter_join_indices_output_size(cudf::table_view const& left,
                       });
   }
 
-  std::size_t const total =
-    thrust::reduce(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                   output_counts.begin(),
-                   output_counts.end(),
-                   std::size_t{0});
+  std::size_t const total = thrust::reduce(cudf::detail::exec_policy_nosync(stream, mr),
+                                           output_counts.begin(),
+                                           output_counts.end(),
+                                           std::size_t{0});
 
-  return {total, std::make_unique<rmm::device_uvector<size_type>>(std::move(output_counts))};
+  return {total, std::make_unique<cuda::device_buffer<size_type>>(std::move(output_counts))};
 }
 
 }  // namespace detail
@@ -497,7 +495,7 @@ filter_join_indices(cudf::table_view const& left,
     left, right, left_indices, right_indices, predicate, join_kind, output_size, stream, mr);
 }
 
-std::pair<std::size_t, std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_output_size(cudf::table_view const& left,
                                 cudf::table_view const& right,
                                 cudf::device_span<size_type const> left_indices,

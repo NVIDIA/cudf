@@ -5951,18 +5951,17 @@ def test_pyarrow_empty_columns_create_dataset_from_writer_option(
 @pytest.mark.parametrize("dataset", [False, True])
 @pytest.mark.parametrize("multi", [False, True])
 @pytest.mark.parametrize(
-    "dtype, label", [("int64", 2**53 + 1), ("uint64", 2**64 - 1)]
+    "dtype, label",
+    [("int64", 2**53 + 1), ("uint64", 2**64 - 1), ("bool", None)],
 )
-def test_pyarrow_empty_columns_preserve_nullable_integer_index(
+def test_pyarrow_empty_columns_preserve_nullable_index(
     tmp_path, dataset, multi, dtype, label
 ):
-    integer_index = cudf.Index([label, None], dtype=dtype, name="row")
+    index = cudf.Index([label, None], dtype=dtype, name="row")
     rows = (
-        cudf.MultiIndex.from_arrays(
-            [integer_index, ["a", "b"]], names=["row", "key"]
-        )
+        cudf.MultiIndex.from_arrays([index, ["a", "b"]], names=["row", "key"])
         if multi
-        else integer_index
+        else index
     )
     frame = cudf.DataFrame(index=rows)
     path = tmp_path / "output"
@@ -5972,6 +5971,31 @@ def test_pyarrow_empty_columns_preserve_nullable_integer_index(
     stored = pq.read_table(path).column("row")
     assert stored.type == pa.from_numpy_dtype(dtype)
     assert stored.to_pylist() == [label, None]
+
+
+@pytest.mark.parametrize("dataset", [False, True])
+def test_pyarrow_empty_columns_conflicting_filesystem_options(
+    tmp_path, dataset
+):
+    import fsspec
+
+    destination = tmp_path / "output"
+    options = {"basename_template": "part-{i}.parquet"} if dataset else {}
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(
+            ValueError,
+            match=r"^Cannot combine filesystem and storage_options$",
+        ),
+    ):
+        cudf.DataFrame().to_parquet(
+            destination,
+            engine="pyarrow",
+            filesystem=fsspec.filesystem("file"),
+            storage_options={"token": "dummy"},
+            **options,
+        )
+    assert not destination.exists()
 
 
 def test_pyarrow_empty_columns_dataset_options_on_remote_filesystem(tmp_path):

@@ -33,6 +33,9 @@ from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
 from cudf_polars.dsl.ir import IR, Join, Projection
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.streaming.actor_graph.cartesian_join import (
+    generate_cartesian_join_sub_network,
+)
 from cudf_polars.streaming.actor_graph.collectives.allgather import (
     AllGatherManager,
 )
@@ -122,8 +125,8 @@ def _join_preserves_side_order(
 ) -> bool:
     """Return whether a join preserves one input's row order."""
     return maintain_order.startswith(side) and (
-        how == "Inner"
-        or (side == "left" and how in ("Left", "Cross"))
+        how in ("Inner", "Cross")
+        or (side == "left" and how == "Left")
         or (side == "right" and how == "Right")
     )
 
@@ -789,10 +792,6 @@ async def _join_chunks(
                 f"Seq num: {right_msg.sequence_number}"
             )
             break
-        assert left_msg.sequence_number == right_msg.sequence_number, (
-            "Mismatched chunk sequence numbers in shuffle join. "
-            f"Left: {left_msg.sequence_number}, Right: {right_msg.sequence_number}"
-        )
 
         # Unknown: both chunks are freed but the join output replaces them,
         # and its size depends on selectivity we cannot estimate here.
@@ -2002,6 +2001,11 @@ def _(
     left, right, *prefilter_domains = ir.children
     executor = rec.state["config_options"].executor
     pwise_join = _use_pwise_join(ir)
+
+    if ir.options[0] == "Cross" and not pwise_join:
+        return generate_cartesian_join_sub_network(
+            ir, rec, partitioning_callback=partial(_forward_join_partitioning, ir)
+        )
 
     if pwise_join and isinstance(ir, JoinWithPrefilter):
         raise AssertionError(

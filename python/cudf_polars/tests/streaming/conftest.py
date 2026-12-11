@@ -8,6 +8,9 @@ from typing import TYPE_CHECKING, Any
 
 import pytest
 
+from cudf_streaming.table_chunk import TableChunk
+
+from cudf_polars.containers import DataFrame
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.engine.spmd import SPMDEngine
 from cudf_polars.streaming.benchmarks.pdsds import PDSDSPolarsQueries
@@ -21,6 +24,22 @@ from cudf_polars.streaming.benchmarks.utils import (
 
 if TYPE_CHECKING:
     from collections.abc import Generator
+
+
+@pytest.fixture
+def make_table_chunk(spmd_engine):
+    context = spmd_engine.context
+
+    def make(frame):
+        stream = context.br().stream_pool.get_stream()
+        df = DataFrame.from_polars(frame, stream)
+        chunk = TableChunk.from_pylibcudf_table(
+            df.table, stream, exclusive_view=True, br=context.br()
+        )
+        del df
+        return chunk
+
+    return make
 
 
 class PytestGroupAdapter:

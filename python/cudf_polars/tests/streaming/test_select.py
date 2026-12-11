@@ -265,19 +265,14 @@ def test_select_len_over_literal(engine, agg):
 
 def test_select_with_len(streaming_engine_factory):
     engine = streaming_engine_factory(
-        StreamingOptions(max_rows_per_partition=3, fallback_mode="warn"),
+        StreamingOptions(max_rows_per_partition=3, fallback_mode="raise"),
     )
     df1 = pl.LazyFrame({"c0": [1] * 4})
     df2 = pl.LazyFrame({"c0": [2] * 4})
     q = pl.concat([df1.join(df2, how="cross"), df1.with_columns(pl.lit(None))]).select(
         pl.len()
     )
-    with warns_on_spmd(
-        engine,
-        UserWarning,
-        match="Cross join not support for multiple partitions",
-    ):
-        assert_gpu_result_equal(q, engine=engine)
+    assert_gpu_result_equal(q, engine=engine)
 
 
 def test_sub_expr_replaces_col():

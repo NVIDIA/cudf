@@ -900,6 +900,12 @@ async def concat_batch(
     -------
     The table chunk after concatenation.
     """
+    row_count = sum(chunk.shape[0] for chunk in batch)
+    if row_count > CUDF_ROW_LIMIT:
+        raise OverflowError(
+            f"Cannot concatenate {row_count} rows: cuDF tables are limited to "
+            f"{CUDF_ROW_LIMIT} rows"
+        )
     if len(batch) == 1:
         (chunk,) = batch
         available, _ = await make_table_chunks_available_or_wait(
@@ -1186,7 +1192,8 @@ class ChunkSampler:
     async def store_sample(
         self,
         ch_in: Channel[TableChunk],
-    ) -> ChunkStore:
+        chunks: ChunkStore,
+    ) -> None:
         """
         Store chunks from a channel.
 
@@ -1194,78 +1201,90 @@ class ChunkSampler:
         ----------
         ch_in
             Channel to store
+        chunks
+            Store owned by the sampling operation.
 
-        Returns
-        -------
-        ChunkStore containing the chunks from the channel.
         """
-        chunks = ChunkStore(self.context)
         while (msg := await ch_in.recv(self.context)) is not None:
             chunk = TableChunk.from_message(msg, br=self.context.br())
             chunks.insert(Message(msg.sequence_number, chunk))
-        return chunks
 
     async def sample(self) -> TableSizeStats:
         """Sample the configured channel and return extrapolated statistics."""
-        ch_sampled: Channel[TableChunk] = self.context.create_channel()
-        temporary_channels: list[Channel[Any]] = [ch_sampled]
-        tasks: list[Coroutine[Any, Any, Any]]
-        if self.cardinality_estimator is None:
-            tasks = [self.sample_channel(ch_sampled), self.store_sample(ch_sampled)]
-        else:
-            ch_cardinality_input: Channel[TableChunk] = self.context.create_channel()
-            ch_cardinality: Channel[CardinalityEstimate] = self.context.create_channel()
-            temporary_channels.extend((ch_cardinality_input, ch_cardinality))
-            # The sampled output must be consumed concurrently with estimation:
-            # backpressure there can prevent the cardinality result from being
-            # produced.
-            tasks = [
-                self.sample_channel(ch_cardinality_input),
-                self.cardinality_estimator.estimate(
-                    self.context,
-                    ch_cardinality_input,
-                    ch_cardinality,
-                    ch_sampled,
-                    self.cardinality_columns,
+        with contextlib.ExitStack() as owner:
+            chunks = owner.enter_context(ChunkStore(self.context))
+            ch_sampled: Channel[TableChunk] = self.context.create_channel()
+            temporary_channels: list[Channel[Any]] = [ch_sampled]
+            tasks: list[Coroutine[Any, Any, Any]]
+            if self.cardinality_estimator is None:
+                tasks = [
+                    self.sample_channel(ch_sampled),
+                    self.store_sample(ch_sampled, chunks),
+                ]
+            else:
+                ch_cardinality_input: Channel[TableChunk] = (
+                    self.context.create_channel()
+                )
+                ch_cardinality: Channel[CardinalityEstimate] = (
+                    self.context.create_channel()
+                )
+                temporary_channels.extend((ch_cardinality_input, ch_cardinality))
+                # The sampled output must be consumed concurrently with estimation:
+                # backpressure there can prevent the cardinality result from being
+                # produced.
+                tasks = [
+                    self.sample_channel(ch_cardinality_input),
+                    self.cardinality_estimator.estimate(
+                        self.context,
+                        ch_cardinality_input,
+                        ch_cardinality,
+                        ch_sampled,
+                        self.cardinality_columns,
+                    ),
+                    self.store_sample(ch_sampled, chunks),
+                    ch_cardinality.recv(self.context),
+                ]
+
+            async with shutdown_channels_on_error(self.context, *temporary_channels):
+                results = await gather_in_task_group(*tasks)
+            if self.cardinality_estimator is None:
+                (is_complete, sample_bytes, sample_rows), _ = results
+                cardinality = None
+            else:
+                (is_complete, sample_bytes, sample_rows), _, _, msg = results
+                if msg is None:
+                    raise RuntimeError(
+                        "Cardinality estimator did not produce an estimate"
+                    )
+                cardinality = CardinalityEstimate.from_message(msg)
+
+            sample_count = len(chunks)
+            chunk_count = (
+                sample_count
+                if is_complete
+                else max(self.ch_in_chunk_count, sample_count)
+            )
+            if sample_count and not is_complete:
+                total_size = sample_bytes * chunk_count // sample_count
+                total_rows = sample_rows * chunk_count // sample_count
+            else:
+                total_size = sample_bytes
+                total_rows = sample_rows
+            result = TableSizeStats(
+                local_sample=TableSample(
+                    chunks=chunks,
+                    size=sample_bytes,
+                    rows=sample_rows,
+                    is_complete=is_complete,
                 ),
-                self.store_sample(ch_sampled),
-                ch_cardinality.recv(self.context),
-            ]
-
-        async with shutdown_channels_on_error(self.context, *temporary_channels):
-            results = await gather_in_task_group(*tasks)
-        if self.cardinality_estimator is None:
-            (is_complete, sample_bytes, sample_rows), chunks = results
-            cardinality = None
-        else:
-            (is_complete, sample_bytes, sample_rows), _, chunks, msg = results
-            if msg is None:
-                raise RuntimeError("Cardinality estimator did not produce an estimate")
-            cardinality = CardinalityEstimate.from_message(msg)
-
-        sample_count = len(chunks)
-        chunk_count = (
-            sample_count if is_complete else max(self.ch_in_chunk_count, sample_count)
-        )
-        if sample_count and not is_complete:
-            total_size = sample_bytes * chunk_count // sample_count
-            total_rows = sample_rows * chunk_count // sample_count
-        else:
-            total_size = sample_bytes
-            total_rows = sample_rows
-        return TableSizeStats(
-            local_sample=TableSample(
-                chunks=chunks,
-                size=sample_bytes,
-                rows=sample_rows,
+                total_size=total_size,
+                total_rows=total_rows,
+                total_chunks=chunk_count,
                 is_complete=is_complete,
-            ),
-            total_size=total_size,
-            total_rows=total_rows,
-            total_chunks=chunk_count,
-            is_complete=is_complete,
-            cardinality=cardinality,
-        )
+                cardinality=cardinality,
+            )
+            owner.pop_all()
+            return result
 
 
 async def sample_inputs(
@@ -1277,15 +1296,22 @@ async def sample_inputs(
     """Sample input channels concurrently and aggregate their statistics."""
     if not samplers:
         return ()
-    local_samples = await gather_in_task_group(
-        *(sampler.sample() for sampler in samplers)
-    )
-    return await aggregate_table_size_stats(
-        context,
-        comm,
-        tuple(local_samples),
-        collective_id,
-    )
+    with contextlib.ExitStack() as owner:
+
+        async def sample(sampler: ChunkSampler) -> TableSizeStats:
+            result = await sampler.sample()
+            owner.enter_context(result.local_sample.chunks)
+            return result
+
+        local_samples = await gather_in_task_group(*(sample(s) for s in samplers))
+        result = await aggregate_table_size_stats(
+            context,
+            comm,
+            tuple(local_samples),
+            collective_id,
+        )
+        owner.pop_all()
+        return result
 
 
 async def _sample_chunks(

@@ -14,7 +14,7 @@ import pylibcudf as plc
 from pandas import testing as tm
 
 import cudf
-from cudf.core.column import access_columns
+from cudf.core.column import StringColumn, access_columns
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -303,6 +303,14 @@ def assert_column_equal(
         and left.equals(right)
     ):
         # Exact equality also satisfies the approximate comparison.
+        return
+
+    if (
+        type(left) is type(right) is StringColumn
+        and left.dtype == right.dtype
+        and left.equals(right)
+    ):
+        # String equality also checks the placement of missing values.
         return
 
     columns_equal = False

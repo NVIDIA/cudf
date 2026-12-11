@@ -34,3 +34,15 @@ def test_stack_distinct_levels(level):
     expected = pd.DataFrame(np.arange(8).reshape(1, 8), columns=columns)
     actual = cudf.from_pandas(expected)
     assert_eq(expected.stack(level), actual.stack(level))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 stack validation")
+def test_legacy_stack_duplicate_positions():
+    columns = pd.MultiIndex.from_product([["a", "b"], ["x", "y"], ["i", "j"]])
+    expected = pd.DataFrame(np.arange(8).reshape(1, 8), columns=columns)
+    actual = cudf.from_pandas(expected)
+    with pytest.warns(pd.errors.Pandas4Warning):
+        expected = expected.stack([0, 0], future_stack=False, dropna=True)
+    with pytest.warns(FutureWarning):
+        result = actual.stack([0, 0], future_stack=False, dropna=True)
+    assert_eq(expected, result)

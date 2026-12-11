@@ -31,6 +31,13 @@ def test_concat_aware_and_naive_nat(reverse, ignore_index):
     if reverse:
         expected_inputs.reverse()
         actual_inputs.reverse()
+    with pytest.raises(
+        NotImplementedError, match="timezone-aware and all-null naive"
+    ):
+        cudf.concat(
+            [obj._fsproxy_fast for obj in actual_inputs],
+            ignore_index=ignore_index,
+        )
     expected = pd.concat(expected_inputs, ignore_index=ignore_index)
     actual = xpd.concat(actual_inputs, ignore_index=ignore_index)
     assert_eq(expected, actual._fsproxy_slow)

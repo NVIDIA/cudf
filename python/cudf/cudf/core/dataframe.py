@@ -2141,13 +2141,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     result_index_length = sum(len(obj) for obj in objs)
 
                 # remove columns not present in all objs
-                objs = [
-                    obj.drop(
-                        columns=non_intersecting_columns,
-                        errors="ignore",
-                    )
-                    for obj in objs
-                ]
+                for obj in objs:
+                    for name in non_intersecting_columns:
+                        obj._drop_column(name, errors="ignore")
         elif join == "outer":
             # Get a list of the unique table column names
             names = [name for f in objs for name in f._column_names]
@@ -8242,10 +8238,25 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     level_indices.append(lv)
 
         if PANDAS_GE_31 and len(set(level_indices)) != len(level_indices):
-            raise ValueError(
-                "level should not contain duplicate values, "
-                f"got level numbers {level_indices}"
-            )
+            if future_stack:
+                raise ValueError(
+                    "level should not contain duplicate values, "
+                    f"got level numbers {level_indices}"
+                )
+            # Legacy stack consumes one level at a time. Repeating a position
+            # selects the next remaining level at that position.
+            remaining = list(range(self._data.nlevels))
+            if all(lv in self._data.level_names for lv in level):
+                duplicate = next(
+                    lv for i, lv in enumerate(level) if lv in level[:i]
+                )
+                raise KeyError(f"Level {duplicate} not found")
+            positions = list(level_indices)
+            level_indices = []
+            while positions:
+                pos = positions.pop(0)
+                level_indices.append(remaining.pop(pos))
+                positions = [i - (i > pos) for i in positions]
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices

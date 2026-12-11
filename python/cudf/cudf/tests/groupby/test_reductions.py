@@ -1722,3 +1722,52 @@ def test_groupby_quantile_excludes_valid_nan(dtype, distinguish):
         pd.testing.assert_series_equal(
             result.count().to_pandas(), expected.count()
         )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow float reductions"
+)
+@pytest.mark.parametrize("dtype", ["float32[pyarrow]", "float64[pyarrow]"])
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_arrow_extrema_with_valid_nan(dtype, distinguish):
+    keys = [0, 0, 0, 1, 1, 2, 2, 3, 3, 4, 4]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        source = pd.Series(
+            [
+                np.nan,
+                2,
+                None,
+                np.nan,
+                None,
+                None,
+                None,
+                np.nan,
+                np.nan,
+                3,
+                np.nan,
+            ],
+            dtype=dtype,
+        )
+        actual = cudf.from_pandas(source, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        expected = source.groupby(keys)
+        result = actual.groupby(cudf.Series(keys))
+        for method in ("min", "max"):
+            for kwargs in ({}, {"skipna": False}, {"min_count": 2}):
+                pd.testing.assert_series_equal(
+                    getattr(result, method)(**kwargs).to_pandas(),
+                    getattr(expected, method)(**kwargs),
+                )
+        only_missing = actual.iloc[3:9]
+        py_missing = source.iloc[3:9]
+        pd.testing.assert_series_equal(
+            only_missing.groupby(
+                cudf.Series(keys[3:9], index=only_missing.index)
+            )
+            .median()
+            .to_pandas(),
+            py_missing.groupby(keys[3:9]).median(),
+        )

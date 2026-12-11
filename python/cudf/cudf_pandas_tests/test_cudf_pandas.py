@@ -161,6 +161,28 @@ def test_groupby(dataframe):
     tm.assert_frame_equal(expected, got)
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_arrow_group_median_preserves_nan_order(distinguish, monkeypatch):
+    source = pa.array(
+        [np.nan, 2, None, 2, np.nan, None],
+        type=pa.float64(),
+        from_pandas=False,
+    )
+    with pd.option_context("future.distinguish_nan_and_na", distinguish):
+        data = {
+            "key": [0, 0, 0, 1, 1, 1],
+            "value": pd.arrays.ArrowExtensionArray(source),
+        }
+        expected = pd.DataFrame(data).groupby("key")["value"].median()
+        actual = xpd.DataFrame(data).groupby("key")["value"]
+        with monkeypatch.context() as patch:
+            patch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+            result = actual.median()
+        assert result._fsproxy_state is _State.SLOW
+        tm.assert_series_equal(result._fsproxy_slow, expected)
+
+
 def test_groupby_reflects_parent_frame_mutation():
     # A groupby keyed by a string-column-derived array (df["a"].values) falls
     # back to the slow path, so the proxy groupby is created in the "slow"

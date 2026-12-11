@@ -1262,7 +1262,12 @@ class DatetimeColumn(TemporalBaseColumn):
                             // np.timedelta64(1, "s")
                         )
                         offset = offset_seconds * ticks_per_second
-                        if int(lower) - offset <= limits.min:
+                        minimum = (
+                            limits.min
+                            if isinstance(self.dtype, pd.ArrowDtype)
+                            else limits.min + 1
+                        )
+                        if int(lower) - offset < minimum:
                             raise pd.errors.OutOfBoundsDatetime(
                                 "UTC time underflows past the minimum timestamp"
                             )

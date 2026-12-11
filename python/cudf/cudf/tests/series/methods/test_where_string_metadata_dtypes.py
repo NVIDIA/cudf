@@ -186,7 +186,7 @@ def test_where_float_roundtrip_keeps_valid_nan(number, expected_dtype):
     )
     result = source.where([False, False, False], other)
     assert result.dtype == np.dtype(expected_dtype)
-    assert result._column.null_count == 1
+    assert result.to_arrow().is_valid().to_pylist() == [True, False, True]
     assert np.isnan(result.iloc[0])
     assert result.iloc[2] == number
 
@@ -266,3 +266,26 @@ def test_where_rejects_unsupported_temporal_alignment(
     with pytest.raises(NotImplementedError, match=error):
         source.where([False], other, inplace=inplace)
     assert_eq(source, original)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 listlike replacements"
+)
+@pytest.mark.parametrize("labels", [["c", "b", "a"], ["c", "b"]])
+@pytest.mark.parametrize("condition", ["pandas", "cudf", "positional"])
+def test_where_aligns_compact_condition(labels, condition):
+    source = pd.Series([1, 2, 3], index=["a", "b", "c"])
+    mask = pd.Series([False, False, True][: len(labels)], index=labels)
+    actual = cudf.from_pandas(source)
+    if condition == "positional":
+        if len(labels) < len(source):
+            with pytest.raises(ValueError):
+                actual.where(mask.tolist(), [10, 30], inplace=True)
+            return
+        mask = mask.tolist()
+        cond = mask
+    else:
+        cond = mask if condition == "pandas" else cudf.from_pandas(mask)
+    source.where(mask, [10, 30], inplace=True)
+    actual.where(cond, [10, 30], inplace=True)
+    assert_eq(source, actual)

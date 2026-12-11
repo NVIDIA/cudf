@@ -1285,7 +1285,9 @@ Notes
 Keep local file contents stable during reads that infer categorical values.
 A producer can publish a new file by atomically replacing the pathname while
 the reader finishes reading the opened file. Keep that original file's contents
-stable even after its pathname has been replaced.
+stable even after its pathname has been replaced. For native local-path
+reroutes to unversioned remote objects, keep the object stable until the read
+completes. The reader checks its size before accepting the end of a snapshot.
 
 Row-limited categorical reads through KvikIO may spool the raw prefix of
 an uncompressed S3 object or a file rerouted to a remote URL to a private file in Python's temporary

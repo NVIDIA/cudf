@@ -152,6 +152,14 @@ def _spool_csv_range(file, readinto, start, length):
             raise OSError("Incomplete CSV source read")
 
 
+def _snapshot_csv_range(read, readinto, start, length, snapshot_files):
+    if readinto is None or length <= 1 << 20:
+        return plc.io.SourceInfo([read(start, length)])
+    scratch = snapshot_files.enter_context(tempfile.TemporaryFile(buffering=0))
+    _spool_csv_range(scratch, readinto, start, length)
+    return plc.io.types._OpenedFile._from_file(scratch)
+
+
 def _snapshot_csv_windows(
     read,
     source_size,
@@ -162,21 +170,36 @@ def _snapshot_csv_windows(
     *,
     snapshot_files,
     readinto=None,
+    validate_eof=None,
 ):
     offset, size = byte_range
     # libcudf checks the preceding byte at a nonzero offset.
     start = max(offset - 1, 0)
     local_range = (offset - start, size)
     available = source_size - start
+
+    def finish(source, length):
+        if validate_eof is not None and length == available:
+            validate_eof()
+        return source, local_range
+
     if size:
         # Match native lookahead, including the last selected record, even
         # if every subsequent row is blank or filtered by a comment.
         length = min(available, local_range[0] + size + padding + 1)
-        return plc.io.SourceInfo([read(start, length)]), local_range
+        return finish(
+            _snapshot_csv_range(read, readinto, start, length, snapshot_files),
+            length,
+        )
     # No representable table has an extra row beyond the size_type limit.
     max_rows = nrows == np.iinfo(SIZE_TYPE_DTYPE).max
     if nrows is None or nrows < 0:
-        return plc.io.SourceInfo([read(start, available)]), local_range
+        return finish(
+            _snapshot_csv_range(
+                read, readinto, start, available, snapshot_files
+            ),
+            available,
+        )
 
     block_size = 1 << 20
     length = min(block_size if max_rows else 64 * 1024, available)
@@ -210,7 +233,7 @@ def _snapshot_csv_windows(
             # complete candidate in one response directly into disk backing.
             _spool_csv_range(scratch, readinto, start, next_length)
         length = next_length
-    return source, local_range
+    return finish(source, length)
 
 
 def _snapshot_s3_csv(
@@ -582,10 +605,26 @@ def read_csv(
                 padding,
                 snapshot_files,
             )
+
+        def validate_eof():
+            # KvikIO caches the size at open. Verify the selected end against
+            # a freshly opened handle before accepting it as the end of file.
+            with closing(
+                plc.io.SourceInfo([local_path])._open_file(track_changes=True)
+            ) as current:
+                if current.tracks_changes or current.size != opened_file.size:
+                    raise OSError("CSV source size changed while reading")
+
         if c_compression != plc.io.types.CompressionType.NONE:
-            return plc.io.SourceInfo(
-                [opened_file.read(0, opened_file.size)]
-            ), byte_range
+            source = _snapshot_csv_range(
+                opened_file.read,
+                opened_file.readinto,
+                0,
+                opened_file.size,
+                snapshot_files,
+            )
+            validate_eof()
+            return source, byte_range
         return _snapshot_csv_windows(
             opened_file.read,
             opened_file.size,
@@ -595,6 +634,7 @@ def read_csv(
             padding,
             snapshot_files=snapshot_files,
             readinto=opened_file.readinto,
+            validate_eof=validate_eof,
         )
 
     # A row limit still requires the entire compressed stream. Reuse its

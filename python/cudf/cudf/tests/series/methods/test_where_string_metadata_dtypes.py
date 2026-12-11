@@ -300,14 +300,17 @@ def test_where_aligns_compact_condition(labels, condition):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled operands")
+@pytest.mark.parametrize("missing_label", [False, True])
 @pytest.mark.parametrize("arrow_target", [True, False])
 @pytest.mark.parametrize("operand", ["condition", "replacement"])
 @pytest.mark.parametrize("kind", ["timestamp", "duration"])
 def test_where_aligns_arrow_and_numpy_temporal_indexes(
-    arrow_target, operand, kind
+    arrow_target, operand, kind, missing_label
 ):
     unit = "M8" if kind == "timestamp" else "m8"
     values = np.arange(3).astype(f"{unit}[s]")
+    if missing_label:
+        values[2] = "NaT"
     arrow_dtype = pd.ArrowDtype(getattr(pa, kind)("us"))
     dtypes = (arrow_dtype, f"{unit}[ns]")
     target_dtype, label_dtype = dtypes if arrow_target else dtypes[::-1]

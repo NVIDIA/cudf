@@ -246,14 +246,16 @@ CUDF_KERNEL void minhash_ngrams_kernel(cudf::lists_column_device_view const d_in
       continue;
     }
 
-    auto next_idx = cuda::std::min(idx + ngrams, size_row - 1);
-    if ((idx != 0) && ((next_idx - idx) < ngrams)) {
+    // each window is `ngrams` strings starting at idx;
+    // a row with fewer than `ngrams` strings is hashed as a single window
+    if ((idx != 0) && (ngrams > size_row - idx)) {
       *seed_hashes = 0;
       continue;
     }
+    auto const last_idx = cuda::std::min(idx + ngrams, size_row) - 1;
 
     auto const first_str = d_row.element<cudf::string_view>(idx);
-    auto const last_str  = d_row.element<cudf::string_view>(next_idx);
+    auto const last_str  = d_row.element<cudf::string_view>(last_idx);
     // build super-string since adjacent strings are contiguous in memory
     auto const size = static_cast<cudf::size_type>(
       cuda::std::distance(first_str.data(), last_str.data()) + last_str.size_bytes());

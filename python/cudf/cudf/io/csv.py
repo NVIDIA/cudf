@@ -82,26 +82,54 @@ def _unreadable_compression(path_or_data) -> str | None:
     return None
 
 
+def _kvikio_s3_filesystem(path):
+    from s3fs import S3FileSystem
+
+    # libcudf passes s3:// URIs to KvikIO, which resolves the endpoint and
+    # credentials from the environment independently of the caller's s3fs.
+    endpoint = os.environ.get("AWS_ENDPOINT_URL")
+    region = os.environ.get("AWS_DEFAULT_REGION")
+    if not endpoint and not region:
+        raise ValueError(
+            "KvikIO S3 requires AWS_DEFAULT_REGION or AWS_ENDPOINT_URL"
+        )
+    key = os.environ.get("AWS_ACCESS_KEY_ID")
+    secret = os.environ.get("AWS_SECRET_ACCESS_KEY")
+    return S3FileSystem(
+        endpoint_url=endpoint or f"https://s3.{region}.amazonaws.com",
+        client_kwargs={"region_name": region},
+        config_kwargs={
+            "s3": {"addressing_style": "path" if endpoint else "virtual"}
+        },
+        version_aware="?versionId=" in path,
+        anon=not (region and key and secret),
+        key=key,
+        secret=secret,
+        token=os.environ.get("AWS_SESSION_TOKEN"),
+    )
+
+
 def _snapshot_s3_csv(
     path,
-    filesystem,
-    storage_options,
     byte_range,
     nrows,
     read_header,
     compression,
     reader_options,
 ):
-    fs, paths = ioutils._get_filesystem_and_paths(
-        path, storage_options, filesystem=filesystem
-    )
+    if any(byte_range) and compression != plc.io.types.CompressionType.NONE:
+        raise RuntimeError(
+            "Reading compressed data using `byte range` is unsupported"
+        )
+    fs = _kvikio_s3_filesystem(path)
+    key = path.removeprefix("s3://")
     if nrows is not None and nrows < 0:
         nrows = None
     if compression == plc.io.types.CompressionType.NONE and (
         byte_range != (0, 0) or nrows is not None
     ):
         # S3File verifies the object's ETag or version on each range read.
-        with fs.open(paths[0], "rb", cache_type="none") as source:
+        with fs.open(key, "rb", cache_type="none") as source:
             if source.version_id is None and "ETag" not in source.details:
                 raise OSError(
                     "S3 object has no version or ETag for CSV recovery"
@@ -142,10 +170,10 @@ def _snapshot_s3_csv(
                 header_bytes, _ = window(0, 0, 0)
             data, local_range = window(*byte_range, nrows)
             return data, local_range, header_bytes
-    # s3fs versions with concurrent range requests must use one GET, even
-    # when the caller configured a filesystem with multipart reads enabled.
+
+    # s3fs versions with concurrent range requests must use one GET.
     kwargs = {"max_concurrency": 1} if hasattr(fs, "max_concurrency") else {}
-    return fs.cat_file(paths[0], **kwargs), byte_range, None
+    return fs.cat_file(key, **kwargs), byte_range, None
 
 
 def _csv_path_version(path):
@@ -435,8 +463,6 @@ def read_csv(
     def snapshot_s3():
         return _snapshot_s3_csv(
             s3_path,
-            filesystem,
-            storage_options,
             byte_range,
             nrows,
             read_header,

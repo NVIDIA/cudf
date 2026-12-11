@@ -2580,6 +2580,7 @@ def test_csv_category_uses_one_s3_object(
 
     s3fs = pytest.importorskip("s3fs")
     fs = s3fs.S3FileSystem(anon=True)
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda path: fs)
     if hasattr(fs, "max_concurrency"):
         monkeypatch.setattr(fs, "max_concurrency", 8)
     original = b"key,cat\n100,1.2-\n200,001\n"
@@ -2667,6 +2668,7 @@ def test_csv_s3_category_bounded_reads(
 
     s3fs = pytest.importorskip("s3fs")
     fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda path: fs)
     rows = b"100,1.2-\n200,001\n" * (1 << 17)
     options = {
         "dtype": [str, "category"] if positional else {"cat": "category"}
@@ -2738,6 +2740,43 @@ def test_csv_s3_category_bounded_reads(
         )
         if selection == "offset":
             assert any(first > 900_000 for first, _ in requests)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "compression,filename", [("infer", "test.csv.gz"), ("gzip", "test.csv")]
+)
+@pytest.mark.parametrize("byte_range", [(0, 20), (5, 0)])
+def test_csv_compressed_s3_range_rejected_before_category_discovery(
+    monkeypatch, compression, filename, byte_range
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+
+    def unexpected_read(*args, **kwargs):
+        pytest.fail("compressed ranges must be rejected before reading")
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", unexpected_read)
+    monkeypatch.setattr(s3fs.S3FileSystem, "cat_file", unexpected_read)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        with pytest.raises(
+            RuntimeError,
+            match="Reading compressed data using `byte range` is unsupported",
+        ):
+            cudf.read_csv(
+                f"s3://bucket/{filename}",
+                header=None,
+                filesystem=fs,
+                dtype=[int, "category"],
+                compression=compression,
+                byte_range=byte_range,
+            )
 
 
 @pytest.mark.skipif(

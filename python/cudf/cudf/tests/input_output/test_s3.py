@@ -10,6 +10,7 @@ import pytest
 from fsspec.core import get_fs_token_paths
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.io.parquet import ParquetDatasetWriter
 from cudf.testing import assert_eq
 
@@ -133,6 +134,49 @@ def test_read_csv(s3_bucket_public, fs_kwargs, pdf, bytes_per_thread):
         **fs_kwargs,
     )
     assert_eq(pdf, got)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("use_filesystem", [False, True])
+@pytest.mark.parametrize("spec", ["positional", "recovery", "single-pass"])
+def test_csv_categories_use_kvikio_endpoint(
+    s3_bucket_public, monkeypatch, use_filesystem, spec
+):
+    s3fs = pytest.importorskip("s3fs")
+    original = b"key,cat\n100,1.2-\n200,001\n"
+    if spec == "single-pass":
+        original = b"key,cat\n100,1\n200,2\n"
+    s3_bucket_public.put_object(Key="data.csv", Body=original)
+    uri = f"s3://{s3_bucket_public.name}/data.csv"
+    endpoint = "http://127.0.0.1:1"
+    alternate = {"endpoint_url": endpoint, "anon": True}
+    options = (
+        {"filesystem": s3fs.S3FileSystem(**alternate)}
+        if use_filesystem
+        else {"storage_options": alternate}
+    )
+    # The same bucket and key on the caller's endpoint identify another object.
+    cat_file = s3fs.S3FileSystem.cat_file
+
+    def read_object(self, path, **kwargs):
+        if self.endpoint_url == endpoint:
+            return b"key,cat\n300,2.1-\n400,002\n"
+        return cat_file(self, path, **kwargs)
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "cat_file", read_object)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        got = cudf.read_csv(
+            uri,
+            dtype=[int, "category"]
+            if spec == "positional"
+            else {"cat": "category"},
+            **options,
+        )
+    assert_eq(pd.read_csv(BytesIO(original), dtype={"cat": "category"}), got)
 
 
 @pytest.mark.parametrize("bytes_per_thread", [32, 1024])

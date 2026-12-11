@@ -18,7 +18,7 @@ import pyarrow as pa
 
 import pylibcudf as plc
 
-from cudf.api.types import is_list_like, is_scalar
+from cudf.api.types import infer_dtype, is_list_like, is_scalar
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -2352,6 +2352,15 @@ class GroupBy(Serializable, Reducible, Scannable):
         grouping_header, grouping_frames = self.grouping.serialize()
         header["grouping"] = grouping_header
         header["has_selection"] = self._selection is not None
+        if self._selection is not None:
+            # Store positions so typed column labels use the frame's own
+            # serialization and a row mask does not enter the header.
+            selected = set(self._selection)
+            header["selected_columns"] = [
+                i
+                for i, name in enumerate(self.obj._column_names)
+                if name in selected
+            ]
         header["num_grouping_frames"] = len(grouping_frames)
         frames.extend(grouping_frames)
 
@@ -2378,9 +2387,13 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouping_header, frames[header["num_obj_frames"] :]
         )
         result = cls(obj, grouping, **kwargs)
-        if header.get("has_selection", has_bins):
-            # The serialized child already contains the selected labels,
-            # including their original types and order.
+        if "selected_columns" in header:
+            names = obj._column_names
+            result._selection = tuple(
+                names[i] for i in header["selected_columns"]
+            )
+        elif header.get("has_selection", has_bins):
+            # Older headers only recorded that the child had a selection.
             result._selection = tuple(obj._column_names)
         return result
 
@@ -4011,9 +4024,14 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
         # Track explicit column selection so include_groups=False does not
         # strip columns the user explicitly asked for (matches pandas
         # behavior of returning group-key columns when reselected).
-        new._selection = (
-            tuple(key) if isinstance(key, (list, tuple)) else (key,)
+        row_selection = (
+            isinstance(key, slice)
+            or getattr(key, "ndim", 0) == 1
+            and getattr(getattr(key, "dtype", None), "kind", None) == "b"
+            or isinstance(key, list)
+            and infer_dtype(key, skipna=False) == "boolean"
         )
+        new._selection = () if row_selection else new.obj._column_names
         return new
 
     def idxmin(

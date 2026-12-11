@@ -89,8 +89,9 @@ def test_melt_named_value_axis(allow_duplicates):
 @pytest.mark.skipif(PANDAS_GE_31, reason="pandas 3.0 duplicate melt labels")
 @pytest.mark.parametrize("method", [False, True])
 def test_refused_melt_keeps_input_on_gpu(monkeypatch, method):
-    frame = xpd.DataFrame({"a": [1], "b": [2]})
-    frame.columns.name = "value"
+    frame = xpd.DataFrame(
+        {"a": [1], "b": [2]}, columns=pd.Index(["a", "b"], name="value")
+    )
     assert frame._fsproxy_state is _State.FAST
     wrapped = frame._fsproxy_wrapped
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")

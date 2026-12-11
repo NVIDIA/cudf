@@ -441,7 +441,7 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_asyncMemcpyOnStream(
   JNI_CATCH(env, );
 }
 
-JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_multiBufferCopyOnStream(
+JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_multiBufferAsyncCopyOnStream(
   JNIEnv* env, jclass, jlongArray jdsts, jlongArray jsrcs, jlongArray jsizes, jlong jstream)
 {
   JNI_NULL_CHECK(env, jdsts, "destAddrs is null", );

@@ -621,14 +621,14 @@ public class Cuda {
       return;
     }
     try (NvtxRange copyRange = new NvtxRange("multiBufferCopyAsync", NvtxColor.CYAN)) {
-      multiBufferCopyOnStream(destAddrs, srcAddrs, copySizes, stream.getStream());
+      multiBufferAsyncCopyOnStream(destAddrs, srcAddrs, copySizes, stream.getStream());
     }
   }
 
-  private static native void multiBufferCopyOnStream(long[] destAddrs,
-                                                     long[] srcAddrs,
-                                                     long[] copySizes,
-                                                     long stream) throws CudaException;
+  private static native void multiBufferAsyncCopyOnStream(long[] destAddrs,
+                                                          long[] srcAddrs,
+                                                          long[] copySizes,
+                                                          long stream) throws CudaException;
   /**
    * Begins an Nsight profiling session, if a profiler is currently attached.
    * @note if a profiler session has a already started, `profilerStart` has

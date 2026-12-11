@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -134,6 +134,38 @@ def test_dataframe_resample_on():
     assert_resample_results_equal(
         pdf.resample("3min", on="y").mean(),
         gdf.resample("3min", on="y").mean(),
+    )
+
+
+def test_dataframe_resample_on_empty_column_name():
+    pdf = pd.DataFrame(
+        {
+            "": pd.date_range("2020-01-01", periods=3, freq="h"),
+            "value": [1, 2, 3],
+        }
+    )
+    gdf = cudf.from_pandas(pdf)
+    assert_resample_results_equal(
+        pdf.resample("D", on="").sum(),
+        gdf.resample("D", on="").sum(),
+    )
+
+
+def test_dataframe_resample_level_zero():
+    pdf = pd.DataFrame(
+        {"value": [1, 2, 3]},
+        index=pd.MultiIndex.from_arrays(
+            [
+                pd.date_range("2020-01-01", periods=3, freq="h"),
+                [0, 0, 1],
+            ],
+            names=["timestamp", "group"],
+        ),
+    )
+    gdf = cudf.from_pandas(pdf)
+    assert_resample_results_equal(
+        pdf.resample("D", level=0).sum(),
+        gdf.resample("D", level=0).sum(),
     )
 
 

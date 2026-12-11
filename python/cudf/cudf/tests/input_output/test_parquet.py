@@ -7006,3 +7006,86 @@ def test_pyarrow_range_write_without_directory_creation(
             result, pd.concat([first.to_pandas(), second.to_pandas()])
         )
     assert original.read_bytes() == original_contents
+
+
+@pytest.mark.parametrize(
+    "target", ["part=a%2Fb", "part=other", "part=__HIVE_DEFAULT_PARTITION__"]
+)
+def test_pyarrow_replace_only_matching_partition_footers(tmp_path, target):
+    old = tmp_path / target / "old.parquet"
+    old.parent.mkdir()
+    old.write_bytes(b"unreadable footer")
+    frame = cudf.DataFrame(
+        {"part": ["a/b", None], "v": [1, 2]},
+        index=cudf.RangeIndex(10, 14, 2, name="rows"),
+    )
+    kwargs = {
+        "engine": "pyarrow",
+        "partition_cols": ["part"],
+        "existing_data_behavior": "delete_matching",
+    }
+    if target == "part=other":
+        # A readable surviving file can precede the damaged one.
+        readable = tmp_path / "part=keep" / "valid.parquet"
+        readable.parent.mkdir()
+        pd.DataFrame({"v": [3]}, index=pd.Index([20], name="rows")).to_parquet(
+            readable
+        )
+        with pytest.raises(pa.ArrowInvalid):
+            frame.to_parquet(tmp_path, **kwargs)
+        assert set(tmp_path.rglob("*.parquet")) == {old, readable}
+        assert old.read_bytes() == b"unreadable footer"
+    else:
+        frame.to_parquet(tmp_path, **kwargs)
+        assert not old.exists()
+        recovered = (
+            pq.read_table(tmp_path, partitioning=None).to_pandas().sort_index()
+        )
+        assert list(recovered.index) == [10, 12]
+        assert recovered["v"].tolist() == [1, 2]
+
+
+@pytest.mark.parametrize("protocol", ["file", "memory"])
+@pytest.mark.parametrize("hive", [True, False])
+def test_pyarrow_replace_preserves_surviving_partition_layout(
+    tmp_path, hive, protocol
+):
+    import fsspec
+    import pyarrow.dataset as ds
+
+    partitioning = ds.partitioning(
+        pa.schema([("part", pa.string())]),
+        flavor="hive" if hive else None,
+    )
+    fs = fsspec.filesystem(protocol)
+    for part in ("a", "b"):
+        fs.makedirs(str(tmp_path / (f"part={part}" if hive else part)))
+    old_dir = tmp_path / ("part=a" if hive else "a")
+    keep_dir = tmp_path / ("part=b" if hive else "b")
+    fs.pipe(str(old_dir / "old.parquet"), b"unreadable footer")
+    existing = pd.DataFrame(
+        {"v": [3]}, index=pd.RangeIndex(14, 16, 2, name="rows")
+    )
+    existing.to_parquet(
+        str(keep_dir / "keep.parquet"), index=True, filesystem=fs
+    )
+    incoming = cudf.DataFrame(
+        {"part": ["a", "a"], "v": [1, 2]},
+        index=cudf.RangeIndex(10, 14, 2, name="rows"),
+    )
+    incoming.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        partitioning=partitioning,
+        filesystem=fs,
+        existing_data_behavior="delete_matching",
+    )
+    (replacement,) = fs.glob(str(old_dir / "*.parquet"))
+    assert pq.read_schema(replacement, filesystem=fs).names == ["v", "rows"]
+    recovered = (
+        pq.read_table(str(tmp_path), partitioning=None, filesystem=fs)
+        .to_pandas()
+        .sort_index()
+    )
+    assert list(recovered.index) == [10, 12, 14]
+    assert recovered["v"].tolist() == [1, 2, 3]

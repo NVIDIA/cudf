@@ -747,7 +747,9 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
         else:
             # TODO: consolidate code path with identical counterpart
             # in `_DataFrameLocIndexer.__setitem__`
-            if not is_column_like(value):
+            if not is_column_like(value) and not isinstance(
+                value, pd.arrays.DatetimeArray
+            ):
                 value = cupy.asarray(value)
             if getattr(value, "ndim", 1) == 2:
                 indexed_shape = columns_df.iloc[key[0]].shape

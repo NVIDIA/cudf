@@ -131,6 +131,7 @@ from cudf.utils.performance_tracking import _performance_tracking
 from cudf.utils.utils import (
     _EQUALITY_OPS,
     _external_only_api,
+    _warn_pandas_31_numeric_only,
     is_na_like,
 )
 
@@ -3565,7 +3566,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         keys,
         drop: bool = True,
         append: bool = False,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         verify_integrity: bool = False,
     ) -> Self | None:
         """Return a new DataFrame with a new index
@@ -3647,7 +3648,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
         `set_index` supports `inplace` parameter too:
 
-        >>> df.set_index("a", inplace=True)
+        >>> df = df.set_index("a")
         >>> df
            b    c
         a
@@ -3658,6 +3659,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         5  e  5.0
         """
 
+        inplace = self._check_inplace_deprecation(inplace, "set_index")
         if not isinstance(keys, list):
             keys = [keys]
         if len(keys) == 0:
@@ -3746,7 +3748,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             raise ValueError(f"Values in Index are not unique: {idx}")
 
         if to_drop:
-            df.drop(columns=to_drop, inplace=True)
+            for name in to_drop:
+                df._drop_column(name)
 
         df.index = idx
         return df if not inplace else None
@@ -3963,12 +3966,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         self,
         level=None,
         drop=False,
-        inplace=False,
+        inplace: bool | NoDefault = no_default,
         col_level=0,
         col_fill="",
         allow_duplicates: bool = False,
         names: Hashable | Sequence[Hashable] | None = None,
     ):
+        inplace = self._check_inplace_deprecation(inplace, "reset_index")
         if inplace and not self._flags.allows_duplicate_labels:
             raise ValueError(
                 "Cannot specify 'inplace=True' when "
@@ -4230,7 +4234,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         self,
         subset=None,
         keep: Literal["first", "last", False] = "first",
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         ignore_index: bool = False,
     ) -> Self | None:
         """
@@ -4305,6 +4309,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         2  Indomie   cup     3.5
         4  Indomie  pack     5.0
         """
+        inplace = self._check_inplace_deprecation(inplace, "drop_duplicates")
         outdf = super().drop_duplicates(
             subset=subset,
             keep=keep,
@@ -4328,7 +4333,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         columns=None,
         axis=0,
         copy=True,
-        inplace=False,
+        inplace: bool | NoDefault = no_default,
         level=None,
         errors="ignore",
     ):
@@ -4414,6 +4419,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             duplicates is passed, column names will be postfixed
             with a number.
         """
+        inplace = self._check_inplace_deprecation(inplace, "rename")
         if errors != "ignore":
             raise NotImplementedError(
                 "Only errors='ignore' is currently supported"
@@ -7247,6 +7253,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         numeric_only: bool = False,
         **kwargs,
     ) -> ScalarLike:
+        _warn_pandas_31_numeric_only(numeric_only, op)
         source = self
 
         if axis is None:
@@ -8993,7 +9000,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
 
     @_performance_tracking
-    def eval(self, expr: str, inplace: bool = False, **kwargs):
+    def eval(
+        self, expr: str, inplace: bool | NoDefault = no_default, **kwargs
+    ):
         """Evaluate a string describing operations on DataFrame columns.
 
         Operates on columns only, not specific rows or elements.
@@ -9053,9 +9062,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         3  4   4
         4  5   2
 
-        Use ``inplace=True`` to modify the original DataFrame.
+        Assign the result to retain the added column.
 
-        >>> df.eval('C = A + B', inplace=True)
+        >>> df = df.eval('C = A + B')
         >>> df
            A   B   C
         0  1  10  11
@@ -9095,6 +9104,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
               assignment statements where later statements are conditioned upon
               the output of earlier statements) is not supported.
         """
+        inplace = self._check_inplace_deprecation(inplace, "eval")
         if kwargs:
             raise ValueError(
                 "Keyword arguments other than `inplace` are not supported"

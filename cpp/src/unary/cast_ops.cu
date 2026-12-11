@@ -11,6 +11,7 @@
 #include <cudf/detail/operators/casts.cuh>
 #include <cudf/detail/operators/math.cuh>
 #include <cudf/detail/unary.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/null_mask.hpp>
@@ -21,8 +22,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/concepts>
@@ -119,7 +118,7 @@ std::unique_ptr<column> rescale(column_view input,
     auto const diff = input.type().scale() - scale;
     // A larger divisor cannot be represented, and every rescaled value would truncate to zero.
     if (-diff > cuda::std::numeric_limits<RepType>::digits10) {
-      auto const scalar  = make_fixed_point_scalar<T>(0, scale, stream, mr.get_temporary_mr());
+      auto const scalar  = make_fixed_point_scalar<T>(0, scale, stream, mr.as_temporary());
       auto output_column = make_column_from_scalar(*scalar, input.size(), stream, mr);
       if (input.nullable()) {
         auto null_mask = detail::copy_bitmask(input, stream, mr);
@@ -138,7 +137,7 @@ std::unique_ptr<column> rescale(column_view input,
   auto output_view       = output->mutable_view();
   auto const input_scale = scale_type{input.type().scale()};
 
-  thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     input.begin<RepType>(),
                     input.end<RepType>(),
                     output_view.template begin<RepType>(),
@@ -194,7 +193,7 @@ struct dispatch_unary_cast_to {
 
     mutable_column_view output_mutable = *output;
 
-    thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       input.begin<SourceT>(),
                       input.end<SourceT>(),
                       output_mutable.begin<TargetT>(),
@@ -221,7 +220,7 @@ struct dispatch_unary_cast_to {
     using DeviceT    = device_storage_type_t<SourceT>;
     auto const scale = numeric::scale_type{input.type().scale()};
 
-    thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       input.begin<DeviceT>(),
                       input.end<DeviceT>(),
                       output_mutable.begin<TargetT>(),
@@ -249,7 +248,7 @@ struct dispatch_unary_cast_to {
 
     auto const scale = numeric::scale_type{type.scale()};
 
-    thrust::transform(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       input.begin<SourceT>(),
                       input.end<SourceT>(),
                       output_mutable.begin<DeviceT>(),
@@ -281,7 +280,7 @@ struct dispatch_unary_cast_to {
              cuda::std::same_as<SourceT, TargetT>)
   {
     if (input.type() == type) {
-      return std::make_unique<column>(input, stream, mr.get_output_mr());  // TODO add test for this
+      return std::make_unique<column>(input, stream, mr);  // TODO add test for this
     }
 
     return detail::rescale<TargetT>(input, numeric::scale_type{type.scale()}, stream, mr);
@@ -310,7 +309,7 @@ struct dispatch_unary_cast_to {
 
       mutable_column_view output_mutable = *output;
 
-      thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+      thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                         input.begin<SourceDeviceT>(),
                         input.end<SourceDeviceT>(),
                         output_mutable.begin<TargetDeviceT>(),

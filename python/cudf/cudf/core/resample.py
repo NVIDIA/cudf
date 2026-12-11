@@ -178,6 +178,15 @@ def _resampler_selection_key(key):
 
 class DataFrameResampler(_Resampler, DataFrameGroupBy):
     def __getitem__(self, key):
+        if cudf.get_option(
+            "mode.pandas_compatible"
+        ) and cudf.api.types.is_scalar(key):
+            selected = self.obj[key]
+            if isinstance(selected, cudf.Series):
+                child = SeriesGroupBy(selected, by=self.grouping)
+                child.grouping._named_columns.clear()
+                child._selection = (key,)
+                return child
         if (
             PANDAS_GE_31
             and get_option("mode.pandas_compatible")

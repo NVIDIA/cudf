@@ -396,3 +396,16 @@ def test_resampler_selection_scan_preserves_rows(use_on):
             actual.agg(["sum", "min", "count", "prod"]),
             expected.agg(["sum", "min", "count", "prod"]),
         )
+
+
+def test_resampler_scalar_selection_keeps_bins_and_scan_index():
+    index = pd.DatetimeIndex(["2024-01-01", "2024-01-01", "2024-01-06"])
+    frame = pd.DataFrame({"value": [1, 2, 4]}, index=index)
+    expected = frame.resample("2D")["value"]
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).resample("2D")["value"]
+        for method in ("sum", "mean", "size", "cumsum"):
+            pd.testing.assert_series_equal(
+                getattr(actual, method)().to_pandas(),
+                getattr(expected, method)(),
+            )

@@ -1810,22 +1810,22 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-prod-large_int-True]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-sum-large_int-False]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-sum-large_int-True]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-False]": "TODO: Add a reason for failure"
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-False]": "Grouped nullable Float32 reductions promote the pandas 3.0 result to Float64."
     if not PANDAS_GE_31
     else None,
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-True]": "TODO: Add a reason for failure"
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-True]": "Grouped nullable Float32 reductions promote the pandas 3.0 result to Float64."
     if not PANDAS_GE_31
     else None,
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-False]": "TODO: Add a reason for failure"
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-False]": "Grouped nullable Float32 reductions promote the pandas 3.0 result to Float64."
     if not PANDAS_GE_31
     else None,
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-True]": "TODO: Add a reason for failure"
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-True]": "Grouped nullable Float32 reductions promote the pandas 3.0 result to Float64."
     if not PANDAS_GE_31
     else None,
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-False]": "TODO: Add a reason for failure"
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-False]": "Grouped nullable Float32 reductions promote the pandas 3.0 result to Float64."
     if not PANDAS_GE_31
     else None,
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-True]": "TODO: Add a reason for failure"
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-True]": "Grouped nullable Float32 reductions promote the pandas 3.0 result to Float64."
     if not PANDAS_GE_31
     else None,
     "tests/groupby/aggregate/test_cython.py::test_cythonized_aggers[prod]": "TODO: Add a reason for failure",
@@ -2642,8 +2642,8 @@ NODEIDS_THAT_FAIL = {
     if PANDAS_GE_31
     else None,
     "tests/io/formats/test_ipython_compat.py::TestTableSchemaRepr::test_publishes_not_implemented": "TODO: Add a reason for failure",
-    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish[False]": "AssertionError: assert 'a,b\\n,c\\n,c\\n3.0,c\\n' == 'a,b\\nnan,c\\n,c\\n3.0,c\\n'",
-    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish_series[False]": "AssertionError: assert ',x\\na,1.0\\nb,\\nc,\\n' == ',x\\na,1.0\\nb,\\nc,nan\\n'"
+    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish[False]": "The frame CSV writer spells a valid nullable float NaN as NaN while pandas writes nan.",
+    "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_float_ea_nan_distinguish_series[False]": "The cuDF Series CSV path emits a valid nullable float NaN as a missing field with pandas 3.0."
     if not PANDAS_GE_31
     else None,
     "tests/io/formats/test_to_csv.py::TestToCSV::test_to_csv_multi_index": "TODO: Add a reason for failure",

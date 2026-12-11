@@ -5249,7 +5249,8 @@ class DatetimeProperties(BaseDatelikeProperties):
         self,
         tz: str | None,
         ambiguous: Literal["raise", "NaT"] | NoDefault = no_default,
-        nonexistent: Literal["raise", "NaT"] | NoDefault = no_default,
+        nonexistent: Literal["raise", "NaT", "shift_forward", "shift_backward"]
+        | NoDefault = no_default,
     ) -> Series:
         arrow_compatible = (
             cudf.get_option("mode.pandas_compatible")
@@ -5257,14 +5258,14 @@ class DatetimeProperties(BaseDatelikeProperties):
             and pa.types.is_timestamp(self.series.dtype.pyarrow_dtype)
         )
         if arrow_compatible:
-            for option, value in (
-                ("ambiguous", ambiguous),
-                ("nonexistent", nonexistent),
-            ):
-                if isinstance(value, str) and value == "NaT":
-                    raise NotImplementedError(
-                        f"{option}={value!r} is not supported"
-                    )
+            if ambiguous is not no_default and ambiguous != "raise":
+                raise NotImplementedError(f"{ambiguous=} is not supported")
+            if nonexistent is not no_default and nonexistent not in {
+                "raise",
+                "shift_backward",
+                "shift_forward",
+            }:
+                raise NotImplementedError(f"{nonexistent=} is not supported")
         if ambiguous is no_default:
             ambiguous = "raise" if arrow_compatible else "NaT"
         if nonexistent is no_default:

@@ -16,6 +16,7 @@ from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pyarrow.compute as pc
 
 import pylibcudf as plc
 
@@ -244,9 +245,7 @@ def _read_tzfile_as_columns(tzdir: str, zone_name: str) -> _TimezoneData:
     )
 
 
-def _check_ambiguous_and_nonexistent(
-    ambiguous: Literal["NaT"], nonexistent: Literal["NaT"]
-) -> tuple[Literal["NaT"], Literal["NaT"]]:
+def _check_ambiguous_and_nonexistent(ambiguous: str, nonexistent: str) -> None:
     if ambiguous != "NaT":
         raise NotImplementedError(
             "Only ambiguous='NaT' is currently supported"
@@ -255,7 +254,6 @@ def _check_ambiguous_and_nonexistent(
         raise NotImplementedError(
             "Only nonexistent='NaT' is currently supported"
         )
-    return ambiguous, nonexistent
 
 
 class DatetimeColumn(TemporalBaseColumn):
@@ -1068,29 +1066,78 @@ class DatetimeColumn(TemporalBaseColumn):
 
         return ambiguous, nonexistent  # type: ignore[return-value]
 
+    def _resolve_arrow_dst(
+        self,
+        zone: str,
+        ambiguous: NumericalColumn | bool,
+        nonexistent: NumericalColumn | bool,
+        policy: str,
+    ) -> DatetimeColumn:
+        if isinstance(ambiguous, bool) or isinstance(nonexistent, bool):
+            return self  # No transitions in this zone.
+        errors = ambiguous | nonexistent if policy == "raise" else ambiguous
+        if errors.any():
+            # Arrow reports the last offending wall time and both candidate
+            # offsets. Only this one timestamp is transferred to the host.
+            pos = errors.find_last_value(True)
+            ts = cast("pa.TimestampArray", self.slice(pos, pos + 1).to_arrow())
+            pc.assume_timezone(ts, zone)
+        if policy == "raise" or not nonexistent.any():
+            return self
+
+        # Every time in a spring-forward gap maps to the transition instant
+        # (forward) or the last representable tick before it (backward).
+        table = _get_tz_data(zone)
+        missing = self.apply_retention_mask(nonexistent)
+        seconds = table.lookup_seconds(missing)
+        ends = table.times + table.offsets
+        indices = ends.searchsorted(seconds, side="right")
+        offset_indices = indices if policy == "shift_forward" else indices - 1
+        boundary = table.times.take(indices) + table.offsets.take(
+            offset_indices
+        )
+        # Restore the original 400-year cycle for recurring TZif footers.
+        wall = missing.cast(np.dtype("datetime64[s]")) + (boundary - seconds)
+        wall = wall.cast(self.dtype)
+        if policy == "shift_backward":
+            unit = cast('Literal["s", "ms", "us", "ns"]', self.time_unit)
+            wall = wall - np.timedelta64(1, unit)
+        return self._scatter_by_column(nonexistent, wall)
+
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["NaT", "raise"] = "NaT",
+        nonexistent: Literal[
+            "NaT", "raise", "shift_forward", "shift_backward"
+        ] = "NaT",
     ) -> DatetimeColumn | DatetimeTZColumn:
         if tz is None:
             return self.copy()
-        ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
-            ambiguous, nonexistent
-        )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
+        arrow_raise = (
+            is_arrow
+            and ambiguous == "raise"
+            and cudf.get_option("mode.pandas_compatible")
+        )
+        if not arrow_raise:
+            _check_ambiguous_and_nonexistent(ambiguous, nonexistent)
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
         tzname = str(dtype.tz)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
-        localized = self._scatter_by_column(
-            self.isnull() | (ambiguous_col | nonexistent_col),
-            plc.Scalar.from_py(
-                None, dtype=dtype_to_pylibcudf_type(self.dtype)
-            ),
-        )
+        if arrow_raise:
+            localized = self._resolve_arrow_dst(
+                tzname, ambiguous_col, nonexistent_col, nonexistent
+            )
+        else:
+            localized = self._scatter_by_column(
+                self.isnull() | (ambiguous_col | nonexistent_col),
+                plc.Scalar.from_py(
+                    None, dtype=dtype_to_pylibcudf_type(self.dtype)
+                ),
+            )
 
         table = _get_tz_data(tzname)
         transition_times, offsets = table.times, table.offsets
@@ -1332,14 +1379,22 @@ class DatetimeTZColumn(DatetimeColumn):
     def tz_localize(
         self,
         tz: str | None,
-        ambiguous: Literal["NaT"] = "NaT",
-        nonexistent: Literal["NaT"] = "NaT",
+        ambiguous: Literal["NaT", "raise"] = "NaT",
+        nonexistent: Literal[
+            "NaT", "raise", "shift_forward", "shift_backward"
+        ] = "NaT",
     ) -> DatetimeColumn:
         if tz is None:
             return self._local_time
-        ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
-            ambiguous, nonexistent
-        )
+        if (
+            isinstance(self.dtype, pd.ArrowDtype)
+            and ambiguous == "raise"
+            and cudf.get_option("mode.pandas_compatible")
+        ):
+            raise pa.ArrowInvalid(
+                f"Timestamps already have a timezone: '{self.tz}'. Cannot localize to '{tz}'."
+            )
+        _check_ambiguous_and_nonexistent(ambiguous, nonexistent)
         raise ValueError(
             "Already localized. "
             "Use `tz_convert` to convert between time zones."

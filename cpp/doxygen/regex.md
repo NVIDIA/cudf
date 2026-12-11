@@ -45,12 +45,12 @@ A regex pattern may compile to at most 32,767 instructions. A larger pattern, su
 | Literal character | Any character except `[\^$.⎮?*+()` | All characters except the listed special characters match a single instance of themselves | `a` matches `a` |
 | Literal curly braces | `{` and `}` | `{` and `}` are literal characters, unless they are part of a valid regular expression token such as a quantifier `{3}` | `{` matches `{` |
 | Backslash escapes a metacharacter | `\` followed by any of `[\^$.⎮?*+(){}` | A backslash escapes special characters to suppress their special meaning | `\*` matches `*` |
-| Hexadecimal escape | `\xFF` where `FF` are 2 hexadecimal digits | Matches the character at the specified position in the ASCII table | `\x40` matches `@` |
+| Hexadecimal escape | `\xFF` where `FF` are 2 hexadecimal digits | Matches the character with the specified code point (U+0000 through U+00FF) | `\x40` matches `@` and `\xe9` matches `é` |
 | Character escape | `\n`, `\r` and `\t` | Match an line-feed (LF) character, carriage return (CR) character and a tab character respectively | `\r\n` matches a Windows CRLF line break |
 | Character escape | `\a` | Match the "alert" or "bell" control character (ASCII 0x07) | |
 | Character escape | `\f` | Match the form-feed control character (ASCII 0x0C) | |
 | NULL escape      | `\0` | Match the NULL character ||
-| Octal escape     | `\100` through `\177` <br/> `\200` through `\377` <br/> `\01` through `\07` <br/> `\010` through `\077` | Matches the character at the specified position in the ASCII table | `\100` matches `@` |
+| Octal escape     | `\100` through `\177` <br/> `\200` through `\377` <br/> `\01` through `\07` <br/> `\010` through `\077` | Matches the character with the specified code point (U+0000 through U+00FF) | `\100` matches `@` and `\351` matches `é` |
 
 ### Basic Features
 
@@ -67,7 +67,7 @@ A regex pattern may compile to at most 32,767 instructions. A larger pattern, su
 | Character class | `[` | `[` begins a character class. | |
 | Literal character | Any character except `\^-]` | All characters except the listed special characters are literal characters that add themselves to the character class. | `[abc]` matches `a`, `b` or `c` |
 | Backslash escapes a metacharacter	| `\` (backslash) followed by any of `\^-]` | A backslash escapes special characters to suppress their special meaning. | `[\^\]]` matches `^` or `]` |
-| Range | `-` (hyphen) between two tokens that each specify a single character. | Adds a range of characters to the character class. If '`-`' is the first or last character (e.g. `[a-]` or `[-z]`), it will match a literal '`-`' and not infer a range. | `[a-zA-Z0-9]` matches any ASCII letter or digit |
+| Range | `-` (hyphen) between two tokens that each specify a single character such as a literal character or a hexadecimal or octal escape. | Adds a range of characters to the character class. If '`-`' is the first or last character (e.g. `[a-]` or `[-z]`), it will match a literal '`-`' and not infer a range. | `[a-zA-Z0-9]` matches any ASCII letter or digit |
 | Negated character class | `^` (caret) immediately after the opening `[` | Negates the character class, causing it to match a single character not listed in the character class. | `[^a-d]` matches `x` (any character except `a`, `b`, `c` or `d`) |
 | Literal opening bracket | `[` | An opening square bracket is a literal character that adds an opening square bracket to the character class. | `[ab[cd]ef]` matches `aef]`, `bef]`, `[ef]`, `cef]`, and `def]` |
 | Character escape | `\n`, `\r` and `\t` | Add an LF character, a CR character, or a tab character to the character class, respectively. | `[\n\r\t]` matches a line feed, a carriage return, or a tab character |
@@ -155,8 +155,8 @@ but not `abC`. A modifier can also turn off a flag that was specified when creat
 
 ### Ignore case
 
-The [cudf::strings::regex_flags::IGNORECASE](@ref cudf::strings::regex_flags) can be used to match literal characters and characters within a character class
-to a limited extent. Only those characters supported by the C++ STL [`std::tolower`](https://en.cppreference.com/cpp/locale/tolower)
+The [cudf::strings::regex_flags::IGNORECASE](@ref cudf::strings::regex_flags) can be used to match literal characters (including those specified with a hexadecimal or octal escape)
+and characters within a character class to a limited extent. Only those characters supported by the C++ STL [`std::tolower`](https://en.cppreference.com/cpp/locale/tolower)
 and [`std::toupper`](https://en.cppreference.com/cpp/locale/toupper)
 when used with [`std::locale`](https://en.cppreference.com/cpp/locale/locale) with locale name`C.UTF-8` are supported.
 For example, this feature does not include matching characters which have multiple character counterparts.

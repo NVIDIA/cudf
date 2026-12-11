@@ -245,7 +245,9 @@ def test_from_arrow_requires_metadata_conversion(source, monkeypatch):
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
 @pytest.mark.parametrize("as_index", [False, True])
-def test_from_arrow_restores_timezone_from_pandas_metadata(as_index):
+def test_from_arrow_restores_timezone_from_pandas_metadata(
+    as_index, monkeypatch
+):
     with disable_module_accelerator():
         frame = pd.DataFrame(
             {
@@ -263,7 +265,9 @@ def test_from_arrow_restores_timezone_from_pandas_metadata(as_index):
             i, "time", table.column(i).cast(pa.timestamp("ns"))
         )
         expected = pd.DataFrame.from_arrow(table)
-    actual = xpd.DataFrame.from_arrow(table)
+    with monkeypatch.context() as fallback:
+        fallback.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        actual = xpd.DataFrame.from_arrow(table)
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
 

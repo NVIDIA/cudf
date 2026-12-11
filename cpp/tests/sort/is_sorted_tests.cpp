@@ -5,15 +5,20 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/default_stream.hpp>
 #include <cudf_test/iterator_utilities.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 #include <cudf_test/type_list_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/column/column_factories.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/concepts.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/std/type_traits>
 
@@ -474,6 +479,32 @@ TYPED_TEST(IsSortedTest, NullOrderArgsTooMany)
   std::vector<cudf::null_order> null_precedence{cudf::null_order::BEFORE, cudf::null_order::BEFORE};
 
   EXPECT_THROW(cudf::is_sorted(in, order, null_precedence), cudf::logic_error);
+}
+
+struct IsSortedNestedTest : public cudf::test::BaseFixture {};
+
+TEST_F(IsSortedNestedTest, ListOfStructsExplicitMemoryResources)
+{
+  auto values  = cudf::test::fixed_width_column_wrapper<int32_t>{1, 2, 1, 3};
+  auto offsets = cudf::test::fixed_width_column_wrapper<cudf::size_type>{0, 2, 4};
+  auto structs = cudf::test::structs_column_wrapper{{values}};
+  auto const lists =
+    cudf::make_lists_column(2,
+                            offsets.release(),
+                            structs.release(),
+                            0,
+                            cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  auto const input = cudf::table_view{{lists->view()}};
+  auto harness     = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::is_sorted(input, {}, {}, cudf::test::get_default_stream(), mr);
+    },
+    [](auto) { return 0; },
+    [](auto result) { EXPECT_TRUE(result); },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME});
 }
 
 template <typename T>

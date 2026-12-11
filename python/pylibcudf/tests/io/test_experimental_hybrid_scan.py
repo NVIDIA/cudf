@@ -519,19 +519,12 @@ def test_hybrid_scan_materialize_columns(
     filter_ranges = simple_hybrid_scan_reader.filter_column_chunks_byte_ranges(
         filtered_row_groups, simple_parquet_options
     )
-    # Keep the host slices alive until synchronize_stream() runs
-    filter_bytes = [
-        simple_parquet_bytes[r.offset : r.offset + r.size]
-        for r in filter_ranges
-    ]
-    filter_data = [
-        plc.gpumemoryview(
-            rmm.DeviceBuffer.to_device(src, plc.utils._get_stream(stream))
-        )
-        for src in filter_bytes
-    ]
-
-    synchronize_stream(stream)
+    filter_data = plc.io.parquet_io_utils.fetch_byte_ranges_to_device(
+        plc.io.SourceInfo([simple_parquet_bytes]),
+        filter_ranges,
+        plc.io.parquet_io_utils.IOSubmissionPolicy.INTERLEAVE,
+        stream,
+    )
 
     # Materialize filter columns (mr is optional, defaults to None)
     filter_result = simple_hybrid_scan_reader.materialize_filter_columns(

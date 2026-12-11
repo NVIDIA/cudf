@@ -36,6 +36,32 @@ def test_date_range_calendar_freq_across_dst(start, freq):
     assert result.freq == expected.freq
 
 
+@pytest.mark.parametrize(
+    "bounds,freq",
+    [
+        ({"start": "2024-03-10 00:30", "periods": 5}, "h"),
+        ({"end": "2024-11-03 03:30", "periods": 5}, "h"),
+        ({"start": "2024-11-03 03:30", "end": "2024-11-03 00:30"}, "-30min"),
+        ({"start": "2024-03-09 12:00", "periods": 3}, "24h"),
+    ],
+)
+@pytest.mark.parametrize("aware_bounds", [False, True])
+def test_date_range_ticks_keep_elapsed_time_across_dst(
+    bounds, freq, aware_bounds
+):
+    zone = "US/Eastern"
+    if aware_bounds:
+        bounds = {
+            key: pd.Timestamp(value, tz=zone) if key != "periods" else value
+            for key, value in bounds.items()
+        }
+    kwargs = {**bounds, "freq": freq, "tz": None if aware_bounds else zone}
+    actual = cudf.date_range(**kwargs).to_pandas()
+    expected = pd.date_range(**kwargs)
+    pd.testing.assert_index_equal(actual, expected)
+    assert actual.freq == expected.freq
+
+
 def test_date_range_start_end_divisible_by_freq():
     result = cudf.date_range("2011-01-01", "2011-01-02", freq="h")
     expected = pd.date_range("2011-01-01", "2011-01-02", freq="h")

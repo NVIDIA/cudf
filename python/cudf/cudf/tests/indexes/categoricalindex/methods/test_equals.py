@@ -70,3 +70,13 @@ def test_index_equals_categories():
     expect = lhs.to_pandas().equals(rhs.to_pandas())
 
     assert got == expect
+
+
+@pytest.mark.parametrize("label", ["C", None])
+def test_categorical_index_equals_missing_and_unknown_label(label):
+    categorical = pd.CategoricalIndex(["A", "B", None, None])
+    plain = pd.Index(["A", "B", label, None])
+    gpu_categorical = cudf.from_pandas(categorical)
+    gpu_plain = cudf.from_pandas(plain)
+    assert gpu_categorical.equals(gpu_plain) == categorical.equals(plain)
+    assert gpu_plain.equals(gpu_categorical) == plain.equals(categorical)

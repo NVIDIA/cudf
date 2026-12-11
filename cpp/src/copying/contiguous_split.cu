@@ -3468,23 +3468,36 @@ storage_type storage_for(type_id id)
  * Only the data buffers of eligible top-level columns are encoded, and of a top-level strings
  * column, its characters and offsets. Validity buffers, other nested children, and unsupported
  * columns remain raw.
+ *
+ * @throw cudf::logic_error if `sources` does not list the buffers of `input` in that order
  */
-std::vector<storage_type> make_storages(table_view const& input, size_type num_source_buffers)
+std::vector<storage_type> make_storages(table_view const& input,
+                                        std::span<src_buf_info const> sources)
 {
-  std::vector<storage_type> storages(num_source_buffers, storage_type::raw);
+  std::vector<storage_type> storages(sources.size(), storage_type::raw);
   std::size_t next_source = 0;
+  // Returns the index of the next source buffer, which must hold `type`.
+  auto const take = [&](type_id type, bool is_validity = false) {
+    CUDF_EXPECTS(next_source < sources.size() && sources[next_source].type == type &&
+                   sources[next_source].is_validity == is_validity,
+                 "Fused FOR storages do not match the source buffers");
+    return next_source++;
+  };
   std::for_each(input.begin(), input.end(), [&](column_view const& column) {
-    if (column.nullable()) { ++next_source; }
-    auto const data_source = next_source++;
+    if (column.nullable()) { take(type_id::INT32, true); }
+    auto const data_source = take(column.type().id());
     if (column.num_children() == 0) {
       storages[data_source] = storage_for(column.type().id());
     } else if (column.type().id() == type_id::STRING) {
       // The offsets child directly follows the characters, as `setup_source_buf_info` lists them.
-      storages[data_source]     = storage_type::string_chars;
-      storages[data_source + 1] = storage_for(strings_column_view{column}.offsets().type().id());
+      auto const offsets      = strings_column_view{column}.offsets().type().id();
+      storages[data_source]   = storage_type::string_chars;
+      storages[take(offsets)] = storage_for(offsets);
+    } else {
+      next_source += count_src_bufs(column.child_begin(), column.child_end());
     }
-    next_source += count_src_bufs(column.child_begin(), column.child_end());
   });
+  CUDF_EXPECTS(next_source == sources.size(), "Fused FOR storages do not match the source buffers");
   return storages;
 }
 
@@ -3844,16 +3857,15 @@ std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
 
   std::vector<std::uint8_t const*> src_bufs(num_src_bufs);
   setup_src_buf_data(input.begin(), input.end(), src_bufs.data());
-  auto plan =
-    detail::fused_for::fused_for_plan(buffers,
-                                      batch_offsets,
-                                      options.tile_bytes,
-                                      detail::fused_for::make_storages(input, num_src_bufs),
-                                      src_bufs,
-                                      wire_data,
-                                      segment_bases,
-                                      stream,
-                                      temp_mr);
+  auto plan = detail::fused_for::fused_for_plan(buffers,
+                                                batch_offsets,
+                                                options.tile_bytes,
+                                                detail::fused_for::make_storages(input, sources),
+                                                src_bufs,
+                                                wire_data,
+                                                segment_bases,
+                                                stream,
+                                                temp_mr);
   plan.launch(options.tile_bytes, stream);
 
   if (splits.empty()) {

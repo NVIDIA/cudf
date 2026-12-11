@@ -31,6 +31,7 @@ from cudf.utils.dtypes import (
     is_pandas_nullable_extension_dtype,
     min_unsigned_type,
 )
+from cudf.utils.utils import _is_same_name
 
 if TYPE_CHECKING:
     from collections.abc import Hashable
@@ -757,7 +758,10 @@ def melt(
         if (
             not PANDAS_GE_31
             and not cudf.get_option("mode.pandas_compatible")
-            and var_name in [*id_vars, value_name]
+            and any(
+                _is_same_name(var_name, label)
+                for label in (*id_vars, value_name)
+            )
         ):
             # Keep the original distinct variable column in native cuDF.
             var_name = "variable"
@@ -772,7 +776,7 @@ def melt(
         if count > 1
         or (
             isinstance(name, (np.datetime64, np.timedelta64))
-            and output_names.count(name) > 1
+            and sum(_is_same_name(name, label) for label in output_names) > 1
         )
     ]
     if duplicate_names:

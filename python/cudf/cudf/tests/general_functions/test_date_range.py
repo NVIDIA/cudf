@@ -26,6 +26,16 @@ def test_date_range_tz():
     assert_eq(result, expected)
 
 
+@pytest.mark.parametrize("start", ["2020-03-07", "2020-10-31"])
+@pytest.mark.parametrize("freq", ["D", "2D", "-1D"])
+def test_date_range_calendar_freq_across_dst(start, freq):
+    kwargs = {"start": start, "periods": 4, "freq": freq, "tz": "US/Pacific"}
+    result = cudf.date_range(**kwargs)
+    expected = pd.date_range(**kwargs)
+    pd.testing.assert_index_equal(result.to_pandas(), expected)
+    assert result.freq == expected.freq
+
+
 def test_date_range_start_end_divisible_by_freq():
     result = cudf.date_range("2011-01-01", "2011-01-02", freq="h")
     expected = pd.date_range("2011-01-01", "2011-01-02", freq="h")

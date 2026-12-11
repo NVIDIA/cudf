@@ -1150,9 +1150,17 @@ def date_range(
             dtype
         )
 
-    return DatetimeIndex._from_column(res, name=name, freq=freq).tz_localize(
-        tz
-    )
+    naive = DatetimeIndex._from_column(res, name=name, freq=freq)
+    localized = naive.tz_localize(tz)
+    # The range was generated in local calendar time. Its daily
+    # frequency still applies across UTC offset changes if every time exists.
+    if (
+        tz is not None
+        and isinstance(naive.freq, pd.offsets.Day)
+        and not localized._column.null_count
+    ):
+        localized._freq = naive.freq
+    return localized
 
 
 def _has_fixed_frequency(freq: DateOffset) -> bool:

@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -2141,11 +2142,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
 
                 # remove columns not present in all objs
                 for obj in objs:
-                    obj.drop(
-                        columns=non_intersecting_columns,
-                        inplace=True,
-                        errors="ignore",
-                    )
+                    for name in non_intersecting_columns:
+                        obj._drop_column(name, errors="ignore")
         elif join == "outer":
             # Get a list of the unique table column names
             names = [name for f in objs for name in f._column_names]
@@ -4956,7 +4954,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         out : DataFrame
             Melted result
         """
-        return reshape.melt(
+        result = reshape.melt(
             self,
             id_vars=id_vars,
             value_vars=value_vars,
@@ -4965,6 +4963,10 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             col_level=col_level,
             ignore_index=ignore_index,
         )
+        result.flags.allows_duplicate_labels = (
+            self.flags.allows_duplicate_labels
+        )
+        return result
 
     @_performance_tracking
     def merge(
@@ -8238,6 +8240,37 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                             f"levels, not {lv + 1}"
                         )
                     level_indices.append(lv)
+
+        if (PANDAS_GE_31 or not future_stack) and len(
+            set(level_indices)
+        ) != len(level_indices):
+            if future_stack:
+                raise ValueError(
+                    "level should not contain duplicate values, "
+                    f"got level numbers {level_indices}"
+                )
+            # Legacy stack consumes one level at a time. Repeating a position
+            # selects the next remaining level at that position.
+            remaining = list(range(self._data.nlevels))
+            if all(lv in self._data.level_names for lv in level):
+                level_indices = []
+                names = list(self._data.level_names)
+                for lv in level:
+                    if lv in names:
+                        pos = names.index(lv)
+                    elif isinstance(lv, int):
+                        pos = lv
+                    else:
+                        raise KeyError(f"Level {lv} not found")
+                    level_indices.append(remaining.pop(pos))
+                    names.pop(pos)
+            else:
+                positions = list(level_indices)
+                level_indices = []
+                while positions:
+                    pos = positions.pop(0)
+                    level_indices.append(remaining.pop(pos))
+                    positions = [i - (i > pos) for i in positions]
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices

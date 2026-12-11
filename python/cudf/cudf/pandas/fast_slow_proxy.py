@@ -1575,9 +1575,21 @@ def _fast_slow_function_call(
             color=_CUDF_PANDAS_NVTX_COLORS["EXECUTE_SLOW"],
             domain="cudf_pandas",
         ):
-            slow_args, slow_kwargs = _slow_arg(args), _slow_arg(kwargs)
             if _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
-                _raise_fallback_error(err, slow_args[0].__name__)
+                # Function and constructor proxies already store the pandas
+                # callable. Naming the error does not need the receiver's data.
+                caller = (
+                    args[0]._fsproxy_slow
+                    if args
+                    and isinstance(
+                        args[0], (_FunctionProxy, _FastSlowProxyMeta)
+                    )
+                    else func
+                )
+                _raise_fallback_error(
+                    err, getattr(caller, "__name__", type(caller).__name__)
+                )
+            slow_args, slow_kwargs = _slow_arg(args), _slow_arg(kwargs)
             if _env_get_bool("LOG_FAST_FALLBACK", False):
                 from ._logger import log_fallback
 

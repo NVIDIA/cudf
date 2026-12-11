@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import cupy as cp
 import numpy as np
 import pandas as pd
@@ -537,3 +539,24 @@ def test_float32_loc_list_preserves_key_precision(label):
     else:
         assert_eq(source.loc[[label]], actual.loc[[label]])
     assert actual.loc[1.1] == source.loc[1.1]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 warns on .at expansion"
+)
+@pytest.mark.parametrize("frame", [False, True])
+def test_at_expansion_preserves_write_from_warning_hook(monkeypatch, frame):
+    obj = cudf.DataFrame({"v": [1]}) if frame else cudf.Series([1])
+
+    def update(*args, **kwargs):
+        if frame:
+            obj.iloc[0, 0] = 9
+        else:
+            obj.iloc[0] = 9
+
+    with warnings.catch_warnings():
+        warnings.simplefilter("always")
+        monkeypatch.setattr(warnings, "showwarning", update)
+        obj.at[(1, "v") if frame else 1] = 2
+    series = obj["v"] if frame else obj
+    assert series.to_arrow().to_pylist() == [9, 2]

@@ -76,7 +76,7 @@ def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
 @pytest.mark.parametrize(
     "dtype", ["int64", "Int64", "Float64", "boolean", "int64[pyarrow]"]
 )
-def test_loc_row_expansion_keeps_temporal_missing_value(dtype, missing):
+def test_loc_row_expansion_backing_for_temporal_missing_value(dtype, missing):
     def expand(module):
         frame = module.DataFrame({"a": module.Series([1], dtype=dtype)})
         if module is xpd:
@@ -84,6 +84,11 @@ def test_loc_row_expansion_keeps_temporal_missing_value(dtype, missing):
         with warnings.catch_warnings(record=True) as caught:
             warnings.simplefilter("always")
             frame.loc[1] = [missing]
+        if module is xpd:
+            expected_type = (
+                cudf.DataFrame if dtype == "int64[pyarrow]" else pd.DataFrame
+            )
+            assert isinstance(frame._fsproxy_wrapped, expected_type)
         return frame, [(w.category, str(w.message)) for w in caught]
 
     expected, expected_warnings = expand(pd)

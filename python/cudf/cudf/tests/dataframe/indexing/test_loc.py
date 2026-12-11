@@ -1751,7 +1751,43 @@ def test_empty_frame_first_list_row_infers_dtypes(values):
     with warnings.catch_warnings(record=True) as actual_warnings:
         warnings.simplefilter("always")
         actual.loc[0] = values
-    assert [str(w.message) for w in actual_warnings] == [
-        str(w.message) for w in expected_warnings
+    assert [(w.category, str(w.message)) for w in actual_warnings] == [
+        (w.category, str(w.message)) for w in expected_warnings
     ]
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("mask_level", [0, 1, 2])
+def test_nested_boolean_selector_preserves_source_order(mask_level):
+    axis = pd.MultiIndex.from_product([["a", "b"], [1, 2], ["x", "y"]])
+    frame = pd.DataFrame({"v": range(len(axis))}, index=axis)
+    keys = [["b", "a"], [2, 1], ["y", "x"]]
+    keys[mask_level] = [True, True, True, False, True, False, True, True]
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).loc[tuple(keys), :]
+    assert_eq(frame.loc[tuple(keys), :], actual)
+
+
+def test_multiindex_column_slice_keeps_unused_levels():
+    axis = pd.MultiIndex(
+        levels=[["unused", "A", "B"], ["y", "x"]],
+        codes=[[1, 2], [1, 0]],
+        names=["letter", "field"],
+    )
+    frame = pd.DataFrame([[1, 2]], columns=axis)
+    key = (slice("A", "A"), slice(None))
+    actual = cudf.from_pandas(frame).loc[:, key].columns
+    expected = frame.loc[:, key].columns
+    for left, right in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(left, right)
+
+
+@pytest.mark.parametrize("value", [1.0, 1.5])
+def test_empty_integer_column_first_float_row(value):
+    expected = pd.DataFrame({"x": pd.Series([], dtype="int64")})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        with warnings.catch_warnings():
+            warnings.simplefilter("ignore")
+            frame.loc[0] = [value]
     assert_eq(expected, actual)

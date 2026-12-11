@@ -4184,6 +4184,7 @@ class IndexedFrame(Frame):
 
         label_dtype = None
         level_dtypes = None
+        source_columns = None
         if column_names is None:
             names = list(df._column_names)
             level_names = self._data.level_names
@@ -4327,6 +4328,7 @@ class IndexedFrame(Frame):
                 multiindex=multiindex,
                 level_names=level_names,
                 level_dtypes=level_dtypes,
+                pandas_index=source_columns,
                 rangeindex=rangeindex,
                 label_dtype=label_dtype,
             ),

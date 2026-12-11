@@ -545,18 +545,25 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     )
                     columns = [as_column([item], dtype=dtype) for item in row]
                     if PANDAS_GE_31:
-                        for old, new in zip(
-                            self._frame._columns, columns, strict=True
+                        for i, (old, new) in enumerate(
+                            zip(self._frame._columns, columns, strict=True)
                         ):
                             if (
                                 old.dtype != new.dtype
                                 and old.dtype != np.dtype("object")
                                 and not new.is_all_null
-                                and not new.can_cast_safely(old.dtype)
                             ):
-                                _warn_incompatible_expansion_dtype(
-                                    old.dtype, new.dtype
-                                )
+                                if (
+                                    old.dtype.kind in "iu"
+                                    and new.dtype.kind == "f"
+                                ):
+                                    columns[i] = _append_new_row(
+                                        old, row.iloc[i], warn_if_cast=True
+                                    )
+                                elif not new.can_cast_safely(old.dtype):
+                                    _warn_incompatible_expansion_dtype(
+                                        old.dtype, new.dtype
+                                    )
                     data = self._frame._data._from_columns_like_self(columns)
                     index = self._index_with_new_label(key[0])
                     self._frame._data, self._frame._index = data, index
@@ -717,57 +724,69 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
             return super().__setitem__(key, value)
 
         row, name = key
+        if row in frame.index and name in frame._data.to_pandas_index:
+            return super().__setitem__(key, value)
+        if PANDAS_GE_31:
+            with indexing_utils._defer_pandas_31_deprecations() as staged:
+                type(self)(frame.copy(deep=False))._set_expanding_value(
+                    row, name, value
+                )
+            indexing_utils.warn_at_expansion(frame, staged)
+        with indexing_utils._defer_pandas_31_deprecations():
+            self._set_expanding_value(row, name, value)
+
+    def _set_expanding_value(self, row, name, value):
+        frame = self._frame
         new_row = row not in frame.index
         target = frame._data.to_pandas_index.get_indexer([name])[0]
         new_column = target == -1
         if not new_row and not new_column:
-            return super().__setitem__(key, value)
+            # A warning hook may already have created this cell.
+            return super().__setitem__((row, name), value)
 
-        with indexing_utils._defer_pandas_31_deprecations() as staged:
-            index = frame.index
-            if new_row:
-                index = self._index_with_new_label(row)
-                columns = []
-                for position, col in enumerate(frame._columns):
-                    if (
-                        isinstance(col.dtype, np.dtype)
-                        and col.dtype.kind in "iu"
-                        and (not PANDAS_GE_31 or position != target)
-                        and _can_promote_expanding_integer(
-                            col, value if position == target else None
-                        )
-                    ):
-                        # pandas 3.0 inserts an empty row before assigning. In
-                        # 3.1 the assigned column can retain its integer dtype.
-                        col = col.astype(np.dtype("float64"))
-                    columns.append(
-                        _append_new_row(col, value, warn_if_cast=True)
-                        if position == target
-                        else col.append(column_empty(1, dtype=col.dtype))
-                    )
-                data = frame._data._from_columns_like_self(columns)
-            else:
-                data = frame._data.copy()
-            if new_column:
-                value_col = as_column(value, length=1)
-                dtype = value_col.dtype
+        index = frame.index
+        if new_row:
+            index = self._index_with_new_label(row)
+            columns = []
+            for position, col in enumerate(frame._columns):
                 if (
-                    isinstance(dtype, np.dtype)
-                    and dtype.kind in "iu"
-                    and _can_promote_expanding_integer(value_col, value)
+                    isinstance(col.dtype, np.dtype)
+                    and col.dtype.kind in "iu"
+                    and (not PANDAS_GE_31 or position != target)
+                    and _can_promote_expanding_integer(
+                        col, value if position == target else None
+                    )
                 ):
-                    dtype = np.dtype("float64")
-                series = Series._from_column(
-                    column_empty(len(index), dtype), index=index
+                    # pandas 3.0 inserts an empty row before assigning. In
+                    # 3.1 the assigned column can retain its integer dtype.
+                    col = col.astype(np.dtype("float64"))
+                columns.append(
+                    _append_new_row(col, value, warn_if_cast=True)
+                    if position == target
+                    else col.append(column_empty(1, dtype=col.dtype))
                 )
-                series.loc[row] = value
-                self._check_new_boolean_column(series)
-                if not len(data):
-                    data.label_dtype = frame._data.to_pandas_index.insert(
-                        0, name
-                    ).dtype
-                data.insert(name, series._column)
-        indexing_utils.warn_at_expansion(frame, staged)
+            data = frame._data._from_columns_like_self(columns)
+        else:
+            data = frame._data.copy()
+        if new_column:
+            value_col = as_column(value, length=1)
+            dtype = value_col.dtype
+            if (
+                isinstance(dtype, np.dtype)
+                and dtype.kind in "iu"
+                and _can_promote_expanding_integer(value_col, value)
+            ):
+                dtype = np.dtype("float64")
+            series = Series._from_column(
+                column_empty(len(index), dtype), index=index
+            )
+            series.loc[row] = value
+            self._check_new_boolean_column(series)
+            if not len(data):
+                data.label_dtype = frame._data.to_pandas_index.insert(
+                    0, name
+                ).dtype
+            data.insert(name, series._column)
         frame._data, frame._index = data, index
 
 
@@ -3961,15 +3980,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 f"Length mismatch: expected {len(other)} elements, "
                 f"got {len(self)} elements"
             )
-        self._data = ColumnAccessor(
-            data=dict(zip(other.names, self._columns, strict=True)),
-            multiindex=other.multiindex,
-            rangeindex=other.rangeindex,
-            level_names=other.level_names,
-            label_dtype=other.label_dtype,
-            level_dtypes=other._level_dtypes,
-            verify=False,
-        )
+        self._data = other._from_columns_like_self(self._columns, verify=False)
 
     @_performance_tracking
     def reindex(

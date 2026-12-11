@@ -288,6 +288,7 @@ class ColumnAccessor(MutableMapping):
             label_dtype=self.label_dtype,
             verify=verify,
             level_dtypes=self._level_dtypes,
+            pandas_index=self.__dict__.get("to_pandas_index"),
         )
 
     @property
@@ -812,7 +813,10 @@ class ColumnAccessor(MutableMapping):
         ):
             columns = self.to_pandas_index
             assert isinstance(columns, pd.MultiIndex)
-            return self.select_by_index(columns.get_locs(key))
+            positions = columns.get_locs(key)
+            result = self.select_by_index(positions)
+            result._prime_to_pandas_index(columns.take(positions))
+            return result
         pad_key = self._pad_key(key, slice(None))
         data = {
             k: self._data[k]

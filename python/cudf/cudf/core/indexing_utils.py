@@ -175,7 +175,10 @@ def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
     with _defer_pandas_31_deprecations() as staged:
         candidate.loc[key] = value
     warn_at_expansion(frame, staged)
-    frame._data, frame._index = candidate._data, candidate._index
+    # A warning hook can mutate the live object. Apply the validated write
+    # against its current values, suppressing the warnings already emitted.
+    with _defer_pandas_31_deprecations():
+        frame.loc[key] = value
 
 
 def warn_if_expanding_multiindex(

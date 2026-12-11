@@ -253,3 +253,21 @@ def test_reindex_preserves_nullable_column_level_dtypes(rows):
     pd.testing.assert_index_equal(
         actual.columns, expected.reindex(rows).columns, exact=True
     )
+
+
+@pytest.mark.parametrize("codes", [[[], []], [[1], [0]]])
+def test_multiindex_reindex_preserves_explicit_unused_levels(codes):
+    columns = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])
+    frame = pd.DataFrame([[1, 2]], columns=columns)
+    target = pd.MultiIndex(
+        levels=[["unused", "a", "b"], [1, 2, 7]],
+        codes=codes,
+        names=["key", "field"],
+    )
+    expected = frame.reindex(columns=target).columns
+    actual = cudf.from_pandas(frame).reindex(columns=target).columns
+    for a, e in zip(actual.levels, expected.levels, strict=True):
+        pd.testing.assert_index_equal(a, e)
+    assert [code.tolist() for code in actual.codes] == [
+        code.tolist() for code in expected.codes
+    ]

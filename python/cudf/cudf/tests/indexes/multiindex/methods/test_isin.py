@@ -113,3 +113,16 @@ def test_multiindex_isin_rejects_each_malformed_tuple(values):
         match=r"MultiIndex\.isin expects an iterable of tuples of length 3",
     ):
         cudf.from_pandas(source).isin(values)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 validates membership entries"
+)
+def test_isin_checks_scalar_entries_and_accepts_array_like_tuples():
+    source = pd.MultiIndex.from_tuples([("a", 1), ("b", 2)])
+    actual = cudf.from_pandas(source)
+    for bad in (None, "ab", 1):
+        for axis in (source, actual):
+            with pytest.raises(ValueError, match=r"a scalar .* at position 1"):
+                axis.isin([("b", 2), bad])
+    assert_eq(actual.isin([["a", 1]]), source.isin([["a", 1]]))

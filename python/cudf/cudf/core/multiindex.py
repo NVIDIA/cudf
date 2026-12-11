@@ -6,6 +6,7 @@ from __future__ import annotations
 import itertools
 import numbers
 import operator
+from collections.abc import Generator
 from functools import cached_property
 from typing import TYPE_CHECKING, Any
 
@@ -50,7 +51,7 @@ from cudf.utils.utils import (
 )
 
 if TYPE_CHECKING:
-    from collections.abc import Generator, Hashable, Iterable, MutableMapping
+    from collections.abc import Hashable, Iterable, MutableMapping
     from typing import Self
 
     import pyarrow as pa
@@ -760,17 +761,25 @@ class MultiIndex(Index):
         """
         if level is None:
             if PANDAS_GE_31 and isinstance(
-                values, (list, tuple, set, np.ndarray)
+                values, (list, tuple, set, np.ndarray, pd.Index, Generator)
             ):
+                tuples = []
                 for position, value in enumerate(values):
-                    if isinstance(value, tuple) and len(value) != self.nlevels:
-                        raise ValueError(
-                            "MultiIndex.isin expects an iterable of tuples of "
-                            f"length {self.nlevels} (the number of levels); got "
-                            f"an element of length {len(value)} at position "
-                            f"{position}. To match on a single level, pass the "
-                            "level= argument."
-                        )
+                    if is_list_like(value):
+                        entry = tuple(value)
+                        if len(entry) == self.nlevels:
+                            tuples.append(entry)
+                            continue
+                        problem = f"an element of length {len(entry)}"
+                    else:
+                        problem = f"a scalar ({value!r})"
+                    raise ValueError(
+                        "MultiIndex.isin expects an iterable of tuples of "
+                        f"length {self.nlevels} (the number of levels); got "
+                        f"{problem} at position {position}. To match on a "
+                        "single level, pass the level= argument."
+                    )
+                values = tuples
             if isinstance(values, cudf.MultiIndex):
                 values_idx = values
             elif (
@@ -849,6 +858,24 @@ class MultiIndex(Index):
                 )
                 for mask in masks:
                     indices = indices.apply_retention_mask(mask.take(indices))
+                first_mask = next(
+                    i
+                    for i, key in enumerate(row_tuple)
+                    if self._is_row_mask(key)
+                )
+                if cudf.get_option("mode.pandas_compatible") and any(
+                    not isinstance(key, slice)
+                    for key in remaining[first_mask + 1 :]
+                ):
+                    # The first boolean level orders its matches by source
+                    # position within each group selected by earlier levels.
+                    prefix = remaining[:first_mask] + (slice(None),) * (
+                        len(remaining) - first_mask
+                    )
+                    order = as_column(
+                        self._compute_validity_mask(index, prefix, max_length)
+                    )
+                    indices = order.apply_retention_mask(order.isin(indices))
                 return indices
         # An all-wildcard per-level key (every component ``slice(None)``, e.g.
         # ``df.loc[(slice(None), slice(None))]``) is an identity selection of

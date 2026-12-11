@@ -1296,6 +1296,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             grouped_key_cols,
         )
 
+        is_scan = _is_all_scan_aggregate(normalized_aggs)
         multilevel = _is_multi_agg(func)
         data = {}
         output_kinds = (
@@ -1413,6 +1414,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 result_col = ColumnBase.create(plc_result, create_dtype)
                 if (
                     isinstance(self.grouping, _ResampleGrouping)
+                    and not is_scan
                     and agg_kind in {"SUM", "PRODUCT"}
                     and result_col.null_count
                 ):
@@ -1484,7 +1486,6 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         result = DataFrame._from_data(data, index=result_index)
 
-        is_scan = _is_all_scan_aggregate(normalized_aggs)
         if self._sort and not is_scan:
             result = result.sort_index()
         else:

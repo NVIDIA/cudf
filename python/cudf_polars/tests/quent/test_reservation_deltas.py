@@ -17,9 +17,7 @@ if TYPE_CHECKING:
     from rapidsmpf.memory.reservation_events import ReservationContext
 
 
-def _batch(
-    *deltas: tuple[int, ReservationContext, int], dropped_event_count: int = 0
-) -> MemoryEventBatch:
+def _batch(*deltas: tuple[int, ReservationContext, int]) -> MemoryEventBatch:
     return MemoryEventBatch(
         reservation_events=[
             ReservationEvent(
@@ -30,7 +28,7 @@ def _batch(
             )
             for timestamp_ns, reservation_context, byte_delta in deltas
         ],
-        dropped_reservation_event_count=dropped_event_count,
+        dropped_reservation_event_count=0,
     )
 
 
@@ -87,24 +85,3 @@ def test_zero_balance_releases_occupancy_and_allows_another_wave() -> None:
     ]
     assert len(identifiers) == 2
     assert identifiers[0] != identifiers[1]
-
-
-def test_retire_query_releases_only_its_remaining_occupancies() -> None:
-    ingestor, finished_handle, context = _ingestor()
-    live_handle = MagicMock()
-    initial = context.reservation_occupancy_observer.return_value.handle.return_value
-    initial.into_dynamic.side_effect = [finished_handle, live_handle]
-    creator = ReservationContextCreator()
-    finished, live = creator.create(), creator.create()
-    resolve = {
-        finished: (uuid.uuid4(), "evaluate.main"),
-        live: (uuid.uuid4(), "channel.send"),
-    }.get
-    ingestor.ingest(_batch((100, finished, 8), (101, live, 16)), resolve)
-
-    ingestor.retire_query((finished,), 102)
-
-    finished_handle.released_at.assert_called_once_with(102)
-    live_handle.released_at.assert_not_called()
-    ingestor.ingest(_batch((103, live, -16)), resolve)
-    live_handle.released_at.assert_called_once_with(103)

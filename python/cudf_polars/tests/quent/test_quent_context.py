@@ -114,9 +114,9 @@ def test_ir_execution_state_bind_actor() -> None:
         actor_id,
         "evaluate.main",
     )
-    assert actor_state.query_worker_state.reservation_context_tokens == (
-        token,
-        other_token,
+    assert state.query_worker_state.resolve_reservation_context(other_token) == (
+        actor_id,
+        "data.forward",
     )
 
 

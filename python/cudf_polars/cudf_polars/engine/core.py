@@ -945,7 +945,7 @@ def _evaluate_on_rank_context(
     )
     if config_options.executor.quent_context is not None:
         assert quent_worker_runtime is not None
-        quent_query = quent_worker_runtime.query(query_id)
+        quent_query = quent_worker_runtime.query(query_id, ctx.br())
     with quent_query as quent_query_worker_state:
         # Each query uses its own ID pool so concurrent queries agree across ranks.
         with collective_id_scope():

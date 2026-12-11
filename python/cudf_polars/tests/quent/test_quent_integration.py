@@ -16,7 +16,9 @@ from unittest.mock import MagicMock
 import pytest
 
 import polars as pl
+from polars.testing import assert_frame_equal
 
+from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.utils.config import ConfigOptions
 
 pytest.importorskip("cudf_polars_quent")
@@ -28,7 +30,6 @@ if TYPE_CHECKING:
     from pathlib import Path
 
     from cudf_polars.engine.core import StreamingEngine
-    from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.quent import QuentConfig
 
 
@@ -137,8 +138,6 @@ def test_quent_worker_cleanup_continues_after_handle_failure() -> None:
         session=session,
         worker_resources=MagicMock(),
         worker_handle=worker_handle,
-        buffer_resource=MagicMock(),
-        reservation_ingestor=MagicMock(),
     )
 
     with pytest.raises(ExceptionGroup, match="Quent worker shutdown failed"):
@@ -164,6 +163,60 @@ def test_quent_controller_cleanup_continues_after_handle_failure() -> None:
 
     session.close.assert_called_once_with()
     collector.close.assert_called_once_with(timeout=10.0)
+
+
+# Distributed collectives can fill the recorder before the scan's grant.
+@pytest.mark.engine_params(["spmd"])
+def test_reservation_recording_and_balances_are_query_scoped(
+    tmp_path: Path,
+    quent_context: QuentConfig,
+    streaming_engine_factory: Callable[[StreamingOptions], StreamingEngine],
+) -> None:
+    expected = pl.DataFrame({"x": [1, 2, 3]})
+    path = tmp_path / "input.parquet"
+    expected.write_parquet(path)
+    query = pl.scan_parquet(path)
+
+    # Artificially low max_reservation_events to ensure that we drop events
+    # during query execution.
+    engine = streaming_engine_factory(
+        StreamingOptions(max_reservation_events=1, quent_context=quent_context)
+    )
+    try:
+        root = engine._quent_output_root
+        assert root is not None
+        for _ in range(2):
+            assert_frame_equal(query.collect(engine=engine), expected)
+    finally:
+        # Flush Quent without closing the shared engine.
+        streaming_engine_factory(StreamingOptions(quent_context=None))
+
+    events = _stored_events(root)
+    occupancies = _of_type(events, "ReservationOccupancy")
+    created = [e for e in occupancies if "Created" in e["data"]["ReservationOccupancy"]]
+    completed = [
+        e for e in _of_type(events, "Query") if "Completed" in e["data"]["Query"]
+    ]
+    assert len({e["id"] for e in created}) == len(created) == 2
+    for start, end in zip(created, completed, strict=True):
+        assert start["data"]["ReservationOccupancy"]["Created"]["site"] == "scan.read"
+        trace = [e for e in occupancies if e["id"] == start["id"]]
+        assert [next(iter(e["data"]["ReservationOccupancy"])) for e in trace] == [
+            "Created",
+            "Held",
+            "Released",
+        ]
+        _, held, released = trace
+        held_memory = held["data"]["ReservationOccupancy"]["Held"]["memory"]
+        assert held_memory["data"]["bytes"] > 0
+        assert released["timestamp"] <= end["timestamp"]
+
+    [exit_event] = [
+        e["data"]["Worker"]["Exit"]
+        for e in _of_type(events, "Worker")
+        if "Exit" in e["data"]["Worker"]
+    ]
+    assert exit_event["dropped_reservation_event_count"] == 2
 
 
 def test_quent_lifecycle(

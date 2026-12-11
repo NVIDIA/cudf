@@ -13,7 +13,7 @@ from typing import TYPE_CHECKING
 from rapidsmpf.memory.buffer import MemoryType
 
 if TYPE_CHECKING:
-    from collections.abc import Iterable, Mapping
+    from collections.abc import Mapping
 
     import cudf_polars_quent as quent_bindings
 
@@ -78,8 +78,8 @@ class ReservationDeltaIngestor:
     aggregates these deltas into totals (grouped by reservation context and memory
     type) that can be forwarded to Quent for analysis.
 
-    Query attribution is supplied at ingest time. An occupancy ends when
-    its balance reaches zero or when its query exits.
+    Each ingestor handles one query's recording session. An occupancy ends
+    when its balance reaches zero or when the session ends.
     """
 
     def __init__(
@@ -103,22 +103,17 @@ class ReservationDeltaIngestor:
         self._dropped_event_count = 0
 
     def ingest(
-        self, batch: MemoryEventBatch, resolve: ReservationContextResolver | None
+        self, batch: MemoryEventBatch, resolve: ReservationContextResolver
     ) -> None:
         """Ingest a batch's reservation events; malformed telemetry is non-fatal."""
         self._dropped_event_count += batch.dropped_reservation_event_count
         for index, event in enumerate(batch.reservation_events):
             try:
                 token = event.reservation_context
-                attribution: ReservationAttribution | None
-                if token.is_attributed:
-                    attribution = resolve(token) if resolve is not None else None
-                else:
-                    attribution = (None, None)
                 self._ingest_one(
                     event.timestamp_ns,
                     token,
-                    attribution,
+                    resolve(token) if token.is_attributed else (None, None),
                     event.memory_type,
                     event.byte_delta,
                 )
@@ -215,25 +210,20 @@ class ReservationDeltaIngestor:
         except Exception:  # pragma: no cover
             logger.exception("Failed to release reservation occupancy %s", key)
 
-    def retire_query(
-        self, tokens: Iterable[ReservationContext], timestamp: int
-    ) -> None:
-        """Close any remaining occupancies for a finished query's tokens."""
-        tokens = frozenset(tokens)
-        keys = [key for key in self._handles if key[0] in tokens]
-        for key in keys:
-            self._release(key, timestamp)
-
     def close(self) -> None:
-        """End all aggregate occupancy traces at worker-runtime shutdown."""
+        """End any remaining occupancy traces at query exit."""
         import cudf_polars_quent
 
-        timestamp = cudf_polars_quent.timestamp()
-        for key in list(self._handles):  # pragma: no cover
-            # self._handles is generally empty at this point, since handles are cleared
-            # when they reach 0. But we'll clear it out again just in case.
-            self._release(key, timestamp)
-        self._balances.clear()
+        if self._handles:  # pragma: no cover
+            logger.warning(
+                "Reservation telemetry ended with %d nonzero balances "
+                "(%d recording events dropped)",
+                len(self._handles),
+                self._dropped_event_count,
+            )
+            timestamp = cudf_polars_quent.timestamp()
+            for key in list(self._handles):
+                self._release(key, timestamp)
 
 
 __all__ = ["ReservationDeltaIngestor"]

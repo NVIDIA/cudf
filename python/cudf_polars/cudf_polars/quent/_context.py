@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import dataclasses
 import json
+import logging
 import threading
 import uuid
 from pathlib import Path
@@ -25,9 +26,10 @@ if TYPE_CHECKING:
     from collections.abc import Callable
     from typing import Self
 
-    from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.buffer_resource import BufferResource, MemoryEventBatch
     from rapidsmpf.memory.reservation_events import ReservationContext
 
+    from cudf_polars.quent._reservation_deltas import ReservationDeltaIngestor
     from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.quent._runtime import QuentSession, QuentWorkerRuntime
 
@@ -35,6 +37,8 @@ type ReservationAttribution = tuple[uuid.UUID | None, str | None]
 type ReservationContextResolver = Callable[
     [ReservationContext], ReservationAttribution | None
 ]
+
+_logger = logging.getLogger(__name__)
 
 __all__ = [
     "ActorBoundQuentIRExecutionState",
@@ -241,12 +245,18 @@ class QuentQueryWorkerState:
     """
     State for one query executing on one worker.
 
-    Created by :meth:`QuentWorkerRuntime.query`, which discards the attribution
-    of the query's reservation contexts when the query ends.
+    Created by :meth:`QuentWorkerRuntime.query` for a single recording session.
     """
 
     runtime: QuentWorkerRuntime
     query_id: uuid.UUID
+    reservation_ingestor: ReservationDeltaIngestor | None = dataclasses.field(
+        default=None, compare=False, repr=False
+    )
+    # Multiple actors can drain the same query's recorder concurrently.
+    _reservation_events_lock: threading.Lock = dataclasses.field(
+        default_factory=threading.Lock, init=False, compare=False, repr=False
+    )
     reservation_context_creator: ReservationContextCreator = dataclasses.field(
         default_factory=ReservationContextCreator, compare=False, repr=False
     )
@@ -280,11 +290,16 @@ class QuentQueryWorkerState:
         with self.reservation_contexts_lock:
             return self.reservation_attribution.get(token)
 
-    @property
-    def reservation_context_tokens(self) -> tuple[ReservationContext, ...]:
-        """Return the tokens to retire when this query exits."""
-        with self.reservation_contexts_lock:
-            return tuple(self.reservation_attribution)
+    def ingest_memory_events(self, read_events: Callable[[], MemoryEventBatch]) -> None:
+        """Collect and ingest one batch with the query's attribution."""
+        if self.reservation_ingestor is not None:
+            with self._reservation_events_lock:
+                try:
+                    self.reservation_ingestor.ingest(
+                        read_events(), self.resolve_reservation_context
+                    )
+                except Exception:  # pragma: no cover
+                    _logger.warning("Failed to collect memory events", exc_info=True)
 
     def get_or_declare_processor(self, thread_ident: int) -> uuid.UUID:
         resources = self.runtime.worker_resources

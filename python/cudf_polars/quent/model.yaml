@@ -415,14 +415,14 @@ fsms:
 
   ReservationOccupancy:
     doc: >-
-      Reserved-but-not-yet-consumed bytes for one memory type by an Actor.
+      Outstanding reservation bytes for one memory type during a query on a
+      worker. An occupancy may be attributed to an Actor and reservation site.
 
-      Reservations are made against a specific `ReservableMemory` resource (a
-      memory tier with some maximum capacity). This metric increases when a new
-      reservation is made. It decreases when allocations are made against the
-      reservation or when unused bytes are returned to the reservation manager.
-
-      A nonzero `dropped_reservation_event_count` at exit means reservation
+      Reservations are made against a specific `ReservableMemory` resource.
+      Occupancy increases when bytes are reserved and decreases when bytes are
+      consumed through the reservation API or returned to it. It is not a
+      measure of actual allocation size. Any remaining occupancy is closed
+      when query recording ends.
 
     states:
       created:

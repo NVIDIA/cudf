@@ -611,8 +611,6 @@ def _reset_worker(
     # Drop this engine's persisted partitions before the Context is torn down, so they
     # don't outlive their allocator. This invalidates any live QueryResult from execute().
     rank_local_store.close_store(uid)
-    if mp_ctx.quent_worker_runtime is not None:
-        mp_ctx.quent_worker_runtime._detach_buffer_resource()
     # Explicit shutdown is thread-affine. ``distributed.worker.run``
     # dispatches sync work onto the worker's event-loop thread, which is
     # the same thread that built the Context in ``_setup_worker``.
@@ -630,7 +628,7 @@ def _reset_worker(
     mp_ctx.mr = mp_ctx.ctx.br().device_mr_adaptor()
     rmm.mr.set_current_device_resource(mp_ctx.mr)
     if mp_ctx.quent_worker_runtime is not None:
-        mp_ctx.quent_worker_runtime._retarget_buffer_resource(mp_ctx.ctx.br())
+        mp_ctx.quent_worker_runtime._record_current_memory_limits(mp_ctx.ctx.br())
 
 
 def _get_cluster_info(

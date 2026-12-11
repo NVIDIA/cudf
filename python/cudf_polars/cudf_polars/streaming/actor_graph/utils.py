@@ -335,7 +335,7 @@ async def shutdown_on_error(
                 )
             try:
                 await ir_context.to_thread(
-                    runtime.drain_memory_events, query_state.resolve_reservation_context
+                    query_state.ingest_memory_events, context.br().drain_memory_events
                 )
             except asyncio.CancelledError as caught:
                 if actor_error is None:

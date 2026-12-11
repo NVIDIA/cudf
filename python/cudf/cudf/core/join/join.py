@@ -343,37 +343,32 @@ class Merge:
                         f"{rcol.dtype} columns for key '{left_key.name}'. "
                         "If you wish to proceed you should use pd.concat"
                     )
-            lcol_casted, rcol_casted = _match_join_keys(lcol, rcol, self.how)
-            # The common-typed columns are always used to compute the join
-            # maps; the columns written into the output frame may differ.
-            match_index_missing = PANDAS_GE_31 and (
+            # Match retained NumPy NaNs against the missing MultiIndex codes
+            # before any cast to integer. Preserve the original data mask on
+            # output when matching needs a different representation.
+            matches_missing = PANDAS_GE_31 and (
                 isinstance(left_key, _IndexIndexer)
                 and isinstance(self.lhs.index, cudf.MultiIndex)
                 or isinstance(right_key, _IndexIndexer)
                 and isinstance(self.rhs.index, cudf.MultiIndex)
             )
-            # MultiIndex missing codes are nulls; NumPy float data columns may
-            # instead retain NaN. pandas 3.1 matches those missing keys. Keep
-            # the normalized keys local so output data keeps its original mask.
-            left_join_cols.append(
-                lcol_casted.nans_to_nulls()
-                if match_index_missing
-                and isinstance(lcol_casted.dtype, np.dtype)
-                and lcol_casted.dtype.kind == "f"
-                else lcol_casted
+            lmatch = (
+                lcol.nans_to_nulls()
+                if matches_missing and isinstance(lcol.dtype, np.dtype)
+                else lcol
             )
-            right_join_cols.append(
-                rcol_casted.nans_to_nulls()
-                if match_index_missing
-                and isinstance(rcol_casted.dtype, np.dtype)
-                and rcol_casted.dtype.kind == "f"
-                else rcol_casted
+            rmatch = (
+                rcol.nans_to_nulls()
+                if matches_missing and isinstance(rcol.dtype, np.dtype)
+                else rcol
             )
-            # ``_match_join_keys`` returns the keys unchanged (still
-            # categorical) when both sides share the same categories, and
-            # otherwise decategorizes them -- matching pandas, which keeps the
-            # result categorical only when the category sets match.
-            output_lcol, output_rcol = lcol_casted, rcol_casted
+            lcol_casted, rcol_casted = _match_join_keys(
+                lmatch, rmatch, self.how
+            )
+            left_join_cols.append(lcol_casted)
+            right_join_cols.append(rcol_casted)
+            output_lcol = lcol if lmatch is not lcol else lcol_casted
+            output_rcol = rcol if rmatch is not rcol else rcol_casted
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -580,6 +575,21 @@ class Merge:
         # rhs is simply dropped. For outer joins, the two key columns are
         # combined by filling nulls in the left key column with corresponding
         # values from the right key column:
+        def fill_missing_key(primary, secondary):
+            # Preserve valid NumPy NaNs when coalescing a MultiIndex key.
+            preserve_nan = (
+                PANDAS_GE_31
+                and isinstance(primary.dtype, np.dtype)
+                and primary.dtype.kind == "f"
+                and (
+                    self._left_index_flag
+                    and isinstance(self.lhs.index, cudf.MultiIndex)
+                    or self._right_index_flag
+                    and isinstance(self.rhs.index, cudf.MultiIndex)
+                )
+            )
+            return primary.fillna(secondary, include_nan=not preserve_nan)
+
         if self.how == "outer":
             for lkey, rkey in zip(
                 self._left_keys, self._right_keys, strict=True
@@ -588,7 +598,9 @@ class Merge:
                     # fill nulls in lhs from values in the rhs
                     lkey.set(
                         left_result,
-                        lkey.get(left_result).fillna(rkey.get(right_result)),
+                        fill_missing_key(
+                            lkey.get(left_result), rkey.get(right_result)
+                        ),
                     )
 
         # For a single-flag mixed merge (left_on + right_index, or
@@ -601,14 +613,18 @@ class Merge:
                 if self._right_index_flag and isinstance(lkey, _ColumnIndexer):
                     lkey.set(
                         left_result,
-                        lkey.get(left_result).fillna(rkey.get(right_result)),
+                        fill_missing_key(
+                            lkey.get(left_result), rkey.get(right_result)
+                        ),
                     )
                 elif self._left_index_flag and isinstance(
                     rkey, _ColumnIndexer
                 ):
                     rkey.set(
                         right_result,
-                        rkey.get(right_result).fillna(lkey.get(left_result)),
+                        fill_missing_key(
+                            rkey.get(right_result), lkey.get(left_result)
+                        ),
                     )
 
         # All columns from the left table make it into the output. Non-key

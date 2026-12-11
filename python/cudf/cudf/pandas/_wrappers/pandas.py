@@ -50,7 +50,6 @@ from ..fast_slow_proxy import (
     _FunctionProxy,
     _maybe_wrap_result,
     _setattr_fsproxy_no_mirror,
-    _slow_arg,
     _State,
     _Unusable,
     is_proxy_object,
@@ -490,10 +489,7 @@ def _Index_rename(self, name, inplace=False):
     # Mutating a GPU copy would leave that original owner's name unchanged.
     wrapped = self._fsproxy_wrapped
     if inplace and isinstance(wrapped, pd.Index):
-        from ..module_accelerator import disable_module_accelerator
-
-        with disable_module_accelerator():
-            return wrapped.rename(_slow_arg(name), inplace=inplace)
+        return _FunctionProxy(_Unusable(), wrapped.rename)(name, inplace=True)
     return _FastSlowAttribute("rename").__get__(self, type(self))(
         name, inplace=inplace
     )

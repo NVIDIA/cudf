@@ -15,7 +15,10 @@ from cudf.testing import assert_eq
 )
 @pytest.mark.parametrize("index_side", ["left", "right"])
 @pytest.mark.parametrize("how", ["inner", "left", "outer"])
-def test_merge_multiindex_matches_numpy_nan_and_null(index_side, how):
+@pytest.mark.parametrize("integer_level", [False, True])
+def test_merge_multiindex_matches_numpy_nan_and_null(
+    index_side, how, integer_level
+):
     data = {
         "key1": [1.0, np.nan, 3.0],
         "key2": ["a", "b", "c"],
@@ -24,18 +27,33 @@ def test_merge_multiindex_matches_numpy_nan_and_null(index_side, how):
     index = pd.MultiIndex.from_arrays(
         [data["key1"], data["key2"]], names=["key1", "key2"]
     )
+    if integer_level:
+        index = pd.MultiIndex(
+            levels=[[1, 3], ["a", "b", "c"]],
+            codes=[[0, -1, 1], [0, 1, 2]],
+            names=["key1", "key2"],
+        )
     column_frame = pd.DataFrame(data)
     index_frame = pd.DataFrame({"data": [100, 200, 300]}, index=index)
     column_gpu = cudf.DataFrame(column_frame, nan_as_null=False)
     index_gpu = cudf.from_pandas(index_frame)
+    if integer_level:
+        index_gpu.index = cudf.MultiIndex(
+            levels=index.levels, codes=index.codes, names=index.names
+        )
+        assert index_gpu.index._columns[0].dtype == np.dtype("int64")
     original_column_null_count = column_gpu._data["key1"].null_count
     if index_side == "right":
         args = {"left_on": ["key1", "key2"], "right_index": True, "how": how}
         expected = column_frame.merge(index_frame, **args)
-        actual = column_gpu.merge(index_gpu, **args)
+        with cudf.option_context("mode.pandas_compatible", True):
+            actual = column_gpu.merge(index_gpu, **args)
     else:
         args = {"left_index": True, "right_on": ["key1", "key2"], "how": how}
         expected = index_frame.merge(column_frame, **args)
-        actual = index_gpu.merge(column_gpu, **args)
+        with cudf.option_context("mode.pandas_compatible", True):
+            actual = index_gpu.merge(column_gpu, **args)
     assert_eq(expected, actual, check_like=True)
     assert column_gpu._data["key1"].null_count == original_column_null_count
+    assert actual._data["key1"].null_count == 0
+    assert actual._data["key1"].nan_count == 1

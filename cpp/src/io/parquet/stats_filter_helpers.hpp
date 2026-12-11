@@ -116,11 +116,12 @@ class stats_caster_base {
    *
    * This is the case if either bound is missing, has nanoseconds outside of a day so that it no
    * longer orders like the converted values, or overflows `T` so that its rows would wrap around.
+   * The bounds are taken as spans so that calling this for every page does not copy them.
    */
   template <typename T>
   [[nodiscard]] static bool int96_minmax_unusable(Type type,
-                                                  std::optional<std::vector<uint8_t>> const& min,
-                                                  std::optional<std::vector<uint8_t>> const& max)
+                                                  std::optional<std::span<uint8_t const>> min,
+                                                  std::optional<std::span<uint8_t const>> max)
   {
     if constexpr (cudf::is_timestamp<T>()) {
       if (type != Type::INT96) { return false; }
@@ -380,8 +381,8 @@ class stats_caster_base {
     static inline std::tuple<cuda::device_buffer<char>,
                              cuda::device_buffer<size_type>,
                              cuda::device_buffer<size_type>>
-    make_strings_children(cudf::host_span<cudf::string_view const> host_strings,
-                          cudf::host_span<char const> host_chars,
+    make_strings_children(std::span<cudf::string_view const> host_strings,
+                          std::span<char const> host_chars,
                           cuda::stream_ref stream,
                           cudf::memory_resources mr)
     {

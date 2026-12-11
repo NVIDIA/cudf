@@ -358,3 +358,26 @@ def test_series_loc_append_rechecks_row_created_by_warning(monkeypatch):
 
     assert len(seen) == 1
     assert_eq(series, pd.Series([7, 2]))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+def test_at_expansion_rechecks_preflight_cast_warning(monkeypatch):
+    def assign(series):
+        def on_warning(message, *args, **kwargs):
+            if "via .at" in str(message):
+                with warnings.catch_warnings():
+                    warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+                    series.loc["hook"] = 1.5
+            else:
+                raise message
+
+        with warnings.catch_warnings():
+            warnings.simplefilter("always", pd.errors.Pandas4Warning)
+            monkeypatch.setattr(warnings, "showwarning", on_warning)
+            series.at["new"] = 2.5
+        return series
+
+    assert_eq(
+        assign(cudf.Series([1], index=["old"])),
+        assign(pd.Series([1], index=["old"])),
+    )

@@ -157,24 +157,23 @@ def is_expanding_at(frame: DataFrame | Series, key: Any) -> bool:
     return False
 
 
-def warn_at_expansion(frame: DataFrame | Series, staged: list[str]) -> None:
-    # Deferring the assignment warnings until staging succeeds avoids
-    # duplicates if the accelerator retries the operation with pandas.
-    _warn_pandas_31_deprecation(
-        f"Setting a value on a {type(frame).__name__} via .at with a key "
-        "that does not exist in the index is deprecated "
-        "and will raise a KeyError in a future version. "
-        "Use .loc instead."
-    )
-    for message in staged:
-        _warn_pandas_31_deprecation(message)
-
-
 def apply_expanding_write(
     frame: DataFrame | Series,
     write: Callable[[DataFrame | Series], None],
-    delivered: list[str],
+    *,
+    via_at: bool = False,
 ) -> None:
+    if via_at:
+        # Check that the GPU write is supported before issuing a warning.
+        with _defer_pandas_31_deprecations():
+            write(frame.copy(deep=False))
+        _warn_pandas_31_deprecation(
+            f"Setting a value on a {type(frame).__name__} via .at with a key "
+            "that does not exist in the index is deprecated "
+            "and will raise a KeyError in a future version. "
+            "Use .loc instead."
+        )
+    delivered: list[str] = []
     # Stage on the latest frame. A normally returning warning hook may add
     # the target row, replace the index, or edit an unrelated column.
     while True:
@@ -187,9 +186,8 @@ def apply_expanding_write(
         if not pending:
             frame._data, frame._index = candidate._data, candidate._index
             return
-        for message in pending:
-            _warn_pandas_31_deprecation(message)
-        delivered.extend(pending)
+        _warn_pandas_31_deprecation(pending[0])
+        delivered.append(pending[0])
 
 
 def try_staged_loc_append(
@@ -201,7 +199,7 @@ def try_staged_loc_append(
     def write(candidate):
         candidate.loc[key] = value
 
-    apply_expanding_write(frame, write, [])
+    apply_expanding_write(frame, write)
     return True
 
 
@@ -209,10 +207,7 @@ def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
     def write(candidate):
         candidate.loc[key] = value
 
-    with _defer_pandas_31_deprecations() as staged:
-        write(frame.copy(deep=False))
-    warn_at_expansion(frame, staged)
-    apply_expanding_write(frame, write, staged)
+    apply_expanding_write(frame, write, via_at=True)
 
 
 def warn_if_expanding_multiindex(

@@ -248,3 +248,10 @@ def test_to_arrow_multiindex_columns_keeps_physical_row_index(compatible):
         warnings.simplefilter("error", pd.errors.Pandas4Warning)
         table = cudf.from_pandas(source).to_arrow(preserve_index=True)
     pd.testing.assert_frame_equal(table.to_pandas(), source)
+
+
+@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
+def test_from_arrow_zero_column_projection(offset, size):
+    table = pa.table({"a": [1, 2, 3]}).select([]).slice(offset, size)
+    result = cudf.DataFrame.from_arrow(table)
+    pd.testing.assert_frame_equal(result.to_pandas(), table.to_pandas())

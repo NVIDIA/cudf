@@ -5,8 +5,12 @@ import io
 import mmap
 import os
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
+
+import rmm
 
 import pylibcudf as plc
 
@@ -111,6 +115,34 @@ def test_csv_options_follow_open_file_lifetime(tmp_path, replace_source):
     assert plc.io.csv.read_csv(options).tbl.num_rows() == 1
     del options
     assert reference() is None
+
+
+def test_open_file_can_close_during_csv_read(tmp_path):
+    path = tmp_path / "rows.csv"
+    path.write_bytes(b"v\n1\n2\n")
+    opened = plc.io.SourceInfo([path])._open_file()
+    options = (
+        plc.io.csv.CsvReaderOptions.builder(opened)
+        .compression(plc.io.types.CompressionType.NONE)
+        .build()
+    )
+    allocating, resume = Event(), Event()
+    upstream = rmm.mr.get_current_device_resource()
+
+    def allocate(size, stream):
+        allocating.set()
+        assert resume.wait(30)
+        return upstream.allocate(size, stream)
+
+    resource = rmm.mr.CallbackMemoryResource(allocate, upstream.deallocate)
+    with ThreadPoolExecutor(2) as pool:
+        reader = pool.submit(plc.io.csv.read_csv, options, mr=resource)
+        try:
+            assert allocating.wait(30)
+            pool.submit(opened.close).result(timeout=10)
+        finally:
+            resume.set()
+        assert reader.result(timeout=30).tbl.num_rows() == 2
 
 
 def test_csv_options_use_owned_descriptor(tmp_path):

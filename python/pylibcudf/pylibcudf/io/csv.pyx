@@ -3,6 +3,7 @@
 
 from libcpp cimport bool
 from libcpp.map cimport map
+from libcpp.memory cimport shared_ptr
 from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -21,6 +22,7 @@ from pylibcudf.libcudf.io.csv cimport (
     is_supported_write_csv as cpp_is_supported_write_csv,
 )
 
+from pylibcudf.libcudf.io.datasource cimport datasource
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     quote_style,
@@ -52,7 +54,7 @@ __all__ = [
 cdef source_info _reader_source(object source):
     if isinstance(source, _OpenedFile):
         # The file may close while the options exist. Set its native pointer
-        # during read_csv, while close() is excluded.
+        # during read_csv, when it has its own reference.
         return source_info()
     if not isinstance(source, SourceInfo):
         raise TypeError("Expected SourceInfo or an opened file")
@@ -66,14 +68,14 @@ cdef class CsvReaderOptions:
     @staticmethod
     def builder(source) -> CsvReaderOptionsBuilder:
         """
-        Create a CsvWriterOptionsBuilder object
+        Create a CsvReaderOptionsBuilder object
 
         For details, see :cpp:func:`cudf::io::csv_reader_options::builder`
 
         Parameters
         ----------
-        sink : SourceInfo
-            The source to read the CSV file from.
+        source : SourceInfo or _OpenedFile
+            The CSV input. An opened file must be open when the read begins.
 
         Returns
         -------
@@ -360,8 +362,8 @@ cdef class CsvReaderOptions:
 
         Parameters
         ----------
-        src : SourceInfo
-            New source information, replacing existing information.
+        src : SourceInfo or _OpenedFile
+            The replacement CSV input. An opened file must be open when the read begins.
 
         Returns
         -------
@@ -700,7 +702,8 @@ cpdef TableWithMetadata read_csv(
     Read from CSV format.
 
     The source to read from and options are encapsulated
-    by the `options` object.
+    by the `options` object. The source may be a SourceInfo or an _OpenedFile.
+    An opened file must be open when the read begins.
 
     For details, see :cpp:func:`read_csv`.
 
@@ -722,17 +725,16 @@ cpdef TableWithMetadata read_csv(
     cdef object owner = options.source
     cdef csv_reader_options read_options = options.c_obj
     cdef _OpenedFile opened
+    cdef shared_ptr[datasource] file
     if isinstance(owner, _OpenedFile):
         opened = <_OpenedFile>owner
         with opened.io_lock:
-            if opened.file.get() == NULL:
-                raise ValueError("I/O operation on closed file")
-            read_options.set_source(source_info(opened.file.get()))
-            with nogil:
-                c_result = move(cpp_read_csv(read_options, _cs, mr.get_mr()))
-    else:
-        with nogil:
-            c_result = move(cpp_read_csv(read_options, _cs, mr.get_mr()))
+            file = opened.file
+        if file.get() == NULL:
+            raise ValueError("I/O operation on closed file")
+        read_options.set_source(source_info(file.get()))
+    with nogil:
+        c_result = move(cpp_read_csv(read_options, _cs, mr.get_mr()))
 
     cdef TableWithMetadata tbl_meta = TableWithMetadata.from_libcudf(c_result, s, mr)
     return tbl_meta

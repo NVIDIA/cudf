@@ -5,6 +5,7 @@
 #pragma once
 
 #include <cudf/detail/operators/concepts.cuh>
+#include <cudf/detail/operators/floating_point.cuh>
 #include <cudf/utilities/export.hpp>
 
 #include <cuda/std/cmath>
@@ -161,7 +162,10 @@ __device__ C extreme(A a, B b)
 {
   auto const lhs = static_cast<C>(a);
   auto const rhs = static_cast<C>(b);
-  if constexpr (Maximum) {
+  // Floating-point values follow the MIN and MAX aggregations
+  if constexpr (cuda::std::is_floating_point_v<C>) {
+    return Maximum ? cudf::detail::ieee_maximum(lhs, rhs) : cudf::detail::ieee_minimum(lhs, rhs);
+  } else if constexpr (Maximum) {
     return lhs > rhs ? lhs : rhs;
   } else {
     return lhs < rhs ? lhs : rhs;
@@ -183,7 +187,9 @@ __device__ cuda::std::optional<C> null_extreme(cuda::std::optional<A> a, cuda::s
 /**
  * @brief Returns the greater operand, or the non-null operand when only one is valid.
  *
- * Two null operands produce null. Equal or unordered valid operands select the right operand.
+ * Two null operands produce null. Floating-point operands follow the MAX aggregation (see
+ * `cudf::detail::ieee_maximum`): NaN propagates and +0.0 is greater than -0.0. For other types,
+ * equal valid operands select the right operand.
  *
  * @tparam A Left operand type.
  * @tparam B Right operand type.
@@ -206,7 +212,9 @@ __device__ auto null_max(cuda::std::optional<A> a, cuda::std::optional<B> b)
 /**
  * @brief Returns the lesser operand, or the non-null operand when only one is valid.
  *
- * Two null operands produce null. Equal or unordered valid operands select the right operand.
+ * Two null operands produce null. Floating-point operands follow the MIN aggregation (see
+ * `cudf::detail::ieee_minimum`): NaN propagates and -0.0 is less than +0.0. For other types,
+ * equal valid operands select the right operand.
  *
  * @tparam A Left operand type.
  * @tparam B Right operand type.

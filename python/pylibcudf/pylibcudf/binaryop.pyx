@@ -64,7 +64,8 @@ cpdef Column binary_operation(
         every value and unordered, as in the IEEE 754 comparison predicates;
         ``TOTALLY_ORDERED`` treats NaNs as equal to each other and greater than
         every other value. ``DEFAULT`` is the libcudf default, currently
-        ``UNORDERED``.
+        ``UNORDERED``. With ``UNORDERED``, ``NULL_MAX`` and ``NULL_MIN``
+        return NaN when either valid operand is NaN.
     stream : Stream | None
         CUDA stream on which to perform the operation.
     mr : DeviceMemoryResource | None

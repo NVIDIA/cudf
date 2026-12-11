@@ -258,7 +258,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
                            include_position,
                            offsets,
                            null_or_empty,
-                           offset_size = explode_col.offsets().size() - 1] __device__(auto idx) {
+                           offset_size = explode_col.size()] __device__(auto idx) {
     if (idx < sliced_child_size) {
       auto lb_idx = cuda::std::distance(
         offsets_minus_one,
@@ -272,9 +272,7 @@ std::unique_ptr<table> explode_outer(table_view const& input_table,
       }
     }
     if (null_or_empty[idx]) {
-      auto invalid_index          = null_or_empty_offset_p[idx] == 0
-                                      ? offsets[idx]
-                                      : offsets[idx] + null_or_empty_offset_p[idx] - 1;
+      auto invalid_index          = offsets[idx] - offsets[0] + null_or_empty_offset_p[idx] - 1;
       gather_map_p[invalid_index] = idx;
 
       explode_col_gather_map_p[invalid_index] = InvalidIndex;

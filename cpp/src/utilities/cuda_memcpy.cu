@@ -67,8 +67,11 @@ bool is_default_stream(cuda::stream_ref stream)
 
 void drain_stream_on_error(cuda::stream_ref stream) noexcept
 {
-  if (auto const sync_status = cudaStreamSynchronize(stream.get()); sync_status != cudaSuccess) {
-    static_cast<void>(cudaGetLastError());
+  auto const sync_status = cudaStreamSynchronize(stream.get());
+  // Clear the failed copy error and any secondary sync error inside libcudf so a stale sticky
+  // CUDA error cannot leak to later libcudf calls across shared-library boundaries.
+  static_cast<void>(cudaGetLastError());
+  if (sync_status != cudaSuccess) {
     // Guard against first-use logger initialization throwing inside noexcept cleanup.
     try {
       CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",

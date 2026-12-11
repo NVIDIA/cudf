@@ -47,9 +47,9 @@ void cuda_memcpy_async_impl(
  *
  * On failure, both paths make a best-effort call to `cudaStreamSynchronize` on @p stream before
  * returning so previously submitted copies on that stream complete before the caller unwinds and
- * frees host buffers. If the drain itself fails (for example, on an invalid or capturing stream),
- * the secondary error is cleared with `cudaGetLastError()` and logged via `CUDF_LOG_ERROR`, while
- * the original copy error is still returned.
+ * frees host buffers, and clear the thread's sticky CUDA error via `cudaGetLastError()` while
+ * returning the original copy error. If the drain itself fails (for example, on an invalid or
+ * capturing stream), the secondary error is logged via `CUDF_LOG_ERROR`.
  *
  * @param dsts Host pointer to a list of destination pointers
  * @param srcs Host pointer to a list of source pointers

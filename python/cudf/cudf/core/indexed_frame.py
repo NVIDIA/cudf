@@ -298,43 +298,39 @@ class _FrameIndexer:
             _append_new_row(idx._column, label), name=idx.name
         )
 
-    def append_new_row(self, key, value, columns_df=None, column=None):
+    def append_new_row(self, key, value, columns_df=None):
         key_val = key[0] if isinstance(key, (tuple, list)) else key
         idx_copy = self._index_with_new_label(key_val)
 
-        # Append value(s) to column(s) without mutating the existing
-        # column object. Column objects can be shared between Series
-        # and DataFrame views, so in-place mutation would corrupt views.
-        # Bypass ColumnAccessor's length-validation by writing to the
-        # underlying mapping directly; both `nrows` and the cached
-        # `columns` tuple are invalidated so the frame's view of its
-        # columns reflects the new lengths.
-        old_ncols = len(self._frame._data)
-        if columns_df is not None:
-            new_columns = {
-                col: _append_new_row(
-                    self._frame._data[col], item, warn_if_cast=True
-                )
-                for col, item in zip(
-                    columns_df._column_names, value, strict=True
-                )
-            }
-        elif column is not None:
-            new_columns = {
-                self._frame.name: _append_new_row(
-                    self._frame._column, value, warn_if_cast=True
-                )
-            }
+        if columns_df is None:
+            columns = [
+                _append_new_row(self._frame._column, value, warn_if_cast=True)
+            ]
         else:
-            new_columns = {}
-        self._frame._data._data.update(new_columns)
+            axis = self._frame._data.to_pandas_index
+            positions = axis.get_indexer(columns_df._data.to_pandas_index)
+            items = dict(zip(positions, value, strict=True))
+            partial = len(items) < len(axis)
+            columns = []
+            for position, col in enumerate(self._frame._columns):
+                selected = position in items
+                if (
+                    partial
+                    and isinstance(col.dtype, np.dtype)
+                    and col.dtype.kind in "iu"
+                    and (not PANDAS_GE_31 or not selected)
+                ):
+                    # pandas 3.0 inserts an empty row before assigning.
+                    # In 3.1 only unassigned integer columns need a NaN.
+                    col = col.astype(np.dtype("float64"))
+                columns.append(
+                    _append_new_row(col, items[position], warn_if_cast=True)
+                    if selected
+                    else col.append(column_empty(1, dtype=col.dtype))
+                )
 
-        try:
-            del self._frame._data.nrows
-        except AttributeError:
-            pass
-        self._frame._data._clear_cache(old_ncols, len(self._frame._data))
-        self._frame._index = idx_copy
+        data = self._frame._data._from_columns_like_self(columns)
+        self._frame._data, self._frame._index = data, idx_copy
 
 
 _LocIndexerClass = TypeVar("_LocIndexerClass", bound="_FrameIndexer")

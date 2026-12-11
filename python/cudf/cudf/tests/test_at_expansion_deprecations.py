@@ -3,6 +3,7 @@
 
 import warnings
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -94,3 +95,28 @@ def test_at_expansion_warning_as_error_leaves_input_intact(kind):
         with pytest.raises(pd.errors.Pandas4Warning, match="Setting a value"):
             actual.at[key] = 2
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("label", [float("nan"), "a"])
+def test_at_expansion_resolves_column_label(label):
+    expected = pd.DataFrame({label: [1]})
+    actual = cudf.from_pandas(expected)
+    key = np.nan if pd.isna(label) else label
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        expected.at[1, key] = 7
+        actual.at[1, key] = 7
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("key", [0, 1, (1,), (1, "a", "b")])
+@pytest.mark.parametrize("value", [7, [6, 7]])
+def test_dataframe_at_requires_row_and_column(key, value):
+    expected = pd.DataFrame({"a": [1], "b": [2]})
+    actual = cudf.from_pandas(expected)
+    with pytest.raises((pd.errors.InvalidIndexError, ValueError)) as err:
+        expected.at[key] = value
+    with pytest.raises(type(err.value)) as actual_err:
+        actual.at[key] = value
+    assert str(actual_err.value) == str(err.value)
+    assert_eq(expected, actual)

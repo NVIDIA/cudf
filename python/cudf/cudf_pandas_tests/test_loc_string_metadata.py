@@ -9,6 +9,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import FallbackError
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -52,6 +53,10 @@ def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual.loc[1] = [2, "two"]
+        with pytest.raises(FallbackError) as err:
+            actual.loc[2] = [3]
+        assert isinstance(err.value.__cause__, ValueError)
+        assert "mismatched columns" in str(err.value.__cause__)
     assert_eq(expected, actual._fsproxy_slow)
     with pytest.raises(ValueError, match="mismatched columns"):
         actual.loc[2] = [3]

@@ -36,3 +36,15 @@ def test_rangeindex_take_preserves_result_type(bounds, indices):
     expected = pd.RangeIndex(*bounds, name="positions").take(indices)
     actual = cudf.RangeIndex(*bounds, name="positions").take(indices)
     assert_eq(expected, actual, exact=True)
+
+
+@pytest.mark.parametrize("bounds", [(0, 10, 2), (8, 0, -2)])
+def test_rangeindex_take_singleton_preserves_step(bounds):
+    expected = pd.RangeIndex(*bounds, name="positions").take([1])
+    actual = cudf.RangeIndex(*bounds, name="positions").take([1])
+    assert_eq(expected, actual, exact=True)
+    assert (actual.start, actual.stop, actual.step) == (
+        expected.start,
+        expected.stop,
+        expected.step,
+    )

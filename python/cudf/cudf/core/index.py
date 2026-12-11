@@ -3039,6 +3039,11 @@ class RangeIndex(Index):
         result = super().take(
             indices, axis=axis, allow_fill=allow_fill, fill_value=fill_value
         )
+        if len(result) == 1 and not result._column.has_nulls():
+            start = int(result[0])
+            return type(self)(
+                start, start + self.step, self.step, name=self.name
+            )
         return cast("Self", self._try_reconstruct_range_index(result))
 
     @_performance_tracking

@@ -122,6 +122,14 @@ def check_dict_or_set_indexers(key: Any) -> None:
             check_dict_or_set_indexers(sub_key)
 
 
+def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
+    if PANDAS_GE_31:
+        return pd.errors.InvalidIndexError(
+            ".at-based indexing can only have scalar indexers; use .loc instead"
+        )
+    return pd.errors.InvalidIndexError(legacy_error)
+
+
 def is_expanding_at(frame: DataFrame | Series, key: Any) -> bool:
     if not PANDAS_GE_31:
         return False

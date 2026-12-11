@@ -1667,3 +1667,13 @@ def test_loc_one_level_multiindex_keeps_frame():
     )
     gdf = cudf.from_pandas(pdf)
     assert_eq(pdf.loc["a"], gdf.loc["a"])
+
+
+@pytest.mark.parametrize("key", ["a", ["a"], ["b"]])
+def test_loc_append_partial_row(key):
+    expected = pd.DataFrame({"a": [1], "b": [2]})
+    actual = cudf.from_pandas(expected)
+    expected.loc[1, key] = 3
+    actual.loc[1, key] = 3
+    assert all(len(col) == len(actual.index) for col in actual._columns)
+    assert_eq(expected, actual)

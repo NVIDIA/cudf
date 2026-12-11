@@ -628,10 +628,16 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
             key, "Invalid call for scalar access (getting)!"
         )
         frame = self._frame
+        if not isinstance(key, tuple):
+            raise indexing_utils.invalid_at_indexer(
+                f"You can only assign a scalar value not a {type(value)}"
+            )
+        if len(key) != 2:
+            raise ValueError(
+                "Not enough indexers for scalar access (setting)!"
+            )
         if (
-            not isinstance(key, tuple)
-            or len(key) != 2
-            or not is_scalar(value)
+            not is_scalar(value)
             or isinstance(frame.index, MultiIndex)
             or frame._data.multiindex
         ):
@@ -641,7 +647,8 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
 
         row, name = key
         new_row = row not in frame.index
-        new_column = name not in frame._data
+        target = frame._data.to_pandas_index.get_indexer([name])[0]
+        new_column = target == -1
         if not new_row and not new_column:
             return super().__setitem__(key, value)
 
@@ -649,18 +656,18 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         if new_row:
             index = self._index_with_new_label(row)
             columns = []
-            for label, col in frame._column_labels_and_values:
+            for position, col in enumerate(frame._columns):
                 if (
                     isinstance(col.dtype, np.dtype)
                     and col.dtype.kind in "iu"
-                    and (not PANDAS_GE_31 or label != name)
+                    and (not PANDAS_GE_31 or position != target)
                 ):
                     # pandas 3.0 inserts an empty row before assigning. In
                     # 3.1 the assigned column can retain its integer dtype.
                     col = col.astype(np.dtype("float64"))
                 columns.append(
                     _append_new_row(col, value, warn_if_cast=True)
-                    if label == name
+                    if position == target
                     else col.append(column_empty(1, dtype=col.dtype))
                 )
             data = frame._data._from_columns_like_self(columns)

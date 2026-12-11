@@ -17,6 +17,7 @@ import pandas as pd
 import pylibcudf as plc
 
 from cudf.api.types import is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column import access_columns
 from cudf.core.column.categorical import CategoricalColumn
 from cudf.core.column.datetime import DatetimeColumn, DatetimeTZColumn
@@ -500,19 +501,28 @@ def to_csv(
 
     format_datetimes = False
     if get_option("mode.pandas_compatible"):
-        output_columns = [
-            col.categories if isinstance(col, CategoricalColumn) else col
-            for col in itertools.chain(
-                df.index._columns if index else (), df._columns
-            )
-        ]
-        if any(isinstance(col, DatetimeTZColumn) for col in output_columns):
-            raise NotImplementedError(
-                "Timezone-aware CSV formatting requires pandas"
-            )
-        format_datetimes = any(
-            isinstance(col, DatetimeColumn) for col in output_columns
-        )
+        output_columns = [*(df.index._columns if index else ()), *df._columns]
+        for col in output_columns:
+            if isinstance(col, CategoricalColumn):
+                col = col.categories
+                if (
+                    isinstance(col, DatetimeTZColumn)
+                    and not PANDAS_GE_31
+                    and len(df)
+                    and na_rep
+                ):
+                    # pandas 3.0 parses the replacement against the categories.
+                    raise NotImplementedError(
+                        "Zoned categorical CSV replacements require pandas"
+                    )
+            format_datetimes |= isinstance(col, DatetimeColumn)
+        if format_datetimes and len(output_columns) == 1 and na_rep == "":
+            # A record containing one empty field must include quote marks.
+            if quoting == csv.QUOTE_NONE:
+                if output_columns[0].null_count:
+                    raise csv.Error("single empty field record must be quoted")
+            else:
+                na_rep = '""'
         if chunksize is None and format_datetimes:
             # pandas formats each chunk separately, choosing fractional
             # precision from the timestamps in that chunk.
@@ -598,15 +608,17 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
     level_formats = {}
     if index and isinstance(table.index, MultiIndex):
         for i, col in enumerate(table.index._columns):
-            if isinstance(col, DatetimeColumn) and not isinstance(
-                col.dtype, pd.ArrowDtype
+            if (
+                isinstance(col, DatetimeColumn)
+                and not isinstance(col.dtype, pd.ArrowDtype)
+                and (PANDAS_GE_31 or not isinstance(col, DatetimeTZColumn))
             ):
                 # pandas chooses one format across the used labels of each
                 # datetime level. ISO formats sort from date to nanoseconds.
                 level_formats[i] = max(
-                    col.slice(
-                        start, min(start + chunk_size, len(col))
-                    )._get_string_format()
+                    _csv_datetime_format(
+                        col.slice(start, min(start + chunk_size, len(col)))
+                    )
                     for start in starts
                 )
     for start in starts:
@@ -618,9 +630,11 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
                 if start == 0 and end == len(col)
                 else col.slice(start, end)
             )
-            if isinstance(current, DatetimeColumn):
+            if isinstance(current, DatetimeTZColumn):
+                current = _csv_timezone_strings(current, level_formats.get(i))
+            elif isinstance(current, DatetimeColumn):
                 if isinstance(current.dtype, pd.ArrowDtype):
-                    current = _csv_arrow_timestamp_strings(current)
+                    current = _csv_scalar_timestamp_strings(current)
                 else:
                     current = current.as_string_column(
                         DEFAULT_STRING_DTYPE, format=level_formats.get(i)
@@ -630,9 +644,34 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
         del chunk, current
 
 
-def _csv_arrow_timestamp_strings(col):
-    # pandas renders each Arrow scalar at second, microsecond or nanosecond
-    # precision, independent of the other timestamps in the chunk.
+def _csv_timezone_strings(col, fmt):
+    offsets = col._utc_offsets()
+    local = col._utc_time + offsets
+    if isinstance(col.dtype, pd.ArrowDtype) or not PANDAS_GE_31:
+        text = _csv_scalar_timestamp_strings(local)
+    else:
+        text = local.as_string_column(
+            DEFAULT_STRING_DTYPE, format=fmt or _csv_datetime_format(col)
+        )
+    # Keep offset seconds for historical zones, and include the sign for UTC.
+    suffix = offsets.strftime("%H:%M:%S", DEFAULT_STRING_DTYPE)
+    suffix = suffix.replace_re(":00$", "").replace_with_backrefs(
+        "^([0-9])", r"+\1"
+    )
+    return text.concatenate([suffix], "", None)
+
+
+def _csv_datetime_format(col):
+    if isinstance(col, DatetimeTZColumn):
+        # Zoned timestamps include a clock even at local midnight. UTC and
+        # local time have the same fractional precision for IANA offsets.
+        return max("%Y-%m-%d %H:%M:%S", col._utc_time._get_string_format())
+    return col._get_string_format()
+
+
+def _csv_scalar_timestamp_strings(col):
+    # Arrow timestamps, and zoned timestamps before pandas 3.1, use
+    # scalar precision independently of the other values in the chunk.
     base = "%Y-%m-%d %H:%M:%S"
     if col.time_unit == "s":
         return col.as_string_column(DEFAULT_STRING_DTYPE, format=base)

@@ -68,6 +68,7 @@ if TYPE_CHECKING:
     )
     from cudf.core.column.numerical import NumericalColumn
     from cudf.core.column.string import StringColumn
+    from cudf.core.column.timedelta import TimeDeltaColumn
 
 # nanoseconds per time_unit
 _dtype_to_format_conversion = {
@@ -1281,9 +1282,8 @@ class DatetimeTZColumn(DatetimeColumn):
             ),
         )
 
-    @functools.cached_property
-    def _local_time(self) -> DatetimeColumn:
-        """Return the local time as naive timestamps."""
+    def _utc_offsets(self) -> TimeDeltaColumn:
+        """Return the UTC offset at each timestamp."""
         table = _get_tz_data(str(self.tz))
         transition_times, offsets = table.times, table.offsets
         indices = (
@@ -1292,11 +1292,15 @@ class DatetimeTZColumn(DatetimeColumn):
             )
             - 1
         ).clip(0, None)
-        offsets_from_utc = offsets.take(indices, nullify=True)
+        return cast("TimeDeltaColumn", offsets.take(indices, nullify=True))
+
+    @functools.cached_property
+    def _local_time(self) -> DatetimeColumn:
+        """Return the local time as naive timestamps."""
         # Perform the add on the tz-naive UTC view so the result is naive
         # (``self + offsets`` now preserves tz by default). The local-time
         # column must be tz-naive to represent the wall-clock values.
-        return cast("DatetimeColumn", self._utc_time + offsets_from_utc)
+        return cast("DatetimeColumn", self._utc_time + self._utc_offsets())
 
     def as_string_column(
         self, dtype: DtypeObj, *, format: str | None = None

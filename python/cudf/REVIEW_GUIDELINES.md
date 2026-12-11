@@ -148,8 +148,8 @@ sr = cudf.Series(["abc", "ñé", "日本語"])
 
 cudf.pandas wraps pandas objects in proxy types that try cudf on the GPU first
 and fall back to pandas on the CPU. Its goal is to behave exactly like pandas.
-The pandas Compatibility rules also apply to cudf.pandas, and to every cudf
-change that fixes a cudf.pandas failure.
+The cudf rules also apply to cudf.pandas, and to every cudf change that fixes a
+cudf.pandas failure.
 
 #### Do not raise only to force the cudf.pandas fallback to match pandas
 
@@ -160,6 +160,19 @@ pandas on the CPU to produce identical behavior as pandas.
 # Bad: the GPU path is small to add, but the fix raises instead
 if method == "nearest":
     raise NotImplementedError("method='nearest' is not supported")
+```
+
+#### Verify fixes without the CPU fallback
+
+A fix that changes cudf behavior needs a regression test that compares with
+pandas, such as with `assert_eq` or `assert_exceptions_equal`. The test must
+pass with `CUDF_PANDAS_FAIL_ON_FALLBACK=1`, unless it tests the fallback
+itself. CI does not set this variable, so a test can pass through the pandas
+fallback after the GPU path raises.
+
+```bash
+CUDF_PANDAS_FAIL_ON_FALLBACK=1 python -m pytest -p cudf.pandas \
+    python/cudf/cudf_pandas_tests/test_cudf_pandas.py::test_new_behavior
 ```
 
 #### Propagate pandas errors

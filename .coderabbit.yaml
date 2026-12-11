@@ -69,6 +69,8 @@ knowledge_base:
   opt_out: false
   code_guidelines:
     filePatterns:
+      - files: "REVIEW_GUIDELINES.md"
+        applyTo: "**"
       - files: "cpp/REVIEW_GUIDELINES.md"
         applyTo: "cpp/**"
       - files: "python/cudf/REVIEW_GUIDELINES.md"

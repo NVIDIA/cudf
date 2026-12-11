@@ -36,6 +36,7 @@ CodeRabbit also consumes.
 
 | Changed path | Guides |
 |---|---|
+| `**` | `REVIEW_GUIDELINES.md` |
 | `cpp/**` | `cpp/REVIEW_GUIDELINES.md`, `cpp/doxygen/developer_guide/DEVELOPER_GUIDE.md` |
 | `cpp/tests/**` | `cpp/doxygen/developer_guide/TESTING.md` |
 | `cpp/benchmarks/**` | `cpp/doxygen/developer_guide/BENCHMARKING.md` |

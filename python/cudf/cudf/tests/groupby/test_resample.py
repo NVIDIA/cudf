@@ -312,3 +312,17 @@ def test_scalar_resampler_empty_bin_identity(values, operation, kwargs):
         actual = getattr(gdf.resample("D")["x"], operation)(**kwargs)
     expected = getattr(pdf.resample("D")["x"], operation)(**kwargs)
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resampler_aggregate_named_outputs_without_func(compatible):
+    frame = pd.DataFrame(
+        {"x": [1, 3], "y": [2, 4]},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    frame.columns.name = "metric"
+    kwargs = {"x": ("x", "sum"), "lowest": ("y", "min")}
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = cudf.from_pandas(frame).resample("D").aggregate(**kwargs)
+        expected = frame.resample("D").aggregate(**kwargs)
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)

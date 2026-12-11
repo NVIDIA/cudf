@@ -1288,6 +1288,9 @@ class GroupBy(Serializable, Reducible, Scannable):
 
         multilevel = _is_multi_agg(func)
         data = {}
+        output_kinds = (
+            {} if self._selection is not None or func is None else None
+        )
         for col_name, aggs, cols, orig_dtype in zip(
             column_names,
             included_aggregations,
@@ -1302,6 +1305,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                     key = (col_name, agg_name)
                 else:
                     key = col_name
+                if output_kinds is not None:
+                    output_kinds[key] = agg_kind
 
                 create_dtype = dtype_from_pylibcudf_column(plc_result)
                 cast_dtype = None
@@ -1423,6 +1428,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         elif (
             not multilevel
+            and func is not None
             and self.obj.ndim == 2
             and self.obj._data.level_names != (None,)
         ):
@@ -1538,11 +1544,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
-        if self._selection is not None:
-            kinds = (
-                kind for aggs in included_aggregations for _, kind in aggs
+        if output_kinds is not None:
+            return self.grouping._complete_reduction(
+                result, output_kinds.values()
             )
-            return self.grouping._complete_reduction(result, kinds)
         return result
 
     def _reduce_numeric_only(self, op: str):

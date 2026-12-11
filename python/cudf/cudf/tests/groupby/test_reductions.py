@@ -1568,3 +1568,32 @@ def test_groupby_distinguishes_valid_nan_and_null(dtype, method, skipna):
             assert np.isnan(expected.iloc[0])
             assert expected.iloc[1] == 3.0
         pd.testing.assert_series_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 nullable NaN option")
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize("create_with_distinction", [False, True])
+@pytest.mark.parametrize("read_with_distinction", [False, True])
+def test_masked_float_missingness_and_group_count(
+    dtype, create_with_distinction, read_with_distinction
+):
+    with cudf.option_context("mode.pandas_compatible", True):
+        values = [1.0, np.nan, pd.NA]
+        with pd.option_context(
+            "future.distinguish_nan_and_na", create_with_distinction
+        ):
+            expected = pd.Series(values, dtype=dtype)
+            actual = cudf.Series(values, dtype=dtype)
+        with pd.option_context(
+            "future.distinguish_nan_and_na", read_with_distinction
+        ):
+            pd.testing.assert_series_equal(
+                actual.isna().to_pandas(), expected.isna()
+            )
+            pd.testing.assert_series_equal(
+                actual.notna().to_pandas(), expected.notna()
+            )
+            pd.testing.assert_series_equal(
+                actual.groupby(cudf.Series([0, 0, 0])).count().to_pandas(),
+                expected.groupby([0, 0, 0]).count(),
+            )

@@ -227,16 +227,19 @@ def to_datetime(
                 value = value.astype("M8[ns]")
             normalized.append(value)
         # Select a pandas-supported resolution before materializing the
-        # array. NumPy silently wraps int64 when promoting a coarse timestamp
-        # to a finer unit, so verify those conversions before storing them.
+        # array. Older NumPy versions wrap overflowing promotions, while
+        # newer releases raise. Leave either result as NaT.
         target = find_common_type(
             [np.dtype("M8[s]"), *(x.dtype for x in normalized)]
         )
-        arg = np.full(len(normalized), np.datetime64("NaT"), dtype=target)
+        arg = np.full(len(normalized), "NaT", dtype=target)
         for i, value in enumerate(normalized):
-            converted = value.astype(target)
-            if converted.astype(value.dtype) == value:
-                arg[i] = converted
+            try:
+                converted = value.astype(target)
+                if converted.astype(value.dtype) == value:
+                    arg[i] = converted
+            except OverflowError:
+                continue
     elif errors in {"ignore", "coerce"} and not is_scalar(arg):
         raise NotImplementedError(
             f"{errors=} is not implemented when arg is not scalar-like"

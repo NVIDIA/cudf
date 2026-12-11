@@ -114,3 +114,45 @@ def test_to_datetime_utc_preserves_datetime_index_frequency(tz):
     expected = pd.to_datetime(source, utc=True)
     assert actual.freq == expected.freq
     pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("offset", [1, 31, 32, 33])
+@pytest.mark.parametrize("unit", ["s", "ns"])
+def test_to_datetime_sliced_sentinel_validity(offset, unit):
+    values = [9] * offset + [0, np.iinfo(np.int64).min, None, 7]
+    original = cudf.Series(values, dtype="int64")
+    source = original.iloc[offset:]
+    assert source._column.offset == offset
+    actual = cudf.to_datetime(source, unit=unit)
+    expected = pd.to_datetime(pd.Series([0, pd.NaT, None, 7]), unit=unit)
+    assert actual.to_arrow().is_valid().to_pylist() == [
+        True,
+        False,
+        False,
+        True,
+    ]
+    pd.testing.assert_index_equal(
+        pd.DatetimeIndex(actual.to_pandas()), pd.DatetimeIndex(expected)
+    )
+    assert source.iloc[1] == np.iinfo(np.int64).min
+
+
+def test_to_datetime_all_nat_strings_utc():
+    values = ["NaT", None]
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.to_datetime(values, utc=True)
+    expected = pd.to_datetime(values, utc=True)
+    assert actual.dtype == expected.dtype
+    assert_eq(actual, expected)
+
+
+def test_to_datetime_convert_non_utc_zone_in_compatible_mode():
+    values = ["2024-03-30", "2024-03-31", "2024-04-01"]
+    with cudf.option_context("mode.pandas_compatible", True):
+        source = cudf.DatetimeIndex(values).tz_localize("Europe/Berlin")
+        actual = cudf.to_datetime(source, utc=True)
+    expected = pd.to_datetime(
+        pd.DatetimeIndex(values).tz_localize("Europe/Berlin"), utc=True
+    )
+    assert actual.dtype.tz is expected.dtype.tz
+    assert_eq(actual, expected)

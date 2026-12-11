@@ -6,7 +6,8 @@
 #include "jni_utils.hpp"
 
 #include <rmm/detail/runtime_capabilities.hpp>
-#include <rmm/device_buffer.hpp>
+
+#include <cuda/buffer>
 
 #ifdef CUDF_JNI_ENABLE_PROFILING
 #include <cuda_profiler_api.h>
@@ -14,6 +15,7 @@
 
 #include <unistd.h>
 
+#include <cstddef>
 #include <cstdint>
 #include <cstring>
 
@@ -93,6 +95,16 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_freePinned(JNIEnv* env, jclass, 
   {
     cudf::jni::auto_set_device(env);
     CUDF_CUDA_TRY(cudaFreeHost(reinterpret_cast<void*>(ptr)));
+  }
+  JNI_CATCH(env, );
+}
+
+JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_freeDeviceBuffer(JNIEnv* env, jclass, jlong ptr)
+{
+  JNI_TRY
+  {
+    cudf::jni::auto_set_device(env);
+    cudf::jni::safe_delete<cuda::device_buffer<std::byte>>(ptr);
   }
   JNI_CATCH(env, );
 }

@@ -51,7 +51,7 @@ struct DirectJoinTest : public cudf::test::BaseFixture {
       }
     }
 
-    // The probe is a single stable pass over the left keys, so output order is deterministic
+    // The gather maps preserve left-row order.
     EXPECT_EQ(h_left_indices, expected_left);
     EXPECT_EQ(h_right_indices, expected_right);
   }
@@ -76,6 +76,13 @@ TEST_F(DirectJoinTest, SparseKeys)
   auto const left_keys  = std::vector<std::uint32_t>{42, 42, 1, 999, 0, 998, 3, 7, 100};
 
   compare_to_reference(left_keys, right_keys, 1000);
+}
+
+TEST_F(DirectJoinTest, AllOrNoMatches)
+{
+  compare_to_reference({1, 0, 2, 1}, {2, 0, 1}, 3);  // Full right domain
+  compare_to_reference({1, 0, 2, 1}, {2, 0, 1}, 6);  // Sparse right domain, all left rows match
+  compare_to_reference({5, 4, 3, 5}, {2, 0, 1}, 6);  // Sparse right domain, no left rows match
 }
 
 TEST_F(DirectJoinTest, EmptyInputs)

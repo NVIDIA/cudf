@@ -5,6 +5,8 @@ from __future__ import annotations
 
 import asyncio
 import weakref
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -220,9 +222,19 @@ def test_evaluated_empty_struct_does_not_retain_input(ownership_context):
         should_broadcast=False,
         df=DataFrameScan({"s": dtype}, host._df, None),
     )
-    result = asyncio.run(
-        utils.evaluate_chunk(context, chunk, ir, ir_context=ir_context)
-    )
+    # This test gets its very own thread pool executor. The workers in the
+    # thread pool can hold a reference to the input function, even after we get
+    # control back. Since `assert payload()` ultimately asserts that the number
+    # of references to the input data is zero, that's a problem.
+    #
+    # Shutting down the thread pool ensures that all the work items are cleared
+    # and we know that if there are still any references, they're coming from
+    # cudf-polars, not the thread pool.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        ir_context = replace(ir_context, py_executor=executor)
+        result = asyncio.run(
+            utils.evaluate_chunk(context, chunk, ir, ir_context=ir_context)
+        )
     del chunk
 
     assert payload() is None
@@ -351,15 +363,19 @@ def test_consume_transfers_and_spills_allocations(
         for name, col in zip(host.columns, chunk.table_view().columns(), strict=True)
     }
     chunk = TableChunk.from_message(Message(0, chunk), br=br)
-    result, host = _append_columns(context, chunk, host, appends, ir_context)
-    if operation == "overwrite":
-        result = _consume(
-            context, result, _with_column(host, "a", _increment_a()), ir_context
-        )
-        host = host.with_columns(pl.col("a") + 1)
-    elif operation == "project":
-        result = _consume(context, result, _select(host, "b"), ir_context)
-        host = host.select("b")
+    # Give the worker its own thread pool, so we can shut it down and ensure that
+    # the thread pool doesn't hold any references to our input data.
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        ir_context = replace(ir_context, py_executor=executor)
+        result, host = _append_columns(context, chunk, host, appends, ir_context)
+        if operation == "overwrite":
+            result = _consume(
+                context, result, _with_column(host, "a", _increment_a()), ir_context
+            )
+            host = host.with_columns(pl.col("a") + 1)
+        elif operation == "project":
+            result = _consume(context, result, _select(host, "b"), ir_context)
+            host = host.select("b")
     if operation != "append":
         del inherited["a"]
     assert result.is_spillable()

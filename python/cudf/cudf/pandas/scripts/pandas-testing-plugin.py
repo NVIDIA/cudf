@@ -2467,7 +2467,6 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/test_cut.py::test_right": "TODO: Add a reason for failure",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_drop_first_with_na[dense]": "AssertionError: DataFrame.columns are different",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_prefix_str[dense]": "TODO: Add a reason for failure",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=object]": "AssertionError: DataFrame are different",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=string[pyarrow]]": "TODO: Add a reason for failure",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=string[python]]": "TODO: Add a reason for failure",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_with_na[dense-None]": "AssertionError: DataFrame.columns are different",

@@ -102,13 +102,13 @@ def test_native_ignore_unsupported_arrow_duration_cast(as_frame):
         assert data.astype(dtype, errors="ignore") is data
 
 
-@pytest.mark.skipif(PANDAS_GE_31, reason="legacy native Arrow duration parser")
-def test_native_ignore_preserves_supported_legacy_duration_cast():
-    value = "1 days 00:00:00"
-    dtype = pd.ArrowDtype(pa.duration("ns"))
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_native_ignore_preserves_supported_duration_clock_cast(unit):
+    values = ["2 days 01:02:03", None, "99999 days 23:59:59"]
+    dtype = pd.ArrowDtype(pa.duration(unit))
     with cudf.option_context("mode.pandas_compatible", True):
-        actual = cudf.Series([value], dtype="string[pyarrow]").astype(
+        actual = cudf.Series(values, dtype="string[pyarrow]").astype(
             dtype, errors="ignore"
         )
-    expected = pd.Series([value], dtype="string[pyarrow]").astype(dtype)
+    expected = pd.Series(values, dtype="string[pyarrow]").astype(dtype)
     assert_eq(expected, actual)

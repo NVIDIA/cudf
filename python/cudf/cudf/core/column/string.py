@@ -479,10 +479,37 @@ class StringColumn(ColumnBase, Scannable):
                 ).strptime(dtype, format)  # type: ignore[return-value]
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
+    def _can_parse_arrow_duration_clock(
+        self, dtype: pd.ArrowDtype, *, pandas_compatible: bool = True
+    ) -> bool:
+        if pandas_compatible:
+            # pandas' object and Python-backed string casts have different
+            # rules for specifying the target unit.
+            if isinstance(self.dtype, pd.StringDtype):
+                if (
+                    self.dtype.storage != "pyarrow"
+                    and dtype.pyarrow_dtype.unit != "ns"
+                ):
+                    return False
+            elif not isinstance(self.dtype, pd.ArrowDtype):
+                return False
+        # Five day digits fit at every supported resolution. Requiring a
+        # complete unsigned clock avoids partial matches and differing sign
+        # conventions between the libcudf and pandas duration parsers.
+        pattern = r"[0-9]{1,5} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z"
+        return self.matches_re(pattern, 0).all()
+
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
         if PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype):
             integer_dtype = np.dtype(np.int64)
             if not self.is_all_integer(integer_dtype):
+                if self._can_parse_arrow_duration_clock(
+                    dtype,
+                    pandas_compatible=cudf.get_option(
+                        "mode.pandas_compatible"
+                    ),
+                ):
+                    return self.strptime(dtype, "%D days %H:%M:%S")  # type: ignore[return-value]
                 raise NotImplementedError(
                     "Non-integer Arrow duration strings require pandas parsing"
                 )

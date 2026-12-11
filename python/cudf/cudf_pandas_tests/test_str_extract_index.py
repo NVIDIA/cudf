@@ -5,6 +5,7 @@ import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 from cudf.testing import assert_eq
 
@@ -31,7 +32,6 @@ def test_extract_index_capture_group_validation(klass, expand, pattern):
     else:
         with disable_module_accelerator():
             expected_result = expected.str.extract(pattern, expand=expand)
-        assert_eq(
-            expected_result,
-            actual.str.extract(pattern, expand=expand)._fsproxy_slow,
-        )
+        result = actual.str.extract(pattern, expand=expand)
+        assert result._fsproxy_state is _State.FAST
+        assert_eq(expected_result, result._fsproxy_slow)

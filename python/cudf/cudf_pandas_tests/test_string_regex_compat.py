@@ -8,6 +8,7 @@ import pandas as xpd
 import pytest
 
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -34,6 +35,7 @@ def test_unicode_regex_escape_parity(storage, na_value, pattern, compiled):
     values = ["a", "€", "ก", None, r"\u20AC"]
     expected = pd.Series(values, dtype=dtype)
     actual = xpd.Series(values, dtype=dtype)
+    escaped_literal = pattern == r"\\u20AC"
     if compiled:
         pattern = re.compile(pattern)
     try:
@@ -42,4 +44,7 @@ def test_unicode_regex_escape_parity(storage, na_value, pattern, compiled):
         with pytest.raises(type(error), match=re.escape(str(error))):
             actual.str.contains(pattern)
     else:
-        assert_eq(actual.str.contains(pattern)._fsproxy_slow, expected_result)
+        result = actual.str.contains(pattern)
+        if escaped_literal:
+            assert result._fsproxy_state is _State.FAST
+        assert_eq(result._fsproxy_slow, expected_result)

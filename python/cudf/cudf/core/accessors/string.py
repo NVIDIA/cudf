@@ -753,6 +753,7 @@ class StringMethods(BaseAccessor):
 
         if (
             PANDAS_GE_31
+            and cudf.get_option("mode.pandas_compatible")
             and isinstance(self._column.dtype, pd.ArrowDtype)
             and flags & re.IGNORECASE
         ):

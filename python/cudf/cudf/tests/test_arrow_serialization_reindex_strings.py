@@ -29,3 +29,14 @@ def test_string_pickle_compacts_slice(dtype, rows):
     assert len(sliced_pickled) < len(full_pickled) / 4
     assert_eq(pickle.loads(full_pickled), original)
     assert_eq(pickle.loads(sliced_pickled), sliced)
+
+
+def test_list_struct_non_nullable_field_roundtrip():
+    typ = pa.list_(
+        pa.struct([pa.field("a", pa.large_string(), nullable=False)])
+    )
+    values = pa.array([[{"a": "abc"}], None], type=typ)
+    source = cudf.Series(values, dtype=pd.ArrowDtype(typ))
+    result = source.to_arrow()
+    assert result.type == typ
+    assert result.equals(values)

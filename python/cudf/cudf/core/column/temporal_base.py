@@ -163,6 +163,12 @@ class TemporalBaseColumn(ColumnBase, Scannable):
                 raise TypeError(
                     f"Invalid value '{value}' for dtype '{self.dtype}'"
                 )
+        if (
+            isinstance(value, pd.arrays.DatetimeArray)
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and value.dtype == self.dtype
+        ):
+            return as_column(value)
         return super()._cast_setitem_value(value)
 
     def _process_values_for_isin(

@@ -21,10 +21,15 @@ from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column.column import as_column
 from cudf.core.copy_types import BooleanMask, GatherMap
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
-from cudf.core.index import Index, _warn_pandas_31_date_indexer
+from cudf.core.index import (
+    Index,
+    _as_indexer_column,
+    _warn_pandas_31_date_indexer,
+)
 from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
 from cudf.utils._warnings import (
+    _defer_pandas_31_deprecations,
     _warn_pandas_31_deprecation,
 )
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
@@ -122,6 +127,14 @@ def check_dict_or_set_indexers(key: Any) -> None:
             check_dict_or_set_indexers(sub_key)
 
 
+def invalid_at_indexer(legacy_error: object) -> pd.errors.InvalidIndexError:
+    if PANDAS_GE_31:
+        return pd.errors.InvalidIndexError(
+            ".at-based indexing can only have scalar indexers; use .loc instead"
+        )
+    return pd.errors.InvalidIndexError(legacy_error)
+
+
 def is_expanding_at(frame: DataFrame | Series, key: Any) -> bool:
     if not PANDAS_GE_31:
         return False
@@ -142,21 +155,26 @@ def is_expanding_at(frame: DataFrame | Series, key: Any) -> bool:
     return False
 
 
-def warn_at_expansion(frame: DataFrame | Series) -> None:
+def warn_at_expansion(frame: DataFrame | Series, staged: list[str]) -> None:
+    # Deferring the assignment warnings until staging succeeds avoids
+    # duplicates if the accelerator retries the operation with pandas.
     _warn_pandas_31_deprecation(
         f"Setting a value on a {type(frame).__name__} via .at with a key "
         "that does not exist in the index is deprecated "
         "and will raise a KeyError in a future version. "
         "Use .loc instead."
     )
+    for message in staged:
+        _warn_pandas_31_deprecation(message)
 
 
 def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
     # An unsupported GPU insertion can be retried by pandas. Stage it before
     # warning so a retry or a warning raised as an error leaves the input intact.
     candidate = frame.copy(deep=False)
-    candidate.loc[key] = value
-    warn_at_expansion(frame)
+    with _defer_pandas_31_deprecations() as staged:
+        candidate.loc[key] = value
+    warn_at_expansion(frame, staged)
     frame._data, frame._index = candidate._data, candidate._index
 
 
@@ -774,7 +792,7 @@ def parse_single_row_loc_key(
             key = key.reindex(index)._column
         else:
             labels = key
-            key = as_column(labels)
+            key = _as_indexer_column(index, labels)
             if (
                 index.dtype.kind == "f"
                 and key.dtype.kind == "O"
@@ -791,8 +809,6 @@ def parse_single_row_loc_key(
                     dtype=index.dtype,
                     nan_as_null=index._column.has_nulls(),
                 )
-        if index.dtype.kind == "M":
-            _warn_pandas_31_date_indexer(original_key, infer=True)
         if (
             isinstance(key.dtype, CategoricalDtype)
             and index.dtype != key.dtype
@@ -824,6 +840,8 @@ def parse_single_row_loc_key(
                     raise
             haystack = index._column
             gather_map = ordered_find(key, haystack, scalar_key=is_scalar)
+            if index.dtype.kind == "M":
+                _warn_pandas_31_date_indexer(original_key, infer=True)
             if is_scalar and len(gather_map.column) == 1:
                 return ScalarIndexer(gather_map)
             else:

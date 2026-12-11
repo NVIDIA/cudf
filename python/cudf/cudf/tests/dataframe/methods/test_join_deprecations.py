@@ -128,3 +128,22 @@ def test_join_legacy_warning_error_preserves_inputs():
     assert actual_left.index.name == actual_right.index.name == "rows"
     assert actual_left.columns.name == "left_columns"
     assert actual_right.columns.name == "right_columns"
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="suffixes was added in pandas 3.1"
+)
+def test_join_overlapping_categorical_column_suffixes():
+    source = pd.DataFrame(
+        [[1]], columns=pd.CategoricalIndex(["x"], name="field")
+    )
+    actual = cudf.from_pandas(source)
+    assert_eq(
+        source.join(source, suffixes=("_l", "_r")),
+        actual.join(actual, suffixes=("_l", "_r")),
+    )
+    for frame in (source, actual):
+        with warnings.catch_warnings():
+            warnings.simplefilter("error", pd.errors.Pandas4Warning)
+            with pytest.raises(pd.errors.Pandas4Warning, match="suffix"):
+                frame.join(frame, lsuffix="")

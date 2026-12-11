@@ -27,7 +27,7 @@ from cudf.core.join._join_helpers import (
     _match_join_keys,
 )
 from cudf.options import get_option
-from cudf.utils.dtypes import SIZE_TYPE_DTYPE
+from cudf.utils.dtypes import SIZE_TYPE_DTYPE, find_common_type
 
 if TYPE_CHECKING:
     from cudf.core.dataframe import DataFrame
@@ -461,7 +461,6 @@ class Merge:
                 if left_rows is not None
                 else DataFrame._from_data({})
             )
-            del left_rows
             right_result = (
                 self.rhs._gather(
                     GatherMap.from_column_unchecked(
@@ -472,10 +471,32 @@ class Merge:
                 if right_rows is not None
                 else DataFrame._from_data({})
             )
-            del right_rows
-        result = DataFrame._from_data(
-            *self._merge_results(left_result, right_result)
-        )
+        data, index = self._merge_results(left_result, right_result)
+        if (
+            PANDAS_GE_31
+            and self.how in {"left", "right", "outer"}
+            and self._left_index_flag != self._right_index_flag
+        ):
+            if self._right_index_flag:
+                source, opposite = self.lhs, self.rhs
+                rows, unmatched = left_rows, self._left_unmatched
+            else:
+                source, opposite = self.rhs, self.lhs
+                rows, unmatched = right_rows, self._right_unmatched
+            if (
+                unmatched
+                and len(source)
+                and isinstance(opposite.index, cudf.MultiIndex)
+            ):
+                # pandas takes -1 as the last source index label in a
+                # mixed MultiIndex join, even though data cells stay null.
+                index = source.index._gather(
+                    rows.clip(-1, None), check_bounds=False
+                )
+            del rows
+        if self.how != "cross":
+            del left_rows, right_rows
+        result = DataFrame._from_data(data, index)
         if self.how == "cross" and result._num_columns == 0:
             from cudf.core.index import RangeIndex
 
@@ -588,6 +609,17 @@ class Merge:
                     and isinstance(self.rhs.index, cudf.MultiIndex)
                 )
             )
+            if preserve_nan:
+                if not primary.null_count:
+                    return primary
+                if (
+                    isinstance(secondary.dtype, np.dtype)
+                    and secondary.dtype.kind in "iuf"
+                ):
+                    # Unmatched rows draw from both key domains.
+                    primary = primary.astype(
+                        find_common_type((primary.dtype, secondary.dtype))
+                    )
             return primary.fillna(secondary, include_nan=not preserve_nan)
 
         if self.how == "outer":

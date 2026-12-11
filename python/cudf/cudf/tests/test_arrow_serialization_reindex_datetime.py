@@ -36,3 +36,11 @@ def test_arrow_timestamp_reindex_fill_awareness(as_pydatetime, box, add_row):
             actual.reindex(index, fill_value=value),
             expected.reindex(index, fill_value=value),
         )
+
+
+@pytest.mark.parametrize("tz", [None, "UTC"])
+def test_reindex_arrow_timestamp_nat_fill(tz):
+    dtype = pd.ArrowDtype(pa.timestamp("us", tz))
+    source = pd.Series([1], dtype=dtype)
+    result = cudf.from_pandas(source).reindex([0, 1], fill_value=pd.NaT)
+    assert_eq(source.reindex([0, 1], fill_value=pd.NaT), result)

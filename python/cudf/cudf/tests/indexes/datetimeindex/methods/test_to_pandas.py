@@ -4,6 +4,7 @@
 from concurrent.futures import ThreadPoolExecutor
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -115,3 +116,16 @@ def test_to_pandas_freq_concurrent(periods, tz):
         assert (
             pd.get_option("future.infer_freq_returns_offset") is option_before
         )
+
+
+@pytest.mark.parametrize("freq", ["D", "ME"])
+@pytest.mark.parametrize("timezone", [None, "US/Pacific"])
+@pytest.mark.parametrize(
+    "indexer", [slice(1, 4), slice(None, None, -2), slice(1, 1)]
+)
+def test_slice_retains_frequency(freq, timezone, indexer):
+    source = pd.date_range("2005-04-01", periods=8, freq=freq, tz=timezone)
+    expected = source[indexer]
+    actual = cudf.from_pandas(source)[indexer]
+    assert actual.freq == expected.freq
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))

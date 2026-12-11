@@ -110,3 +110,66 @@ def test_categorical_extension_categories_equals(dtype, values):
         numbers = pd.Series([1, 0, 1])
         assert_eq(cudf.from_pandas(numbers) == actual, numbers == first)
         assert_eq(actual == cudf.from_pandas(numbers), first == numbers)
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_disjoint_categories_preserve_nullable_float_validity(op):
+    numbers = pd.Series(
+        pd.arrays.FloatingArray(
+            np.array([np.nan, np.nan, 1.0]), np.array([False, True, False])
+        )
+    )
+    categories = pd.Series(
+        pd.Categorical.from_codes([0, 0, -1], pd.Index(["x"], dtype="str"))
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = op(
+            cudf.from_pandas(numbers, nan_as_null=False),
+            cudf.from_pandas(categories),
+        )
+    assert_eq(actual, op(numbers, categories))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="nullable Series broadcast")
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_frame_comparison_with_arrow_boolean_series(compatible, op):
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series(
+        [True, False], index=frame.columns, dtype="bool[pyarrow]"
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = op(
+            cudf.DataFrame(frame),
+            cudf.Series(
+                [True, False], index=frame.columns, dtype=series.dtype
+            ),
+        )
+    assert_eq(actual, op(frame, series), check_dtype=compatible)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Series fill-value alignment"
+)
+@pytest.mark.parametrize("frame_dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "series_dtype", ["int32", "int64", "float32", "float64"]
+)
+@pytest.mark.parametrize("labels", [["y"], ["x", "y"], ["x"]])
+@pytest.mark.parametrize("op", ["add", "rsub"])
+def test_frame_series_fill_promotes_aligned_integer_operand(
+    frame_dtype, series_dtype, labels, op
+):
+    frame = pd.DataFrame(
+        {"x": [1.0, np.nan], "z": [2.0, 3.0]}, dtype=frame_dtype
+    )
+    series = pd.Series(
+        range(2, 2 + len(labels)), index=labels, dtype=series_dtype
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = getattr(cudf.from_pandas(frame), op)(
+            cudf.from_pandas(series), axis="columns", fill_value=0.5
+        )
+    assert_eq(
+        actual, getattr(frame, op)(series, axis="columns", fill_value=0.5)
+    )

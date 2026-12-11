@@ -36,6 +36,8 @@ pd = xpd._fsproxy_slow
         operator.sub,
         operator.floordiv,
         operator.and_,
+        operator.or_,
+        operator.xor,
         operator.eq,
     ],
 )
@@ -67,7 +69,11 @@ def test_nullable_boolean_dataframe_series_broadcast(
             PANDAS_GE_31
             and not isinstance(left_dtype, pd.ArrowDtype)
             and not isinstance(right_dtype, pd.ArrowDtype)
-            and (op is not operator.and_ or left_bool and right_bool)
+            and (
+                op not in {operator.and_, operator.or_, operator.xor}
+                or left_bool
+                and right_bool
+            )
         )
         assert actual._fsproxy_state is (
             _State.FAST if supported else _State.SLOW
@@ -90,6 +96,18 @@ def test_nonnullable_boolean_equality_broadcast_stays_on_gpu():
 def test_aligned_null_free_boolean_bitwise_broadcast(op):
     frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
     series = pd.Series([True, False], index=["a", "b"], dtype="boolean")
+    actual = op(xpd.DataFrame(frame), xpd.Series(series))
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(actual._fsproxy_slow, op(frame, series))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="nullable Series broadcast")
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+def test_aligned_null_free_arrow_boolean_comparison(op):
+    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
+    series = pd.Series(
+        [True, False], index=frame.columns, dtype="bool[pyarrow]"
+    )
     actual = op(xpd.DataFrame(frame), xpd.Series(series))
     assert actual._fsproxy_state is _State.FAST
     assert_eq(actual._fsproxy_slow, op(frame, series))

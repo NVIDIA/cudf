@@ -3245,6 +3245,8 @@ class StringMethods(BaseAccessor):
             and isinstance(self._parent, cudf.Series)
             and self._column.is_all_null
         ):
+            if not sep:
+                raise ValueError("empty separator")
             data = {0: self._column.copy()} if len(self._column) else {}
             return self._return_or_inplace(data, expand=expand)
         return self._return_or_inplace(

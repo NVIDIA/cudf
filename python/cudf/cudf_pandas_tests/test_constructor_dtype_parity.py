@@ -10,6 +10,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError, _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 from cudf.testing import assert_eq
 
@@ -58,7 +59,7 @@ def test_shared_constructor_axes_have_independent_names(monkeypatch):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion policy"
 )
-def test_from_arrow_uses_pandas_conversion_policy():
+def test_from_arrow_uses_pandas_conversion_policy(monkeypatch):
     table = pa.table({"a": pa.array(["a", "b", None])})
     with ExitStack() as stack:
         with pytest.warns(
@@ -69,7 +70,42 @@ def test_from_arrow_uses_pandas_conversion_policy():
             )
         with disable_module_accelerator():
             expected = pd.DataFrame.from_arrow(table)
+        with monkeypatch.context() as patch:
+            patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+            with pytest.raises(
+                NotImplementedFallbackError, match="pandas dtype handling"
+            ):
+                xpd.DataFrame.from_arrow(table)
+        monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
         actual = xpd.DataFrame.from_arrow(table)
+        assert actual._fsproxy_state is _State.SLOW
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
     assert actual["a"].dtype == expected["a"].dtype
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion policy"
+)
+@pytest.mark.parametrize("values", [[1, 2], [1, None], ["a", None]])
+def test_from_arrow_supported_stays_on_gpu(values, monkeypatch):
+    table = pa.table({"a": values})
+    with disable_module_accelerator():
+        expected = pd.DataFrame.from_arrow(table)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(table)
+    assert actual._fsproxy_state is _State.FAST
+    assert actual._fsproxy_wrapped["a"].dtype == expected["a"].dtype
+    assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("box", ["frame", "series"])
+def test_pandas_byteorder_native_override_stays_on_gpu(box, monkeypatch):
+    source = pd.Series(np.array([1, 256], dtype=">i4"), name="a")
+    if box == "frame":
+        source = source.to_frame()
+    expected = pd.DataFrame(source, dtype="float64")
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame(source, dtype="float64")
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(actual._fsproxy_slow, expected)

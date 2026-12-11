@@ -44,6 +44,10 @@ def test_temporal_string_reindex_warning_and_dtype(dtype, value, frame):
         results.append(result)
         recorded.append([(type(w.message), str(w.message)) for w in caught])
     assert recorded[0] == recorded[1]
+    if dtype == "datetime64[ns]":
+        assert results[1]._fsproxy_state is _State.FAST
+        assert_eq(results[0], results[1]._fsproxy_slow)
+        return
     assert results[1]._fsproxy_state is _State.SLOW
     with (
         cudf.option_context("mode.pandas_compatible", True),

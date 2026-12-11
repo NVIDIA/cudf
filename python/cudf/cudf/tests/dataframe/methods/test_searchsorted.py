@@ -1,5 +1,6 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+import numpy as np
 import pytest
 
 import cudf
@@ -41,3 +42,10 @@ def test_search_sorted_dataframe_unequal_number_of_columns():
 
     with pytest.raises(ValueError, match="Mismatch number of columns"):
         base.searchsorted(values)
+
+
+def test_searchsorted_dataframe_timedelta_with_integer_ticks():
+    base = cudf.DataFrame({"t": np.array([1, 3], dtype="timedelta64[s]")})
+    values = cudf.DataFrame({"t": [2]})
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert base.searchsorted(values).tolist() == [1]

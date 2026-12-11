@@ -817,9 +817,39 @@ class MultiIndex(Index):
             ".where is not supported for MultiIndex operations"
         )
 
+    @staticmethod
+    def _is_row_mask(key) -> bool:
+        if isinstance(key, list):
+            return bool(key) and all(
+                isinstance(item, (bool, np.bool_)) for item in key
+            )
+        return (
+            not is_scalar(key)
+            and getattr(getattr(key, "dtype", None), "kind", None) == "b"
+        )
+
     @_performance_tracking
     def _compute_validity_mask(self, index, row_tuple, max_length):
         """Computes the valid set of indices of values in the lookup"""
+        if isinstance(row_tuple, tuple):
+            masks = [
+                as_column(key) for key in row_tuple if self._is_row_mask(key)
+            ]
+            if masks:
+                if any(len(mask) != max_length for mask in masks):
+                    raise ValueError(
+                        "cannot index with a boolean indexer that is not the same length as the index"
+                    )
+                remaining = tuple(
+                    slice(None) if self._is_row_mask(key) else key
+                    for key in row_tuple
+                )
+                indices = as_column(
+                    self._compute_validity_mask(index, remaining, max_length)
+                )
+                for mask in masks:
+                    indices = indices.apply_retention_mask(mask.take(indices))
+                return indices
         # An all-wildcard per-level key (every component ``slice(None)``, e.g.
         # ``df.loc[(slice(None), slice(None))]``) is an identity selection of
         # all rows. Handle it directly: skipping every component below would
@@ -1029,6 +1059,21 @@ class MultiIndex(Index):
                 result.index = index
             return result
 
+        if any(
+            is_list_like(key) or self._is_row_mask(key) for key in index_key
+        ):
+            # A nested selection keeps every level on pandas 3.0. Pandas
+            # 3.1 drops scalar levels only for list selectors without a
+            # slice or a positional row mask.
+            per_level = (
+                per_level
+                and PANDAS_GE_31
+                and not any(
+                    isinstance(key, slice) or self._is_row_mask(key)
+                    for key in index_key
+                )
+            )
+
         if per_level:
             # Series.loc / DataFrame "Form A" (a single per-level tuple): drop
             # exactly the levels selected by a SCALAR, positionally; keep the
@@ -1105,6 +1150,8 @@ class MultiIndex(Index):
                     _reject_sets(el)
 
         _reject_sets(row_tuple)
+        if is_scalar(row_tuple):
+            row_tuple = (row_tuple,)
         if isinstance(row_tuple, slice):
             if row_tuple.step == 0:
                 raise ValueError("slice step cannot be zero")
@@ -1146,7 +1193,8 @@ class MultiIndex(Index):
             # drop any slice(None) from the end:
             indexer = tuple(
                 itertools.dropwhile(
-                    lambda x: x == slice(None), reversed(indexer)
+                    lambda x: isinstance(x, slice) and x == slice(None),
+                    reversed(indexer),
                 )
             )[::-1]
 

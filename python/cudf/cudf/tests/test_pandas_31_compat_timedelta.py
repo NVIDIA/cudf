@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -55,3 +56,24 @@ def test_timedelta_sum_nat_boundary(unit):
     else:
         with np.errstate(invalid="ignore"):
             assert gs.sum() is ps.sum() is pd.NaT
+
+
+@pytest.mark.parametrize("value", [2**62, -(2**62)])
+@pytest.mark.parametrize("count", [2, 3])
+@pytest.mark.parametrize(
+    "dtype", [np.dtype("m8[ns]"), pd.ArrowDtype(pa.duration("ns"))]
+)
+def test_timedelta_series_sum_boundaries(value, count, dtype):
+    pser = pd.Series([value] * count, dtype=dtype)
+    gser = cudf.from_pandas(pser)
+    with np.errstate(invalid="ignore"):
+        try:
+            expected = pser.sum()
+        except ValueError as exc:
+            with pytest.raises(type(exc), match="overflow"):
+                gser.sum()
+        else:
+            if expected is pd.NaT:
+                assert gser.sum() is pd.NaT
+            else:
+                assert_eq(gser.sum(), expected)

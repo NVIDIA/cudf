@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -18,9 +19,13 @@ def test_get_dummies_all_string_storages(storage):
     assert_eq(pd.get_dummies(pdf), cudf.get_dummies(cudf.from_pandas(pdf)))
 
 
-def test_get_dummies_object_strings():
+@pytest.mark.parametrize(
+    "dtype",
+    [object, pd.ArrowDtype(pa.string()), pd.ArrowDtype(pa.large_string())],
+)
+def test_get_dummies_object_strings(dtype):
     pdf = pd.DataFrame(
-        {"a": pd.Series(["x", "y", "x"], dtype=object), "n": [1, 2, 3]}
+        {"a": pd.Series(["x", "y", "x"], dtype=dtype), "n": [1, 2, 3]}
     )
     with cudf.option_context("mode.pandas_compatible", True):
         assert_eq(cudf.get_dummies(cudf.from_pandas(pdf)), pd.get_dummies(pdf))

@@ -2528,3 +2528,50 @@ def test_csv_category_inference_quoting(dtype, rows, quoting):
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.read_csv(StringIO(data), dtype=dtype, quoting=quoting)
     assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("spec", ["scalar", "mapping", "positional"])
+@pytest.mark.parametrize("usecols", [None, [1, 2]])
+@pytest.mark.parametrize(
+    "rows", ["1.2-,NA\n001,002", "1.2-,NA", "NA,NA\n001,002"]
+)
+def test_csv_category_preserves_unparseable_numeric_tokens(
+    spec, usecols, rows
+):
+    data = (
+        "n,a,b\n" + "\n".join("99," + row for row in rows.splitlines()) + "\n"
+    )
+    expected_dtype = (
+        "category" if spec == "scalar" else {"a": "category", "b": "category"}
+    )
+    actual_dtype = (
+        [int, "category", "category"]
+        if spec == "positional"
+        else expected_dtype
+    )
+    expected = pd.read_csv(
+        StringIO(data), dtype=expected_dtype, usecols=usecols
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            StringIO(data), dtype=actual_dtype, usecols=usecols
+        )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("dtype", ["category", {"a": "category"}])
+@pytest.mark.parametrize("rows", ["10,NA\n20,001\n", "10,1.2-\n20,001\n"])
+def test_csv_category_recovery_respects_partial_names_and_positions(
+    dtype, rows
+):
+    options = {"names": ["a"], "usecols": [1], "dtype": dtype}
+    expected = pd.read_csv(StringIO(rows), **options)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(rows), **options)
+    assert_eq(expected, actual)

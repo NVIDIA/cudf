@@ -20,19 +20,22 @@ pd = xpd._fsproxy_slow
     "box", [list, tuple, lambda values: np.array(values, dtype=object)]
 )
 @pytest.mark.parametrize("dtype", [None, "datetime64[ns]"])
-def test_high_precision_datetime_constructor(box, dtype):
+@pytest.mark.parametrize("fraction", ["0000000", "000000001", "1234567891"])
+def test_high_precision_datetime_constructor(
+    box, dtype, fraction, monkeypatch
+):
     values = box(
         [
-            "2017-01-01 12:00:00.000000001",
+            f"2017-01-01 12:00:00.{fraction}",
             None,
-            "2017-01-02 12:00:00.000000009",
+            f"2017-01-02 12:00:00.{fraction}",
         ]
     )
     expected = pd.DatetimeIndex(values, dtype=dtype)
-    actual = xpd.DatetimeIndex(values, dtype=dtype)
-    assert actual._fsproxy_state is (
-        _State.SLOW if dtype is None else _State.FAST
-    )
+    with monkeypatch.context() as m:
+        m.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual = xpd.DatetimeIndex(values, dtype=dtype)
+    assert actual._fsproxy_state is _State.FAST
     assert_eq(actual._fsproxy_slow, expected)
     assert actual.dtype == expected.dtype
 

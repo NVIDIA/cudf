@@ -9,16 +9,19 @@ import inspect
 import operator
 import os
 import pickle
-import re
+from collections import deque
+from functools import cached_property
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 # cuGraph third party integration test, test_cugraph_from_pandas_adjacency,
 # fails without this pyarrow.dataset import
 # I suspect it relates to pyarrow's pandas-shim that gets imported
 # with this module https://github.com/NVIDIA/cudf/issues/14521#issue-2015198786
 import pyarrow.dataset as ds  # noqa: F401
+from pandas._config import using_string_dtype
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
 from pandas.compat._optional import import_optional_dependency
@@ -41,7 +44,10 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.api.extensions import no_default
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.dataframe import _resolve_join_suffixes
+from cudf.options import _env_get_bool
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -52,6 +58,7 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _raise_fallback_error,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
@@ -157,7 +164,7 @@ Timedelta = make_final_proxy_type(
     "Timedelta",
     _Unusable,
     pd.Timedelta,
-    bases=(datetime.timedelta,),
+    bases=(pd.Timedelta,),
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
@@ -319,9 +326,62 @@ def _slow_to_fast_dataframe(slow):
         for dtype in slow.dtypes
     ):
         raise AttributeError(
-            "Non-native byte-order DataFrames cannot use GPU storage"
+            "Non-native byte-order DataFrames cannot use GPU storage. Cast non-native columns to native byte order first."
         )
     return cudf.from_pandas(slow)
+
+
+def _dataframe_from_arrow(data):
+    if (
+        not isinstance(data, pa.Table)
+        or data.schema.pandas_metadata is not None
+    ):
+        raise NotImplementedError(
+            "Arrow conversion requires pandas schema handling"
+        )
+    for col in data.columns:
+        typ = col.type
+        if (
+            pa.types.is_floating(typ)
+            or pa.types.is_integer(typ)
+            or pa.types.is_boolean(typ)
+            and not col.null_count
+            or (pa.types.is_string(typ) or pa.types.is_large_string(typ))
+            and using_string_dtype()
+            or pa.types.is_timestamp(typ)
+            and typ.tz is None
+            or pa.types.is_duration(typ)
+        ):
+            continue
+        raise NotImplementedError(
+            "Arrow conversion requires pandas dtype handling"
+        )
+    result = cudf.DataFrame.from_arrow(data)
+    # pandas promotes plain Arrow integer columns containing nulls to float.
+    for name, col in zip(data.column_names, data.columns, strict=True):
+        if pa.types.is_integer(col.type) and col.null_count:
+            result._data[name] = result._data[name].astype(np.dtype("float64"))
+    return result
+
+
+@functools.wraps(pd.DataFrame.join)
+def _DataFrame_join(
+    self,
+    other,
+    on=None,
+    how="left",
+    lsuffix=no_default,
+    rsuffix=no_default,
+    sort=False,
+    validate=None,
+    *,
+    suffixes=no_default,
+):
+    # Resolve deprecated arguments once, even when pandas must retry the join.
+    suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
+    return _FastSlowAttribute("join").__get__(self, type(self))(
+        other, on=on, how=how, sort=sort, validate=validate, suffixes=suffixes
+    )
 
 
 DataFrame = make_final_proxy_type(
@@ -331,6 +391,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_dataframe,
     additional_attributes={
+        **({"join": _DataFrame_join} if PANDAS_GE_31 else {}),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -347,8 +408,11 @@ DataFrame = make_final_proxy_type(
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "plot": _FastSlowAttribute("plot", private=True),
         "sparse": _FastSlowAttribute("sparse", private=True),
-        # pandas' Arrow constructor applies its own dtype conversion policy.
-        "from_arrow": _FastSlowAttribute("from_arrow", private=PANDAS_GE_31),
+        "from_arrow": staticmethod(
+            _FunctionProxy(_dataframe_from_arrow, pd.DataFrame.from_arrow)
+        )
+        if PANDAS_GE_31
+        else _FastSlowAttribute("from_arrow"),
         "expanding": _FastSlowAttribute("expanding", private=True),
         "_AXIS_LEN": _FastSlowAttribute("_AXIS_LEN", private=True),
         "_AXIS_TO_AXIS_NUMBER": _FastSlowAttribute(
@@ -481,22 +545,6 @@ def _Index_values(self):
 
 
 def _construct_index(cls, args, kwargs):
-    if cls is cudf.DatetimeIndex and kwargs.get("dtype") is None:
-        data = args[0] if args else kwargs.get("data")
-        if (
-            isinstance(data, (list, tuple))
-            or (
-                isinstance(data, np.ndarray)
-                and data.ndim == 1
-                and data.dtype == np.dtype("object")
-            )
-        ) and any(
-            isinstance(value, str) and re.search(r"\.[0-9]{7,}", value)
-            for value in data
-        ):
-            raise NotImplementedError(
-                "Inferring high-precision datetime strings requires pandas"
-            )
     if PANDAS_GE_31 and cls is cudf.Index:
         data = args[0] if args else kwargs.get("data")
         dtype = args[1] if len(args) > 1 else kwargs.get("dtype")
@@ -723,6 +771,33 @@ CategoricalDtype = make_final_proxy_type(
     },
 )
 
+
+def _inferred_freq(self):
+    index = self._fsproxy_wrapped
+    if self._fsproxy_state is _State.FAST:
+        try:
+            if (
+                not isinstance(index, cudf.DatetimeIndex)
+                or index.tz is not None
+            ):
+                raise NotImplementedError(
+                    "Frequency inference requires pandas"
+                )
+            if len(index) < 3:
+                return None
+            if not isinstance(index.inferred_freq, pd.offsets.Tick):
+                raise NotImplementedError("Cannot infer a fixed interval")
+            # cuDF checked the full index. Three timestamps suffice for
+            # pandas to canonicalize fixed ticks (e.g. 24h to D).
+            index = pd.DatetimeIndex(index[:3]._column.to_arrow().to_pandas())
+        except NotImplementedError as err:
+            if _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
+                _raise_fallback_error(err, "inferred_freq")
+            # A warning promoted to an error must leave the receiver fast.
+            index = self._fsproxy_fast_to_slow()
+    return index.inferred_freq
+
+
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
@@ -731,9 +806,9 @@ DatetimeIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
-        "inferred_freq": _FastSlowAttribute(
-            "inferred_freq", private=PANDAS_GE_31
-        ),
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "rename": _Index_rename,
@@ -784,9 +859,9 @@ TimedeltaIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
-        "inferred_freq": _FastSlowAttribute(
-            "inferred_freq", private=PANDAS_GE_31
-        ),
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "rename": _Index_rename,
@@ -1753,6 +1828,18 @@ def _find_user_frame(level=0):
             skip += 1
         frame = frame.f_back
     raise RuntimeError("Could not find the user's frame.")
+
+
+class _ConcatProxy(_FunctionProxy):
+    def __call__(self, objs, *args, **kwargs):
+        # Unwrap deque elements only for concat. A deque captured by a user
+        # callback must retain its identity, elements and mutations.
+        if type(objs) is deque:
+            objs = list(objs)
+        return super().__call__(objs, *args, **kwargs)
+
+
+register_proxy_func(pd.concat)(_ConcatProxy(cudf.concat, pd.concat))
 
 
 _eval_func = _FunctionProxy(_Unusable(), pd.eval)

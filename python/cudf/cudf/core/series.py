@@ -345,7 +345,7 @@ class _SeriesLocIndexer(_FrameIndexer):
                 and not isinstance(self._frame.index, cudf.MultiIndex)
                 and is_scalar(value)
             ):
-                self.append_new_row(key, value, column=True)
+                self.append_new_row(key, value)
                 return
             else:
                 raise e
@@ -418,9 +418,7 @@ class _SeriesLocIndexer(_FrameIndexer):
                     )
                 aligned = arg.reindex(self._frame.index)
                 return Series._from_column(aligned._column)
-            col = as_column(arg)
-            if self._frame.index.dtype.kind == "M":
-                indexing_utils._warn_pandas_31_date_indexer(arg, infer=True)
+            col = indexing_utils._as_indexer_column(self._frame.index, arg)
             if col.dtype.kind == "b":
                 return Series._from_column(col)
             else:
@@ -432,6 +430,10 @@ class _SeriesLocIndexer(_FrameIndexer):
                         indices[indices.isnull()].index.to_pandas().tolist()
                     )
                     raise KeyError(f"{missing} not in the index.")
+                if self._frame.index.dtype.kind == "M":
+                    indexing_utils._warn_pandas_31_date_indexer(
+                        arg, infer=True
+                    )
                 return indices
 
 
@@ -445,9 +447,9 @@ class _SeriesAtIndexer(_SeriesLocIndexer):
 
     @_performance_tracking
     def __setitem__(self, key, value):
-        indexing_utils.validate_scalar_key(
-            key, "Invalid call for scalar access (getting)!"
-        )
+        labels = key if isinstance(key, tuple) else (key,)
+        if any(not is_scalar(label) for label in labels):
+            raise indexing_utils.invalid_at_indexer(key)
         if indexing_utils.is_expanding_at(self._frame, key):
             return indexing_utils.set_at_via_loc(self._frame, key, value)
         return super().__setitem__(key, value)

@@ -3,6 +3,7 @@
 
 import warnings
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -91,3 +92,119 @@ def test_at_expansion_warning_as_error_leaves_input_intact(kind):
         with pytest.raises(pd.errors.Pandas4Warning, match="Setting a value"):
             actual.at[key] = 2
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("label", [float("nan"), "a"])
+def test_at_expansion_resolves_column_label(label):
+    expected = pd.DataFrame({label: [1]})
+    actual = cudf.from_pandas(expected)
+    key = np.nan if pd.isna(label) else label
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        expected.at[1, key] = 7
+        actual.at[1, key] = 7
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("key", [0, 1, (1,), (1, "a", "b")])
+@pytest.mark.parametrize("value", [7, [6, 7]])
+def test_dataframe_at_requires_row_and_column(key, value):
+    expected = pd.DataFrame({"a": [1], "b": [2]})
+    actual = cudf.from_pandas(expected)
+    with pytest.raises((pd.errors.InvalidIndexError, ValueError)) as err:
+        expected.at[key] = value
+    with pytest.raises(type(err.value)) as actual_err:
+        actual.at[key] = value
+    assert str(actual_err.value) == str(err.value)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+@pytest.mark.parametrize("role", ["existing", "assigned", "unselected"])
+@pytest.mark.parametrize(
+    "dtype,wide",
+    [
+        ("int64", 2**53 + 1),
+        ("int64", -(2**53 + 1)),
+        ("uint64", 2**64 - 1),
+    ],
+)
+@pytest.mark.parametrize("compatible", [False, True])
+def test_wide_integers_survive_partial_expansion(
+    indexer, role, dtype, wide, compatible
+):
+    original = wide if role != "assigned" else 1
+    column = "b" if role == "unselected" else "a"
+    value = np.dtype(dtype).type(wide if role == "assigned" else 7)
+    expected = pd.DataFrame(
+        {"a": pd.Series([original], dtype=dtype), "b": [2]}
+    )
+    actual = cudf.from_pandas(expected)
+    key = (1, [column]) if indexer == "loc" else (1, column)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        with cudf.option_context("mode.pandas_compatible", compatible):
+            getattr(actual, indexer)[key] = value
+        if compatible and (not PANDAS_GE_31 or role == "unselected"):
+            # These cases materialize an actual floating-point column in pandas.
+            getattr(expected, indexer)[key] = value
+            assert_eq(expected, actual)
+        else:
+            assert actual["a"].dtype == np.dtype(dtype)
+            assert actual["a"].to_arrow().to_pylist() == [
+                original,
+                None if role == "unselected" else int(value),
+            ]
+
+
+@pytest.mark.parametrize("row", [0, 1])
+def test_at_new_column_preserves_wide_integer(row):
+    original = cudf.DataFrame({"a": [1]})
+    wide = np.uint64(2**64 - 1)
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        original.at[row, "new"] = wide
+    assert original["new"].dtype == np.dtype("uint64")
+    assert original["new"].to_arrow().to_pylist() == [None] * row + [int(wide)]
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+def test_wide_integer_incompatible_expansion_is_atomic(indexer):
+    expected = pd.DataFrame({"a": [1], "b": [2**53 + 1]})
+    actual = cudf.from_pandas(expected)
+    key = (1, ["b"]) if indexer == "loc" else (1, "b")
+    with pytest.raises(TypeError, match="Cannot promote wide integers"):
+        getattr(actual, indexer)[key] = 0.5
+    assert_eq(expected, actual)
+
+
+def test_exactly_representable_wide_integer_can_promote():
+    actual = cudf.DataFrame({"a": [2**54]})
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        actual.at[1, "a"] = 0.5
+    assert actual["a"].to_arrow().to_pylist() == [2**54, 0.5]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("frame", [False, True])
+def test_at_expanding_incompatible_dtype_warns_in_pandas_order(frame):
+    expected = pd.DataFrame({"x": [1]}) if frame else pd.Series([1])
+    actual = cudf.from_pandas(expected)
+    key = (1, "x") if frame else 1
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter("always")
+        expected.at[key] = 1.5
+    original = actual.copy(deep=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        with pytest.raises(pd.errors.Pandas4Warning, match="Setting a value"):
+            actual.at[key] = 1.5
+    assert_eq(original, actual)
+    with warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter("always")
+        actual.at[key] = 1.5
+    assert [str(w.message) for w in actual_warnings] == [
+        str(w.message) for w in expected_warnings
+    ]
+    assert_eq(expected, actual)

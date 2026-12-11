@@ -29,22 +29,6 @@ if TYPE_CHECKING:
 class _Resampler(GroupBy):
     grouping: "_ResampleGrouping"
 
-    def __getitem__(self, key):
-        if (
-            PANDAS_GE_31
-            and get_option("mode.pandas_compatible")
-            and isinstance(key, tuple)
-        ):
-            # pandas interprets tuples as deprecated multi-column selection,
-            # including when a tuple is also a genuine column label.
-            result = DataFrameResampler(self.obj[list(key)], self.grouping)
-            _warn_pandas_31_deprecation(
-                "Passing a tuple to __getitem__ is deprecated and "
-                "will raise a KeyError in a future version. Use a list instead."
-            )
-            return result
-        return super().__getitem__(key)
-
     def __init__(self, obj, by, axis=None, kind=None):
         if not isinstance(by, _ResampleGrouping):
             by = _ResampleGrouping(obj, by)
@@ -183,7 +167,32 @@ class _Resampler(GroupBy):
 
 
 class DataFrameResampler(_Resampler, DataFrameGroupBy):
-    pass
+    def __getitem__(self, key):
+        if (
+            PANDAS_GE_31
+            and get_option("mode.pandas_compatible")
+            and isinstance(key, tuple)
+        ):
+            # pandas interprets tuples as deprecated multi-column selection,
+            # including when a tuple is also a genuine column label.
+            columns = self.obj.columns
+            if len(columns.intersection(key)) != len(set(key)):
+                missing = list(set(key).difference(columns))
+                raise KeyError(f"Columns not found: {str(missing)[1:-1]}")
+            selected = self.obj[list(key)]
+            if len(selected) != len(self.obj):
+                # pandas can treat a boolean tuple as a row mask while
+                # retaining the original bins. Aggregation is pandas-specific.
+                raise NotImplementedError(
+                    "Boolean tuple selection changes the resampler's row count"
+                )
+            result = DataFrameResampler(selected, self.grouping)
+            _warn_pandas_31_deprecation(
+                "Passing a tuple to __getitem__ is deprecated and "
+                "will raise a KeyError in a future version. Use a list instead."
+            )
+            return result
+        return super().__getitem__(key)
 
 
 class SeriesResampler(_Resampler, SeriesGroupBy):

@@ -268,7 +268,7 @@ class CategoricalColumn(ColumnBase):
             )
             if nullable_left and not arrow_left:
                 result = result.set_mask(
-                    *(self.notnull() & other.notnull()).as_mask()
+                    *(self.is_valid() & other.is_valid()).as_mask()
                 )
         else:
             values = self._get_decategorized_column()

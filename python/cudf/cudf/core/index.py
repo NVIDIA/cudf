@@ -96,16 +96,25 @@ if TYPE_CHECKING:
     from cudf.core.tools.datetimes import DateOffset
 
 
+def _as_indexer_column(index, key):
+    if (
+        index.dtype.kind == "M"
+        and isinstance(key, np.ndarray)
+        and key.ndim == 1
+        and key.dtype == np.dtype("object")
+        and infer_dtype(key, skipna=True) == "date"
+    ):
+        # as_column can infer date storage from a Python sequence.
+        key = key.tolist()
+    return as_column(key)
+
+
 def _warn_pandas_31_date_indexer(indexer, *, infer: bool) -> None:
     if (
         PANDAS_GE_31
         and isinstance(indexer, (list, tuple, np.ndarray))
         and infer_dtype(indexer, skipna=True) == "date"
     ):
-        if cudf.get_option("mode.pandas_compatible"):
-            raise NotImplementedError(
-                "Deprecated Python-date indexing requires pandas coercion semantics"
-            )
         _warn_pandas_31_deprecation(
             "Inferring datetime64 from data containing datetime.date objects "
             "is deprecated. In a future version, these will be left as object "
@@ -851,26 +860,22 @@ class Index(SingleColumnFrame):
             self_kind = self.dtype.kind
             other_kind = other.dtype.kind
 
-            if (
-                (self_kind in "Mm" or other_kind in "Mm")
-                and self_kind != other_kind
-                and not isinstance(self.dtype, CategoricalDtype)
-                and not isinstance(other.dtype, CategoricalDtype)
-            ):
-                # datetime/timedelta + any other kind results in object
-                # dtype for union in pandas, which cudf cannot represent;
-                # the non-empty merge path already refuses these pairs.
-                # Categorical operands are excluded because the merge
-                # decategorizes them, matching pandas.
-                raise MixedTypeError("Cannot perform union with mixed types")
-            if (
-                self_kind == "M"
-                and other_kind == "M"
-                and isinstance(self.dtype, pd.DatetimeTZDtype)
-                != isinstance(other.dtype, pd.DatetimeTZDtype)
-            ):
-                # tz-naive + tz-aware results in object dtype in pandas.
-                raise MixedTypeError("Cannot perform union with mixed types")
+            if self_kind in "Mm" or other_kind in "Mm":
+                # The merge decategorizes its keys. Inspect their value
+                # dtypes before it can stringify timestamps or timedeltas.
+                left, right = (
+                    dtype.categories.dtype
+                    if isinstance(dtype, CategoricalDtype)
+                    else dtype
+                    for dtype in (self.dtype, other.dtype)
+                )
+                if left.kind != right.kind or (
+                    isinstance(left, pd.DatetimeTZDtype)
+                    != isinstance(right, pd.DatetimeTZDtype)
+                ):
+                    raise MixedTypeError(
+                        "Cannot perform union with mixed types"
+                    )
 
             if (self_kind == "b" and other_kind != "b") or (
                 self_kind != "b" and other_kind == "b"
@@ -1950,9 +1955,11 @@ class Index(SingleColumnFrame):
         if isinstance(target, (list, tuple)) and method is not None:
             needle = as_column(target, nan_as_null=False).nans_to_nulls()
         else:
-            needle = as_column(target)
+            needle = _as_indexer_column(self, target)
         if self.dtype.kind == "M":
-            _warn_pandas_31_date_indexer(target, infer=False)
+            _warn_pandas_31_date_indexer(
+                target, infer=isinstance(target, np.ndarray)
+            )
         result = as_column(
             -1,
             length=len(needle),
@@ -3072,6 +3079,11 @@ class RangeIndex(Index):
         result = super().take(
             indices, axis=axis, allow_fill=allow_fill, fill_value=fill_value
         )
+        if len(result) == 1 and not result._column.has_nulls():
+            start = int(result[0])
+            return type(self)(
+                start, start + self.step, self.step, name=self.name
+            )
         return cast("Self", self._try_reconstruct_range_index(result))
 
     @_performance_tracking
@@ -3733,7 +3745,8 @@ class DatetimeIndex(Index):
 
         name = _getdefault_name(data, name=name)
 
-        data = as_column(data)
+        # Frequency belongs to the index. Convert its values separately.
+        data = as_column(data.array if was_pd_index else data)
         if data.dtype.kind == "b":
             raise ValueError(
                 "Boolean data cannot be converted to a DatetimeIndex"
@@ -3756,13 +3769,12 @@ class DatetimeIndex(Index):
                 else:
                     data = data.astype(dtype)
         elif data.dtype.kind != "M":
-            if is_dtype_obj_string(data.dtype):
-                # Pandas's array_to_datetime falls back to [s] when no
-                # concrete (non-NaT) datetime is observed — empty input or
-                # an all-NaT/None array (pandas-dev/pandas#55901). Otherwise
-                # parsed strings land on [us].
-                if len(data) == 0 or data.null_count == len(data):
+            if isinstance(data, StringColumn):
+                if data.is_all_null:
                     target_unit = "s"
+                elif data.contains_re(r"\.[0-9]{7}", flags=0).any():
+                    # pandas infers ns even when the extra digits are zero.
+                    target_unit = "ns"
                 else:
                     target_unit = "us"
                 data = data.astype(np.dtype(f"datetime64[{target_unit}]"))
@@ -3862,6 +3874,8 @@ class DatetimeIndex(Index):
 
     def __getitem__(self, index):
         value = super().__getitem__(index)
+        if isinstance(index, slice) and self._freq is not None:
+            value._freq = self._freq * (index.step or 1)
         if isinstance(value, np.datetime64):
             return pd.Timestamp(value)
         return value

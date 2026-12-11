@@ -10,7 +10,6 @@ import operator
 import pickle
 import types
 import warnings
-from collections import deque
 from collections.abc import Callable, Iterator, Mapping, Sequence
 from enum import IntEnum
 from typing import Any, Literal
@@ -1014,21 +1013,10 @@ class _FinalProxy(_FastSlowProxy):
                 fold=value.fold,
             )
         elif base_class is datetime.timedelta:
-            try:
-                days = value.days
-            except (OverflowError, ValueError):
-                return value
-            if (
-                not datetime.timedelta.min.days
-                <= days
-                <= datetime.timedelta.max.days
-            ):
-                return value
-            proxy = base_class.__new__(
-                cls,
-                days=days,
-                seconds=value.seconds,
-                microseconds=value.microseconds,
+            # Preserve pandas' resolution and tick value in the C-level
+            # scalar that unproxied timestamps use for arithmetic.
+            proxy = cls._fsproxy_slow_type._from_value_and_reso.__func__(
+                cls, value._value, value._creso
             )
         else:
             raise TypeError(
@@ -1647,7 +1635,7 @@ def _transform_arg(
         return typ
     elif isinstance(arg, types.ModuleType) and attribute_name in arg.__dict__:
         return arg.__dict__[attribute_name]
-    elif isinstance(arg, list) or type(arg) is deque:
+    elif isinstance(arg, list):
         transformed_list = [
             _transform_arg(a, attribute_name, seen) for a in arg
         ]
@@ -1664,8 +1652,6 @@ def _transform_arg(
             # _replace_closurevars' unchanged-check so the original
             # function object is never passed through.
             return arg
-        if type(arg) is deque:
-            return deque(transformed_list, maxlen=arg.maxlen)
         # Pass an iterator rather than the materialized list so list
         # subclasses see the same non-list iterable constructor argument
         # they always received here.

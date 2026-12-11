@@ -46,6 +46,7 @@ def test_index_removing_timezone_rejects_wrap(ticks, timezone):
     values = np.array([ticks], dtype="int64").view("M8[ns]")
     expected = pd.DatetimeIndex(values).tz_localize("UTC").tz_convert(timezone)
     actual = xpd.DatetimeIndex(values).tz_localize("UTC").tz_convert(timezone)
+    assert isinstance(actual._fsproxy_wrapped, cudf.DatetimeIndex)
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         expected.tz_localize(None)
     with pytest.raises(pd.errors.OutOfBoundsDatetime):

@@ -109,3 +109,47 @@ def test_mixed_arrow_comparison_preserves_valid_nan(distinguish, reverse):
             left, right = right, left
             actual_left, actual_right = actual_right, actual_left
         assert_eq(actual_left == actual_right, left == right)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN/NA semantics"
+)
+@pytest.mark.parametrize("distinguish", [True, False])
+def test_arrow_arithmetic_result_validity(distinguish):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        source = pd.Series([np.nan, None, 3.0], dtype="double[pyarrow]")
+        result = cudf.from_pandas(source, nan_as_null=False) + 1.0
+        expected = source + 1.0
+        assert_eq(result, expected)
+        assert (
+            result.to_arrow().is_valid().to_pylist()
+            == expected.array.__arrow_array__().is_valid().to_pylist()
+        )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN/NA semantics"
+)
+@pytest.mark.parametrize("op", ["sum", "min", "max"])
+@pytest.mark.parametrize(
+    "values",
+    [[np.nan, 2.0, 0.0], [np.nan, None], [np.nan, np.nan], [None, None]],
+)
+@pytest.mark.parametrize("skipna", [False, True])
+def test_arrow_reductions_preserve_valid_nan(op, values, skipna):
+    with (
+        pd.option_context("future.distinguish_nan_and_na", True),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        source = pd.Series(values, dtype="double[pyarrow]")
+        actual = getattr(cudf.from_pandas(source, nan_as_null=False), op)(
+            skipna=skipna
+        )
+        expected = getattr(source, op)(skipna=skipna)
+        if expected is pd.NA:
+            assert actual is pd.NA
+        else:
+            np.testing.assert_equal(actual, expected)

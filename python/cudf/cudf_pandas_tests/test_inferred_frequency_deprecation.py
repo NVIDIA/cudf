@@ -8,6 +8,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError, _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 if not LOADED:
@@ -65,11 +66,13 @@ def test_inferred_frequency_warning_as_error_and_option_change(kind):
     with disable_module_accelerator():
         expected_index = _index(pd, kind, "D")
     index = _index(xpd, kind, "D")
+    initial_state = index._fsproxy_state
     with pd.option_context("future.infer_freq_returns_offset", None):
         with warnings.catch_warnings():
             warnings.simplefilter("error", pd.errors.Pandas4Warning)
             with pytest.raises(pd.errors.Pandas4Warning, match="BaseOffset"):
                 _ = index.inferred_freq
+            assert index._fsproxy_state is initial_state
             with disable_module_accelerator():
                 with pytest.raises(
                     pd.errors.Pandas4Warning, match="BaseOffset"
@@ -94,3 +97,16 @@ def test_anchored_inferred_frequency(frequency, option):
         actual, actual_warnings = _capture(xpd.DatetimeIndex(expected_index))
     assert actual == expected
     assert actual_warnings == expected_warnings
+
+
+def test_inferred_frequency_respects_strict_dispatch(monkeypatch):
+    dates = xpd.date_range("2020-01-01", periods=5, freq="24h")
+    durations = xpd.TimedeltaIndex([0, 1, 2], dtype="timedelta64[s]")
+    assert durations._fsproxy_state is _State.FAST
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pd.option_context("future.infer_freq_returns_offset", False):
+        assert dates.inferred_freq == "D"
+        with pytest.raises(NotImplementedFallbackError):
+            _ = durations.inferred_freq
+    assert dates._fsproxy_state is _State.FAST
+    assert durations._fsproxy_state is _State.FAST

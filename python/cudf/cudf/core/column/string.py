@@ -415,6 +415,13 @@ class StringColumn(ColumnBase, Scannable):
         else:
             # infer on host from the first not na element
             format = infer_format(not_null.element_indexing(0))
+            if re.search(r"%[0-9]{2,}f", format):
+                # libcudf accepts up to nine fractional digits; pandas
+                # truncates finer precision when parsing timestamps.
+                format = re.sub(r"%[0-9]{2,}f", "%9f", format)
+                return self.replace_with_backrefs(
+                    r"(\.[0-9]{9})[0-9]+", r"\1"
+                ).strptime(dtype, format)  # type: ignore[return-value]
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:

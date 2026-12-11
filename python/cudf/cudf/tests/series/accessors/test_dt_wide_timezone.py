@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -68,3 +69,25 @@ def test_calendar_access_preserves_dst_fold_instants():
     actual = cudf.from_pandas(expected)
     assert actual.quarter.to_arrow().to_pylist() == expected.quarter.tolist()
     assert_eq(expected, actual.to_pandas())
+
+
+@pytest.mark.parametrize("zone", ["America/Cuiaba", "Canada/Yukon"])
+@pytest.mark.parametrize("unit", ["s", "ns"])
+def test_localize_uses_historical_transitions_for_stored_utc(zone, unit):
+    wall = pd.Series(
+        [
+            "2018-03-11 01:30:00",
+            "2018-03-11 03:00:00",
+            "2018-11-04 02:30:00",
+            None,
+        ],
+        dtype=f"datetime64[{unit}]",
+    )
+    expected = wall.dt.tz_localize(zone, ambiguous="NaT", nonexistent="NaT")
+    actual = cudf.from_pandas(wall).dt.tz_localize(zone)
+    assert (
+        actual.to_arrow()
+        .cast(pa.int64())
+        .equals(pa.Array.from_pandas(expected).cast(pa.int64()))
+    )
+    assert_eq(actual, expected)

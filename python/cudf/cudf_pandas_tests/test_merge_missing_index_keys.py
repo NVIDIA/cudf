@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import numpy as np
 import pandas as xpd
 import pytest
@@ -59,3 +61,51 @@ def test_merge_matches_missing_multiindex_keys(
         expected = expected_index.merge(expected_columns, how=how, **args)
         actual = actual_index.merge(actual_columns, how=how, **args)
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 missing MultiIndex merge keys"
+)
+@pytest.mark.parametrize("index_side", ["left", "right"])
+@pytest.mark.parametrize("how", ["left", "inner", "right", "outer"])
+def test_mixed_merge_retains_nan_and_widens_unmatched_keys(
+    index_side, how, monkeypatch
+):
+    def merge(module):
+        data = module.DataFrame(
+            {"key": np.array([1.0, np.nan], dtype="float32"), "group": [1, 1]}
+        )
+        index = module.MultiIndex.from_arrays(
+            [[1.0, np.nan, 1e100], [1, 1, 1]], names=["key", "group"]
+        )
+        indexed = module.DataFrame({"value": [1, 2, 3]}, index=index)
+        if index_side == "right":
+            return data.merge(
+                indexed,
+                left_on=["key", "group"],
+                right_index=True,
+                how=how,
+            )
+        return indexed.merge(
+            data, left_index=True, right_on=["key", "group"], how=how
+        )
+
+    expected = merge(pd)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    result = merge(xpd)
+    key = result._fsproxy_fast["key"]._column
+    assert key.null_count == 0
+    assert key.nan_count == 1
+    assert_eq(expected, result._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="legacy join suffix warnings")
+def test_failing_join_warns_once_before_fallback():
+    for module in (pd, xpd):
+        frame = module.DataFrame({"x": [1]})
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="columns overlap"):
+                frame.join(frame, lsuffix="")
+        assert len(seen) == 1
+        assert seen[0].category is pd.errors.Pandas4Warning

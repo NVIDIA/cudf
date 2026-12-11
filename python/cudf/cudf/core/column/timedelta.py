@@ -406,6 +406,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
                 dtype,
                 "%H:%M:%S",
                 has_fraction=self.time_unit != "s",
+                pad_whole_seconds=False,
             )
             return days.concatenate(
                 [clock], " days ", None
@@ -427,6 +428,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
             dtype,
             "%D days %H:%M:%S" if has_subday or has_fraction else "%D days",
             has_fraction=has_fraction,
+            pad_whole_seconds=PANDAS_GE_31,
         )
 
     def _as_string_pandas_compat(
@@ -435,6 +437,7 @@ class TimeDeltaColumn(TemporalBaseColumn):
         fmt: str,
         *,
         has_fraction: bool,
+        pad_whole_seconds: bool,
     ) -> StringColumn:
         """Convert to string using pandas-compatible formatting."""
         with self.access(mode="read", scope="internal"):
@@ -466,10 +469,9 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     r"\1",
                 )
 
-            # Drop fully-zero fractional seconds on rows that
-            # have no sub-second component (keeps HH:MM:SS for
-            # mixed columns).
-            if PANDAS_GE_31:
+            # pandas 3.1 pads whole seconds in NumPy-backed arrays with
+            # fractional values. Arrow durations use scalar formatting.
+            if pad_whole_seconds:
                 plc_result = plc.strings.replace_re.replace_with_backrefs(
                     plc_result,
                     plc.strings.regex_program.RegexProgram.create(
@@ -507,21 +509,30 @@ class TimeDeltaColumn(TemporalBaseColumn):
         values = self.astype(self._UNDERLYING_DTYPE)
         valid_count = len(self) - self.null_count
         if (
-            PANDAS_GE_31
+            not isinstance(self.dtype, pd.ArrowDtype)
             and valid_count >= max(min_count, 1)
             and (skipna or not self.has_nulls())
         ):
             lower, upper = np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max
             lo, hi = values.minmax()
-            if int(lo) * valid_count < lower or int(hi) * valid_count > upper:
-                # An int64 reduction can wrap. Only potentially overflowing
-                # inputs need an exact wider accumulator; opposite signs may
-                # cancel and still produce a valid timedelta.
-                total = values.astype(Decimal128Dtype(38, 0)).sum()
-                if total < lower or total > upper:
-                    raise pd.errors.OutOfBoundsTimedelta(
-                        "overflow in timedelta operation"
-                    )
+            minimum = int(lo) * valid_count
+            maximum = int(hi) * valid_count
+            if PANDAS_GE_31:
+                if minimum < lower or maximum > upper:
+                    # Opposite signs may cancel, so check the exact sum.
+                    total = values.astype(Decimal128Dtype(38, 0)).sum()
+                    if total < lower or total > upper:
+                        raise pd.errors.OutOfBoundsTimedelta(
+                            "overflow in timedelta operation"
+                        )
+            elif max(abs(float(minimum)), abs(float(maximum))) >= float(upper):
+                # pandas 3.0 reduces durations as float64. Its rounded int64
+                # boundary converts to NaT; larger magnitudes raise.
+                magnitude = abs(values.astype(np.dtype("float64")).sum())
+                if magnitude > float(upper):
+                    raise ValueError("overflow in timedelta operation")
+                if magnitude == float(upper):
+                    return pd.NaT
         return self._PD_SCALAR(
             values.sum(skipna=skipna, min_count=min_count, **kwargs),
             unit=self.time_unit,

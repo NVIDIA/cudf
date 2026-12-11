@@ -2,8 +2,11 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import operator
+from decimal import Decimal
 
+import numpy as np
 import pandas as xpd
+import pyarrow as pa
 import pytest
 
 from cudf.pandas import LOADED
@@ -83,3 +86,49 @@ def test_categorical_comparison_with_missing_boolean(dtype):
             TypeError, match="boolean value of NA is ambiguous"
         ):
             lhs == rhs
+
+
+@pytest.mark.parametrize("op", [operator.eq, operator.ne])
+@pytest.mark.parametrize("categorical_left", [False, True])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        "bool",
+        "int64",
+        "float64",
+        "Int64",
+        "Float64",
+        "int64[pyarrow]",
+        "double[pyarrow]",
+    ],
+)
+def test_decimal_categories_compare_numeric_values_on_fallback(
+    op, categorical_left, dtype
+):
+    categories = pd.Series(
+        pd.Categorical.from_codes(
+            [0, 1, 2, 3, -1],
+            pd.Index(
+                [
+                    Decimal("0.1"),
+                    Decimal("1.0"),
+                    Decimal("9007199254740993.0"),
+                    Decimal("1.5"),
+                ],
+                dtype=pd.ArrowDtype(pa.decimal128(18, 1)),
+            ),
+        )
+    )
+    if dtype == "bool":
+        values = [True, True, False, True, False]
+    elif "float" in dtype.lower() or "double" in dtype:
+        values = [0.1, 1.0, 9007199254740992.0, 1.5, np.nan]
+    else:
+        values = [0, 1, 9007199254740993, 1, 2]
+    numbers = pd.Series(values, dtype=dtype)
+    left, right = (
+        (categories, numbers) if categorical_left else (numbers, categories)
+    )
+    actual = op(xpd.Series(left), xpd.Series(right))
+    assert actual._fsproxy_state is _State.SLOW
+    assert_eq(actual._fsproxy_slow, op(left, right))

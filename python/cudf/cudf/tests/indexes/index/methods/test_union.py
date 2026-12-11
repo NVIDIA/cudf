@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
@@ -71,3 +71,28 @@ def test_union_unsigned_vs_signed(
     with cudf.option_context("mode.pandas_compatible", True):
         with pytest.raises(cudf.errors.MixedTypeError):
             idx1.union(idx2)
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+@pytest.mark.parametrize(
+    "temporal",
+    [
+        pd.date_range("2024-01-01", periods=3),
+        pd.date_range("2024-01-01", periods=3, tz="UTC"),
+        pd.timedelta_range("1 day", periods=3),
+    ],
+)
+def test_union_temporal_with_categorical(temporal, reverse):
+    idx = cudf.from_pandas(temporal)
+    strings = cudf.CategoricalIndex(["a", "b"])
+    left, right = (strings, idx) if reverse else (idx, strings)
+    with pytest.raises(cudf.errors.MixedTypeError):
+        left.union(right)
+
+    matching = pd.CategoricalIndex(temporal[1:])
+    temporal = temporal[:2]
+    lhs, rhs = (matching, temporal) if reverse else (temporal, matching)
+    assert_eq(
+        lhs.union(rhs),
+        cudf.from_pandas(lhs).union(cudf.from_pandas(rhs)),
+    )

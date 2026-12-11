@@ -849,7 +849,11 @@ cdef class SinkInfo:
         The file is truncated when opened and remains open while the sink or
         any writer options referencing it are alive.
         """
-        cdef string filepath = os.fsencode(path)
+        # Match the path normalization and UTF-8 encoding in SinkInfo([path]).
+        cdef str filename = (
+            os.path.expanduser(path) if isinstance(path, os.PathLike) else path
+        )
+        cdef string filepath = filename.encode()
         cdef SinkInfo result = SinkInfo.__new__(SinkInfo)
         cdef unique_ptr[data_sink] file_sink
         with nogil:

@@ -7,6 +7,8 @@ import pandas as pd
 import pyarrow as pa
 import pytest
 
+from rmm.statistics import get_statistics, statistics
+
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.testing import assert_eq
@@ -842,3 +844,19 @@ def test_dataframe_series_boolean_unsupported_arithmetic(op):
         op(pdf, psr)
     with pytest.raises((TypeError, NotImplementedError)):
         op(cudf.from_pandas(pdf), cudf.from_pandas(psr))
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 nullable Series broadcast"
+)
+def test_nullable_series_broadcast_peak_memory():
+    values = np.arange(16384, dtype="int64")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame({i: values for i in range(32)}, dtype="Int64")
+        other = cudf.Series(range(32), dtype="Int64", index=frame.columns)
+        with statistics():
+            result = frame + other
+            counts = get_statistics()
+        # Temporary GPU columns should not occupy another entire result frame.
+        assert counts.peak_bytes - counts.current_bytes < values.nbytes * 4
+        assert result.iloc[-1, -1] == values[-1] + 31

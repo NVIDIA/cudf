@@ -102,7 +102,7 @@ def test_categorical_comparison_with_missing_boolean(dtype):
         "double[pyarrow]",
     ],
 )
-def test_decimal_categories_compare_numeric_values(
+def test_decimal_categories_compare_numeric_values_on_fallback(
     op, categorical_left, dtype
 ):
     categories = pd.Series(
@@ -130,4 +130,5 @@ def test_decimal_categories_compare_numeric_values(
         (categories, numbers) if categorical_left else (numbers, categories)
     )
     actual = op(xpd.Series(left), xpd.Series(right))
+    assert actual._fsproxy_state is _State.SLOW
     assert_eq(actual._fsproxy_slow, op(left, right))

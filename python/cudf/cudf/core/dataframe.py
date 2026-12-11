@@ -81,6 +81,7 @@ from cudf.core.dtypes import (
     StructDtype,
     recursively_update_struct_names,
 )
+from cudf.core.frame import _BroadcastScalar
 from cudf.core.groupby.groupby import DataFrameGroupBy, groupby_doc_template
 from cudf.core.index import (
     CategoricalIndex,
@@ -2734,9 +2735,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 # Preserve extension dtype and nulls while broadcasting each
                 # value, matching pandas' extension-array operands.
                 rhs_values = (
-                    as_column(
+                    _BroadcastScalar(
                         value,
-                        length=len(self),
                         dtype=(
                             pd.Float64Dtype()
                             if (
@@ -2765,7 +2765,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 rhs_values = other.to_numpy()
                 if PANDAS_GE_31 and fill_value is not None:
                     rhs_values = (
-                        as_column(value, length=len(self), dtype=other.dtype)
+                        _BroadcastScalar(value, other.dtype)
                         for value in rhs_values
                     )
                 left_default = as_column(np.nan, length=len(self))
@@ -2776,7 +2776,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ):
                 for name in lhs:
                     if name not in rhs:
-                        rhs[name] = column_empty(len(self), dtype=other.dtype)
+                        rhs[name] = _BroadcastScalar(None, other.dtype)
             if (
                 nullable_series
                 and fn == "__floordiv__"
@@ -2789,9 +2789,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         and isinstance(col.dtype, np.dtype)
                         and col.dtype.kind in "iu"
                     ):
-                        rhs[name] = column_empty(
-                            len(self), dtype=pd.Float64Dtype()
-                        )
+                        rhs[name] = _BroadcastScalar(None, pd.Float64Dtype())
             equal_columns = other_pd_index.equals(self_pd_columns)
             if equal_columns:
                 ca_attributes = _fill_same_ca_attributes(

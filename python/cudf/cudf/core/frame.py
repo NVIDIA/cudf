@@ -7,7 +7,7 @@ import itertools
 import operator
 import warnings
 from collections.abc import Mapping
-from typing import TYPE_CHECKING, Any, Literal, Self
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, Self
 
 import cupy
 import numpy as np
@@ -61,6 +61,16 @@ if TYPE_CHECKING:
     from cudf._typing import Axis, Dtype, DtypeObj, ScalarLike
     from cudf.core.buffer import Buffer
     from cudf.core.series import Series
+
+
+class _BroadcastScalar(NamedTuple):
+    """A typed scalar that expands only while its result column is computed."""
+
+    value: Any
+    dtype: DtypeObj
+
+    def to_column(self, size: int) -> ColumnBase:
+        return as_column(self.value, dtype=self.dtype, length=size)
 
 
 class Frame(BinaryOperand, Scannable, Serializable):
@@ -1784,6 +1794,8 @@ class Frame(BinaryOperand, Scannable, Serializable):
             col,
             (left_column, right_column, reflect, fill_value),
         ) in operands.items():
+            if isinstance(right_column, _BroadcastScalar):
+                right_column = right_column.to_column(len(left_column))
             output_mask: Buffer | None = None
             output_null_count: int | None = None
             left_is_column = isinstance(left_column, ColumnBase)
@@ -1866,18 +1878,15 @@ class Frame(BinaryOperand, Scannable, Serializable):
 
         from cudf.utils.dtypes import get_dtype_of_same_kind
 
-        with access_columns(
-            *(
-                col
-                for left, right, _, _ in operands.values()
-                for col in (left, right)
-                if isinstance(col, ColumnBase)
-            ),
-            mode="read",
-            scope="internal",
-        ):
-            data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
-            for name, (left, right, _, _) in operands.items():
+        data: list[dict[Any, ColumnBase]] = [{} for _ in range(ufunc.nout)]
+        for name, (left, right, _, _) in operands.items():
+            if isinstance(right, _BroadcastScalar):
+                right = right.to_column(len(left))
+            with access_columns(
+                *(col for col in (left, right) if isinstance(col, ColumnBase)),
+                mode="read",
+                scope="internal",
+            ):
                 mask = None
                 cupy_inputs = []
                 source_dtype = None
@@ -1915,7 +1924,7 @@ class Frame(BinaryOperand, Scannable, Serializable):
                     data[i][name] = as_column(
                         out, dtype=target_dtype
                     ).set_mask(mask_buff, null_count)
-            return data
+        return data
 
     # Unary logical operators
     @_performance_tracking

@@ -1144,7 +1144,7 @@ class NumericalColumn(NumericalBaseColumn):
         return lhs, rhs
 
     def _can_return_nan(self, skipna: bool | None = None) -> bool:
-        return not skipna and self.has_nulls(include_nan=True)
+        return not skipna and self.has_nulls(include_nan=self._nan_is_null)
 
     def _min_column_type(self, expected_type: np.dtype) -> np.dtype:
         """

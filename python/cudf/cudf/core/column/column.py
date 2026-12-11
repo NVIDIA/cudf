@@ -3046,6 +3046,17 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 return _get_nan_for_dtype(self.dtype)
             return _get_nan_for_dtype(col_dtype)
 
+        if (
+            op in {"min", "max"}
+            and distinguish_arrow_nan(col.dtype)
+            and col.dtype.kind == "f"
+        ):
+            # Arrow extrema ignore valid NaNs when another value exists.
+            # An all-NaN set still returns NaN rather than a masked scalar.
+            col = col.nans_to_nulls()
+            if col.is_all_null:
+                return np.nan
+
         # Perform the actual reduction
         with col.access(mode="read", scope="internal"):
             plc_scalar = plc.reduce.reduce(

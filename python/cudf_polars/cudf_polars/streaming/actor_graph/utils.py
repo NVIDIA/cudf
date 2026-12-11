@@ -66,8 +66,9 @@ if TYPE_CHECKING:
     import cudf_polars_quent as _quent
 
     from cudf_streaming import CardinalityEstimator
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.buffer_resource import BufferResource, SpillRecorder
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
@@ -92,6 +93,14 @@ class ChunkStore:
     def __init__(self, ctx: Context) -> None:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
+
+    def __enter__(self) -> ChunkStore:
+        """Return this store for scoped use."""
+        return self
+
+    def __exit__(self, *_exc_info: object) -> None:
+        """Discard messages that were not consumed."""
+        self.clear()
 
     def __len__(self) -> int:
         """Return the number of messages in the store."""
@@ -194,7 +203,6 @@ async def shutdown_on_error(
     chs_in: Sequence[Channel[Any]] = (),
     chs_out: Sequence[Channel[Any]] = (),
     chs_aux: Sequence[Channel[Any]] = (),
-    trace_ir: IR,
     ir_context: IRExecutionContext | None = None,
 ) -> AsyncIterator[ActorScope]:
     """
@@ -216,8 +224,6 @@ async def shutdown_on_error(
     chs_aux
         Auxiliary channels. Shut down on error, but not included in
         byte-volume tracing.
-    trace_ir
-        IR node represented by this streaming actor.
     ir_context
         The IR execution context from cudf-polars.
 
@@ -492,9 +498,7 @@ def _copy_shared_output_columns(df: DataFrame, *sources: DataFrame) -> plc.Table
         return df.table
 
     # A cross-stream copy must finish before its source can be freed.
-    upstreams = tuple(
-        source.stream for source in sources if source.stream is not df.stream
-    )
+    upstreams = tuple(source.stream for source in sources if source.stream != df.stream)
     ordered = (
         stream_ordered_after(lambda: df.stream, upstreams=upstreams)
         if upstreams
@@ -526,8 +530,8 @@ def _independent_column_buffer(column: plc.Column) -> rmm.DeviceBuffer | None:
 
 
 def _try_append_to_consumed_chunk(
-    chunk: TableChunk, result: DataFrame, source: DataFrame, br: BufferResource
-) -> TableChunk | None:
+    chunk: AvailableTableChunk, result: DataFrame, source: DataFrame, br: BufferResource
+) -> AvailableTableChunk | None:
     """Reuse a surrendered backing allocation when the spill sizes are additive."""
     # Reuse the backing columns to avoid wrapping every previous append in a view.
     original = chunk._consumable_table()
@@ -562,8 +566,8 @@ def _try_append_to_consumed_chunk(
 
 
 def _try_rebuild_consumed_chunk(
-    chunk: TableChunk, result: DataFrame, source: DataFrame, br: BufferResource
-) -> TableChunk | None:
+    chunk: AvailableTableChunk, result: DataFrame, source: DataFrame, br: BufferResource
+) -> AvailableTableChunk | None:
     """Transfer retained allocations and release any dropped input allocations."""
     original = chunk._consumable_table()
     if original is None:
@@ -596,7 +600,7 @@ def _try_rebuild_consumed_chunk(
             output_bytes += sizes[index]
         else:
             allocation = _independent_column_buffer(output_column.obj)
-            if allocation is None or id(allocation) in owners:
+            if allocation is None or allocation.size % 64 or id(allocation) in owners:
                 return None
             owners.add(id(allocation))
             output_columns.append(output_column.obj)
@@ -613,14 +617,14 @@ def _try_rebuild_consumed_chunk(
 
 
 def _evaluate_chunk_sync(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     irs: tuple[IR, ...],
     ir_context: IRExecutionContext,
     br: BufferResource,
     *,
     ordering_metadata: OrderingMetadata | None = None,
     consume_input: bool = False,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """Evaluate a chain of IR nodes and return an independently spillable chunk."""
     handoff_input = result = chunk_to_frame(
         chunk, irs[0].children[0], ordering_metadata=ordering_metadata
@@ -718,7 +722,7 @@ async def evaluate_chunk(
     ir_context: IRExecutionContext,
     ordering_metadata: OrderingMetadata | None = None,
     input_mode: ChunkInputMode = ChunkInputMode.DETACH_ALIASES,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     Make chunk available, reserve memory, and evaluate.
 
@@ -767,10 +771,12 @@ async def evaluate_chunk(
     assert len(irs) > 0, "Expected at least one IR node"
     on_oom = ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.ON_OOM
     overbooked = 0
-    borrow_available = input_mode is ChunkInputMode.BORROW_AVAILABLE
+    available: AvailableTableChunk | None = None
     consume_input = input_mode is ChunkInputMode.CONSUME
-    if borrow_available and not chunk.is_available():
-        raise ValueError("BORROW_AVAILABLE requires an available TableChunk")
+    if input_mode is ChunkInputMode.BORROW_AVAILABLE:
+        if not TableChunk.is_available(chunk):
+            raise ValueError("BORROW_AVAILABLE requires an available TableChunk")
+        available = chunk
     reserve_extra = chunk.data_alloc_size()
     if (
         consume_input
@@ -782,19 +788,19 @@ async def evaluate_chunk(
         reserve_extra = 0
     if on_oom:
         size = reserve_extra
-        if not borrow_available:
+        if available is None:
             size += chunk.make_available_cost()
         reservation, overbooked = await context.memory(
             MemoryType.DEVICE
         ).reserve_or_wait_or_overbook(size, net_memory_delta=0)
-        if not borrow_available:
-            chunk = chunk.make_available(reservation)
-    elif borrow_available:
+        if available is None:
+            available = chunk.make_available(reservation)
+    elif available is not None:
         reservation = await reserve_memory(
             context, size=reserve_extra, net_memory_delta=0
         )
     else:
-        chunk, reservation = await make_table_chunks_available_or_wait(
+        available, reservation = await make_table_chunks_available_or_wait(
             context,
             chunk,
             reserve_extra=reserve_extra,
@@ -810,7 +816,7 @@ async def evaluate_chunk(
     with opaque_memory_usage(reservation):
         return await ir_context.to_thread(
             _evaluate_chunk_sync,
-            chunk,
+            available,
             irs,
             ir_context,
             context.br(),
@@ -826,7 +832,9 @@ async def allgather_and_reduce(
     local_chunk: TableChunk,
     reduce_ir: IR,
     ir_context: IRExecutionContext,
-) -> TableChunk:
+    *,
+    sequence_number: int = 0,
+) -> AvailableTableChunk:
     """
     AllGather ``local_chunk`` across ranks and apply ``reduce_ir`` to the result.
 
@@ -844,6 +852,8 @@ async def allgather_and_reduce(
         IR node applied to the concatenated AllGather output.
     ir_context
         The IR execution context.
+    sequence_number
+        Sequence number of the local contribution.
 
     Returns
     -------
@@ -852,7 +862,7 @@ async def allgather_and_reduce(
     stream = ir_context.get_cuda_stream()
     async with AllGatherManager(context, comm, collective_id) as allgather:
         with allgather.inserting() as inserter:
-            await inserter.insert(0, local_chunk)
+            await inserter.insert(sequence_number, local_chunk)
         concat_table = await allgather.extract_concatenated(
             stream, ir_context=ir_context
         )
@@ -866,11 +876,11 @@ async def allgather_and_reduce(
 
 
 async def concat_batch(
-    batch: list[TableChunk],
+    batch: Sequence[TableChunk],
     context: Context,
     schema: Schema,
     ir_context: IRExecutionContext,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks.
 
@@ -891,11 +901,11 @@ async def concat_batch(
     """
     if len(batch) == 1:
         (chunk,) = batch
-        chunk, _ = await make_table_chunks_available_or_wait(
+        available, _ = await make_table_chunks_available_or_wait(
             context, chunk, reserve_extra=0, net_memory_delta=0
         )
-        return chunk
-    batch, extra = await make_table_chunks_available_or_wait(
+        return available
+    available_batch, extra = await make_table_chunks_available_or_wait(
         context,
         batch,
         reserve_extra=sum(c.data_alloc_size() for c in batch),
@@ -911,21 +921,21 @@ async def concat_batch(
                     list(schema.values()),
                     c.stream,
                 )
-                for c in batch
+                for c in available_batch
             ],
             context=ir_context,
         )
-    return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
-    )
+        return TableChunk.from_pylibcudf_table(
+            df.table, df.stream, exclusive_view=True, br=context.br()
+        )
 
 
 async def evaluate_batch(
-    batch: list[TableChunk],
+    batch: Sequence[TableChunk],
     context: Context,
     *irs: IR,
     ir_context: IRExecutionContext,
-) -> TableChunk:
+) -> AvailableTableChunk:
     """
     Concatenate a list of table chunks and evaluate the result.
 
@@ -1196,14 +1206,14 @@ class ChunkSampler:
 
     async def sample(self) -> TableSizeStats:
         """Sample the configured channel and return extrapolated statistics."""
-        ch_sampled = self.context.create_channel()
-        temporary_channels = [ch_sampled]
+        ch_sampled: Channel[TableChunk] = self.context.create_channel()
+        temporary_channels: list[Channel[Any]] = [ch_sampled]
         tasks: list[Coroutine[Any, Any, Any]]
         if self.cardinality_estimator is None:
             tasks = [self.sample_channel(ch_sampled), self.store_sample(ch_sampled)]
         else:
-            ch_cardinality_input = self.context.create_channel()
-            ch_cardinality = self.context.create_channel()
+            ch_cardinality_input: Channel[TableChunk] = self.context.create_channel()
+            ch_cardinality: Channel[CardinalityEstimate] = self.context.create_channel()
             temporary_channels.extend((ch_cardinality_input, ch_cardinality))
             # The sampled output must be consumed concurrently with estimation:
             # backpressure there can prevent the cardinality result from being
@@ -1326,8 +1336,6 @@ async def replay_buffered_channel(
     ch_in: Channel[TableChunk],
     buffered_chunks: ChunkStore,
     metadata: ChannelMetadata,
-    *,
-    trace_ir: IR,
 ) -> None:
     """
     Replay a buffered input channel into an output channel.
@@ -1345,24 +1353,19 @@ async def replay_buffered_channel(
         coroutine exits, including on cancellation or error.
     metadata
         The metadata to send to the output channel.
-    trace_ir
-        The IR node to trace. Passed through to shutdown_on_error.
     """
-    try:
+    with buffered_chunks:
         async with shutdown_on_error(
             context,
             chs_in=(ch_in,),
             chs_out=(ch_out,),
-            trace_ir=trace_ir,
         ):
             await send_metadata(ch_out, context, metadata)
-            for msg in buffered_chunks:
-                await ch_out.send(context, msg)
+            for buffered in buffered_chunks:
+                await ch_out.send(context, buffered)
             while (msg := await ch_in.recv(context)) is not None:
                 await ch_out.send(context, msg)
             await ch_out.drain(context)
-    finally:
-        buffered_chunks.clear()
 
 
 class ChannelManager:
@@ -1445,7 +1448,7 @@ def process_children(
     return nodes, channels
 
 
-def empty_table_chunk(ir: IR, context: Context, stream: Stream) -> TableChunk:
+def empty_table_chunk(ir: IR, context: Context, stream: Stream) -> AvailableTableChunk:
     """
     Make an empty table chunk.
 
@@ -1504,7 +1507,7 @@ def _apply_ordering_metadata(
 
 
 def chunk_to_frame(
-    chunk: TableChunk,
+    chunk: AvailableTableChunk,
     ir: IR,
     *,
     ordering_metadata: OrderingMetadata | None = None,
@@ -1568,7 +1571,7 @@ def _is_already_partitioned(
 def make_spill_function(
     spillable_messages_list: list[SpillableMessages],
     context: Context,
-) -> Callable[[int], int]:
+) -> Callable[[int, SpillRecorder | None], int]:
     """
     Create a spill function for a list of SpillableMessages containers.
 
@@ -1590,8 +1593,9 @@ def make_spill_function(
 
     Returns
     -------
-    A spill function that takes an amount (in bytes) and returns the
-    actual amount spilled (in bytes).
+    A spill function that takes an amount (in bytes) and the recorder of the
+    spill request, and returns the actual amount spilled (in bytes). The
+    recorder is optional, since older rapidsmpf versions only pass the amount.
 
     Notes
     -----
@@ -1601,7 +1605,7 @@ def make_spill_function(
     data can remain in slower memory before it's needed.
     """
 
-    def spill_func(amount: int) -> int:
+    def spill_func(amount: int, recorder: SpillRecorder | None = None) -> int:
         """Spill messages from the buffers to free device/host memory."""
         spilled = 0
 
@@ -1628,7 +1632,10 @@ def make_spill_function(
             if spilled >= amount:
                 break
             # Try to spill this message
-            spilled += sm.spill(mid=message_id, br=context.br())
+            if recorder is None:
+                spilled += sm.spill(mid=message_id, br=context.br())
+            else:
+                spilled += sm.spill(mid=message_id, br=context.br(), recorder=recorder)
 
         return spilled
 

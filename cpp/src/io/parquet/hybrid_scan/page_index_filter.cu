@@ -48,7 +48,7 @@ namespace {
  */
 struct page_stats_caster : public stats_caster_base {
   cudf::size_type total_rows;
-  std::span<metadata_base const> per_file_metadata;
+  std::span<std::shared_ptr<metadata_base> const> per_file_metadata;
   std::span<std::vector<size_type> const> row_group_indices;
 
   /**
@@ -94,12 +94,12 @@ struct page_stats_caster : public stats_caster_base {
       [&](auto src_idx) {
         auto const mapped_schema_idx = schema_indices_per_source[src_idx];
         auto const [ts_scale, is_narrowing_column] =
-          compute_conversion_info<T>(per_file_metadata[src_idx].schema[mapped_schema_idx]);
+          compute_conversion_info<T>(per_file_metadata[src_idx]->schema[mapped_schema_idx]);
 
         // For all column chunks in this source
         auto const& rg_indices = row_group_indices[src_idx];
         std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto rg_idx) {
-          auto const& row_group = per_file_metadata[src_idx].row_groups[rg_idx];
+          auto const& row_group = per_file_metadata[src_idx]->row_groups[rg_idx];
           // Find colchunk_iter in row_group.columns. Guaranteed to be found as already verified
           // in compute_page_row_offsets_and_colchunk_page_offsets()
           auto colchunk_iter =
@@ -109,7 +109,7 @@ struct page_stats_caster : public stats_caster_base {
           auto const page_offset_in_colchunk = col_chunk_page_offsets[page_offset_idx++];
           // INT96 min/max without INT96_TIMESTAMP_ORDER have no defined order, so ignore them
           auto const ignore_int96_min_max = parquet::detail::is_unordered_int96(
-            per_file_metadata[src_idx],
+            *per_file_metadata[src_idx],
             colchunk.meta_data.type,
             std::distance(row_group.columns.begin(), colchunk_iter));
 

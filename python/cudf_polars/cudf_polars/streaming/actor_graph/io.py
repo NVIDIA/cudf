@@ -69,7 +69,6 @@ if TYPE_CHECKING:
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.streaming.base import (
         IOPartitionPlan,
-        PartitionInfo,
     )
     from cudf_polars.streaming.io import ScanTask
     from cudf_polars.streaming.partitioning_requests import PartitioningRequest
@@ -209,7 +208,6 @@ async def dataframescan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -323,7 +321,6 @@ async def dataframescan_node(
         async with shutdown_on_error(
             context,
             chs_aux=lineariser.input_channels,
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
@@ -462,7 +459,6 @@ async def python_scan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -679,7 +675,6 @@ async def scan_node(
     async with shutdown_on_error(
         context,
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         tracer = actor_scope.tracer
@@ -757,7 +752,6 @@ async def scan_node(
         async with shutdown_on_error(
             context,
             chs_aux=lineariser.input_channels,
-            trace_ir=ir,
             ir_context=ir_context,
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
@@ -798,9 +792,7 @@ def _(
             global_chunk_count=partition_info.count,
             partitioning_requests=rec.state["partitioning_requests"].get(ir, ()),
             collective_id=rec.state["collective_id_map"][ir][0],
-            infer_ordering=(
-                dynamic_planning is not None and dynamic_planning.infer_ordering
-            ),
+            infer_ordering=(dynamic_planning.infer_ordering),
             num_producers=num_producers,
             estimated_chunk_bytes=(
                 plan.estimated_chunk_bytes or executor.target_partition_size
@@ -893,7 +885,6 @@ async def callback_sink_actor(
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
     ):
         metadata = await recv_metadata(ch_in, context)
         await send_metadata(
@@ -1001,8 +992,6 @@ async def sink_node(
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
     ch_out: Channel[TableChunk],
-    partition_info: PartitionInfo,
-    collective_id: int,
 ) -> None:
     """
     Sink node for rapidsmpf - writes data chunks to a file.
@@ -1021,24 +1010,16 @@ async def sink_node(
         The input ChannelPair.
     ch_out
         The output ChannelPair for returning an empty result DataFrame.
-    partition_info
-        The partition information.
-    collective_id
-        The collective ID for this operation, used for AllGather
-        reduction of the chunk count.
     """
     child_ir = ir.children[0]
 
     suffix = ir.sink.kind.lower()
-    # safety-net, if count is too low, we might get conflicts
-    # with other files.
 
     async with shutdown_on_error(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-        trace_ir=ir,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
         metadata = await recv_metadata(ch_in, context)
@@ -1142,8 +1123,6 @@ def _(
             ir_context,
             channels[ir.children[0]].reserve_output_slot(),
             channels[ir].reserve_input_slot(),
-            rec.state["partition_info"][ir],
-            rec.state["collective_id_map"][ir][0],
         )
     ]
 

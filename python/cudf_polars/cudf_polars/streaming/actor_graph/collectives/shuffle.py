@@ -37,6 +37,7 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.expr import Col
 from cudf_polars.dsl.traversal import traversal
+from cudf_polars.dsl.utils.naming import names_to_indices
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
     ir_context_for_node,
@@ -55,6 +56,7 @@ if TYPE_CHECKING:
     from collections.abc import Iterator
     from types import TracebackType
 
+    from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.packed_data import PackedData
     from rapidsmpf.streaming.core.channel import Channel
@@ -109,7 +111,7 @@ class ShuffleManager:
             self._manager = manager
 
         async def insert_hash(
-            self, chunk: TableChunk, columns_to_hash: tuple[int, ...]
+            self, chunk: AvailableTableChunk, columns_to_hash: tuple[int, ...]
         ) -> None:
             """
             Partition chunk by hash and insert into the shuffler.
@@ -154,7 +156,10 @@ class ShuffleManager:
             await self._insert_partitioned(partitioned_table, offsets, stream)
 
         async def insert_hash_keys(
-            self, chunk: TableChunk, keys: tuple[NamedExpr, ...], schema: Schema
+            self,
+            chunk: AvailableTableChunk,
+            keys: tuple[NamedExpr, ...],
+            schema: Schema,
         ) -> None:
             """
             Partition chunk by hash of ``keys`` evaluated over it, and insert.
@@ -245,7 +250,9 @@ class ShuffleManager:
                 )
             )
 
-        async def insert_split(self, chunk: TableChunk, splits: list[int]) -> None:
+        async def insert_split(
+            self, chunk: AvailableTableChunk, splits: list[int]
+        ) -> None:
             """Split chunk at the given indices and insert into the shuffler."""
             br = self._manager.context.br()
             reservation = await reserve_memory(
@@ -267,8 +274,8 @@ class ShuffleManager:
 
         async def insert_index(
             self,
-            chunk: TableChunk,
-            partition_map: TableChunk,
+            chunk: AvailableTableChunk,
+            partition_map: AvailableTableChunk,
             *,
             ir_context: IRExecutionContext,
         ) -> None:
@@ -582,13 +589,12 @@ def _key_column_indices(
     keys: tuple[NamedExpr, ...], schema: Schema
 ) -> tuple[int, ...] | None:
     """Return column indices for simple column keys, or None for expressions."""
-    columns = list(schema)
-    indices: list[int] = []
+    names: list[str] = []
     for key in keys:
         if not isinstance(key.value, Col):
             return None
-        indices.append(columns.index(key.value.name))
-    return tuple(indices)
+        names.append(key.value.name)
+    return names_to_indices(names, schema)
 
 
 def _ensure_pointwise_keys(keys: tuple[NamedExpr, ...]) -> None:
@@ -597,7 +603,7 @@ def _ensure_pointwise_keys(keys: tuple[NamedExpr, ...]) -> None:
 
 
 def _evaluate_key_table(
-    chunk: TableChunk, keys: tuple[NamedExpr, ...], schema: Schema
+    chunk: AvailableTableChunk, keys: tuple[NamedExpr, ...], schema: Schema
 ) -> plc.Table:
     df = DataFrame.from_table(
         chunk.table_view(),
@@ -718,7 +724,6 @@ async def _global_shuffle(
 async def shuffle_actor(
     context: Context,
     comm: Communicator,
-    ir: Shuffle,
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
     ch_out: Channel[TableChunk],
@@ -728,11 +733,9 @@ async def shuffle_actor(
     collective_id: int,
 ) -> None:
     """
-    Execute a global shuffle pipeline within a single node.
+    Global shuffle actor.
 
-    This node combines partition_and_pack, shuffler, and unpack_and_concat
-    into a single Python node using rapidsmpf.shuffler.Shuffler and utilities
-    from cudf_streaming.partition_utils.
+    Hash-partition input rows and exchange partitions across ranks.
 
     Parameters
     ----------
@@ -740,8 +743,6 @@ async def shuffle_actor(
         The rapidsmpf context.
     comm
         The communicator.
-    ir
-        The Shuffle IR node.
     ir_context
         The execution context for the IR node.
     ch_in
@@ -761,7 +762,6 @@ async def shuffle_actor(
         context,
         chs_in=(ch_in,),
         chs_out=(ch_out,),
-        trace_ir=ir,
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
@@ -800,12 +800,10 @@ def _(
     channels[ir] = ChannelManager(rec.state["context"])
     ir_context = ir_context_for_node(rec, ir)
 
-    # Complete shuffle node
     nodes[ir] = [
         shuffle_actor(
             context,
             rec.state["comm"],
-            ir,
             ir_context,
             ch_in=channels[child].reserve_output_slot(),
             ch_out=channels[ir].reserve_input_slot(),

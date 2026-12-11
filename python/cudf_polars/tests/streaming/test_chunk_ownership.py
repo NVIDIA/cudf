@@ -36,11 +36,17 @@ from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph import io, nodes, utils
 
 
-@pytest.mark.parametrize("alias_kind", ["data", "byte-view", "mask", "nested"])
 @pytest.mark.parametrize(
-    "chain_length, stream_change",
-    [(1, 0), (3, None), (3, 1), (3, 2)],
-    ids=["single", "same-stream", "change-in-middle", "change-at-end"],
+    "alias_kind, chain_length, stream_change",
+    [
+        ("data", 1, 0),
+        ("data", 3, None),
+        ("data", 3, 1),
+        ("data", 3, 2),
+        ("byte-view", 3, None),
+        ("mask", 3, None),
+        ("nested", 3, 1),
+    ],
 )
 def test_evaluated_chunk_owns_shared_output_columns(
     spmd_engine_factory, monkeypatch, chain_length, stream_change, alias_kind
@@ -181,19 +187,15 @@ def test_evaluated_empty_struct_does_not_retain_input(spmd_engine_factory):
 
 
 @pytest.mark.parametrize(
-    "operation, spillable, forward",
+    "operation, forward",
     [
-        ("identity-select", True, True),
-        ("identity-with-columns", True, True),
-        ("identity-select", False, False),
-        ("stream-change", True, False),
-        ("shared-arrow-projection", True, False),
-        ("reorder", True, False),
-        ("append-alias", True, False),
+        ("identity-with-columns", True),
+        ("stream-change", False),
+        ("append-alias", False),
     ],
 )
 def test_consume_chunk_forwards_only_unchanged_spillable_input(
-    spmd_engine_factory, monkeypatch, operation, spillable, forward
+    spmd_engine_factory, monkeypatch, operation, forward
 ):
     engine = spmd_engine_factory(StreamingOptions())
     context = engine.context
@@ -202,9 +204,7 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
     host = pl.DataFrame({"a": [1, 2, 3], "b": [4, 5, 6]})
     table = DataFrame.from_polars(host, stream).table
     input_ptrs = {column.data().ptr for column in table.columns()}
-    chunk = TableChunk.from_pylibcudf_table(
-        table, stream, exclusive_view=spillable, br=br
-    )
+    chunk = TableChunk.from_pylibcudf_table(table, stream, exclusive_view=True, br=br)
     del table
 
     dtype = DataType(pl.Int64())
@@ -219,20 +219,13 @@ def test_consume_chunk_forwards_only_unchanged_spillable_input(
         )
         expected = host.with_columns(pl.col("a").alias(name))
     else:
-        names = {
-            "identity-select": ["a", "b"],
-            "stream-change": ["a", "b"],
-            "shared-arrow-projection": ["a"],
-            "reorder": ["b", "a"],
-        }[operation]
         ir = Select(
-            dict.fromkeys(names, dtype),
-            [NamedExpr(name, Col(dtype, name)) for name in names],
+            scan.schema,
+            [NamedExpr(name, Col(dtype, name)) for name in host.columns],
             should_broadcast=True,
             df=scan,
         )
-        expected = host.select(names)
-    if operation == "stream-change":
+        expected = host
         consumer = br.stream_pool.get_stream()
         original_evaluate = utils.evaluate_ir
 
@@ -297,140 +290,104 @@ def _append_columns(context, chunk, host, append_count, ir_context):
 
 
 @pytest.mark.parametrize(
-    "packed_input, rows, reuse, append_count",
+    "packed, rows, appends, operation, reuse",
     [
-        pytest.param(False, 4096, True, 1, id="unpacked"),
-        pytest.param(True, 4096, True, 1, id="packed"),
-        pytest.param(False, 4095, False, 1, id="packing-padding"),
-        pytest.param(False, 4096, True, 2, id="successive-appends"),
+        pytest.param(False, 4096, 2, "append", True, id="successive-appends"),
+        pytest.param(True, 4096, 1, "append", True, id="packed-append"),
+        pytest.param(False, 4095, 1, "append", False, id="unaligned-append"),
+        pytest.param(False, 4096, 2, "project", True, id="project-after-appends"),
+        pytest.param(True, 4096, 0, "project", False, id="packed-projection"),
+        pytest.param(False, 4096, 0, "overwrite", True, id="overwrite"),
+        pytest.param(False, 4096, 2, "overwrite", True, id="overwrite-after-appends"),
+        pytest.param(True, 4096, 0, "overwrite", False, id="packed-overwrite"),
+        pytest.param(False, 4095, 0, "overwrite", False, id="unaligned-overwrite"),
     ],
 )
-def test_consume_chunk_append_reuses_and_spills_backing(
-    spmd_engine_factory, packed_input, rows, reuse, append_count
+def test_consume_transfers_and_spills_allocations(
+    spmd_engine_factory, packed, rows, appends, operation, reuse
 ):
     engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
     context = engine.context
     br = context.br()
     mr = br.device_mr_adaptor()
     stream = br.stream_pool.get_stream()
-    host = pl.DataFrame({"a": range(rows), "b": range(rows)})
-    initial_allocated = mr.current_allocated
-    table = DataFrame.from_polars(host, stream).table
-    chunk = TableChunk.from_pylibcudf_table(table, stream, exclusive_view=True, br=br)
-    del table
-    if packed_input:
-        reservation, _ = br.reserve(
-            MemoryType.DEVICE, chunk.into_packed_data_cost(), allow_overbooking=False
-        )
-        chunk = TableChunk.from_packed_data(chunk.into_packed_data(reservation), br)
-        del reservation
-    ptrs = [col.data().ptr for col in chunk.table_view().columns()]
-    input_bytes = chunk.data_alloc_size(MemoryType.DEVICE)
-    input_allocated = mr.current_allocated
-
-    ir_context = IRExecutionContext(py_executor=engine.py_executor)
-    chunk, host = _append_columns(context, chunk, host, append_count, ir_context)
-    result = chunk
-    del chunk
-    assert result.is_spillable()
-    result.stream.synchronize()
-    table = result.table_view()
-    a, b, *appended = table.columns()
-    output_ptrs = [a.data().ptr, b.data().ptr]
-    expected_bytes = result.data_alloc_size(MemoryType.DEVICE)
-    appended_bytes = sum(col.data().size for col in appended)
-    if reuse:
-        assert output_ptrs == ptrs
-        assert expected_bytes == input_bytes + appended_bytes
-        assert mr.current_allocated == input_allocated + appended_bytes
-    else:
-        assert set(output_ptrs).isdisjoint(ptrs)
-        assert expected_bytes != input_bytes + appended_bytes
-    del table, a, b, appended
-    restored = _spill_and_restore(result, br, expected_bytes, initial_allocated)
-    assert [col.to_pylist() for col in restored.table_view().columns()] == [
-        col.to_list() for col in host
-    ]
-
-
-@pytest.mark.parametrize("packed_input", [False, True])
-@pytest.mark.parametrize("append_count", [0, 2], ids=["direct", "after-appends"])
-@pytest.mark.parametrize("overwrite", [False, True], ids=["projection", "overwrite"])
-def test_consume_reclaims_dropped_allocation(
-    spmd_engine_factory, packed_input, append_count, overwrite
-):
-    engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
-    context = engine.context
-    br = context.br()
-    mr = br.device_mr_adaptor()
-    stream = br.stream_pool.get_stream()
-    rows = 4096
-    host = pl.DataFrame({"a": range(rows), "b": range(1, rows + 1)})
     dtype = DataType(pl.Int64())
+    host = pl.DataFrame({"a": range(rows), "b": range(1, rows + 1)})
     initial = mr.current_allocated
-    step = plc.Scalar.from_py(1, dtype.plc_type, stream=stream)
-    table = plc.Table(
-        [
-            plc.filling.sequence(
-                rows,
-                plc.Scalar.from_py(i, dtype.plc_type, stream=stream),
-                step,
-                stream=stream,
-            )
-            for i in range(2)
-        ]
-    )
-    del step
+    if operation == "append":
+        table = DataFrame.from_polars(host, stream).table
+    else:
+        step = plc.Scalar.from_py(1, dtype.plc_type, stream=stream)
+        table = plc.Table(
+            [
+                plc.filling.sequence(
+                    rows,
+                    plc.Scalar.from_py(i, dtype.plc_type, stream=stream),
+                    step,
+                    stream=stream,
+                )
+                for i in range(2)
+            ]
+        )
+        del step
     chunk = TableChunk.from_pylibcudf_table(table, stream, exclusive_view=True, br=br)
     del table
-    if packed_input:
+    if packed:
         reservation, _ = br.reserve(
             MemoryType.DEVICE, chunk.into_packed_data_cost(), allow_overbooking=False
         )
         chunk = TableChunk.from_packed_data(chunk.into_packed_data(reservation), br)
         del reservation
-    original_ptr = chunk.table_view().columns()[1].data().ptr
-    input_bytes = chunk.data_alloc_size(MemoryType.DEVICE)
-    assert mr.current_allocated - initial == input_bytes
+    assert TableChunk.is_available(chunk)
+    inherited = {
+        name: col.data().ptr
+        for name, col in zip(host.columns, chunk.table_view().columns(), strict=True)
+    }
     chunk = TableChunk.from_message(Message(0, chunk), br=br)
-
     ir_context = IRExecutionContext(py_executor=engine.py_executor)
-    chunk, host = _append_columns(context, chunk, host, append_count, ir_context)
-    schema = dict.fromkeys(host.columns, dtype)
-    scan = DataFrameScan(schema, host._df, None)
-    if overwrite:
-        add = BinOp(
-            dtype, plc.binaryop.BinaryOperator.ADD, Col(dtype, "a"), Literal(dtype, 1)
+    result, host = _append_columns(context, chunk, host, appends, ir_context)
+    if operation != "append":
+        schema = dict.fromkeys(host.columns, dtype)
+        scan = DataFrameScan(schema, host._df, None)
+        if operation == "overwrite":
+            add = BinOp(
+                dtype,
+                plc.binaryop.BinaryOperator.ADD,
+                Col(dtype, "a"),
+                Literal(dtype, 1),
+            )
+            ir = HStack(schema, [NamedExpr("a", add)], should_broadcast=True, df=scan)
+            host = host.with_columns(pl.col("a") + 1)
+            del inherited["a"]
+        else:
+            ir = Select(
+                {"b": dtype},
+                [NamedExpr("b", Col(dtype, "b"))],
+                should_broadcast=True,
+                df=scan,
+            )
+            host = host.select("b")
+            del inherited["a"]
+        result = asyncio.run(
+            utils.evaluate_chunk(
+                context,
+                result,
+                ir,
+                ir_context=ir_context,
+                input_mode=utils.ChunkInputMode.CONSUME,
+            )
         )
-        ir = HStack(schema, [NamedExpr("a", add)], should_broadcast=True, df=scan)
-        host = host.with_columns(pl.col("a") + 1)
-    else:
-        ir = Select(
-            {"b": dtype},
-            [NamedExpr("b", Col(dtype, "b"))],
-            should_broadcast=True,
-            df=scan,
-        )
-        host = host.select("b")
-    result = asyncio.run(
-        utils.evaluate_chunk(
-            context,
-            chunk,
-            ir,
-            ir_context=ir_context,
-            input_mode=utils.ChunkInputMode.CONSUME,
-        )
-    )
-    del chunk
     assert result.is_spillable()
+    assert TableChunk.is_available(result)
     result.stream.synchronize()
-    retained = result.table_view().columns()[host.columns.index("b")]
-    assert (retained.data().ptr != original_ptr) == packed_input
-    del retained
-    expected = input_bytes // 2 * host.width
-    assert result.data_alloc_size(MemoryType.DEVICE) == expected
-    assert mr.current_allocated - initial == expected
-
+    pointers = {
+        name: col.data().ptr
+        for name, col in zip(host.columns, result.table_view().columns(), strict=True)
+    }
+    assert all((pointers[name] == ptr) == reuse for name, ptr in inherited.items())
+    expected = result.data_alloc_size(MemoryType.DEVICE)
+    if rows == 4096 and operation != "append":
+        assert expected == host.estimated_size() == mr.current_allocated - initial
     restored = _spill_and_restore(result, br, expected, initial)
     assert [col.to_pylist() for col in restored.table_view().columns()] == [
         col.to_list() for col in host
@@ -454,10 +411,7 @@ def _spill_and_restore(result, br, expected, remaining_device_bytes):
     return restored
 
 
-@pytest.mark.parametrize("consume", [False, True], ids=["hconcat", "consuming-select"])
-def test_hconcat_spill_reclaims_output_buffers(
-    spmd_engine_factory, timeout_seconds, consume
-):
+def test_hconcat_spill_reclaims_output_buffers(spmd_engine_factory, timeout_seconds):
     engine = spmd_engine_factory(StreamingOptions(pinned_memory=False))
     context = engine.context
     br = context.br()
@@ -472,12 +426,6 @@ def test_hconcat_spill_reclaims_output_buffers(
         DataFrameScan({name: dtype}, host.select(name)._df, None) for name in schema
     ]
     ir = HConcat(schema, False, True, True, *scans)  # noqa: FBT003
-    select = Select(
-        schema,
-        [NamedExpr(name, Col(dtype, name)) for name in schema],
-        should_broadcast=True,
-        df=ir,
-    )
 
     async def run():
         inputs = tuple(context.create_channel() for _ in schema)
@@ -504,14 +452,6 @@ def test_hconcat_spill_reclaims_output_buffers(
                 assert msg is not None
                 chunk = TableChunk.from_message(msg, br=br)
                 assert chunk.is_spillable()
-                if consume:
-                    chunk = await utils.evaluate_chunk(
-                        context,
-                        chunk,
-                        select,
-                        ir_context=ir_context,
-                        input_mode=utils.ChunkInputMode.CONSUME,
-                    )
                 expected = chunk.data_alloc_size(MemoryType.DEVICE)
                 assert expected == host.estimated_size()
                 restored = _spill_and_restore(

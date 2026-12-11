@@ -256,7 +256,7 @@ class regex_parser {
     }
   }
 
-  // for \s and \S: [\t\n\v\f\r ]
+  // for \s and \S: [\t\n\x0B\f\r ]
   void add_ascii_space_class(std::vector<reclass_range>& ranges, bool negated = false)
   {
     if (!negated) {

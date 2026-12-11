@@ -971,13 +971,14 @@ TEST_F(StringsContainsTests, CountASCII)
 
 TEST_F(StringsContainsTests, SpaceASCII)
 {
-  // \s with ASCII matches only [\t\n\v\f\r ] and not the other control characters
-  auto input = cudf::test::strings_column_wrapper({"\t\n\v\f\r ", "\x08\x0e\x1c\x1f", "a b", ""});
-  auto view  = cudf::strings_column_view(input);
+  // \s with ASCII matches only [\t\n\x0B\f\r ] and not other control or non-ASCII spaces
+  auto input = cudf::test::strings_column_wrapper(
+    {"\t\n\v\f\r ", "\x08\x0e\x1c\x1f", "a b", "", "é\u00a0\u3000"});
+  auto view = cudf::strings_column_view(input);
 
   auto const ascii   = cudf::strings::regex_flags::ASCII;
-  auto expected_s    = cudf::test::fixed_width_column_wrapper<cudf::size_type>({6, 0, 1, 0});
-  auto expected_nots = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 4, 2, 0});
+  auto expected_s    = cudf::test::fixed_width_column_wrapper<cudf::size_type>({6, 0, 1, 0, 0});
+  auto expected_nots = cudf::test::fixed_width_column_wrapper<cudf::size_type>({0, 4, 2, 0, 3});
   for (auto ptn : {R"(\s)", R"([\s])", R"([^\S])"}) {
     auto prog    = cudf::strings::regex_program::create(ptn, ascii);
     auto results = cudf::strings::count_re(view, *prog);

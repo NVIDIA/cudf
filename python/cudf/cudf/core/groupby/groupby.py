@@ -1733,7 +1733,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             )
         return DataFrame._from_data(out_data, index=index)
 
-    aggregate = agg
+    def aggregate(self, *args, **kwargs):
+        return self.agg(*args, **kwargs)
 
     def _head_tail(self, n, *, take_head: bool, preserve_order: bool):
         """Return the head or tail of each group
@@ -4377,8 +4378,6 @@ class SeriesGroupBy(GroupBy):
             ]
 
         return result
-
-    aggregate = agg
 
     def apply(self, func, *args, **kwargs):
         result = super().apply(func, *args, **kwargs)

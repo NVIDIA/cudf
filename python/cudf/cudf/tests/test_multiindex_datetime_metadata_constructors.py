@@ -25,3 +25,15 @@ def test_pandas_frame_constructor_projects_before_column_conversion(columns):
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.DataFrame(source, columns=columns)
     assert_eq(actual, pd.DataFrame(source, columns=columns))
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+def test_series_dict_dtype_attribute_is_unrelated_to_storage(compatible):
+    class Records(dict):
+        @property
+        def dtype(self):
+            raise AssertionError("dictionary dtype accessed")
+
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        actual = cudf.Series(Records(a=1, b=2))
+    assert_eq(actual, pd.Series({"a": 1, "b": 2}))

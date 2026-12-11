@@ -6,12 +6,10 @@
 #include "jni_utils.hpp"
 
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
-#include <cudf/logger.hpp>
 
 #include <rmm/detail/runtime_capabilities.hpp>
 
 #include <cuda/buffer>
-
 #include <cuda/stream>
 
 #ifdef CUDF_JNI_ENABLE_PROFILING
@@ -497,18 +495,8 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_multiBufferAsyncCopyOnStream(
 
     auto const stream = reinterpret_cast<cudaStream_t>(jstream);
     // Batch entries must be independent and non-overlapping.
-    auto const copy_status = cudf::detail::memcpy_batch_async(
-      dsts.data(), srcs.data(), sizes.data(), dsts.size(), cuda::stream_ref{stream});
-    if (copy_status != cudaSuccess) {
-      // Drain earlier copies on the stream before unwinding to the caller.
-      auto const sync_status = cudaStreamSynchronize(stream);
-      if (sync_status != cudaSuccess) {
-        cudaGetLastError();
-        CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
-                       cudaGetErrorString(sync_status));
-      }
-      CUDF_CUDA_TRY(copy_status);
-    }
+    CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
+      dsts.data(), srcs.data(), sizes.data(), dsts.size(), cuda::stream_ref{stream}));
   }
   JNI_CATCH(env, );
 }

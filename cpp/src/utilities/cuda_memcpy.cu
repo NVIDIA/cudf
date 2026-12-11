@@ -6,9 +6,12 @@
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
+#include <cudf/logger.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/pinned_memory.hpp>
+
+#include <cuda_runtime_api.h>
 
 #include <algorithm>
 #include <ranges>
@@ -62,6 +65,25 @@ bool is_default_stream(cuda::stream_ref stream)
 }
 #endif  // CUDART_VERSION >= 13000
 
+void drain_stream_on_error(cuda::stream_ref stream) noexcept
+{
+  auto const sync_status = cudaStreamSynchronize(stream.get());
+  // Clear unconditionally, even if synchronizing succeeds: this helper only runs immediately after
+  // a failed copy inside this library, which already recorded the error in this library's static
+  // libcudart thread-local error slot. Returning cudaError_t directly lets callers in another
+  // shared library handle the error without clearing this library's slot, which would poison later
+  // calls inside this library.
+  static_cast<void>(cudaGetLastError());
+  if (sync_status != cudaSuccess) {
+    // Guard against first-use logger initialization throwing inside noexcept cleanup.
+    try {
+      CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
+                     cudaGetErrorString(sync_status));
+    } catch (...) {
+    }
+  }
+}
+
 };  // namespace
 
 cudaError_t memcpy_batch_async(void* const* dsts,
@@ -70,6 +92,8 @@ cudaError_t memcpy_batch_async(void* const* dsts,
                                std::size_t count,
                                cuda::stream_ref stream)
 {
+  if (count == 0) { return cudaSuccess; }
+
 // Uses cudaMemcpyBatchAsync for CUDA 13.0+ to avoid driver-side locking overhead.
 // cudaMemcpyBatchAsync does not support the legacy default stream.
 #if CUDART_VERSION >= 13000
@@ -109,13 +133,19 @@ cudaError_t memcpy_batch_async(void* const* dsts,
         : cudaMemcpyFlagPreferOverlapWithCompute;
     cudaMemcpyAttributes attrs = {.srcAccessOrder = cudaMemcpySrcAccessOrderStream, .flags = flags};
     std::size_t attrs_idx      = 0;
-    return cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attrs, &attrs_idx, 1, stream.get());
+    auto const status =
+      cudaMemcpyBatchAsync(dsts, srcs, sizes, count, &attrs, &attrs_idx, 1, stream.get());
+    if (status != cudaSuccess) { drain_stream_on_error(stream); }
+    return status;
   }
 #endif  // CUDART_VERSION >= 13000
   for (std::size_t i = 0; i < count; ++i) {
-    cudaError_t status =
+    auto const status =
       cudaMemcpyAsync(dsts[i], srcs[i], sizes[i], cudaMemcpyDefault, stream.get());
-    if (status != cudaSuccess) { return status; }
+    if (status != cudaSuccess) {
+      drain_stream_on_error(stream);
+      return status;
+    }
   }
   return cudaSuccess;
 }

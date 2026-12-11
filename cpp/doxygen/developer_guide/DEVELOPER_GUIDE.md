@@ -868,7 +868,7 @@ When a temporary host buffer is used as the source of an async copy, its destruc
 the memory before the stream has consumed it. Buffers allocated with a stream-ordered allocator
 (e.g., the pinned memory pool) are safe — deallocation is deferred until the stream catches up.
 Buffers from non-stream-ordered allocators (e.g., `new_delete_resource`) require an explicit
-`stream.synchronize()` before the buffer is destroyed. Prefer `make_pinned_vector_async` for
+`stream.sync()` before the buffer is destroyed. Prefer `make_pinned_vector_async` for
 temporary host staging buffers to avoid the sync:
 
 ```c++
@@ -877,7 +877,7 @@ temporary host staging buffers to avoid the sync:
   auto staging = std::vector<char>(size);
   fill(staging);
   cudf::detail::cuda_memcpy_async<char>(d_buf, staging, stream);
-  stream.synchronize();  // required: pageable allocator is not stream-ordered
+  stream.sync();  // required: pageable allocator is not stream-ordered
 }
 
 // SAFE — stream-ordered pinned buffer, no sync needed
@@ -889,6 +889,44 @@ temporary host staging buffers to avoid the sync:
 ```
 
 The same stream-safety requirements apply to `memcpy_async` and `memcpy_batch_async`.
+
+**Exception safety (`cudf::detail::stream_sync_on_exception`):** Even when a function calls
+`stream.sync()` before returning on the normal path, any throwing operation between copy
+submission and that sync (such as device allocations, stream forks/joins, or kernel launches)
+unwinds the stack and destroys host buffers (for example, `std::vector`, `datasource::buffer`,
+caller-owned host buffers, or pinned buffers freed or reused on unwind) while async copies are still
+pending on `stream`.
+
+To close this window, use `cudf::detail::stream_sync_on_exception` from
+`<cudf/detail/utilities/cuda_memcpy.hpp>`. It records `std::uncaught_exceptions()` at construction
+so normal scope exit is a zero-cost no-op requiring no manual disarm, while stack unwinding calls
+`cudaStreamSynchronize` to drain `stream` before earlier-declared buffers are destroyed. If that
+drain fails, the secondary CUDA error is cleared via `cudaGetLastError()` and logged via
+`CUDF_LOG_ERROR` without throwing so the original exception propagates.
+
+**Declaration-order invariant:** Declare one `stream_sync_on_exception` **after** the local host
+buffers it protects and **before** the first async copy (or any throwing work after it), so
+reverse-order destruction drains `stream` before those buffers are freed. Keeping it as a separate
+guard lets a single instance protect multiple local staging buffers and caller-owned host buffers
+(such as non-owning spans) on the same stream without wrapping each buffer individually. Add a brief
+comment naming the protected buffers and noting that draining only happens on exception:
+
+```c++
+{
+  auto staging_a = std::vector<char>(size_a);
+  auto staging_b = std::vector<char>(size_b);
+  // No-op on normal exit; on exception, drains pending copies of `staging_a`, `staging_b`, and
+  // caller-owned `host_dst` before cleanup.
+  cudf::detail::stream_sync_on_exception const sync_guard{stream};
+  fill(staging_a);
+  fill(staging_b);
+  cudf::detail::cuda_memcpy_async<char>(d_buf_a, staging_a, stream);
+  cudf::detail::cuda_memcpy_async<char>(d_buf_b, staging_b, stream);
+  cudf::detail::cuda_memcpy_async<char>(host_dst, d_out, stream);
+  do_throwing_work(d_buf_a, d_buf_b, stream);
+  stream.sync();  // normal-path sync; sync_guard is a no-op on normal exit
+}
+```
 
 If CUDA memory copy APIs must be called directly, always use `cudaMemcpyDefault` instead of an
 explicit host/device copy policy. Copy correctness depends on whether the source and destination

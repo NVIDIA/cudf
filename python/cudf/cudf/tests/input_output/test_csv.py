@@ -12,6 +12,7 @@ from io import BytesIO, StringIO
 import cupy as cp
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -2583,3 +2584,35 @@ def test_to_csv_quoting_empty_dataframe(quoting):
     pandas_output = pdf.to_csv(quoting=quoting)
 
     assert cudf_output == pandas_output
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+@pytest.mark.parametrize("placement", ["column", "index", "multiindex"])
+def test_csv_writer_arrow_timestamps_use_scalar_precision(
+    unit, chunksize, placement
+):
+    values = pd.to_datetime(
+        [
+            "2025-01-01",
+            "2025-01-02 12:00:01.123",
+            "2025-01-03 12:00:02.000001",
+            "2025-01-04 12:00:03.000000001",
+            None,
+        ],
+        format="mixed",
+    ).as_unit(unit)
+    frame = pd.DataFrame(
+        {
+            "arrow": pd.array(values, dtype=pd.ArrowDtype(pa.timestamp(unit))),
+            "numpy": values,
+        }
+    )
+    if placement == "index":
+        frame = frame.set_index("arrow")
+    elif placement == "multiindex":
+        frame = frame.set_index(["arrow", "numpy"])
+    kwargs = {"chunksize": chunksize, "na_rep": "missing"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame).to_csv(**kwargs)
+    assert actual == frame.to_csv(**kwargs)

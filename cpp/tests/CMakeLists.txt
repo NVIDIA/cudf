@@ -221,6 +221,10 @@ ConfigureTest(
   join/distinct_join_tests.cpp
   join/key_remapping_tests.cpp
   join/streaming_hash_join_tests.cpp
+)
+
+ConfigureTest(
+  LARGE_JOIN_TEST join/large_join_tests.cpp
   GPUS 1
   PERCENT 100
 )
@@ -475,6 +479,10 @@ ConfigureTest(
   copying/split_tests.cpp
   copying/utility_tests.cpp
   copying/reverse_tests.cpp
+)
+
+ConfigureTest(
+  LARGE_COPYING_TEST copying/large_concatenate_tests.cpp copying/large_split_tests.cpp
   GPUS 1
   PERCENT 100
 )
@@ -611,6 +619,10 @@ ConfigureTest(
 ConfigureTest(
   RESHAPE_TEST reshape/byte_cast_tests.cpp reshape/interleave_columns_tests.cpp
   reshape/table_to_array_tests.cpp reshape/tile_tests.cpp
+)
+
+ConfigureTest(
+  LARGE_RESHAPE_TEST reshape/large_reshape_tests.cpp
   GPUS 1
   PERCENT 100
 )

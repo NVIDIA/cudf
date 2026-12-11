@@ -6782,6 +6782,74 @@ def test_pyarrow_append_rejects_incompatible_metadata_range_layout(
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")} == original
 
 
+@pytest.mark.parametrize("arrow_seed", [False, True])
+@pytest.mark.parametrize("reverse_names", [False, True])
+def test_pyarrow_range_appends_after_omitting_index(
+    tmp_path, arrow_seed, reverse_names
+):
+    names = ["z", "b", "a"] if reverse_names else ["a", "b", "z"]
+    original = pd.DataFrame({"v": [1, 2]})
+    first = tmp_path / f"{names[0]}-0.parquet"
+    if arrow_seed:
+        pq.write_table(pa.table({"v": original["v"]}), first)
+    else:
+        cudf.from_pandas(original).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            index=False,
+            basename_template=f"{names[0]}-{{i}}.parquet",
+        )
+    expected = [original]
+    for ordinal, name in enumerate(names[1:], 1):
+        frame = pd.DataFrame(
+            {"v": [2 * ordinal + 1, 2 * ordinal + 2]},
+            index=pd.RangeIndex(
+                10 * ordinal, 10 * ordinal + 4, 2, name="rows"
+            ),
+        )
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            basename_template=f"{name}-{{i}}.parquet",
+        )
+        path = tmp_path / f"{name}-0.parquet"
+        pd.testing.assert_frame_equal(pq.read_table(path).to_pandas(), frame)
+        assert pq.read_schema(path).names == ["v"]
+        expected.append(frame)
+    files = [tmp_path / f"{name}-0.parquet" for name in names]
+    for order in [1, -1]:
+        combined = pd.concat(expected[::order], ignore_index=True)
+        pd.testing.assert_frame_equal(
+            pd.read_parquet(files[::order]), combined
+        )
+        for low_memory in (False, True):
+            with cudf.option_context("io.parquet.low_memory", low_memory):
+                actual = cudf.read_parquet(files[::order])
+            pd.testing.assert_frame_equal(actual.to_pandas(), combined)
+
+
+@pytest.mark.parametrize("multiindex", [False, True])
+def test_pyarrow_range_rejects_unmatched_physical_index(tmp_path, multiindex):
+    physical = (
+        pd.MultiIndex.from_tuples([("a", 2), ("b", 3)], names=["tag", "n"])
+        if multiindex
+        else pd.Index([9, 7], name="previous")
+    )
+    original = pd.DataFrame({"v": [0, 1]}, index=physical)
+    path = tmp_path / "original.parquet"
+    original.to_parquet(path)
+    before = path.read_bytes()
+    incoming = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.RangeIndex(9, 11, name="new")
+    )
+    with pytest.raises(
+        ValueError, match="incompatible physical Parquet index"
+    ):
+        incoming.to_parquet(tmp_path, engine="pyarrow")
+    assert list(tmp_path.iterdir()) == [path]
+    assert path.read_bytes() == before
+
+
 @pytest.mark.parametrize("name", ["b-0.parquet", "b-0.pq", "b.custom"])
 @pytest.mark.parametrize("metadata_range", [False, True])
 def test_pyarrow_physical_append_checks_every_fragment(

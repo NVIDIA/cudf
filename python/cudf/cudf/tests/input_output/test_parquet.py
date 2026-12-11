@@ -5998,6 +5998,45 @@ def test_pyarrow_empty_columns_dataset_option_preserves_file(tmp_path, buffer):
     ) == b"existing"
 
 
+@pytest.mark.parametrize(
+    "writer_options", [{}, {"basename_template": "part-{i}.parquet"}]
+)
+def test_pyarrow_empty_columns_partition_by_named_rangeindex(
+    tmp_path, writer_options
+):
+    frame = pd.DataFrame(index=pd.RangeIndex(10, 25, 5, name="row"))
+    path = tmp_path / "dataset"
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        actual.to_parquet(
+            path, engine="pyarrow", partition_cols=["row"], **writer_options
+        )
+        with pytest.raises(KeyError, match="row"):
+            actual.to_parquet(
+                tmp_path / "without-index",
+                engine="pyarrow",
+                index=False,
+                partition_cols=["row"],
+                **writer_options,
+            )
+    parts = sorted(path.glob("row=*/*.parquet"))
+    assert [part.parent.name for part in parts] == [
+        f"row={i}" for i in frame.index
+    ]
+    if writer_options:
+        assert all(part.name == "part-0.parquet" for part in parts)
+    reference = tmp_path / "reference"
+    pq.write_to_dataset(
+        pa.Table.from_pandas(frame, preserve_index=True),
+        reference,
+        partition_cols=["row"],
+        **writer_options,
+    )
+    assert pq.read_table(path).equals(
+        pq.read_table(reference), check_metadata=True
+    )
+
+
 @pytest.mark.parametrize("partition_spec", ["columns", "arrow"])
 def test_pyarrow_empty_columns_write_named_partition(tmp_path, partition_spec):
     import pyarrow.dataset as ds

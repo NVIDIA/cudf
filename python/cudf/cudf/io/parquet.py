@@ -1777,13 +1777,9 @@ def to_parquet(
                 ),
             ):
                 partition_cols = []
-            if (
-                index is None
-                and partition_cols is not None
-                and not len(partition_cols)
-            ):
-                # Unpartitioned datasets need a physical row count when
-                # the frame has no data columns.
+            if index is None and partition_cols is not None:
+                # Dataset output needs physical index fields for the row count
+                # and for any partition key supplied by the index.
                 index = True
             return df.to_pandas().to_parquet(
                 path,
@@ -1826,9 +1822,7 @@ def to_parquet(
             pa_table = pa.Table.from_pandas(
                 df.to_pandas(),
                 schema=kwargs.pop("schema", None),
-                preserve_index=True
-                if index is None and not partition_cols
-                else index,
+                preserve_index=True if index is None else index,
             )
         else:
             pa_table = df.to_arrow(

@@ -30,6 +30,7 @@ from cudf.core.column.column import (
     ColumnBase,
     PylibcudfFunction,
     bool_same_kind_policy,
+    concat_columns,
     int16_same_kind_policy,
     pylibcudf_result_dtype_policy,
     same_dtype_policy,
@@ -171,8 +172,31 @@ def _read_tzfile_as_columns(
         ColumnBase.create(col, dtype=dtype_from_pylibcudf_column(col))
         for col in transition_times_and_offsets
     )
-    assert len(result) == 2  # for mypy
-    return result
+    times, offsets = result
+    # libcudf appends two POSIX-rule transitions per year for a 400-year
+    # Gregorian cycle beginning in 1970. These rules apply only after the
+    # last explicit TZif transition. Searching the overlap as one sorted
+    # table can assign modern DST rules to historical dates.
+    history_end = len(times) - 2 * 400
+    if history_end == 1:
+        # A fixed-offset TZif file has one sentinel and no transitions.
+        return times.slice(0, 1), offsets.slice(0, 1)
+    future_times = times.slice(history_end, len(times))
+    first_future = future_times.searchsorted(
+        times.slice(history_end - 1, history_end), side="right"
+    ).element_indexing(0)
+    keep_from = history_end + int(first_future)
+    return (
+        concat_columns(
+            [times.slice(0, history_end), times.slice(keep_from, len(times))]
+        ),
+        concat_columns(
+            [
+                offsets.slice(0, history_end),
+                offsets.slice(keep_from, len(offsets)),
+            ]
+        ),
+    )
 
 
 def _check_ambiguous_and_nonexistent(
@@ -991,8 +1015,6 @@ class DatetimeColumn(TemporalBaseColumn):
         If no transitions occur, the tuple `(False, False)` is returned.
         """
         transition_times, offsets = _get_tz_data(zone_name)
-        offsets = offsets.astype(np.dtype(f"timedelta64[{self.time_unit}]"))
-
         if len(offsets) == 1:  # no transitions
             return False, False
 
@@ -1016,7 +1038,8 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of an ambiguous time period is what Clock 2 reads at
         # the moment of transition:
         ambiguous_end = clock_2.apply_retention_mask(cond)
-        ambiguous = self.label_bins(
+        seconds = self.cast(np.dtype("datetime64[s]"))
+        ambiguous = seconds.label_bins(
             left_edge=ambiguous_begin,
             left_inclusive=True,
             right_edge=ambiguous_end,
@@ -1031,7 +1054,7 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of the non-existent time period is what Clock 1 reads
         # at the moment of transition:
         nonexistent_end = clock_1.apply_retention_mask(cond)
-        nonexistent = self.label_bins(
+        nonexistent = seconds.label_bins(
             left_edge=nonexistent_begin,
             left_inclusive=True,
             right_edge=nonexistent_end,
@@ -1098,14 +1121,15 @@ class DatetimeColumn(TemporalBaseColumn):
         )
 
         transition_times, offsets = _get_tz_data(tzname)
-        # Use the raw cast: transition tables contain sentinel entries
-        # beyond the finer units' bounds that intentionally wrap around.
-        transition_times_local = (transition_times + offsets).cast(
-            localized.dtype
-        )
+        # TZif transitions have second precision. Casting the table into
+        # finer units can overflow its future entries and break sortedness.
+        transition_times_local = transition_times + offsets
         indices = (
-            transition_times_local.searchsorted(localized, side="right") - 1
-        )
+            transition_times_local.searchsorted(
+                localized.cast(np.dtype("datetime64[s]")), side="right"
+            )
+            - 1
+        ).clip(0, None)
         offsets_to_utc = offsets.take(indices, nullify=True)
         gmt_data = localized - offsets_to_utc
         if is_arrow:
@@ -1189,16 +1213,12 @@ class DatetimeTZColumn(DatetimeColumn):
         if str(self.tz) == "UTC":
             return self._utc_time
         transition_times, offsets = _get_tz_data(str(self.tz))
-        base_dtype = _get_base_dtype(self.dtype)
         indices = (
-            # Use the raw cast: transition tables contain sentinel
-            # entries beyond the finer units' bounds that intentionally
-            # wrap around.
-            transition_times.cast(base_dtype).searchsorted(
-                self._utc_time.astype(base_dtype), side="right"
+            transition_times.searchsorted(
+                self._utc_time.cast(np.dtype("datetime64[s]")), side="right"
             )
             - 1
-        )
+        ).clip(0, None)
         offsets_from_utc = offsets.take(indices, nullify=True)
         # Perform the add on the tz-naive UTC view so the result is naive
         # (``self + offsets`` now preserves tz by default). The local-time

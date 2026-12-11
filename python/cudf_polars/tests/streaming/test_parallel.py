@@ -4,8 +4,6 @@
 from __future__ import annotations
 
 import pickle
-from collections import defaultdict
-from typing import TYPE_CHECKING
 
 import pytest
 
@@ -14,18 +12,16 @@ from polars import GPUEngine
 from polars.testing import assert_frame_equal
 
 from cudf_polars import Translator
-from cudf_polars.dsl.ir import AsofJoin, Cache, Empty, HConcat, Join, Projection
-from cudf_polars.dsl.traversal import collect_refcount, traversal
+from cudf_polars.dsl.ir import Cache, Empty, HConcat, Join, Projection
+from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.streaming.actor_graph.core import determine_fanout_nodes
-from cudf_polars.streaming.base import PartitionInfo, StatsCollector
+from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.parallel import lower_ir_graph, optimize_with_stats
+from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.streaming.shuffle import Shuffle
 from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.utils.config import ConfigOptions
-
-if TYPE_CHECKING:
-    from cudf_polars.dsl.ir import IR
 
 
 @pytest.mark.parametrize("column", ["a", "b"])
@@ -79,37 +75,31 @@ def test_fallback_on_concat_zlice(spmd_engine_factory) -> None:
         assert_gpu_result_equal(q, engine=streaming_engine)
 
 
-def test_unbounded_fanout_reaches_previously_visited_descendant() -> None:
-    left = pl.LazyFrame({"time": [1], "left": [1]})
-    right = pl.LazyFrame({"time": [1], "right": [1]})
-    query = left.join_asof(right, on="time")
-    translator = Translator(query._ldf.visit(), GPUEngine(executor="streaming"))
-    asof = translator.translate_ir()
-    assert isinstance(asof, AsofJoin)
-    source = asof.children[1]
+@pytest.mark.parametrize(
+    "kind", ["drained", "undrained", "custom", "rejoin", "nested", "duplicate"]
+)
+def test_fanout_requires_independent_drains(kind):
+    source = Empty({})
     shared = Projection(source.schema, source)
-    peer = Projection({"time": source.schema["time"]}, source)
-    asof = AsofJoin(
-        asof.schema,
-        asof.left_on,
-        asof.right_on,
-        asof.left_by,
-        asof.right_by,
-        asof.options,
-        asof.children[0],
-        shared,
-    )
-    should_broadcast, strict, streaming_safe = False, True, True
-    root: IR = HConcat(
-        asof.schema, should_broadcast, strict, streaming_safe, shared, peer, asof
-    )
-    partition_info: dict[IR, PartitionInfo] = {
-        node: PartitionInfo(2) for node in traversal([root])
-    }
-    refcounts: defaultdict[IR, int] = defaultdict(int, collect_refcount([root]))
-    fanout = determine_fanout_nodes(root, partition_info, refcounts)
-    assert fanout[shared].unbounded
-    assert fanout[source].unbounded
+    peer = Projection({}, shared)
+    left = Repartition({}, shared)
+    flags = False, True, True
+    if kind == "custom":
+        peer = Shuffle({}, (), peer)
+    if kind == "nested":
+        peer = HConcat({}, *flags, Repartition({}, peer), Shuffle({}, (), peer))
+    if kind != "undrained":
+        peer = Repartition({}, peer)
+    root = HConcat({}, *flags, left, peer)
+    if kind == "rejoin":
+        root = Repartition({}, HConcat({}, *flags, shared, peer))
+    if kind == "duplicate":
+        root = HConcat({}, *flags, shared, shared)
+
+    fanout = determine_fanout_nodes(root)
+    assert fanout[shared].unbounded == (kind != "drained")
+    assert fanout[shared].num_consumers == 2
+    assert source not in fanout
 
 
 # ---------------------------------------------------------------------------

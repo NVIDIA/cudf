@@ -71,3 +71,20 @@ def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(unit):
         expected.reindex([0, 1, 2], fill_value=pd.NaT),
         actual.reindex([0, 1, 2], fill_value=pd.NaT)._fsproxy_slow,
     )
+
+
+@pytest.mark.parametrize("box", ["series", "frame", "index"])
+def test_explicit_arrow_timezone_cast_preserves_offsets(box):
+    dtype = pd.ArrowDtype(pa.timestamp("ms", "Europe/Berlin"))
+    timestamp = pd.Timestamp("2020-10-25 01:00", tz="Europe/Berlin")
+    output = []
+    for module in (pd, xpd):
+        source = (
+            module.Index([timestamp])
+            if box == "index"
+            else module.Series([timestamp])
+        )
+        if box == "frame":
+            source = source.to_frame()
+        output.append(source.astype(dtype).astype(str))
+    assert_eq(output[0], output[1]._fsproxy_slow)

@@ -52,3 +52,33 @@ def test_all_null_arrow_timezone_input_retains_dtype(tz):
         [None, None], dtype=pd.ArrowDtype(pa.timestamp("us", tz))
     )
     assert_eq(source, cudf.from_pandas(source))
+
+
+@pytest.mark.parametrize("unit", ["ms", "us", "ns"])
+@pytest.mark.parametrize("compatible", [False, True])
+def test_populated_timezone_cast_to_arrow(unit, compatible):
+    zone = "Europe/Berlin"
+    # The same local hour occurs twice at the autumn DST transition.
+    values = (
+        pd.to_datetime(
+            ["2020-10-25 00:00Z", None, "2020-10-25 01:00Z"], utc=True
+        )
+        .as_unit("us")
+        .tz_convert(zone)
+    )
+    source = pd.Series(values)
+    dtype = pd.ArrowDtype(pa.timestamp(unit, zone))
+    expected = pd.Series(
+        pa.array(values).cast(dtype.pyarrow_dtype), dtype=dtype
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        result = cudf.from_pandas(source).astype(dtype)
+    assert result.dtype == dtype
+    assert_eq(expected, result)
+
+
+def test_populated_timezone_cast_to_arrow_checks_bounds():
+    source = pd.Series(pd.to_datetime(["3000-01-01"], utc=True).as_unit("us"))
+    dtype = pd.ArrowDtype(pa.timestamp("ns", "UTC"))
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        cudf.from_pandas(source).astype(dtype)

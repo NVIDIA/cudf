@@ -24,6 +24,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import uses_masked_float_validity
 from cudf.core._internals import copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import (
@@ -1929,9 +1930,15 @@ class Frame(BinaryOperand, Scannable, Serializable):
                         if source_dtype is not None
                         else None
                     )
-                    data[i][name] = as_column(
-                        out, dtype=target_dtype
+                    result = as_column(
+                        out, dtype=target_dtype, nan_as_null=False
                     ).set_mask(mask_buff, null_count)
+                    if (
+                        uses_masked_float_validity(target_dtype)
+                        and not pd.options.future.distinguish_nan_and_na
+                    ):
+                        result = result.nans_to_nulls()
+                    data[i][name] = result
         return data
 
     # Unary logical operators

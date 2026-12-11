@@ -3241,17 +3241,29 @@ def _process_metadata(
                 else:
                     idx = _slice_parquet_ranges(file_ranges, skip_rows, nrows)
             else:
-                range_index_meta = index_col[0]
-                idx = RangeIndex(
-                    start=range_index_meta["start"],
-                    stop=range_index_meta["stop"],
-                    step=range_index_meta["step"],
-                    name=range_index_meta["name"],
+                # An empty projection has no data column to verify the range
+                # against. Use the fragment footer before applying the window.
+                if meta["columns"]:
+                    num_rows = _num_rows(filepaths_or_buffers, None, 0, -1)
+                else:
+                    # Older zero-field files store their row count only here.
+                    descriptor = range_descriptors[0]
+                    num_rows = len(
+                        range(
+                            descriptor["start"],
+                            descriptor["stop"],
+                            descriptor["step"],
+                        )
+                    )
+                file_ranges = _parquet_file_ranges(
+                    range_descriptors,
+                    filepaths_or_buffers,
+                    [num_rows],
+                    fragment_scopes,
                 )
-                # skip_rows and nrows count rows, not index values
-                idx = idx[
-                    skip_rows : skip_rows + nrows if nrows > -1 else None
-                ]
+                idx = _slice_parquet_ranges(
+                    file_ranges or [range(num_rows)], skip_rows, nrows
+                )
 
             if file_ranges is not None:
                 name = range_descriptors[0]["name"]

@@ -195,26 +195,26 @@ class regex_parser {
    * in `in_chr`.
    *
    * @param in_chr The first character of the octal pattern
-   * @return The resulting character
+   * @return The resulting character encoded as UTF-8
    */
   char32_t handle_octal(char32_t in_chr)
   {
-    auto out_chr = in_chr - '0';
-    auto c       = *_expr_ptr;
-    auto digits  = 1;
+    uint32_t out_chr = in_chr - '0';
+    auto c           = *_expr_ptr;
+    auto digits      = 1;
     while ((c >= '0') && (c <= '7') && (digits < 3)) {
       out_chr = (out_chr * 8) | (c - '0');
       c       = *(++_expr_ptr);
       ++digits;
     }
-    return out_chr;
+    return codepoint_to_utf8(out_chr);
   }
 
   /**
    * @brief Parses 2 hex characters at the current expression position
    * to return the represented character
    *
-   * @return The resulting character
+   * @return The resulting character encoded as UTF-8
    */
   char32_t handle_hex()
   {
@@ -227,7 +227,30 @@ class regex_parser {
                    std::to_string(_expr_ptr - _pattern_begin - 2));
     std::string hex(1, static_cast<char>(*_expr_ptr++));
     hex.append(1, static_cast<char>(*_expr_ptr++));
-    return static_cast<char32_t>(std::stol(hex, nullptr, 16));  // 16 = hex
+    return codepoint_to_utf8(static_cast<uint32_t>(std::stoul(hex, nullptr, 16)));  // 16 = hex
+  }
+
+  /**
+   * @brief Returns the character for an escaped single character inside a class `[...]`
+   *
+   * The class escapes `\w`, `\s`, `\d` and their negations are handled by the caller.
+   *
+   * @param chr The character after the backslash
+   * @return The resulting character
+   */
+  char32_t cclass_escape(char32_t chr)
+  {
+    switch (chr) {
+      case 'n': return '\n';
+      case 'r': return '\r';
+      case 't': return '\t';
+      case 'a': return 0x07;
+      case 'b': return 0x08;
+      case 'f': return 0x0C;
+      case '0' ... '7': return handle_octal(chr);
+      case 'x': return handle_hex();
+      default: return chr;
+    }
   }
 
   /**
@@ -364,20 +387,6 @@ class regex_parser {
       CUDF_EXPECTS(chr != 0, "invalid regex pattern: unterminated character class");
       if (is_quoted) {
         switch (chr) {
-          case 'n': chr = '\n'; break;
-          case 'r': chr = '\r'; break;
-          case 't': chr = '\t'; break;
-          case 'a': chr = 0x07; break;
-          case 'b': chr = 0x08; break;
-          case 'f': chr = 0x0C; break;
-          case '0' ... '7': {
-            chr = handle_octal(chr);
-            break;
-          }
-          case 'x': {
-            chr = handle_hex();
-            break;
-          }
           case 'w':
           case 'W':
             if (is_ascii(_flags)) {
@@ -405,6 +414,7 @@ class regex_parser {
             }
             std::tie(is_quoted, chr) = next_char();
             continue;
+          default: chr = cclass_escape(chr); break;
         }
       }
       if (!is_quoted && chr == ']' && count_char > 1) { break; }  // done
@@ -421,6 +431,8 @@ class regex_parser {
           literals.push_back(0);
           break;
         }
+        // an escaped range end such as in `[\x00-\x1f]` is a single character
+        if (q) { n_chr = cclass_escape(n_chr); }
         if (0 == literals.back()) {
           literals.back() = n_chr;  // normal case: '[a-z]' update end-range character
         } else {
@@ -534,6 +546,25 @@ class regex_parser {
     if (pending || (*ptr != ')' && *ptr != ':')) { return {}; }
     _expr_ptr = ptr + 1;
     return {static_cast<regex_flags>(on), static_cast<regex_flags>(off), *ptr};
+  }
+
+  /**
+   * @brief Returns the item type for the literal character `chr`
+   *
+   * With IGNORECASE, a character with an opposite case becomes a class of both cases.
+   */
+  int32_t literal_char(char32_t chr)
+  {
+    if (is_ignorecase(_flags)) {
+      auto const swap_chr = swap_case(chr);
+      if (swap_chr != chr) {
+        _cclass_id =
+          _prog.add_class(reclass{0, {reclass_range{chr, chr}, reclass_range{swap_chr, swap_chr}}});
+        return CCLASS;
+      }
+    }
+    _chr = chr;
+    return CHAR;
   }
 
   int32_t lex()
@@ -669,8 +700,7 @@ class regex_parser {
                     std::to_string(_expr_ptr - _pattern_begin - 1));
         }
       }  // end-switch
-      _chr = chr;
-      return CHAR;
+      return literal_char(chr);
     }
 
     // handle regex characters
@@ -726,14 +756,7 @@ class regex_parser {
     }
 
     if (std::ranges::find(quantifiers, static_cast<char>(chr)) == quantifiers.end()) {
-      if (is_ignorecase(_flags)) {
-        auto const swap_chr = swap_case(chr);
-        _cclass_id =
-          _prog.add_class(reclass{0, {reclass_range{chr, chr}, reclass_range{swap_chr, swap_chr}}});
-        return CCLASS;
-      }
-      _chr = chr;
-      return CHAR;
+      return literal_char(chr);
     }
 
     // handle alternation instruction; an alternative may be empty (e.g. `|a`)

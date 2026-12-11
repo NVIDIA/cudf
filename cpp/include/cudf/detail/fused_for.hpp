@@ -151,9 +151,13 @@ CUDF_EXPORT fused_for_info get_fused_for_info(std::span<std::uint8_t const> meta
  * frame-of-reference payload.
  *
  * Each segment is reconstructed once, directly into its final location in the
- * packed layout.
+ * packed layout. Only the header and the size of the descriptor area are
+ * checked: the segment descriptors are trusted, so a corrupt payload may
+ * produce incorrect data or out-of-bounds device accesses instead of an error.
  *
- * @throw cudf::logic_error if `input` is not a well-formed fused FOR payload
+ * @throw cudf::logic_error if `input` lacks metadata or a device buffer, its
+ * metadata is not a complete fused FOR header, or its device buffer cannot hold
+ * the segment descriptors the header counts
  *
  * @param input Payload produced by `contiguous_split_fused_for` or
  * `pack_fused_for`, whose device buffer must be ready on `stream`. The payload

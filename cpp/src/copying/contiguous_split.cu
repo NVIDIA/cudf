@@ -1240,8 +1240,7 @@ constexpr int decode_blocks_per_sm()
 /**
  * @brief Reconstructs each fused-FOR segment independently.
  *
- * As `cudf::unpack` trusts packed data, the decode trusts the descriptors of the payload it is
- * given.
+ * Trusts the segment descriptors, as `decode_fused_for` documents.
  */
 CUDF_KERNEL void __launch_bounds__(threads_per_block, decode_blocks_per_sm())
   decode_segments(std::uint8_t const* wire,

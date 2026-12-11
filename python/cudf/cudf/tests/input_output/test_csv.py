@@ -1620,6 +1620,96 @@ def test_csv_writer_naive_datetime_pandas_format(chunksize, placement):
     assert actual == frame.to_csv(chunksize=chunksize, na_rep="missing")
 
 
+@pytest.mark.parametrize("codes", [[0], [0, 1]])
+def test_csv_datetime_multiindex_format_uses_referenced_labels(codes):
+    levels = [
+        pd.to_datetime(["2025-01-01", "2025-01-02 12:00:00"], format="mixed"),
+        ["a", "b"],
+    ]
+    labels = [codes, codes]
+    expected = pd.DataFrame(
+        {"x": codes}, index=pd.MultiIndex(levels=levels, codes=labels)
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(
+            {"x": codes}, index=cudf.MultiIndex(levels=levels, codes=labels)
+        )
+        assert actual.to_csv(chunksize=1) == expected.to_csv(chunksize=1)
+
+
+def test_csv_sliced_datetime_multiindex_preserves_validity():
+    dates = pd.to_datetime(
+        ["2025-01-01", None, "2025-01-03 12:00:00.123", None], format="mixed"
+    )
+    idx = pd.MultiIndex.from_arrays([dates, ["a", "b", "c", "d"]])
+    frame = pd.DataFrame({"x": [0, 1, 2, 3]}, index=idx)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = (
+            cudf.from_pandas(frame)
+            .iloc[1:]
+            .to_csv(chunksize=1, na_rep="missing")
+        )
+    assert actual == frame.iloc[1:].to_csv(chunksize=1, na_rep="missing")
+
+
+@pytest.mark.parametrize("compression", [None, "zstd"])
+@pytest.mark.parametrize("remote", [False, True])
+@pytest.mark.parametrize("fail_first", [False, True])
+def test_csv_datetime_write_prepares_one_chunk_at_a_time(
+    tmp_path, monkeypatch, remote, fail_first, compression
+):
+    import fsspec
+
+    import pylibcudf as plc
+
+    from cudf.core.column.datetime import DatetimeColumn
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "data.csv")
+    fs.pipe(path, b"previous output")
+    frame = pd.DataFrame(
+        {"when": pd.date_range("2025-01-01", periods=3, freq="12h")}
+    )
+    events = []
+    render = DatetimeColumn.as_string_column
+    write = plc.io.csv.write_csv
+
+    def record_render(self, *args, **kwargs):
+        events.append(("render", len(self)))
+        if fail_first:
+            raise MemoryError("formatting failed")
+        return render(self, *args, **kwargs)
+
+    def record_write(options):
+        events.append(("write", None))
+        return write(options)
+
+    monkeypatch.setattr(DatetimeColumn, "as_string_column", record_render)
+    monkeypatch.setattr(plc.io.csv, "write_csv", record_write)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        if fail_first:
+            with pytest.raises(MemoryError, match="formatting failed"):
+                actual.to_csv(
+                    path, filesystem=fs, chunksize=1, compression=compression
+                )
+            assert fs.cat(path) == b"previous output"
+        else:
+            actual.to_csv(
+                path, filesystem=fs, chunksize=1, compression=compression
+            )
+            assert events == [("render", 1), ("write", None)] * len(frame)
+            data = fs.cat(path)
+            if compression:
+                import zstandard
+
+                with zstandard.ZstdDecompressor().stream_reader(
+                    data
+                ) as reader:
+                    data = reader.read()
+            assert data.decode() == frame.to_csv(chunksize=1)
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"

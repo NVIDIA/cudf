@@ -18,7 +18,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cub/block/block_reduce.cuh>
@@ -342,16 +341,16 @@ CUDF_EXTERN_HASH_CSR_PROBE_COUNT(true, hash_csr_nested_equal, hash_csr_row_hashe
  * @return One offset per probe row plus the end offset, and the total number of output pairs
  */
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
-  device_span<size_type const> match_counts, cuda::stream_ref stream);
+  device_span<size_type const> match_counts, cuda::stream_ref stream, cudf::memory_resources mr);
 
 /**
  * @brief Emits the row index pairs of the probe rows from their output offsets and matching
  * groups
  *
- * Each output holds `output_size` pairs and has room for `extra_capacity` more elements.
+ * Each output holds `output_size` pairs followed by `extra_capacity` uninitialized elements.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_csr_retrieve(bool is_outer,
                   std::size_t output_size,
                   device_span<cuda::std::int64_t const> offsets,

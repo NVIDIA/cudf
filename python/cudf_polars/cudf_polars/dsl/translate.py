@@ -1550,7 +1550,14 @@ def _translate_function(
             return expr.Cast(dtype, True, result_expr)  # noqa: FBT003
         return result_expr
     elif isinstance(name, plrs._expr_nodes.StructFunction):
-        if name == plrs._expr_nodes.StructFunction.RenameFields:
+        if name in {
+            getattr(plrs._expr_nodes.StructFunction, "DropFields", None),
+            getattr(plrs._expr_nodes.StructFunction, "Drop", None),
+        }:
+            # The output dtype describes the retained fields; the original
+            # options may contain a list and are not hashable IR metadata.
+            options = ()
+        elif name == plrs._expr_nodes.StructFunction.RenameFields:
             (new_field_names,) = options
             options = (tuple(new_field_names),)
         elif name == plrs._expr_nodes.StructFunction.MapFieldNames:
@@ -1984,7 +1991,10 @@ def _(
         if translator._list_literals_as_elements and not _contains_nested_lists(
             node.value
         ):
-            return expr.LiteralColumn(dtype, pl.Series(node.value))
+            return expr.LiteralColumn(
+                dtype,
+                pl.Series(node.value, dtype=cast("pl.List", dtype.polars_type).inner),
+            )
         if isinstance(cast("pl.List", dtype.polars_type).inner, pl.Null):
             raise NotImplementedError("List literals of null values are not supported")
         return expr.LiteralColumn(

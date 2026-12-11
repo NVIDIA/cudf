@@ -655,11 +655,9 @@ class reader_impl {
   // Indices of the output buffers to be output as DICTIONARY32 columns.
   std::unordered_set<std::size_t> _output_dict_column_indices;
 
-  // LIBCUDF_PARQUET_NZ_MAP selector is fixed for the reader lifetime so
-  // every pass and output chunk agrees on which nz map consumer kinds may
-  // be selected. Read here rather than in a constructor body because
-  // `hybrid_scan_reader_impl` reaches this class through the default constructor.
-  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", false)};
+  // LIBCUDF_PARQUET_NZ_MAP=0 turns off the nz map. Read here rather than in a constructor body
+  // because `hybrid_scan_reader_impl` reaches this class through the default constructor.
+  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", true)};
 };
 
 }  // namespace cudf::io::parquet::detail

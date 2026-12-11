@@ -186,7 +186,7 @@ std::unique_ptr<cudf::table> test_hybrid_scan_column_selection(
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr)
+  cudf::memory_resources mr)
 {
   auto datasource     = cudf::io::datasource::create(cudf::host_span<std::byte const>(
     reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
@@ -1031,6 +1031,7 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
   payload_tasks.get();
 
   {
+    // The shared AST evaluator still allocates its table device view from the current resource.
     auto const filter_table =
       reader
         ->materialize_filter_columns(row_groups,
@@ -1041,6 +1042,8 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
                                      stream,
                                      harness.resources())
         .tbl;
+    // Applying the mask to list columns calls the shared gather, whose offset scan still uses
+    // the current resource.
     auto const payload_table =
       reader
         ->materialize_payload_columns(row_groups,
@@ -1064,6 +1067,28 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
                                        payload_table->view());
   }
   harness.expect_no_live_allocations(stream);
+
+  auto const unfiltered_options = cudf::io::parquet_reader_options::builder(options.get_source())
+                                    .column_names({"col1", "col2", "col3"})
+                                    .decimal_width(cudf::type_id::DECIMAL128)
+                                    .build();
+  auto const unfiltered_expected = cudf::io::read_parquet(unfiltered_options, stream);
+  cudf::test::memory_resource_test_harness unfiltered_harness;
+  cudf::test::expect_api_uses_memory_resources(
+    unfiltered_harness,
+    [&](auto mr) {
+      auto unfiltered_reader =
+        cudf::io::parquet::experimental::hybrid_scan_reader{*footer_buffer, unfiltered_options};
+      return unfiltered_reader.materialize_all_columns(
+        row_groups, payload_data, unfiltered_options, stream, mr);
+    },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) {
+      CUDF_TEST_EXPECT_TABLES_EQUAL(unfiltered_expected.tbl->view(), result.tbl->view());
+    },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
 }
 
 TEST_F(HybridScanTest, MaterializeStructs)

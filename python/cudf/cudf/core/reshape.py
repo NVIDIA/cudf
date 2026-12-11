@@ -633,6 +633,8 @@ def melt(
     var_name : scalar
         Name to use for the `variable` column.
         default: frame.columns.name or 'variable'
+        Use an explicit name distinct from the identifier and value columns
+        if the column axis name would give the result duplicate labels.
     value_name : str
         Name to use for the `value` column.
         default: 'value'
@@ -770,7 +772,10 @@ def melt(
     if duplicate_names:
         if not PANDAS_GE_31:
             # pandas 3.0 can return duplicate labels, which cuDF cannot store.
-            raise NotImplementedError("melt output columns must be unique")
+            raise NotImplementedError(
+                "melt output columns must be unique. Use distinct names "
+                "for id_vars, var_name and value_name."
+            )
         raise ValueError(
             "melt output columns cannot contain duplicate names: "
             f"{duplicate_names}"

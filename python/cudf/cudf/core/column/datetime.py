@@ -872,15 +872,11 @@ class DatetimeColumn(TemporalBaseColumn):
                 ),
             )
 
-    def as_string_column(self, dtype: DtypeObj) -> StringColumn:
+    def _get_string_format(self) -> str:
         format = _dtype_to_format_conversion.get(
             self.dtype.name, "%Y-%m-%d %H:%M:%S"
         )
         if cudf.get_option("mode.pandas_compatible"):
-            if isinstance(dtype, np.dtype) and dtype.kind == "O":
-                raise TypeError(
-                    f"Cannot astype a datetimelike from {self.dtype} to {dtype}"
-                )
             if format.endswith("f"):
                 sub_second_res_len = 3
             else:
@@ -911,6 +907,21 @@ class DatetimeColumn(TemporalBaseColumn):
                     format = format.split(" ")[0]
             elif not (has_seconds or has_minutes or has_hours):
                 format = format.split(" ")[0]
+        return format
+
+    def as_string_column(
+        self, dtype: DtypeObj, *, format: str | None = None
+    ) -> StringColumn:
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and isinstance(dtype, np.dtype)
+            and dtype.kind == "O"
+        ):
+            raise TypeError(
+                f"Cannot astype a datetimelike from {self.dtype} to {dtype}"
+            )
+        if format is None:
+            format = self._get_string_format()
         if isinstance(dtype, np.dtype) and dtype.kind == "U":
             dtype = np.dtype("object")
         if cudf.get_option("mode.pandas_compatible") and format.endswith(
@@ -1516,8 +1527,10 @@ class DatetimeTZColumn(DatetimeColumn):
             )
         return local
 
-    def as_string_column(self, dtype: DtypeObj) -> StringColumn:
-        return self._local_time.as_string_column(dtype)
+    def as_string_column(
+        self, dtype: DtypeObj, *, format: str | None = None
+    ) -> StringColumn:
+        return self._local_time.as_string_column(dtype, format=format)
 
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:

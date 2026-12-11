@@ -19,12 +19,7 @@ import pylibcudf as plc
 
 from cudf.api.types import is_scalar
 from cudf.core._compat import PANDAS_GE_31
-from cudf.core.column import (
-    StringColumn,
-    access_columns,
-    as_column,
-    concat_columns,
-)
+from cudf.core.column import StringColumn, access_columns
 from cudf.core.column.categorical import CategoricalColumn
 from cudf.core.column.datetime import DatetimeColumn, DatetimeTZColumn
 from cudf.core.dataframe import DataFrame
@@ -984,6 +979,7 @@ def to_csv(
                 f"{dtype} columns."
             )
 
+    format_datetimes = False
     if get_option("mode.pandas_compatible"):
         output_columns = [
             col.categories if isinstance(col, CategoricalColumn) else col
@@ -995,9 +991,10 @@ def to_csv(
             raise NotImplementedError(
                 "Timezone-aware CSV formatting requires pandas"
             )
-        if chunksize is None and any(
+        format_datetimes = any(
             isinstance(col, DatetimeColumn) for col in output_columns
-        ):
+        )
+        if chunksize is None and format_datetimes:
             # pandas formats each chunk separately, choosing fractional
             # precision from the timestamps in that chunk.
             chunksize = max(1, 100_000 // max(len(df._columns), 1))
@@ -1019,12 +1016,25 @@ def to_csv(
 
     rows_per_chunk = chunksize if chunksize else len(df)
 
-    if ioutils.is_fsspec_open_file(path_or_buf):
-        with path_or_buf as file_obj:
-            file_obj = ioutils.get_IOBase_writer(file_obj)
+    chunks = _csv_column_chunks(df, index, rows_per_chunk, format_datetimes)
+    # Prepare the first chunk before a local or remote writer can replace
+    # its destination. Subsequent chunks reuse the same open sink.
+    columns_list = next(chunks)
+    with ExitStack() as stack:
+        sink = path_or_buf
+        if ioutils.is_fsspec_open_file(sink):
+            sink = ioutils.get_IOBase_writer(stack.enter_context(sink))
+        elif (
+            format_datetimes
+            and 0 < rows_per_chunk < len(df)
+            and isinstance(sink, str)
+        ):
+            sink = stack.enter_context(open(sink, "wb"))
+        while True:
             _plc_write_csv(
                 df,
-                path_or_buf=file_obj,
+                columns_list,
+                path_or_buf=sink,
                 sep=sep,
                 na_rep=na_rep,
                 header=header,
@@ -1034,27 +1044,58 @@ def to_csv(
                 quoting=quoting,
                 compression=compression,
             )
-    else:
-        _plc_write_csv(
-            df,
-            path_or_buf=path_or_buf,
-            sep=sep,
-            na_rep=na_rep,
-            header=header,
-            lineterminator=lineterminator,
-            rows_per_chunk=rows_per_chunk,
-            index=index,
-            quoting=quoting,
-            compression=compression,
-        )
+            del columns_list
+            columns_list = next(chunks, None)
+            if columns_list is None:
+                break
+            header = False
 
     if return_as_string:
         path_or_buf.seek(0)
         return path_or_buf.read()
 
 
+def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
+    columns = [*(table.index._columns if index else ()), *table._columns]
+    if not format_datetimes:
+        yield columns
+        return
+
+    chunk_size = rows_per_chunk if rows_per_chunk > 0 else max(1, len(table))
+    starts = range(0, max(1, len(table)), chunk_size)
+    level_formats = {}
+    if index and isinstance(table.index, MultiIndex):
+        for i, col in enumerate(table.index._columns):
+            if isinstance(col, DatetimeColumn):
+                # pandas chooses one format across the used labels of each
+                # datetime level. ISO formats sort from date to nanoseconds.
+                level_formats[i] = max(
+                    col.slice(
+                        start, min(start + chunk_size, len(col))
+                    )._get_string_format()
+                    for start in starts
+                )
+    for start in starts:
+        chunk = []
+        end = min(start + chunk_size, len(table))
+        for i, col in enumerate(columns):
+            current = (
+                col
+                if start == 0 and end == len(col)
+                else col.slice(start, end)
+            )
+            if isinstance(current, DatetimeColumn):
+                current = current.as_string_column(
+                    DEFAULT_STRING_DTYPE, format=level_formats.get(i)
+                )
+            chunk.append(current)
+        yield chunk
+        del chunk, current
+
+
 def _plc_write_csv(
     table: DataFrame,
+    columns_list,
     path_or_buf=None,
     sep: str = ",",
     na_rep: str = "",
@@ -1065,42 +1106,6 @@ def _plc_write_csv(
     quoting: int = csv.QUOTE_MINIMAL,
     compression: str | None = None,
 ) -> None:
-    iter_columns = (
-        itertools.chain(table.index._columns, table._columns)
-        if index
-        else table._columns
-    )
-    # Materialize iterator to avoid consuming it during access context setup
-    columns_list = list(iter_columns)
-    if get_option("mode.pandas_compatible"):
-        for i, col in enumerate(columns_list):
-            if isinstance(col, DatetimeColumn):
-                if (
-                    index
-                    and isinstance(table.index, MultiIndex)
-                    and i < table.index.nlevels
-                ):
-                    # pandas formats the level (including unused labels)
-                    # before applying the row codes in each chunk.
-                    level = table.index.levels[i]._column
-                    rendered = level.as_string_column(DEFAULT_STRING_DTYPE)
-                    columns_list[i] = rendered.take(
-                        as_column(table.index.codes[i]), nullify=True
-                    ).set_mask(col.mask, col.null_count)
-                elif 0 < rows_per_chunk < len(col):
-                    columns_list[i] = concat_columns(
-                        [
-                            col.slice(
-                                start, min(start + rows_per_chunk, len(col))
-                            ).as_string_column(DEFAULT_STRING_DTYPE)
-                            for start in range(0, len(col), rows_per_chunk)
-                        ]
-                    )
-                else:
-                    columns_list[i] = col.as_string_column(
-                        DEFAULT_STRING_DTYPE
-                    )
-
     plc_compression = (
         plc.io.types.CompressionType.ZSTD
         if compression == "zstd"

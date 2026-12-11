@@ -139,7 +139,7 @@ def test_over_unsupported_mapping_strategy(
 
 
 def test_over_mean_duration(engine: pl.GPUEngine, df: pl.LazyFrame, time_unit):
-    q = df.with_columns(pl.col("b").cast(pl.Duration(time_unit)).mean().over("a"))
+    q = df.select(pl.col("b").cast(pl.Duration(time_unit)).mean().over("a"))
     assert_gpu_result_equal(q, engine=engine)
 
 

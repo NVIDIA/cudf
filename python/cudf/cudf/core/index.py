@@ -3540,7 +3540,7 @@ class DatetimeIndex(Index):
     def __init__(
         self,
         data=None,
-        freq=None,
+        freq=no_default,
         tz=no_default,
         ambiguous: Literal["raise"] = "raise",
         dayfirst: bool = False,
@@ -3567,8 +3567,12 @@ class DatetimeIndex(Index):
         if yearfirst is not False:
             raise NotImplementedError("yearfirst == True is not yet supported")
 
-        if freq is None and isinstance(data, (type(self), pd.DatetimeIndex)):
-            freq = data.freq
+        if freq is no_default:
+            freq = (
+                data.freq
+                if isinstance(data, (type(self), pd.DatetimeIndex))
+                else None
+            )
 
         name = _getdefault_name(data, name=name)
 

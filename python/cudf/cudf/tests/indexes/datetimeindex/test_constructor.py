@@ -279,3 +279,15 @@ def test_intersect_after_removing_timezone(start, freq):
         actual = actual_left.intersection(actual_right)
     assert actual.freq == expected.freq
     pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("gpu_input", [False, True])
+@pytest.mark.parametrize("kwargs", [{}, {"freq": None}])
+def test_constructor_inherits_only_omitted_frequency(gpu_input, kwargs):
+    data = pd.date_range("2025-01-01", periods=3, freq="h", name="dates")
+    source = cudf.from_pandas(data) if gpu_input else data
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DatetimeIndex(source, **kwargs)
+    expected = pd.DatetimeIndex(data, **kwargs)
+    assert actual.freq == expected.freq
+    pd.testing.assert_index_equal(actual.to_pandas(), expected)

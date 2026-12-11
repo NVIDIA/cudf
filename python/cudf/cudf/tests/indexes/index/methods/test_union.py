@@ -77,9 +77,9 @@ def test_union_unsigned_vs_signed(
 @pytest.mark.parametrize(
     "temporal",
     [
-        pd.date_range("2024-01-01", periods=2),
-        pd.date_range("2024-01-01", periods=2, tz="UTC"),
-        pd.timedelta_range("1 day", periods=2),
+        pd.date_range("2024-01-01", periods=3),
+        pd.date_range("2024-01-01", periods=3, tz="UTC"),
+        pd.timedelta_range("1 day", periods=3),
     ],
 )
 def test_union_temporal_with_categorical(temporal, reverse):
@@ -90,6 +90,7 @@ def test_union_temporal_with_categorical(temporal, reverse):
         left.union(right)
 
     matching = pd.CategoricalIndex(temporal[1:])
+    temporal = temporal[:2]
     lhs, rhs = (matching, temporal) if reverse else (temporal, matching)
     assert_eq(
         lhs.union(rhs),

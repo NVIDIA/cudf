@@ -65,7 +65,10 @@ def test_merge_matches_missing_multiindex_keys(
     not PANDAS_GE_31, reason="pandas 3.1 missing MultiIndex merge keys"
 )
 @pytest.mark.parametrize("index_side", ["left", "right"])
-def test_outer_merge_widens_retained_nan_key(index_side, monkeypatch):
+@pytest.mark.parametrize("how", ["left", "inner", "right", "outer"])
+def test_mixed_merge_retains_nan_and_widens_unmatched_keys(
+    index_side, how, monkeypatch
+):
     def merge(module):
         data = module.DataFrame(
             {"key": np.array([1.0, np.nan], dtype="float32"), "group": [1, 1]}
@@ -79,10 +82,10 @@ def test_outer_merge_widens_retained_nan_key(index_side, monkeypatch):
                 indexed,
                 left_on=["key", "group"],
                 right_index=True,
-                how="outer",
+                how=how,
             )
         return indexed.merge(
-            data, left_index=True, right_on=["key", "group"], how="outer"
+            data, left_index=True, right_on=["key", "group"], how=how
         )
 
     expected = merge(pd)

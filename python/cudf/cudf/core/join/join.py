@@ -27,7 +27,7 @@ from cudf.core.join._join_helpers import (
     _match_join_keys,
 )
 from cudf.options import get_option
-from cudf.utils.dtypes import SIZE_TYPE_DTYPE
+from cudf.utils.dtypes import SIZE_TYPE_DTYPE, find_common_type
 
 if TYPE_CHECKING:
     from cudf.core.dataframe import DataFrame
@@ -317,15 +317,6 @@ class Merge:
         left_join_cols = []
         right_join_cols = []
 
-        def output_key(original, match, casted):
-            if original is match:
-                return casted
-            if self.how == "outer" and casted.dtype.kind == "f":
-                # Keep valid NaNs while widening for unmatched values
-                # that can come from the opposite side.
-                return original.astype(casted.dtype)
-            return original
-
         for left_key, right_key in zip(
             self._left_keys, self._right_keys, strict=True
         ):
@@ -376,8 +367,8 @@ class Merge:
             )
             left_join_cols.append(lcol_casted)
             right_join_cols.append(rcol_casted)
-            output_lcol = output_key(lcol, lmatch, lcol_casted)
-            output_rcol = output_key(rcol, rmatch, rcol_casted)
+            output_lcol = lcol if lmatch is not lcol else lcol_casted
+            output_rcol = rcol if rmatch is not rcol else rcol_casted
 
             # pandas keeps an *empty* key column at its original dtype even when
             # the other (empty) side has a different numeric/object dtype;
@@ -483,7 +474,7 @@ class Merge:
         data, index = self._merge_results(left_result, right_result)
         if (
             PANDAS_GE_31
-            and self.how == "outer"
+            and self.how in {"left", "right", "outer"}
             and self._left_index_flag != self._right_index_flag
         ):
             if self._right_index_flag:
@@ -618,6 +609,17 @@ class Merge:
                     and isinstance(self.rhs.index, cudf.MultiIndex)
                 )
             )
+            if preserve_nan:
+                if not primary.null_count:
+                    return primary
+                if (
+                    isinstance(secondary.dtype, np.dtype)
+                    and secondary.dtype.kind in "iuf"
+                ):
+                    # Unmatched rows draw from both key domains.
+                    primary = primary.astype(
+                        find_common_type((primary.dtype, secondary.dtype))
+                    )
             return primary.fillna(secondary, include_nan=not preserve_nan)
 
         if self.how == "outer":

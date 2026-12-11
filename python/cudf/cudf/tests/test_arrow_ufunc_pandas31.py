@@ -191,3 +191,23 @@ def test_arrow_nan_option_change_preserves_stored_values(
                         assert result is pd.NA
                     else:
                         np.testing.assert_equal(result, reference)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN option")
+@pytest.mark.parametrize("nan_as_null", [None, False, True])
+def test_arrow_float_cast_preserves_source_validity(nan_as_null):
+    source = pa.array([float("nan"), 1.0, None], type=pa.float64())
+    values = pd.arrays.ArrowExtensionArray(source)
+    dtype = pd.ArrowDtype(pa.float32())
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.Series(values, dtype=dtype, nan_as_null=nan_as_null)
+    assert actual.dtype == dtype
+    result = actual.to_arrow()
+    assert result.is_valid().to_pylist() == [
+        nan_as_null is not True,
+        True,
+        False,
+    ]
+    if nan_as_null is not True:
+        assert np.isnan(result[0].as_py())
+    assert result[1].as_py() == 1.0

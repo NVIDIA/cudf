@@ -82,14 +82,70 @@ def _unreadable_compression(path_or_data) -> str | None:
     return None
 
 
-def _snapshot_s3_csv(path, filesystem, storage_options):
+def _snapshot_s3_csv(
+    path,
+    filesystem,
+    storage_options,
+    byte_range,
+    nrows,
+    read_header,
+    compression,
+    reader_options,
+):
     fs, paths = ioutils._get_filesystem_and_paths(
         path, storage_options, filesystem=filesystem
     )
+    if nrows is not None and nrows < 0:
+        nrows = None
+    if compression == plc.io.types.CompressionType.NONE and (
+        byte_range != (0, 0) or nrows is not None
+    ):
+        # S3File verifies the object's ETag or version on each range read.
+        with fs.open(paths[0], "rb", cache_type="none") as source:
+            if source.version_id is None and "ETag" not in source.details:
+                raise OSError(
+                    "S3 object has no version or ETag for CSV recovery"
+                )
+
+            def window(offset, size, rows):
+                # libcudf checks the preceding byte at a nonzero offset.
+                start = max(offset - 1, 0)
+                source.seek(start)
+                local_range = (offset - start, size)
+                if not size and rows is None:
+                    return source.read(), local_range
+
+                chunk = 64 * 1024
+                data = source.read(size + chunk)
+                while source.tell() < source.size:
+                    buf = plc.io.SourceInfo([data])
+
+                    def count(n, interval):
+                        opts = reader_options(n, 0, interval, buf)
+                        return plc.io.csv.read_csv(opts).tbl.num_rows()
+
+                    # A further record proves the last requested record is
+                    # complete, including quoted newlines and skipped rows.
+                    if rows is not None:
+                        if count(rows + 1, (0, 0)) > rows:
+                            break
+                    elif count(-1, (local_range[0], 0)) > count(
+                        -1, local_range
+                    ):
+                        break
+                    chunk *= 2
+                    data += source.read(chunk)
+                return data, local_range
+
+            header_bytes = None
+            if read_header and byte_range[0]:
+                header_bytes, _ = window(0, 0, 0)
+            data, local_range = window(*byte_range, nrows)
+            return data, local_range, header_bytes
     # s3fs versions with concurrent range requests must use one GET, even
     # when the caller configured a filesystem with multipart reads enabled.
     kwargs = {"max_concurrency": 1} if hasattr(fs, "max_concurrency") else {}
-    return fs.cat_file(paths[0], **kwargs)
+    return fs.cat_file(paths[0], **kwargs), byte_range, None
 
 
 def _csv_path_version(path):
@@ -325,21 +381,18 @@ def read_csv(
                     ".zstd": plc.io.types.CompressionType.ZSTD,
                     ".sz": plc.io.types.CompressionType.SNAPPY,
                 }.get(suffix, plc.io.types.CompressionType.NONE)
-            if read_header:
-                filepath_or_buffer = _snapshot_s3_csv(
-                    filepath_or_buffer, filesystem, storage_options
-                )
-            else:
-                s3_path = filepath_or_buffer
+            s3_path = filepath_or_buffer
         else:
             source_version = _csv_path_version(filepath_or_buffer)
     if has_inferred_categories and isinstance(filepath_or_buffer, BytesIO):
         filepath_or_buffer = filepath_or_buffer.getvalue()
     source_info = plc.io.SourceInfo([filepath_or_buffer])
 
-    def reader_options(rows, footer, source_range):
+    def reader_options(rows, footer, source_range, source=None):
         options = (
-            plc.io.csv.CsvReaderOptions.builder(source_info)
+            plc.io.csv.CsvReaderOptions.builder(
+                source_info if source is None else source
+            )
             .compression(c_compression)
             .mangle_dupe_cols(mangle_dupe_cols)
             .byte_range_offset(source_range[0])
@@ -379,6 +432,24 @@ def read_csv(
 
         return options
 
+    def snapshot_s3():
+        return _snapshot_s3_csv(
+            s3_path,
+            filesystem,
+            storage_options,
+            byte_range,
+            nrows,
+            read_header,
+            c_compression,
+            reader_options,
+        )
+
+    header_bytes = None
+    if s3_path is not None and read_header:
+        filepath_or_buffer, byte_range, header_bytes = snapshot_s3()
+        source_info = plc.io.SourceInfo([filepath_or_buffer])
+        s3_path = None
+
     if isinstance(cudf_dtypes, list) and has_inferred_categories:
         # libcudf accepts inferred columns in a name-to-dtype mapping. A
         # positional vector would force a parse type for every column.
@@ -387,11 +458,16 @@ def read_csv(
             cudf_dtypes = cudf_dtypes[0]
             dtype = cudf_dtypes
         else:
+            header_source = (
+                None
+                if header_bytes is None
+                else plc.io.SourceInfo([header_bytes])
+            )
             column_names = (
                 [str(name) for name in names]
                 if names is not None
                 else plc.io.csv.read_csv(
-                    reader_options(0, 0, (0, 0))
+                    reader_options(0, 0, (0, 0), header_source)
                 ).column_names()
             )
             if len(cudf_dtypes) != len(column_names):
@@ -405,34 +481,49 @@ def read_csv(
                 if not infer_categorical(typ)
             }
 
-    options = reader_options(
-        nrows if nrows is not None else -1, skipfooter, byte_range
-    )
     positional_usecols = False
     if usecols is not None:
         usecols = list(usecols)
         positional_usecols = all(isinstance(col, int) for col in usecols)
-        if positional_usecols:
-            options.set_use_cols_indexes(usecols)
-        else:
-            options.set_use_cols_names([str(name) for name in usecols])
 
     if parse_dates is not None:
-        options.set_parse_dates(list(parse_dates))
-
-    if hex_cols is not None:
-        options.set_parse_hex(list(hex_cols))
-
-    options.set_dtypes(plc_dtypes)
-
+        parse_dates = list(parse_dates)
     if true_values is not None:
-        options.set_true_values([str(val) for val in true_values])
-
+        true_values = [str(val) for val in true_values]
     if false_values is not None:
-        options.set_false_values([str(val) for val in false_values])
-
+        false_values = [str(val) for val in false_values]
     if na_values is not None:
-        options.set_na_values([str(val) for val in na_values])
+        na_values = [str(val) for val in na_values]
+
+    def data_options():
+        options = reader_options(
+            nrows if nrows is not None else -1, skipfooter, byte_range
+        )
+        if usecols is not None:
+            if positional_usecols:
+                options.set_use_cols_indexes(usecols)
+            else:
+                options.set_use_cols_names([str(name) for name in usecols])
+
+        if parse_dates is not None:
+            options.set_parse_dates(parse_dates)
+
+        if hex_cols is not None:
+            options.set_parse_hex(list(hex_cols))
+
+        options.set_dtypes(plc_dtypes)
+
+        if true_values is not None:
+            options.set_true_values(true_values)
+
+        if false_values is not None:
+            options.set_false_values(false_values)
+
+        if na_values is not None:
+            options.set_na_values(na_values)
+        return options
+
+    options = data_options()
 
     def read_data():
         df = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
@@ -469,11 +560,9 @@ def read_csv(
         # Discard the speculative KvikIO read. Column names, inferred types,
         # and null counts may all differ in the object fetched for recovery.
         del df
-        filepath_or_buffer = _snapshot_s3_csv(
-            s3_path, filesystem, storage_options
-        )
+        filepath_or_buffer, byte_range, _ = snapshot_s3()
         source_info = plc.io.SourceInfo([filepath_or_buffer])
-        options.set_source(source_info)
+        options = data_options()
         df, categorical_columns, ambiguous = read_data()
     if ambiguous:
         # With positional usecols, a short list of names labels the selected

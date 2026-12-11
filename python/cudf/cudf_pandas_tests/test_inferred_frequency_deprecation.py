@@ -3,6 +3,7 @@
 
 import warnings
 
+import numpy as np
 import pandas as xpd
 import pytest
 
@@ -50,7 +51,14 @@ def test_inferred_frequency_return_type_and_warning(kind, frequency, option):
 
 @pytest.mark.parametrize("option", [None, False, True])
 @pytest.mark.parametrize(
-    "values", [[], ["2020-01-01"], ["2020-01-01", "2020-01-03", "2020-01-08"]]
+    "values",
+    [
+        [],
+        [pd.NaT] * 3,
+        ["2020-01-01", None, "2020-01-03"],
+        ["2020-01-01"],
+        ["2020-01-01", "2020-01-03", "2020-01-08"],
+    ],
 )
 def test_uninferable_frequency_is_quiet(option, values):
     with pd.option_context("future.infer_freq_returns_offset", option):
@@ -99,14 +107,49 @@ def test_anchored_inferred_frequency(frequency, option):
     assert actual_warnings == expected_warnings
 
 
-def test_inferred_frequency_respects_strict_dispatch(monkeypatch):
-    dates = xpd.date_range("2020-01-01", periods=5, freq="24h")
+@pytest.mark.parametrize(
+    "frequency, expected",
+    [("D", "D"), ("24h", "D"), ("7D", "W-WED"), ("744h", "31D")],
+)
+def test_inferred_frequency_respects_strict_dispatch(
+    monkeypatch, frequency, expected
+):
+    dates = xpd.date_range("2020-01-15", periods=5, freq=frequency)
     durations = xpd.TimedeltaIndex([0, 1, 2], dtype="timedelta64[s]")
     assert durations._fsproxy_state is _State.FAST
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     with pd.option_context("future.infer_freq_returns_offset", False):
-        assert dates.inferred_freq == "D"
+        assert dates.inferred_freq == expected
         with pytest.raises(NotImplementedFallbackError):
             _ = durations.inferred_freq
     assert dates._fsproxy_state is _State.FAST
     assert durations._fsproxy_state is _State.FAST
+
+
+@pytest.mark.parametrize("option", [None, False, True])
+def test_inference_uses_all_dates_for_possible_calendar_alias(option):
+    with pd.option_context("future.infer_freq_returns_offset", option):
+        with disable_module_accelerator():
+            expected_index = pd.date_range(
+                "2021-07-01", periods=4, freq="744h"
+            )
+            expected, expected_warnings = _capture(expected_index)
+        index = xpd.date_range("2021-07-01", periods=4, freq="744h")
+        assert index._fsproxy_state is _State.FAST
+        actual, actual_warnings = _capture(index)
+    assert actual == expected
+    assert actual_warnings == expected_warnings
+
+
+def test_inferred_offset_preserves_nanoseconds_in_arithmetic():
+    value = np.datetime64(3, "ns")
+    with pd.option_context("future.infer_freq_returns_offset", True):
+        with disable_module_accelerator():
+            expected = pd.date_range(
+                "2020-01-01", periods=5, freq="2h"
+            ).inferred_freq + pd.Timestamp(value)
+        offset = xpd.date_range(
+            "2020-01-01", periods=5, freq="2h"
+        ).inferred_freq
+        actual = offset + xpd.Timestamp(value)
+    assert actual.value == expected.value

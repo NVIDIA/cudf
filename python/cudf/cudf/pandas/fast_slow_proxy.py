@@ -1015,6 +1015,8 @@ class _FinalProxy(_FastSlowProxy):
         elif base_class is datetime.timedelta:
             # Preserve pandas' resolution and tick value in the C-level
             # scalar that unproxied timestamps use for arithmetic.
+            # Timedelta.__new__ calls this factory on cls. Looking it up on
+            # the proxy would dispatch back here and recursively wrap it.
             proxy = cls._fsproxy_slow_type._from_value_and_reso.__func__(
                 cls, value._value, value._creso
             )

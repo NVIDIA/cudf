@@ -113,3 +113,69 @@ def test_astype_ignore_preserves_copy_warning(valid, copy):
     assert actual._fsproxy_state is (_State.FAST if valid else _State.SLOW)
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="legacy Arrow duration parser")
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("as_frame", [False, True])
+@pytest.mark.parametrize(
+    "value, state",
+    [
+        ("99999 days 23:59:59", _State.FAST),
+        ("100000 days 00:00:00", _State.SLOW),
+        ("1 days 24:00:00", _State.SLOW),
+        ("-1 days 23:59:59", _State.SLOW),
+    ],
+)
+def test_legacy_duration_clock_boundaries(
+    monkeypatch, unit, as_frame, value, state
+):
+    with disable_module_accelerator():
+        dtype = pd.ArrowDtype(pa.duration(unit))
+
+    def source():
+        data = pd.Series(
+            ["1 days 00:00:00", None, value],
+            dtype="string[pyarrow]",
+            name="clock",
+        )
+        return data.to_frame() if as_frame else data
+
+    target = {"clock": dtype} if as_frame else dtype
+    with disable_module_accelerator():
+        expected = source().astype(target, errors="ignore")
+    data = source()
+    with monkeypatch.context() as strict:
+        if state is _State.FAST:
+            strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = data.astype(target, errors="ignore")
+    assert result._fsproxy_state is state
+    with disable_module_accelerator():
+        if as_frame:
+            pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
+        else:
+            pd.testing.assert_series_equal(result._fsproxy_slow, expected)
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="legacy Arrow duration parser")
+@pytest.mark.parametrize(
+    "source_dtype", [object, "string[python]", "string[pyarrow]"]
+)
+@pytest.mark.parametrize("value", ["1 days 00:00:00", "-1 days 23:59:59"])
+def test_legacy_duration_clock_uses_source_dtype(
+    monkeypatch, source_dtype, value
+):
+    with disable_module_accelerator():
+        dtype = pd.ArrowDtype(pa.duration("s"))
+        expected = pd.Series([value], dtype=source_dtype).astype(
+            dtype, errors="ignore"
+        )
+    data = pd.Series([value], dtype=source_dtype)
+    fast = source_dtype == "string[pyarrow]" and value == "1 days 00:00:00"
+    with monkeypatch.context() as strict:
+        if fast:
+            strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual = data.astype(dtype, errors="ignore")
+    assert actual._fsproxy_state is (_State.FAST if fast else _State.SLOW)
+    with disable_module_accelerator():
+        pd.testing.assert_series_equal(actual._fsproxy_slow, expected)

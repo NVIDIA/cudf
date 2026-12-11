@@ -40,6 +40,7 @@ from cudf.core.column.temporal_base import (
     _raise_on_invalid_ordering_scalar,
 )
 from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     _get_base_dtype,
     cudf_dtype_from_pa_type,
@@ -61,6 +62,7 @@ if TYPE_CHECKING:
 
     from cudf._typing import (
         ColumnBinaryOperand,
+        ColumnLike,
         DtypeObj,
         ScalarLike,
     )
@@ -1063,7 +1065,7 @@ class DatetimeColumn(TemporalBaseColumn):
 
         return ambiguous, nonexistent  # type: ignore[return-value]
 
-    def _check_timezone_localization_bounds(self) -> None:
+    def _check_timezone_localization_bounds(self, tzname: str) -> None:
         if (
             PANDAS_GE_31
             and cudf.get_option("mode.pandas_compatible")
@@ -1079,6 +1081,11 @@ class DatetimeColumn(TemporalBaseColumn):
             }[self.time_unit]
             limits = np.iinfo(np.int64)
             if lower <= limits.min + one_day or upper >= limits.max - one_day:
+                _, offsets = _get_tz_data(tzname)
+                if len(offsets) == 1 and offsets.element_indexing(
+                    0
+                ) == np.timedelta64(0, "s"):
+                    return
                 # Offset arithmetic can wrap or land on the reserved NaT
                 # value. pandas also resolves historical and future rules
                 # at these boundaries, beyond the cached transition table.
@@ -1099,9 +1106,9 @@ class DatetimeColumn(TemporalBaseColumn):
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         if str(tz) == "UTC":
-            dtype = pd.DatetimeTZDtype(
-                self.time_unit, zoneinfo.ZoneInfo("UTC")
-            )
+            dtype = pd.DatetimeTZDtype(self.time_unit, tz)
+            if not cudf.get_option("mode.pandas_compatible"):
+                dtype = get_compatible_timezone(dtype)
             if is_arrow:
                 dtype = pd.ArrowDtype(pa.timestamp(self.time_unit, tz))  # type: ignore[call-overload]
             return cast(
@@ -1109,7 +1116,7 @@ class DatetimeColumn(TemporalBaseColumn):
             )
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
         tzname = dtype.tz.key
-        self._check_timezone_localization_bounds()
+        self._check_timezone_localization_bounds(tzname)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
@@ -1148,6 +1155,44 @@ class DatetimeColumn(TemporalBaseColumn):
 
 
 class DatetimeTZColumn(DatetimeColumn):
+    def fillna(
+        self,
+        fill_value: ScalarLike | ColumnLike,
+        method: plc.replace.ReplacePolicy | None = None,
+        *,
+        include_nan: bool = True,
+    ) -> Self:
+        if (
+            self.null_count
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and isinstance(fill_value, DatetimeTZColumn)
+            and isinstance(fill_value.dtype, pd.DatetimeTZDtype)
+            and self.tz == fill_value.tz
+            and self.time_unit != fill_value.time_unit
+        ):
+            ratio = (
+                unit_to_nanoseconds_conversion[self.time_unit]
+                // unit_to_nanoseconds_conversion[fill_value.time_unit]
+            )
+            if (
+                ratio > 1
+                and (
+                    fill_value._utc_time.astype(np.dtype(np.int64)) % ratio
+                    != 0
+                ).any()
+            ):
+                if cudf.get_option("mode.pandas_compatible"):
+                    _warn_pandas_31_deprecation(
+                        f"'DatetimeArray' is not supported as a fill value for "
+                        f"{self.dtype} dtype. In a future version, calling "
+                        "fillna with an incompatible value will raise. "
+                        "Explicitly cast to a common dtype before filling."
+                    )
+                return cast("Self", self.astype(fill_value.dtype)).fillna(
+                    fill_value, method, include_nan=include_nan
+                )
+        return super().fillna(fill_value, method, include_nan=include_nan)
+
     @property
     def _calendar_time(self) -> DatetimeColumn:
         return self._local_time
@@ -1275,24 +1320,18 @@ class DatetimeTZColumn(DatetimeColumn):
                 casted = self
             return casted.tz_convert(str(dtype.tz))
         elif isinstance(dtype, pd.ArrowDtype):
-            if dtype.pyarrow_dtype.unit != self.time_unit:
-                casted_plc = (
-                    super()
-                    .as_datetime_column(_get_base_dtype(dtype))
-                    .plc_column
-                )
-                casted = cast(
-                    "DatetimeTZColumn", ColumnBase.create(casted_plc, dtype)
-                )
-            else:
-                casted = self
             if dtype.pyarrow_dtype.tz != str(self.tz):
                 raise NotImplementedError(
                     "Casting to a different timezone with ArrowDtype is not supported."
                 )
-            return cast(
-                "DatetimeTZColumn", ColumnBase.create(casted.plc_column, dtype)
-            )
+            if self.null_count != len(self):
+                # Populated Arrow timestamps require timezone-aware formatting
+                # and reductions that preserve the Arrow extension dtype.
+                raise NotImplementedError(
+                    "Casting timezone-aware timestamps to ArrowDtype "
+                    "is only supported for all-null data."
+                )
+            return cast("DatetimeTZColumn", column_empty(len(self), dtype))
         raise TypeError(
             "Cannot use .astype to convert from timezone-aware dtype to timezone-naive dtype. "
             "Use tz_localize(None) instead."
@@ -1335,7 +1374,7 @@ class DatetimeTZColumn(DatetimeColumn):
     ) -> DatetimeColumn:
         if tz is None:
             if str(self.tz) != "UTC":
-                self._check_timezone_localization_bounds()
+                self._check_timezone_localization_bounds(str(self.tz))
             return self._local_time
         ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
             ambiguous, nonexistent

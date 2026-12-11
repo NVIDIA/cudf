@@ -2656,6 +2656,93 @@ def test_csv_category_uses_one_s3_object(
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+@pytest.mark.parametrize("positional", [False, True])
+@pytest.mark.parametrize(
+    "selection", ["rows", "offset", "initial", "empty", "changed"]
+)
+def test_csv_s3_category_bounded_reads(
+    tmp_path, monkeypatch, selection, positional
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
+    rows = b"100,1.2-\n200,001\n" * (1 << 17)
+    options = {
+        "dtype": [str, "category"] if positional else {"cat": "category"}
+    }
+    if selection in {"rows", "changed", "empty"}:
+        data = (
+            b'key,cat\n"' + b"q" * 66000 + b'\nblank",1.2-\n200,001\n' + rows
+        )
+        options["nrows"] = 0 if selection == "empty" else 2
+    else:
+        data = rows
+        offset = len(rows) // 2 + 5 if selection == "offset" else 0
+        options.update(header=None, byte_range=(offset, 145))
+        if not positional:
+            options["names"] = ["key", "cat"]
+    path = tmp_path / "data.csv"
+    path.write_bytes(data)
+    uri = "s3://bucket/data.csv"
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io,
+        "SourceInfo",
+        lambda sources: info([path] if sources == [uri] else sources),
+    )
+    requests = []
+    monkeypatch.setattr(
+        fs,
+        "info",
+        lambda *a, **k: {
+            "name": "bucket/data.csv",
+            "ETag": '"A"',
+            "size": len(data),
+            "type": "file",
+        },
+    )
+
+    class Body(BytesIO):
+        async def read(self):
+            return super().read()
+
+    async def call_s3(method, **kwargs):
+        assert method == "get_object" and kwargs["IfMatch"] == '"A"'
+        if selection == "changed" and requests:
+            raise PermissionError("ETag changed")
+        first, last = map(
+            int, kwargs["Range"].removeprefix("bytes=").split("-")
+        )
+        requests.append((first, last))
+        return {"Body": Body(data[first : last + 1]), "ETag": '"A"'}
+
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        expected = cudf.read_csv(BytesIO(data), **options)
+        if selection == "changed":
+            with pytest.raises(PermissionError, match="ETag changed"):
+                cudf.read_csv(uri, filesystem=fs, **options)
+            return
+        actual = cudf.read_csv(uri, filesystem=fs, **options)
+    assert_eq(expected, actual)
+    if selection == "empty" and not positional:
+        assert requests == []
+    else:
+        assert (
+            0
+            < sum(last - first + 1 for first, last in requests)
+            < len(data) // 4
+        )
+        if selection == "offset":
+            assert any(first > 900_000 for first, _ in requests)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 def test_csv_category_uses_buffer_snapshot(monkeypatch):
     import pylibcudf as plc
 

@@ -467,7 +467,10 @@ def _wrap_and_validate(col: plc.Column, dtype: DtypeObj) -> plc.Column:
             plc.TypeId.TIMESTAMP_NANOSECONDS,
         }
         if isinstance(dtype, pd.DatetimeTZDtype):
-            if dtype != get_compatible_timezone(dtype):
+            if (
+                dtype.tz is not datetime.timezone.utc
+                and dtype != get_compatible_timezone(dtype)
+            ):
                 raise ValueError(
                     f"DatetimeTZDtype {dtype} has a non-zoneinfo timezone. "
                     "Normalize with get_compatible_timezone before calling "
@@ -3625,14 +3628,16 @@ def as_column(
                 nan_as_null is not True
                 and uses_arrow_validity(arbitrary.dtype)
                 and arbitrary.dtype.kind == "f"
-                and dtype == arbitrary.dtype
+                and dtype.kind == "f"
             ):
                 # Import the Arrow mask even if the construction option
                 # changed after pandas created the array.
                 storage = as_column(
                     arbitrary.__arrow_array__(), nan_as_null=False
                 )
-                return ColumnBase.create(storage.plc_column, dtype)
+                return ColumnBase.create(
+                    storage.plc_column, arbitrary.dtype
+                ).astype(dtype)
             if (
                 nan_as_null is False
                 and isinstance(arbitrary, pd.arrays.FloatingArray)

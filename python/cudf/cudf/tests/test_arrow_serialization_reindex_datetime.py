@@ -38,9 +38,17 @@ def test_arrow_timestamp_reindex_fill_awareness(as_pydatetime, box, add_row):
         )
 
 
-@pytest.mark.parametrize("tz", [None, "UTC"])
+@pytest.mark.parametrize("tz", [None, "UTC", "US/Eastern"])
 def test_reindex_arrow_timestamp_nat_fill(tz):
     dtype = pd.ArrowDtype(pa.timestamp("us", tz))
     source = pd.Series([1], dtype=dtype)
-    result = cudf.from_pandas(source).reindex([0, 1], fill_value=pd.NaT)
+    result = cudf.Series([1], dtype=dtype).reindex([0, 1], fill_value=pd.NaT)
     assert_eq(source.reindex([0, 1], fill_value=pd.NaT), result)
+
+
+@pytest.mark.parametrize("tz", ["UTC", "US/Eastern"])
+def test_all_null_arrow_timezone_input_retains_dtype(tz):
+    source = pd.Series(
+        [None, None], dtype=pd.ArrowDtype(pa.timestamp("us", tz))
+    )
+    assert_eq(source, cudf.from_pandas(source))

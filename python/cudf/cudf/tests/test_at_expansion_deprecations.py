@@ -5,6 +5,7 @@ import warnings
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -178,12 +179,54 @@ def test_wide_integer_incompatible_expansion_is_atomic(indexer):
     assert_eq(expected, actual)
 
 
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+@pytest.mark.parametrize("dtype", ["int64", "Int64", "int64[pyarrow]"])
+def test_inexact_interior_integer_expansion_is_atomic(indexer, dtype):
+    actual = cudf.DataFrame(
+        {"a": cudf.Series([2**54, 2**54 + 1, 2**54 + 4, None], dtype=dtype)}
+    )
+    expected = actual.copy(deep=True)
+    key = (4, ["a"]) if indexer == "loc" else (4, "a")
+    with pytest.raises(TypeError, match="Cannot promote wide integers"):
+        getattr(actual, indexer)[key] = 0.5
+    assert_eq(actual, expected)
+
+
 def test_exactly_representable_wide_integer_can_promote():
-    actual = cudf.DataFrame({"a": [2**54]})
+    actual = cudf.DataFrame({"a": cudf.Series([2**54, None], dtype="int64")})
     with warnings.catch_warnings():
         warnings.simplefilter("ignore")
-        actual.at[1, "a"] = 0.5
-    assert actual["a"].to_arrow().to_pylist() == [2**54, 0.5]
+        actual.at[2, "a"] = 0.5
+    assert actual["a"].to_arrow().to_pylist() == [2**54, None, 0.5]
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+@pytest.mark.parametrize(
+    "dtype, value", [("int64", 2**53 + 1), ("uint64", 2**64 - 1)]
+)
+def test_wide_arrow_scalar_expansion_stays_exact(indexer, dtype, value):
+    actual = cudf.DataFrame({"a": cudf.Series([1], dtype=dtype)})
+    key = (1, ["a"]) if indexer == "loc" else (1, "a")
+    with warnings.catch_warnings():
+        warnings.simplefilter("ignore")
+        getattr(actual, indexer)[key] = pa.scalar(
+            value, type=pa.from_numpy_dtype(dtype)
+        )
+    assert actual["a"].dtype == np.dtype(dtype)
+    assert actual["a"].to_arrow().to_pylist() == [1, value]
+
+
+@pytest.mark.parametrize("indexer", ["at", "loc"])
+def test_native_partial_boolean_column_expansion(indexer):
+    actual = cudf.DataFrame({"a": [1, 2]})
+    with (
+        cudf.option_context("mode.pandas_compatible", False),
+        warnings.catch_warnings(),
+    ):
+        warnings.simplefilter("ignore", pd.errors.Pandas4Warning)
+        getattr(actual, indexer)[0, "flag"] = True
+    assert actual["flag"].dtype == np.dtype("bool")
+    assert actual["flag"].to_arrow().to_pylist() == [True, None]
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")

@@ -4,6 +4,7 @@
 import warnings
 
 import pandas as xpd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -57,3 +58,16 @@ def test_temporal_string_reindex_warning_and_dtype(dtype, value, frame):
     ):
         source._fsproxy_fast.reindex([0, 1], fill_value=value)
     assert_eq(results[0], results[1]._fsproxy_slow)
+
+
+@pytest.mark.parametrize("unit", ["us", "ns"])
+def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(unit):
+    dtype = pd.ArrowDtype(pa.timestamp(unit, "US/Eastern"))
+    values = [pd.Timestamp("2020-01-01", tz="US/Eastern"), None]
+    expected = pd.Series(values, dtype=dtype)
+    actual = xpd.Series(expected.array)
+    assert_eq(expected.astype(str), actual.astype(str)._fsproxy_slow)
+    assert_eq(
+        expected.reindex([0, 1, 2], fill_value=pd.NaT),
+        actual.reindex([0, 1, 2], fill_value=pd.NaT)._fsproxy_slow,
+    )

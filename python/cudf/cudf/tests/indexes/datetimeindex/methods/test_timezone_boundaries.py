@@ -58,13 +58,15 @@ def test_weekly_frequency_retains_anchor(freq, start):
 @pytest.mark.parametrize(
     "ticks", [np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max]
 )
-def test_utc_boundary_round_trip(ticks):
-    values = np.array([ticks], dtype="int64").view("M8[ns]")
+@pytest.mark.parametrize("zone", ["UTC", "Etc/UTC", "Etc/GMT"])
+@pytest.mark.parametrize("unit", ["s", "ns"])
+def test_utc_boundary_round_trip(ticks, zone, unit):
+    values = np.array([ticks], dtype="int64").view(f"M8[{unit}]")
     with cudf.option_context("mode.pandas_compatible", True):
-        actual = (
-            cudf.DatetimeIndex(values).tz_localize("UTC").tz_localize(None)
-        )
-    assert_eq(pd.DatetimeIndex(values), actual)
+        localized = cudf.DatetimeIndex(values).tz_localize(zone)
+        assert localized.tz == pd.DatetimeTZDtype(unit, zone).tz
+        actual = localized.tz_localize(None)
+    np.testing.assert_array_equal(actual._column.to_numpy(), values)
 
 
 @pytest.mark.parametrize(
@@ -80,3 +82,31 @@ def test_calendar_fields_reject_local_time_overflow(ticks, zone, field):
     actual = cudf.DatetimeIndex(values).tz_localize("UTC").tz_convert(zone)
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         getattr(actual, field)
+
+
+@pytest.mark.parametrize("empty_first", [False, True])
+def test_empty_intersection_retains_empty_frequency(empty_first):
+    index = pd.date_range("2024-01-01", periods=4, freq="min", tz="UTC")
+    empty = index[::2][:0]
+    left, right = (empty, index) if empty_first else (index, empty)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.date_range("2024-01-01", periods=4, freq="min", tz="UTC")
+        empty_actual = actual[::2][:0]
+        result = (
+            empty_actual.intersection(actual)
+            if empty_first
+            else actual.intersection(empty_actual)
+        )
+    assert_eq(left.intersection(right), result)
+    assert result.freq == empty.freq
+
+
+def test_datetimeindex_explicit_timezone_none():
+    source = pd.date_range("2020-01-01", periods=2, tz="UTC")
+    with pytest.raises(ValueError, match="incompatible with 'tz=None'"):
+        cudf.DatetimeIndex(cudf.from_pandas(source), tz=None)
+    with pytest.raises(ValueError, match="timezone-aware dtype and tz=None"):
+        cudf.DatetimeIndex([], tz=None, dtype=source.dtype)
+    pd.testing.assert_index_equal(
+        cudf.DatetimeIndex(source).to_pandas(), source
+    )

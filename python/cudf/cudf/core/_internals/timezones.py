@@ -16,6 +16,8 @@ def get_compatible_timezone(dtype: pd.DatetimeTZDtype) -> pd.DatetimeTZDtype:
     if isinstance(tz, zoneinfo.ZoneInfo):
         return dtype
     if tz is datetime.timezone.utc:
+        if get_option("mode.pandas_compatible"):
+            return dtype
         return pd.DatetimeTZDtype(dtype.unit, zoneinfo.ZoneInfo("UTC"))
     if get_option("mode.pandas_compatible"):
         raise NotImplementedError(

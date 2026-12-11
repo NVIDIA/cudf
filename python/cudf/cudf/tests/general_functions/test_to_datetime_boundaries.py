@@ -67,7 +67,15 @@ def test_to_datetime_all_null_numeric_unit():
 
 
 @pytest.mark.parametrize(
-    "values", [[0, 1, -1], [1.0], [1.5], [10_000.000000001]]
+    "values",
+    [
+        [0, 1, -1],
+        [1.0],
+        [1.5],
+        [10_000.000000001],
+        [1.5, np.nan],
+        [0.5, None, -1.25],
+    ],
 )
 def test_to_datetime_weeks(values):
     assert_eq(
@@ -95,3 +103,14 @@ def test_to_datetime_fractional_week_overflow(value):
         pd.to_datetime([value], unit="W")
     with pytest.raises(pd.errors.OutOfBoundsDatetime):
         cudf.to_datetime([value], unit="W")
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "US/Eastern"])
+def test_to_datetime_utc_preserves_datetime_index_frequency(tz):
+    source = pd.date_range(
+        "2023-03-10", periods=5, freq="D", tz=tz, name="dates"
+    )
+    actual = cudf.to_datetime(cudf.from_pandas(source), utc=True)
+    expected = pd.to_datetime(source, utc=True)
+    assert actual.freq == expected.freq
+    pd.testing.assert_index_equal(actual.to_pandas(), expected)

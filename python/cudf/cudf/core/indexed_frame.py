@@ -33,6 +33,7 @@ import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
     is_dict_like,
+    is_float_dtype,
     is_integer,
     is_list_like,
     is_scalar,
@@ -7695,6 +7696,8 @@ def _can_promote_expanding_integer(col: ColumnBase, value: ScalarLike) -> bool:
         return True
     # Native cuDF can keep a nullable integer column when a float would
     # lose either an existing value or the scalar being inserted.
+    if isinstance(value, pa.Scalar) and pa.types.is_integer(value.type):
+        value = value.as_py()
     if is_integer(value) and int(float(value)) != int(value):
         return False
     if col.dtype.itemsize < 8 or col.null_count == len(col):
@@ -7791,10 +7794,8 @@ def _append_new_row(
         ) and val_col.can_cast_safely(col.dtype):
             to_type = col.dtype
     if (
-        isinstance(col.dtype, np.dtype)
-        and col.dtype.kind in "iu"
-        and isinstance(to_type, np.dtype)
-        and to_type.kind == "f"
+        col.dtype.kind in "iu"
+        and is_float_dtype(to_type)
         and not _can_promote_expanding_integer(col, value)
     ):
         raise TypeError(

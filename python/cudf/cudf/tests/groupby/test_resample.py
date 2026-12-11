@@ -331,3 +331,37 @@ def test_resampler_tuple_warning_precedes_validation(key, warning_filter):
         assert actual == expected
     else:
         assert_eq(expected, actual, check_freq=False)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+def test_resampler_select_grouping_column():
+    pdf = pd.DataFrame(
+        {"t": pd.date_range("2024-01-01", periods=4), "a": [4, 1, 3, 2]}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = pdf.resample("2D", on="t")
+        actual = cudf.from_pandas(pdf).resample("2D", on="t")
+        for keys in (["t", "a"], ["a"]):
+            assert_eq(expected[keys].agg("min"), actual[keys].agg("min"))
+        assert_eq(expected.agg("min"), actual.agg("min"))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("on", [None, "t"])
+def test_resampler_all_true_tuple_mask(on):
+    pdf = pd.DataFrame(
+        {
+            (True, True): [2, 3],
+            True: [5, 6],
+            "a": [7, 8],
+            "t": pd.date_range("2024-01-01", periods=2),
+        }
+    )
+    if on is None:
+        pdf = pdf.set_index("t")
+    with cudf.option_context("mode.pandas_compatible", True):
+        results = []
+        for frame in (pdf, cudf.from_pandas(pdf)):
+            with pytest.warns(pd.errors.Pandas4Warning, match="tuple"):
+                results.append(frame.resample("2D", on=on)[(True, True)].min())
+        assert_eq(*results)

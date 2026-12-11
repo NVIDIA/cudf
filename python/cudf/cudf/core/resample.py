@@ -195,7 +195,11 @@ class DataFrameResampler(_Resampler, DataFrameGroupBy):
                 raise NotImplementedError(
                     "Boolean selection changes the resampler's row count"
                 )
-            return DataFrameResampler(selected, self.grouping)
+            child = DataFrameResampler(selected, self.grouping)
+            # The child owns a copy of the bins. Every selected column,
+            # including an explicitly selected `on` column, is a value.
+            child.grouping._named_columns.clear()
+            return child
         return super().__getitem__(key)
 
 

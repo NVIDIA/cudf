@@ -2152,8 +2152,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection[None-None]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection[None-US/Eastern]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection[None-dateutil/US/Pacific]": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection_empty['Asia/Tokyo'-min]": "AssertionError: assert None == <DateOffset: minutes=1>",
-    "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection_empty['US/Eastern'-min]": "AssertionError: assert None == <DateOffset: minutes=1>",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_setops_preserve_freq[Asia/Tokyo]": "AssertionError: assert None == <DateOffset: days=1>",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_setops_preserve_freq[None]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_setops_preserve_freq[US/Eastern]": "AssertionError: assert None == <DateOffset: days=1>",
@@ -2162,7 +2160,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_date_range_localize2[ns]": "assert nan == 3",
     "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_date_range_localize2[s]": "assert nan == 3",
     "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_date_range_localize2[us]": "assert nan == 3",
-    "tests/indexes/datetimes/test_timezones.py::TestDatetimeIndexTimezones::test_dti_convert_tz_aware_datetime_datetime[tz0]": "AssertionError: assert zoneinfo.ZoneInfo(key='US/Eastern') is datetime.timezone.utc",
     "tests/indexes/interval/test_astype.py::TestDatetimelikeSubtype::test_subtype_integer[index0-int64]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_astype.py::TestDatetimelikeSubtype::test_subtype_integer[index0-uint64]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_astype.py::TestDatetimelikeSubtype::test_subtype_integer[index1-int64]": "TODO: Add a reason for failure",
@@ -3884,9 +3881,6 @@ NODEIDS_THAT_FAIL = {
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_nan_year_does_not_mask_oob_hour": "TODO: Fails starting with pandas version 3.1.1 (existing datetime overflow validation or subnanosecond resolution limitation, also in 3.0.6)",
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_str_dtype[False]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_str_dtype[True]": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_barely_out_of_bounds": "TODO: Add a reason for failure"
-    if not PANDAS_GE_31
-    else None,
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10-%Y-%m-%d]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10:00-%Y-%m-%d %H]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_exact_fails[2012-01-01 10:00:00-%Y-%m-%d %H:%M]": "TODO: Add a reason for failure",

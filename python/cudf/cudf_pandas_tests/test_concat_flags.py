@@ -8,7 +8,7 @@ import pandas._testing as tm
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31
-from cudf.pandas.fast_slow_proxy import FallbackError
+from cudf.pandas.fast_slow_proxy import FallbackError, _State
 
 pd = xpd._fsproxy_slow
 
@@ -84,3 +84,19 @@ def test_melt_named_value_axis(allow_duplicates):
     else:
         with pytest.raises(pd.errors.DuplicateLabelError):
             actual.melt()
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="pandas 3.0 duplicate melt labels")
+@pytest.mark.parametrize("method", [False, True])
+def test_refused_melt_keeps_input_on_gpu(monkeypatch, method):
+    frame = xpd.DataFrame({"a": [1], "b": [2]})
+    frame.columns.name = "value"
+    assert frame._fsproxy_state is _State.FAST
+    wrapped = frame._fsproxy_wrapped
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(FallbackError, match="function called was melt"):
+        if method:
+            frame.melt()
+        else:
+            xpd.melt(frame)
+    assert frame._fsproxy_wrapped is wrapped

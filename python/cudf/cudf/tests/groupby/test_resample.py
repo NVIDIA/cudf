@@ -504,3 +504,18 @@ def test_resampler_duplicate_aggregation_keeps_output_identity():
         expected = frame.resample("D")[["x", "y"]].agg(funcs)
         expected = expected.loc[:, ~expected.columns.duplicated(keep="last")]
         pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("selection", ["x", ["x"]])
+@pytest.mark.parametrize("reduction", ["any", "all"])
+@pytest.mark.parametrize("min_count", [0, 1, 3])
+def test_selected_resampler_bool_min_count(selection, reduction, min_count):
+    dates = pd.DatetimeIndex(["2024-01-01", "2024-01-01", "2024-01-03"])
+    frame = cudf.DataFrame({"x": [True, False, None]}, index=dates)
+    selected = frame.resample("D")[selection]
+    result = getattr(selected, reduction)(min_count=min_count)
+    if isinstance(selection, list):
+        result = result["x"]
+    empty = reduction == "all" if min_count == 0 else None
+    observed = reduction == "any" if min_count <= 2 else None
+    assert result.to_arrow().to_pylist() == [observed, empty, empty]

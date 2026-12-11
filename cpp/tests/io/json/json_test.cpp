@@ -3657,9 +3657,7 @@ TEST_F(JsonBatchedReaderTest, EmptyLastBatch)
 
 TEST_F(JsonBatchedReaderTest, UTF8StringValues)
 {
-  // Batched reading with non-ASCII UTF-8 strings.
-  // Each line is ~30-50 bytes; setting batch size to 40 forces batch boundaries
-  // that fall mid-record, exercising the delimiter search across UTF-8 content.
+  // A 30-byte batch boundary splits a UTF-8 code point in the second record.
   std::string const data = R"({"v": "résumé"})"
                            "\n"
                            R"({"v": "日本語"})"
@@ -3669,15 +3667,8 @@ TEST_F(JsonBatchedReaderTest, UTF8StringValues)
                            R"({"v": "café ☕"})"
                            "\n";
 
-  // Read without batching as reference
-  auto opts_full = cudf::io::json_reader_options::builder(
-                     cudf::io::source_info{cudf::host_span<std::byte const>{
-                       reinterpret_cast<std::byte const*>(data.data()), data.size()}})
-                     .lines(true)
-                     .build();
-  auto const expected = cudf::io::read_json(opts_full);
+  cudf::test::strings_column_wrapper const expected{"résumé", "日本語", "emoji: 😀", "café ☕"};
 
-  // Force multiple batches with a small batch size
   for (auto batch_size : {25, 30, 40, 50, 60}) {
     this->set_batch_size(batch_size);
     auto opts = cudf::io::json_reader_options::builder(
@@ -3687,8 +3678,7 @@ TEST_F(JsonBatchedReaderTest, UTF8StringValues)
                   .build();
     auto const result = cudf::io::read_json(opts);
 
-    EXPECT_EQ(result.tbl->num_rows(), expected.tbl->num_rows());
-    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected.tbl->view(), result.tbl->view());
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{expected}}, result.tbl->view());
   }
 }
 

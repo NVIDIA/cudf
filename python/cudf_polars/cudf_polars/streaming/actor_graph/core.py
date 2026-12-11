@@ -6,26 +6,22 @@ from __future__ import annotations
 
 import dataclasses
 import uuid
-from collections import defaultdict
 from typing import TYPE_CHECKING, Any
 
 from rapidsmpf.streaming.core.leaf_actor import pull_from_channel
 
-from cudf_polars.dsl.ir import (
-    AsofJoin,
-    Join,
-    Union,
+from cudf_polars.dsl.ir import IR
+from cudf_polars.dsl.traversal import CachingVisitor, collect_refcount, post_traversal
+from cudf_polars.streaming.actor_graph.dispatch import (
+    FanoutInfo,
+    generate_ir_sub_network,
 )
-from cudf_polars.dsl.traversal import CachingVisitor, traversal
-from cudf_polars.streaming.actor_graph.dispatch import FanoutInfo
 from cudf_polars.streaming.actor_graph.nodes import (
     generate_ir_sub_network_wrapper,
     metadata_drain_node,
 )
-from cudf_polars.streaming.filter_hint import PushdownFilterHint
-from cudf_polars.streaming.hint_sorted import HintSorted
-from cudf_polars.streaming.over import Over
 from cudf_polars.streaming.partitioning_requests import collect_partitioning_requests
+from cudf_polars.streaming.repartition import Repartition
 from cudf_polars.utils.config import SPMDContext
 
 if TYPE_CHECKING:
@@ -41,7 +37,7 @@ if TYPE_CHECKING:
     from rapidsmpf.streaming.core.leaf_actor import DeferredMessages
 
     import cudf_polars.quent._context
-    from cudf_polars.dsl.ir import IR, IRExecutionContext
+    from cudf_polars.dsl.ir import IRExecutionContext
     from cudf_polars.streaming.actor_graph.dispatch import (
         GenState,
         SubNetGenerator,
@@ -143,67 +139,31 @@ def evaluate_logical_plan(
     return result, metadata_collector
 
 
-def determine_fanout_nodes(
-    ir: IR,
-    partition_info: MutableMapping[IR, PartitionInfo],
-    ir_dep_count: defaultdict[IR, int],
-) -> dict[IR, FanoutInfo]:
+def determine_fanout_nodes(ir: IR) -> dict[IR, FanoutInfo]:
     """
-    Determine which IR nodes need fanout and what type.
+    Use bounded fanout only when every branch can drain independently.
 
-    Parameters
-    ----------
-    ir
-        The root IR node.
-    partition_info
-        Partition information for each IR node.
-    ir_dep_count
-        The number of IR dependencies for each IR node.
-
-    Returns
-    -------
-    Dictionary mapping IR nodes to FanoutInfo tuples where:
-    - num_consumers: number of consumers
-    - unbounded: whether the node needs unbounded fanout
-    Only includes nodes that need fanout (i.e., have multiple consumers).
+    Generic unary actors process one chunk at a time. Every downstream path
+    must reach Repartition before an unknown or multi-input actor.
     """
-    # Collect roots first so a shared descendant is marked even if an earlier
-    # branch visited it before discovering the need for unbounded fanout.
-    unbounded_roots: list[IR] = []
-    for node in traversal([ir]):
-        if isinstance(
-            node, (Union, Join, AsofJoin, Over, HintSorted, PushdownFilterHint)
+    unbounded = {ir}
+    default_handler = generate_ir_sub_network.dispatch(IR)
+    # Visit every consumer before its producer, including shared subgraphs.
+    for node in reversed(list(post_traversal([ir]))):
+        if type(node) is Repartition:
+            # This actor drains input even while its output remains unread.
+            continue
+        if (
+            node in unbounded
+            or len(node.children) != 1
+            or generate_ir_sub_network.dispatch(type(node)) is not default_handler
         ):
-            # Union processes children sequentially; joins may broadcast an
-            # input; Over buffers (or samples-then-replays) its input before
-            # producing output; hints may buffer then replay. In every case
-            # the input source needs unbounded fanout so other consumers don't
-            # block it.
-            unbounded_roots.extend(node.children)
-        elif len(node.children) > 1:
-            # Check if this node is doing any broadcasting.
-            # When we move to dynamic partitioning, we will need a
-            # new way to indicate that a node is broadcasting 1+ children.
-            counts = [partition_info[c].count for c in node.children]
-            has_broadcast = any(c == 1 for c in counts) and not all(
-                c == 1 for c in counts
-            )
-            if has_broadcast:
-                # Broadcasting operation - children need unbounded fanout
-                unbounded_roots.extend(node.children)
-
-    unbounded = set(traversal(unbounded_roots))
-
-    # Build result dictionary: only include nodes with multiple consumers
-    fanout_nodes: dict[IR, FanoutInfo] = {}
-    for node, count in ir_dep_count.items():
-        if count > 1:
-            fanout_nodes[node] = FanoutInfo(
-                num_consumers=count,
-                unbounded=node in unbounded,
-            )
-
-    return fanout_nodes
+            unbounded.update(node.children)
+    return {
+        node: FanoutInfo(count, node in unbounded)
+        for node, count in collect_refcount([ir]).items()
+        if count > 1
+    }
 
 
 def generate_network(
@@ -257,14 +217,8 @@ def generate_network(
     -------
     The network nodes and output hook.
     """
-    # Count the number of IR dependencies
-    ir_dep_count: defaultdict[IR, int] = defaultdict(int)
-    for node in traversal([ir]):
-        for child in node.children:
-            ir_dep_count[child] += 1
-
     # Determine which nodes need fanout
-    fanout_nodes = determine_fanout_nodes(ir, partition_info, ir_dep_count)
+    fanout_nodes = determine_fanout_nodes(ir)
 
     # Collect partitioning requests any optimizations might consume them
     dynamic_planning = config_options.executor.dynamic_planning

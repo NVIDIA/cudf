@@ -326,25 +326,34 @@ void write_csv(csv_writer_options const& options,
                cuda::stream_ref stream,
                cudf::memory_resources mr)
 {
+  CUDF_FUNC_RANGE();
   using namespace cudf::io::detail;
 
   if (options.is_enabled_include_header() && options.get_quoting() == quote_style::NONE) {
+    auto const delimiter   = options.get_inter_column_delimiter();
     auto const& terminator = options.get_line_terminator();
-    auto const check_name  = [&](std::string const& name) {
-      CUDF_EXPECTS(name.find(options.get_inter_column_delimiter()) == std::string::npos &&
-                     name.find_first_of("\r\n") == std::string::npos &&
-                     (terminator.empty() || name.find(terminator) == std::string::npos),
+    std::string raw_header;
+    auto const append_name = [&](std::string const& name) {
+      CUDF_EXPECTS(name.find(delimiter) == std::string::npos &&
+                     name.find_first_of("\r\n") == std::string::npos,
                    "Unquoted CSV header contains a field or record delimiter",
                    std::invalid_argument);
+      raw_header.append(name).push_back(delimiter);
     };
     auto const& names = options.get_names();
     if (names.empty()) {
       for (size_type i = 0; i < options.get_table().num_columns(); ++i) {
-        check_name(std::to_string(i));
+        append_name(std::to_string(i));
       }
     } else {
-      std::for_each(names.begin(), names.end(), check_name);
+      std::ranges::for_each(names, append_name);
     }
+    if (!raw_header.empty()) { raw_header.pop_back(); }
+    auto const boundary = raw_header.size();
+    raw_header.append(terminator);
+    CUDF_EXPECTS(terminator.empty() || raw_header.find(terminator) == boundary,
+                 "Unquoted CSV header contains a field or record delimiter",
+                 std::invalid_argument);
   }
 
   auto sinks = make_datasinks(options.get_sink());

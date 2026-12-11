@@ -1562,7 +1562,10 @@ class GroupBy(Serializable, Reducible, Scannable):
             return self._mimic_pandas_order(result)
 
         if self._selection is not None:
-            return self.grouping._complete_reduction(result, func)
+            kinds = (
+                kind for aggs in included_aggregations for _, kind in aggs
+            )
+            return self.grouping._complete_reduction(result, kinds)
         return result
 
     def _reduce_numeric_only(self, op: str):
@@ -1605,9 +1608,14 @@ class GroupBy(Serializable, Reducible, Scannable):
             return self._reduce_numeric_only(op)
 
         if op == "sum" and self._has_string_value_column():
-            return self._string_sum(
+            result = self._string_sum(
                 skipna=kwargs.get("skipna", True), min_count=min_count
             )
+            if self._selection is not None:
+                return self.grouping._complete_reduction(
+                    result, "string_sum", min_count=min_count
+                )
+            return result
 
         skipna = kwargs.get("skipna", True)
         agg_op: str | _FirstLastAggSpec = op
@@ -3976,7 +3984,7 @@ class DataFrameGroupBy(GroupBy, GetAttrGetItemMixin):
 
     def __getitem__(self, key):
         new = self.obj[key].groupby(
-            by=self.grouping.keys,
+            by=self.grouping._selection_keys,
             dropna=self._dropna,
             sort=self._sort,
             group_keys=self._group_keys,
@@ -4534,7 +4542,11 @@ class Grouper:
 
 
 class _Grouping(Serializable):
-    def _complete_reduction(self, result, func):
+    @property
+    def _selection_keys(self):
+        return self.keys
+
+    def _complete_reduction(self, result, func, *, min_count=0):
         return result
 
     def __init__(

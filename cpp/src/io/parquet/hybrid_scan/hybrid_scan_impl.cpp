@@ -1304,7 +1304,7 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   // If the input row mask is empty, all rows are pruned anyway.
   if (row_mask.is_empty()) {
     _output_chunk_produced = true;
-    return {encode_output_dict_columns(std::move(read_table), num_prepended_columns, _stream, mr),
+    return {encode_output_dict_columns(std::move(read_table), num_prepended_columns, _stream, _mr),
             std::move(out_metadata)};
   }
 
@@ -1341,12 +1341,12 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   auto const effective_row_mask = cudf::detail::slice(
     cudf::column_view{row_mask}, mask_offset, mask_offset + read_table->num_rows(), _stream);
   auto filtered_columns = filter_output_columns(
-    read_table->view(), effective_row_mask, num_prepended_columns, _stream, mr);
+    read_table->view(), effective_row_mask, num_prepended_columns, _stream, _mr);
   // Release the decoded input before encoding
   read_table.reset();
   return {
     encode_output_dict_columns(
-      std::make_unique<table>(std::move(filtered_columns)), num_prepended_columns, _stream, mr),
+      std::make_unique<table>(std::move(filtered_columns)), num_prepended_columns, _stream, _mr),
     std::move(out_metadata)};
 }
 

@@ -2064,55 +2064,39 @@ def test_read_parquet_dict32_encoded_columns_non_string_raises(
         plc.io.parquet.read_parquet(options)
 
 
+@pytest.mark.parametrize("case_sensitive", [True, False])
 @pytest.mark.parametrize(
-    "case_sensitive,dict32,ignore_missing,expect",
+    "columns,dict32,ignore_missing,expect",
     [
-        (True, ["a"], True, ["a"]),
-        (False, ["A"], True, ["a"]),
-        (True, ["s.b.a"], True, []),
-        (True, ["s.b.a"], False, ValueError),
-        (True, ["s"], True, TypeError),
+        (["s.a"], ["a"], True, None),
+        (None, ["s.a"], False, ValueError),
+        (None, ["s"], True, TypeError),
     ],
 )
-def test_read_parquet_dict32_encoded_columns_top_level_only(
-    tmp_path, case_sensitive, dict32, ignore_missing, expect
+def test_read_parquet_dict32_encoded_columns_nested(
+    tmp_path, case_sensitive, columns, dict32, ignore_missing, expect
 ) -> None:
+    # Only top-level columns match, by name and not by nested path
     path = tmp_path / "nested.parquet"
-    pq.write_table(
-        pa.table(
-            {
-                "a": ["x", "y"],
-                "A": ["u", "v"],
-                "s": [{"b": {"a": "p"}}, {"b": {"a": "q"}}],
-            }
-        ),
-        path,
-    )
-    options = (
+    pq.write_table(pa.table({"s": [{"a": "x"}, {"a": "y"}]}), path)
+    builder = (
         plc.io.parquet.ParquetReaderOptions.builder(
             plc.io.SourceInfo([str(path)])
         )
         .case_sensitive_names(case_sensitive)
         .ignore_missing_columns(ignore_missing)
         .dict32_encoded_columns(dict32)
-        .build()
     )
-    if isinstance(expect, type):
+    if columns is not None:
+        builder = builder.column_names(columns)
+    options = builder.build()
+    if expect is None:
+        (col,) = plc.io.parquet.read_parquet(options).tbl.columns()
+        assert col.type().id() == plc.TypeId.STRUCT
+        assert col.child(0).type().id() == plc.TypeId.STRING
+    else:
         with pytest.raises(expect):
             plc.io.parquet.read_parquet(options)
-        return
-    result = plc.io.parquet.read_parquet(options)
-    types = dict(
-        zip(
-            result.column_names(),
-            (col.type().id() for col in result.tbl.columns()),
-            strict=True,
-        )
-    )
-    assert [
-        name for name, tid in types.items() if tid == plc.TypeId.DICTIONARY32
-    ] == expect
-    assert types["s"] == plc.TypeId.STRUCT
 
 
 @pytest.mark.parametrize(

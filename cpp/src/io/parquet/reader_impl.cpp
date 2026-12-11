@@ -1283,7 +1283,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
                  "Predicate filter should return a boolean");
 
     out_columns =
-      filter_output_columns(only_output, predicate->view(), num_prepended_columns, _stream, mr);
+      filter_output_columns(only_output, predicate->view(), num_prepended_columns, _stream, _mr);
     // Release the decoded input before encoding
     read_table.reset();
   }
@@ -1291,7 +1291,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
   // Selected STRING columns not produced by the transcode fast path are encoded here, after any
   // filter, so that the dictionary only covers the surviving rows.
   return {encode_output_dict_columns(
-            std::make_unique<table>(std::move(out_columns)), num_prepended_columns, _stream, mr),
+            std::make_unique<table>(std::move(out_columns)), num_prepended_columns, _stream, _mr),
           std::move(out_metadata)};
 }
 

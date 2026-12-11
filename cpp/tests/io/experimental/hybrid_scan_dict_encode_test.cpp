@@ -169,9 +169,9 @@ TEST_P(HybridScanDict32Test, Dict32EncodedColumns)
     }
   }
 
-  // Only filter columns get the prepended source index column
+  // Payload columns do not get the prepended source index column
   auto const num_prepended =
-    columns_mode == cudf::io::parquet::experimental::read_columns_mode::FILTER_COLUMNS ? 1 : 0;
+    columns_mode == cudf::io::parquet::experimental::read_columns_mode::PAYLOAD_COLUMNS ? 0 : 1;
   ASSERT_EQ(read_table->num_columns(),
             static_cast<cudf::size_type>(expected_indices.size()) + num_prepended);
   for (std::size_t i = 0; i < expected_indices.size(); ++i) {

@@ -805,32 +805,36 @@ def assert_frame_equal(
 
     left_columns = left._columns
     right_columns = right._columns
-    if (
-        len(left_columns) > 1
-        and not check_datetimelike_compat
-        and all(
-            type(lcol) is type(rcol)
+    compared = set()
+    if len(left_columns) > 1 and not check_datetimelike_compat:
+        eligible = [
+            (i, lcol, rcol)
+            for i, (lcol, rcol) in enumerate(
+                zip(left_columns, right_columns, strict=True)
+            )
+            if type(lcol) is type(rcol)
             and isinstance(lcol.dtype, np.dtype)
-            # The table kernel treats valid NaNs as equal. An
-            # approximate assertion already accepts matching NaN positions.
             and lcol.dtype.kind in ("biu" if check_exact else "biuf")
             and lcol.dtype == rcol.dtype
-            for lcol, rcol in zip(left_columns, right_columns, strict=True)
-        )
-    ):
-        # Compare matching primitive columns together, preserving per-column
-        # checks and detailed error messages when any values differ.
-        with access_columns(
-            *left_columns, *right_columns, mode="read", scope="internal"
-        ) as columns:
-            boundary = len(left_columns)
-            if plc.table_equality.tables_equal(
-                plc.Table([col.plc_column for col in columns[:boundary]]),
-                plc.Table([col.plc_column for col in columns[boundary:]]),
-            ):
-                return
+        ]
+        if len(eligible) > 1:
+            positions, lcols, rcols = zip(*eligible, strict=True)
+            boundary = len(positions)
+            with access_columns(
+                *lcols, *rcols, mode="read", scope="internal"
+            ) as columns:
+                if plc.table_equality.tables_equal(
+                    plc.Table([col.plc_column for col in columns[:boundary]]),
+                    plc.Table([col.plc_column for col in columns[boundary:]]),
+                ):
+                    # Keep the regular assertion order if comparison fails.
+                    if boundary == len(left_columns):
+                        return
+                    compared.update(positions)
 
-    for col in left._column_names:
+    for i, col in enumerate(left._column_names):
+        if i in compared:
+            continue
         assert_column_equal(
             left._data[col],
             right._data[col],

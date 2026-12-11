@@ -1002,6 +1002,8 @@ def date_range(
                    '2026-04-23 08:00:00'],
                   dtype='datetime64[us]', freq='<DateOffset: months=2, years=1>')
     """
+    from pandas.core.arrays.datetimes import _infer_tz_from_endpoints
+
     if inclusive != "both":
         raise NotImplementedError(f"{inclusive=} is currently unsupported.")
     if normalize is not False:
@@ -1037,7 +1039,12 @@ def date_range(
             .to_numpy()
             .astype(np.dtype(np.int64))
         )
-        arr = np.linspace(start=start, stop=end, num=periods).astype(dtype)
+        # Small intervals near modern dates cannot retain nanoseconds when
+        # absolute epoch ticks are passed through floating-point interpolation.
+        ticks = np.linspace(
+            0, int(end) - int(start), num=periods, dtype="int64"
+        )
+        arr = (ticks + start).view(dtype)
         result = as_column(arr)
         return DatetimeIndex._from_column(result, name=name).tz_localize(tz)
 
@@ -1048,6 +1055,24 @@ def date_range(
         offset = freq
     elif isinstance(freq, str):
         offset = pd.tseries.frequencies.to_offset(freq)
+        if isinstance(offset, pd.offsets.Week) and offset.weekday is not None:
+            start = pd.Timestamp(start) if start is not None else None
+            end = pd.Timestamp(end) if end is not None else None
+            tz = _infer_tz_from_endpoints(start, end, tz)
+            if start is not None:
+                roll_start = (
+                    offset.rollforward if offset.n >= 0 else offset.rollback
+                )
+                start = roll_start(start.tz_localize(None))
+            if end is not None:
+                end = end.tz_localize(None)
+                if start is None:
+                    roll_end = (
+                        offset.rollback
+                        if offset.n >= 0
+                        else offset.rollforward
+                    )
+                    end = roll_end(end)
         if not isinstance(
             offset,
             (pd.tseries.offsets.Tick, pd.offsets.Day, pd.tseries.offsets.Week),
@@ -1064,8 +1089,6 @@ def date_range(
     # transitions. Generate these ranges in UTC and convert only the result.
     utc_ticks = False
     if isinstance(offset._maybe_as_fast_pandas_offset(), pd.offsets.Tick):
-        from pandas.core.arrays.datetimes import _infer_tz_from_endpoints
-
         start = pd.Timestamp(start) if start is not None else None
         end = pd.Timestamp(end) if end is not None else None
         tz = _infer_tz_from_endpoints(start, end, tz)
@@ -1170,11 +1193,11 @@ def date_range(
     if utc_ticks:
         return naive.tz_localize("UTC").tz_convert(tz)
     localized = naive.tz_localize(tz)
-    # The range was generated in local calendar time. Its daily
-    # frequency still applies across UTC offset changes if every time exists.
+    # Calendar ranges keep their wall-time frequency across UTC offset
+    # changes when every generated timestamp exists.
     if (
         tz is not None
-        and isinstance(naive.freq, pd.offsets.Day)
+        and isinstance(naive.freq, (pd.offsets.Day, pd.offsets.Week))
         and not localized._column.null_count
     ):
         localized._freq = naive.freq

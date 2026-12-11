@@ -252,3 +252,46 @@ def test_date_range_noniso_start_end_string():
     result = cudf.date_range("20161101", "20161130", freq="4h")
     expected = pd.date_range("20161101", "20161130", freq="4h")
     assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("freq", ["W", "2W-WED", "-1W-THU"])
+@pytest.mark.parametrize(
+    "bounds",
+    [
+        {"start": "2024-03-26", "periods": 3},
+        {"end": "2024-04-10", "periods": 3},
+        {"start": "2024-03-26", "end": "2024-04-10"},
+    ],
+)
+def test_date_range_weekly_anchor(bounds, freq):
+    kwargs = {**bounds, "freq": freq, "tz": "Europe/London"}
+    actual = cudf.date_range(**kwargs)
+    expected = pd.date_range(**kwargs)
+    pd.testing.assert_index_equal(actual.to_pandas(), expected)
+    assert actual.freq == expected.freq
+
+
+def test_date_range_weekly_infers_endpoint_timezone():
+    start = pd.Timestamp("2025-06-05 09:00", tz="Europe/London")
+    kwargs = {"start": start, "periods": 3, "freq": "W-WED"}
+    pd.testing.assert_index_equal(
+        cudf.date_range(**kwargs).to_pandas(), pd.date_range(**kwargs)
+    )
+
+
+@pytest.mark.parametrize(
+    "start,end",
+    [
+        ("2010-01-01", "2010-01-02"),
+        ("1960-01-02", "1960-01-01"),
+    ],
+)
+def test_date_range_interpolates_relative_nanoseconds(start, end):
+    kwargs = {
+        "start": start,
+        "end": end,
+        "periods": 23,
+        "tz": "UTC",
+        "unit": "ns",
+    }
+    assert_eq(cudf.date_range(**kwargs), pd.date_range(**kwargs))

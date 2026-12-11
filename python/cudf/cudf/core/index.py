@@ -6194,7 +6194,11 @@ def _validate_freq(freq: Any) -> pd.tseries.offsets.BaseOffset | None:
         # cudf supports a subset of pandas frequency strings; parse with
         # cudf's DateOffset (which raises for unsupported ones) and store
         # the equivalent pandas offset.
-        return DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        offset = DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
+        if isinstance(offset, pd.offsets.Week):
+            # The relative week offset does not carry the caller's weekday.
+            return pd.tseries.frequencies.to_offset(freq)
+        return offset
     if not isinstance(freq, pd.tseries.offsets.BaseOffset):
         raise ValueError(f"Invalid frequency: {freq}")
     # gate pandas offsets on the same supported subset

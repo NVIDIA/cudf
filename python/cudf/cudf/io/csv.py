@@ -17,7 +17,12 @@ import pylibcudf as plc
 
 from cudf.api.types import is_scalar
 from cudf.core._compat import PANDAS_GE_31
-from cudf.core.column import StringColumn, access_columns, as_column, concat_columns
+from cudf.core.column import (
+    StringColumn,
+    access_columns,
+    as_column,
+    concat_columns,
+)
 from cudf.core.column.categorical import CategoricalColumn
 from cudf.core.column.datetime import DatetimeColumn, DatetimeTZColumn
 from cudf.core.dataframe import DataFrame

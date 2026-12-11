@@ -7,6 +7,7 @@
 #include <cudf/detail/algorithms/copy_if.cuh>
 #include <cudf/detail/device_scalar.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/join/direct_join.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/types.hpp>
@@ -89,7 +90,8 @@ cuda::device_buffer<size_type> build_lookup(column_view const& right_keys,
 }
 
 constexpr int probe_block_size = 256;
-constexpr int max_probe_blocks = 4096;  // Bound the number of atomic updates to the count.
+constexpr thread_index_type max_probe_blocks =
+  4096;  // Bound the number of atomic updates to the count.
 
 CUDF_KERNEL void probe_and_count(size_type num_rows,
                                  std::uint32_t const* left_keys,
@@ -97,10 +99,9 @@ CUDF_KERNEL void probe_and_count(size_type num_rows,
                                  size_type* cached_right,
                                  size_type* num_matches)
 {
-  auto const start  = static_cast<std::size_t>(blockIdx.x) * blockDim.x + threadIdx.x;
-  auto const stride = static_cast<std::size_t>(gridDim.x) * blockDim.x;
+  auto const stride = detail::grid_1d::grid_stride<probe_block_size>();
   size_type local_count{0};
-  for (auto i = start; i < static_cast<std::size_t>(num_rows); i += stride) {
+  for (auto i = detail::grid_1d::global_thread_id<probe_block_size>(); i < num_rows; i += stride) {
     auto const right_idx = lookup[left_keys[i]];
     cached_right[i]      = right_idx;
     local_count += right_idx != JoinNoMatch;
@@ -150,7 +151,8 @@ direct_inner_join(column_view const& left_keys,
   auto const num_matches = [&] {
     auto lookup           = build_lookup(right_keys, capacity, true, stream, temp_mr);
     auto count            = cudf::detail::device_scalar<size_type>(0, stream, temp_mr);
-    auto const num_blocks = std::min(1 + (num_rows - 1) / probe_block_size, max_probe_blocks);
+    auto const grid       = detail::grid_1d{num_rows, probe_block_size};
+    auto const num_blocks = std::min(grid.num_blocks, max_probe_blocks);
     probe_and_count<<<num_blocks, probe_block_size, 0, stream.get()>>>(
       num_rows, d_left_keys, lookup.data(), cached_right.data(), count.data());
     CUDF_CUDA_TRY(cudaPeekAtLastError());

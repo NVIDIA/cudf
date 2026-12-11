@@ -6,6 +6,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -20,7 +21,9 @@ pd = xpd._fsproxy_slow
 def test_empty_columns_duplicated_keeps_row_index():
     source = pd.DataFrame(index=pd.Index(["a", "a"], name="rows"))
     actual = xpd.DataFrame(source)
-    assert_eq(source.duplicated(), actual.duplicated()._fsproxy_slow)
-    assert_eq(
-        source[source.duplicated()], actual[actual.duplicated()]._fsproxy_slow
-    )
+    mask = actual.duplicated()
+    assert mask._fsproxy_state is _State.FAST
+    filtered = actual[mask]
+    assert filtered._fsproxy_state is _State.FAST
+    assert_eq(source.duplicated(), mask._fsproxy_slow)
+    assert_eq(source[source.duplicated()], filtered._fsproxy_slow)

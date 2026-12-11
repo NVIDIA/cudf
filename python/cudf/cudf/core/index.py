@@ -1914,7 +1914,12 @@ class Index(SingleColumnFrame):
                 "is specified."
             )
 
-        needle = as_column(target)
+        # Preserve the inferred numeric dtype of an all-NaN target sequence.
+        # Null matching and inexact lookup use the same missing-value mask.
+        if isinstance(target, (list, tuple)) and method is not None:
+            needle = as_column(target, nan_as_null=False).nans_to_nulls()
+        else:
+            needle = as_column(target)
         result = as_column(
             -1,
             length=len(needle),

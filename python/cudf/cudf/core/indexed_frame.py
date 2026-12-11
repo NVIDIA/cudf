@@ -2962,6 +2962,8 @@ class IndexedFrame(Frame):
                 not ascending and idx.is_monotonic_decreasing
             ):
                 out = self.copy(deep=not PANDAS_GE_31)
+                if PANDAS_GE_31:
+                    out.attrs = copy.deepcopy(self.attrs)
             else:
                 inds = idx.argsort(
                     ascending=ascending, na_position=na_position

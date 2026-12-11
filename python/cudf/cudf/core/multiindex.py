@@ -759,7 +759,9 @@ class MultiIndex(Index):
         array([ True, False, False])
         """
         if level is None:
-            if PANDAS_GE_31 and isinstance(values, (list, tuple, set)):
+            if PANDAS_GE_31 and isinstance(
+                values, (list, tuple, set, np.ndarray)
+            ):
                 for position, value in enumerate(values):
                     if isinstance(value, tuple) and len(value) != self.nlevels:
                         raise ValueError(

@@ -6,7 +6,6 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <cudf_streaming/channel_metadata.hpp>
 #include <cudf_streaming/detail/actor_graph_bindings.hpp>
 #include <cudf_streaming/experimental/graph_tracing.hpp>
 
@@ -18,9 +17,9 @@
 #include <rapidsmpf/streaming/core/channel.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
 #include <rapidsmpf/streaming/core/coro_utils.hpp>
-#include <rapidsmpf/streaming/core/fanout.hpp>
 
 #include <algorithm>
+#include <array>
 #include <atomic>
 #include <exception>
 #include <unordered_set>
@@ -32,42 +31,6 @@ using rapidsmpf::streaming::Actor;
 using rapidsmpf::streaming::Channel;
 using rapidsmpf::streaming::Context;
 
-Actor forward_initial_metadata(actor_io const& io,
-                               Channel& output,
-                               std::uint64_t sequence,
-                               channel_metadata const& metadata)
-{
-  if (co_await output.send_metadata(
-        to_message(sequence, std::make_unique<channel_metadata>(metadata)))) {
-    co_await output.drain_metadata(io.context->executor());
-  } else {
-    // Stop the branch if its metadata queue rejects the initial message.
-    co_await output.shutdown();
-  }
-}
-
-Actor fanout_with_metadata(actor_io io, std::vector<std::shared_ptr<Channel>> outputs)
-{
-  rapidsmpf::streaming::ShutdownAtExit close_input{io.input};
-  rapidsmpf::streaming::ShutdownAtExit close_outputs{outputs};
-  {
-    auto initial = co_await io.input->receive_metadata();
-    CUDF_EXPECTS(initial.holds<channel_metadata>(), "Expected initial ChannelMetadata at fanout");
-    auto const sequence = initial.sequence_number();
-    auto const metadata = initial.release<channel_metadata>();
-    std::vector<Actor> forward;
-    forward.reserve(outputs.size());
-    for (auto const& output : outputs) {
-      forward.push_back(forward_initial_metadata(io, *output, sequence, metadata));
-    }
-    rapidsmpf::streaming::coro_results(co_await coro::when_all(std::move(forward)));
-  }
-  if (std::ranges::any_of(outputs, [](auto const& output) { return !output->is_shutdown(); })) {
-    co_await rapidsmpf::streaming::actor::fanout(
-      io.context, io.input, std::move(outputs), rapidsmpf::streaming::actor::FanoutPolicy::BOUNDED);
-  }
-}
-
 struct run_state {
   std::vector<std::shared_ptr<Channel>> channels;
   graph_observer* observer{};
@@ -77,7 +40,9 @@ struct run_state {
 Actor complete_actor(actor_factory const& factory, actor_io io)
 {
   co_await factory(io);
-  if (io.input) { co_await io.input->shutdown(); }
+  for (auto const& input : io.inputs) {
+    co_await input->shutdown();
+  }
   if (io.output) { co_await io.output->drain(io.context->executor()); }
 }
 
@@ -106,17 +71,6 @@ Actor run_actor(actor_factory const& factory, actor_io io, run_state& state, std
 }
 }  // namespace
 
-actor_factory detail::make_bounded_fanout(std::vector<std::shared_ptr<Channel>> outputs)
-{
-  return [outputs = std::move(outputs)](actor_io io) {
-    if (io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST) {
-      return fanout_with_metadata(std::move(io), outputs);
-    }
-    return rapidsmpf::streaming::actor::fanout(
-      io.context, io.input, outputs, rapidsmpf::streaming::actor::FanoutPolicy::BOUNDED);
-  };
-}
-
 Actor detail::bind_native_actor(actor_factory factory, actor_io io)
 {
   std::exception_ptr error;
@@ -126,7 +80,9 @@ Actor detail::bind_native_actor(actor_factory factory, actor_io io)
     error = std::current_exception();
   }
   if (error) {
-    if (io.input) { co_await io.input->shutdown(); }
+    for (auto const& input : io.inputs) {
+      co_await input->shutdown();
+    }
     if (io.output) { co_await io.output->shutdown(); }
     std::rethrow_exception(error);
   }
@@ -142,13 +98,29 @@ actor_graph::actor_graph(std::vector<node> nodes, collective_ids ids, metadata_m
 {
 }
 
-std::size_t actor_graph_builder::add_node(actor_graph::node node)
+data_reference actor_graph_builder::register_actor(actor_factory factory,
+                                                   std::span<data_reference const* const> inputs,
+                                                   bool has_output,
+                                                   actor_requirements requirements,
+                                                   actor_origin origin)
 {
   CUDF_EXPECTS(_identity, "Builder has already been consumed");
   CUDF_EXPECTS(!_reserving_collective_ids, "Cannot modify a builder while reserving IDs");
+  CUDF_EXPECTS(requirements.progress == input_progress::UNSPECIFIED || inputs.size() == 1,
+               "Declared input progress requires exactly one input",
+               std::invalid_argument);
+  CUDF_EXPECTS(requirements.progress != input_progress::CHUNKWISE || has_output,
+               "Chunkwise progress needs an output",
+               std::invalid_argument);
+  std::vector<std::size_t> sources;
+  sources.reserve(inputs.size());
+  for (auto const* input : inputs) {
+    sources.push_back(port(*input));
+  }
   auto const index = _nodes.size();
-  _nodes.push_back(std::move(node));
-  return index;
+  _nodes.push_back(
+    {std::move(factory), std::move(sources), has_output, requirements, std::move(origin)});
+  return {_identity, index};
 }
 
 std::size_t actor_graph_builder::port(data_reference const& input) const
@@ -159,66 +131,96 @@ std::size_t actor_graph_builder::port(data_reference const& input) const
   return input._port;
 }
 
+data_reference actor_graph_builder::add_native(actor_factory factory,
+                                               std::span<data_reference const* const> inputs,
+                                               bool has_output,
+                                               actor_requirements requirements,
+                                               actor_origin origin)
+{
+  CUDF_EXPECTS(factory, "Actor needs a factory");
+  return register_actor(std::move(factory), inputs, has_output, requirements, std::move(origin));
+}
+
 data_reference actor_graph_builder::add(source_actor actor)
 {
-  CUDF_EXPECTS(actor.factory, "Actor needs a factory");
-  return {
-    _identity,
-    add_node(
-      {std::move(actor.factory), {}, true, actor.collective_id_count, std::move(actor.origin)})};
+  return add(std::move(actor), std::array<data_reference, 0>{});
 }
 
 data_reference actor_graph_builder::add(transform_actor actor, data_reference const& input)
 {
-  CUDF_EXPECTS(actor.factory, "Actor needs a factory");
-  return {_identity,
-          add_node({std::move(actor.factory),
-                    port(input),
-                    true,
-                    actor.collective_id_count,
-                    std::move(actor.origin)})};
+  return add(std::move(actor), std::array{input});
+}
+
+data_reference actor_graph_builder::add(binary_transform_actor actor,
+                                        data_reference const& left,
+                                        data_reference const& right)
+{
+  return add(std::move(actor), std::array{left, right});
 }
 
 void actor_graph_builder::add(sink_actor actor, data_reference const& input)
 {
-  CUDF_EXPECTS(actor.factory, "Actor needs a factory");
-  add_node({std::move(actor.factory),
-            port(input),
-            false,
-            actor.collective_id_count,
-            std::move(actor.origin)});
+  add(std::move(actor), std::array{input});
 }
 
-data_reference actor_graph_builder::add_external(data_reference const* input,
+data_reference actor_graph_builder::add_external(std::span<data_reference const* const> inputs,
                                                  bool has_output,
-                                                 std::size_t collective_id_count)
+                                                 actor_requirements requirements)
 {
-  auto source = input ? std::optional{port(*input)} : std::nullopt;
-  return {_identity, add_node({{}, source, has_output, collective_id_count})};
+  return register_actor({}, inputs, has_output, requirements);
 }
 
 actor_graph actor_graph_builder::build(reserve_collective_ids reserve, metadata_mode metadata)
 {
   CUDF_EXPECTS(!_reserving_collective_ids, "Cannot build recursively while reserving IDs");
   CUDF_EXPECTS(!_nodes.empty(), "An actor graph must contain actors");
-  std::vector<std::size_t> consumers(_nodes.size());
+  CUDF_EXPECTS(
+    metadata == metadata_mode::NO_MESSAGES || metadata == metadata_mode::SINGLE_MESSAGE_FIRST,
+    "Unknown graph metadata mode");
+  std::vector<std::vector<std::size_t>> consumers(_nodes.size());
   std::vector<std::size_t> counts;
   constexpr auto max_ids = std::size_t{1} << rapidsmpf::Tag::op_id_bits;
   std::size_t count{};
-  for (auto const& node : _nodes) {
-    if (node.input) { ++consumers[*node.input]; }
-    CUDF_EXPECTS(node.id_count <= max_ids - count, "Too many collective IDs");
-    count += node.id_count;
-    counts.push_back(node.id_count);
+  for (std::size_t i = 0; i < _nodes.size(); ++i) {
+    auto const& node = _nodes[i];
+    for (auto input : node.inputs) {
+      consumers[input].push_back(i);
+    }
+    CUDF_EXPECTS(detail::supports_metadata(node.requirements.metadata, metadata),
+                 "Actor does not support the graph metadata mode");
+    auto const needed = node.requirements.collective_id_count;
+    CUDF_EXPECTS(needed <= max_ids - count, "Too many collective IDs");
+    count += needed;
+    counts.push_back(needed);
   }
+  // Consumers are registered after their inputs. Walk backwards so every
+  // output of a chunkwise actor, including another split, has been checked.
+  std::vector<bool> drains(_nodes.size());
+  auto const all_consumers_drain = [&](std::size_t actor) {
+    return std::ranges::all_of(consumers[actor], [&](auto consumer) { return drains[consumer]; });
+  };
+  for (auto next = _nodes.size(); next > 0; --next) {
+    auto const i        = next - 1;
+    auto const progress = _nodes[i].requirements.progress;
+    drains[i]           = progress == input_progress::DRAIN_FIRST ||
+                (progress == input_progress::CHUNKWISE && all_consumers_drain(i));
+  }
+
   // Keep registered actor indices stable for external factories and tracing.
   std::vector<std::optional<std::size_t>> fanout_for(_nodes.size());
   std::vector<actor_graph::node> fanouts;
   for (std::size_t i = 0; i < _nodes.size(); ++i) {
-    CUDF_EXPECTS(!_nodes[i].has_output || consumers[i] != 0, "Actor output has no consumer");
-    if (consumers[i] > 1) {
+    auto const& uses = consumers[i];
+    CUDF_EXPECTS(!_nodes[i].has_output || !uses.empty(), "Actor output has no consumer");
+    if (uses.size() > 1) {
       fanout_for[i] = _nodes.size() + fanouts.size();
-      fanouts.push_back({{}, i, true, 0, actor_origin{"fanout", {}}, true});
+      fanouts.push_back({{},
+                         {i},
+                         true,
+                         {},
+                         actor_origin{"fanout", {}},
+                         all_consumers_drain(i) ? actor_graph::fanout_kind::BOUNDED
+                                                : actor_graph::fanout_kind::UNBOUNDED});
       counts.push_back(0);
     }
   }
@@ -244,7 +246,9 @@ actor_graph actor_graph_builder::build(reserve_collective_ids reserve, metadata_
 
   _nodes.reserve(_nodes.size() + fanouts.size());
   for (auto& node : _nodes) {
-    if (node.input && fanout_for[*node.input]) { node.input = fanout_for[*node.input]; }
+    for (auto& input : node.inputs) {
+      if (fanout_for[input]) { input = *fanout_for[input]; }
+    }
   }
   for (auto& node : fanouts) {
     _nodes.push_back(std::move(node));
@@ -268,19 +272,22 @@ detail::graph_connections actor_graph::wire(Context const& context) const
   std::vector<std::vector<std::shared_ptr<Channel>>> outputs(_nodes.size());
   auto remaining_ids = std::span{_ids.ids};
   for (std::size_t i = 0; i < _nodes.size(); ++i) {
-    auto ids = remaining_ids.first(_nodes[i].id_count);
+    auto ids = remaining_ids.first(_nodes[i].requirements.collective_id_count);
     connections.actors[i].collective_ids.assign(ids.begin(), ids.end());
     remaining_ids = remaining_ids.subspan(ids.size());
-    if (_nodes[i].input) {
-      auto input                  = make_channel();
-      connections.actors[i].input = input;
-      outputs[*_nodes[i].input].push_back(std::move(input));
+    for (auto source : _nodes[i].inputs) {
+      auto input = make_channel();
+      connections.actors[i].inputs.push_back(input);
+      outputs[source].push_back(std::move(input));
     }
   }
   for (std::size_t i = 0; i < _nodes.size(); ++i) {
     auto& edges = outputs[i];
-    if (_nodes[i].is_fanout) {
-      connections.fanouts.push_back({connections.actors[i].input, std::move(edges), i});
+    if (_nodes[i].fanout != fanout_kind::NONE) {
+      connections.fanouts.push_back({connections.actors[i].inputs.front(),
+                                     std::move(edges),
+                                     i,
+                                     _nodes[i].fanout == fanout_kind::BOUNDED});
     } else if (!edges.empty()) {
       connections.actors[i].output = std::move(edges.front());
     }
@@ -305,8 +312,10 @@ void actor_graph::run(rapidsmpf::config::Options options, graph_observer* observ
 {
   detail::require_default_device();
   CUDF_EXPECTS(!_started.exchange(true), "An actor graph can only run once");
-  CUDF_EXPECTS(std::ranges::all_of(
-                 _nodes, [](auto const& node) { return node.is_fanout || bool(node.factory); }),
+  CUDF_EXPECTS(std::ranges::all_of(_nodes,
+                                   [](auto const& node) {
+                                     return node.fanout != fanout_kind::NONE || bool(node.factory);
+                                   }),
                "External actors need an embedding runner");
   auto ctx = Context::from_options(
     cudf::get_current_device_resource_ref(), rapidsmpf::Logger::from_options(options), options);
@@ -319,16 +328,16 @@ void actor_graph::run(rapidsmpf::config::Options options, graph_observer* observ
   fanouts.reserve(connections.fanouts.size());
   std::vector<Actor> actors;
   for (auto& fanout : connections.fanouts) {
-    fanouts.push_back(detail::make_bounded_fanout(std::move(fanout.outputs)));
+    fanouts.push_back(detail::make_fanout(std::move(fanout.outputs), fanout.bounded));
     actors.push_back(run_actor(
-      fanouts.back(), actor_io{ctx, fanout.input, nullptr, {}, _metadata}, state, fanout.index));
+      fanouts.back(), actor_io{ctx, {fanout.input}, nullptr, {}, _metadata}, state, fanout.index));
   }
   for (std::size_t i = 0; i < nodes.size(); ++i) {
-    if (nodes[i].is_fanout) { continue; }
+    if (nodes[i].fanout != fanout_kind::NONE) { continue; }
     auto const& ports = connections.actors[i];
     actors.push_back(
       run_actor(nodes[i].factory,
-                actor_io{ctx, ports.input, ports.output, ports.collective_ids, _metadata},
+                actor_io{ctx, ports.inputs, ports.output, ports.collective_ids, _metadata},
                 state,
                 i));
   }
@@ -337,7 +346,7 @@ void actor_graph::run(rapidsmpf::config::Options options, graph_observer* observ
       std::vector<graph_actor_info> plan;
       plan.reserve(nodes.size());
       for (auto const& node : nodes) {
-        plan.push_back({node.origin, node.input, node.has_output});
+        plan.push_back({node.origin, node.inputs, node.has_output});
       }
       observer->graph_started(*ctx, plan);
     }

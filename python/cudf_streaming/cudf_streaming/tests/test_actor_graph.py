@@ -11,7 +11,15 @@ from cudf_streaming.channel_metadata import ChannelMetadata
 from cudf_streaming.experimental import actor_graph
 from cudf_streaming.experimental.actor_graph import (
     ActorGraphBuilder,
+    ActorSpec,
+    BroadcastSide,
+    InputProgress,
+    JoinKind,
     MetadataMode,
+    MetadataSupport,
+    allgather,
+    join_broadcasted,
+    join_partitioned,
     map,
     map_sync,
     parquet_directory_sink,
@@ -28,15 +36,15 @@ def test_collective_ids_and_metadata(context, preserve):
     received = {}
     closed = asyncio.Event()
 
-    async def source(ctx, ch_in, ch_out, ids, mode):
-        assert ch_in is None
-        assert ids == (17, 23)
-        assert mode == MetadataMode.SINGLE_MESSAGE_FIRST
+    async def source(io):
+        assert not io.inputs
+        assert io.collective_ids == (17, 23)
+        assert io.metadata_mode == MetadataMode.SINGLE_MESSAGE_FIRST
         await closed.wait()
-        await ch_out.send_metadata(
-            ctx, Message(0, ChannelMetadata(local_count=0))
+        await io.output.send_metadata(
+            io.context, Message(0, ChannelMetadata(local_count=0))
         )
-        await ch_out.drain_metadata(ctx)
+        await io.output.drain_metadata(io.context)
 
     async def evaluate(ctx, chunk, metadata):
         pytest.fail("map received a chunk from an empty source")
@@ -58,7 +66,14 @@ def test_collective_ids_and_metadata(context, preserve):
     builder = ActorGraphBuilder(
         metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
     )
-    root = builder.add(source, collective_id_count=2)
+    root = builder.add(
+        ActorSpec(
+            source,
+            inputs=0,
+            collective_id_count=2,
+            metadata=MetadataSupport.SINGLE_MESSAGE_FIRST,
+        )
+    )
     actor = (
         map(evaluate, preserve_metadata=True)
         if preserve
@@ -127,11 +142,11 @@ def test_builder_validates_builtin_maps(synchronous, tmp_path):
     )
     rows = builder.add(parquet_scan([]))
     valid_map = actor(preserve_metadata=True)
-    with pytest.raises(ValueError, match="needs an input"):
+    with pytest.raises(ValueError, match="Input does not match"):
         builder.add(valid_map)
-    with pytest.raises(ValueError, match="an output"):
+    with pytest.raises(ValueError, match="Output does not match"):
         builder.add(valid_map, rows, output=False)
-    with pytest.raises(ValueError, match="no collective IDs"):
+    with pytest.raises(ValueError, match="declares its own collective ID"):
         builder.add(valid_map, rows, collective_id_count=1)
     with pytest.raises(ValueError, match="needs a metadata policy"):
         builder.add(actor(), rows)
@@ -202,6 +217,248 @@ def parquet_source(tmp_path):
     writer.write(plc.Table([plc.Column.from_iterable_of_py([9, 5])]))
     writer.close([])
     return source
+
+
+@pytest.mark.parametrize(
+    "broadcast", [False, True], ids=["partitioned", "broadcast"]
+)
+def test_join_with_shared_input(
+    context, comm, parquet_source, tmp_path, broadcast
+):
+    builder = ActorGraphBuilder()
+    rows = builder.add(parquet_scan([parquet_source]))
+    if broadcast:
+        build = builder.add(allgather(comm), rows)
+        actor = join_broadcasted(
+            [0], [0], kind=JoinKind.LEFT, build_side=BroadcastSide.RIGHT
+        )
+    else:
+        build = rows
+        actor = join_partitioned([0], [0], kind=JoinKind.INNER)
+    with pytest.raises(ValueError, match="Input does not match"):
+        builder.add(actor, rows)
+    joined = builder.add(actor, (rows, build))
+    destination = tmp_path / "joined"
+    builder.add(parquet_directory_sink(destination, ["left", "right"]), joined)
+    builder.build(collective_ids=[0] if broadcast else []).run(context)
+    parts = sorted(destination.glob("*.parquet"))
+    assert len(parts) == 2
+    copies = comm.nranks if broadcast else 1
+    for part, values in zip(parts, ([1, 2, 4], [5, 9]), strict=True):
+        actual = plc.io.parquet.read_parquet(
+            plc.io.parquet.ParquetReaderOptions.builder(
+                plc.io.SourceInfo([str(part)])
+            ).build()
+        ).tbl
+        orders = [plc.types.Order.ASCENDING] * 2
+        null_orders = [plc.types.NullOrder.BEFORE] * 2
+        assert_eq(
+            plc.sorting.stable_sort(actual, orders, null_orders),
+            plc.Table(
+                [
+                    plc.Column.from_iterable_of_py(
+                        [value for value in values for _ in range(copies)]
+                    )
+                    for _ in range(2)
+                ]
+            ),
+        )
+
+
+@pytest.mark.parametrize("empty", [False, True], ids=["two-chunks", "empty"])
+@pytest.mark.parametrize(
+    "mode", [MetadataMode.NO_MESSAGES, MetadataMode.SINGLE_MESSAGE_FIRST]
+)
+def test_custom_actor_drains_shared_inputs_sequentially(
+    context, parquet_source, empty, mode
+):
+    expected = [] if empty else [(0, (3, 1)), (1, (2, 1))]
+    completed = []
+
+    async def execute(io):
+        assert io.metadata_mode == mode
+        async with asyncio.timeout(10):
+            for port in range(2):
+                if mode == MetadataMode.SINGLE_MESSAGE_FIRST:
+                    channel = io.inputs[port]
+                    message = await channel.recv_metadata(io.context)
+                    assert message is not None
+                    assert ChannelMetadata.from_message(
+                        message
+                    ).local_count == len(expected)
+                    assert await channel.recv_metadata(io.context) is None
+                received = []
+                while (result := await io.receive(port)) is not None:
+                    sequence, chunk = result
+                    received.append((sequence, chunk.shape))
+                assert received == expected
+                completed.append(port)
+
+    builder = ActorGraphBuilder(metadata_mode=mode)
+    rows = builder.add(parquet_scan([] if empty else [parquet_source]))
+    builder.add(
+        ActorSpec(
+            execute, inputs=2, output=False, metadata=MetadataSupport.BOTH
+        ),
+        (rows, rows),
+    )
+    builder.build().run(context)
+    assert completed == [0, 1]
+
+
+def test_fanout_allows_unary_consumer_to_buffer_until_eof(
+    context, parquet_source
+):
+    buffered = asyncio.Event()
+    counts = []
+
+    async def buffer(io):
+        async with asyncio.timeout(10):
+            counts.append(len([sequence async for sequence in sequences(io)]))
+        buffered.set()
+
+    async def consume(io):
+        async with asyncio.timeout(10):
+            await buffered.wait()
+            counts.append(len([sequence async for sequence in sequences(io)]))
+
+    async def sequences(io):
+        while (item := await io.receive()) is not None:
+            yield item[0]
+
+    builder = ActorGraphBuilder()
+    rows = builder.add(parquet_scan([parquet_source]))
+    builder.add(
+        ActorSpec(
+            buffer, inputs=1, output=False, progress=InputProgress.DRAIN_FIRST
+        ),
+        rows,
+    )
+    builder.add(ActorSpec(consume, inputs=1, output=False), rows)
+    builder.build().run(context)
+    assert counts == [2, 2]
+
+
+def test_drain_first_branches_feed_sequential_consumer(
+    context, parquet_source
+):
+    received = []
+
+    async def forward(ctx, chunk, metadata):
+        return chunk
+
+    async def drain_then_send(io):
+        async with asyncio.timeout(10):
+            metadata = await io.inputs[0].recv_metadata(io.context)
+            assert metadata is not None
+            pending = []
+            while (item := await io.receive()) is not None:
+                pending.append(item)
+            assert await io.output.send_metadata(io.context, metadata)
+            await io.output.drain_metadata(io.context)
+            for sequence, chunk in pending:
+                assert await io.send(chunk, sequence=sequence)
+
+    async def consume(io):
+        async with asyncio.timeout(10):
+            for port, channel in enumerate(io.inputs):
+                metadata = await channel.recv_metadata(io.context)
+                assert ChannelMetadata.from_message(metadata).local_count == 2
+                while (item := await io.receive(port)) is not None:
+                    sequence, chunk = item
+                    received.append((port, sequence, chunk.shape[0]))
+
+    builder = ActorGraphBuilder(
+        metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
+    )
+    rows = builder.add(parquet_scan([parquet_source]))
+    mapped = builder.add(map(forward, preserve_metadata=True), rows)
+    drain = ActorSpec(
+        drain_then_send,
+        inputs=1,
+        metadata=MetadataSupport.SINGLE_MESSAGE_FIRST,
+        progress=InputProgress.DRAIN_FIRST,
+    )
+    branches = (builder.add(drain, mapped), builder.add(drain, rows))
+    builder.add(
+        ActorSpec(
+            consume,
+            inputs=2,
+            output=False,
+            metadata=MetadataSupport.SINGLE_MESSAGE_FIRST,
+        ),
+        branches,
+    )
+    builder.build().run(context)
+    assert received == [(0, 0, 3), (0, 1, 2), (1, 0, 3), (1, 1, 2)]
+
+
+@pytest.mark.parametrize(
+    ("progress", "inputs", "error"),
+    [
+        (
+            InputProgress.DRAIN_FIRST,
+            2,
+            "Declared input progress requires exactly one input",
+        ),
+        (InputProgress.CHUNKWISE, 1, "Chunkwise progress needs an output"),
+    ],
+)
+def test_invalid_input_progress(progress, inputs, error, tmp_path):
+    async def consume(io):
+        pass
+
+    builder = ActorGraphBuilder()
+    rows = builder.add(parquet_scan([]))
+    actor = ActorSpec(consume, inputs=inputs, output=False, progress=progress)
+    with pytest.raises(ValueError, match=error):
+        builder.add(actor, (rows,) * inputs)
+    builder.add(parquet_directory_sink(tmp_path, ["key"]), rows)
+    builder.build()
+
+
+def test_left_join_with_typed_empty_build(context, comm, stream):
+    dtype = plc.DataType(plc.TypeId.INT32)
+
+    def make_source(values):
+        async def source(ctx, ch_in, ch_out, ids, mode):
+            table = plc.Table(
+                [plc.Column.from_iterable_of_py(values, dtype, stream)]
+            )
+            chunk = TableChunk.from_pylibcudf_table(
+                table, stream, exclusive_view=True, br=ctx.br()
+            )
+            await ch_out.send(ctx, Message(0, chunk))
+
+        return source
+
+    async def sink(ctx, ch_in, ch_out, ids, mode):
+        message = await ch_in.recv(ctx)
+        assert message is not None
+        chunk = TableChunk.from_message(message, br=ctx.br())
+        chunk.stream.synchronize()
+        actual = chunk.table_view()
+        assert (actual.num_rows(), actual.num_columns()) == (1, 2)
+        left, right = actual.columns()
+        assert_eq(
+            plc.Table([left]),
+            plc.Table([plc.Column.from_iterable_of_py([7], dtype, stream)]),
+        )
+        assert right.type() == dtype
+        assert right.null_count() == 1
+        assert await ch_in.recv(ctx) is None
+
+    builder = ActorGraphBuilder()
+    probe = builder.add(make_source([7]))
+    empty = builder.add(allgather(comm), builder.add(make_source([])))
+    joined = builder.add(
+        join_broadcasted(
+            [0], [0], kind=JoinKind.LEFT, build_side=BroadcastSide.RIGHT
+        ),
+        (probe, empty),
+    )
+    builder.add(sink, joined, output=False)
+    builder.build(collective_ids=[0]).run(context)
 
 
 @pytest.mark.parametrize("mode", ["async", "sync", "mixed"])

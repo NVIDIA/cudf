@@ -3,6 +3,8 @@
  * SPDX-License-Identifier: Apache-2.0
  */
 
+#include "actor_graph_execution.hpp"
+
 #include <cudf/io/datasource.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
@@ -26,15 +28,8 @@
 
 namespace cudf_streaming::experimental {
 namespace {
+using detail::trace_statistics;
 using rapidsmpf::streaming::Actor;
-
-chunk_statistics trace_statistics(table_chunk const& chunk)
-{
-  auto const table = chunk.table_view();
-  return {chunk.data_alloc_size(rapidsmpf::MemoryType::DEVICE),
-          static_cast<std::uint64_t>(table.num_rows()),
-          static_cast<std::uint64_t>(table.num_columns())};
-}
 
 chunk_statistics trace_statistics(std::unique_ptr<table_chunk> const& chunk)
 {
@@ -51,13 +46,13 @@ auto evaluate_chunk(actor_io const& io,
                     std::optional<std::string> scan_task = {})
 {
   if (!io.observer) { return evaluate(); }
-  io.observer->chunk_started(io.actor_index, sequence, is_io, input, std::move(scan_task));
+  detail::chunk_trace trace{io, sequence, is_io, input, std::move(scan_task)};
   try {
     auto output = evaluate();
-    io.observer->chunk_finished(io.actor_index, trace_statistics(output), {});
+    trace.finish(trace_statistics(output));
     return output;
   } catch (...) {
-    io.observer->chunk_finished(io.actor_index, {}, std::current_exception());
+    trace.finish({}, std::current_exception());
     throw;
   }
 }
@@ -79,7 +74,7 @@ coro::task<bool> send_metadata(actor_io const& io, channel_metadata metadata)
 
 coro::task<channel_metadata> receive_metadata(actor_io const& io)
 {
-  auto message = co_await io.input->receive_metadata();
+  auto message = co_await io.input()->receive_metadata();
   CUDF_EXPECTS(message.holds<channel_metadata>(), "Expected initial ChannelMetadata");
   co_return message.release<channel_metadata>();
 }
@@ -176,7 +171,7 @@ Actor map_chunks(actor_io io,
     if (!(co_await send_metadata(io, transform_metadata(std::move(metadata))))) { co_return; }
   }
   while (!io.output->is_shutdown()) {
-    auto message = co_await io.input->receive();
+    auto message = co_await io.input()->receive();
     if (message.empty()) { co_return; }
     rapidsmpf::streaming::Message output;
     {
@@ -235,7 +230,7 @@ Actor write_chunks(actor_io io,
   std::filesystem::create_directories(directory);
   staging_directory staging{directory / ".cudf-streaming-stage"};
   while (true) {
-    auto message = co_await io.input->receive();
+    auto message = co_await io.input()->receive();
     if (message.empty()) { co_return; }
     auto const sequence = message.sequence_number();
     auto const name     = "part-" + std::to_string(sequence) + ".parquet";
@@ -265,15 +260,32 @@ Actor write_chunks(actor_io io,
 Actor discard_chunks(actor_io io)
 {
   if (io.metadata == metadata_mode::SINGLE_MESSAGE_FIRST) { co_await receive_metadata(io); }
-  while (!(co_await io.input->receive()).empty()) {}
+  while (!(co_await io.input()->receive()).empty()) {}
 }
 }  // namespace
+
+coro::task<std::optional<received_chunk>> receive_chunk(rapidsmpf::streaming::Channel& input)
+{
+  auto message = co_await input.receive();
+  if (message.empty()) { co_return std::nullopt; }
+  auto const sequence = message.sequence_number();
+  co_return received_chunk{sequence, message.release<table_chunk>()};
+}
+
+coro::task<bool> send_chunk(rapidsmpf::streaming::Channel& output,
+                            std::uint64_t sequence,
+                            table_chunk chunk)
+{
+  co_return co_await output.send(
+    to_message(sequence, std::make_unique<table_chunk>(std::move(chunk))));
+}
 
 source_actor parquet_scan(std::vector<std::string> paths, std::vector<std::string> columns)
 {
   return {[paths = std::move(paths), columns = std::move(columns)](actor_io io) {
-    return scan_rows(std::move(io), paths, columns);
-  }};
+            return scan_rows(std::move(io), paths, columns);
+          },
+          {.metadata = metadata_support::BOTH}};
 }
 
 transform_actor detail::make_chunk_map(chunk_udf udf,
@@ -282,11 +294,13 @@ transform_actor detail::make_chunk_map(chunk_udf udf,
 {
   CUDF_EXPECTS(udf, "Map needs a callable");
   CUDF_EXPECTS(estimate, "Map needs a memory estimate");
+  auto const support = transform_metadata ? metadata_support::BOTH : metadata_support::NO_MESSAGES;
   return {[udf                = std::move(udf),
            estimate           = std::move(estimate),
            transform_metadata = std::move(transform_metadata)](actor_io io) {
-    return map_chunks(std::move(io), udf, estimate, transform_metadata);
-  }};
+            return map_chunks(std::move(io), udf, estimate, transform_metadata);
+          },
+          {.metadata = support, .progress = input_progress::CHUNKWISE}};
 }
 
 transform_actor map(table_udf udf,
@@ -309,9 +323,14 @@ sink_actor parquet_directory_sink(std::filesystem::path directory,
                                   std::vector<std::string> column_names)
 {
   return {[directory = std::move(directory), names = std::move(column_names)](actor_io io) {
-    return write_chunks(std::move(io), directory, names);
-  }};
+            return write_chunks(std::move(io), directory, names);
+          },
+          {.metadata = metadata_support::BOTH, .progress = input_progress::DRAIN_FIRST}};
 }
 
-sink_actor discard_sink() { return {discard_chunks}; }
+sink_actor discard_sink()
+{
+  return {discard_chunks,
+          {.metadata = metadata_support::BOTH, .progress = input_progress::DRAIN_FIRST}};
+}
 }  // namespace cudf_streaming::experimental

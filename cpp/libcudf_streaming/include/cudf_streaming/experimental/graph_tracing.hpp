@@ -14,7 +14,7 @@ namespace cudf_streaming::experimental {
 
 struct graph_actor_info {
   actor_origin origin;
-  std::optional<std::size_t> input;
+  std::vector<std::size_t> inputs;
   bool has_output;
 };
 

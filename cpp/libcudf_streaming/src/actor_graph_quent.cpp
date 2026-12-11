@@ -72,7 +72,7 @@ class quent_observer final : public graph_observer {
 
   struct actor_state {
     quent::operator_::OperatorId op{quent::now_v7()};
-    quent::port::PortId input{quent::now_v7()};
+    std::vector<quent::port::PortId> inputs;
     quent::port::PortId output{quent::now_v7()};
     std::string name;
     std::optional<actor_run> running;
@@ -165,8 +165,9 @@ class quent_observer final : public graph_observer {
     _actors.resize(plan.size());
     std::vector<quent::records::PlanEdge> edges;
     for (std::size_t i = 0; i < plan.size(); ++i) {
-      if (auto const source = plan[i].input) {
-        edges.push_back({_actors[*source].output, _actors[i].input});
+      for (auto source : plan[i].inputs) {
+        auto input = _actors[i].inputs.emplace_back(quent::now_v7());
+        edges.push_back({_actors[source].output, input});
       }
     }
     physical.declared({"Actor graph", query_id, logical_id, _worker->id(), std::move(edges)});
@@ -183,8 +184,11 @@ class quent_observer final : public graph_observer {
                                                                actor.name,
                                                                "actor-" + std::to_string(i),
                                                                {}});
-      if (plan[i].input) {
-        _context.port_observer()->handle(actor.input).declared({actor.op, "input"});
+      for (std::size_t port = 0; port < actor.inputs.size(); ++port) {
+        _context.port_observer()
+          ->handle(actor.inputs[port])
+          .declared(
+            {actor.op, actor.inputs.size() == 1 ? "input" : "input-" + std::to_string(port)});
       }
       if (plan[i].has_output) {
         _context.port_observer()->handle(actor.output).declared({actor.op, "output"});
@@ -208,12 +212,15 @@ class quent_observer final : public graph_observer {
     record([&] {
       auto& actor = _actors[index];
       if (!actor.running) { return; }
-      auto const input  = io.input ? io.input->metrics().recv_bytes
-                                   : rapidsmpf::streaming::Channel::MetricsSnapshot{}.recv_bytes;
+      std::uint64_t input_bytes{};
+      for (auto const& channel : io.inputs) {
+        auto const bytes = channel->metrics().recv_bytes;
+        input_bytes += std::accumulate(bytes.begin(), bytes.end(), std::uint64_t{});
+      }
       auto const output = io.output ? io.output->metrics().send_bytes
                                     : rapidsmpf::streaming::Channel::MetricsSnapshot{}.send_bytes;
       quent::records::OperatorStatistics stats{
-        std::accumulate(input.begin(), input.end(), std::uint64_t{}),
+        input_bytes,
         std::accumulate(output.begin(), output.end(), std::uint64_t{}),
         actor.rows,
         actor.chunks,

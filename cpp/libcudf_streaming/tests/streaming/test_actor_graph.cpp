@@ -5,6 +5,7 @@
 
 #include "../environment.hpp"
 
+#include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/cudf_gtest.hpp>
 #include <cudf_test/file_utilities.hpp>
@@ -12,9 +13,12 @@
 
 #include <cudf/io/parquet.hpp>
 #include <cudf/sorting.hpp>
+#include <cudf/utilities/bit.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cudf_streaming/detail/actor_graph_bindings.hpp>
+#include <cudf_streaming/experimental/join_actors.hpp>
 #include <cudf_streaming/experimental/table_actors.hpp>
 #include <cudf_streaming/table_chunk.hpp>
 
@@ -25,9 +29,12 @@
 #endif
 
 #include <rapidsmpf/coll/allgather.hpp>
+#include <rapidsmpf/communicator/logger.hpp>
+#include <rapidsmpf/config.hpp>
 #include <rapidsmpf/streaming/core/context.hpp>
 
 #include <algorithm>
+#include <array>
 #include <chrono>
 #include <cstdint>
 #include <cstring>
@@ -36,6 +43,7 @@
 #include <latch>
 #include <limits>
 #include <numeric>
+#include <optional>
 #include <stdexcept>
 #include <vector>
 
@@ -83,6 +91,30 @@ auto gather_metadata(std::shared_ptr<rapidsmpf::Communicator> const& comm,
                                  std::chrono::seconds{10});
 }
 
+using join_row = std::array<int, 4>;
+
+std::vector<join_row> read_join_parts(std::filesystem::path const& output)
+{
+  std::vector<std::string> files;
+  for (auto const& entry : std::filesystem::directory_iterator(output)) {
+    if (entry.path().extension() == ".parquet") { files.push_back(entry.path().string()); }
+  }
+  if (files.empty()) { return {}; }
+  auto table =
+    cudf::io::read_parquet(cudf::io::parquet_reader_options::builder(cudf::io::source_info{files}));
+  auto const view = table.tbl->view();
+  EXPECT_EQ(view.num_columns(), 4);
+  if (view.num_columns() != 4) { return {}; }
+  std::vector<join_row> rows(view.num_rows());
+  for (cudf::size_type col = 0; col < view.num_columns(); ++col) {
+    auto const [values, mask] = cudf::test::to_host<int>(view.column(col));
+    for (cudf::size_type row = 0; row < view.num_rows(); ++row) {
+      rows[row][col] = mask.empty() || cudf::bit_is_set(mask.data(), row) ? values[row] : -1;
+    }
+  }
+  return rows;
+}
+
 void agree_on_counts(std::shared_ptr<rapidsmpf::Communicator> const& comm,
                      rapidsmpf::BufferResource& br,
                      std::span<std::size_t const> counts)
@@ -123,7 +155,7 @@ rapidsmpf::streaming::Actor spill_chunks(graph::actor_io io)
 {
   co_await io.context->executor()->schedule();
   while (true) {
-    auto message = co_await io.input->receive();
+    auto message = co_await io.input()->receive();
     if (message.empty()) { co_return; }
     auto const sequence = message.sequence_number();
     auto chunk          = message.release<cudf_streaming::table_chunk>();
@@ -180,6 +212,81 @@ TEST(ActorGraph, BuildsIndependentBranches)
     CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(output_column, expected[i]);
   }
   EXPECT_FALSE(std::filesystem::exists(path / "sorted" / "part-2.parquet"));
+}
+
+TEST(ActorGraph, CustomActorCanDrainSharedInputsSequentially)
+{
+  temp_directory temp{"actor_graph_sequential"};
+  auto const input = std::filesystem::path{temp.path()} / "in.parquet";
+  write_input(input);
+  graph::actor_graph_builder builder;
+  auto rows  = builder.add(graph::parquet_scan({input.string()}));
+  auto relay = graph::binary_transform_actor{
+    [](graph::actor_io io) -> rapidsmpf::streaming::Actor {
+      std::vector<std::uint64_t> first, second;
+      while (auto incoming = co_await graph::receive_chunk(*io.inputs[0])) {
+        first.push_back(incoming->sequence);
+        if (!(co_await graph::send_chunk(
+              *io.output, incoming->sequence, std::move(incoming->chunk)))) {
+          co_return;
+        }
+      }
+      while (auto incoming = co_await graph::receive_chunk(*io.inputs[1])) {
+        second.push_back(incoming->sequence);
+      }
+      EXPECT_EQ(first, (std::vector<std::uint64_t>{0, 1}));
+      EXPECT_EQ(first, second);
+    },
+    {.metadata = graph::metadata_support::NO_MESSAGES}};
+  builder.add(graph::discard_sink(), builder.add(std::move(relay), rows, rows));
+  builder.build().run();
+}
+
+TEST(ActorGraph, BoundsOnlyFanoutWithProvenDrainingBranches)
+{
+  rapidsmpf::config::Options options;
+  auto context = rapidsmpf::streaming::Context::from_options(
+    cudf::get_current_device_resource_ref(), rapidsmpf::Logger::from_options(options), options);
+  auto policies = [&](graph::actor_graph const& built) {
+    auto wiring = graph::detail::actor_graph_access::wire(built, *context);
+    std::vector<bool> bounded;
+    for (auto const& fanout : wiring.fanouts) {
+      bounded.push_back(fanout.bounded);
+    }
+    return bounded;
+  };
+  auto copy = [] {
+    return graph::map(
+      [](auto table, auto stream, auto mr) {
+        return std::make_unique<cudf::table>(table, stream, mr);
+      },
+      [](auto input_bytes) { return input_bytes; },
+      [](auto metadata) { return metadata; });
+  };
+  auto noop       = [](graph::actor_io) -> rapidsmpf::streaming::Actor { co_return; };
+  auto const both = graph::actor_requirements{.metadata = graph::metadata_support::BOTH};
+
+  for (auto mode :
+       {graph::metadata_mode::NO_MESSAGES, graph::metadata_mode::SINGLE_MESSAGE_FIRST}) {
+    for (bool unknown : {false, true}) {
+      graph::actor_graph_builder builder;
+      auto rows  = builder.add(graph::parquet_scan({}));
+      auto left  = builder.add(copy(), rows);
+      auto right = builder.add(copy(), rows);
+      builder.add(graph::discard_sink(), left);
+      builder.add(graph::discard_sink(), left);
+      builder.add(unknown ? graph::sink_actor{noop, both} : graph::discard_sink(), right);
+      EXPECT_EQ(policies(builder.build({}, mode)), (std::vector<bool>{!unknown, true}));
+    }
+
+    graph::actor_graph_builder builder;
+    auto rows   = builder.add(graph::parquet_scan({}));
+    auto left   = builder.add(copy(), rows);
+    auto right  = builder.add(copy(), rows);
+    auto merged = builder.add(graph::binary_transform_actor{noop, both}, left, right);
+    builder.add(graph::discard_sink(), merged);
+    EXPECT_EQ(policies(builder.build({}, mode)), (std::vector<bool>{false}));
+  }
 }
 
 TEST(ActorGraph, RejectsInvalidWiring)
@@ -300,10 +407,10 @@ TEST(ActorGraph, WritesNativeQuentTrace)
 TEST(ActorGraph, RejectsOutOfRangeCollectiveCounts)
 {
   graph::actor_graph_builder builder;
-  auto source                = graph::parquet_scan({});
-  source.collective_id_count = std::numeric_limits<std::size_t>::max();
-  auto sink                  = graph::discard_sink();
-  sink.collective_id_count   = 1;
+  auto source                             = graph::parquet_scan({});
+  source.requirements.collective_id_count = std::numeric_limits<std::size_t>::max();
+  auto sink                               = graph::discard_sink();
+  sink.requirements.collective_id_count   = 1;
   builder.add(std::move(sink), builder.add(std::move(source)));
   bool called = false;
   EXPECT_THROW(static_cast<void>(builder.build([&](auto) {
@@ -376,7 +483,7 @@ TEST(ActorGraph, CollectiveReservations)
       builder.add(graph::source_actor{[comm, marker, &overlap](graph::actor_io io) {
                                         return gather_markers(std::move(io), comm, marker, overlap);
                                       },
-                                      2});
+                                      {.collective_id_count = 2}});
     builder.add(graph::discard_sink(), rows);
     builder.add(graph::discard_sink(), rows);
     return builder.build([&](auto counts) {
@@ -411,7 +518,7 @@ TEST(ActorGraph, RejectsInconsistentCollectiveDeclarations)
   auto br = rapidsmpf::BufferResource::create(cudf::get_current_device_resource_ref());
   graph::actor_graph_builder builder;
   graph::source_actor source{[](graph::actor_io) -> rapidsmpf::streaming::Actor { co_return; },
-                             comm->rank() == 0 ? 1UL : 2UL};
+                             {.collective_id_count = comm->rank() == 0 ? 1UL : 2UL}};
   builder.add(graph::discard_sink(), builder.add(std::move(source)));
   EXPECT_THROW(static_cast<void>(builder.build([&](auto counts) {
                  agree_on_counts(comm, *br, counts);
@@ -419,5 +526,118 @@ TEST(ActorGraph, RejectsInconsistentCollectiveDeclarations)
                  std::iota(ids.begin(), ids.end(), rapidsmpf::OpID{1});
                  return graph::collective_ids{std::move(ids), {}};
                })),
+               cudf::logic_error);
+}
+
+TEST(ActorGraph, DistributedStaticJoins)
+{
+  auto comm = GlobalEnvironment->comm_;
+  auto br   = rapidsmpf::BufferResource::create(cudf::get_current_device_resource_ref());
+  temp_directory temp{"actor_graph_join"};
+  auto const path     = std::filesystem::path{temp.path()};
+  auto write_relation = [&](std::string const& name, int rank, ints keys, ints values) {
+    std::vector<std::string> files;
+    if (comm->rank() == rank) {
+      auto const file = (path / name).string();
+      cudf::io::write_parquet(cudf::io::parquet_writer_options::builder(
+        cudf::io::sink_info{file}, cudf::table_view{{keys, values}}));
+      files.push_back(file);
+    }
+    return files;
+  };
+  auto const left = write_relation(
+    "left.parquet", 0, ints{{1, 1, 2, 0}, {true, true, true, false}}, ints{10, 11, 20, 40});
+  auto const right = write_relation("right.parquet",
+                                    std::min(1, comm->nranks() - 1),
+                                    ints{100, 101, 300, 400},
+                                    ints{{1, 1, 3, 0}, {true, true, true, false}});
+  rapidsmpf::OpID next_id{10};
+
+  auto check = [&](graph::join_kind kind, std::optional<graph::broadcast_side> broadcast) {
+    auto const output = path / ("joined-" + std::to_string(next_id));
+    graph::actor_graph_builder builder;
+    auto lhs = builder.add(graph::parquet_scan(left));
+    auto rhs = builder.add(graph::parquet_scan(right));
+    if (!broadcast) {
+      lhs = builder.add(graph::hash_shuffle(comm, {0}), lhs);
+      rhs = builder.add(graph::hash_shuffle(comm, {1}), rhs);
+    } else if (*broadcast == graph::broadcast_side::LEFT) {
+      lhs = builder.add(graph::allgather(comm), lhs);
+    } else {
+      rhs = builder.add(graph::allgather(comm), rhs);
+    }
+    lhs         = builder.add(graph::transform_actor{spill_chunks}, lhs);
+    rhs         = builder.add(graph::transform_actor{spill_chunks}, rhs);
+    auto joined = builder.add(broadcast ? graph::join_broadcasted({0}, {1}, kind, *broadcast)
+                                        : graph::join_partitioned({0}, {1}, kind),
+                              lhs,
+                              rhs);
+    builder.add(graph::parquet_directory_sink(output, {"left_key", "left", "right", "right_key"}),
+                joined);
+    builder
+      .build([&](auto counts) {
+        auto const total = std::accumulate(counts.begin(), counts.end(), std::size_t{});
+        EXPECT_EQ(total, broadcast ? 1 : 2);
+        std::vector<rapidsmpf::OpID> ids(total);
+        std::iota(ids.begin(), ids.end(), next_id);
+        next_id += static_cast<rapidsmpf::OpID>(total);
+        return graph::collective_ids{std::move(ids), {}};
+      })
+      .run();
+
+    auto const local_rows = read_join_parts(output);
+    std::vector<std::uint8_t> bytes(local_rows.size() * sizeof(join_row));
+    if (!bytes.empty()) { std::memcpy(bytes.data(), local_rows.data(), bytes.size()); }
+    std::vector<join_row> actual;
+    for (auto const& contribution : gather_metadata(comm, *br, next_id++, std::move(bytes))) {
+      auto const& payload = *contribution.metadata;
+      auto const offset   = actual.size();
+      actual.resize(offset + payload.size() / sizeof(join_row));
+      if (!payload.empty()) { std::memcpy(actual.data() + offset, payload.data(), payload.size()); }
+    }
+    std::vector<join_row> expected{
+      {1, 10, 100, 1}, {1, 10, 101, 1}, {1, 11, 100, 1}, {1, 11, 101, 1}};
+    if (kind == graph::join_kind::LEFT) {
+      expected.push_back({2, 20, -1, -1});
+      expected.push_back({-1, 40, -1, -1});
+    }
+    if (kind == graph::join_kind::RIGHT) {
+      expected.push_back({-1, -1, 300, 3});
+      expected.push_back({-1, -1, 400, -1});
+    }
+    std::ranges::sort(actual);
+    std::ranges::sort(expected);
+    EXPECT_EQ(actual, expected);
+  };
+
+  check(graph::join_kind::INNER, std::nullopt);
+  check(graph::join_kind::LEFT, std::nullopt);
+  check(graph::join_kind::RIGHT, std::nullopt);
+  check(graph::join_kind::INNER, graph::broadcast_side::RIGHT);
+  check(graph::join_kind::LEFT, graph::broadcast_side::RIGHT);
+  check(graph::join_kind::RIGHT, graph::broadcast_side::LEFT);
+}
+
+TEST(ActorGraph, RejectsUnsupportedJoinConfiguration)
+{
+  EXPECT_THROW(static_cast<void>(graph::join_broadcasted(
+                 {0}, {0}, graph::join_kind::LEFT, graph::broadcast_side::LEFT)),
+               cudf::logic_error);
+  graph::actor_graph_builder builder;
+  auto lhs    = builder.add(graph::parquet_scan({}));
+  auto rhs    = builder.add(graph::parquet_scan({}));
+  auto joined = builder.add(graph::join_partitioned({0}, {0}, graph::join_kind::INNER), lhs, rhs);
+  builder.add(graph::discard_sink(), joined);
+  EXPECT_THROW(static_cast<void>(builder.build({}, graph::metadata_mode::SINGLE_MESSAGE_FIRST)),
+               cudf::logic_error);
+
+  graph::actor_graph_builder map_builder;
+  auto rows = map_builder.add(graph::parquet_scan({}));
+  auto mapped =
+    map_builder.add(graph::map([](auto, auto, auto) { return std::unique_ptr<cudf::table>{}; },
+                               [](auto bytes) { return bytes; }),
+                    rows);
+  map_builder.add(graph::discard_sink(), mapped);
+  EXPECT_THROW(static_cast<void>(map_builder.build({}, graph::metadata_mode::SINGLE_MESSAGE_FIRST)),
                cudf::logic_error);
 }

@@ -72,7 +72,10 @@ include(../cmake/thirdparty/get_cucollections.cmake)
 add_library(
   cudf_streaming SHARED
   src/actor_graph.cpp
+  src/actor_fanout.cpp
   src/table_actors.cpp
+  src/join_actors.cpp
+  src/join_collectives.cpp
   src/approx_distinct_count.cpp
   src/bloom_filter.cpp
   src/channel_metadata.cpp

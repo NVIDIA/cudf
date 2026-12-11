@@ -41,6 +41,8 @@ def test_resampler_tuple_warning(tuple_column, monkeypatch):
         source = module.DataFrame(
             data, index=module.date_range("2020-01-01", periods=2)
         )
+        # A literal tuple label whose components are absent raises in both
+        # backends. Allow fallback there to compare pandas' public error.
         if module is xpd and PANDAS_GE_31 and not tuple_column:
             monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         with warnings.catch_warnings(record=True) as caught:

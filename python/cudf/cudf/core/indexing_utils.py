@@ -780,11 +780,17 @@ def parse_single_row_loc_key(
                 and key.dtype.kind == "O"
                 and isinstance(labels, (list, tuple))
                 and labels
-                and all(isinstance(label, (float, np.floating)) for label in labels)
+                and all(
+                    isinstance(label, (float, np.floating)) for label in labels
+                )
             ):
                 # An all-NaN list otherwise infers object. Preserve float
                 # label semantics without treating None as a numeric label.
-                key = as_column(labels, dtype=index.dtype, nan_as_null=index._column.has_nulls())
+                key = as_column(
+                    labels,
+                    dtype=index.dtype,
+                    nan_as_null=index._column.has_nulls(),
+                )
         if index.dtype.kind == "M":
             _warn_pandas_31_date_indexer(original_key, infer=True)
         if (

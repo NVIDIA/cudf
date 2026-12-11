@@ -875,10 +875,11 @@ def get_dummies(
     dtype = cudf_dtype(dtype)
 
     if isinstance(data, cudf.DataFrame):
-        encode_fallback_dtypes = [
-            pd.StringDtype if PANDAS_GE_31 else DEFAULT_STRING_DTYPE,
-            "category",
-        ]
+        encode_fallback_dtypes = (
+            [pd.StringDtype, np.dtype("object"), "category"]
+            if PANDAS_GE_31
+            else [DEFAULT_STRING_DTYPE, np.dtype("object"), "category"]
+        )
 
         if columns is None or len(columns) == 0:
             columns = data.select_dtypes(

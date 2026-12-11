@@ -10,6 +10,7 @@ import pytest
 
 from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.fast_slow_proxy import _State
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -34,6 +35,8 @@ def test_where_string_replacement_semantics(storage, na_value, other):
     actual = xpd.Series(["a", "b", "c"], dtype=dtype).where(
         [True, False, True], other
     )
+    if isinstance(other, list):
+        assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)
 
 
@@ -51,4 +54,5 @@ def test_arrow_decimal_where_keeps_precision(other):
     actual = xpd.Series([Decimal("1"), None, Decimal("3")], dtype=dtype).where(
         [True, False, True], other
     )
+    assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)

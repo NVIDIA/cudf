@@ -16,3 +16,11 @@ def test_get_dummies_all_string_storages(storage):
         {"a": pd.array(["x", "y", "x"], dtype=dtype), "b": [1, 2, 3]}
     )
     assert_eq(pd.get_dummies(pdf), cudf.get_dummies(cudf.from_pandas(pdf)))
+
+
+def test_get_dummies_object_strings():
+    pdf = pd.DataFrame(
+        {"a": pd.Series(["x", "y", "x"], dtype=object), "n": [1, 2, 3]}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(cudf.get_dummies(cudf.from_pandas(pdf)), pd.get_dummies(pdf))

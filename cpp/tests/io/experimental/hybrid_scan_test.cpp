@@ -2038,12 +2038,9 @@ TEST_F(HybridScanTest, ListRowsOfVeryDifferentSizes)
     }
   }
 
-  std::vector<cudf::table_view> views;
-  std::transform(tables.begin(), tables.end(), std::back_inserter(views), [](auto const& t) {
-    return t->view();
-  });
   EXPECT_GT(tables.size(), 1);
-  CUDF_TEST_EXPECT_TABLES_EQUAL(expected, cudf::concatenate(views)->view());
+  CUDF_TEST_EXPECT_TABLES_EQUAL(expected,
+                                concatenate_tables(std::move(tables), stream, mr)->view());
 }
 
 TEST_F(HybridScanTest, RowGroupPassesUseSelectedColumns)

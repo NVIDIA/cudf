@@ -20,9 +20,6 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-#include <rmm/exec_policy.hpp>
-
 #include <cooperative_groups.h>
 #include <cooperative_groups/reduce.h>
 #include <cub/device/device_transform.cuh>
@@ -445,7 +442,7 @@ cudf::size_type mark_join::mark_probe_with_prefilter(storage_ref_type storage_re
 }
 
 template <typename Comparator>
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_retrieve(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::mark_probe_and_retrieve(
   cudf::table_view const& right,
   std::shared_ptr<cudf::detail::row::equality::preprocessed_table> preprocessed_right,
   join_kind kind,
@@ -515,9 +512,10 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
   auto const result_count =
     (kind == join_kind::LEFT_SEMI_JOIN) ? marked_count : (unmatched_valid + null_contribution);
 
-  auto result = rmm::device_uvector<size_type>(result_count, stream, mr.get_output_mr());
+  auto result =
+    cuda::device_buffer<size_type>(stream, mr.get_output_mr(), result_count, cuda::no_init);
   if (result_count == 0) {
-    return std::make_unique<rmm::device_uvector<size_type>>(std::move(result));
+    return std::make_unique<cuda::device_buffer<size_type>>(std::move(result));
   }
 
   cudf::detail::device_scalar<cudf::size_type> d_scan_offset(0, stream, temp_mr);
@@ -559,7 +557,7 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::mark_probe_and_
                     row_is_null{row_bitmask_ptr});
   }
 
-  return std::make_unique<rmm::device_uvector<size_type>>(std::move(result));
+  return std::make_unique<cuda::device_buffer<size_type>>(std::move(result));
 }
 
 mark_join::mark_join(cudf::table_view const& left,
@@ -711,7 +709,7 @@ mark_join::mark_join(cudf::table_view const& left,
   }
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_anti_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::semi_anti_join(
   cudf::table_view const& right, join_kind kind, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   clear_marks(stream);
@@ -758,24 +756,24 @@ std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_anti_join(
   }
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::semi_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::semi_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   if (_left.num_rows() == 0 || right.num_rows() == 0) {
-    return std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
   }
   return semi_anti_join(right, join_kind::LEFT_SEMI_JOIN, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<cudf::size_type>> mark_join::anti_join(
+std::unique_ptr<cuda::device_buffer<cudf::size_type>> mark_join::anti_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr)
 {
   if (_left.num_rows() == 0) {
-    return std::make_unique<rmm::device_uvector<cudf::size_type>>(0, stream, mr.get_output_mr());
+    return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
   }
   if (right.num_rows() == 0) {
-    auto result = std::make_unique<rmm::device_uvector<cudf::size_type>>(
-      _left.num_rows(), stream, mr.get_output_mr());
+    auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
+      stream, mr.get_output_mr(), _left.num_rows(), cuda::no_init);
     thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr), result->begin(), result->end());
     return result;
   }
@@ -809,14 +807,14 @@ mark_join::mark_join(cudf::table_view const& left,
 {
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> mark_join::semi_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mark_join::semi_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   cudf::scoped_range range{"mark_join::semi_join"};
   return _impl->semi_join(right, stream, mr);
 }
 
-std::unique_ptr<rmm::device_uvector<size_type>> mark_join::anti_join(
+std::unique_ptr<cuda::device_buffer<size_type>> mark_join::anti_join(
   cudf::table_view const& right, cuda::stream_ref stream, cudf::memory_resources mr) const
 {
   cudf::scoped_range range{"mark_join::anti_join"};

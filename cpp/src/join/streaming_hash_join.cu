@@ -562,16 +562,16 @@ CUDF_KERNEL void retrieve_kernel(size_type num_rows,
     });
 }
 
-using join_indices = std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                               std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                                         std::unique_ptr<rmm::device_uvector<size_type>>>>;
+using join_indices = std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                               std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                                         std::unique_ptr<cuda::device_buffer<size_type>>>>;
 
 join_indices make_join_indices(std::size_t size,
                                cuda::stream_ref stream,
                                rmm::device_async_resource_ref mr)
 {
   auto make_indices = [&] {
-    return std::make_unique<rmm::device_uvector<size_type>>(size, stream, mr);
+    return std::make_unique<cuda::device_buffer<size_type>>(stream, mr, size, cuda::no_init);
   };
   auto left_indices  = make_indices();
   auto batch_indices = make_indices();
@@ -634,9 +634,10 @@ join_indices retrieve_matches(size_type num_rows,
   if (join_size > 0) {
     auto& [left_indices, right_indices] = result;
     auto& [batch_indices, row_indices]  = right_indices;
-    cudf::prefetch::detail::prefetch(*left_indices, stream);
-    cudf::prefetch::detail::prefetch(*batch_indices, stream);
-    cudf::prefetch::detail::prefetch(*row_indices, stream);
+    auto const bytes                    = join_size * sizeof(size_type);
+    cudf::prefetch::detail::prefetch(left_indices->data(), bytes, stream);
+    cudf::prefetch::detail::prefetch(batch_indices->data(), bytes, stream);
+    cudf::prefetch::detail::prefetch(row_indices->data(), bytes, stream);
     retrieve_kernel<GroupSize><<<num_blocks, block_size, 0, stream.get()>>>(num_rows,
                                                                             table,
                                                                             equal,
@@ -911,9 +912,9 @@ table_view streaming_hash_join::get_partition(size_type batch_id) const
   return _impl->get_partition(batch_id);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                    std::unique_ptr<rmm::device_uvector<size_type>>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                    std::unique_ptr<cuda::device_buffer<size_type>>>>
 streaming_hash_join::inner_join(table_view const& left,
                                 std::optional<std::size_t> output_size,
                                 cuda::stream_ref stream,

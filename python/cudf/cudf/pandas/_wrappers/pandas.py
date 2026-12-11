@@ -38,7 +38,9 @@ from pandas.tseries.holiday import (
 )
 
 import cudf
+from cudf.api.extensions import no_default
 from cudf.core._compat import PANDAS_GE_31
+from cudf.core.dataframe import _resolve_join_suffixes
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -302,6 +304,26 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
+@functools.wraps(pd.DataFrame.join)
+def _DataFrame_join(
+    self,
+    other,
+    on=None,
+    how="left",
+    lsuffix=no_default,
+    rsuffix=no_default,
+    sort=False,
+    validate=None,
+    *,
+    suffixes=no_default,
+):
+    # Resolve deprecated arguments once, even when pandas must retry the join.
+    suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
+    return _FastSlowAttribute("join").__get__(self, type(self))(
+        other, on=on, how=how, sort=sort, validate=validate, suffixes=suffixes
+    )
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -309,6 +331,7 @@ DataFrame = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=cudf.from_pandas,
     additional_attributes={
+        **({"join": _DataFrame_join} if PANDAS_GE_31 else {}),
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),

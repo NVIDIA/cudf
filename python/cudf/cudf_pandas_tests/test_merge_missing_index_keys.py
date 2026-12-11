@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import numpy as np
 import pandas as xpd
 import pytest
@@ -95,3 +97,15 @@ def test_mixed_merge_retains_nan_and_widens_unmatched_keys(
     assert key.null_count == 0
     assert key.nan_count == 1
     assert_eq(expected, result._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="legacy join suffix warnings")
+def test_failing_join_warns_once_before_fallback():
+    for module in (pd, xpd):
+        frame = module.DataFrame({"x": [1]})
+        with warnings.catch_warnings(record=True) as seen:
+            warnings.simplefilter("always")
+            with pytest.raises(ValueError, match="columns overlap"):
+                frame.join(frame, lsuffix="")
+        assert len(seen) == 1
+        assert seen[0].category is pd.errors.Pandas4Warning

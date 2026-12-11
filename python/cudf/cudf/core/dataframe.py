@@ -159,6 +159,32 @@ _cupy_nan_methods_map = {
 }
 
 
+def _resolve_join_suffixes(lsuffix, rsuffix, suffixes):
+    legacy_suffixes = lsuffix is not no_default or rsuffix is not no_default
+    if suffixes is not no_default:
+        if not PANDAS_GE_31:
+            raise TypeError(
+                "DataFrame.join() got an unexpected keyword argument 'suffixes'"
+            )
+        if legacy_suffixes:
+            raise ValueError(
+                "Cannot specify both 'suffixes' and 'lsuffix'/'rsuffix'."
+            )
+        resolved_suffixes = suffixes
+    else:
+        resolved_suffixes = (
+            lsuffix if lsuffix is not no_default else "",
+            rsuffix if rsuffix is not no_default else "",
+        )
+    if legacy_suffixes:
+        _warn_pandas_31_deprecation(
+            "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
+            "deprecated and will be removed in a future version. "
+            "Use the 'suffixes' keyword instead."
+        )
+    return resolved_suffixes
+
+
 def _shape_mismatch_error(x, y):
     raise ValueError(
         f"shape mismatch: value array of shape {x} "
@@ -5382,30 +5408,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             - *other* must be a single DataFrame for now.
             - *on* is not supported yet due to lack of multi-index support.
         """
-        legacy_suffixes = (
-            lsuffix is not no_default or rsuffix is not no_default
-        )
-        if suffixes is not no_default:
-            if not PANDAS_GE_31:
-                raise TypeError(
-                    "DataFrame.join() got an unexpected keyword argument 'suffixes'"
-                )
-            if legacy_suffixes:
-                raise ValueError(
-                    "Cannot specify both 'suffixes' and 'lsuffix'/'rsuffix'."
-                )
-            resolved_suffixes = suffixes
-        else:
-            resolved_suffixes = (
-                lsuffix if lsuffix is not no_default else "",
-                rsuffix if rsuffix is not no_default else "",
-            )
-        if legacy_suffixes:
-            _warn_pandas_31_deprecation(
-                "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
-                "deprecated and will be removed in a future version. "
-                "Use the 'suffixes' keyword instead."
-            )
+        resolved_suffixes = _resolve_join_suffixes(lsuffix, rsuffix, suffixes)
         if on is not None:
             raise NotImplementedError("The on parameter is not yet supported")
         elif validate is not None:

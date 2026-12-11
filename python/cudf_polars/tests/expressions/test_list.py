@@ -2,6 +2,8 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+from datetime import date, datetime
+
 import pytest
 
 import polars as pl
@@ -81,6 +83,46 @@ def test_as_list_rejects_nested_coercion(
     in_memory_engine: pl.GPUEngine, values: tuple[list, list]
 ) -> None:
     lf = pl.LazyFrame({"a": values[0], "b": values[1]})
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+def test_as_list_rejects_float_to_string_coercion(
+    in_memory_engine: pl.GPUEngine,
+) -> None:
+    lf = pl.LazyFrame({"a": [1e-10], "b": ["x"]})
+    assert_ir_translation_raises(
+        lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
+    )
+
+
+@pytest.mark.skipif(POLARS_VERSION_LT_21, reason="pl.list requires Polars 2.1+")
+@pytest.mark.parametrize(
+    "values, dtypes",
+    [
+        (
+            [date(2020, 1, 1)],
+            [pl.Date, pl.String],
+        ),
+        (
+            [datetime(2020, 1, 1)],
+            [pl.Datetime("us"), pl.String],
+        ),
+    ],
+)
+def test_as_list_rejects_temporal_to_string_coercion(
+    in_memory_engine: pl.GPUEngine,
+    values: list[date] | list[datetime],
+    dtypes: list[pl.DataType],
+) -> None:
+    lf = pl.LazyFrame(
+        {
+            "a": pl.Series(values, dtype=dtypes[0]),
+            "b": pl.Series(["x"], dtype=dtypes[1]),
+        }
+    )
     assert_ir_translation_raises(
         lf.select(pl.list("a", "b")), in_memory_engine, NotImplementedError
     )

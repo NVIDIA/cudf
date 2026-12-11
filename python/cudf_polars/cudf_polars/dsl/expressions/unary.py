@@ -380,17 +380,27 @@ class UnaryFunction(Expr):
             raise NotImplementedError("index_of on nested types is not supported")
         if self.name == "as_list":
             inner_dtype = self.dtype.children[0]
-            if any(
-                (
-                    plc.traits.is_nested(child.dtype.plc_type)
-                    or plc.traits.is_nested(inner_dtype.plc_type)
-                )
-                and child.dtype != inner_dtype
-                for child in children
-            ):
-                raise NotImplementedError(
-                    "as_list does not support coercion of nested input dtypes"
-                )
+            for child in children:
+                if child.dtype == inner_dtype:
+                    continue
+                if plc.traits.is_nested(child.dtype.plc_type) or plc.traits.is_nested(
+                    inner_dtype.plc_type
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support coercion of nested input dtypes"
+                    )
+                if not dtypes.can_cast(child.dtype.plc_type, inner_dtype.plc_type):
+                    raise NotImplementedError(
+                        f"as_list cannot cast {child.dtype.id().name} "
+                        f"to {inner_dtype.id().name}"
+                    )
+                if (
+                    inner_dtype.id() == plc.TypeId.STRING
+                    and plc.traits.is_floating_point(child.dtype.plc_type)
+                ):
+                    raise NotImplementedError(
+                        "as_list does not support float-to-string coercion"
+                    )
         if (
             self.name in UnaryFunction._OP_MAPPING
             or self.name in UnaryFunction._supported_math_fns

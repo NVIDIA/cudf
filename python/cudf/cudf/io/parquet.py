@@ -1658,13 +1658,22 @@ def _existing_parquet_range_layout(path, filesystem, df):
     return None
 
 
+def _parquet_fsspec_path(path, storage_options):
+    from fsspec.core import get_fs_token_paths
+
+    # A one-element output list keeps the caller's destination literal.
+    filesystem, _, (normalized,) = get_fs_token_paths(
+        [path], mode="wb", storage_options=storage_options
+    )
+    return filesystem, normalized
+
+
 def _write_metadata_range_fragments(
     df, path, filesystem, max_rows, args, options
 ):
     import pyarrow.dataset as ds
     import pyarrow.fs as pafs
     import pyarrow.parquet as pq
-    from fsspec.implementations.arrow import ArrowFSWrapper
 
     template = options.get("basename_template")
     if template is None:
@@ -1680,16 +1689,46 @@ def _write_metadata_range_fragments(
     # Arrow starts numbering at zero on every write. Route each independent
     # fragment to its numbered basename while Arrow validates the template and
     # applies the caller's compression, row-group and other dataset options.
-    class FragmentHandler(pafs.FSSpecHandler):
+    class FragmentHandler(pafs.FileSystemHandler):
         def __init__(self, backing, number):
-            super().__init__(backing)
+            self.backing = backing
             self.basename = template.replace("{i}", str(number))
 
         def destination(self, path):
             return posixpath.join(posixpath.dirname(path), self.basename)
 
+        def get_type_name(self):
+            return self.backing.type_name
+
+        def normalize_path(self, path):
+            return self.backing.normalize_path(path)
+
+        def get_file_info(self, paths):
+            return self.backing.get_file_info(paths)
+
+        get_file_info_selector = get_file_info
+
+        def create_dir(self, path, recursive):
+            return self.backing.create_dir(path, recursive=recursive)
+
         def open_output_stream(self, path, metadata):
-            return super().open_output_stream(self.destination(path), metadata)
+            return self.backing.open_output_stream(
+                self.destination(path), metadata=metadata
+            )
+
+        def delete_file(self, path):
+            return self.backing.delete_file(self.destination(path))
+
+        def _unsupported(self, *args, **kwargs):
+            raise NotImplementedError(
+                "This writer only creates Parquet fragments"
+            )
+
+        open_input_file = open_input_stream = open_append_stream = _unsupported
+        delete_dir = delete_dir_contents = delete_root_dir_contents = (
+            _unsupported
+        )
+        copy_file = move = _unsupported
 
         def visit(self, part):
             part.metadata.set_file_path(self.basename)
@@ -1702,11 +1741,9 @@ def _write_metadata_range_fragments(
             if collector is not None:
                 collector.append(part.metadata)
 
-    backing = (
-        ArrowFSWrapper(filesystem)
-        if isinstance(filesystem, pafs.FileSystem)
-        else filesystem
-    )
+    backing = filesystem
+    if not isinstance(backing, pafs.FileSystem):
+        backing = pafs.PyFileSystem(pafs.FSSpecHandler(filesystem))
     for number, start in enumerate(range(0, len(df), max_rows)):
         fragment = df.iloc[start : start + max_rows].to_arrow(
             preserve_index=None
@@ -1898,11 +1935,11 @@ def to_parquet(
             if not empty_column_frame:
                 path = ioutils.stringify_pathlike(path)
                 if isinstance(path, str):
-                    from fsspec.core import url_to_fs
-
                     # Use the same endpoint for schema inspection and for the
                     # write, including the first fragment of a new dataset.
-                    filesystem, path = url_to_fs(path, **storage_options)
+                    filesystem, path = _parquet_fsspec_path(
+                        path, storage_options
+                    )
                     storage_options = None
         use_dataset_writer = False
         if empty_column_frame and kwargs:
@@ -1931,8 +1968,12 @@ def to_parquet(
         )
         if empty_column_frame or check_range_layout:
             import pyarrow as pa
-            from fsspec.implementations.arrow import ArrowFSWrapper
-            from pyarrow.fs import FileSystem, FileType, SubTreeFileSystem
+            from pyarrow.fs import (
+                FileSystem,
+                FileType,
+                LocalFileSystem,
+                SubTreeFileSystem,
+            )
 
             path = ioutils.stringify_pathlike(path)
             if isinstance(filesystem, str):
@@ -1954,31 +1995,31 @@ def to_parquet(
                 try:
                     filesystem, path = FileSystem.from_uri(path)
                 except pa.ArrowInvalid:
-                    # Other protocols (e.g. memory://) are handled by fsspec.
-                    pass
+                    if "://" not in path and "::" not in path:
+                        filesystem = LocalFileSystem()
 
-            existing_directory = (
-                (
-                    empty_column_frame
-                    and partition_cols is None
-                    and not use_dataset_writer
-                )
-                or check_range_layout
-            ) and ioutils.is_directory(
-                path,
-                storage_options=storage_options,
-                filesystem=(
-                    ArrowFSWrapper(filesystem)
-                    if isinstance(filesystem, FileSystem)
-                    else filesystem
-                ),
+            check_directory = check_range_layout or (
+                empty_column_frame
+                and partition_cols is None
+                and not use_dataset_writer
             )
+            existing_directory = False
+            if check_directory and isinstance(path, str):
+                if isinstance(filesystem, FileSystem):
+                    existing_directory = (
+                        filesystem.get_file_info(path).type
+                        == FileType.Directory
+                    )
+                else:
+                    existing_directory = ioutils.is_directory(
+                        path,
+                        storage_options=storage_options,
+                        filesystem=filesystem,
+                    )
             if check_range_layout and existing_directory:
                 if filesystem is None:
-                    from fsspec.core import url_to_fs
-
-                    filesystem, path = url_to_fs(
-                        path, **(storage_options or {})
+                    filesystem, path = _parquet_fsspec_path(
+                        path, storage_options
                     )
                     storage_options = None
                 layout = _existing_parquet_range_layout(path, filesystem, df)
@@ -2029,15 +2070,13 @@ def to_parquet(
             )
 
         if use_dataset_writer:
-            from fsspec.core import url_to_fs
-
             path = ioutils.stringify_pathlike(path)
             if not isinstance(path, str):
                 raise ValueError(
                     "PyArrow dataset options require a directory path"
                 )
             if filesystem is None:
-                filesystem, path = url_to_fs(path, **(storage_options or {}))
+                filesystem, path = _parquet_fsspec_path(path, storage_options)
             # pandas uses partition_cols to select a dataset writer, but
             # Arrow also allows its own partitioning object instead.
             schema = kwargs.pop("schema", None)

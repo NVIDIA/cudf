@@ -28,6 +28,7 @@ from cudf_polars.testing.fallback import (
     gpu_executed,
 )
 from cudf_polars.testing.fallback_report import COLLECTION, FallbackReport
+from cudf_polars.utils.versions import POLARS_VERSION_LT_22
 from cudf_polars.testing.observation import (
     Observation,
     begin_observation,
@@ -951,6 +952,108 @@ STREAMING_ENGINE_EXPECTED_FAILURES_SMALL_BLOCKSIZE: Mapping[str, str] = {
     "tests/unit/operations/test_slice.py::test_slice_pushdown_literal_projection_14349": "https://github.com/NVIDIA/cudf/issues/22072",
     "tests/unit/functions/range/test_linear_space.py::test_linear_space_num_samples_expr": "https://github.com/NVIDIA/cudf/issues/22072",
 }
+
+
+# HConcat treats a frame with no rows and no columns as neutral, so this test
+# passes on every Polars version.
+EXPECTED_FAILURES.pop(
+    "tests/unit/functions/test_concat.py::test_concat_with_empty_dataframes_strict_25725",
+    None,
+)
+
+if not POLARS_VERSION_LT_22:
+    # These tests are new in Polars 2.2 or now pass with it. The entries are
+    # gated so the 2.0 and 2.1 lanes keep their existing expectations.
+    for _stale in (
+        "tests/unit/operations/test_group_by.py::test_group_by_mean_by_dtype[input10-expected10-Date-output_dtype10]",
+        "tests/unit/operations/test_group_by.py::test_group_by_mean_by_dtype[input11-expected11-input_dtype11-output_dtype11]",
+        "tests/unit/operations/test_group_by.py::test_group_by_mean_by_dtype[input12-expected12-input_dtype12-output_dtype12]",
+        "tests/unit/operations/test_group_by.py::test_group_by_mean_by_dtype[input13-expected13-input_dtype13-output_dtype13]",
+        "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input14-expected14-input_dtype14-output_dtype14]",
+        "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input15-expected15-input_dtype15-output_dtype15]",
+        "tests/unit/operations/test_group_by.py::test_group_by_median_by_dtype[input16-expected16-input_dtype16-output_dtype16]",
+    ):
+        EXPECTED_FAILURES.pop(_stale, None)
+
+    EXPECTED_FAILURES.update(
+        {
+            "tests/unit/io/test_iceberg.py::test_sink_iceberg_create_if_not_exists_pattern_like_name": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_iceberg.py::test_sink_iceberg_partition_source_pattern_like_name[2-values0]": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_iceberg.py::test_sink_iceberg_partition_source_pattern_like_name[3-values1]": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_iceberg.py::test_sink_iceberg_sort_key_pattern_like_name": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_create_if_not_exists_pattern_like_name": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_partition_source_pattern_like_name[2-values0]": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_partition_source_pattern_like_name[3-values1]": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_sort_key_pattern_like_name": "A column named like a regex (^a.$) breaks the result frame: https://github.com/NVIDIA/cudf/issues/26010",
+            "tests/unit/io/test_multiscan.py::test_include_file_paths_predicate_pushdown_22413[scan_parquet-write_parquet]": "A predicate on include_file_paths reaches the Parquet filter: https://github.com/NVIDIA/cudf/issues/26015",
+            "tests/unit/io/test_multiscan.py::test_include_file_paths_predicate_with_row_index_and_slice[scan_parquet-write_parquet]": "A predicate on include_file_paths reaches the Parquet filter: https://github.com/NVIDIA/cudf/issues/26015",
+            "tests/unit/io/test_parquet.py::test_read_parquet_structs_in_list[None-False]": "libcudf Parquet decode of lists in small pages fails: https://github.com/NVIDIA/cudf/issues/26017",
+            "tests/unit/io/test_parquet_dictionary_codes.py::test_dictionary_codes_not_first_input[<lambda>2]": "str.contains with a scalar haystack and a column pattern: https://github.com/NVIDIA/cudf/issues/26020",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning[<lambda>24-memory]": "https://github.com/NVIDIA/cudf/issues/26004",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning[<lambda>32-memory]": "https://github.com/NVIDIA/cudf/issues/26005",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_cast_policies[extra]": "https://github.com/NVIDIA/cudf/issues/26008",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_cast_policies[missing]": "https://github.com/NVIDIA/cudf/issues/26008",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_keeps_inputs_of_unknown_height": "https://github.com/NVIDIA/cudf/issues/26007",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_mid_plan_drops_computation": "https://github.com/NVIDIA/cudf/issues/26006",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_mid_plan_shapes[<lambda>10]": "https://github.com/NVIDIA/cudf/issues/26003",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_mid_plan_shapes[<lambda>3]": "https://github.com/NVIDIA/cudf/issues/26003",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_mid_plan_shapes[<lambda>6]": "https://github.com/NVIDIA/cudf/issues/26003",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_mid_plan_shapes[<lambda>7]": "https://github.com/NVIDIA/cudf/issues/26003",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_mid_plan_shapes[<lambda>8]": "https://github.com/NVIDIA/cudf/issues/26003",
+            "tests/unit/io/test_struct_field_pruning.py::test_struct_field_pruning_schema_override[<lambda>0]": "https://github.com/NVIDIA/cudf/issues/26009",
+            "tests/unit/lazyframe/test_optimizations.py::test_simplify_year_comparison_keeps_null_years[Date]": "dt.year() wraps for years outside 16 bits: https://github.com/NVIDIA/cudf/issues/26014",
+            "tests/unit/lazyframe/test_optimizations.py::test_simplify_year_comparison_keeps_null_years[dtype1]": "dt.year() wraps for years outside 16 bits: https://github.com/NVIDIA/cudf/issues/26014",
+            "tests/unit/lazyframe/test_optimizations.py::test_simplify_year_comparison_keeps_null_years[dtype2]": "dt.year() wraps for years outside 16 bits: https://github.com/NVIDIA/cudf/issues/26014",
+            "tests/unit/lazyframe/test_predicates.py::test_filter_constraint_signed_zero_and_nan[Float32]": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
+            "tests/unit/operations/aggregation/test_aggregations.py::test_ordering_aggs_nested_values[values1-0-2]": "min_by in group_by is wrong when the by struct has a null field: https://github.com/NVIDIA/cudf/issues/26016",
+            "tests/unit/operations/test_comparison.py::test_comparison_int_is_between_keeps_bound_cast_error": "Overflowing casts do not raise: https://github.com/NVIDIA/cudf/issues/24839",
+            "tests/unit/sql/test_cast.py::test_cast_json": "str.json_path_match cannot tell a JSON null from the string null: https://github.com/NVIDIA/cudf/issues/26021",
+            "tests/unit/sql/test_joins.py::test_join_on_decimal_mul_range_fused": "Decimal arithmetic in an IEJoin predicate raises an AST error: https://github.com/NVIDIA/cudf/issues/26025",
+            "tests/unit/sql/test_literals.py::test_numeric_typed_literals": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
+            "tests/unit/sql/test_macros.py::test_macro_arguments": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
+            "tests/unit/sql/test_numeric.py::test_exact_literal_semantics_same_for_every_sql_entry_point[f4 IN (2.5, 3.5)]": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
+            "tests/unit/sql/test_operators.py::test_in_list_compares_like_equality": "is_in does not cast the list to the column dtype: https://github.com/NVIDIA/cudf/issues/26012",
+            "tests/unit/sql/test_set_ops.py::test_except_intersect_cast_overflow_raises[EXCEPT]": "Overflowing casts do not raise: https://github.com/NVIDIA/cudf/issues/24839",
+            "tests/unit/sql/test_set_ops.py::test_except_intersect_cast_overflow_raises[INTERSECT]": "Overflowing casts do not raise: https://github.com/NVIDIA/cudf/issues/24839",
+            "tests/unit/sql/test_set_ops.py::test_except_intersect_temporal_cast_overflow_raises[EXCEPT]": "Overflowing casts do not raise: https://github.com/NVIDIA/cudf/issues/24839",
+            "tests/unit/sql/test_set_ops.py::test_except_intersect_temporal_cast_overflow_raises[INTERSECT]": "Overflowing casts do not raise: https://github.com/NVIDIA/cudf/issues/24839",
+            "tests/unit/sql/test_strings.py::test_string_right_negative_expr": "str.head/tail with a scalar-expression length does not broadcast: https://github.com/NVIDIA/cudf/issues/26026",
+            "tests/unit/sql/test_structs.py::test_json_string_operator_access": "libcudf get_json_object rejects negative array indexes: https://github.com/NVIDIA/cudf/issues/26027",
+            "tests/unit/sql/test_subqueries.py::test_scalar_subquery_from_table_without_columns": "A scalar subquery from a zero-column table returns a row: https://github.com/NVIDIA/cudf/issues/26023",
+            "tests/unit/sql/test_subquery_outer_select.py::test_subquery_outer_select_item[SELECT a, a IN (SELECT CAST(t.c AS INT) FROM u WHERE FALSE) AS m FROM t]": "The SQL item of an empty subquery is still evaluated: https://github.com/NVIDIA/cudf/issues/26024",
+            "tests/unit/sql/test_subquery_outer_select.py::test_subquery_outer_select_item[SELECT a, a NOT IN (SELECT CAST(t.c AS INT) FROM u WHERE q = t.a) AS m FROM t]": "The SQL item of an empty subquery is still evaluated: https://github.com/NVIDIA/cudf/issues/26024",
+            "tests/unit/sql/test_temporal.py::test_to_char[FMDD/FMMM/YY DDD IYYY-IW-ID-2/1/24 002 2024-01-2]": "libcudf strftime rejects the %- flag: https://github.com/NVIDIA/cudf/issues/26028",
+            "tests/unit/sql/test_temporal.py::test_to_char[FMHH:MI am-3:04 pm]": "libcudf strftime rejects the %- flag: https://github.com/NVIDIA/cudf/issues/26028",
+        }
+    )
+    TESTS_TO_SKIP.update(
+        {
+            "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_serialization": "Collects on the injected engine from a second thread, which the injection lock deadlocks (60 s wait)",
+            "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_serialization": "Collects on the injected engine from a second thread, which the injection lock deadlocks (60 s wait)",
+            "tests/unit/io/test_parquet_dictionary_codes.py::test_dictionary_codes_queries[hash-True]": "hash() values are not stable across engines; cudf-polars uses xxhash_64",
+            "tests/unit/lazyframe/test_optimizations.py::test_simplify_year_comparison_prunes_row_groups": "Asserts on Polars' verbose log about row-group pruning, which the GPU engine does not emit",
+            "tests/unit/operations/test_comparison.py::test_comparison_int_fractional_literal_prunes_row_groups": "Asserts on Polars' verbose log about row-group pruning, which the GPU engine does not emit",
+            "tests/unit/datatypes/test_duration.py::test_duration_float_types_series_11625[nanoseconds-1-None-1000.0]": "Hypothesis finds a Float16 example (26512.0) that fails with the Polars CPU engine too",
+        }
+    )
+    STREAMING_ENGINE_EXPECTED_FAILURES = {
+        **STREAMING_ENGINE_EXPECTED_FAILURES,
+        "tests/unit/io/test_delta.py::test_scan_delta_aggregates_do_not_load_statistics": "Aggregate of an empty Delta or Iceberg scan raises KeyError with SPMD: https://github.com/NVIDIA/cudf/issues/26011",
+        "tests/unit/io/test_iceberg.py::test_scan_iceberg_aggregates_from_statistics_empty_nested": "Aggregate of an empty Delta or Iceberg scan raises KeyError with SPMD: https://github.com/NVIDIA/cudf/issues/26011",
+        "tests/unit/io/test_iceberg_plugin_suite.py::test_scan_iceberg_aggregates_from_statistics_empty_nested": "Aggregate of an empty Delta or Iceberg scan raises KeyError with SPMD: https://github.com/NVIDIA/cudf/issues/26011",
+        "tests/unit/sql/test_miscellaneous.py::test_values_clause_expressions": "A multi-row literal Series in a Select over several partitions gives a cross product: https://github.com/NVIDIA/cudf/issues/26022",
+    }
+    STREAMING_ENGINE_TESTS_TO_SKIP = {
+        **STREAMING_ENGINE_TESTS_TO_SKIP,
+        "tests/unit/io/test_parquet_dictionary_codes.py::test_dictionary_codes_function_error_only_on_used_values": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+        "tests/unit/lazyframe/test_join_pushthrough.py::test_semi_anti_join_stays_above_a_left_join_with_a_fallible_key[anti-1]": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+        "tests/unit/lazyframe/test_join_pushthrough.py::test_semi_anti_join_stays_above_a_left_join_with_a_fallible_key[semi-0]": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+        "tests/unit/sql/test_copy.py::test_copy_from_round_trip": "SPMD sink_csv(path) writes a directory of part files, not a single file",
+        "tests/unit/sql/test_copy.py::test_copy_table_to_csv": "SPMD sink_csv(path) writes a directory of part files, not a single file",
+        "tests/unit/sql/test_correlated_subqueries.py::test_correlated_subquery_general_condition_single_row[1-None]": "Correct polars.exceptions.ComputeError raised but it's in an ExceptionGroup",
+        "tests/unit/sql/test_correlated_subqueries.py::test_correlated_subquery_group_by_errors[SELECT n.k, (SELECT SUM(c.x) FROM c WHERE c.nk = n.k GROUP BY c.ck) FROM n]": "Correct polars.exceptions.ComputeError raised but it's in an ExceptionGroup",
+        "tests/unit/sql/test_table_operations.py::test_delete_condition_failing_on_read[CAST(s AS INT) = 1-InvalidOperationError]": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+    }
 
 
 @pytest.hookimpl(trylast=True, specname="pytest_collection_modifyitems")

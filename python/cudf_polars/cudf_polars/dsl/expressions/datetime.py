@@ -1101,9 +1101,12 @@ def _scale_ticks(
         ),
         stream=stream,
     )
-    scaled = _wrapping(plc.binaryop.BinaryOperator.MUL, ticks, factor, stream)
-    # The comparison propagates input nulls, which bools_to_mask marks invalid.
-    return scaled.with_mask(*plc.transform.bools_to_mask(in_range, stream=stream))
+    return plc.copying.copy_if_else(
+        _wrapping(plc.binaryop.BinaryOperator.MUL, ticks, factor, stream),
+        plc.Scalar.from_py(None, _INT64, stream=stream),
+        in_range,
+        stream=stream,
+    )
 
 
 class TemporalFunction(Expr):

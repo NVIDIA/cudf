@@ -61,12 +61,17 @@ else
     echo 'pyarrow<25' >> "${PIP_CONSTRAINT}"
 fi
 
+EXTRA_TEST_REQUIREMENTS=("polars-iceberg>=0.1.0,<1.0.0")
+if [[ "${TAG}" == py-2.2.* ]]; then
+    # The Polars 2.2 database tests import polars-database.
+    EXTRA_TEST_REQUIREMENTS+=("polars-database>=0.1.2,<1.0.0")
+fi
+
 rapids-uv-pip install \
     "${CUDF_INSTALL_ARGS[@]}" \
     -r polars/py-polars/requirements-dev.txt \
     -r polars/py-polars/requirements-ci.txt \
-    "polars-iceberg>=0.1.0,<1.0.0" \
-    "polars-database>=0.1.2,<1.0.0"
+    "${EXTRA_TEST_REQUIREMENTS[@]}"
 
 if [[ "${1:-}" == --coverage-comparison ]]; then
     CUDA_VERSION="${RAPIDS_CUDA_VERSION%.*}"

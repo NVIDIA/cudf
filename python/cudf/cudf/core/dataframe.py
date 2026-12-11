@@ -98,6 +98,7 @@ from cudf.core.indexed_frame import (
     _check_duplicate_level_names,
     _FrameIndexer,
     _indices_from_labels,
+    _warn_incompatible_expansion_dtype,
     doc_reset_index_template,
 )
 from cudf.core.join import Merge, MergeSemi
@@ -395,23 +396,11 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 new_ser = Series._from_column(value, index=idx)
             else:
                 new_ser = Series(value, index=idx)
-            new_col_is_boolean = new_ser.dtype.kind == "b"
             if len(self._frame) != 0:
                 new_ser = new_ser._align_to_index(
                     self._frame.index, how="right"
                 )
-            if (
-                PANDAS_GE_31
-                and new_col_is_boolean
-                and new_ser.dtype == np.dtype("bool")
-                and new_ser._column.has_nulls()
-            ):
-                # pandas 3.1 creates an object column with bools and NaN.
-                # Nullable boolean storage would turn those NaNs into None.
-                # Defer before adding the column so fallback sees the original.
-                raise NotImplementedError(
-                    "Partial boolean column expansion with object NaN is not supported"
-                )
+            self._check_new_boolean_column(new_ser)
 
             if len(self._frame) == 0:
                 self._frame.index = (
@@ -503,7 +492,32 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     raise ValueError(
                         "cannot set a row with mismatched columns"
                     )
-                self.append_new_row(key, value, columns_df=columns_df)
+                if len(self._frame):
+                    self.append_new_row(key, value, columns_df=columns_df)
+                else:
+                    # pandas infers the row's common dtype before splitting it
+                    # into columns. Mixed object rows infer each scalar separately.
+                    row = pd.Series(value)
+                    dtype = (
+                        None if row.dtype == np.dtype("object") else row.dtype
+                    )
+                    columns = [as_column([item], dtype=dtype) for item in row]
+                    if PANDAS_GE_31:
+                        for old, new in zip(
+                            self._frame._columns, columns, strict=True
+                        ):
+                            if (
+                                old.dtype != new.dtype
+                                and old.dtype != np.dtype("object")
+                                and not new.is_all_null
+                                and not new.can_cast_safely(old.dtype)
+                            ):
+                                _warn_incompatible_expansion_dtype(
+                                    old.dtype, new.dtype
+                                )
+                    data = self._frame._data._from_columns_like_self(columns)
+                    index = self._index_with_new_label(key[0])
+                    self._frame._data, self._frame._index = data, index
 
             elif isinstance(value, cudf.DataFrame):
                 if value.shape != self._frame.loc[key[0]].shape:
@@ -614,6 +628,19 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                             else:
                                 self._frame[col].loc[key[0]] = value[i]
 
+    @staticmethod
+    def _check_new_boolean_column(series):
+        if (
+            PANDAS_GE_31
+            and series.dtype == np.dtype("bool")
+            and series._column.has_nulls()
+        ):
+            # pandas stores unassigned rows as object NaNs. A nullable
+            # boolean column would expose them as None in cudf.pandas.
+            raise NotImplementedError(
+                "Partial boolean column expansion with object NaN is not supported"
+            )
+
 
 class _DataFrameAtIndexer(_DataFrameLocIndexer):
     @_performance_tracking
@@ -653,47 +680,51 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         if not new_row and not new_column:
             return super().__setitem__(key, value)
 
-        index = frame.index
-        if new_row:
-            index = self._index_with_new_label(row)
-            columns = []
-            for position, col in enumerate(frame._columns):
-                if (
-                    isinstance(col.dtype, np.dtype)
-                    and col.dtype.kind in "iu"
-                    and (not PANDAS_GE_31 or position != target)
-                    and _can_promote_expanding_integer(
-                        col, value if position == target else None
+        with indexing_utils._defer_pandas_31_deprecations() as staged:
+            index = frame.index
+            if new_row:
+                index = self._index_with_new_label(row)
+                columns = []
+                for position, col in enumerate(frame._columns):
+                    if (
+                        isinstance(col.dtype, np.dtype)
+                        and col.dtype.kind in "iu"
+                        and (not PANDAS_GE_31 or position != target)
+                        and _can_promote_expanding_integer(
+                            col, value if position == target else None
+                        )
+                    ):
+                        # pandas 3.0 inserts an empty row before assigning. In
+                        # 3.1 the assigned column can retain its integer dtype.
+                        col = col.astype(np.dtype("float64"))
+                    columns.append(
+                        _append_new_row(col, value, warn_if_cast=True)
+                        if position == target
+                        else col.append(column_empty(1, dtype=col.dtype))
                     )
+                data = frame._data._from_columns_like_self(columns)
+            else:
+                data = frame._data.copy()
+            if new_column:
+                value_col = as_column(value, length=1)
+                dtype = value_col.dtype
+                if (
+                    isinstance(dtype, np.dtype)
+                    and dtype.kind in "iu"
+                    and _can_promote_expanding_integer(value_col, value)
                 ):
-                    # pandas 3.0 inserts an empty row before assigning. In
-                    # 3.1 the assigned column can retain its integer dtype.
-                    col = col.astype(np.dtype("float64"))
-                columns.append(
-                    _append_new_row(col, value, warn_if_cast=True)
-                    if position == target
-                    else col.append(column_empty(1, dtype=col.dtype))
+                    dtype = np.dtype("float64")
+                series = Series._from_column(
+                    column_empty(len(index), dtype), index=index
                 )
-            data = frame._data._from_columns_like_self(columns)
-        else:
-            data = frame._data.copy()
-        if new_column:
-            value_col = as_column(value, length=1)
-            dtype = value_col.dtype
-            if (
-                isinstance(dtype, np.dtype)
-                and dtype.kind in "iu"
-                and _can_promote_expanding_integer(value_col, value)
-            ):
-                dtype = np.dtype("float64")
-            series = Series._from_column(
-                column_empty(len(index), dtype), index=index
-            )
-            series.loc[row] = value
-            if not len(data):
-                data.label_dtype = frame.columns.insert(0, name).dtype
-            data.insert(name, series._column)
-        indexing_utils.warn_at_expansion(frame)
+                series.loc[row] = value
+                self._check_new_boolean_column(series)
+                if not len(data):
+                    data.label_dtype = frame._data.to_pandas_index.insert(
+                        0, name
+                    ).dtype
+                data.insert(name, series._column)
+        indexing_utils.warn_at_expansion(frame, staged)
         frame._data, frame._index = data, index
 
 

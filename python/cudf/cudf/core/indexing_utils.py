@@ -25,6 +25,7 @@ from cudf.core.index import Index
 from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
 from cudf.utils._warnings import (
+    _defer_pandas_31_deprecations,
     _warn_pandas_31_deprecation,
 )
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
@@ -150,21 +151,26 @@ def is_expanding_at(frame: DataFrame | Series, key: Any) -> bool:
     return False
 
 
-def warn_at_expansion(frame: DataFrame | Series) -> None:
+def warn_at_expansion(frame: DataFrame | Series, staged: list[str]) -> None:
+    # Deferring the assignment warnings until staging succeeds avoids
+    # duplicates if the accelerator retries the operation with pandas.
     _warn_pandas_31_deprecation(
         f"Setting a value on a {type(frame).__name__} via .at with a key "
         "that does not exist in the index is deprecated "
         "and will raise a KeyError in a future version. "
         "Use .loc instead."
     )
+    for message in staged:
+        _warn_pandas_31_deprecation(message)
 
 
 def set_at_via_loc(frame: DataFrame | Series, key: Any, value: Any) -> None:
     # An unsupported GPU insertion can be retried by pandas. Stage it before
     # warning so a retry or a warning raised as an error leaves the input intact.
     candidate = frame.copy(deep=False)
-    candidate.loc[key] = value
-    warn_at_expansion(frame)
+    with _defer_pandas_31_deprecations() as staged:
+        candidate.loc[key] = value
+    warn_at_expansion(frame, staged)
     frame._data, frame._index = candidate._data, candidate._index
 
 

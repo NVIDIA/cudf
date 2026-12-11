@@ -187,3 +187,27 @@ def test_exactly_representable_wide_integer_can_promote():
         warnings.simplefilter("ignore")
         actual.at[1, "a"] = 0.5
     assert actual["a"].to_arrow().to_pylist() == [2**54, 0.5]
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 expansion warnings")
+@pytest.mark.parametrize("frame", [False, True])
+def test_at_expanding_incompatible_dtype_warns_in_pandas_order(frame):
+    expected = pd.DataFrame({"x": [1]}) if frame else pd.Series([1])
+    actual = cudf.from_pandas(expected)
+    key = (1, "x") if frame else 1
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter("always")
+        expected.at[key] = 1.5
+    original = actual.copy(deep=True)
+    with warnings.catch_warnings():
+        warnings.simplefilter("error", pd.errors.Pandas4Warning)
+        with pytest.raises(pd.errors.Pandas4Warning, match="Setting a value"):
+            actual.at[key] = 1.5
+    assert_eq(original, actual)
+    with warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter("always")
+        actual.at[key] = 1.5
+    assert [str(w.message) for w in actual_warnings] == [
+        str(w.message) for w in expected_warnings
+    ]
+    assert_eq(expected, actual)

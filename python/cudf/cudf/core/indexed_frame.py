@@ -4182,9 +4182,11 @@ class IndexedFrame(Frame):
         index = index if index is not None else df.index
 
         label_dtype = None
+        level_dtypes = None
         if column_names is None:
             names = list(df._column_names)
             level_names = self._data.level_names
+            level_dtypes = self._data.level_dtypes
             multiindex = self._data.multiindex
             rangeindex = self._data.rangeindex
             label_dtype = self._data.label_dtype
@@ -4192,9 +4194,13 @@ class IndexedFrame(Frame):
             if isinstance(column_names, (pd.MultiIndex, cudf.MultiIndex)):
                 multiindex = True
                 if isinstance(column_names, cudf.MultiIndex):
-                    names = list(iter(column_names.to_pandas()))
+                    source_columns = column_names.to_pandas()
                 else:
-                    names = list(iter(column_names))
+                    source_columns = column_names
+                names = list(source_columns)
+                level_dtypes = tuple(
+                    level.dtype for level in source_columns.levels
+                )
                 rangeindex = False
             else:
                 multiindex = False
@@ -4221,6 +4227,7 @@ class IndexedFrame(Frame):
                 # ``columns[:0]``, preserving the original columns' metadata
                 # (label dtype, names, RangeIndex/MultiIndex-ness).
                 level_names = self._data.level_names
+                level_dtypes = self._data.level_dtypes
                 multiindex = self._data.multiindex
                 rangeindex = self._data.rangeindex
                 label_dtype = self._data.label_dtype
@@ -4318,6 +4325,7 @@ class IndexedFrame(Frame):
                 cols,
                 multiindex=multiindex,
                 level_names=level_names,
+                level_dtypes=level_dtypes,
                 rangeindex=rangeindex,
                 label_dtype=label_dtype,
             ),
@@ -7628,6 +7636,17 @@ def _can_promote_expanding_integer(col: ColumnBase, value: ScalarLike) -> bool:
     return col.astype(np.dtype("float64")).astype(col.dtype).equals(col)
 
 
+def _warn_incompatible_expansion_dtype(old_dtype, new_dtype):
+    _warn_pandas_31_deprecation(
+        "Setting an item of incompatible dtype is deprecated "
+        "and will raise an error in a future version of pandas. "
+        f"The existing dtype {old_dtype} cannot hold the value being "
+        f"set, so the result has dtype {new_dtype}. Cast the "
+        f"object to {new_dtype} before this operation to "
+        "retain the current behavior."
+    )
+
+
 def _append_new_row(
     col: ColumnBase, value: ScalarLike, *, warn_if_cast: bool = False
 ) -> ColumnBase:
@@ -7724,12 +7743,5 @@ def _append_new_row(
             and res_col.has_nulls(include_nan=True)
         )
         if not missing_integer_promotion:
-            _warn_pandas_31_deprecation(
-                "Setting an item of incompatible dtype is deprecated "
-                "and will raise an error in a future version of pandas. "
-                f"The existing dtype {col.dtype} cannot hold the value being "
-                f"set, so the result has dtype {res_col.dtype}. Cast the "
-                f"object to {res_col.dtype} before this operation to "
-                "retain the current behavior."
-            )
+            _warn_incompatible_expansion_dtype(col.dtype, res_col.dtype)
     return res_col

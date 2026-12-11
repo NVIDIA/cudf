@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import operator
 import re
+import warnings
 import weakref
 from contextlib import contextmanager
 
@@ -126,7 +127,6 @@ def test_loc_setitem_list_11944():
     assert_eq(df, cdf)
 
 
-@pytest.mark.xfail(reason="https://github.com/NVIDIA/cudf/issues/12504")
 def test_loc_setitem_extend_empty_12504():
     df = pd.DataFrame(columns=["a"])
     cdf = cudf.from_pandas(df)
@@ -1676,4 +1676,47 @@ def test_loc_append_partial_row(key):
     expected.loc[1, key] = 3
     actual.loc[1, key] = 3
     assert all(len(col) == len(actual.index) for col in actual._columns)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        ("a", [1]),
+        ("a", [1], slice(None)),
+        ("a", [1], [True, False] * 4),
+        ("a", [1], np.array([False, True] * 4)),
+    ],
+)
+@pytest.mark.parametrize("series", [False, True])
+def test_nested_list_slices_and_masks_preserve_levels(key, series):
+    index = pd.MultiIndex.from_product(
+        [["a", "b"], [1, 2], ["x", "y"]], names=["l", "m", "n"]
+    )
+    expected = pd.DataFrame({"v": range(len(index))}, index=index)
+    actual = cudf.from_pandas(expected)
+    if series:
+        expected = expected["v"].loc[key]
+        actual = actual["v"].loc[key]
+    else:
+        expected = expected.loc[key, :]
+        actual = actual.loc[key, :]
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("values", [[1, 2], (1, 2.5), [1, "two"]])
+def test_empty_frame_first_list_row_infers_dtypes(values):
+    expected = pd.DataFrame(
+        {k: pd.Series([], dtype="float64") for k in ("a", "b")}
+    )
+    actual = cudf.from_pandas(expected)
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter("always")
+        expected.loc[0] = values
+    with warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter("always")
+        actual.loc[0] = values
+    assert [str(w.message) for w in actual_warnings] == [
+        str(w.message) for w in expected_warnings
+    ]
     assert_eq(expected, actual)

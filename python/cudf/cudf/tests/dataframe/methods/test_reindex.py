@@ -241,3 +241,15 @@ def test_reindex_numeric_index_int_float(labels):
     pdf = pd.DataFrame({"a": range(5)}, index=[1.5, 2.0, 3.0, 4.0, 5.0])
     gdf = cudf.from_pandas(pdf)
     assert_eq(pdf.reindex(labels), gdf.reindex(labels), check_index_type=False)
+
+
+@pytest.mark.parametrize("rows", [["new"], [0, 2]])
+def test_reindex_preserves_nullable_column_level_dtypes(rows):
+    labels = pd.MultiIndex.from_arrays(
+        [pd.array([1, 2], dtype="Int8"), ["x", "y"]], names=["n", "s"]
+    )
+    expected = pd.DataFrame([[1, 2]], columns=labels, index=[0])
+    actual = cudf.from_pandas(expected).reindex(rows)
+    pd.testing.assert_index_equal(
+        actual.columns, expected.reindex(rows).columns, exact=True
+    )

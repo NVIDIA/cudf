@@ -644,10 +644,7 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadWithPlainListOfStringSpanningPag
 
 TEST_F(ParquetChunkedReaderTest, TestChunkedReadBoundedStringsWithPageIndex)
 {
-  // Regression test for strings read with row bounds and a pass read limit from a compressed file
-  // with a page index, when the read ends inside the last page of a row group and does not start
-  // inside that page. The page index gives string sizes for whole pages, and that page used to look
-  // fully read, so the last string of the read came back with extra bytes.
+  // Chunked reads with a pass read limit and a page index that end inside a row group's last page
   auto constexpr num_rows = 10'000;  // one row group, two pages of 5'000 rows
 
   auto const values = cudf::detail::make_counting_transform_iterator(

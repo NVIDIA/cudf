@@ -96,13 +96,13 @@ void bench_fused_for_pack(nvbench::state& state)
   auto const table      = setup_bench(state);
   auto const table_view = table->view();
   auto stream           = cudf::get_default_stream();
-  auto const mr         = cudf::get_current_device_resource_ref();
+
+  auto const mem_stats_logger = cudf::memory_stats_logger();
+  auto const mr               = cudf::get_current_device_resource_ref();
   // The pack reads the table and writes the encoded bytes.
   state.add_global_memory_reads<nvbench::int8_t>(table->alloc_size());
   state.add_global_memory_writes<nvbench::int8_t>(
     cudf::experimental::pack_fused_for(table_view, {}, stream, mr).gpu_data->size());
-
-  auto const mem_stats_logger = cudf::memory_stats_logger();
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch&) {
     std::ignore = cudf::experimental::pack_fused_for(table_view, {}, stream, mr);
   });

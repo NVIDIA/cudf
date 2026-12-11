@@ -15,9 +15,9 @@ import pandas as pd
 import pylibcudf as plc
 
 from cudf.api.types import is_scalar
-from cudf.core.column import access_columns
+from cudf.core.column import access_columns, as_column, concat_columns
 from cudf.core.column.categorical import CategoricalColumn
-from cudf.core.column.datetime import DatetimeTZColumn
+from cudf.core.column.datetime import DatetimeColumn, DatetimeTZColumn
 from cudf.core.dataframe import DataFrame
 from cudf.core.dtypes import (
     CategoricalDtype,
@@ -27,9 +27,11 @@ from cudf.core.dtypes import (
     dtype as cudf_dtype,
 )
 from cudf.core.index import CategoricalIndex
+from cudf.core.multiindex import MultiIndex
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.dtypes import (
+    DEFAULT_STRING_DTYPE,
     _maybe_convert_to_default_type,
     dtype_to_pylibcudf_type,
 )
@@ -494,6 +496,24 @@ def to_csv(
                 f"{dtype} columns."
             )
 
+    if get_option("mode.pandas_compatible"):
+        output_columns = [
+            col.categories if isinstance(col, CategoricalColumn) else col
+            for col in itertools.chain(
+                df.index._columns if index else (), df._columns
+            )
+        ]
+        if any(isinstance(col, DatetimeTZColumn) for col in output_columns):
+            raise NotImplementedError(
+                "Timezone-aware CSV formatting requires pandas"
+            )
+        if chunksize is None and any(
+            isinstance(col, DatetimeColumn) for col in output_columns
+        ):
+            # pandas formats each chunk separately, choosing fractional
+            # precision from the timestamps in that chunk.
+            chunksize = max(1, 100_000 // max(len(df._columns), 1))
+
     # TODO: Need to typecast categorical columns to the underlying
     # categories dtype to write the actual data to csv. Remove this
     # workaround once following issue is fixed:
@@ -501,18 +521,6 @@ def to_csv(
     if any(
         isinstance(dtype, CategoricalDtype) for _, dtype in df._dtypes
     ) or isinstance(df.index, CategoricalIndex):
-        if get_option("mode.pandas_compatible"):
-            output_columns = df._columns
-            if index and isinstance(df.index, CategoricalIndex):
-                output_columns = (*output_columns, df.index._column)
-            if any(
-                isinstance(col, CategoricalColumn)
-                and isinstance(col.categories, DatetimeTZColumn)
-                for col in output_columns
-            ):
-                raise NotImplementedError(
-                    "Timezone-aware categorical CSV formatting requires pandas"
-                )
         df = df.copy(deep=False)
         for col_name, col in df._column_labels_and_values:
             if isinstance(col.dtype, CategoricalDtype):
@@ -576,6 +584,34 @@ def _plc_write_csv(
     )
     # Materialize iterator to avoid consuming it during access context setup
     columns_list = list(iter_columns)
+    if get_option("mode.pandas_compatible"):
+        for i, col in enumerate(columns_list):
+            if isinstance(col, DatetimeColumn):
+                if (
+                    index
+                    and isinstance(table.index, MultiIndex)
+                    and i < table.index.nlevels
+                ):
+                    # pandas formats the level (including unused labels)
+                    # before applying the row codes in each chunk.
+                    level = table.index.levels[i]._column
+                    rendered = level.as_string_column(DEFAULT_STRING_DTYPE)
+                    columns_list[i] = rendered.take(
+                        as_column(table.index.codes[i]), nullify=True
+                    ).set_mask(col.mask, col.null_count)
+                elif 0 < rows_per_chunk < len(col):
+                    columns_list[i] = concat_columns(
+                        [
+                            col.slice(
+                                start, min(start + rows_per_chunk, len(col))
+                            ).as_string_column(DEFAULT_STRING_DTYPE)
+                            for start in range(0, len(col), rows_per_chunk)
+                        ]
+                    )
+                else:
+                    columns_list[i] = col.as_string_column(
+                        DEFAULT_STRING_DTYPE
+                    )
 
     plc_compression = (
         plc.io.types.CompressionType.ZSTD

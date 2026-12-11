@@ -7,6 +7,7 @@ import itertools
 import os
 from collections.abc import Collection, Mapping
 from contextlib import ExitStack
+from functools import partial
 from io import BytesIO, StringIO, TextIOBase
 from typing import TYPE_CHECKING, cast
 
@@ -422,7 +423,7 @@ def to_csv(
 
     if not isinstance(sep, str):
         raise TypeError(f'"sep" must be string, not {type(sep).__name__}')
-    elif len(sep) > 1:
+    elif len(sep) != 1:
         raise TypeError('"sep" must be a 1-character string')
 
     if encoding and encoding != "utf-8":
@@ -538,30 +539,37 @@ def to_csv(
     # Prepare the first chunk before a local or remote writer can replace
     # its destination. Subsequent chunks reuse the same open sink.
     columns_list = next(chunks)
+    write_chunk = partial(
+        _plc_write_csv,
+        df,
+        sep=sep,
+        na_rep=na_rep,
+        lineterminator=lineterminator,
+        rows_per_chunk=rows_per_chunk,
+        index=index,
+        quoting=quoting,
+        compression=compression,
+    )
     with ExitStack() as stack:
         sink = path_or_buf
-        if ioutils.is_fsspec_open_file(sink):
-            sink = ioutils.get_IOBase_writer(stack.enter_context(sink))
-        elif (
+        remote_file = ioutils.is_fsspec_open_file(sink)
+        local_chunked_file = (
             format_datetimes
             and 0 < rows_per_chunk < len(df)
             and isinstance(sink, str)
-        ):
+        )
+        if remote_file or local_chunked_file:
+            # Building writer options can also fail. Validate them before
+            # opening the destination, without serializing the first chunk.
+            write_chunk(
+                columns_list, BytesIO(), header=header, validate_only=True
+            )
+        if remote_file:
+            sink = ioutils.get_IOBase_writer(stack.enter_context(sink))
+        elif local_chunked_file:
             sink = stack.enter_context(open(sink, "wb"))
         while True:
-            _plc_write_csv(
-                df,
-                columns_list,
-                path_or_buf=sink,
-                sep=sep,
-                na_rep=na_rep,
-                header=header,
-                lineterminator=lineterminator,
-                rows_per_chunk=rows_per_chunk,
-                index=index,
-                quoting=quoting,
-                compression=compression,
-            )
+            write_chunk(columns_list, sink, header=header)
             del columns_list
             columns_list = next(chunks, None)
             if columns_list is None:
@@ -643,6 +651,8 @@ def _plc_write_csv(
     index: bool = True,
     quoting: int = csv.QUOTE_MINIMAL,
     compression: str | None = None,
+    *,
+    validate_only: bool = False,
 ) -> None:
     plc_compression = (
         plc.io.types.CompressionType.ZSTD
@@ -677,24 +687,24 @@ def _plc_write_csv(
                 if quoting == csv.QUOTE_NONE
                 else plc.io.types.QuoteStyle.MINIMAL
             )
-            plc.io.csv.write_csv(
-                (
-                    plc.io.csv.CsvWriterOptions.builder(
-                        plc.io.SinkInfo([path_or_buf]), plc.Table(columns)
-                    )
-                    .names(col_names)
-                    .na_rep(na_rep)
-                    .include_header(header)
-                    .rows_per_chunk(rows_per_chunk)
-                    .line_terminator(str(lineterminator))
-                    .inter_column_delimiter(str(sep))
-                    .true_value("True")
-                    .false_value("False")
-                    .quoting(quote_style)
-                    .compression(plc_compression)
-                    .build()
+            options = (
+                plc.io.csv.CsvWriterOptions.builder(
+                    plc.io.SinkInfo([path_or_buf]), plc.Table(columns)
                 )
+                .names(col_names)
+                .na_rep(na_rep)
+                .include_header(header)
+                .rows_per_chunk(rows_per_chunk)
+                .line_terminator(str(lineterminator))
+                .inter_column_delimiter(str(sep))
+                .true_value("True")
+                .false_value("False")
+                .quoting(quote_style)
+                .compression(plc_compression)
+                .build()
             )
+            if not validate_only:
+                plc.io.csv.write_csv(options)
         except OverflowError as err:
             raise OverflowError(
                 f"Writing CSV file with chunksize={rows_per_chunk} failed. "

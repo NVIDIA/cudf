@@ -1711,6 +1711,25 @@ def test_csv_datetime_write_prepares_one_chunk_at_a_time(
             assert data.decode() == frame.to_csv(chunksize=1)
 
 
+@pytest.mark.parametrize("options", [{"sep": ""}, {"na_rep": object()}])
+@pytest.mark.parametrize("remote", [False, True])
+def test_csv_writer_invalid_options_preserve_destination(
+    tmp_path, remote, options
+):
+    import fsspec
+
+    fs = fsspec.filesystem("memory" if remote else "file")
+    path = str(tmp_path / "existing.csv")
+    fs.pipe(path, b"previous output")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(
+            pd.DataFrame({"when": pd.date_range("2025-01-01", periods=2)})
+        )
+        with pytest.raises(TypeError):
+            frame.to_csv(path, filesystem=fs, chunksize=1, **options)
+    assert fs.cat(path) == b"previous output"
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"

@@ -4844,10 +4844,15 @@ class DatetimeIndex(Index):
         DatetimeIndex(['2018-03-01 14:00:00+00:00',
                        '2018-03-02 14:00:00+00:00',
                        '2018-03-03 14:00:00+00:00'],
-                      dtype='datetime64[us, Europe/London]')
+                      dtype='datetime64[us, Europe/London]', freq='24h')
         """
         result_col = self._column.tz_convert(tz)
-        return DatetimeIndex._from_column(result_col, name=self.name)
+        # Conversion preserves the UTC spacing of ticks. Calendar offsets
+        # depend on wall time in the source timezone.
+        freq = self._freq if isinstance(self._freq, pd.offsets.Tick) else None
+        return DatetimeIndex._from_column(
+            result_col, name=self.name, freq=freq
+        )
 
 
 class TimedeltaIndex(Index):

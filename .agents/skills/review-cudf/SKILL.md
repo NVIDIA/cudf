@@ -43,7 +43,6 @@ CodeRabbit also consumes.
 | `python/**` | `python/REVIEW_GUIDELINES.md` |
 | `python/pylibcudf/**` | `python/pylibcudf/REVIEW_GUIDELINES.md` |
 | `python/cudf/**` | `python/cudf/REVIEW_GUIDELINES.md` |
-| `python/cudf/cudf/pandas/**` | `python/cudf/cudf/pandas/REVIEW_GUIDELINES.md` |
 | `python/cudf_polars/**` | `python/cudf_polars/REVIEW_GUIDELINES.md` |
 | `python/dask_cudf/**` | `python/dask_cudf/REVIEW_GUIDELINES.md` |
 

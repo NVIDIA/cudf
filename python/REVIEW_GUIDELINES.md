@@ -6,8 +6,7 @@ Also apply the root [review guidelines](../REVIEW_GUIDELINES.md), including thei
 
 **Context**: cuDF Python layer provides GPU-accelerated DataFrame operations with a pandas-compatible API. This guide holds the rules shared by every package in `python/`: cudf (high-level API), pylibcudf (Cython bindings to libcudf), cudf_polars (Polars GPU executor), dask_cudf (Dask integration), cudf_kafka, custreamz, and cudf_streaming. cudf_kafka, custreamz, and cudf_streaming have no guide of their own. These packages add rules in their own guides:
 
-- `python/cudf/REVIEW_GUIDELINES.md` (cudf, including UDFs)
-- `python/cudf/cudf/pandas/REVIEW_GUIDELINES.md` (cudf.pandas)
+- `python/cudf/REVIEW_GUIDELINES.md` (cudf, including UDFs and cudf.pandas)
 - `python/pylibcudf/REVIEW_GUIDELINES.md`
 - `python/cudf_polars/REVIEW_GUIDELINES.md`
 - `python/dask_cudf/REVIEW_GUIDELINES.md`

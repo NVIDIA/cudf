@@ -22,7 +22,7 @@ Your job is to find the root cause and implement the fix.
 
 ## Unacceptable Fix Patterns
 
-Read the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md) and in [`python/cudf/cudf/pandas/REVIEW_GUIDELINES.md`](../../../python/cudf/cudf/pandas/REVIEW_GUIDELINES.md) before you write a fix. Those patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of them.
+Read the "pandas Compatibility" and "cudf.pandas" topics in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md) before you write a fix. Those patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of them.
 
 ---
 
@@ -233,7 +233,7 @@ Note: `mode.pandas_compatible` is automatically set to `True` when cudf.pandas i
 
 If the bug is not in cudf core, move to cudf.pandas-specific fixes.
 
-Check the fix against the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md). If libcudf does not support the exact semantics, consult the user before you add a pyarrow fallback.
+Check the fix against the "pandas Compatibility" and "cudf.pandas" topics in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md). If libcudf does not support the exact semantics, consult the user before you add a pyarrow fallback.
 
 ---
 

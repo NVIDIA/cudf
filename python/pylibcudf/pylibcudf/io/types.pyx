@@ -502,6 +502,11 @@ cdef class FilepathSource:
         self.size = size
 
 
+cdef extern from "cudf/io/detail/file_descriptor_source.hpp" namespace "cudf::io::detail":
+    cdef cppclass file_descriptor_source(datasource):
+        file_descriptor_source(int fd) except +
+
+
 cdef class SourceInfo:
     """
     A class containing details on a source to read from.
@@ -631,17 +636,35 @@ cdef class SourceInfo:
         cdef vector[unique_ptr[datasource]] sources
         cdef SourceInfo source = self
         cdef vector[string] paths
+        cdef int fd
         if self.c_obj.filepath_sources().size() != 1:
             raise ValueError("Expected one file source")
         if track_changes:
-            # Pin a regular local inode so fstat and the native reads refer
-            # to the same file, even if a publisher replaces its pathname.
             paths = self.c_obj.filepaths()
             result.local_file = open(paths[0].decode(), "rb")
-            source = SourceInfo([f"/proc/self/fd/{result.local_file.fileno()}"])
-        with nogil:
-            sources = make_datasources(source.c_obj)
-        result.file = move(sources[0])
+            fd = result.local_file.fileno()
+            descriptor_path = f"/proc/self/fd/{fd}"
+            try:
+                source = SourceInfo([descriptor_path])
+                with nogil:
+                    sources = make_datasources(source.c_obj)
+            except (OSError, RuntimeError):
+                # Only bypass native I/O when the descriptor path itself
+                # cannot be opened. Preserve other native read errors.
+                if os.path.isfile(descriptor_path):
+                    try:
+                        with open(descriptor_path, "rb"):
+                            pass
+                    except OSError:
+                        pass
+                    else:
+                        raise
+                result.file.reset(new file_descriptor_source(fd))
+        else:
+            with nogil:
+                sources = make_datasources(source.c_obj)
+        if not sources.empty():
+            result.file = move(sources[0])
         result.c_obj = move(source_info(result.file.get()))
         return result
 

@@ -6259,6 +6259,30 @@ def test_pyarrow_ordinary_dataset_keeps_range_index_in_metadata(
     pd.testing.assert_frame_equal(table.to_pandas(), frame)
 
 
+@pytest.mark.parametrize("low_memory", [False, True])
+@pytest.mark.parametrize("index", [None, True])
+def test_filtered_pyarrow_range_index(tmp_path, low_memory, index):
+    frame = pd.DataFrame(
+        {"value": [0, 1, 2]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", index=index, row_group_size=1
+    )
+    (fragment,) = tmp_path.glob("*.parquet")
+    filters = [("value", ">", 0)]
+    expected = frame.iloc[1:]
+    if index is None:
+        expected = expected.reset_index(drop=True)
+    pd.testing.assert_frame_equal(
+        pd.read_parquet(fragment, filters=filters), expected
+    )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(
+            fragment, filters=filters, categorical_partitions=None
+        )
+    pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
 @pytest.mark.parametrize("selection", [slice(None), slice(1, 3)])
 def test_read_single_fragment_low_memory_range_index(tmp_path, selection):
     frame = pd.DataFrame(

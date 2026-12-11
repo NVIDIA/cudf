@@ -10,9 +10,6 @@ from cudf.pandas.fast_slow_proxy import _slow_arg, _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
-@pytest.mark.skipif(
-    not PANDAS_GE_31, reason="pandas 3.1 Arrow duration parsing"
-)
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
 @pytest.mark.parametrize(
     "value",
@@ -45,15 +42,12 @@ def test_arrow_duration_parser_boundaries_match_pandas(unit, value):
         return
 
     actual = convert()
-    if value in {"42", "-7"}:
+    if PANDAS_GE_31 and value in {"42", "-7"}:
         assert actual._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)
 
 
-@pytest.mark.skipif(
-    not PANDAS_GE_31, reason="pandas 3.1 Arrow duration parsing"
-)
 @pytest.mark.parametrize("value", ["1 day", str(2**53 + 1), "invalid"])
 @pytest.mark.parametrize("as_frame", [False, True])
 def test_arrow_duration_ignore_uses_pandas_parser(value, as_frame):
@@ -74,3 +68,48 @@ def test_arrow_duration_ignore_uses_pandas_parser(value, as_frame):
             pd.testing.assert_frame_equal(_slow_arg(actual), expected)
         else:
             pd.testing.assert_series_equal(_slow_arg(actual), expected)
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_ignore_unsupported_list_cast_uses_pandas(as_frame):
+    def convert():
+        values = pd.Series(
+            [[1], None], dtype=pd.ArrowDtype(pa.list_(pa.int64()))
+        )
+        if as_frame:
+            values = values.to_frame()
+        return values.astype(
+            pd.ArrowDtype(pa.list_(pa.float64())), errors="ignore"
+        )
+
+    with disable_module_accelerator():
+        expected = convert()
+    actual = convert()
+    assert actual._fsproxy_state is _State.SLOW
+    with disable_module_accelerator():
+        if as_frame:
+            pd.testing.assert_frame_equal(_slow_arg(actual), expected)
+        else:
+            pd.testing.assert_series_equal(_slow_arg(actual), expected)
+
+
+@pytest.mark.parametrize("valid", [False, True])
+@pytest.mark.parametrize("copy", [None, True, False])
+def test_astype_ignore_preserves_copy_warning(valid, copy):
+    def convert():
+        data = pd.Series(["1" if valid else "bad"])
+        return data.astype("int64", copy, "ignore")
+
+    with (
+        disable_module_accelerator(),
+        pytest.warns(pd.errors.Pandas4Warning) as reference,
+    ):
+        expected = convert()
+    with pytest.warns(pd.errors.Pandas4Warning) as emitted:
+        actual = convert()
+    assert [str(w.message) for w in emitted] == [
+        str(w.message) for w in reference
+    ]
+    assert actual._fsproxy_state is (_State.FAST if valid else _State.SLOW)
+    with disable_module_accelerator():
+        pd.testing.assert_series_equal(_slow_arg(actual), expected)

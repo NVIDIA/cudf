@@ -5439,12 +5439,8 @@ class IndexedFrame(Frame):
 
         try:
             return super().astype(dtype, copy)
-        except Exception as err:
-            # pandas must attempt unsupported casts before applying "ignore".
-            if errors == "raise" or (
-                isinstance(err, NotImplementedError)
-                and cudf.get_option("mode.pandas_compatible")
-            ):
+        except Exception:
+            if errors == "raise":
                 raise
             return self
 

@@ -2038,12 +2038,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize_ambiguous_nat[tz1]": "TODO: Fails starting with pandas version 3.1.1 (existing asi8 null values become float NaN rather than int64 NaT sentinel, also in 3.0.6)"
     if PANDAS_GE_31
     else None,
-    "tests/indexes/datetimes/methods/test_tz_localize.py::test_dti_tz_localize_non_tick_freq_invalidated_by_nat[2020-03-28 01:30-kwargs1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone localization retains frequency metadata despite NaT, also in 3.0.6)"
-    if PANDAS_GE_31
-    else None,
-    "tests/indexes/datetimes/methods/test_tz_localize.py::test_dti_tz_localize_non_tick_freq_invalidated_by_nat[2020-10-24 01:30-kwargs0]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone localization retains frequency metadata despite NaT, also in 3.0.6)"
-    if PANDAS_GE_31
-    else None,
     "tests/indexes/datetimes/methods/test_unique.py::test_index_unique2": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_constructors.py::TestDatetimeIndex::test_constructor_coverage": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_constructors.py::TestDatetimeIndex::test_constructor_datetime64_tzformat[W-SUN]": "TODO: Add a reason for failure",
@@ -3154,7 +3148,6 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/test_crosstab.py::TestCrosstab::test_crosstab_with_categorial_columns": "TODO: Add a reason for failure"
     if not PANDAS_GE_31
     else None,
-    "tests/reshape/test_crosstab.py::TestCrosstab::test_crosstab_with_categorical_columns": "TODO: Fails starting with pandas version 3.1.1 (existing grouping, index representation, or concatenation metadata limitation, also in 3.0.6)",
     "tests/reshape/test_cut.py::test_bins[array]": "TODO: Add a reason for failure",
     "tests/reshape/test_cut.py::test_bins[list]": "TODO: Add a reason for failure",
     "tests/reshape/test_cut.py::test_bins_from_interval_index": "TODO: Add a reason for failure",

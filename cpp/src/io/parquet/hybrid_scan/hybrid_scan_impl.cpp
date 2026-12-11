@@ -1139,7 +1139,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
 
   // A non-empty row mask copies the surviving rows to the output, so columns are temporary until
   // then
-  auto const mr = row_mask.is_empty() ? _mr : _mr.as_temporary();
+  auto const intermediate_mr = row_mask.is_empty() ? _mr : _mr.as_temporary();
 
   // If `_output_metadata` has been constructed, just copy it over.
   auto out_metadata = _output_metadata ? table_metadata{*_output_metadata} : table_metadata{};
@@ -1167,7 +1167,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
       std::vector<std::size_t>(_file_itm_data.num_rows_per_source.size(), 0);
 
     // Finalize output
-    return finalize_output(columns_mode, out_metadata, out_columns, row_mask, mr);
+    return finalize_output(columns_mode, out_metadata, out_columns, row_mask, _mr);
   }
 
   auto& pass            = *_pass_itm_data;
@@ -1194,7 +1194,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
   preprocess_chunk_strings(mode, read_info);
 
   // Allocate memory buffers for the output columns.
-  allocate_columns(mode, read_info.skip_rows, read_info.num_rows, mr);
+  allocate_columns(mode, read_info.skip_rows, read_info.num_rows, intermediate_mr);
 
   // Parse data into the output buffers.
   decode_page_data(mode, read_info.skip_rows, read_info.num_rows);
@@ -1212,7 +1212,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
   }
 
   out_columns = cudf::structs::detail::enforce_null_consistency(
-    std::move(out_columns), _stream, mr.get_output_mr());
+    std::move(out_columns), _stream, intermediate_mr.get_output_mr());
 
   // Compute the output number of rows per source
   if (mode == read_mode::CHUNKED_READ) {
@@ -1224,7 +1224,7 @@ table_with_metadata hybrid_scan_reader_impl::read_chunk_internal(read_mode mode,
   }
 
   // Add empty columns if needed. Filter output columns based on filter.
-  return finalize_output(columns_mode, out_metadata, out_columns, row_mask, mr);
+  return finalize_output(columns_mode, out_metadata, out_columns, row_mask, _mr);
 }
 
 template <typename RowMaskView>
@@ -1235,11 +1235,15 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   RowMaskView row_mask,
   cudf::memory_resources mr)
 {
+  // Columns are intermediate until a filter copies the surviving rows to the output
+  auto const intermediate_mr = row_mask.is_empty() ? mr : mr.as_temporary();
+
   // Create empty columns as needed (this can happen if we've ended up with no actual data to
   // read)
   for (std::size_t i = out_columns.size(); i < _output_buffers.size(); ++i) {
-    auto const buffer_mr =
-      is_intermediate_column(_output_buffers[i], i) ? mr.get_temporary_mr() : mr.get_output_mr();
+    auto const buffer_mr = is_intermediate_column(_output_buffers[i], i)
+                             ? intermediate_mr.get_temporary_mr()
+                             : intermediate_mr.get_output_mr();
     if (!_output_metadata) {
       column_name_info& col_name = out_metadata.schema_info[i];
       out_columns.emplace_back(
@@ -1278,14 +1282,14 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
     if (_options.prepend_row_index_column) {
       out_columns.emplace(out_columns.begin(),
                           parquet::detail::synthesize_row_index_column(
-                            _file_itm_data.row_groups, read_info, _stream, mr));
+                            _file_itm_data.row_groups, read_info, _stream, intermediate_mr));
       out_metadata.schema_info.emplace(out_metadata.schema_info.begin(),
                                        column_name_info{.name = "row_index", .is_nullable = false});
     }
     if (_options.prepend_source_index_column) {
       out_columns.emplace(out_columns.begin(),
                           parquet::detail::synthesize_source_index_column(
-                            out_metadata.num_rows_per_source, _stream, mr));
+                            out_metadata.num_rows_per_source, _stream, intermediate_mr));
       out_metadata.schema_info.emplace(
         out_metadata.schema_info.begin(),
         column_name_info{.name = "source_index", .is_nullable = false});
@@ -1304,7 +1308,7 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   // If the input row mask is empty, all rows are pruned anyway.
   if (row_mask.is_empty()) {
     _output_chunk_produced = true;
-    return {encode_output_dict_columns(std::move(read_table), num_prepended_columns, _stream, _mr),
+    return {encode_output_dict_columns(std::move(read_table), num_prepended_columns, _stream, mr),
             std::move(out_metadata)};
   }
 
@@ -1341,12 +1345,12 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   auto const effective_row_mask = cudf::detail::slice(
     cudf::column_view{row_mask}, mask_offset, mask_offset + read_table->num_rows(), _stream);
   auto filtered_columns = filter_output_columns(
-    read_table->view(), effective_row_mask, num_prepended_columns, _stream, _mr);
+    read_table->view(), effective_row_mask, num_prepended_columns, _stream, mr);
   // Release the decoded input before encoding
   read_table.reset();
   return {
     encode_output_dict_columns(
-      std::make_unique<table>(std::move(filtered_columns)), num_prepended_columns, _stream, _mr),
+      std::make_unique<table>(std::move(filtered_columns)), num_prepended_columns, _stream, mr),
     std::move(out_metadata)};
 }
 

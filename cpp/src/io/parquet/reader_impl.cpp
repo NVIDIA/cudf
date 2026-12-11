@@ -767,7 +767,8 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   CUDF_FUNC_RANGE();
 
   // The filter copies the surviving rows to the output, so columns are temporary until then
-  auto const mr = _expr_conv.get_converted_expr().has_value() ? _mr.as_temporary() : _mr;
+  auto const intermediate_mr =
+    _expr_conv.get_converted_expr().has_value() ? _mr.as_temporary() : _mr;
 
   // If `_output_metadata` has been constructed, just copy it over.
   auto out_metadata = _output_metadata ? table_metadata{*_output_metadata} : table_metadata{};
@@ -795,7 +796,7 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
       std::vector<size_t>(_file_itm_data.num_rows_per_source.size(), 0);
 
     // Finalize output
-    return finalize_output(mode, out_metadata, out_columns, mr);
+    return finalize_output(mode, out_metadata, out_columns, _mr);
   }
 
   auto& pass            = *_pass_itm_data;
@@ -828,7 +829,7 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   preprocess_chunk_strings(mode, read_info);
 
   // Allocate memory buffers for the output columns.
-  allocate_columns(mode, read_info.skip_rows, read_info.num_rows, mr);
+  allocate_columns(mode, read_info.skip_rows, read_info.num_rows, intermediate_mr);
 
   // Parse data into the output buffers.
   decode_page_data(mode, read_info.skip_rows, read_info.num_rows);
@@ -849,10 +850,10 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   // `prepare_dict_transcode`, the entries in `out_columns` are currently INT32 indices columns.
   // Assemble them into DICTIONARY32 columns here by attaching per-chunk keys; concatenate
   // remaps indices to the unified keys child.
-  assemble_dict_transcoded_columns(out_columns, mr);
+  assemble_dict_transcoded_columns(out_columns, intermediate_mr);
 
   out_columns = cudf::structs::detail::enforce_null_consistency(
-    std::move(out_columns), _stream, mr.get_output_mr());
+    std::move(out_columns), _stream, intermediate_mr.get_output_mr());
 
   // Compute the output number of rows per source
   if (mode == read_mode::CHUNKED_READ) {
@@ -864,7 +865,7 @@ table_with_metadata reader_impl::read_chunk_internal(read_mode mode)
   }
 
   // Add empty columns if needed. Filter output columns based on filter.
-  return finalize_output(mode, out_metadata, out_columns, mr);
+  return finalize_output(mode, out_metadata, out_columns, _mr);
 }
 
 std::vector<size_t> reader_impl::calculate_output_num_rows_per_source(size_t const chunk_start_row,
@@ -1205,10 +1206,14 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
 {
   CUDF_FUNC_RANGE();
 
+  // Columns are intermediate until a filter copies the surviving rows to the output
+  auto const intermediate_mr = _expr_conv.get_converted_expr().has_value() ? mr.as_temporary() : mr;
+
   // Create empty columns as needed (this can happen if we've ended up with no actual data to read)
   for (size_t i = out_columns.size(); i < _output_buffers.size(); ++i) {
-    auto const buffer_mr =
-      is_intermediate_column(_output_buffers[i], i) ? mr.get_temporary_mr() : mr.get_output_mr();
+    auto const buffer_mr = is_intermediate_column(_output_buffers[i], i)
+                             ? intermediate_mr.get_temporary_mr()
+                             : intermediate_mr.get_output_mr();
     if (!_output_metadata) {
       column_name_info& col_name = out_metadata.schema_info[i];
       out_columns.emplace_back(
@@ -1249,16 +1254,16 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
   // Prepend the source and row index columns if requested
   {
     if (_options.prepend_row_index_column) {
-      out_columns.emplace(
-        out_columns.begin(),
-        synthesize_row_index_column(_file_itm_data.row_groups, read_info, _stream, mr));
+      out_columns.emplace(out_columns.begin(),
+                          synthesize_row_index_column(
+                            _file_itm_data.row_groups, read_info, _stream, intermediate_mr));
       out_metadata.schema_info.emplace(out_metadata.schema_info.begin(),
                                        column_name_info{.name = "row_index", .is_nullable = false});
     }
     if (_options.prepend_source_index_column) {
       out_columns.emplace(
         out_columns.begin(),
-        synthesize_source_index_column(out_metadata.num_rows_per_source, _stream, mr));
+        synthesize_source_index_column(out_metadata.num_rows_per_source, _stream, intermediate_mr));
       out_metadata.schema_info.emplace(
         out_metadata.schema_info.begin(),
         column_name_info{.name = "source_index", .is_nullable = false});
@@ -1283,7 +1288,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
                  "Predicate filter should return a boolean");
 
     out_columns =
-      filter_output_columns(only_output, predicate->view(), num_prepended_columns, _stream, _mr);
+      filter_output_columns(only_output, predicate->view(), num_prepended_columns, _stream, mr);
     // Release the decoded input before encoding
     read_table.reset();
   }
@@ -1291,7 +1296,7 @@ table_with_metadata reader_impl::finalize_output(read_mode mode,
   // Selected STRING columns not produced by the transcode fast path are encoded here, after any
   // filter, so that the dictionary only covers the surviving rows.
   return {encode_output_dict_columns(
-            std::make_unique<table>(std::move(out_columns)), num_prepended_columns, _stream, _mr),
+            std::make_unique<table>(std::move(out_columns)), num_prepended_columns, _stream, mr),
           std::move(out_metadata)};
 }
 

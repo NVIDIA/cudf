@@ -895,3 +895,21 @@ def test_dataframe_broadcast_device_scalar_once(monkeypatch, method, width):
     result = getattr(actual, method)(device)
     assert copies == int(width > 0)
     assert_eq(getattr(expected, method)(np.int16(2)), result)
+
+
+@pytest.mark.parametrize("right_zone", ["US/Eastern", "Europe/Moscow"])
+def test_frame_arithmetic_aligns_aware_timezones(right_zone):
+    index = pd.date_range("2024-03-09", periods=4, freq="24h", tz="US/Eastern")
+    left = pd.DataFrame({"a": [0, 1, 2, 3]}, index=index)
+    right = left.tz_convert(right_zone)
+    with cudf.option_context("mode.pandas_compatible", True):
+        lhs = cudf.from_pandas(left)
+        rhs = cudf.from_pandas(right)
+        for result, expected in (
+            (lhs + rhs, left + right),
+            (rhs + lhs, right + left),
+        ):
+            assert result.index.tz is expected.index.tz
+            pd.testing.assert_frame_equal(result.to_pandas(), expected)
+        assert str(lhs.index.tz) == "US/Eastern"
+        assert str(rhs.index.tz) == right_zone

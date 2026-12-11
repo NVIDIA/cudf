@@ -269,3 +269,16 @@ def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
     actual = xpd.DatetimeIndex([wall]).tz_localize(zone, **{policy: "NaT"})
     assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.parametrize("order", [[0, 1, 1, 2], [1, 3, 0, 2], [3, 2, 1, 0]])
+def test_irregular_mixed_timezone_arithmetic(order):
+    with disable_module_accelerator():
+        idx = pd.date_range(
+            "2024-03-09", periods=4, freq="24h", tz="US/Eastern"
+        ).take(order)
+        left = pd.DataFrame({"a": range(4)}, index=idx)
+        right = left.tz_convert("Europe/Moscow")
+        expected = left + right
+    result = xpd.DataFrame(left) + xpd.DataFrame(right)
+    pd.testing.assert_frame_equal(result._fsproxy_slow, expected)

@@ -69,7 +69,6 @@ knowledge_base:
   opt_out: false
   code_guidelines:
     filePatterns:
-      - "REVIEW_GUIDELINES.md"
       - "cpp/REVIEW_GUIDELINES.md"
       # Package-specific guidelines; each applies to its own directory tree
       - "python/cudf/REVIEW_GUIDELINES.md"

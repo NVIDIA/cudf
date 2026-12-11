@@ -3,7 +3,6 @@
 These guidelines apply only to `python/cudf`. They include cudf.pandas, in
 `python/cudf/cudf/pandas`.
 
-The root [`REVIEW_GUIDELINES.md`](../../REVIEW_GUIDELINES.md) defines severity.
 Code examples are simplified mock code.
 
 ## Correctness

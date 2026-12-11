@@ -2,8 +2,7 @@
 
 These guidelines apply only to `python/cudf_polars`.
 
-The root `REVIEW_GUIDELINES.md` defines severity. Code examples are simplified
-mock code.
+Code examples are simplified mock code.
 
 ## Correctness
 

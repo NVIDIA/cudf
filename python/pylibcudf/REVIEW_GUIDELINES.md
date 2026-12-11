@@ -2,8 +2,7 @@
 
 These guidelines apply only to `python/pylibcudf`.
 
-The root `REVIEW_GUIDELINES.md` defines severity. Code examples are simplified
-mock code.
+Code examples are simplified mock code.
 
 ## Object Lifetime and Ownership
 

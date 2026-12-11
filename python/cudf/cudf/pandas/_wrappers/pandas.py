@@ -316,6 +316,23 @@ def _categorical_setitem_fast_rejection(*args, **kwargs):
     return None
 
 
+def _unstack_fast_rejection(*args, **kwargs):
+    if len(args) == 0:
+        return None
+    level = kwargs.get("level", args[1] if len(args) > 1 else -1)
+    if type(level) not in (tuple, list) or len(level) < 2:
+        return None
+    receiver = args[0]
+    if (
+        type(receiver) is DataFrame
+        and receiver._fsproxy_state is _State.SLOW
+        and receiver._fsproxy_wrapped.index.nlevels > 1
+        and cudf.get_option("mode.pandas_compatible")
+    ):
+        return "Unstacking multiple index levels is not yet pandas compatible"
+    return None
+
+
 DataFrame = make_final_proxy_type(
     "DataFrame",
     cudf.DataFrame,
@@ -325,6 +342,9 @@ DataFrame = make_final_proxy_type(
     additional_attributes={
         "__setitem__": _FastSlowAttribute(
             "__setitem__", fast_rejection=_categorical_setitem_fast_rejection
+        ),
+        "unstack": _FastSlowAttribute(
+            "unstack", fast_rejection=_unstack_fast_rejection
         ),
         "groupby": _FastSlowAttribute(
             "groupby", fast_rejection=_groupby_fast_rejection

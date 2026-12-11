@@ -60,6 +60,9 @@ def test_temporal_string_reindex_warning_and_dtype(
     assert results[1]._fsproxy_state is _State.SLOW
     with (
         cudf.option_context("mode.pandas_compatible", True),
+        pytest.warns(
+            pd.errors.Pandas4Warning, match="reindexing with a fill_value"
+        ),
         pytest.raises(
             NotImplementedError, match="Temporal string reindex fill"
         ),

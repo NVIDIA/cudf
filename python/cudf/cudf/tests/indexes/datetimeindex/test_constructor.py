@@ -197,3 +197,15 @@ def test_pandas_datetimeindex_explicit_timezone_dtype(dtype, error):
             assert actual.dtype == expected.dtype
             assert actual.name == expected.name
             assert actual._column.to_arrow().to_pylist() == expected.tolist()
+
+
+def test_utc_dtype_identity_preserved_in_pandas_mode():
+    source = pd.date_range("2020-01-01", periods=3, tz="UTC", name="dates")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DatetimeIndex(source)
+        assert actual.dtype.tz is source.dtype.tz
+        assert actual[:0].intersection(actual).freq == source.freq
+        with pytest.raises(ValueError, match="incompatible with 'tz=None'"):
+            cudf.DatetimeIndex(actual, tz=None)
+        converted = cudf.to_datetime(actual, utc=True)
+        assert converted.freq == pd.to_datetime(source, utc=True).freq

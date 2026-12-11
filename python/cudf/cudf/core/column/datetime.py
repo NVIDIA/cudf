@@ -38,6 +38,7 @@ from cudf.core.column.temporal_base import (
     _raise_on_invalid_ordering_scalar,
 )
 from cudf.core.dtype.validators import is_dtype_obj_datetime_tz
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.dtypes import (
     _get_base_dtype,
     cudf_dtype_from_pa_type,
@@ -59,6 +60,7 @@ if TYPE_CHECKING:
 
     from cudf._typing import (
         ColumnBinaryOperand,
+        ColumnLike,
         DtypeObj,
         ScalarLike,
     )
@@ -1011,7 +1013,7 @@ class DatetimeColumn(TemporalBaseColumn):
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
-        tzname = dtype.tz.key
+        tzname = str(dtype.tz)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
@@ -1049,6 +1051,42 @@ class DatetimeColumn(TemporalBaseColumn):
 
 
 class DatetimeTZColumn(DatetimeColumn):
+    def fillna(
+        self,
+        fill_value: ScalarLike | ColumnLike,
+        method: plc.replace.ReplacePolicy | None = None,
+    ) -> Self:
+        if (
+            self.null_count
+            and isinstance(self.dtype, pd.DatetimeTZDtype)
+            and isinstance(fill_value, DatetimeTZColumn)
+            and isinstance(fill_value.dtype, pd.DatetimeTZDtype)
+            and self.tz == fill_value.tz
+            and self.time_unit != fill_value.time_unit
+        ):
+            ratio = (
+                unit_to_nanoseconds_conversion[self.time_unit]
+                // unit_to_nanoseconds_conversion[fill_value.time_unit]
+            )
+            if (
+                ratio > 1
+                and (
+                    fill_value._utc_time.astype(np.dtype(np.int64)) % ratio
+                    != 0
+                ).any()
+            ):
+                if cudf.get_option("mode.pandas_compatible"):
+                    _warn_pandas_31_deprecation(
+                        f"'DatetimeArray' is not supported as a fill value for "
+                        f"{self.dtype} dtype. In a future version, calling "
+                        "fillna with an incompatible value will raise. "
+                        "Explicitly cast to a common dtype before filling."
+                    )
+                return cast("Self", self.astype(fill_value.dtype)).fillna(
+                    fill_value, method
+                )
+        return super().fillna(fill_value, method)
+
     def _round_dt(
         self,
         round_func: Callable[

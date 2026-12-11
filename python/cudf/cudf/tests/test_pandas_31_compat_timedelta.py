@@ -112,3 +112,26 @@ def test_native_ignore_preserves_supported_duration_clock_cast(unit):
         )
     expected = pd.Series(values, dtype="string[pyarrow]").astype(dtype)
     assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_native_arrow_fractional_duration_clock(unit):
+    values = ["1 days 01:02:03.5", None, "106751 days 23:47:16.854775807"]
+    dtype = pd.ArrowDtype(pa.duration(unit))
+    with cudf.option_context("mode.pandas_compatible", False):
+        result = cudf.Series(values).astype(dtype)
+        if PANDAS_GE_31:
+            with pytest.raises(NotImplementedError, match="pandas parsing"):
+                cudf.Series(["106751 days 23:47:16.854775808"]).astype(dtype)
+    ticks = (
+        np.array(
+            [90123500000000, np.iinfo(np.int64).max], dtype="timedelta64[ns]"
+        )
+        .astype(f"timedelta64[{unit}]")
+        .astype(np.int64)
+    )
+    assert result.to_arrow().cast(pa.int64()).to_pylist() == [
+        ticks[0],
+        None,
+        ticks[1],
+    ]

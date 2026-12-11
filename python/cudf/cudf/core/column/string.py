@@ -422,13 +422,14 @@ class StringColumn(ColumnBase, Scannable):
                 return False
         # Both parsers use a nanosecond intermediate. For the longest
         # canonical clocks, their numeric order is their lexical order.
-        pattern = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z"
-        if not self.matches_re(pattern, 0).all():
+        pattern = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        if not pandas_compatible:
+            pattern += r"(\.[0-9]{1,9})?"
+        if not self.matches_re(pattern + r"\Z", 0).all():
             return False
-        latest = "106751 days 23:47:16"
-        return not (
-            (self.count_characters() == len(latest)) & (self > latest)
-        ).any()
+        six_digit_days = self.slice_strings(6, 11) == " days"
+        latest = "106751 days 23:47:16.854775807"
+        return not (six_digit_days & (self > latest)).any()
 
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
         if PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype):

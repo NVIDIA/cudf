@@ -476,3 +476,23 @@ def test_write_csv_na_rep(na_rep):
     pd_result = pa_tbl.to_pandas().to_csv(na_rep=na_rep, index=False)
 
     assert str_result == pd_result
+
+
+def test_reuse_open_file_sink(tmp_path):
+    path = tmp_path / "chunks.csv"
+    path.write_bytes(b"previous contents")
+    sink = plc.io.SinkInfo.open_file(path)
+    assert path.read_bytes() == b""
+    options = [
+        plc.io.csv.CsvWriterOptions.builder(
+            sink, plc.Table.from_arrow(pa.table({"n": values}))
+        )
+        .names(["n"])
+        .include_header(header)
+        .build()
+        for header, values in [(True, [1, 2]), (False, [3])]
+    ]
+    del sink
+    for option in options:
+        plc.io.csv.write_csv(option)
+    assert path.read_bytes() == b"n\n1\n2\n3\n"

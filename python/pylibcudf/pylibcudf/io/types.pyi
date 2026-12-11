@@ -145,6 +145,8 @@ class _OpenedFile(SourceInfo):
     def readinto(self, offset: int, destination: Buffer) -> int: ...
 
 class SinkInfo:
+    @staticmethod
+    def open_file(path: str | os.PathLike[str]) -> SinkInfo: ...
     def __init__(
         self,
         sinks: Sequence[os.PathLike[Any]]

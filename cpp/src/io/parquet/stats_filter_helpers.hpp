@@ -378,8 +378,8 @@ class stats_caster_base {
       }
     }
 
-    // Use `host_span` instead of `std::span` for `host_chars` to not lose pinned memory property
-    // used by SM copy
+    // Use `host_span` instead of `std::span` for `host_chars` so that the pinned memory property
+    // used by the SM copy is not lost.
     static inline std::tuple<cuda::device_buffer<char>,
                              cuda::device_buffer<size_type>,
                              cuda::device_buffer<size_type>>

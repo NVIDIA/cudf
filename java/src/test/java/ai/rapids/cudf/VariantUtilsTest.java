@@ -16,11 +16,13 @@ import java.math.BigInteger;
 import java.nio.charset.StandardCharsets;
 import java.util.ArrayList;
 import java.util.Arrays;
+import java.util.Collections;
 import java.util.HashMap;
 import java.util.LinkedHashMap;
 import java.util.List;
 import java.util.Map;
 import java.util.Optional;
+import java.util.Random;
 import java.util.concurrent.CountDownLatch;
 import java.util.concurrent.ExecutorService;
 import java.util.concurrent.Executors;
@@ -32,7 +34,9 @@ import static ai.rapids.cudf.AssertUtils.assertColumnsAreEqual;
 import static org.junit.jupiter.api.Assertions.assertDoesNotThrow;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertFalse;
+import static org.junit.jupiter.api.Assertions.assertNotEquals;
 import static org.junit.jupiter.api.Assertions.assertNotNull;
+import static org.junit.jupiter.api.Assertions.assertNotSame;
 import static org.junit.jupiter.api.Assertions.assertNull;
 import static org.junit.jupiter.api.Assertions.assertSame;
 import static org.junit.jupiter.api.Assertions.assertThrows;
@@ -2281,6 +2285,685 @@ public class VariantUtilsTest extends CudfTestBase {
          ColumnVector result = VariantUtils.extractVariantField(variant, "x", DType.INT32);
          ColumnVector expected = ColumnVector.fromBoxedInts(7, null)) {
       assertColumnsAreEqual(expected, result);
+    }
+  }
+
+  private static ColumnVector statuses(VariantOperationStatus... statuses) {
+    byte[] ids = new byte[statuses.length];
+    for (int i = 0; i < statuses.length; i++) {
+      ids[i] = statusId(statuses[i]);
+    }
+    return ColumnVector.fromUnsignedBytes(ids);
+  }
+
+  /**
+   * Check that the multi-path APIs agree with one single-path call per path. Both run the same
+   * libcudf code, so this only verifies the binding: result count, ordering, value/status
+   * pairing, and per-element target types. Pass null targetTypes to check the raw APIs.
+   */
+  private static void assertMultiMatchesSingle(
+      ColumnView variant, String[] paths, DType[] targetTypes) {
+    boolean typed = targetTypes != null;
+    try (CloseableArray<ColumnVector> values = CloseableArray.wrap(typed
+             ? VariantUtils.extractVariantFields(variant, paths, targetTypes)
+             : VariantUtils.getVariantFieldValues(variant, paths));
+         CloseableArray<VariantOperationResult> results = CloseableArray.wrap(typed
+             ? VariantUtils.extractVariantFieldsWithStatus(variant, paths, targetTypes)
+             : VariantUtils.getVariantFieldValuesWithStatus(variant, paths))) {
+      assertEquals(paths.length, values.size());
+      assertEquals(paths.length, results.size());
+      for (int i = 0; i < paths.length; i++) {
+        String name = "paths[" + i + "] = " + paths[i];
+        try (ColumnVector expectedValue = typed
+                 ? VariantUtils.extractVariantField(variant, paths[i], targetTypes[i])
+                 : VariantUtils.getVariantFieldValue(variant, paths[i]);
+             VariantOperationResult expectedResult = typed
+                 ? VariantUtils.extractVariantFieldWithStatus(variant, paths[i], targetTypes[i])
+                 : VariantUtils.getVariantFieldValueWithStatus(variant, paths[i])) {
+          // The expected columns have the target types, so these also check per-element types.
+          assertColumnsAreEqual(expectedValue, values.get(i), name);
+          assertColumnsAreEqual(expectedResult.getValue(), results.get(i).getValue(), name);
+          assertStatusColumnsAreEqual(expectedResult.getStatus(), results.get(i).getStatus());
+        }
+      }
+    }
+  }
+
+  @Test
+  void multiFieldSharedPrefixesMatchExpected() {
+    String[] paths = {
+        "$.observation.value.temperature", "$.observation.value.humidity", "$.observation.time",
+        "$.species.name", "$.missing"};
+    DType[] types = {DType.INT8, DType.INT16, DType.STRING, DType.STRING, DType.INT32};
+    try (ColumnVector variant = makeApacheObjectNestedVariantColumn();
+         CloseableArray<ColumnVector> values =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValues(variant, paths));
+         CloseableArray<VariantOperationResult> results =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<ColumnVector> typed =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(variant, paths, types));
+         CloseableArray<ColumnVector> expectedRaw = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int8(123)),
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int16(456)),
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.string("12:34:56")),
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.string("lava monster")),
+             ColumnVector.fromLists(BINARY_TYPE, (List<Byte>) null)});
+         CloseableArray<ColumnVector> expectedTyped = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromBoxedBytes((byte) 123),
+             ColumnVector.fromBoxedShorts((short) 456),
+             ColumnVector.fromStrings("12:34:56"),
+             ColumnVector.fromStrings("lava monster"),
+             ColumnVector.fromBoxedInts((Integer) null)});
+         ColumnVector success = statuses(VariantOperationStatus.SUCCESS);
+         ColumnVector missing = statuses(VariantOperationStatus.MISSING_PATH)) {
+      assertEquals(paths.length, values.size());
+      assertEquals(paths.length, results.size());
+      for (int i = 0; i < paths.length; i++) {
+        assertColumnsAreEqual(expectedRaw.get(i), values.get(i), paths[i]);
+        assertColumnsAreEqual(expectedRaw.get(i), results.get(i).getValue(), paths[i]);
+        assertStatusColumnsAreEqual(i < 4 ? success : missing, results.get(i).getStatus());
+        assertColumnsAreEqual(expectedTyped.get(i), typed.get(i), paths[i]);
+      }
+      assertMultiMatchesSingle(variant, paths, null);
+      assertMultiMatchesSingle(variant, paths, types);
+      // A single-element batch.
+      assertMultiMatchesSingle(variant, new String[] {paths[0]}, null);
+      assertMultiMatchesSingle(variant, new String[] {paths[0]}, new DType[] {types[0]});
+    }
+  }
+
+  @Test
+  void multiFieldPrefixAndExtensionTogether() {
+    VariantEncoder encoder = new VariantEncoder("a", "b");
+    List<Byte> array = VariantEncoder.array(VariantEncoder.int8(5), VariantEncoder.int8(6));
+    List<Byte> objectWithArray = encoder.object(fields(field("b", array)));
+    List<Byte> objectWithScalar = encoder.object(fields(field("b", VariantEncoder.int8(1))));
+    String[] paths = {"$.a", "$.a.b", "$.a.b[0]"};
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE,
+             variant(encoder.metadata(), encoder.object(fields(field("a", objectWithArray)))),
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("a", VariantEncoder.int32(3))))),
+             variant(encoder.metadata(), encoder.object(fields(field("a", objectWithScalar)))));
+         CloseableArray<VariantOperationResult> results =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<ColumnVector> expectedValues = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromLists(BINARY_TYPE,
+                 objectWithArray, VariantEncoder.int32(3), objectWithScalar),
+             ColumnVector.fromLists(BINARY_TYPE, array, null, VariantEncoder.int8(1)),
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int8(5), null, null)});
+         CloseableArray<ColumnVector> expectedStatuses = CloseableArray.wrap(new ColumnVector[] {
+             statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.SUCCESS,
+                 VariantOperationStatus.SUCCESS),
+             statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
+                 VariantOperationStatus.SUCCESS),
+             statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
+                 VariantOperationStatus.MISSING_PATH)})) {
+      for (int i = 0; i < paths.length; i++) {
+        assertColumnsAreEqual(expectedValues.get(i), results.get(i).getValue(), paths[i]);
+        assertStatusColumnsAreEqual(expectedStatuses.get(i), results.get(i).getStatus());
+      }
+      assertMultiMatchesSingle(variant, paths, null);
+    }
+  }
+
+  @Test
+  void multiFieldArrayIndexesAndDigitNames() {
+    String[] arrayPaths = {"$[0]", "$[1]", "$[99]", "$[2]"};
+    VariantEncoder encoder = new VariantEncoder("a", "0");
+    String[] digitPaths = {"$.a[0]", "$.a.0"};
+    try (ColumnVector arrays = makeArrayVariantColumn();
+         CloseableArray<VariantOperationResult> arrayResults = CloseableArray.wrap(
+             VariantUtils.getVariantFieldValuesWithStatus(arrays, arrayPaths));
+         CloseableArray<ColumnVector> expectedArrayValues = CloseableArray.wrap(
+             new ColumnVector[] {
+                 ColumnVector.fromLists(BINARY_TYPE,
+                     VariantEncoder.int8(2), VariantEncoder.int8(9)),
+                 ColumnVector.fromLists(BINARY_TYPE,
+                     VariantEncoder.int8(1), VariantEncoder.int8(8)),
+                 ColumnVector.fromLists(BINARY_TYPE, null, null),
+                 ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int8(5), null)});
+         CloseableArray<ColumnVector> expectedArrayStatuses = CloseableArray.wrap(
+             new ColumnVector[] {
+                 statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.SUCCESS),
+                 statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.SUCCESS),
+                 statuses(VariantOperationStatus.MISSING_PATH,
+                     VariantOperationStatus.MISSING_PATH),
+                 statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH)});
+         ColumnVector objects = ColumnVector.fromStructs(
+             VARIANT_TYPE,
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("a", VariantEncoder.array(VariantEncoder.int8(10)))))),
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("a", encoder.object(fields(field("0", VariantEncoder.int8(20)))))))));
+         CloseableArray<VariantOperationResult> digitResults = CloseableArray.wrap(
+             VariantUtils.getVariantFieldValuesWithStatus(objects, digitPaths));
+         ColumnVector expectedIndexValue =
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int8(10), null);
+         ColumnVector expectedIndexStatus =
+             statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH);
+         ColumnVector expectedNameValue =
+             ColumnVector.fromLists(BINARY_TYPE, null, VariantEncoder.int8(20));
+         ColumnVector expectedNameStatus =
+             statuses(VariantOperationStatus.MISSING_PATH, VariantOperationStatus.SUCCESS)) {
+      for (int i = 0; i < arrayPaths.length; i++) {
+        assertColumnsAreEqual(expectedArrayValues.get(i), arrayResults.get(i).getValue(),
+            arrayPaths[i]);
+        assertStatusColumnsAreEqual(expectedArrayStatuses.get(i),
+            arrayResults.get(i).getStatus());
+      }
+      assertColumnsAreEqual(expectedIndexValue, digitResults.get(0).getValue());
+      assertStatusColumnsAreEqual(expectedIndexStatus, digitResults.get(0).getStatus());
+      assertColumnsAreEqual(expectedNameValue, digitResults.get(1).getValue());
+      assertStatusColumnsAreEqual(expectedNameStatus, digitResults.get(1).getStatus());
+      assertMultiMatchesSingle(arrays, arrayPaths, null);
+      assertMultiMatchesSingle(objects, digitPaths, null);
+    }
+  }
+
+  private static void assertDistinctListBuffers(ColumnView first, ColumnView second) {
+    assertNotEquals(first.getOffsets().getAddress(), second.getOffsets().getAddress());
+    try (ColumnView firstChild = first.getChildColumnView(0);
+         ColumnView secondChild = second.getChildColumnView(0)) {
+      assertNotEquals(firstChild.getData().getAddress(), secondChild.getData().getAddress());
+    }
+  }
+
+  @Test
+  void multiFieldDuplicatePathsAreDistinctColumns() {
+    String[] paths = {"$.x", "$.x", "x"};
+    try (ColumnVector variant = makeXyzVariantColumn();
+         ColumnVector expectedValues = ColumnVector.fromLists(
+             BINARY_TYPE, VariantEncoder.int32(7), VariantEncoder.int32(42), null);
+         ColumnVector expectedStatus = statuses(VariantOperationStatus.SUCCESS,
+             VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH);
+         CloseableArray<ColumnVector> values =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValues(variant, paths));
+         CloseableArray<VariantOperationResult> results =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths))) {
+      for (int i = 0; i < paths.length; i++) {
+        assertColumnsAreEqual(expectedValues, values.get(i));
+        assertColumnsAreEqual(expectedValues, results.get(i).getValue());
+        assertStatusColumnsAreEqual(expectedStatus, results.get(i).getStatus());
+        for (int j = 0; j < i; j++) {
+          assertNotSame(values.get(j), values.get(i));
+          assertNotSame(results.get(j).getValue(), results.get(i).getValue());
+          assertNotSame(results.get(j).getStatus(), results.get(i).getStatus());
+          assertDistinctListBuffers(values.get(j), values.get(i));
+          assertDistinctListBuffers(results.get(j).getValue(), results.get(i).getValue());
+          assertNotEquals(results.get(j).getStatus().getData().getAddress(),
+              results.get(i).getStatus().getData().getAddress());
+        }
+      }
+    }
+  }
+
+  @Test
+  void multiFieldPreservesInputOrderAcrossManyPaths() {
+    // Each row holds 10 of the 40 top-level keys plus a nested object "p" with 3 of that row's
+    // keys. The paths are shuffled so that result order cannot follow key or row order.
+    final int rows = 4;
+    final int keysPerRow = 10;
+    final int nestedPerRow = 3;
+    List<StructData> data = new ArrayList<>();
+    for (int row = 0; row < rows; row++) {
+      String[] keys = new String[keysPerRow + 1];
+      keys[0] = "p";
+      Field[] topLevel = new Field[keysPerRow + 1];
+      Field[] nested = new Field[nestedPerRow];
+      for (int j = 0; j < keysPerRow; j++) {
+        int key = row * keysPerRow + j;
+        keys[j + 1] = String.format("f%03d", key);
+        topLevel[j + 1] = field(keys[j + 1], VariantEncoder.int16(key));
+        if (j < nestedPerRow) {
+          nested[j] = field(keys[j + 1], VariantEncoder.int16(1000 + key));
+        }
+      }
+      VariantEncoder encoder = new VariantEncoder(keys);
+      topLevel[0] = field("p", encoder.object(fields(nested)));
+      data.add(variant(encoder.metadata(), encoder.object(fields(topLevel))));
+    }
+
+    List<String> pathList = new ArrayList<>();
+    for (int key = 0; key < rows * keysPerRow; key++) {
+      pathList.add(String.format("$.f%03d", key));
+    }
+    for (int row = 0; row < rows - 1; row++) {
+      for (int j = 0; j < nestedPerRow; j++) {
+        pathList.add(String.format("$.p.f%03d", row * keysPerRow + j));
+      }
+    }
+    for (int i = 0; i < 3; i++) {
+      // Absent from every row.
+      pathList.add(String.format("$.f%03d", rows * keysPerRow + i));
+      // Present at top level, but never inside "p".
+      pathList.add(String.format("$.p.f%03d", nestedPerRow + i));
+    }
+    assertEquals(55, pathList.size());
+    Collections.shuffle(pathList, new Random(42));
+    String[] paths = pathList.toArray(new String[0]);
+    DType[] types = new DType[paths.length];
+    Arrays.fill(types, DType.INT16);
+
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE, data.toArray(new StructData[0]));
+         CloseableArray<VariantOperationResult> raw =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<ColumnVector> typed =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(variant, paths, types))) {
+      assertEquals(paths.length, raw.size());
+      assertEquals(paths.length, typed.size());
+      for (int i = 0; i < paths.length; i++) {
+        boolean nested = paths[i].startsWith("$.p.");
+        int key = Integer.parseInt(paths[i].substring(nested ? 5 : 3));
+        int row = key / keysPerRow;
+        boolean present = key < rows * keysPerRow && (!nested || key % keysPerRow < nestedPerRow);
+        int expected = nested ? 1000 + key : key;
+        @SuppressWarnings("unchecked")
+        List<Byte>[] expectedRaw = new List[rows];
+        Short[] expectedTyped = new Short[rows];
+        VariantOperationStatus[] expectedStatus = new VariantOperationStatus[rows];
+        Arrays.fill(expectedStatus, VariantOperationStatus.MISSING_PATH);
+        if (present) {
+          expectedRaw[row] = VariantEncoder.int16(expected);
+          expectedTyped[row] = (short) expected;
+          expectedStatus[row] = VariantOperationStatus.SUCCESS;
+        }
+        try (ColumnVector expectedValues = ColumnVector.fromLists(BINARY_TYPE, expectedRaw);
+             ColumnVector expectedValuesTyped = ColumnVector.fromBoxedShorts(expectedTyped);
+             ColumnVector expectedStatuses = statuses(expectedStatus)) {
+          assertColumnsAreEqual(expectedValues, raw.get(i).getValue(), paths[i]);
+          assertStatusColumnsAreEqual(expectedStatuses, raw.get(i).getStatus());
+          assertColumnsAreEqual(expectedValuesTyped, typed.get(i), paths[i]);
+        }
+      }
+      assertMultiMatchesSingle(variant, paths, null);
+    }
+  }
+
+  @Test
+  void multiFieldPathsPreserveEmbeddedNulAndNonAscii() {
+    String nul = "a\0b";
+    String accent = "é";
+    String emoji = "😀";
+    VariantEncoder encoder = new VariantEncoder("a", nul, accent, emoji);
+    String[] paths = {nul, "$." + accent, emoji, "$.a", "$." + nul, accent, "$." + emoji};
+    int[] expected = {42, 43, 44, 7, 42, 43, 44};
+    DType[] types = new DType[paths.length];
+    Arrays.fill(types, DType.INT32);
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE, variant(encoder.metadata(), encoder.object(fields(
+                 field("a", VariantEncoder.int32(7)),
+                 field(nul, VariantEncoder.int32(42)),
+                 field(accent, VariantEncoder.int32(43)),
+                 field(emoji, VariantEncoder.int32(44))))));
+         CloseableArray<ColumnVector> raw =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValues(variant, paths));
+         CloseableArray<VariantOperationResult> rawStatus =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<ColumnVector> fused =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(variant, paths, types));
+         CloseableArray<VariantOperationResult> fusedStatus = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
+         ColumnVector success = statuses(VariantOperationStatus.SUCCESS)) {
+      for (int i = 0; i < paths.length; i++) {
+        try (ColumnVector expectedRaw =
+                 ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int32(expected[i]));
+             ColumnVector expectedValue = ColumnVector.fromInts(expected[i])) {
+          assertColumnsAreEqual(expectedRaw, raw.get(i), paths[i]);
+          assertColumnsAreEqual(expectedRaw, rawStatus.get(i).getValue(), paths[i]);
+          assertStatusColumnsAreEqual(success, rawStatus.get(i).getStatus());
+          assertColumnsAreEqual(expectedValue, fused.get(i), paths[i]);
+          assertColumnsAreEqual(expectedValue, fusedStatus.get(i).getValue(), paths[i]);
+          assertStatusColumnsAreEqual(success, fusedStatus.get(i).getStatus());
+        }
+      }
+      assertMultiMatchesSingle(variant, paths, null);
+      assertMultiMatchesSingle(variant, paths, types);
+    }
+  }
+
+  @Test
+  void multiFieldSupportsNonzeroOffsets() {
+    VariantEncoder encoder = new VariantEncoder("x", "y");
+    String[] paths = {"x", "y"};
+    DType[] types = {DType.INT32, DType.STRING};
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE,
+             variant(encoder.metadata(), encoder.object(fields())),
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("x", VariantEncoder.int32(7)),
+                 field("y", VariantEncoder.string("a"))))),
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("x", VariantEncoder.int8(8))))),
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("x", VariantEncoder.nullValue()),
+                 field("y", VariantEncoder.int32(5))))),
+             null,
+             variant(encoder.metadata(), encoder.object(fields())));
+         CloseableArray<ColumnView> views = CloseableArray.wrap(variant.splitAsViews(1));
+         CloseableArray<VariantOperationResult> raw = CloseableArray.wrap(
+             VariantUtils.getVariantFieldValuesWithStatus(views.get(1), paths));
+         CloseableArray<VariantOperationResult> fused = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(views.get(1), paths, types));
+         CloseableArray<ColumnVector> expectedRaw = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.int32(7), VariantEncoder.int8(8),
+                 VariantEncoder.nullValue(), null, null),
+             ColumnVector.fromLists(BINARY_TYPE, VariantEncoder.string("a"), null,
+                 VariantEncoder.int32(5), null, null)});
+         CloseableArray<ColumnVector> expectedRawStatus = CloseableArray.wrap(new ColumnVector[] {
+             statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.SUCCESS,
+                 VariantOperationStatus.VARIANT_NULL, VariantOperationStatus.ROW_NULL,
+                 VariantOperationStatus.MISSING_PATH),
+             statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
+                 VariantOperationStatus.SUCCESS, VariantOperationStatus.ROW_NULL,
+                 VariantOperationStatus.MISSING_PATH)});
+         CloseableArray<ColumnVector> expectedFused = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromBoxedInts(7, null, null, null, null),
+             ColumnVector.fromStrings("a", null, null, null, null)});
+         CloseableArray<ColumnVector> expectedFusedStatus = CloseableArray.wrap(
+             new ColumnVector[] {
+                 statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.TYPE_MISMATCH,
+                     VariantOperationStatus.VARIANT_NULL, VariantOperationStatus.ROW_NULL,
+                     VariantOperationStatus.MISSING_PATH),
+                 statuses(VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
+                     VariantOperationStatus.TYPE_MISMATCH, VariantOperationStatus.ROW_NULL,
+                     VariantOperationStatus.MISSING_PATH)})) {
+      for (int i = 0; i < paths.length; i++) {
+        assertColumnsAreEqual(expectedRaw.get(i), raw.get(i).getValue(), paths[i]);
+        assertStatusColumnsAreEqual(expectedRawStatus.get(i), raw.get(i).getStatus());
+        assertColumnsAreEqual(expectedFused.get(i), fused.get(i).getValue(), paths[i]);
+        assertStatusColumnsAreEqual(expectedFusedStatus.get(i), fused.get(i).getStatus());
+      }
+      assertMultiMatchesSingle(views.get(1), paths, null);
+      assertMultiMatchesSingle(views.get(1), paths, types);
+    }
+  }
+
+  @Test
+  void multiFieldEmptyAndAllNullInputs() {
+    String[] paths = {"x", "$.y", "$.a[0]"};
+    DType[] types = {
+        DType.INT32, DType.create(DType.DTypeEnum.DECIMAL64, -2), DType.STRING};
+    try (ColumnVector empty = ColumnVector.fromStructs(VARIANT_TYPE);
+         CloseableArray<ColumnVector> raw =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValues(empty, paths));
+         CloseableArray<VariantOperationResult> rawStatus =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(empty, paths));
+         CloseableArray<ColumnVector> typed =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(empty, paths, types));
+         CloseableArray<VariantOperationResult> typedStatus = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(empty, paths, types))) {
+      assertEquals(paths.length, raw.size());
+      assertEquals(paths.length, rawStatus.size());
+      assertEquals(paths.length, typed.size());
+      assertEquals(paths.length, typedStatus.size());
+      for (int i = 0; i < paths.length; i++) {
+        assertEquals(DType.LIST, raw.get(i).getType());
+        try (ColumnView child = raw.get(i).getChildColumnView(0)) {
+          assertEquals(DType.UINT8, child.getType());
+        }
+        assertEquals(0, raw.get(i).getRowCount());
+        assertEquals(DType.LIST, rawStatus.get(i).getValue().getType());
+        assertEquals(0, rawStatus.get(i).getValue().getRowCount());
+        assertEquals(types[i], typed.get(i).getType());
+        assertEquals(0, typed.get(i).getRowCount());
+        assertEquals(types[i], typedStatus.get(i).getValue().getType());
+        assertEquals(0, typedStatus.get(i).getValue().getRowCount());
+        for (VariantOperationResult result :
+            new VariantOperationResult[] {rawStatus.get(i), typedStatus.get(i)}) {
+          assertEquals(DType.UINT8, result.getStatus().getType());
+          assertEquals(0, result.getStatus().getRowCount());
+          assertNull(result.getStatus().getValid());
+        }
+      }
+    }
+
+    DType[] allNullTypes = {DType.INT32, DType.STRING, DType.INT64};
+    try (ColumnVector allNull = ColumnVector.fromStructs(
+             VARIANT_TYPE, (StructData) null, null, null, null);
+         CloseableArray<VariantOperationResult> raw =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(allNull, paths));
+         CloseableArray<VariantOperationResult> typed = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(allNull, paths, allNullTypes));
+         ColumnVector expectedRaw = ColumnVector.fromLists(BINARY_TYPE, null, null, null, null);
+         CloseableArray<ColumnVector> expectedTyped = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromBoxedInts(null, null, null, null),
+             ColumnVector.fromStrings(null, null, null, null),
+             ColumnVector.fromBoxedLongs(null, null, null, null)});
+         ColumnVector expectedStatus = statuses(VariantOperationStatus.ROW_NULL,
+             VariantOperationStatus.ROW_NULL, VariantOperationStatus.ROW_NULL,
+             VariantOperationStatus.ROW_NULL)) {
+      for (int i = 0; i < paths.length; i++) {
+        assertColumnsAreEqual(expectedRaw, raw.get(i).getValue(), paths[i]);
+        assertStatusColumnsAreEqual(expectedStatus, raw.get(i).getStatus());
+        assertColumnsAreEqual(expectedTyped.get(i), typed.get(i).getValue(), paths[i]);
+        assertStatusColumnsAreEqual(expectedStatus, typed.get(i).getStatus());
+      }
+    }
+  }
+
+  @Test
+  void multiFieldEmptyPathArray() {
+    String[] noPaths = new String[0];
+    DType[] noTypes = new DType[0];
+    try (ColumnVector variant = makeXyzVariantColumn();
+         ColumnVector nonVariant = ColumnVector.fromInts(1, 2, 3)) {
+      assertEquals(0, VariantUtils.getVariantFieldValues(variant, noPaths).length);
+      assertEquals(0, VariantUtils.getVariantFieldValuesWithStatus(variant, noPaths).length);
+      assertEquals(0, VariantUtils.extractVariantFields(variant, noPaths, noTypes).length);
+      assertEquals(0,
+          VariantUtils.extractVariantFieldsWithStatus(variant, noPaths, noTypes).length);
+
+      assertThrows(CudfException.class,
+          () -> VariantUtils.getVariantFieldValues(nonVariant, noPaths));
+      assertThrows(CudfException.class,
+          () -> VariantUtils.getVariantFieldValuesWithStatus(nonVariant, noPaths));
+      assertThrows(CudfException.class,
+          () -> VariantUtils.extractVariantFields(nonVariant, noPaths, noTypes));
+      assertThrows(CudfException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(nonVariant, noPaths, noTypes));
+    }
+  }
+
+  @Test
+  void multiFieldTypedPerElementTypesAndScales() {
+    VariantEncoder encoder = new VariantEncoder("x", "y", "d", "t");
+    String[] paths = {"$.x", "$.x", "$.y", "$.d", "$.d", "$.t"};
+    DType[] types = {
+        DType.INT32,
+        DType.INT64,
+        DType.STRING,
+        DType.create(DType.DTypeEnum.DECIMAL32, -2),
+        DType.create(DType.DTypeEnum.DECIMAL64, 2),
+        DType.TIMESTAMP_MICROSECONDS};
+    try (ColumnVector variant = ColumnVector.fromStructs(
+             VARIANT_TYPE,
+             // d = 1234.567
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("x", VariantEncoder.int32(7)),
+                 field("y", VariantEncoder.string("hi")),
+                 field("d", VariantEncoder.decimal4(1234567, 3)),
+                 field("t", VariantEncoder.timestamp(1700000000000123L, false, false))))),
+             // d = -987.65
+             variant(encoder.metadata(), encoder.object(fields(
+                 field("x", VariantEncoder.int32(-3)),
+                 field("y", VariantEncoder.string("yo")),
+                 field("d", VariantEncoder.decimal8(-98765, 2)),
+                 field("t", VariantEncoder.timestamp(-1, false, true))))),
+             variant(encoder.metadata(), encoder.object(fields())),
+             null);
+         CloseableArray<ColumnVector> values =
+             CloseableArray.wrap(VariantUtils.extractVariantFields(variant, paths, types));
+         CloseableArray<VariantOperationResult> results = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
+         CloseableArray<ColumnVector> expectedValues = CloseableArray.wrap(new ColumnVector[] {
+             ColumnVector.fromBoxedInts(7, -3, null, null),
+             ColumnVector.fromBoxedLongs(null, null, null, null),
+             ColumnVector.fromStrings("hi", "yo", null, null),
+             // Hundredths: 1234.567 -> 1234.56 and -987.65 -> -987.65.
+             ColumnVector.decimalFromBoxedInts(-2, 123456, -98765, null, null),
+             // Hundreds, truncated toward zero: 1234.567 -> 12 and -987.65 -> -9.
+             ColumnVector.decimalFromBoxedLongs(2, 12L, -9L, null, null),
+             ColumnVector.timestampMicroSecondsFromBoxedLongs(1700000000000123L, -1L, null, null)});
+         ColumnVector expectedStatus = statuses(VariantOperationStatus.SUCCESS,
+             VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH,
+             VariantOperationStatus.ROW_NULL);
+         ColumnVector expectedMismatchStatus = statuses(VariantOperationStatus.TYPE_MISMATCH,
+             VariantOperationStatus.TYPE_MISMATCH, VariantOperationStatus.MISSING_PATH,
+             VariantOperationStatus.ROW_NULL)) {
+      for (int i = 0; i < paths.length; i++) {
+        String name = "paths[" + i + "] as " + types[i];
+        assertEquals(types[i], values.get(i).getType(), name);
+        assertEquals(types[i], results.get(i).getValue().getType(), name);
+        assertColumnsAreEqual(expectedValues.get(i), values.get(i), name);
+        assertColumnsAreEqual(expectedValues.get(i), results.get(i).getValue(), name);
+        assertStatusColumnsAreEqual(i == 1 ? expectedMismatchStatus : expectedStatus,
+            results.get(i).getStatus());
+      }
+      assertMultiMatchesSingle(variant, paths, types);
+    }
+  }
+
+  @Test
+  void multiFieldStatusFeedsCastWithPriorStatus() {
+    String[] paths = {"x", "y", "z", "$.x"};
+    DType[] types = {DType.INT32, DType.STRING, DType.INT32, DType.INT64};
+    try (ColumnVector variant = makeXyzVariantColumn();
+         CloseableArray<VariantOperationResult> raw =
+             CloseableArray.wrap(VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+         CloseableArray<VariantOperationResult> fused = CloseableArray.wrap(
+             VariantUtils.extractVariantFieldsWithStatus(variant, paths, types))) {
+      for (int i = 0; i < paths.length; i++) {
+        try (VariantOperationResult staged = VariantUtils.castVariantValueWithStatus(
+                 raw.get(i).getValue(), types[i], raw.get(i).getStatus())) {
+          assertColumnsAreEqual(fused.get(i).getValue(), staged.getValue(), paths[i]);
+          assertStatusColumnsAreEqual(fused.get(i).getStatus(), staged.getStatus());
+        }
+      }
+    }
+  }
+
+  @Test
+  void multiFieldValidatesArguments() {
+    String[] paths = {"x", "y"};
+    DType[] types = {DType.INT32, DType.STRING};
+    String[] nullPath = {"x", null};
+    DType[] nullType = {DType.INT32, null};
+    DType[] shortTypes = {DType.INT32};
+    DType[] unsupportedLast = {DType.INT32, DType.UINT32};
+    try (ColumnVector variant = makeXyzVariantColumn()) {
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValues(null, paths));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValuesWithStatus(null, paths));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(null, paths, types));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(null, paths, types));
+
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValues(variant, null));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValuesWithStatus(variant, null));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(variant, null, types));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, null, types));
+
+      assertEquals("paths[1]", assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValues(variant, nullPath)).getMessage());
+      assertEquals("paths[1]", assertThrows(NullPointerException.class,
+          () -> VariantUtils.getVariantFieldValuesWithStatus(variant, nullPath)).getMessage());
+      assertEquals("paths[1]", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(variant, nullPath, types)).getMessage());
+      assertEquals("paths[1]", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, nullPath, types))
+          .getMessage());
+
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(variant, paths, null));
+      assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, null));
+      assertEquals("targetTypes[1]", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFields(variant, paths, nullType)).getMessage());
+      assertEquals("targetTypes[1]", assertThrows(NullPointerException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, nullType))
+          .getMessage());
+
+      assertThrows(IllegalArgumentException.class,
+          () -> VariantUtils.extractVariantFields(variant, paths, shortTypes));
+      assertThrows(IllegalArgumentException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, shortTypes));
+      assertThrows(IllegalArgumentException.class,
+          () -> VariantUtils.extractVariantFields(variant, paths, unsupportedLast));
+      assertThrows(IllegalArgumentException.class,
+          () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, unsupportedLast));
+    }
+  }
+
+  @Test
+  void multiFieldInvalidPathThrowsAtAnyPosition() {
+    DType[] types = {DType.INT32, DType.INT32, DType.INT32};
+    try (ColumnVector variant = makeXyzVariantColumn()) {
+      for (String invalid : new String[] {"", "$.x["}) {
+        for (int position = 0; position < 3; position++) {
+          String[] paths = {"x", "$.y", "z"};
+          paths[position] = invalid;
+          assertThrows(CudfException.class,
+              () -> VariantUtils.getVariantFieldValues(variant, paths));
+          assertThrows(CudfException.class,
+              () -> VariantUtils.getVariantFieldValuesWithStatus(variant, paths));
+          assertThrows(CudfException.class,
+              () -> VariantUtils.extractVariantFields(variant, paths, types));
+          assertThrows(CudfException.class,
+              () -> VariantUtils.extractVariantFieldsWithStatus(variant, paths, types));
+        }
+      }
+    }
+  }
+
+  @Test
+  void multiFieldResultsCloseIndependently() {
+    String[] paths = {"x", "y", "z"};
+    try (ColumnVector variant = makeXyzVariantColumn();
+         ColumnVector expectedX = ColumnVector.fromLists(
+             BINARY_TYPE, VariantEncoder.int32(7), VariantEncoder.int32(42), null);
+         ColumnVector expectedY = ColumnVector.fromLists(
+             BINARY_TYPE, VariantEncoder.string("hi"), null, VariantEncoder.string("zzz"));
+         ColumnVector expectedXStatus = statuses(VariantOperationStatus.SUCCESS,
+             VariantOperationStatus.SUCCESS, VariantOperationStatus.MISSING_PATH)) {
+      VariantOperationResult[] results =
+          VariantUtils.getVariantFieldValuesWithStatus(variant, paths);
+      ColumnVector retainedValue = results[0].getValue().incRefCount();
+      ColumnVector retainedStatus = results[0].getStatus().incRefCount();
+      try {
+        results[2].close();
+        assertColumnsAreEqual(expectedY, results[1].getValue());
+        results[1].close();
+        results[1].close();
+        assertColumnsAreEqual(expectedX, results[0].getValue());
+        results[0].close();
+        results[0].close();
+        assertEquals(1, retainedValue.getRefCount());
+        assertEquals(1, retainedStatus.getRefCount());
+        assertColumnsAreEqual(expectedX, retainedValue);
+        assertStatusColumnsAreEqual(expectedXStatus, retainedStatus);
+      } finally {
+        retainedValue.close();
+        retainedStatus.close();
+        for (VariantOperationResult result : results) {
+          result.close();
+        }
+      }
+
+      try (CloseableArray<ColumnVector> values =
+               CloseableArray.wrap(VariantUtils.getVariantFieldValues(variant, paths))) {
+        values.closeAt(2);
+        assertColumnsAreEqual(expectedY, values.get(1));
+        values.closeAt(1);
+        assertColumnsAreEqual(expectedX, values.get(0));
+      }
     }
   }
 }

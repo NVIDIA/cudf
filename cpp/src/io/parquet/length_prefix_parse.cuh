@@ -40,9 +40,6 @@ __device__ constexpr bool prefer_speculation(int64_t bytes, int64_t entries)
   return entries > 0 and bytes <= entries * (prefix_bytes + max_mean_length);
 }
 
-static_assert(slice_bytes % prefix_bytes == 0 and
-                (slice_bytes / prefix_bytes) % cudf::detail::warp_size == 1,
-              "Slice size must be 4 * (32 * n + 1) bytes");
 static_assert((window_capacity + window_padding) % sizeof(int4) == 0,
               "Each warp's window must stay aligned for int4 loads");
 
@@ -61,12 +58,13 @@ __device__ inline int32_t window_start(uint8_t const* data, int32_t cursor)
 }
 
 /// Copies the aligned page body to shared memory, zero-pads the head and copies the tail by byte.
+template <int32_t Capacity = window_capacity>
 __device__ inline int32_t load_window(
   warp_type const& warp, uint8_t const* data, int32_t data_size, int32_t start, uint8_t* window)
 {
   constexpr int32_t alignment = sizeof(int4);
   auto const bytes            = static_cast<int32_t>(
-    cuda::std::min<int64_t>(window_capacity, static_cast<int64_t>(data_size) - start));
+    cuda::std::min<int64_t>(Capacity, static_cast<int64_t>(data_size) - start));
   auto const head = start < 0 ? cuda::std::min(alignment, bytes) : 0;
   auto const body = (bytes - head) & ~(alignment - 1);
   auto const bulk = body - body % (alignment * cudf::detail::warp_size);
@@ -160,7 +158,7 @@ __device__ inline int32_t first_candidate_prefix(uint32_t const* window,
 
 /// Follows candidate prefixes across slices and emits entries only when the chain from lane zero
 /// verifies. Returns the entry count and next page-relative cursor, or zero entries on fallback.
-template <typename Emit>
+template <int32_t SliceBytes = slice_bytes, typename Emit>
 __device__ inline cuda::std::pair<int32_t, int32_t> parse_window(warp_type const& warp,
                                                                  uint32_t const* window,
                                                                  int32_t window_start,
@@ -172,10 +170,12 @@ __device__ inline cuda::std::pair<int32_t, int32_t> parse_window(warp_type const
                                                                  Emit emit)
 {
   constexpr int32_t warp_size = cudf::detail::warp_size;
-  int32_t const lane          = warp.thread_rank();
-  int32_t const slice_begin   = lane * slice_bytes;
-  int32_t const slice_end     = cuda::std::min(slice_begin + slice_bytes, window_bytes);
-  int32_t start               = -1;
+  static_assert(SliceBytes % prefix_bytes == 0 and (SliceBytes / prefix_bytes) % warp_size == 1,
+                "Slice size must be 4 * (32 * n + 1) bytes");
+  int32_t const lane        = warp.thread_rank();
+  int32_t const slice_begin = lane * SliceBytes;
+  int32_t const slice_end   = cuda::std::min(slice_begin + SliceBytes, window_bytes);
+  int32_t start             = -1;
   if (lane == 0) {
     start = cursor_offset;
   } else if (slice_begin < window_bytes) {
@@ -205,7 +205,7 @@ __device__ inline cuda::std::pair<int32_t, int32_t> parse_window(warp_type const
   slice_starts[lane] = start;
   warp.sync();
   auto const terminal = start < 0 or chain_end > window_bytes - prefix_bytes;
-  auto const next     = terminal ? warp_size : chain_end / slice_bytes;
+  auto const next     = terminal ? warp_size : chain_end / SliceBytes;
   // The two terminal values distinguish a verified end from a broken link.
   auto successor =
     invalid or (!terminal and slice_starts[next] != chain_end) ? warp_size + 1 : next;

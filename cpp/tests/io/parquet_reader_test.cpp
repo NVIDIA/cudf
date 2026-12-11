@@ -314,7 +314,7 @@ TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
   cudf::table_view const input{{short_strings, nullable_strings, long_strings}};
 
   auto const filepath = temp_env->get_temp_filepath("PlainStringOffsetsAcrossPageGroups.parquet");
-  auto const write_options =
+  auto write_options =
     cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, input)
       .compression(cudf::io::compression_type::NONE)
       .dictionary_policy(cudf::io::dictionary_policy::NEVER)
@@ -337,6 +337,15 @@ TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
     auto const expected = cudf::slice(input, {first, first + count});
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected.front(), result.tbl->view());
   }
+
+  // Many short pages exercise the compact windows used for a fully occupied grid.
+  write_options.set_max_page_size_rows(8);
+  write_options.set_max_page_fragment_size(8);
+  cudf::io::write_parquet(write_options);
+  auto const read_options =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}).build();
+  auto const result = cudf::io::read_parquet(read_options);
+  CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.tbl->view());
 }
 
 // TODO: delete this test once `LIBCUDF_PARQUET_NZ_MAP` is removed.

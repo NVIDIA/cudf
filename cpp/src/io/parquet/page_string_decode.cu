@@ -12,6 +12,7 @@
 
 #include <cudf/detail/algorithms/reduce.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
@@ -1116,11 +1117,7 @@ void compute_page_string_sizes_pass2(cudf::detail::hostdevice_span<PageInfo> pag
 
 namespace {
 
-// Each warp uses a 16 KiB window. Two fit in the portable static shared-memory budget.
-constexpr int32_t string_offset_warps      = 2;
-constexpr int32_t string_offset_block_size = string_offset_warps * cudf::detail::warp_size;
-using string_offset_warp                   = prefix_parser::warp_type;
-// Size of the PLAIN BYTE_ARRAY length prefix that precedes each string.
+using string_offset_warp = prefix_parser::warp_type;
 using prefix_parser::prefix_bytes;
 
 // Metadata for a single variable-length string page
@@ -1133,11 +1130,18 @@ struct string_offset_page {
   bool active;               // Whether this page needs string-offset preprocessing
 };
 
+template <int32_t Warps, int32_t SliceBytes>
 struct alignas(16) string_offset_window {
-  uint32_t
-    data[(prefix_parser::window_capacity + prefix_parser::window_padding) / sizeof(uint32_t)];
+  static constexpr int32_t warps      = Warps;
+  static constexpr int32_t block_size = Warps * cudf::detail::warp_size;
+  static constexpr int32_t slice_size = SliceBytes;
+  static constexpr int32_t capacity   = SliceBytes * cudf::detail::warp_size;
+  uint32_t data[(capacity + prefix_parser::window_padding) / sizeof(uint32_t)];
   int32_t slice_starts[cudf::detail::warp_size];
 };
+
+using wide_window    = string_offset_window<2, prefix_parser::slice_bytes>;
+using compact_window = string_offset_window<4, 132>;
 
 /**
  * @brief Fill unwritten offsets, including the terminal offset used to recover string lengths.
@@ -1168,9 +1172,10 @@ __device__ void fill_string_offset_tail(string_offset_page const& page,
  * @param window Shared-memory window to use
  * @param error_code Pointer to the error code to set if string data is corrupted
  */
+template <typename Window>
 __device__ void read_string_offsets_buffered(string_offset_page const& page,
                                              string_offset_warp const& warp,
-                                             string_offset_window& window,
+                                             Window& window,
                                              kernel_error::pointer error_code)
 {
   int32_t const lane = warp.thread_rank();
@@ -1182,9 +1187,9 @@ __device__ void read_string_offsets_buffered(string_offset_page const& page,
   while (parsed < page.num_values and page.bytes - cursor >= prefix_bytes) {
     auto const window_start = prefix_parser::window_start(page.data, cursor);
     warp.sync();  // Every lane is done with the previous window.
-    auto const window_bytes = prefix_parser::load_window(
+    auto const window_bytes = prefix_parser::load_window<Window::capacity>(
       warp, page.data, page.bytes, window_start, reinterpret_cast<uint8_t*>(window.data));
-    auto const [count, next] = prefix_parser::parse_window(
+    auto const [count, next] = prefix_parser::parse_window<Window::slice_size>(
       warp,
       window.data,
       window_start,
@@ -1286,7 +1291,8 @@ __device__ void read_string_offsets_sequential(string_offset_page const& page,
  * @param num_rows Number of rows to read starting from min_row
  * @param error_code Error code to set if string data is corrupted
  */
-CUDF_KERNEL void __launch_bounds__(string_offset_block_size)
+template <typename Window>
+CUDF_KERNEL void __launch_bounds__(Window::block_size)
   preprocess_string_offsets_kernel(device_span<PageInfo const> pages,
                                    device_span<ColumnChunkDesc const> chunks,
                                    device_span<size_t const> page_string_offset_indices,
@@ -1302,14 +1308,14 @@ CUDF_KERNEL void __launch_bounds__(string_offset_block_size)
                                          decode_kernel_mask::STRING_STREAM_SPLIT_NESTED,
                                          decode_kernel_mask::STRING_STREAM_SPLIT_LIST);
   __shared__ __align__(16) string_offset_scan_state state;
-  __shared__ string_offset_page pages_to_process[string_offset_warps];
-  __shared__ string_offset_window windows[string_offset_warps];
+  __shared__ string_offset_page pages_to_process[Window::warps];
+  __shared__ Window windows[Window::warps];
 
   auto const block = cg::this_thread_block();
   auto const warp  = cg::tiled_partition<cudf::detail::warp_size>(block);
 
-  for (int32_t slot = 0; slot < string_offset_warps; ++slot) {
-    uint32_t const page_idx = block.group_index().x * string_offset_warps + slot;
+  for (int32_t slot = 0; slot < Window::warps; ++slot) {
+    uint32_t const page_idx = block.group_index().x * Window::warps + slot;
     cg::invoke_one(block, [&] { pages_to_process[slot] = {nullptr, nullptr, 0, 0, 0, false}; });
     if (page_idx < pages.size() && (page_mask.empty() || page_mask[page_idx])) {
       auto* const pp    = &pages[page_idx];
@@ -1383,9 +1389,21 @@ void preprocess_string_offsets(cudf::detail::hostdevice_span<PageInfo> pages,
 {
   if (pages.size() == 0) { return; }
 
-  auto const num_blocks = cuda::ceil_div(pages.size(), size_t{string_offset_warps});
-  preprocess_string_offsets_kernel<<<num_blocks, string_offset_block_size, 0, stream.get()>>>(
-    pages, chunks, page_string_offset_indices, page_mask, min_row, num_rows, error_code);
+  auto const launch = [&]<typename Window>() {
+    auto const blocks = cuda::ceil_div(pages.size(), size_t{Window::warps});
+    preprocess_string_offsets_kernel<Window><<<blocks, Window::block_size, 0, stream.get()>>>(
+      pages, chunks, page_string_offset_indices, page_mask, min_row, num_rows, error_code);
+  };
+  // Wide windows shorten a single page's dependency chain. Once the wide blocks fill the GPU,
+  // compact windows fit more independent pages on each SM.
+  auto const resident_pages =
+    wide_window::warps * cudf::detail::max_resident_blocks(
+                           preprocess_string_offsets_kernel<wide_window>, wide_window::block_size);
+  if (pages.size() <= static_cast<size_t>(resident_pages)) {
+    launch.template operator()<wide_window>();
+  } else {
+    launch.template operator()<compact_window>();
+  }
   CUDF_CUDA_TRY(cudaGetLastError());
 }
 

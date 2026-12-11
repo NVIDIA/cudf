@@ -2710,6 +2710,7 @@ def test_csv_s3_category_older_single_get_api(tmp_path, monkeypatch):
     "selection",
     [
         "rows",
+        "max-rows",
         "offset",
         "initial",
         "empty",
@@ -2730,7 +2731,10 @@ def test_csv_s3_category_bounded_reads(
     options = {
         "dtype": [str, "category"] if positional else {"cat": "category"}
     }
-    if selection in {"rows", "changed", "empty"}:
+    if selection == "max-rows":
+        data = b"key,cat\n" + rows[: 17 * 8192]
+        options["nrows"] = np.iinfo(np.int32).max
+    elif selection in {"rows", "changed", "empty"}:
         data = (
             b'key,cat\n"' + b"q" * 66000 + b'\nblank",1.2-\n200,001\n' + rows
         )
@@ -2791,7 +2795,9 @@ def test_csv_s3_category_bounded_reads(
             return
         actual = cudf.read_csv(uri, filesystem=fs, **options)
     assert_eq(expected, actual)
-    if selection == "empty" and not positional:
+    if selection == "max-rows":
+        assert requests == [(0, len(data) - 1)]
+    elif selection == "empty" and not positional:
         assert requests == []
     else:
         assert (

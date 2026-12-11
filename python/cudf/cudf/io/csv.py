@@ -30,6 +30,7 @@ from cudf.core.index import CategoricalIndex
 from cudf.options import get_option
 from cudf.utils import ioutils
 from cudf.utils.dtypes import (
+    SIZE_TYPE_DTYPE,
     _maybe_convert_to_default_type,
     dtype_to_pylibcudf_type,
 )
@@ -125,7 +126,8 @@ def _snapshot_csv_windows(
         # if every subsequent row is blank or filtered by a comment.
         length = min(available, local_range[0] + size + padding + 1)
         return read(start, length), local_range
-    if nrows is None or nrows < 0:
+    # No representable table has an extra row beyond the size_type limit.
+    if nrows is None or nrows < 0 or nrows == np.iinfo(SIZE_TYPE_DTYPE).max:
         return read(start, available), local_range
 
     length = min(64 * 1024, available)

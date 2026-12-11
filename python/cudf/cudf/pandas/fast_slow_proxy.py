@@ -88,10 +88,6 @@ class _BlockState(IntEnum):
     TO_FAST = 1
     TO_FAST_ON_MIXED_TYPE_ERROR = 2
     TO_FAST_DUE_TO_MIXED_TYPE_ERROR = 3
-    TO_FAST_DUE_TO_UNSUPPORTED_OBSERVED = 4
-
-
-_GROUPBY_OBSERVED_ERROR = "observed parameter is not yet implemented"
 
 
 class _Unusable:
@@ -868,13 +864,6 @@ class _FastSlowProxy:
                 raise cudf.errors.MixedTypeError(
                     "Slow-to-fast transfer is blocked due to mixed types"
                 )
-            if (
-                transfer_block
-                is _BlockState.TO_FAST_DUE_TO_UNSUPPORTED_OBSERVED
-                and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
-                and not _env_get_bool("LOG_FAST_FALLBACK", False)
-            ):
-                raise NotImplementedError(_GROUPBY_OBSERVED_ERROR)
 
         try:
             self._fsproxy_wrapped = self._fsproxy_slow_to_fast()
@@ -1099,6 +1088,7 @@ class _IntermediateProxy(_FastSlowProxy):
     # (e.g. on a bare ``object.__new__`` instance before it is populated).
     _fsproxy_parents: Sequence[_FastSlowProxy] = ()
     _fsproxy_parent_ids: Sequence[int] = ()
+    _fast_rejection_reason: str | None = None
 
     @classmethod
     def _fsproxy_wrap(
@@ -1163,6 +1153,13 @@ class _IntermediateProxy(_FastSlowProxy):
         domain="cudf_pandas",
     )
     def _fsproxy_slow_to_fast(self) -> Any:
+        if (
+            self._fast_rejection_reason is not None
+            and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+            and not _env_get_bool("LOG_FAST_FALLBACK", False)
+        ):
+            # Replay would encounter the same unsupported call.
+            raise NotImplementedError(self._fast_rejection_reason)
         func, args, kwargs = self._method_chain
         args, kwargs = _fast_arg(args), _fast_arg(kwargs)
         return func(*args, **kwargs)
@@ -1192,7 +1189,11 @@ class _IntermediateProxy(_FastSlowProxy):
         return (
             _PickleConstructor(type(self)),
             (),
-            (pickled_wrapped_obj, pickled_method_chain),
+            (
+                pickled_wrapped_obj,
+                pickled_method_chain,
+                self._fast_rejection_reason,
+            ),
         )
 
     def __setstate__(self, state):
@@ -1204,6 +1205,7 @@ class _IntermediateProxy(_FastSlowProxy):
         unpickled_method_chain = pickle.loads(state[1])
         self._fsproxy_wrapped = unpickled_wrapped_obj
         self._method_chain = unpickled_method_chain
+        self._fast_rejection_reason = state[2] if len(state) > 2 else None
         self._fsproxy_parents = _collect_parent_proxies(unpickled_method_chain)
         self._fsproxy_record_parent_ids()
 
@@ -1315,9 +1317,16 @@ class _FastSlowAttribute:
 
     _attr: Any
 
-    def __init__(self, name: str, *, private: bool = False):
+    def __init__(
+        self,
+        name: str,
+        *,
+        private: bool = False,
+        fast_rejection: Callable[..., str | None] | None = None,
+    ):
         self._name = name
         self._private = private
+        self._fast_rejection = fast_rejection
         self._attr = None
         self._doc = None
         self._dir = None
@@ -1347,7 +1356,12 @@ class _FastSlowAttribute:
             if _is_function_or_method(slow_attr):
                 # The method proxy is shared by all receivers. The receiver's
                 # own fast conversion enforces its current transfer block.
-                self._attr = _MethodProxy(fast_attr, slow_attr)
+                if self._fast_rejection is None:
+                    self._attr = _MethodProxy(fast_attr, slow_attr)
+                else:
+                    self._attr = _CheckedMethodProxy(
+                        fast_attr, slow_attr, self._fast_rejection
+                    )
             else:
                 # for anything else, use a fast-slow attribute:
                 self._attr, _ = _fast_slow_function_call(
@@ -1441,6 +1455,30 @@ class _MethodProxy(_FunctionProxy):
         return self._fsproxy_slow.__qualname__
 
 
+class _CheckedMethodProxy(_MethodProxy):
+    """Check for a permanent GPU rejection using the original call arguments."""
+
+    def __init__(self, fast, slow, fast_rejection):
+        super().__init__(fast, slow)
+        self._fast_rejection = fast_rejection
+
+    def __call__(self, *args, **kwargs):
+        reason = self._fast_rejection(*args, **kwargs)
+        if reason is None:
+            return super().__call__(*args, **kwargs)
+        return _fast_slow_function_call(
+            call_operator, self, args, kwargs, _fast_rejection_reason=reason
+        )[0]
+
+    def __reduce__(self):
+        constructor, args, state = super().__reduce__()
+        return constructor, args, (*state, self._fast_rejection)
+
+    def __setstate__(self, state):
+        super().__setstate__(state[:2])
+        self._fast_rejection = state[2]
+
+
 def _assert_fast_slow_eq(left, right):
     if _is_final_type(type(left)) or type(left) in NUMPY_TYPES:
         assert_eq(left, right)
@@ -1510,6 +1548,7 @@ def _fast_slow_function_call(
     func: Callable,
     /,
     *args,
+    _fast_rejection_reason: str | None = None,
     **kwargs,
 ) -> Any:
     """
@@ -1525,22 +1564,14 @@ def _fast_slow_function_call(
     fast = False
     block_transfer_to_fast = False
     skipped_fast = False
-    unsupported_observed = False
     try:
-        if (
-            func is call_operator
-            and args[2]
-            and args[2].get("observed") is False
-            and (
-                args[0]._fsproxy_fast is cudf.DataFrame.groupby
-                or args[0]._fsproxy_fast is cudf.Series.groupby
-            )
-            and not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
-            and not _env_get_bool("LOG_FAST_FALLBACK", False)
-        ):
-            # cuDF rejects this option regardless of the grouping keys or data.
-            unsupported_observed = True
-            raise NotImplementedError(_GROUPBY_OBSERVED_ERROR)
+        if _fast_rejection_reason is not None:
+            if _env_get_bool(
+                "CUDF_PANDAS_FAIL_ON_FALLBACK", False
+            ) or _env_get_bool("LOG_FAST_FALLBACK", False):
+                _fast_rejection_reason = None
+            else:
+                raise NotImplementedError(_fast_rejection_reason)
         if (
             func is call_operator
             and type(args[0]._fsproxy_fast) is _Unusable
@@ -1612,11 +1643,10 @@ def _fast_slow_function_call(
             with disable_module_accelerator():
                 result = func(*slow_args, **slow_kwargs)
     result = _maybe_wrap_result(result, func, *args, **kwargs)
-    if unsupported_observed and isinstance(result, _IntermediateProxy):
-        # Replaying this grouping on GPU would reject the same option.
-        result.set_transfer_block_state(
-            _BlockState.TO_FAST_DUE_TO_UNSUPPORTED_OBSERVED
-        )
+    if _fast_rejection_reason is not None and isinstance(
+        result, _IntermediateProxy
+    ):
+        result._fast_rejection_reason = _fast_rejection_reason
     if (block_transfer_to_fast or skipped_fast) and isinstance(
         result, _FastSlowProxy
     ):

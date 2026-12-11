@@ -296,6 +296,12 @@ public class Cuda {
   static native void freePinned(long ptr) throws CudaException;
 
   /**
+   * Delete a native {@code cuda::device_buffer<std::byte>}.
+   * @param cudaBufferAddress host address of the native buffer
+   */
+  static native void freeDeviceBuffer(long cudaBufferAddress) throws CudaException;
+
+  /**
    * Copies bytes between buffers using the default CUDA stream.
    * The copy has completed when this returns, but the memory copy could overlap with
    * operations occurring on other streams.

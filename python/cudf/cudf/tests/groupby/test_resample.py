@@ -425,3 +425,59 @@ def test_selected_resample_undefined_sum(selection, with_empty_bin, dtype):
         with np.errstate(invalid="ignore"):
             expected = reduce(frame)
         assert_eq(reduce(cudf.from_pandas(frame)), expected)
+
+
+@pytest.mark.parametrize(
+    "operation, second_value", [("sum", -np.inf), ("prod", 0.0)]
+)
+@pytest.mark.parametrize("with_empty_bin", [False, True])
+def test_resample_all_null_and_undefined_arithmetic(
+    operation, second_value, with_empty_bin
+):
+    final_day = "2024-01-04" if with_empty_bin else "2024-01-03"
+    pdf = pd.DataFrame(
+        {"v": pd.array([np.inf, second_value, None, 5.0], dtype="Float64")},
+        index=pd.DatetimeIndex(
+            ["2024-01-01", "2024-01-01", "2024-01-02", final_day]
+        ),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context(
+            "future.distinguish_nan_and_na",
+            False,
+            "future.infer_freq_returns_offset",
+            False,
+        )
+        if PANDAS_GE_31
+        else nullcontext(),
+        np.errstate(invalid="ignore"),
+    ):
+        expected = pdf.resample("D")
+        got = cudf.from_pandas(pdf).resample("D")
+        assert_eq(
+            got.agg(result=("v", operation)),
+            expected.agg(result=("v", operation)),
+        )
+        for min_count in (0, 1, 2):
+            assert_eq(
+                getattr(got["v"], operation)(min_count=min_count),
+                getattr(expected["v"], operation)(min_count=min_count),
+            )
+
+
+def test_resample_duration_sum_observed_null_and_empty_bin():
+    pdf = pd.DataFrame(
+        {"v": pd.array([None, pd.Timedelta(days=3)], dtype="timedelta64[us]")},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        assert_eq(
+            cudf.from_pandas(pdf).resample("D").agg(total=("v", "sum")),
+            pdf.resample("D").agg(total=("v", "sum")),
+        )

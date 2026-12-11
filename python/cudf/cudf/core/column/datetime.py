@@ -819,7 +819,7 @@ class DatetimeColumn(TemporalBaseColumn):
             if part == "%Y":
                 chunks.append("")
             else:
-                chunks[-1] += {"%N": "%9f", "%": "%%"}.get(part, part)
+                chunks[-1] += "%%" if part == "%" else part
         if len(chunks) == 1 and format:
             return self._strftime_native(chunks[0], dtype)
         year = (
@@ -843,6 +843,18 @@ class DatetimeColumn(TemporalBaseColumn):
         )
 
     def _strftime_native(self, format: str, dtype: DtypeObj) -> StringColumn:
+        if (
+            PANDAS_GE_31
+            and "%N" in format
+            and cudf.get_option("mode.pandas_compatible")
+            and not isinstance(self.dtype, pd.ArrowDtype)
+        ):
+            # Consume escaped percent pairs before translating nanoseconds.
+            format = re.sub(
+                r"%%|%N",
+                lambda match: "%9f" if match[0] == "%N" else "%%",
+                format,
+            )
         if re.search("%[aAbB]", format):
             names = self._strftime_names
         else:

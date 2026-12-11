@@ -64,8 +64,8 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
   CUDF_EXPECTS(parser.output_type().id() == type_id::BOOL8,
                "The expression must produce a Boolean output.");
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   detail::grid_1d const config(left.num_rows(), DEFAULT_JOIN_BLOCK_SIZE);
   auto const shmem_size_per_block = parser.shmem_per_thread * config.num_threads_per_block;
@@ -77,7 +77,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
     join_size = *output_size;
   } else {
     // Allocate storage for the counter used to get the size of the join output
-    cudf::detail::device_scalar<std::size_t> size(0, stream, mr.get_output_mr());
+    cudf::detail::device_scalar<std::size_t> size(0, stream, mr.get_temporary_mr());
     if (has_nulls) {
       compute_conditional_join_output_size<DEFAULT_JOIN_BLOCK_SIZE, true>
         <<<config.num_blocks, config.num_threads_per_block, shmem_size_per_block, stream.get()>>>(
@@ -92,8 +92,7 @@ std::unique_ptr<rmm::device_uvector<size_type>> conditional_join_anti_semi(
     join_size = size.value(stream);
   }
 
-  cudf::detail::device_scalar<std::size_t> write_index(
-    0, stream, cudf::get_current_device_resource_ref());
+  cudf::detail::device_scalar<std::size_t> write_index(0, stream, mr.get_temporary_mr());
 
   auto left_indices =
     std::make_unique<rmm::device_uvector<size_type>>(join_size, stream, mr.get_output_mr());
@@ -184,8 +183,8 @@ conditional_join(table_view const& left,
                "The expression must produce a boolean output.",
                cudf::data_type_error);
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   // For inner joins we support optimizing the join by launching one thread for
   // whichever table is larger rather than always using the left table.
@@ -202,7 +201,7 @@ conditional_join(table_view const& left,
     join_size = *output_size;
   } else {
     // Allocate storage for the counter used to get the size of the join output
-    cudf::detail::device_scalar<std::size_t> size(0, stream, mr.get_output_mr());
+    cudf::detail::device_scalar<std::size_t> size(0, stream, mr.get_temporary_mr());
     if (has_nulls) {
       compute_conditional_join_output_size<DEFAULT_JOIN_BLOCK_SIZE, true>
         <<<config.num_blocks, config.num_threads_per_block, shmem_size_per_block, stream.get()>>>(
@@ -239,8 +238,7 @@ conditional_join(table_view const& left,
       std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
   }
 
-  cudf::detail::device_scalar<std::size_t> write_index(
-    0, stream, cudf::get_current_device_resource_ref());
+  cudf::detail::device_scalar<std::size_t> write_index(0, stream, mr.get_temporary_mr());
 
   auto left_indices =
     std::make_unique<rmm::device_uvector<size_type>>(join_size, stream, mr.get_output_mr());
@@ -344,8 +342,8 @@ std::size_t compute_conditional_join_output_size(table_view const& left,
                "The expression must produce a boolean output.",
                cudf::data_type_error);
 
-  auto left_table  = table_device_view::create(left, stream);
-  auto right_table = table_device_view::create(right, stream);
+  auto left_table  = table_device_view::create(left, stream, mr.as_temporary());
+  auto right_table = table_device_view::create(right, stream, mr.as_temporary());
 
   // For inner joins we support optimizing the join by launching one thread for
   // whichever table is larger rather than always using the left table.
@@ -355,7 +353,7 @@ std::size_t compute_conditional_join_output_size(table_view const& left,
   auto const shmem_size_per_block = parser.shmem_per_thread * config.num_threads_per_block;
 
   // Allocate storage for the counter used to get the size of the join output
-  cudf::detail::device_scalar<std::size_t> size(0, stream, mr.get_output_mr());
+  cudf::detail::device_scalar<std::size_t> size(0, stream, mr.get_temporary_mr());
 
   // Determine number of output rows without actually building the output to simply
   // find what the size of the output will be.

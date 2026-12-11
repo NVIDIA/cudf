@@ -18,13 +18,6 @@ Accept a PR link or number, a checked-out PR, or a local diff.
 - Use available GitHub tools or authenticated gh without printing credentials.
   If authentication fails, stop and report it. If those tools are unavailable,
   use the public PR diff or REST API, or fetch the PR ref from a cuDF remote.
-- Read the root REVIEW_GUIDELINES.md and the guides applicable to the changed paths,
-  including package-specific guides under python/pylibcudf and python/cudf_polars
-  when present.
-  For libcudf conventions, the authority is
-  cpp/doxygen/developer_guide/DEVELOPER_GUIDE.md. Consult TESTING.md,
-  BENCHMARKING.md, DOCUMENTATION.md, or PROFILING.md there when relevant.
-  Keep code-review policy in those shared guides, which CodeRabbit also consumes.
 
 For example, with GitHub CLI:
 
@@ -32,6 +25,27 @@ For example, with GitHub CLI:
 gh pr view <PR_NUMBER> --repo NVIDIA/cudf --json title,body,baseRefOid,headRefOid,files,statusCheckRollup
 gh pr diff <PR_NUMBER> --repo NVIDIA/cudf
 ```
+
+### Review guides
+
+Read every guide in the table whose pattern matches a changed file. Read each
+guide once, even if several files match it. Also consult DOCUMENTATION.md or
+PROFILING.md in cpp/doxygen/developer_guide/ when the review checks Doxygen or
+measures performance. Keep code-review policy in those shared guides, which
+CodeRabbit also consumes.
+
+| Changed path | Guides |
+|---|---|
+| any file | `REVIEW_GUIDELINES.md` |
+| `cpp/**` | `cpp/REVIEW_GUIDELINES.md`, `cpp/doxygen/developer_guide/DEVELOPER_GUIDE.md` |
+| `cpp/tests/**` | `cpp/doxygen/developer_guide/TESTING.md` |
+| `cpp/benchmarks/**` | `cpp/doxygen/developer_guide/BENCHMARKING.md` |
+| `python/**` | `python/REVIEW_GUIDELINES.md` |
+| `python/pylibcudf/**` | `python/pylibcudf/REVIEW_GUIDELINES.md` |
+| `python/cudf/**` | `python/cudf/REVIEW_GUIDELINES.md` |
+| `python/cudf/cudf/pandas/**` | `python/cudf/cudf/pandas/REVIEW_GUIDELINES.md` |
+| `python/cudf_polars/**` | `python/cudf_polars/REVIEW_GUIDELINES.md` |
+| `python/dask_cudf/**` | `python/dask_cudf/REVIEW_GUIDELINES.md` |
 
 ## Investigation
 
@@ -59,6 +73,9 @@ for local diffs) with this structure:
 ```markdown
 **Base:** compared revision
 **Head:** reviewed revision, including any uncommitted changes
+
+## Guides applied
+Each guide read from the table in "Review guides".
 
 ## Findings
 List findings by severity, or state "No findings".

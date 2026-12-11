@@ -3579,7 +3579,7 @@ NODEIDS_THAT_FAIL = {
     if not PANDAS_GE_31
     else None,
     "tests/series/indexing/test_setitem.py::TestSetitemTimedelta64IntoNumeric::test_series_where[int]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemWithExpansion::test_setitem_enlarge_with_na[na5-target_na5-int64-object-2-False]": "AssertionError: Attributes of Series are different",
+    "tests/series/indexing/test_setitem.py::TestSetitemWithExpansion::test_setitem_enlarge_with_na[na5-target_na5-int64-object-2-False]": "Appending NaT at a new integer label converts the int64 Series to float64 instead of pandas object dtype",
     "tests/series/indexing/test_setitem.py::test_setitem_scalar_into_readonly_backing_data": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::test_setitem_slice_into_readonly_backing_data": "TODO: Add a reason for failure",
     "tests/series/indexing/test_where.py::test_where_inplace": "assert None is 0    0.189053382\n1            NaN\n2            NaN\n3            NaN\n4    1.799707383\ndtype: float64",

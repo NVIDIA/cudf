@@ -15,8 +15,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 #include <cuda/std/limits>
 #include <cuda/stream>
@@ -145,11 +143,11 @@ struct join_match_context {
   friend struct detail::join_match_state;
 
   join_match_context(table_view left_table,
-                     std::unique_ptr<rmm::device_uvector<size_type>> match_counts,
+                     std::unique_ptr<cuda::device_buffer<size_type>> match_counts,
                      std::unique_ptr<detail::join_match_state> state);
 
   table_view _left_table;                                         ///< Left table of the join
-  std::unique_ptr<rmm::device_uvector<size_type>> _match_counts;  ///< Per-row match counts
+  std::unique_ptr<cuda::device_buffer<size_type>> _match_counts;  ///< Per-row match counts
   std::unique_ptr<detail::join_match_state> _state;               ///< Join-specific cached state
 };
 
@@ -203,8 +201,8 @@ struct join_partition_context {
  * the result of performing an inner join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 inner_join(cudf::table_view const& left_keys,
            cudf::table_view const& right_keys,
            null_equality compare_nulls = null_equality::EQUAL,
@@ -244,8 +242,8 @@ inner_join(cudf::table_view const& left_keys,
  * the result of performing a left join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 left_join(cudf::table_view const& left_keys,
           cudf::table_view const& right_keys,
           null_equality compare_nulls = null_equality::EQUAL,
@@ -285,8 +283,8 @@ left_join(cudf::table_view const& left_keys,
  * the result of performing a full join between two tables with `left_keys` and `right_keys`
  * as the join keys .
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 full_join(cudf::table_view const& left_keys,
           cudf::table_view const& right_keys,
           null_equality compare_nulls = null_equality::EQUAL,
@@ -398,11 +396,11 @@ std::unique_ptr<cudf::table> cross_join(
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *
- * @return A pair of device vectors [filtered_left_indices, filtered_right_indices]
+ * @return A pair of device buffers [filtered_left_indices, filtered_right_indices]
  *         corresponding to rows that satisfy the join semantics and predicate.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices(cudf::table_view const& left,
                     cudf::table_view const& right,
                     cudf::device_span<size_type const> left_indices,
@@ -542,11 +540,11 @@ filter_join_indices_output_size(
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *
- * @return A pair of device vectors [filtered_left_indices, filtered_right_indices]
+ * @return A pair of device buffers [filtered_left_indices, filtered_right_indices]
  *         corresponding to rows that satisfy the join semantics and predicate.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,
@@ -588,10 +586,10 @@ filter_join_indices_jit(cudf::table_view const& left,
  * @param stream CUDA stream used for kernel launches and memory operations.
  * @param mr Device memory resource used to allocate output indices.
  *
- * @return A pair of device vectors [filtered_left_indices, filtered_right_indices].
+ * @return A pair of device buffers [filtered_left_indices, filtered_right_indices].
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit_lto(cudf::table_view const& left,
                             cudf::table_view const& right,
                             cudf::device_span<size_type const> left_indices,
@@ -625,10 +623,10 @@ filter_join_indices_jit_lto(cudf::table_view const& left,
  * @param fragments Device modules defining the called functions; linked together
  * @param stream CUDA stream for operations
  * @param mr Device memory resource
- * @return A pair of device vectors [filtered_left_indices, filtered_right_indices]
+ * @return A pair of device buffers [filtered_left_indices, filtered_right_indices]
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 filter_join_indices_jit(cudf::table_view const& left,
                         cudf::table_view const& right,
                         cudf::device_span<size_type const> left_indices,

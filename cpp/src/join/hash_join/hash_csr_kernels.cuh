@@ -18,7 +18,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/resource_ref.hpp>
 
 #include <cub/block/block_reduce.cuh>
@@ -47,11 +46,13 @@ using hash_csr_primitive_equal = primitive_pair_equal;
 using hash_csr_non_nested_equal =
   pair_equal<decltype(std::declval<cudf::detail::row::equality::two_table_comparator const&>()
                         .template equal_to<false>(std::declval<hash_csr_dynamic_nulls>(),
-                                                  std::declval<null_equality>()))>;
+                                                  std::declval<null_equality>(),
+                                                  hash_csr_physical_equality_comparator{}))>;
 using hash_csr_nested_equal =
   pair_equal<decltype(std::declval<cudf::detail::row::equality::two_table_comparator const&>()
                         .template equal_to<true>(std::declval<hash_csr_dynamic_nulls>(),
-                                                 std::declval<null_equality>()))>;
+                                                 std::declval<null_equality>(),
+                                                 hash_csr_physical_equality_comparator{}))>;
 
 constexpr thread_index_type hash_csr_block_size = 256;
 constexpr thread_index_type hash_csr_warps_per_block =
@@ -340,16 +341,16 @@ CUDF_EXTERN_HASH_CSR_PROBE_COUNT(true, hash_csr_nested_equal, hash_csr_row_hashe
  * @return One offset per probe row plus the end offset, and the total number of output pairs
  */
 std::pair<cuda::device_buffer<cuda::std::int64_t>, std::size_t> hash_csr_match_offsets(
-  device_span<size_type const> match_counts, cuda::stream_ref stream);
+  device_span<size_type const> match_counts, cuda::stream_ref stream, cudf::memory_resources mr);
 
 /**
  * @brief Emits the row index pairs of the probe rows from their output offsets and matching
  * groups
  *
- * Each output holds `output_size` pairs and has room for `extra_capacity` more elements.
+ * Each output holds `output_size` pairs followed by `extra_capacity` uninitialized elements.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_csr_retrieve(bool is_outer,
                   std::size_t output_size,
                   device_span<cuda::std::int64_t const> offsets,

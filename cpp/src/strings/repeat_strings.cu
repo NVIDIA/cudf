@@ -10,6 +10,7 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
 #include <cudf/strings/detail/utilities.cuh>
 #include <cudf/strings/repeat_strings.hpp>
@@ -18,10 +19,15 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
+#include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/algorithm.max.h>
+#include <cuda/std/cstring>
 #include <cuda/stream>
 #include <thrust/transform.h>
+
+#include <algorithm>
+#include <limits>
 
 namespace cudf {
 namespace strings {
@@ -43,13 +49,14 @@ std::unique_ptr<string_scalar> repeat_string(string_scalar const& input,
 
   auto const str_size = input.size();
   auto const iter     = cuda::counting_iterator<cudf::size_type>{0};
-  auto buff           = rmm::device_buffer(repeat_times * input.size(), stream, mr.get_output_mr());
+  auto buff           = cuda::device_buffer<std::byte>(
+    stream, mr.get_output_mr(), repeat_times * input.size(), cuda::no_init);
 
   // Pull data from the input string into each byte of the output string.
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     iter,
                     iter + repeat_times * str_size,
-                    static_cast<char*>(buff.data()),
+                    reinterpret_cast<char*>(buff.data()),
                     [in_ptr = input.data(), str_size] __device__(auto const idx) {
                       return in_ptr[idx % str_size];
                     });
@@ -77,7 +84,7 @@ auto generate_empty_output(strings_column_view const& input,
 
   return make_strings_column(strings_count,
                              std::move(offsets_column),
-                             rmm::device_buffer{},
+                             cuda::device_buffer<char>{stream, mr.get_output_mr()},
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
@@ -86,12 +93,15 @@ auto generate_empty_output(strings_column_view const& input,
  * @brief Functor to compute output string sizes and repeat the input strings.
  *
  * This functor is called only when `repeat_times > 0`. In addition, the total number of threads
- * running this functor is `repeat_times * strings_count` (instead of `string_count`) for maximizing
- * parallelism and better load-balancing.
+ * running this functor is `threads_per_row * strings_count` (instead of `string_count`) for
+ * maximizing parallelism and better load-balancing. The `threads_per_row` is normally
+ * `repeat_times` but is reduced if needed so the total number of threads fits in a size_type.
+ * Each thread then copies every `threads_per_row`-th repetition of its string.
  */
 struct compute_size_and_repeat_fn {
   column_device_view const strings_dv;
   size_type const repeat_times;
+  size_type const threads_per_row;  // in range [1, repeat_times]
   bool const has_nulls;
   size_type* d_sizes;
   char* d_chars;
@@ -100,30 +110,34 @@ struct compute_size_and_repeat_fn {
   /**
    * @brief Called by make_strings_children to build output
    *
-   * @param idx Thread index in the range [0,repeat_times * strings_count)
+   * @param idx Thread index in the range [0,threads_per_row * strings_count)
    * @param d_sizes Return output size here in 1st call (d_chars==nullptr)
    * @param d_chars Write output here in 2nd call
    * @param d_offsets Offsets to address output row within d_chars
    */
   __device__ void operator()(size_type idx) const noexcept
   {
-    auto const str_idx    = idx / repeat_times;  // value cycles in [0, string_count)
-    auto const repeat_idx = idx % repeat_times;  // value cycles in [0, repeat_times)
+    auto const str_idx    = idx / threads_per_row;  // value cycles in [0, string_count)
+    auto const thread_idx = idx % threads_per_row;  // value cycles in [0, threads_per_row)
     auto const is_valid   = !has_nulls || strings_dv.is_valid_nocheck(str_idx);
 
-    if (!d_chars && repeat_idx == 0) {
+    if (!d_chars && thread_idx == 0) {
       d_sizes[str_idx] =
         is_valid ? repeat_times * strings_dv.element<string_view>(str_idx).size_bytes() : 0;
     }
 
-    // Each input string will be copied by `repeat_times` threads into the output string.
+    // Each input string is copied `repeat_times` times into the output string by
+    // `threads_per_row` threads with each thread copying every `threads_per_row`-th repetition.
     if (d_chars && is_valid) {
       auto const d_str    = strings_dv.element<string_view>(str_idx);
       auto const str_size = d_str.size_bytes();
       if (str_size > 0) {
-        auto const input_ptr  = d_str.data();
-        auto const output_ptr = d_chars + d_offsets[str_idx] + repeat_idx * str_size;
-        std::memcpy(output_ptr, input_ptr, str_size);
+        auto const input_ptr = d_str.data();
+        auto const d_output  = d_chars + d_offsets[str_idx];
+        for (int64_t repeat_idx = thread_idx; repeat_idx < repeat_times;
+             repeat_idx += threads_per_row) {
+          cuda::std::memcpy(d_output + repeat_idx * str_size, input_ptr, str_size);
+        }
       }
     }
   }
@@ -148,14 +162,18 @@ std::unique_ptr<column> repeat_strings(strings_column_view const& input,
   // If `repeat_times == 1`, just make a copy of the input.
   if (repeat_times == 1) { return std::make_unique<column>(input.parent(), stream, mr); }
 
-  auto const strings_dv_ptr = column_device_view::create(input.parent(), stream);
-  auto const fn = compute_size_and_repeat_fn{*strings_dv_ptr, repeat_times, input.has_nulls()};
+  auto const strings_dv_ptr = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  // Limit the threads per row so the total number of threads does not overflow size_type.
+  auto const threads_per_row =
+    std::min(repeat_times, std::numeric_limits<size_type>::max() / strings_count);
+  auto const fn =
+    compute_size_and_repeat_fn{*strings_dv_ptr, repeat_times, threads_per_row, input.has_nulls()};
 
   auto [offsets_column, chars] =
-    make_strings_children(fn, strings_count * repeat_times, strings_count, stream, mr);
+    make_strings_children(fn, strings_count * threads_per_row, strings_count, stream, mr);
   return make_strings_column(strings_count,
                              std::move(offsets_column),
-                             chars.release(),
+                             std::move(chars),
                              input.null_count(),
                              cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }
@@ -225,8 +243,9 @@ std::unique_ptr<column> repeat_strings(strings_column_view const& input,
   auto const strings_count = input.size();
   if (strings_count == 0) { return make_empty_column(type_id::STRING); }
 
-  auto const strings_dv_ptr      = column_device_view::create(input.parent(), stream);
-  auto const repeat_times_dv_ptr = column_device_view::create(repeat_times, stream);
+  auto const strings_dv_ptr = column_device_view::create(input.parent(), stream, mr.as_temporary());
+  auto const repeat_times_dv_ptr =
+    column_device_view::create(repeat_times, stream, mr.as_temporary());
   auto const repeat_times_iter =
     cudf::detail::indexalator_factory::make_input_iterator(repeat_times);
   auto const fn =
@@ -245,7 +264,7 @@ std::unique_ptr<column> repeat_strings(strings_column_view const& input,
     cudf::detail::bitmask_and(table_view{{input.parent(), repeat_times}}, stream, mr);
 
   return make_strings_column(
-    strings_count, std::move(offsets_column), chars.release(), null_count, std::move(null_mask));
+    strings_count, std::move(offsets_column), std::move(chars), null_count, std::move(null_mask));
 }
 }  // namespace detail
 

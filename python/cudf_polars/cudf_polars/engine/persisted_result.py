@@ -46,8 +46,8 @@ from cudf_polars.containers.datatype import _contains_dtype
 from cudf_polars.dsl.translate import Translator
 from cudf_polars.engine import rank_local_store
 from cudf_polars.engine.core import (
+    _evaluate_on_rank_context,
     drop_if_replicated,
-    evaluate_on_rank,
     is_duplicated_output,
     raise_for_translation_errors,
 )
@@ -65,7 +65,7 @@ if TYPE_CHECKING:
     from cudf_polars.containers import DataFrame
     from cudf_polars.dsl.ir import IR
     from cudf_polars.engine.core import StreamingEngine
-    from cudf_polars.quent._context import QuentQueryWorkerState
+    from cudf_polars.quent._runtime import QuentWorkerRuntime
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -83,7 +83,7 @@ def evaluate_and_persist(
     query_id: uuid.UUID,
     *,
     deduplicate_replicated: bool,
-    quent_query_worker_state: QuentQueryWorkerState | None = None,
+    quent_worker_runtime: QuentWorkerRuntime | None = None,
 ) -> int:
     """
     Evaluate ``ir`` on this rank and store the GPU-persisted result.
@@ -112,31 +112,32 @@ def evaluate_and_persist(
     deduplicate_replicated
         Whether to empty a duplicated output on non-root ranks so the partitions
         can be concatenated into a single copy on collect.
-    quent_query_worker_state
-        Worker-local Quent state for this query, or ``None`` when tracing is
-        disabled.
+    quent_worker_runtime
+        Worker-local Quent runtime, required when tracing is enabled in
+        ``config_options``.
 
     Returns
     -------
     This rank's index within the cluster (``comm.rank``).
     """
-    gpu_df, metadata = evaluate_on_rank(
+    with _evaluate_on_rank_context(
         ctx,
         comm,
         py_executor,
         ir,
         config_options,
-        quent_query_worker_state=quent_query_worker_state,
+        quent_worker_runtime=quent_worker_runtime,
         query_id=query_id,
-    )
-    if deduplicate_replicated:
-        gpu_df = drop_if_replicated(gpu_df, comm.rank, metadata)
-    rank_local_store.open_store(uid).put(
-        query_id,
-        comm.rank,
-        gpu_df,
-        duplicated=is_duplicated_output(metadata) and not deduplicate_replicated,
-    )
+    ) as result:
+        gpu_df, metadata = result
+        if deduplicate_replicated:
+            gpu_df = drop_if_replicated(gpu_df, comm.rank, metadata)
+        rank_local_store.open_store(uid).put(
+            query_id,
+            comm.rank,
+            gpu_df,
+            duplicated=is_duplicated_output(metadata) and not deduplicate_replicated,
+        )
     return comm.rank
 
 
@@ -442,6 +443,9 @@ class PersistedQueryResult:
     also be released explicitly via :meth:`release` or the context-manager
     protocol.
 
+    Implements the Polars ``QueryResult`` protocol. Its :attr:`head` and
+    :attr:`n_rows_total` are not supported yet and are ``None`` for now.
+
     Parameters
     ----------
     backend
@@ -485,6 +489,25 @@ class PersistedQueryResult:
     def __exit__(self, *exc: object) -> None:
         """Release the persisted partitions on scope exit."""
         self.release()
+
+    @property
+    def head(self) -> pl.DataFrame | None:
+        """
+        The first rows of the result.
+
+        Not supported yet, so this is ``None`` for now. Use :meth:`lazy` to
+        read the result.
+        """
+        return None
+
+    @property
+    def n_rows_total(self) -> int | None:
+        """
+        The total number of rows in the result.
+
+        Not supported yet, so this is ``None`` for now.
+        """
+        return None
 
     def take_local(self, rank: int) -> DataFrame:
         """
@@ -568,6 +591,7 @@ def execute_persisted_query(
     lf: pl.LazyFrame,
     backend: PersistedBackend,
     uid: str,
+    optimizations: pl.QueryOptFlags | None = None,
 ) -> PersistedQueryResult:
     """
     Translate ``lf``, evaluate it via ``backend``, and return a persisted result.
@@ -582,12 +606,18 @@ def execute_persisted_query(
         Engine hook that evaluates and stores each rank's partition.
     uid
         The producing engine's store identifier.
+    optimizations
+        Optimization passes to apply to ``lf`` before translation. If ``None``,
+        the optimizations already set on ``lf`` apply.
 
     Returns
     -------
     A persisted query result referencing the producing ranks.
     """
-    translator = Translator(lf._ldf.visit(), engine)
+    ldf = lf._ldf
+    if optimizations is not None:
+        ldf = ldf.with_optimizations(optimizations._pyoptflags)
+    translator = Translator(ldf.visit(), engine)
     ir = translator.translate_ir()
     raise_for_translation_errors(translator)
     if any(

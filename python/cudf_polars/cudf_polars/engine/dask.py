@@ -78,7 +78,6 @@ if TYPE_CHECKING:
     from cudf_polars.engine.core import T
     from cudf_polars.engine.options import StreamingOptions
     from cudf_polars.engine.persisted_result import PersistedQueryResult
-    from cudf_polars.quent._context import QuentQueryWorkerState
     from cudf_polars.streaming.parallel import ConfigOptions
     from cudf_polars.utils.config import StreamingExecutor
 
@@ -190,12 +189,6 @@ def _worker_evaluate_persisted(
         raise RuntimeError(
             "_setup_worker must be called before _worker_evaluate_persisted"
         )
-    quent_query_worker_state = None
-    if config_options.executor.quent_context is not None:
-        assert mp_ctx.quent_worker_runtime is not None
-        quent_query_worker_state = mp_ctx.quent_worker_runtime.query_worker_state(
-            query_id
-        )
     return persisted_result.evaluate_and_persist(
         uid,
         mp_ctx.ctx,
@@ -204,10 +197,10 @@ def _worker_evaluate_persisted(
         ir,
         config_options,
         query_id,
-        # Partitions are gathered to the client and concatenated, so a duplicated
-        # output is deduplicated to a single copy.
+        # Partitions are gathered to the client and concatenated, so a
+        # duplicated output is deduplicated to a single copy.
         deduplicate_replicated=True,
-        quent_query_worker_state=quent_query_worker_state,
+        quent_worker_runtime=mp_ctx.quent_worker_runtime,
     )
 
 
@@ -471,6 +464,7 @@ def _update_quent_on_worker(
             mp_ctx.quent_worker_runtime = None
     if quent_context is not None and collector_address is not None:
         assert mp_ctx.comm is not None
+        assert mp_ctx.ctx is not None
         worker_id = uuid.uuid4()
         mp_ctx.quent_worker_runtime = QuentWorkerRuntime.create(
             quent_context,
@@ -479,6 +473,7 @@ def _update_quent_on_worker(
             rank=mp_ctx.comm.rank,
             nranks=mp_ctx.comm.nranks,
             instance_name=f"DaskWorker-rank{mp_ctx.comm.rank}",
+            buffer_resource=mp_ctx.ctx.br(),
         )
 
 
@@ -507,17 +502,23 @@ def _teardown_worker(
         if mp_ctx.kvikio_monitor is not None:
             mp_ctx.kvikio_monitor.stop()
             mp_ctx.kvikio_monitor = None
-        # Drop this engine's persisted partitions before the Context is torn down,
-        # so they don't outlive their allocator.
-        rank_local_store.close_store(uid)
-        if mp_ctx.py_executor is not None:
-            mp_ctx.py_executor.shutdown(wait=True, cancel_futures=True)
-        # Shut down the Context explicitly on the same thread that
-        # constructed it.
         try:
+            # Stop Python producers before the Quent runtime disables BufferResource
+            # recording, then tear down the Context on its constructing thread.
+            steps: list[Callable[[], object]] = []
+            if mp_ctx.py_executor is not None:
+                py_executor = mp_ctx.py_executor
+                steps.append(
+                    lambda: py_executor.shutdown(wait=True, cancel_futures=True)
+                )
+            steps.append(lambda: rank_local_store.close_store(uid))
+            if mp_ctx.quent_worker_runtime is not None:
+                steps.append(mp_ctx.quent_worker_runtime.close)
             if mp_ctx.ctx is not None:
-                mp_ctx.ctx.shutdown()
+                steps.append(mp_ctx.ctx.shutdown)
+            run_cleanup_steps("Dask worker teardown failed", *steps)
         finally:
+            mp_ctx.quent_worker_runtime = None
             mp_ctx.ctx = None
             mp_ctx.comm = None
             mp_ctx.base_mr = None
@@ -626,6 +627,8 @@ def _reset_worker(
     )
     mp_ctx.mr = mp_ctx.ctx.br().device_mr_adaptor()
     rmm.mr.set_current_device_resource(mp_ctx.mr)
+    if mp_ctx.quent_worker_runtime is not None:
+        mp_ctx.quent_worker_runtime._record_current_memory_limits(mp_ctx.ctx.br())
 
 
 def _get_cluster_info(
@@ -753,7 +756,6 @@ def _worker_evaluate(
     uid: str,
     collect_metadata: bool = False,
     query_id: uuid.UUID,
-    quent_context: cudf_polars.quent.QuentConfig | None = None,
     dask_worker: distributed.Worker | None = None,
 ) -> tuple[int, pl.DataFrame, list[ChannelMetadata] | None]:
     """
@@ -778,8 +780,6 @@ def _worker_evaluate(
         Unique identifier for the query, propagated into actor traces.
     dask_worker
         Injected by ``distributed`` when called via :meth:`distributed.Client.run`.
-    quent_context
-        The client's current quent context.
 
     Returns
     -------
@@ -795,12 +795,6 @@ def _worker_evaluate(
     mp_ctx: _WorkerContext = getattr(dask_worker, f"_cudf_polars_mp_context_{uid}")
     if mp_ctx.ctx is None or mp_ctx.comm is None or mp_ctx.py_executor is None:
         raise RuntimeError("_setup_worker must be called before _worker_evaluate")
-    quent_query_worker_state: QuentQueryWorkerState | None = None
-    if quent_context is not None:
-        assert mp_ctx.quent_worker_runtime is not None
-        quent_query_worker_state = mp_ctx.quent_worker_runtime.query_worker_state(
-            query_id
-        )
     # evaluate_on_rank always collects metadata internally so we can read
     # metadata[-1].duplicated to decide whether to suppress this rank's output.
     # The client concatenates each rank's result, so without this dedup an
@@ -814,7 +808,7 @@ def _worker_evaluate(
         mp_ctx.py_executor,
         ir,
         config_options,
-        quent_query_worker_state=quent_query_worker_state,
+        quent_worker_runtime=mp_ctx.quent_worker_runtime,
         query_id=query_id,
     )
     gpu_df = drop_if_replicated(gpu_df, mp_ctx.comm.rank, metadata)
@@ -883,7 +877,6 @@ def evaluate_pipeline_dask_mode(
             ir,
             worker_config,
             collect_metadata=collect_metadata,
-            quent_context=quent_context,
             query_id=query_id,
         )
 
@@ -1414,10 +1407,13 @@ class DaskEngine(StreamingEngine):
         )
         return dict(sorted(results.values(), key=lambda pair: pair[0]))
 
-    # TODO: adopt polars' Engine.execute(lf, *, optimizations) contract so we can
-    # return our own result type from LazyFrame.execute(engine=...) too (See https://github.com/NVIDIA/cudf/issues/22917).
     @unstable()
-    def execute(self, lf: pl.LazyFrame) -> PersistedQueryResult:  # type: ignore[override]
+    def execute(
+        self,
+        lf: pl.LazyFrame,
+        *,
+        optimizations: pl.QueryOptFlags | None = None,
+    ) -> PersistedQueryResult:
         """
         Execute a :class:`~polars.LazyFrame` and return a distributed result.
 
@@ -1429,6 +1425,9 @@ class DaskEngine(StreamingEngine):
         ----------
         lf
             The lazy query to execute.
+        optimizations
+            Optimization passes to apply before execution. If ``None``, the
+            default optimizations apply.
 
         Returns
         -------
@@ -1442,4 +1441,6 @@ class DaskEngine(StreamingEngine):
         ...     df = result.lazy().filter(pl.col("x") > 0).collect(engine=engine)
         """
         backend = DaskPersistedBackend(self._dask_ctx)
-        return execute_persisted_query(self, lf, backend, self._dask_ctx.rapidsmpf_id)
+        return execute_persisted_query(
+            self, lf, backend, self._dask_ctx.rapidsmpf_id, optimizations
+        )

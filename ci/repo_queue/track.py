@@ -214,6 +214,26 @@ def send_notifications(
     return sent
 
 
+def load_evidence(path, repository):
+    try:
+        cached = json.loads(path.read_text())
+    except (FileNotFoundError, ValueError):
+        return {}
+    if (
+        not isinstance(cached, dict)
+        or cached.get("schema_version") != 1
+        or cached.get("repository") != repository
+        or cached.get("selection") != {"mode": "all-open-prs"}
+    ):
+        return {}
+    return {
+        item["issue"]["number"]: item
+        for item in cached["items"]
+        if item.get("pull_request", {}).get("state") == "open"
+        and not item["pull_request"]["draft"]
+    }
+
+
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     selection = parser.add_mutually_exclusive_group(required=True)
@@ -230,7 +250,16 @@ def main():
         action="store_true",
         help="Deliver only to the primary contact's bot DM",
     )
+    parser.add_argument(
+        "--reuse-evidence",
+        action="store_true",
+        help="Reuse recent PR evidence from this private output directory",
+    )
     args = parser.parse_args()
+    if args.reuse_evidence and (not args.all_open_prs or args.send_dm):
+        parser.error(
+            "--reuse-evidence requires --all-open-prs without --send-dm"
+        )
     if args.send_dm and not args.apply:
         parser.error("--send-dm requires --apply")
     if args.numbers is not None:
@@ -238,7 +267,9 @@ def main():
             validate_numbers(args.numbers)
         except ValueError as error:
             parser.error(str(error))
-    args.output_dir.mkdir(parents=True, exist_ok=True)
+    args.output_dir.mkdir(parents=True, exist_ok=True, mode=0o700)
+    if args.reuse_evidence and args.output_dir.stat().st_mode & 0o077:
+        parser.error("--reuse-evidence requires a private output directory")
     record_stage(args.output_dir, "configuration")
     config = json.loads(args.config.read_text())
     policy = json.loads(args.policy.read_text())
@@ -298,9 +329,18 @@ def main():
             token = slack_token()
         record_stage(args.output_dir, "source_collection")
         started_at = timestamp()
+        evidence_path = args.output_dir / "reusable-evidence.json"
+        previous = (
+            load_evidence(evidence_path, config["repository"])
+            if args.reuse_evidence
+            else {}
+        )
         if args.all_open_prs:
             items = collect_pr_trial(
-                github, config["repository"], cards.previously_tracked()
+                github,
+                config["repository"],
+                cards.previously_tracked(),
+                previous=previous,
             )
         else:
             items = [
@@ -357,6 +397,11 @@ def main():
                 item.get("pull_request", {}).get("state") == "open"
                 for item in items
             )
+            if args.reuse_evidence:
+                summary["reused_pr_evidence"] = sum(
+                    item is previous.get(item["issue"]["number"])
+                    for item in items
+                )
             summary["action_cards_deferred"] = len(cards.deferred_creations)
             due = [
                 action["key"]
@@ -417,6 +462,9 @@ def main():
                     + json.dumps(differences)
                 )
             summary["verified"] = True
+        if args.reuse_evidence:
+            # A failed or interrupted refresh must leave the last good evidence intact.
+            save_json(evidence_path, snapshot)
         save_json(args.output_dir / "result.json", summary)
         record_stage(args.output_dir, "complete")
         print(json.dumps(summary, indent=2))

@@ -7,11 +7,32 @@ package ai.rapids.cudf;
 
 import java.util.List;
 
+import org.junit.jupiter.api.function.Executable;
+
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
+import static org.junit.jupiter.api.Assertions.assertThrows;
+import static org.junit.jupiter.api.Assertions.assertTrue;
 
 /** Utility methods for asserting in unit tests */
 public class AssertUtils {
+
+  /**
+   * Asserts that the executable throws an exception of the expected type whose message
+   * matches the regular expression in full.
+   * @param expectedType expected exception type
+   * @param messageRegex regular expression the whole message must match
+   * @param executable code expected to throw
+   * @return the thrown exception
+   */
+  public static <T extends Throwable> T assertThrowsWithMessageMatching(
+      Class<T> expectedType, String messageRegex, Executable executable) {
+    T e = assertThrows(expectedType, executable);
+    String message = e.getMessage();
+    assertTrue(message != null && message.matches(messageRegex),
+        () -> "Expected message matching <" + messageRegex + "> but was <" + message + ">");
+    return e;
+  }
 
   /**
    * Checks gather-map indices in order. The caller retains ownership of both arguments.

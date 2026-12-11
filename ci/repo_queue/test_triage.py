@@ -3,15 +3,24 @@
 
 """Exercise the issue event entry point without sending Slack messages."""
 
+import io
 import json
 import tempfile
 import unittest
-from contextlib import ExitStack
+from contextlib import ExitStack, redirect_stdout
 from pathlib import Path
 from subprocess import TimeoutExpired
-from unittest.mock import call, patch
+from unittest.mock import Mock, call, patch
 
-from triage import classify, main
+from triage import (
+    apply_triage_duty,
+    classify,
+    dm_payload,
+    main,
+    propose,
+    review_report,
+)
+from triage_activity import RoutingEvidence, log_quota
 
 REPOSITORY = "NVIDIA/cudf"
 
@@ -110,7 +119,7 @@ class IssueEventTests(unittest.TestCase):
         _, message = post.call_args.args
         self.assertEqual(message["channel"], "U01PXPJ5741")
         self.assertIn("Proposed label: Python", message["text"])
-        self.assertIn("Suggested first contact: None", message["text"])
+        self.assertIn("Suggested first contact: vyasr", message["text"])
         self.assertIn(
             "Unable to read the codeowner team roster", message["text"]
         )
@@ -275,3 +284,249 @@ class ComponentEvidenceTests(unittest.TestCase):
         self.assertEqual(classify(issue, owners)[0], [])
         issue["body"] += "\n## Additional context\nai.rapids.cudf"
         self.assertEqual(classify(issue, owners)[0], ["Java"])
+
+
+class RoutingEvidenceTests(unittest.TestCase):
+    def test_recent_expertise_requires_matching_work_before_the_issue(self):
+        g = Mock()
+        g.get.side_effect = [
+            {
+                "items": [
+                    {
+                        "number": 1,
+                        "title": "Fix ColumnView",
+                        "updated_at": "2026-11-10",
+                    },
+                    {
+                        "number": 2,
+                        "title": "Fix ColumnView.getData",
+                        "updated_at": "2026-11-12",
+                    },
+                ]
+            },
+            {"items": []},
+            {"merged_at": "2026-11-12T12:00:00Z"},
+            {
+                "merged_at": "2026-11-10T12:00:00Z",
+                "user": {"login": "outsider"},
+            },
+            [{"filename": "java/src/ColumnView.java"}],
+            [
+                {
+                    "state": "APPROVED",
+                    "user": {"login": "expert"},
+                    "submitted_at": "2026-11-09T12:00:00Z",
+                },
+                {
+                    "state": "COMMENTED",
+                    "user": {"login": "other"},
+                    "submitted_at": "2026-11-09T12:00:00Z",
+                },
+            ],
+        ]
+        match, unavailable = RoutingEvidence(g, REPOSITORY).recent_match(
+            {"created_at": "2026-11-11T12:00:00Z"},
+            ["columnview", "getdata"],
+            {"expert", "other"},
+        )
+        self.assertFalse(unavailable)
+        self.assertEqual(
+            (match["login"], match["number"], match["role"]),
+            ("expert", 1, "reviewed"),
+        )
+
+    def test_cross_component_coordinator_requires_shared_ownership(self):
+        issue = {
+            "number": 42,
+            "state": "open",
+            "labels": [],
+            "title": "[Tracking] Cloud I/O coordination",
+            "body": "## Scope\nChanges in libcudf and pylibcudf. See #10 and #11.",
+            "user": {"login": "reporter"},
+        }
+        config = {
+            "repository": REPOSITORY,
+            "primary_contact": "vyasr",
+            "slack": {"users": {"vyasr": "U01PXPJ5741"}},
+        }
+        for assignees, expected in [
+            (("lead", "lead"), "lead"),
+            (("lead", "other"), None),
+        ]:
+            with self.subTest(assignees=assignees):
+                g = Mock()
+                g.get.side_effect = [
+                    {"assignees": [{"login": login}]} for login in assignees
+                ]
+                proposal = propose(
+                    issue,
+                    {"libcudf": "cpp", "pylibcudf": "python"},
+                    lambda team: [
+                        {"login": login, "type": "User"}
+                        for login in ("lead", "other")
+                    ],
+                    routing_evidence=RoutingEvidence(g, REPOSITORY),
+                )
+                self.assertEqual(proposal["component"], "Cross-component")
+                self.assertIsNone(proposal["suggested_label"])
+                self.assertEqual(proposal["first_contact"], expected)
+                message = dm_payload(config, proposal)
+                self.assertEqual(message["channel"], "U01PXPJ5741")
+                self.assertEqual(
+                    "Routing decision: vyasr" in message["text"],
+                    expected is None,
+                )
+
+    def test_unknown_component_requires_agreement_across_matching_prs(self):
+        cpp = [{"filename": "cpp/src/reductions/reduce.cu"}]
+        java = [{"filename": "java/src/ColumnView.java"}]
+        evidence = RoutingEvidence(Mock(), REPOSITORY)
+        work = [
+            (10, {"changed_files": 1}, None, cpp, {"count_all"}, 3),
+            (11, {"changed_files": 1}, None, cpp, {"count_all"}, 3),
+        ]
+        with patch.object(evidence, "recent_work", return_value=(work, False)):
+            self.assertEqual(
+                evidence.infer_component({}, ["count_all"], {"libcudf"}),
+                ("libcudf", [10, 11], ["count_all"]),
+            )
+        work[1] = (11, {"changed_files": 1}, None, java, {"count_all"}, 3)
+        with patch.object(evidence, "recent_work", return_value=(work, False)):
+            self.assertIsNone(
+                evidence.infer_component(
+                    {}, ["count_all"], {"libcudf", "Java"}
+                )
+            )
+
+    def test_explicit_parent_supplies_component_and_eligible_owner(self):
+        github = Mock()
+        github.get.return_value = {
+            "number": 10,
+            "labels": [{"name": "Java"}],
+            "assignees": [{"login": "coordinator"}],
+        }
+        issue = {
+            "number": 42,
+            "state": "open",
+            "title": "Feature",
+            "body": "Part of #10.",
+            "labels": [],
+            "user": {"login": "reporter"},
+        }
+        p = propose(
+            issue,
+            {"Java": "org/java"},
+            lambda team: [{"login": "coordinator", "type": "User"}],
+            routing_evidence=RoutingEvidence(github, REPOSITORY),
+        )
+        self.assertEqual(
+            (p["component"], p["first_contact"], p["parent_issue"]),
+            ("Java", "coordinator", 10),
+        )
+
+    def test_duty_fallback_and_review_report_preserve_existing_assignments(
+        self,
+    ):
+        issue = {"number": 42, "state": "open", "user": {"login": "reporter"}}
+        proposal = {
+            "issue": 42,
+            "title": "A | B",
+            "first_contact": None,
+            "component": None,
+            "reason": "No strong component evidence",
+        }
+        config = {"primary_contact": "vyasr"}
+        duty = {"repository": ["reporter", "backup"]}
+        p = apply_triage_duty(issue, proposal, config, duty)
+        self.assertEqual(p["first_contact"], "backup")
+        self.assertIn("Repository triage duty", p["reason"])
+        assigned = apply_triage_duty(
+            {**issue, "assignees": [{"login": "current"}]},
+            {**proposal, "suppress_dm": True},
+            config,
+            duty,
+        )
+        self.assertIsNone(assigned["first_contact"])
+        report = review_report(REPOSITORY, [p, assigned])
+        self.assertIn(
+            "[#42](https://github.com/NVIDIA/cudf/issues/42)", report
+        )
+        self.assertIn("current", report)
+        self.assertIn("DM skipped", report)
+
+
+class DiagnosticsTests(unittest.TestCase):
+    def test_lookup_logs_only_fixed_categories(self):
+        github = Mock()
+        github.get.side_effect = [
+            TimeoutExpired(["gh", "private-query"], 6),
+            RuntimeError(
+                "API rate limit exceeded (HTTP 403): private-response"
+            ),
+            RuntimeError(
+                "You have exceeded a secondary rate limit (HTTP 403)"
+            ),
+            RuntimeError("Forbidden (HTTP 403): private-response"),
+            {"incomplete_results": True},
+        ]
+        evidence = RoutingEvidence(github, REPOSITORY)
+        for stage in (
+            "search",
+            "pr_details",
+            "changed_files",
+            "reviews",
+            "search",
+        ):
+            evidence.get(f"private-query-{github.get.call_count}", stage)
+        output = io.StringIO()
+        with redirect_stdout(output):
+            evidence.log_diagnostics()
+        rows = [json.loads(line) for line in output.getvalue().splitlines()]
+        self.assertEqual(
+            {row["category"] for row in rows[1:]},
+            {
+                "timeout",
+                "primary_rate_limit",
+                "secondary_rate_limit",
+                "http_403",
+                "incomplete_results",
+            },
+        )
+        self.assertNotIn("private-", output.getvalue())
+
+    def test_diagnostic_mode_only_reads_quota_and_never_posts(self):
+        quota = {"limit": 30, "remaining": 15, "used": 15, "reset": 1797000000}
+        output = io.StringIO()
+        with ExitStack() as stack:
+            github = stack.enter_context(patch("triage.GitHub")).return_value
+            github.get.return_value = {
+                "resources": {
+                    "core": quota,
+                    "search": quota,
+                    "private": "hidden",
+                }
+            }
+            stack.enter_context(
+                patch("sys.argv", ["triage.py", "--diagnostics"])
+            )
+            post = stack.enter_context(patch("triage.post"))
+            token = stack.enter_context(patch("triage.slack_token"))
+            stack.enter_context(redirect_stdout(output))
+            main()
+        post.assert_not_called()
+        token.assert_not_called()
+        github.get.assert_called_once_with("rate_limit", timeout=10)
+        self.assertEqual(
+            json.loads(output.getvalue()),
+            {"triage_quota": {"core": quota, "search": quota}},
+        )
+
+    def test_quota_failure_redacts_raw_error(self):
+        github = Mock()
+        github.get.side_effect = RuntimeError("private response (HTTP 403)")
+        output = io.StringIO()
+        with redirect_stdout(output):
+            self.assertFalse(log_quota(github))
+        self.assertEqual(
+            json.loads(output.getvalue()), {"triage_quota_error": "http_403"}
+        )

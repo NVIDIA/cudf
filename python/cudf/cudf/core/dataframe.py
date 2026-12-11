@@ -2977,17 +2977,24 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             )
             if nullable_series:
                 bitwise = fn in {"__and__", "__or__", "__xor__"}
+                complete_arrow_bool = (
+                    bitwise
+                    and isinstance(other.dtype, pd.ArrowDtype)
+                    and other.dtype.kind == "b"
+                    and not other._column.has_nulls()
+                    and len(self_pd_columns) == len(other_pd_index)
+                    and other_pd_index.is_unique
+                    and (
+                        other_pd_index.get_indexer(self_pd_columns) >= 0
+                    ).all()
+                )
                 for col in lhs.columns:
                     if col.dtype.kind != "b" and other.dtype.kind != "b":
                         continue
                     if (
-                        bitwise
+                        complete_arrow_bool
                         and col.dtype == np.dtype(bool)
-                        and isinstance(other.dtype, pd.ArrowDtype)
-                        and other.dtype.kind == "b"
-                        and self_pd_columns.equals(other_pd_index)
                         and not col.has_nulls()
-                        and not other._column.has_nulls()
                     ):
                         continue
                     if bitwise and (

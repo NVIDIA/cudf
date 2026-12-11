@@ -201,11 +201,11 @@ def test_numeric_categorical_series_broadcast_values():
 )
 @pytest.mark.parametrize("op", [operator.and_, operator.or_, operator.xor])
 @pytest.mark.parametrize("compatible", [False, True])
-def test_arrow_boolean_series_broadcast(op, compatible):
-    frame = pd.DataFrame({"a": [True, False], "b": [False, True]})
-    series = pd.Series(
-        [True, False], index=frame.columns, dtype="bool[pyarrow]"
-    )
+@pytest.mark.parametrize("reordered", [False, True])
+def test_arrow_boolean_series_broadcast(op, compatible, reordered):
+    frame = pd.DataFrame({"b": [True, False], "a": [False, True]})
+    labels = frame.columns[::-1] if reordered else frame.columns
+    series = pd.Series([True, False], index=labels, dtype="bool[pyarrow]")
     with cudf.option_context("mode.pandas_compatible", compatible):
         actual = op(cudf.from_pandas(frame), cudf.from_pandas(series))
     assert_eq(op(frame, series), actual)

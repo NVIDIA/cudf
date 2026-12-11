@@ -2894,6 +2894,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             return attrs
 
         if _is_scalar_or_zero_d_array(other):
+            if (
+                self._num_columns
+                and isinstance(other, (cupy.ndarray, np.ndarray))
+                and other.ndim == 0
+                and other.dtype.kind in "iuf"
+            ):
+                # All columns share the scalar; copy it from the device once.
+                other = cupy.asnumpy(other)[()]
             rhs = {name: other for name in self._data}
             equal_columns = True
             ca_attributes = _fill_same_ca_attributes(ca_attributes, self._data)

@@ -7,6 +7,7 @@
 
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
+#include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/utilities/memory_resource.hpp>
@@ -40,20 +41,19 @@ bool is_m2_supported(data_type type)
 
 namespace {
 
-// M2, VARIANCE, STD and COUNT_VALID aggregations always have fixed types, thus we hardcode them
-// instead of using type dispatcher for faster compilation.
+// M2, VARIANCE and STD aggregations always have fixed types, thus we hardcode them instead of
+// using type dispatcher for faster compilation.
 using M2Type       = double;
 using VarianceType = double;
 using StdType      = double;
-using CountType    = int32_t;
 
 void check_input_types(column_view const& m2, column_view const& count)
 {
   CUDF_EXPECTS(m2.type().id() == type_to_id<M2Type>(),
                "Data type of M2 aggregation must be FLOAT64.",
                std::invalid_argument);
-  CUDF_EXPECTS(count.type().id() == type_to_id<CountType>(),
-               "Data type of COUNT_VALID aggregation must be INT32.",
+  CUDF_EXPECTS(count.type().id() == type_id::INT32 || count.type().id() == type_id::INT64,
+               "Data type of COUNT_VALID aggregation must be INT32 or INT64.",
                std::invalid_argument);
 }
 
@@ -93,8 +93,9 @@ std::unique_ptr<column> compute_variance(column_view const& m2,
   check_input_types(m2, count);
 
   auto const transform_func =
-    [m2 = m2.begin<M2Type>(), count = count.begin<CountType>(), ddof] __device__(
-      size_type const idx) -> cuda::std::pair<VarianceType, bool> {
+    [m2    = m2.begin<M2Type>(),
+     count = cudf::detail::offsetalator_factory::make_input_iterator(count, count.offset()),
+     ddof] __device__(size_type const idx) -> cuda::std::pair<VarianceType, bool> {
     auto const group_count = count[idx];
     auto const df          = group_count - ddof;
     if (group_count == 0 || df <= 0) { return {VarianceType{}, false}; }
@@ -112,8 +113,9 @@ std::unique_ptr<column> compute_std(column_view const& m2,
   check_input_types(m2, count);
 
   auto const transform_func =
-    [m2 = m2.begin<M2Type>(), count = count.begin<CountType>(), ddof] __device__(
-      size_type const idx) -> cuda::std::pair<StdType, bool> {
+    [m2    = m2.begin<M2Type>(),
+     count = cudf::detail::offsetalator_factory::make_input_iterator(count, count.offset()),
+     ddof] __device__(size_type const idx) -> cuda::std::pair<StdType, bool> {
     auto const group_count = count[idx];
     auto const df          = group_count - ddof;
     if (group_count == 0 || df <= 0) { return {StdType{}, false}; }

@@ -34,6 +34,7 @@ namespace cudf::groupby::detail::hash {
  * @param agg_kinds The aggregation kinds corresponding to each input column
  * @param is_agg_intermediate A binary values vector indicating if the corresponding aggregation
  *        will be used only as temporary, intermediate result for computing other aggregations
+ * @param output_types The type of each result column
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Device memory resource used to allocate the returned table's device memory
  * @return The table containing columns for storing aggregation results
@@ -42,6 +43,7 @@ std::unique_ptr<table> create_results_table(size_type output_size,
                                             table_view const& values,
                                             host_span<aggregation::Kind const> agg_kinds,
                                             std::span<int8_t const> is_agg_intermediate,
+                                            std::span<data_type const> output_types,
                                             cuda::stream_ref stream,
                                             cudf::memory_resources mr);
 

@@ -18,6 +18,7 @@ import pandas as pd
 import pyarrow.dataset as ds  # noqa: F401
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
+from pandas.api.extensions import no_default
 from pandas.compat._optional import import_optional_dependency
 from pandas.io.excel._openpyxl import OpenpyxlWriter as pd_OpenpyxlWriter
 from pandas.io.excel._xlsxwriter import XlsxWriter as pd_XlsxWriter
@@ -222,6 +223,41 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 )
 
 
+def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
+    if not PANDAS_GE_31:
+        # The older native parser accepts a restricted strptime format and
+        # can silently parse other Arrow duration strings as zero.
+        mapping = cudf.api.types.is_dict_like(dtype)
+        targets = dtype.items() if mapping else ((None, dtype),)
+        for name, target in targets:
+            target = cudf.dtype(target)
+            if isinstance(target, pd.ArrowDtype) and target.kind == "m":
+                columns = (frame._data[name],) if mapping else frame._columns
+                if any(
+                    isinstance(col, cudf.core.column.StringColumn)
+                    and not col._can_parse_arrow_duration_clock(target)
+                    for col in columns
+                ):
+                    raise NotImplementedError(
+                        "Use the pandas Arrow duration parser"
+                    )
+    # Let pandas apply "ignore" if the GPU cannot complete the cast. This
+    # also lets pandas handle partially convertible DataFrame dtype mappings.
+    result = frame.astype(
+        dtype, errors="raise" if errors == "ignore" else errors
+    )
+    pd.DataFrame._check_copy_deprecation(copy)
+    return result
+
+
+_pandas_astype = _FunctionProxy(_fast_astype, pd.DataFrame.astype)
+
+
+@functools.wraps(pd.DataFrame.astype)
+def _astype(self, *args, **kwargs):
+    return _pandas_astype(self, *args, **kwargs)
+
+
 def _DataFrame__dir__(self):
     # Column names that are string identifiers are added to the dir of the
     # DataFrame
@@ -335,6 +371,7 @@ DataFrame = make_final_proxy_type(
         "memory_usage": _FastSlowAttribute("memory_usage"),
         "__sizeof__": _FastSlowAttribute("__sizeof__"),
         "to_xarray": _to_xarray,
+        "astype": _astype,
     },
 )
 
@@ -423,6 +460,7 @@ Series = make_final_proxy_type(
         "_accessors": set(),
         "dtype": property(_Series_dtype),
         "to_xarray": _to_xarray,
+        "astype": _astype,
         "attrs": _FastSlowAttribute("attrs"),
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "array": _FastSlowAttribute("array", private=True),

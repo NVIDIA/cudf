@@ -16,6 +16,7 @@ import pylibcudf as plc
 
 import cudf
 from cudf.api.types import is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import binaryop
 from cudf.core.column.column import (
     ColumnBase,
@@ -405,7 +406,59 @@ class StringColumn(ColumnBase, Scannable):
             format = infer_format(not_null.element_indexing(0))
         return self.strptime(dtype, format)  # type: ignore[return-value]
 
+    def _can_parse_arrow_duration_clock(
+        self, dtype: pd.ArrowDtype, *, pandas_compatible: bool = True
+    ) -> bool:
+        if pandas_compatible:
+            # pandas' object and Python-backed string casts have different
+            # rules for specifying the target unit.
+            if isinstance(self.dtype, pd.StringDtype):
+                if (
+                    self.dtype.storage != "pyarrow"
+                    and dtype.pyarrow_dtype.unit != "ns"
+                ):
+                    return False
+            elif not isinstance(self.dtype, pd.ArrowDtype):
+                return False
+        # Both parsers use a nanosecond intermediate. For the longest
+        # canonical clocks, their numeric order is their lexical order.
+        pattern = r"[0-9]{1,6} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]"
+        if not pandas_compatible:
+            pattern += r"(\.[0-9]{1,9})?"
+        if not self.matches_re(pattern + r"\Z", 0).all():
+            return False
+        six_digit_days = self.slice_strings(6, 11) == " days"
+        latest = "106751 days 23:47:16.854775807"
+        return not (six_digit_days & (self > latest)).any()
+
     def as_timedelta_column(self, dtype: np.dtype) -> TimeDeltaColumn:
+        if PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype):
+            integer_dtype = np.dtype(np.int64)
+            if not self.is_all_integer(integer_dtype):
+                if self._can_parse_arrow_duration_clock(
+                    dtype,
+                    pandas_compatible=cudf.get_option(
+                        "mode.pandas_compatible"
+                    ),
+                ):
+                    return self.strptime(dtype, "%D days %H:%M:%S")  # type: ignore[return-value]
+                raise NotImplementedError(
+                    "Non-integer Arrow duration strings require pandas parsing"
+                )
+            values = self.as_numerical_column(integer_dtype)
+            if values.null_count < len(values):
+                lower, upper = values.minmax()
+                if lower <= -(2**53) or upper >= 2**53:
+                    # pandas first validates through its nanosecond parser,
+                    # even for a coarser target. Its float precision and bounds
+                    # behavior needs the original parser for large integers.
+                    raise NotImplementedError(
+                        "Large Arrow duration strings require pandas parsing"
+                    )
+            return cast(
+                "TimeDeltaColumn",
+                values.astype(dtype),
+            )
         format = _infer_timedelta_format(self)
         return self.strptime(dtype, format)  # type: ignore[return-value]
 

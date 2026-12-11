@@ -1,0 +1,137 @@
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
+# SPDX-License-Identifier: Apache-2.0
+
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pytest
+
+import cudf
+from cudf.core._compat import PANDAS_GE_31
+from cudf.testing import assert_eq
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="checked timedelta reduction starts in pandas 3.1"
+)
+@pytest.mark.parametrize("klass", [cudf.Series, cudf.DataFrame])
+def test_timedelta_sum_overflow(klass):
+    half = np.iinfo(np.int64).max // 2
+    values = np.array([half, half, half], dtype="m8[ns]")
+    obj = klass(values)
+    with pytest.raises(pd.errors.OutOfBoundsTimedelta, match="overflow"):
+        obj.sum()
+
+
+def test_timedelta_sum_large_values_cancel():
+    maximum = np.iinfo(np.int64).max
+    values = np.array([maximum, -maximum, 1], dtype="m8[ns]")
+    assert cudf.Series(values).sum() == pd.Series(values).sum()
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="New pandas 3.1 precision behavior"
+)
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_total_seconds_scalar_precision(unit):
+    values = np.array(
+        [0, 2**53 + 1, -(2**53) - 1, np.iinfo(np.int64).min, 1, 0],
+        dtype=f"m8[{unit}]",
+    )
+    expected = pd.Series(values).iloc[1:].dt.total_seconds()
+    result = cudf.Series(values).iloc[1:].dt.total_seconds()
+    assert_eq(expected, result, check_exact=True)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_timedelta_sum_nat_boundary(unit):
+    values = np.array([2**62, 2**62], dtype=f"timedelta64[{unit}]")
+    ps, gs = pd.Series(values), cudf.Series(values)
+    if PANDAS_GE_31:
+        for series in (ps, gs):
+            with pytest.raises(
+                pd.errors.OutOfBoundsTimedelta, match="overflow"
+            ):
+                series.sum()
+    else:
+        with np.errstate(invalid="ignore"):
+            expected = ps.sum()
+            actual = gs.sum()
+            if expected is pd.NaT:
+                assert actual is pd.NaT
+            else:
+                assert actual == expected
+                assert actual.unit == expected.unit
+
+
+@pytest.mark.parametrize("value", [2**62, -(2**62)])
+@pytest.mark.parametrize("count", [2, 3])
+@pytest.mark.parametrize(
+    "dtype", [np.dtype("m8[ns]"), pd.ArrowDtype(pa.duration("ns"))]
+)
+def test_timedelta_series_sum_boundaries(value, count, dtype):
+    pser = pd.Series([value] * count, dtype=dtype)
+    gser = cudf.from_pandas(pser)
+    with np.errstate(invalid="ignore"):
+        try:
+            expected = pser.sum()
+        except ValueError as exc:
+            with pytest.raises(type(exc), match="overflow"):
+                gser.sum()
+        else:
+            if expected is pd.NaT:
+                assert gser.sum() is pd.NaT
+            else:
+                assert_eq(gser.sum(), expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow duration parsing"
+)
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_native_ignore_unsupported_arrow_duration_cast(as_frame):
+    data = cudf.Series(["1 day"], dtype="string[pyarrow]")
+    if as_frame:
+        data = data.to_frame()
+    dtype = pd.ArrowDtype(pa.duration("ns"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(
+            NotImplementedError, match="require pandas parsing"
+        ):
+            data.astype(dtype)
+        assert data.astype(dtype, errors="ignore") is data
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_native_ignore_preserves_supported_duration_clock_cast(unit):
+    values = ["2 days 01:02:03", None, "99999 days 23:59:59"]
+    dtype = pd.ArrowDtype(pa.duration(unit))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.Series(values, dtype="string[pyarrow]").astype(
+            dtype, errors="ignore"
+        )
+    expected = pd.Series(values, dtype="string[pyarrow]").astype(dtype)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+def test_native_arrow_fractional_duration_clock(unit):
+    values = ["1 days 01:02:03.5", None, "106751 days 23:47:16.854775807"]
+    dtype = pd.ArrowDtype(pa.duration(unit))
+    with cudf.option_context("mode.pandas_compatible", False):
+        result = cudf.Series(values).astype(dtype)
+        if PANDAS_GE_31:
+            with pytest.raises(NotImplementedError, match="pandas parsing"):
+                cudf.Series(["106751 days 23:47:16.854775808"]).astype(dtype)
+    ticks = (
+        np.array(
+            [90123500000000, np.iinfo(np.int64).max], dtype="timedelta64[ns]"
+        )
+        .astype(f"timedelta64[{unit}]")
+        .astype(np.int64)
+    )
+    assert result.to_arrow().cast(pa.int64()).to_pylist() == [
+        ticks[0],
+        None,
+        ticks[1],
+    ]

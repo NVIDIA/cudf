@@ -53,6 +53,7 @@ from cudf.api.types import (
     is_scalar,
 )
 from cudf.core import indexing_utils, reshape
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.algorithms import factorize
 from cudf.core.column import (
     CategoricalColumn,
@@ -2581,6 +2582,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             return attrs
 
         if _is_scalar_or_zero_d_array(other):
+            if (
+                self._num_columns
+                and isinstance(other, (cupy.ndarray, np.ndarray))
+                and other.ndim == 0
+                and other.dtype.kind in "iuf"
+            ):
+                # All columns share the scalar; copy it from the device once.
+                other = cupy.asnumpy(other)[()]
             rhs = {name: other for name in self._data}
             equal_columns = True
             ca_attributes = _fill_same_ca_attributes(ca_attributes, self._data)
@@ -7251,6 +7260,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 try:
                     axis_0_results.append(_apply_reduction(col, op, kwargs))
                 except (AttributeError, ValueError) as err:
+                    if isinstance(err, pd.errors.OutOfBoundsTimedelta):
+                        raise
                     if numeric_only:
                         raise NotImplementedError(
                             f"Column {col_label} with type {col.dtype} does not support {op}"
@@ -7645,6 +7656,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 or (common_dtype is not None and common_dtype.kind == "M")
                 else None
             )
+            if (
+                PANDAS_GE_31
+                and common_dtype is not None
+                and common_dtype.kind == "M"
+                and method in {"std", "nanstd"}
+            ):
+                if isinstance(common_dtype, pd.ArrowDtype):
+                    result_dtype = pd.ArrowDtype(
+                        pa.duration(common_dtype.pyarrow_dtype.unit)
+                    )
+                else:
+                    unit = (
+                        common_dtype.unit
+                        if isinstance(common_dtype, pd.DatetimeTZDtype)
+                        else np.datetime_data(common_dtype)[0]
+                    )
+                    result_dtype = np.dtype(f"timedelta64[{unit}]")
 
             if result_dtype is None and is_pandas_nullable_extension_dtype(
                 common_dtype

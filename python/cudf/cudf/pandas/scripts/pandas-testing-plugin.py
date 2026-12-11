@@ -2876,7 +2876,6 @@ NODEIDS_THAT_FAIL = {
     "tests/io/test_parquet.py::TestBasic::test_read_empty_array[float]": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestBasic::test_read_empty_array[object]": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestBasic::test_read_empty_array[string]": "TODO: Add a reason for failure",
-    "tests/io/test_parquet.py::TestParquetPyArrow::test_empty_dataframe": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestParquetPyArrow::test_read_dtype_backend_pyarrow_config": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestParquetPyArrow::test_roundtrip_decimal": "TODO: Add a reason for failure",
     "tests/io/test_parquet.py::TestParquetPyArrow::test_to_parquet_missing_parent_directory_raises": "TODO: Fails starting with pandas version 3.1.1 (existing Parquet PathLike handling creates a dataset directory and missing parents, also in 3.0.6)",

@@ -618,6 +618,10 @@ def _Series_dtype(self):
 
 
 def _slow_to_fast_series(slow):
+    if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
+        raise AttributeError(
+            "Non-native byte-order Series cannot use GPU storage"
+        )
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
         # Even a read can replace the proxy's backing Series with a writable

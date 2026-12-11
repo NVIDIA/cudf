@@ -3250,6 +3250,21 @@ class IndexedFrame(Frame):
         """
         if arg.step == 0:
             raise ValueError("slice step cannot be zero")
+        if (
+            keep_index
+            and arg.step not in (1, None)
+            and isinstance(self.index, cudf.DatetimeIndex)
+            and self.index.freq is not None
+        ):
+            # Slice the index itself so its frequency follows the stride,
+            # including for reversed, singleton and empty selections.
+            result = (
+                self._slice(arg, keep_index=False)
+                if len(self)
+                else self.copy(deep=False)
+            )
+            result.index = self.index[arg]
+            return result
         num_rows = len(self)
         if num_rows == 0:
             return self

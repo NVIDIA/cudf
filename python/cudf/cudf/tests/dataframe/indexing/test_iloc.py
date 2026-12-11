@@ -527,3 +527,20 @@ def test_iloc_datetime_array_rectangle(shape):
     frame.iloc[range(2), range(2)] = array(replacement)
     values[np.ix_([0, 1], [0, 1])] = replacement
     assert_eq(pd.DataFrame(array(values)), frame)
+
+
+@pytest.mark.parametrize("periods", [0, 5])
+@pytest.mark.parametrize("step", [-2, 2, 8])
+@pytest.mark.parametrize("frame", [False, True])
+def test_stride_datetime_index_frequency(periods, step, frame):
+    index = pd.date_range(
+        "2024-03-29", periods=periods, freq="D", tz="Europe/Paris"
+    )
+    expected = pd.Series(range(periods), index=index, name="x")
+    if frame:
+        expected = expected.to_frame()
+    original = cudf.from_pandas(expected)
+    got = original.iloc[::step]
+    assert_eq(got, expected.iloc[::step])
+    assert got.index.freq == expected.iloc[::step].index.freq
+    assert original.index.freq == expected.index.freq

@@ -1092,6 +1092,7 @@ class GroupBy(Serializable, Reducible, Scannable):
         requests = []
         request_values = []
         result_columns: list[list[plc.Column]] = []
+        pandas_compatible = get_option("mode.pandas_compatible")
 
         for i, (col, aggs) in enumerate(
             zip(values, aggregations, strict=True)
@@ -1111,30 +1112,35 @@ class GroupBy(Serializable, Reducible, Scannable):
                     or agg_obj.kind in valid_aggregations
                 ):
                     included_aggregations_i.append((agg, agg_obj.kind))
-                    # pandas initializes masked floating extrema with +/-inf.
-                    # A valid NaN leaves the accumulator unchanged, including
-                    # when the first (or every) group value is a NaN.
-                    replacement = None
-                    if (
-                        agg_obj.kind in {"MIN", "MAX"}
-                        and uses_masked_float_validity(col.dtype)
-                        and get_option("mode.pandas_compatible")
-                        and col.nan_count
-                    ):
-                        replacement = (
-                            np.inf if agg_obj.kind == "MIN" else -np.inf
-                        )
-                    col_aggregations.append((replacement, agg_obj.plc_obj))
+                    nan_handling = None
+                    if pandas_compatible:
+                        if agg_obj.kind == "QUANTILE" and uses_float_validity(
+                            col.dtype
+                        ):
+                            nan_handling = "QUANTILE"
+                        elif (
+                            agg_obj.kind in {"MIN", "MAX"}
+                            and uses_masked_float_validity(col.dtype)
+                            and col.nan_count
+                        ):
+                            nan_handling = agg_obj.kind
+                    col_aggregations.append((nan_handling, agg_obj.plc_obj))
             included_aggregations.append(included_aggregations_i)
             result_columns.append([])
-            for replacement, batch in itertools.groupby(
+            for nan_handling, batch in itertools.groupby(
                 col_aggregations, itemgetter(0)
             ):
-                input_col = (
-                    col
-                    if replacement is None
-                    else col.where(col.notnan(), replacement, inplace=False)
-                )
+                if nan_handling == "QUANTILE":
+                    # Quantiles exclude NaNs even when the mask marks them valid.
+                    input_col = col.nans_to_nulls()
+                elif nan_handling is not None:
+                    # pandas initializes masked float extrema with +/-inf.
+                    replacement = np.inf if nan_handling == "MIN" else -np.inf
+                    input_col = col.where(
+                        col.notnan(), replacement, inplace=False
+                    )
+                else:
+                    input_col = col
                 request_values.append(input_col)
                 requests.append(
                     plc.groupby.GroupByRequest(
@@ -3489,8 +3495,9 @@ class GroupBy(Serializable, Reducible, Scannable):
         interpolation method (``exact`` is ``True`` for ``lower``/``higher``/
         ``nearest``, where the quantile is an actual element of the input):
 
-        * numpy / pyarrow integer columns -> ``int64`` when ``exact`` else
-          ``float64``; numpy / pyarrow floating columns -> always ``float64``.
+        * NumPy and pre-3.1 PyArrow integer columns produce ``int64`` when
+          ``exact``, otherwise ``float64``. Their floating columns produce
+          ``float64``. PyArrow floating columns retain their dtype in pandas 3.1.
         * pandas nullable (masked) integer columns -> keep their dtype when
           ``exact`` else ``Float64``; nullable floating columns -> always keep
           their dtype (e.g. ``Float32`` stays ``Float32``).
@@ -3499,6 +3506,8 @@ class GroupBy(Serializable, Reducible, Scannable):
         """
         if orig_dtype is None:
             return None
+        if uses_float_validity(orig_dtype):
+            return orig_dtype
         if is_pandas_nullable_numpy_dtype(orig_dtype) and not isinstance(
             orig_dtype, pd.ArrowDtype
         ):
@@ -3508,8 +3517,7 @@ class GroupBy(Serializable, Reducible, Scannable):
             if orig_dtype.kind in "iu":
                 return orig_dtype if exact else pd.Float64Dtype()
             return None
-        # numpy and pyarrow-backed columns do not preserve their dtype; the
-        # result is always numpy-backed.
+        # Remaining numeric results use a NumPy dtype.
         if orig_dtype.kind == "f":
             return np.dtype(np.float64)
         if orig_dtype.kind in "iu":

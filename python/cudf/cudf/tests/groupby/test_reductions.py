@@ -1697,3 +1697,28 @@ def test_groupby_masked_float_extrema_keep_physical_nulls(dtype, distinguish):
             pd.testing.assert_series_equal(
                 getattr(left, op)().to_pandas(), getattr(right, op)()
             )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 grouped quantiles")
+@pytest.mark.parametrize(
+    "dtype", ["Float32", "Float64", "float32[pyarrow]", "float64[pyarrow]"]
+)
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_quantile_excludes_valid_nan(dtype, distinguish):
+    keys = [0, 0, 0, 0, 1, 1]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        source = pd.Series([np.nan, 2, 4, None, np.nan, None], dtype=dtype)
+        actual = cudf.from_pandas(source, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        expected = source.groupby(keys)
+        result = actual.groupby(cudf.Series(keys))
+        for q in (0.5, [0.0, 0.5, 1.0]):
+            pd.testing.assert_series_equal(
+                result.quantile(q).to_pandas(), expected.quantile(q)
+            )
+        pd.testing.assert_series_equal(
+            result.count().to_pandas(), expected.count()
+        )

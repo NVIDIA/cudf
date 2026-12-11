@@ -6,6 +6,7 @@
 #include "cudf_jni_apis.hpp"
 #include "jni_cccl_any_resource.hpp"
 
+#include <cudf/detail/utilities/cuda.hpp>
 #include <cudf/logger.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
@@ -1459,7 +1460,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Rmm_allocFromPinnedPool(JNIEnv* env,
       // stream-ordered work that may still be using this allocation must
       // complete before the pointer is handed out.
       try {
-        stream.sync();
+        cudf::detail::sync_stream(stream);
       } catch (...) {
         pool->deallocate(stream, ret, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
         throw;
@@ -1496,7 +1497,7 @@ JNIEXPORT jlong JNICALL Java_ai_rapids_cudf_Rmm_allocFromFallbackPinnedPool(JNIE
       cudf::get_pinned_memory_resource().allocate(stream, size, rmm::CUDA_ALLOCATION_ALIGNMENT);
     if (ret != nullptr) {
       try {
-        stream.sync();
+        cudf::detail::sync_stream(stream);
       } catch (...) {
         cudf::get_pinned_memory_resource().deallocate(
           stream, ret, size, rmm::CUDA_ALLOCATION_ALIGNMENT);

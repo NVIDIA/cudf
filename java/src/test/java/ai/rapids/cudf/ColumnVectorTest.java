@@ -8194,10 +8194,15 @@ void testGetJSONObjectWithInvalidQueries() {
       }
     };
     HostColumnVector actual = cv.copyToHostAsync(stream, verifyingAllocator);
-    assertEquals(expectedAllocations, allocated.size(),
-        "Unexpected number of host buffer allocations for " + cv.getType());
     stream.sync();
-    return actual;
+    try {
+      assertEquals(expectedAllocations, allocated.size(),
+          "Unexpected number of host buffer allocations for " + cv.getType());
+      return actual;
+    } catch (Throwable t) {
+      actual.close();
+      throw t;
+    }
   }
 
   private static void assertAllocationFailureCleansUpAllBuffers(

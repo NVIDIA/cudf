@@ -1642,10 +1642,11 @@ def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
     import pyarrow.dataset as ds
 
     # Discover paths without reading a footer from data Arrow will replace.
-    files = ds.dataset(
+    dataset = ds.dataset(
         path, filesystem=filesystem, format="parquet", schema=pa.schema([])
-    ).files
-    if not files or not len(df):
+    )
+    files = list(dataset.get_fragments())
+    if partitioning is None or not files or not len(df):
         return files
     names = (
         partitioning.schema.names
@@ -1690,33 +1691,36 @@ def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
         file
         for file in files
         if replaced.isdisjoint(
-            PurePosixPath(posixpath.relpath(file, path)).parents
+            PurePosixPath(posixpath.relpath(file.path, path)).parents
         )
     ]
 
 
-def _existing_parquet_range_layout(path, filesystem, df):
+def _existing_parquet_range_layout(fragments, df):
     import pyarrow.parquet as pq
 
-    if isinstance(path, list):
-        layouts = (
-            _parquet_range_layout(
-                pq.read_schema(file, filesystem=filesystem), df
+    first = unset = object()
+    for fragment in fragments:
+        with fragment.open() as source:
+            # Basenames can use any extension. Inspect unknown names for the
+            # Parquet or encrypted Parquet signature and skip unrelated files.
+            if not fragment.path.lower().endswith(
+                (".parquet", ".parq", ".pq")
+            ):
+                if source.read(4) not in (b"PAR1", b"PARE"):
+                    continue
+            layout = _parquet_range_layout(pq.read_schema(source), df)
+        if df is None and layout is None:
+            continue  # An ordinary index only conflicts with stored range metadata.
+        if first is unset:
+            first = layout
+        elif isinstance(first, dict) and isinstance(layout, dict):
+            continue  # Metadata-only ranges can differ between fragments.
+        elif first != layout:
+            raise ValueError(
+                "Surviving Parquet fragments have incompatible index layouts"
             )
-            for file in path
-        )
-        first = next(layouts, None)
-        for layout in layouts:
-            if isinstance(first, dict) and isinstance(layout, dict):
-                continue  # Metadata-only ranges can differ between fragments.
-            if first != layout:
-                raise ValueError(
-                    "Surviving Parquet fragments have incompatible index layouts"
-                )
-        return first
-    return _parquet_range_layout(
-        pq.ParquetDataset(path, filesystem=filesystem).schema, df
-    )
+    return None if first is unset else first
 
 
 def _parquet_range_layout(schema, df):
@@ -2150,24 +2154,22 @@ def to_parquet(
                         path, storage_options
                     )
                     storage_options = None
-                existing = path
-                if (
+                replacing_partitions = (
                     existing_behavior == "delete_matching"
                     and kwargs.get("create_dir", True)
                     and (partition_cols or partitioning)
-                ):
-                    existing = _surviving_parquet_fragments(
-                        path,
-                        filesystem,
-                        df,
-                        partition_cols or partitioning,
-                        "hive"
-                        if partition_cols
-                        else kwargs.get("partitioning_flavor"),
-                    )
-                layout = _existing_parquet_range_layout(
-                    existing,
+                )
+                surviving = _surviving_parquet_fragments(
+                    path,
                     filesystem,
+                    df,
+                    replacing_partitions or None,
+                    "hive"
+                    if partition_cols
+                    else kwargs.get("partitioning_flavor"),
+                )
+                layout = _existing_parquet_range_layout(
+                    surviving,
                     df if is_range_index or check_unnamed_index else None,
                 )
                 if isinstance(layout, dict) and not is_range_index:

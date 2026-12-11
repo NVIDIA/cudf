@@ -6521,7 +6521,7 @@ def test_pyarrow_append_requires_readable_existing_schema(
     def deny_schema_read(*args, **kwargs):
         raise PermissionError("Cannot read the Parquet schema")
 
-    monkeypatch.setattr(pq, "ParquetDataset", deny_schema_read)
+    monkeypatch.setattr(pq, "read_schema", deny_schema_read)
     with pytest.raises(
         PermissionError, match="Cannot read the Parquet schema"
     ):
@@ -6775,6 +6775,67 @@ def test_pyarrow_append_rejects_incompatible_metadata_range_layout(
     with pytest.raises(ValueError, match="metadata-only RangeIndex"):
         frame.to_parquet(tmp_path, engine="pyarrow", **kwargs)
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")} == original
+
+
+@pytest.mark.parametrize("name", ["b-0.parquet", "b-0.pq", "b.custom"])
+@pytest.mark.parametrize("metadata_range", [False, True])
+def test_pyarrow_physical_append_checks_every_fragment(
+    tmp_path, name, metadata_range
+):
+    original = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    original.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=False,
+        basename_template="a-{i}.parquet",
+    )
+    kwargs = {"engine": "pyarrow", "basename_template": "b-{i}.parquet"}
+    original.to_parquet(
+        tmp_path, index=None if metadata_range else True, **kwargs
+    )
+    (tmp_path / "b-0.parquet").rename(tmp_path / name)
+    incoming = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.Index([20, 22], name="__index_level_0__")
+    )
+    files = {p: p.read_bytes() for p in tmp_path.iterdir()}
+    kwargs["basename_template"] = "c-{i}.parquet"
+    if metadata_range:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            incoming.to_parquet(tmp_path, index=True, **kwargs)
+        assert {p: p.read_bytes() for p in tmp_path.iterdir()} == files
+    else:
+        incoming.to_parquet(tmp_path, index=True, **kwargs)
+        assert pq.read_table(tmp_path / "c-0.parquet").column(
+            "__index_level_0__"
+        ).to_pylist() == [20, 22]
+
+
+@pytest.mark.parametrize(
+    "sidecar, contents, corrupt",
+    [
+        ("README.txt", b"dataset description", False),
+        ("empty.txt", b"", False),
+        ("old.parquet", b"broken footer", True),
+        ("old.bin", b"PAR1broken footer", True),
+    ],
+)
+def test_pyarrow_ordinary_append_directory_sidecars(
+    tmp_path, sidecar, contents, corrupt
+):
+    existing = tmp_path / sidecar
+    existing.write_bytes(contents)
+    frame = cudf.DataFrame({"v": [1, 2]}, index=cudf.Index([7, 9], name="row"))
+    kwargs = {"engine": "pyarrow", "basename_template": "new-{i}.parquet"}
+    if corrupt:
+        with pytest.raises(pa.ArrowInvalid):
+            frame.to_parquet(tmp_path, **kwargs)
+        assert list(tmp_path.iterdir()) == [existing]
+    else:
+        frame.to_parquet(tmp_path, **kwargs)
+        assert pq.read_table(tmp_path / "new-0.parquet").column(
+            "row"
+        ).to_pylist() == [7, 9]
+    assert existing.read_bytes() == contents
 
 
 @pytest.mark.parametrize("index", [True, None])

@@ -1071,13 +1071,22 @@ class DatetimeColumn(TemporalBaseColumn):
     ) -> DatetimeColumn | DatetimeTZColumn:
         if tz is None:
             return self.copy()
-        self._check_timezone_localization_bounds()
         ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
             ambiguous, nonexistent
         )
         is_arrow = isinstance(self.dtype, pd.ArrowDtype)
+        if str(tz) == "UTC":
+            dtype = pd.DatetimeTZDtype(
+                self.time_unit, zoneinfo.ZoneInfo("UTC")
+            )
+            if is_arrow:
+                dtype = pd.ArrowDtype(pa.timestamp(self.time_unit, tz))  # type: ignore[call-overload]
+            return cast(
+                "DatetimeTZColumn", ColumnBase.create(self.plc_column, dtype)
+            )
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
         tzname = dtype.tz.key
+        self._check_timezone_localization_bounds()
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
@@ -1177,6 +1186,8 @@ class DatetimeTZColumn(DatetimeColumn):
     @functools.cached_property
     def _local_time(self) -> DatetimeColumn:
         """Return the local time as naive timestamps."""
+        if str(self.tz) == "UTC":
+            return self._utc_time
         transition_times, offsets = _get_tz_data(str(self.tz))
         base_dtype = _get_base_dtype(self.dtype)
         indices = (
@@ -1192,7 +1203,18 @@ class DatetimeTZColumn(DatetimeColumn):
         # Perform the add on the tz-naive UTC view so the result is naive
         # (``self + offsets`` now preserves tz by default). The local-time
         # column must be tz-naive to represent the wall-clock values.
-        return cast("DatetimeColumn", self._utc_time + offsets_from_utc)
+        utc = self._utc_time
+        local = cast("DatetimeColumn", utc + offsets_from_utc)
+        zero = np.timedelta64(0, "s")
+        if (
+            ((offsets_from_utc > zero) & (local < utc))
+            | ((offsets_from_utc < zero) & (local > utc))
+            | (local.astype(np.dtype("int64")) == np.iinfo(np.int64).min)
+        ).any():
+            raise pd.errors.OutOfBoundsDatetime(
+                "Local time is outside the supported datetime range"
+            )
+        return local
 
     def as_string_column(self, dtype: DtypeObj) -> StringColumn:
         return self._local_time.as_string_column(dtype)
@@ -1290,7 +1312,8 @@ class DatetimeTZColumn(DatetimeColumn):
         nonexistent: Literal["NaT"] = "NaT",
     ) -> DatetimeColumn:
         if tz is None:
-            self._check_timezone_localization_bounds()
+            if str(self.tz) != "UTC":
+                self._check_timezone_localization_bounds()
             return self._local_time
         ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
             ambiguous, nonexistent

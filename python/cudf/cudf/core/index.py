@@ -96,16 +96,25 @@ if TYPE_CHECKING:
     from cudf.core.tools.datetimes import DateOffset
 
 
+def _as_indexer_column(index, key):
+    if (
+        index.dtype.kind == "M"
+        and isinstance(key, np.ndarray)
+        and key.ndim == 1
+        and key.dtype == np.dtype("object")
+        and infer_dtype(key, skipna=True) == "date"
+    ):
+        # as_column can infer date storage from a Python sequence.
+        key = key.tolist()
+    return as_column(key)
+
+
 def _warn_pandas_31_date_indexer(indexer, *, infer: bool) -> None:
     if (
         PANDAS_GE_31
         and isinstance(indexer, (list, tuple, np.ndarray))
         and infer_dtype(indexer, skipna=True) == "date"
     ):
-        if cudf.get_option("mode.pandas_compatible"):
-            raise NotImplementedError(
-                "Deprecated Python-date indexing requires pandas coercion semantics"
-            )
         _warn_pandas_31_deprecation(
             "Inferring datetime64 from data containing datetime.date objects "
             "is deprecated. In a future version, these will be left as object "
@@ -1938,9 +1947,11 @@ class Index(SingleColumnFrame):
                 "is specified."
             )
 
-        needle = as_column(target)
+        needle = _as_indexer_column(self, target)
         if self.dtype.kind == "M":
-            _warn_pandas_31_date_indexer(target, infer=False)
+            _warn_pandas_31_date_indexer(
+                target, infer=isinstance(target, np.ndarray)
+            )
         result = as_column(
             -1,
             length=len(needle),

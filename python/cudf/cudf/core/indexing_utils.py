@@ -20,7 +20,11 @@ from cudf.api.types import (
 from cudf.core.column.column import as_column
 from cudf.core.copy_types import BooleanMask, GatherMap
 from cudf.core.dtypes import CategoricalDtype, IntervalDtype
-from cudf.core.index import Index, _warn_pandas_31_date_indexer
+from cudf.core.index import (
+    Index,
+    _as_indexer_column,
+    _warn_pandas_31_date_indexer,
+)
 from cudf.core.multiindex import MultiIndex
 from cudf.core.series import Series
 from cudf.utils.dtypes import dtype_from_pylibcudf_column
@@ -702,9 +706,7 @@ def parse_single_row_loc_key(
                 )
             key = key.reindex(index)._column
         else:
-            key = as_column(key)
-        if index.dtype.kind == "M":
-            _warn_pandas_31_date_indexer(original_key, infer=True)
+            key = _as_indexer_column(index, key)
         if (
             isinstance(key.dtype, CategoricalDtype)
             and index.dtype != key.dtype
@@ -736,6 +738,8 @@ def parse_single_row_loc_key(
                     raise
             haystack = index._column
             gather_map = ordered_find(key, haystack)
+            if index.dtype.kind == "M":
+                _warn_pandas_31_date_indexer(original_key, infer=True)
             if is_scalar and len(gather_map.column) == 1:
                 return ScalarIndexer(gather_map)
             else:

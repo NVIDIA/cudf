@@ -417,9 +417,7 @@ class _SeriesLocIndexer(_FrameIndexer):
                     )
                 aligned = arg.reindex(self._frame.index)
                 return Series._from_column(aligned._column)
-            col = as_column(arg)
-            if self._frame.index.dtype.kind == "M":
-                indexing_utils._warn_pandas_31_date_indexer(arg, infer=True)
+            col = indexing_utils._as_indexer_column(self._frame.index, arg)
             if col.dtype.kind == "b":
                 return Series._from_column(col)
             else:
@@ -431,6 +429,10 @@ class _SeriesLocIndexer(_FrameIndexer):
                         indices[indices.isnull()].index.to_pandas().tolist()
                     )
                     raise KeyError(f"{missing} not in the index.")
+                if self._frame.index.dtype.kind == "M":
+                    indexing_utils._warn_pandas_31_date_indexer(
+                        arg, infer=True
+                    )
                 return indices
 
 

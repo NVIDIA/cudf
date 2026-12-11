@@ -4166,13 +4166,6 @@ class IndexedFrame(Frame):
                         if PANDAS_GE_31 and isinstance(fill_value, str)
                         else set()
                     )
-                    if temporal_fill_dtypes and cudf.get_option(
-                        "mode.pandas_compatible"
-                    ):
-                        raise NotImplementedError(
-                            "Temporal string reindex fill requires pandas "
-                            "dtype promotion."
-                        )
                     if PANDAS_GE_31 and isinstance(
                         fill_value, datetime.datetime
                     ):
@@ -4186,7 +4179,7 @@ class IndexedFrame(Frame):
                                 raise TypeError(
                                     f"Invalid value '{fill_value}' for dtype '{dtype}'"
                                 )
-                    df.loc[diff] = fill_value
+                    promotions = []
                     for dtype in temporal_fill_dtypes:
                         promoted_dtype = np.dtype("object")
                         if dtype.kind == "M":
@@ -4197,12 +4190,22 @@ class IndexedFrame(Frame):
                             else:
                                 promoted_dtype = np.dtype("datetime64[ns]")
                         if promoted_dtype != dtype:
-                            _warn_pandas_31_deprecation(
-                                "reindexing with a fill_value that cannot be "
-                                "held by the original dtype is deprecated. "
-                                "Explicitly cast to a common dtype "
-                                f"(in this case {promoted_dtype}) instead."
-                            )
+                            promotions.append(promoted_dtype)
+                    if promotions and cudf.get_option(
+                        "mode.pandas_compatible"
+                    ):
+                        raise NotImplementedError(
+                            "Temporal string reindex fill requires pandas "
+                            "dtype promotion."
+                        )
+                    df.loc[diff] = fill_value
+                    for promoted_dtype in promotions:
+                        _warn_pandas_31_deprecation(
+                            "reindexing with a fill_value that cannot be "
+                            "held by the original dtype is deprecated. "
+                            "Explicitly cast to a common dtype "
+                            f"(in this case {promoted_dtype}) instead."
+                        )
 
         index = index if index is not None else df.index
 

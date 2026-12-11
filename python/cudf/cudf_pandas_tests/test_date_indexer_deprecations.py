@@ -16,7 +16,9 @@ from cudf.pandas.module_accelerator import disable_module_accelerator
 @pytest.mark.parametrize(
     "operation", ["get_indexer", "series_loc", "dataframe_loc"]
 )
-def test_date_indexer_warning_matches_pandas(container, operation):
+def test_date_indexer_warning_matches_pandas(
+    container, operation, monkeypatch
+):
     def select():
         values = [datetime.date(2020, 1, 1), datetime.date(2020, 1, 2)]
         keys = (
@@ -39,6 +41,8 @@ def test_date_indexer_warning_matches_pandas(container, operation):
     ):
         warnings.simplefilter("always")
         expected = select()
+    if container != "index":
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     with warnings.catch_warnings(record=True) as actual_warnings:
         warnings.simplefilter("always")
         actual = select()

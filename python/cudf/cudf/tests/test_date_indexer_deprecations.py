@@ -20,7 +20,6 @@ from cudf.testing import assert_eq
         for kind in ["date", "datetime", "timestamp", "datetime64"]
         for container in [list, tuple, np.array]
         if (container is not tuple or operation == "get_indexer")
-        and (container is not np.array or kind != "date")
     ],
 )
 def test_date_indexer_deprecation(container, kind, operation):

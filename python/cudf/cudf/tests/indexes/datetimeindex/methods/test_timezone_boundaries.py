@@ -53,3 +53,30 @@ def test_weekly_frequency_retains_anchor(freq, start):
     result = index.tz_localize("Europe/London")
     assert_eq(expected.tz_localize("Europe/London"), result)
     assert result.freq == expected_freq
+
+
+@pytest.mark.parametrize(
+    "ticks", [np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max]
+)
+def test_utc_boundary_round_trip(ticks):
+    values = np.array([ticks], dtype="int64").view("M8[ns]")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = (
+            cudf.DatetimeIndex(values).tz_localize("UTC").tz_localize(None)
+        )
+    assert_eq(pd.DatetimeIndex(values), actual)
+
+
+@pytest.mark.parametrize(
+    "ticks,zone",
+    [
+        (np.iinfo(np.int64).max, "Etc/GMT-9"),
+        (np.iinfo(np.int64).min + 1, "Etc/GMT+8"),
+    ],
+)
+@pytest.mark.parametrize("field", ["quarter", "month", "is_month_end"])
+def test_calendar_fields_reject_local_time_overflow(ticks, zone, field):
+    values = np.array([ticks], dtype="int64").view("M8[ns]")
+    actual = cudf.DatetimeIndex(values).tz_localize("UTC").tz_convert(zone)
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        getattr(actual, field)

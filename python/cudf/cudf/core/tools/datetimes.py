@@ -66,6 +66,7 @@ _unit_dtype_map = {
     "h": "datetime64[s]",
     "s": "datetime64[s]",
     "D": "datetime64[s]",
+    "W": "datetime64[s]",
 }
 
 
@@ -201,6 +202,25 @@ def to_datetime(
             f"{['ignore', 'raise', 'coerce', 'warn']}, found: "
             f"{errors}"
         )
+    elif (
+        errors == "coerce"
+        and isinstance(arg, (list, tuple))
+        and all(isinstance(val, np.datetime64) for val in arg)
+        and any(np.datetime_data(val.dtype)[1] != 1 for val in arg)
+    ):
+        # pandas 3.0 interpreted multiplier values as ticks of the base
+        # unit. In 3.1 these elements are invalid and coerce to NaT.
+        normalized = []
+        for value in arg:
+            unit_name, multiplier = np.datetime_data(value.dtype)
+            if multiplier != 1:
+                value = (
+                    np.datetime64("NaT", "s")
+                    if PANDAS_GE_31
+                    else value.view(f"datetime64[{unit_name}]")
+                )
+            normalized.append(value)
+        arg = np.array(normalized)
     elif errors in {"ignore", "coerce"} and not is_scalar(arg):
         raise NotImplementedError(
             f"{errors=} is not implemented when arg is not scalar-like"
@@ -430,6 +450,12 @@ def _process_col(
             "instead. Cast them to strings first to retain the "
             "current behavior."
         )
+    if (
+        col.dtype.kind in "iuf"
+        and unit is not None
+        and unit not in _unit_dtype_map
+    ):
+        raise ValueError(f"Unrecognized unit {unit}")
     if col.dtype.kind == "f":
         if (
             (PANDAS_GE_31 or get_option("mode.pandas_compatible"))
@@ -437,16 +463,13 @@ def _process_col(
             and format is None
             and (col >= float(2**63)).any()
         ):
-            if not PANDAS_GE_31:
-                # pandas 3.0's float conversion can raise OverflowError or
-                # return NaT depending on the platform. Preserve that
-                # behavior through the original parser.
-                raise NotImplementedError(
-                    "Out-of-range float datetimes require the pandas 3.0 parser"
+            if PANDAS_GE_31:
+                raise pd.errors.OutOfBoundsDatetime(
+                    "cannot convert input with unit 'ns'"
                 )
-            raise pd.errors.OutOfBoundsDatetime(
-                "cannot convert input with unit 'ns'"
-            )
+            # pandas 3.0's integer conversion varies with the platform.
+            # Probe its scalar boundary semantics without transferring the input.
+            pd.to_datetime(np.array([float(2**63)]), unit="ns")
         if unit is not None and format is None:
             integer_values = col.nans_to_nulls()
             if integer_values.is_all_null or integer_values.can_cast_safely(
@@ -459,7 +482,29 @@ def _process_col(
                     format=format,
                     utc=utc,
                 )
-        if unit not in (None, "ns"):
+        if unit == "W" and format is None:
+            # Scale whole weeks as integers so that fractional nanoseconds
+            # are not rounded away when the epoch is far from zero.
+            factor = unit_to_nanoseconds_conversion[unit]
+            limits = np.iinfo(np.int64)
+            valid = (col != float(limits.min)).fillna(False)
+            col = col.nans_to_nulls()
+            col = col.where(valid, None, inplace=False)
+            week_limit = int(limits.max) // factor + 1
+            if ((col >= week_limit) | (col <= -week_limit)).any():
+                raise pd.errors.OutOfBoundsDatetime(
+                    "cannot convert input with unit 'W'"
+                )
+            whole = col.astype(np.dtype("int64"))
+            fraction = (col - whole).round(14)
+            col = whole * factor + (fraction * factor).astype(
+                np.dtype("int64")
+            )
+            if (((whole > 0) & (col < 0)) | ((whole < 0) & (col >= 0))).any():
+                raise pd.errors.OutOfBoundsDatetime(
+                    "cannot convert input with unit 'W'"
+                )
+        elif unit not in (None, "ns"):
             col = col * unit_to_nanoseconds_conversion[unit]
 
         if format is not None:
@@ -493,12 +538,21 @@ def _process_col(
             raise pd.errors.OutOfBoundsDatetime(
                 "cannot convert input with unit 'ns'"
             )
-        if unit in ("D", "h", "m"):
+        if format is None and col.dtype == np.dtype("int64"):
+            valid = (col != np.iinfo(np.int64).min).fillna(False)
+            col = col.set_mask(*valid.as_mask())
+        if unit in ("W", "D", "h", "m"):
             factor = (
                 unit_to_nanoseconds_conversion[unit]
-                / unit_to_nanoseconds_conversion["s"]
+                // unit_to_nanoseconds_conversion["s"]
             )
-            col = col * factor
+            if (col > int(np.iinfo(np.int64).max) // factor).any() or (
+                col <= int(np.iinfo(np.int64).min) // factor
+            ).any():
+                raise pd.errors.OutOfBoundsDatetime(
+                    f"cannot convert input with unit '{unit}'"
+                )
+            col = col.astype(np.dtype("int64")) * factor
 
         if format is not None:
             if unit is None:
@@ -512,11 +566,7 @@ def _process_col(
             elif unit is None:
                 unit = "ns"
 
-            col = col.astype(
-                dtype=np.dtype(
-                    _unit_dtype_map.get(unit, _unit_dtype_map["us"])
-                )
-            )
+            col = col.astype(dtype=np.dtype(_unit_dtype_map[unit]))
             if PANDAS_GE_31 and unit not in {"us", "ns"}:
                 col = col.as_datetime_column(np.dtype("datetime64[us]"))
 

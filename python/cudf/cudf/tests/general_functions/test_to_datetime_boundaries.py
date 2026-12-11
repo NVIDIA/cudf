@@ -64,3 +64,34 @@ def test_to_datetime_keeps_literal_nat_and_nulls():
 def test_to_datetime_all_null_numeric_unit():
     result = cudf.to_datetime(cudf.Series([None], dtype="float64"), unit="s")
     assert result.isna().all()
+
+
+@pytest.mark.parametrize(
+    "values", [[0, 1, -1], [1.0], [1.5], [10_000.000000001]]
+)
+def test_to_datetime_weeks(values):
+    assert_eq(
+        pd.to_datetime(values, unit="W"), cudf.to_datetime(values, unit="W")
+    )
+
+
+@pytest.mark.parametrize("unit", ["W", "D", "s", "ms", "us", "ns"])
+def test_to_datetime_numeric_nat_before_promotion(unit):
+    values = np.array([0, np.iinfo(np.int64).min, 1], dtype="int64")
+    result = cudf.to_datetime(values, unit=unit)
+    assert_eq(pd.to_datetime(values, unit=unit), result)
+    assert result._column.null_count == 1
+
+
+@pytest.mark.parametrize("value", [1, 1.0, 1.5])
+def test_to_datetime_rejects_unknown_numeric_unit(value):
+    with pytest.raises(ValueError, match="Unrecognized unit"):
+        cudf.to_datetime([value], unit="invalid")
+
+
+@pytest.mark.parametrize("value", [-19_000.25, 19_000.25])
+def test_to_datetime_fractional_week_overflow(value):
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        pd.to_datetime([value], unit="W")
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        cudf.to_datetime([value], unit="W")

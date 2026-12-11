@@ -890,6 +890,37 @@ temporary host staging buffers to avoid the sync:
 
 The same stream-safety requirements apply to `memcpy_async` and `memcpy_batch_async`.
 
+**Exception safety (`cudf::detail::stream_sync_on_exception`):** Even when a function calls
+`stream.synchronize()` before returning on the normal path, any throwing operation between copy
+submission and that sync (such as device allocations, stream forks/joins, or kernel launches)
+unwinds the stack and destroys host buffers (for example, `std::vector`, `datasource::buffer`,
+caller-owned host buffers, or pinned buffers freed or reused on unwind) while async copies are still
+pending on `stream`.
+
+To close this window, use `cudf::detail::stream_sync_on_exception` from
+`<cudf/detail/utilities/cuda_memcpy.hpp>`. It records `std::uncaught_exceptions()` at construction
+so normal scope exit is a zero-cost no-op requiring no manual disarm, while stack unwinding calls
+`cudaStreamSynchronize` to drain `stream` before earlier-declared buffers are destroyed. If that
+drain fails, the secondary CUDA error is cleared via `cudaGetLastError()` and logged via
+`CUDF_LOG_ERROR` without throwing so the original exception propagates.
+
+**Declaration-order invariant:** Declare `stream_sync_on_exception` **after** the host buffer(s) it
+protects and **before** the first async copy (or any throwing work after it), so reverse-order
+destruction drains `stream` before those buffers are freed. Add a brief comment naming the protected
+buffer(s) and noting that draining only happens on exception:
+
+```c++
+{
+  auto staging = std::vector<char>(size);
+  // Drain stream on exception before staging is destroyed.
+  cudf::detail::stream_sync_on_exception const sync_guard{stream};
+  fill(staging);
+  cudf::detail::cuda_memcpy_async<char>(d_buf, staging, stream);
+  do_throwing_work(d_buf, stream);
+  stream.synchronize();  // normal-path sync; sync_guard is a no-op on normal exit
+}
+```
+
 If CUDA memory copy APIs must be called directly, always use `cudaMemcpyDefault` instead of an
 explicit host/device copy policy. Copy correctness depends on whether the source and destination
 pointers are accessible from the host or device, not where the memory is resident. For example,

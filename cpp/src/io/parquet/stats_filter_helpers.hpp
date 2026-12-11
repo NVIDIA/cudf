@@ -378,9 +378,16 @@ class stats_caster_base {
       }
     }
 
-    // Copies the host strings to device as chars, offsets and sizes buffers. Use `host_span`
-    // instead of `std::span` for `host_chars` so that the pinned memory property
-    // used by the SM copy is not lost.
+    /**
+     * @brief Copies host strings to device as chars, offsets and sizes buffers
+     *
+     * @param host_strings Host strings to copy
+     * @param host_chars Host chars of the strings, taken as a `host_span` so that the pinned memory
+     * property used by the SM copy is not lost
+     * @param stream CUDA stream used for device memory operations and kernel launches
+     * @param mr Memory resources used to allocate the returned device buffers
+     * @return Device buffers of the chars, offsets and sizes
+     */
     static inline std::tuple<cuda::device_buffer<char>,
                              cuda::device_buffer<size_type>,
                              cuda::device_buffer<size_type>>

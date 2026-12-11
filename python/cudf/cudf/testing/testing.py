@@ -10,9 +10,11 @@ import cupy as cp
 import numpy as np
 import pandas as pd
 import pyarrow as pa
+import pylibcudf as plc
 from pandas import testing as tm
 
 import cudf
+from cudf.core.column import access_columns
 from cudf.core.dtype.validators import (
     is_dtype_obj_numeric,
     is_dtype_obj_string,
@@ -291,6 +293,18 @@ def assert_column_equal(
     ):
         left = left.astype(left.categories.dtype)
         right = right.astype(right.categories.dtype)
+    if (
+        type(left) is type(right)
+        and isinstance(left.dtype, np.dtype)
+        and left.dtype == right.dtype
+        and left.size == right.size
+        and left.size > 0
+        and left.dtype.kind in ("biuf" if check_exact else "biu")
+        and left.equals(right)
+    ):
+        # Exact equality also satisfies the approximate comparison.
+        return
+
     columns_equal = False
     if left.size == right.size == 0:
         columns_equal = True
@@ -780,6 +794,31 @@ def assert_frame_equal(
         atol=atol,
         obj=f"{obj}.columns",
     )
+
+    left_columns = left._columns
+    right_columns = right._columns
+    if (
+        len(left_columns) > 1
+        and not check_datetimelike_compat
+        and all(
+            type(lcol) is type(rcol)
+            and isinstance(lcol.dtype, np.dtype)
+            and lcol.dtype.kind in "biu"
+            and lcol.dtype == rcol.dtype
+            for lcol, rcol in zip(left_columns, right_columns, strict=True)
+        )
+    ):
+        # Compare matching primitive columns together, preserving per-column
+        # checks and detailed error messages when any values differ.
+        with access_columns(
+            *left_columns, *right_columns, mode="read", scope="internal"
+        ) as columns:
+            boundary = len(left_columns)
+            if plc.table_equality.tables_equal(
+                plc.Table([col.plc_column for col in columns[:boundary]]),
+                plc.Table([col.plc_column for col in columns[boundary:]]),
+            ):
+                return
 
     for col in left._column_names:
         assert_column_equal(

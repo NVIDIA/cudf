@@ -7,6 +7,7 @@ from __future__ import annotations
 import collections
 import datetime
 import decimal
+import functools
 import threading
 from typing import TYPE_CHECKING
 
@@ -25,11 +26,14 @@ from cudf_polars.containers import DataType
 from cudf_polars.dsl import expr
 from cudf_polars.dsl.cpu_evaluate import (
     BINARY_OPS,
+    UNARY_OPS,
+    cpu_evaluate,
     evaluate_ir,
     is_cpu_capable,
 )
 from cudf_polars.dsl.expressions.base import ExecutionContext
 from cudf_polars.dsl.expressions.binaryop import BinOp
+from cudf_polars.dsl.expressions.unary import UnaryFunction
 from cudf_polars.dsl.ir import Filter, IRExecutionContext, Select, Slice
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.engine.options import StreamingOptions
@@ -118,8 +122,8 @@ def _expression_names(node) -> set[str]:
     """
     The expression types of ``node``.
 
-    Includes the names of aggregations and boolean functions, and the target
-    type of casts.
+    Includes the names of aggregations, boolean and unary functions, and the
+    target type of casts.
     """
     names = set()
     for e in traversal(list(_named_exprs(node._non_child_args))):
@@ -128,6 +132,8 @@ def _expression_names(node) -> set[str]:
             names.add(f"Agg.{e.name}")
         elif isinstance(e, expr.BooleanFunction):
             names.add(f"BooleanFunction.{e.name.name}")
+        elif isinstance(e, expr.UnaryFunction):
+            names.add(f"UnaryFunction.{e.name}")
         elif isinstance(e, expr.Cast):
             names.add(f"Cast.{e.dtype.polars_type}")
     return names
@@ -401,6 +407,12 @@ def test_distinct(left, engine, cpu_calls, keep):
     assert cpu_calls["Distinct"] > 0
 
 
+def test_hconcat(left, engine, cpu_calls):
+    q = pl.concat([left.select("a"), left.select("s").head(3)], how="horizontal_extend")
+    assert_gpu_result_equal(q, engine=engine)
+    assert cpu_calls["HConcat"] > 0
+
+
 def test_projection_without_columns(left, right, engine, cpu_calls):
     # The cross join only uses columns of ``right``, so ``left`` is projected
     # to no columns, which must keep its row count.
@@ -434,8 +446,24 @@ def test_not_cpu_capable(in_memory_engine):
 
 
 _I64 = DataType(pl.Int64())
+_I32 = DataType(pl.Int32())
 _F64 = DataType(pl.Float64())
 _BOOL = DataType(pl.Boolean())
+_I = expr.Col(_I64, "i")
+_J = expr.Col(_I64, "j")
+_F = expr.Col(_F64, "f")
+
+
+def _unary(
+    name: str, options: tuple, *children: expr.Expr, dtype: DataType | None = None
+) -> expr.UnaryFunction:
+    """A unary function with the dtype of its first child, unless ``dtype`` is given."""
+    return expr.UnaryFunction(dtype or children[0].dtype, name, options, *children)
+
+
+def _sum(e: expr.Expr) -> expr.Agg:
+    """A sum over the whole frame, which is not pointwise."""
+    return expr.Agg(e.dtype, "sum", None, ExecutionContext.FRAME, e)
 
 
 @pytest.mark.parametrize(
@@ -482,6 +510,29 @@ _BOOL = DataType(pl.Boolean())
         pytest.param(
             expr.Agg(_F64, "m2", None, ExecutionContext.FRAME, expr.Col(_F64, "f")),
             id="unsupported-aggregation",
+        ),
+        pytest.param(_unary("shift", (), _I, _J), id="non-literal-shift"),
+        pytest.param(_unary("entropy", (2.0, False), _F), id="entropy-unnormalized"),
+        pytest.param(
+            _unary("top_k_by", ((False,),), _I, expr.Literal(_I64, 2), _sum(_J)),
+            id="top_k_by-scalar-key",
+        ),
+        pytest.param(
+            _unary("unique", (False,), expr.Col(_I32, "k"), dtype=_I64),
+            id="unique-with-count-dtype",
+        ),
+        pytest.param(_unary("round_sig_figs", (2,), _F), id="round_sig_figs"),
+        pytest.param(_unary("truncate", (0,), _F), id="truncate"),
+        pytest.param(_unary("hash", (0, 1, 2, 3), _I), id="unconverted-function"),
+        pytest.param(
+            expr.BooleanFunction(
+                _BOOL, expr.BooleanFunction.Name.IsSorted, (False, False), _I
+            ),
+            id="is_sorted",
+        ),
+        pytest.param(
+            expr.Ternary(_I64, expr.Col(_BOOL, "b"), expr.Slice(_I64, 0, 2, _I), _J),
+            id="ternary-branch-changes-length",
         ),
     ],
 )
@@ -542,6 +593,52 @@ def _translated_exprs(q, engine: pl.GPUEngine) -> list[expr.Expr]:
     node = Translator(q._ldf.visit(), engine).translate_ir()
     assert isinstance(node, Select)
     return list(traversal([ne.value for ne in node.exprs]))
+
+
+# Expressions that no query reaches the CPU with: cudf-polars builds some unary
+# operations, such as "rint", itself, and the streaming planner takes unique
+# and the Slice expression out of the expression. set_sorted is here to check
+# the sortedness flags.
+_BUILT_EXPRS: dict[str, tuple[str, Callable[[expr.Expr], expr.Expr]]] = {
+    **{
+        name: (
+            {"not": "b", "bit_invert": "i"}.get(name, "f"),
+            functools.partial(_unary, name, ()),
+        )
+        for name in sorted(UNARY_OPS)
+    },
+    "unique": ("j", lambda col: _unary("unique", (True,), col)),
+    "slice": ("j", lambda col: expr.Slice(col.dtype, 1, 3, col)),
+    "set_sorted": ("j", lambda col: _unary("set_sorted", (False, False), col)),
+    "set_sorted_desc": ("j", lambda col: _unary("set_sorted", (True, False), col)),
+}
+
+
+@pytest.mark.parametrize(
+    "column,make_expr", _BUILT_EXPRS.values(), ids=_BUILT_EXPRS.keys()
+)
+def test_built_expr_matches_gpu(edge_cases, in_memory_engine, column, make_expr):
+    child = Translator(
+        edge_cases.select(column)._ldf.visit(), in_memory_engine
+    ).translate_ir()
+    dtype = child.schema[column]
+    out = make_expr(expr.Col(dtype, column))
+    node = Select(
+        {"out": out.dtype},
+        (expr.NamedExpr("out", out),),
+        False,  # noqa: FBT003
+        child,
+    )
+    assert is_cpu_capable(node)
+    context = IRExecutionContext()
+    df = child.evaluate(cache={}, context=context)
+    expect = node.do_evaluate(*node._non_child_args, df, context=context)
+    got = cpu_evaluate(node, df, context=context)
+    assert_frame_equal(got.to_polars(), expect.to_polars())
+    # assert_frame_equal ignores the sortedness flags.
+    assert [(c.is_sorted, c.order, c.null_order) for c in got.columns] == [
+        (c.is_sorted, c.order, c.null_order) for c in expect.columns
+    ]
 
 
 @pytest.mark.parametrize("op", sorted(BINARY_OPS, key=str))
@@ -644,6 +741,113 @@ def test_select_matches_gpu(
     assert targets <= cpu_exprs
 
 
+# Cases for each converter of cpu_evaluate.py, so that it is fully covered.
+# The expressions of each case have the same length, so they share a select.
+_EXPR_CASES = {
+    "elementwise": {
+        "cot": pl.col("f").cot(),
+        "degrees": pl.col("f").degrees(),
+        "log1p": pl.col("f").log1p(),
+        "radians": pl.col("f").radians(),
+        "sign": pl.col("f").sign(),
+        "round": pl.col("f").round(1),
+        "fill_null": pl.col("i").fill_null(pl.col("j")),
+        "fill_forward": pl.col("i").fill_null(strategy="forward"),
+        "clip": pl.col("i").clip(0, 3),
+        "clip_lower": pl.col("j").clip(lower_bound=0),
+        "clip_upper": pl.col("f").clip(upper_bound=1.0),
+        "coalesce": pl.coalesce("i", "j"),
+        "max_h": pl.max_horizontal("i", "j"),
+        "min_h": pl.min_horizontal("i", "j"),
+        "mean_h": pl.mean_horizontal("i", "j"),
+        "sum_h": pl.sum_horizontal("i", "j"),
+        "is_finite": pl.col("f").is_finite(),
+        "is_infinite": pl.col("f").is_infinite(),
+        "is_close": pl.col("f").is_close(pl.col("g"), abs_tol=0.5, nans_equal=True),
+        "set_sorted": pl.col("i").set_sorted() + 1,
+        "repeat_by": pl.col("i").repeat_by(pl.col("j").abs()),
+        "ternary": pl.when(pl.col("b")).then(pl.col("i")).otherwise(pl.col("j")),
+    },
+    "ordered": {
+        "sort": pl.col("i").sort(descending=True, nulls_last=True),
+        "sort_by": pl.col("j").sort_by("i"),
+        "reverse": pl.col("i").reverse(),
+        "arg_sort": pl.col("i").arg_sort(descending=True, nulls_last=True),
+        "rank": pl.col("i").rank("ordinal"),
+        "rank_dense": pl.col("j").rank("dense", descending=True),
+        "cum_sum": pl.col("i").cum_sum(),
+        "cum_max": pl.col("i").cum_max(reverse=True),
+        "cum_min": pl.col("i").cum_min(),
+        "cum_prod": pl.col("j").cum_prod(),
+        "cum_count": pl.col("i").cum_count(),
+        "diff": pl.col("i").diff(),
+        "pct_change": pl.col("f").pct_change(),
+        "shift": pl.col("i").shift(2),
+        "shift_fill": pl.col("i").shift(1, fill_value=0),
+        "is_duplicated": pl.col("j").is_duplicated(),
+        "is_unique": pl.col("j").is_unique(),
+        "is_first": pl.col("j").is_first_distinct(),
+        "is_last": pl.col("j").is_last_distinct(),
+    },
+    "reductions": {
+        "arg_max": pl.col("i").arg_max(),
+        "arg_min": pl.col("i").arg_min(),
+        "null_count": pl.col("i").null_count(),
+        "approx": pl.col("i").approx_n_unique(),
+        "entropy": pl.col("j").abs().entropy(normalize=True),
+        "search_sorted": pl.col("i").sort().search_sorted(2),
+        "index_of": pl.col("i").index_of(7),
+        "max_by": pl.col("i").max_by("j"),
+        "min_by": pl.col("i").min_by("j"),
+        "any": pl.col("b").any(),
+        "all": pl.col("c").all(),
+        # Only False or only True besides nulls, so the nulls decide.
+        "any_nulls": pl.when(pl.col("b"))
+        .then(None)
+        .otherwise(pl.col("b"))
+        .any(ignore_nulls=False),
+        "all_nulls": pl.when(~pl.col("c"))
+        .then(None)
+        .otherwise(pl.col("c"))
+        .all(ignore_nulls=False),
+        "has_nulls": pl.col("i").has_nulls(),
+        "is_empty": pl.col("i").is_empty(),
+        "product": pl.col("i").product(),
+        "std": pl.col("f").std(),
+        "var": pl.col("j").var(ddof=0),
+        "median": pl.col("j").median(),
+        "quantile": pl.col("j").quantile(0.3, "linear"),
+        "quantile_nearest": pl.col("i").quantile(0.5, "nearest"),
+        "first_non_null": pl.col("i").first(ignore_nulls=True),
+        "implode": pl.col("j").implode(),
+    },
+    "drop_nulls": {"drop_nulls": pl.col("i").drop_nulls()},
+    "drop_nans": {"drop_nans": pl.col("f").drop_nans()},
+    "arg_unique": {"arg_unique": pl.col("j").arg_unique()},
+    "unique_counts": {"unique_counts": pl.col("j").unique_counts()},
+    "mode": {"mode": pl.col("j").mode().sort()},
+    "extend_constant": {"extend_constant": pl.col("i").extend_constant(0, 2)},
+    "gather_every": {"gather_every": pl.col("i").gather_every(2, 1)},
+    "arg_where": {"arg_where": pl.arg_where(pl.col("b"))},
+    "top_k": {"top_k": pl.col("i").top_k(3).sort()},
+    "bottom_k": {"bottom_k": pl.col("i").bottom_k(3).sort()},
+    "top_k_by": {"top_k_by": pl.col("i").top_k_by("j", 2).sort()},
+    "value_counts": {"value_counts": pl.col("j").value_counts(sort=True).sort()},
+    "filter": {"filter": pl.col("f").filter(pl.col("b"))},
+}
+
+
+@pytest.mark.parametrize("exprs", _EXPR_CASES.values(), ids=_EXPR_CASES.keys())
+def test_exprs_match_gpu(
+    edge_cases, streaming_engine_factory, in_memory_engine, cpu_calls, cpu_exprs, exprs
+):
+    q = edge_cases.select(e.alias(name) for name, e in exprs.items())
+    _compare_backends(q, streaming_engine_factory, cpu_calls, "Select")
+    # Every expression of the query ran on the CPU, not only some Select.
+    node = Translator(q._ldf.visit(), in_memory_engine).translate_ir()
+    assert _expression_names(node) <= cpu_exprs
+
+
 def test_col_reads_regex_shaped_name():
     # pl.col reads "^i$" as a regex matching "i", so check that the
     # conversion reads the column named "^i$".
@@ -711,6 +915,42 @@ def test_groupby_matches_gpu(
     } <= cpu_exprs
 
 
+def test_groupby_more_aggs_match_gpu(streaming_engine_factory, cpu_calls, cpu_exprs):
+    # Translation fills the nulls of a grouped product with 1, so group 1,
+    # with only nulls in "i", has product 1.
+    df = pl.LazyFrame(
+        {
+            "g": [1, 1, 2, 2, 2, 3, 3],
+            "i": [None, None, 2, 3, 4, 1, 5],
+            "j": [1, 2, 3, 5, 4, 2, 7],
+            "f": [0.5, float("nan"), 1.5, -2.0, 3.0, None, 4.0],
+        }
+    )
+    q = (
+        df.group_by("g")
+        .agg(
+            pl.col("i").product(),
+            pl.col("j").std().alias("j_std"),
+            pl.col("j").var(ddof=0).alias("j_var"),
+            pl.col("j").median().alias("j_median"),
+            pl.col("j").quantile(0.5, "nearest").alias("j_quantile"),
+            pl.col("i").first(ignore_nulls=True).alias("i_first"),
+            pl.col("f").min().alias("f_min"),
+        )
+        .sort("g")
+    )
+    _compare_backends(q, streaming_engine_factory, cpu_calls, "GroupBy")
+    assert {
+        "Agg.product",
+        "Agg.std",
+        "Agg.var",
+        "Agg.median",
+        "Agg.quantile",
+        "Agg.first_non_null",
+        "UnaryFunction.mask_nans",
+    } <= cpu_exprs
+
+
 @pytest.mark.parametrize("offset,length", [(2, 4), (-3, None), (10, 2)])
 def test_slice_matches_gpu(edge_cases, in_memory_engine, offset, length):
     # The streaming engine slices without evaluating Slice nodes, and Polars
@@ -723,6 +963,12 @@ def test_slice_matches_gpu(edge_cases, in_memory_engine, offset, length):
     expect = node.do_evaluate(*node._non_child_args, df, context=context)
     got = cpu_evaluate_module.cpu_evaluate(node, df, context=context)
     assert_frame_equal(got.to_polars(), expect.to_polars())
+
+
+def test_unary_ops_cover_gpu():
+    # Every unary operation the GPU evaluates with plc.unary has a Polars
+    # expression.
+    assert set(UNARY_OPS) == set(UnaryFunction._OP_MAPPING)
 
 
 def test_binary_ops_cover_gpu():
@@ -793,9 +1039,9 @@ def test_on_oom_overbooking_evaluates_on_cpu(
     assert cpu_calls["Filter"] > 0
 
 
-def test_on_oom_overbooking_already_available(overbooking_engine, evaluate_ir_modes):
+def test_on_oom_overbooking_borrow_available(overbooking_engine, evaluate_ir_modes):
     # Rolling reserves memory for an input that is already available, which
-    # takes the already_available branch of evaluate_chunk.
+    # uses the BORROW_AVAILABLE mode of evaluate_chunk.
     df = pl.LazyFrame(
         {"orderby": [1, 4, 8, 10, 12, 13, 14, 22], "values": [1, 2, 3, 4, 5, 6, 7, 8]}
     )

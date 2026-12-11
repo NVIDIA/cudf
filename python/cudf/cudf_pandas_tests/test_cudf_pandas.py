@@ -2076,9 +2076,11 @@ def test_cudf_series_from_cudf_pandas():
         gs = cudf.Series(s)
 
     assert_functions_called(
-        profiler, ["as_gpu_object", "<method 'update' of 'dict' objects>"]
+        profiler,
+        [s.as_gpu_object.__name__, "<method 'update' of 'dict' objects>"],
     )
 
+    assert gs._column is s.as_gpu_object()._column
     tm.assert_equal(s.as_gpu_object(), gs)
 
 
@@ -2089,7 +2091,14 @@ def test_cudf_dataframe_from_cudf_pandas():
         gdf = cudf.DataFrame(df)
 
     assert_functions_called(
-        profiler, ["as_gpu_object", "<method 'update' of 'dict' objects>"]
+        profiler,
+        [df.as_gpu_object.__name__, "<method 'update' of 'dict' objects>"],
+    )
+    assert all(
+        left is right
+        for left, right in zip(
+            gdf._columns, df.as_gpu_object()._columns, strict=True
+        )
     )
     tm.assert_frame_equal(df.as_gpu_object(), gdf)
 
@@ -2112,7 +2121,7 @@ def test_cudf_index_from_cudf_pandas():
     idx = xpd.Index([1, 2, 3])
     with cProfile.Profile() as profiler:
         gidx = cudf.Index(idx)
-    assert_functions_called(profiler, ["as_gpu_object"])
+    assert_functions_called(profiler, [idx.as_gpu_object.__name__])
 
     tm.assert_equal(idx.as_gpu_object(), gidx)
 

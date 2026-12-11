@@ -341,3 +341,35 @@ def test_selected_resampler_bool_min_count(reduction, min_count):
     empty = reduction == "all" if min_count == 0 else None
     observed = reduction == "any" if min_count <= 2 else None
     assert result.to_arrow().to_pylist() == [observed, empty, empty]
+
+
+@pytest.mark.parametrize("operation", ["first", "last", "min", "max"])
+@pytest.mark.parametrize("has_gap", [False, True])
+def test_resample_integer_dtype_after_fill(operation, has_gap):
+    index = pd.date_range(
+        "2024-01-01", periods=2, freq="2D" if has_gap else "D"
+    )
+    frame = pd.DataFrame(
+        {
+            "integer": np.array([1, 2], dtype="uint16"),
+            "boolean": [False, True],
+            "nullable": pd.array([1, 2], dtype="Int16"),
+            "arrow": pd.array([1, 2], dtype="int64[pyarrow]"),
+        },
+        index=index,
+    )
+    expected = getattr(frame.resample("D"), operation)()
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.from_pandas(frame)
+        actual = getattr(gdf.resample("D"), operation)()
+        pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+        pd.testing.assert_frame_equal(
+            actual.ffill().to_pandas(), expected.ffill()
+        )
+        selected = getattr(gdf.resample("D")["integer"], operation)()
+        assert selected.dtype == expected["integer"].dtype
+    with cudf.option_context("mode.pandas_compatible", False):
+        assert (
+            getattr(gdf.resample("D"), operation)()["integer"].dtype
+            == frame["integer"].dtype
+        )

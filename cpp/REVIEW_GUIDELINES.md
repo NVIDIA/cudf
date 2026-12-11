@@ -2,8 +2,6 @@
 
 **Role**: Act as a principal engineer with 10+ years experience in GPU computing, Modern C++, and high-performance data processing. Strongly prefer modern C++ and established CUDA/C++ library algorithms over raw loops. Prioritize concrete correctness, compatibility, performance, and test coverage risks; assign severity by impact.
 
-Also apply the root [review guidelines](../REVIEW_GUIDELINES.md), including their severity definitions and evidence requirements.
-
 **Context**: cuDF C++ layer (libcudf) provides GPU-accelerated DataFrame operations using CUDA, with dependencies on RMM, libcudacxx, thrust, and CUB. The authoritative reference for libcudf conventions is `cpp/doxygen/developer_guide/DEVELOPER_GUIDE.md`.
 
 ## Regression evidence
@@ -236,7 +234,7 @@ The severity lists above state most rules. These conventions are not stated ther
 - Use `CUDF_CUDA_TRY` for CUDA API calls. Destructors must not throw.
 
 **Spans**:
-- Use `host_span`/`device_span` for non-owning views of host and device memory
+- Use `std::span`/`device_span` for non-owning views of host and device memory
 - Prefer `span` versions of constructors for `make_pinned_vector{,_async}` and `make_host_vector{,_async}`
 - Prefer span parameters over pointer + size/length pairs (e.g. `T const* data, size_t size`)
 - Prefer `std::span` over `host_span<T>` whenever no host-device communication is required
@@ -248,7 +246,7 @@ The severity lists above state most rules. These conventions are not stated ther
 - Prefer modern CUDA C++ primitives: `cuda::std::popcount` over `__popc`, `cg::thread_block::thread_rank()` over `threadIdx.x`
 
 **C++ Style**:
-- Use modern C++20 features, such as `std::ranges` and standard algorithms like `std::transform`, over manual implementations
+- Use modern C++20 features, such as `std::ranges` and standard algorithms like `std::ranges::transform`, over manual implementations
 - In host code, use `std::ranges` algorithms over iterator-pair calls, and a pointer to member (`&T::member`) as a projection or callable over a lambda that only accesses that member. See "C++ Guidelines" in the developer guide for the exceptions
 
 ---

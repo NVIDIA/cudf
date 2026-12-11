@@ -1,8 +1,6 @@
 # dask_cudf Review Guidelines
 
-These guidelines apply only to `python/dask_cudf`. They add to the shared Python
-rules in [`python/REVIEW_GUIDELINES.md`](../REVIEW_GUIDELINES.md). The root
-[`REVIEW_GUIDELINES.md`](../../REVIEW_GUIDELINES.md) defines severity.
+These guidelines apply only to `python/dask_cudf`.
 
 ## Dask Integration
 

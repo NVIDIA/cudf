@@ -1655,11 +1655,17 @@ def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
     if not names:
         return []
     data = {str(name): column for name, column in df._data.items()}
+    if not isinstance(df.index, RangeIndex):
+        for name, column in df.index._data.items():
+            data.setdefault("index" if name is None else str(name), column)
     keys = {}
     for name in names:
         if name in data:
             keys[name] = data[name]
-        elif name in {str(df.index.name), _available_parquet_range_field(df)}:
+        elif not isinstance(df.index, MultiIndex) and name in {
+            str(df.index.name),
+            _available_parquet_range_field(df),
+        }:
             keys[name] = df.index._column
         else:
             # Leave unknown partition fields to the writer's validation.
@@ -1720,6 +1726,10 @@ def _parquet_range_layout(schema, df):
     if len(fields) == 1 and isinstance(fields[0], dict):
         if fields[0].get("kind") == "range":
             return fields[0]
+    # Ordinary physical-index appends only need to detect a metadata-only
+    # destination. Keep their existing field selection for physical datasets.
+    if df is None:
+        return None
     if len(fields) == 1 and isinstance(field := fields[0], str):
         if field in schema.names:
             if field in df._data:
@@ -2057,12 +2067,13 @@ def to_parquet(
             and not (partition_cols or partitioning)
             and kwargs.get("create_dir", True)
         )
-        check_range_layout = (
+        is_range_index = isinstance(df.index, RangeIndex)
+        check_index_layout = (
             engine == "pyarrow"
-            and isinstance(df.index, RangeIndex)
             and index is not False
             and (
-                df._num_columns > 0
+                not is_range_index
+                or df._num_columns > 0
                 or (
                     df.index.name is not None
                     and not partition_cols
@@ -2076,7 +2087,7 @@ def to_parquet(
             and df.index.name is None
             and not isinstance(df.index, (RangeIndex, MultiIndex))
         )
-        if empty_column_frame or check_range_layout:
+        if empty_column_frame or check_index_layout:
             import pyarrow as pa
             from pyarrow.fs import (
                 FileSystem,
@@ -2110,14 +2121,10 @@ def to_parquet(
                     else:
                         filesystem, path = _parquet_fsspec_path(path, None)
 
-            check_directory = (
-                check_range_layout
-                or check_unnamed_index
-                or (
-                    empty_column_frame
-                    and partition_cols is None
-                    and not use_dataset_writer
-                )
+            check_directory = check_index_layout or (
+                empty_column_frame
+                and partition_cols is None
+                and not use_dataset_writer
             )
             existing_directory = False
             if check_directory and isinstance(path, str):
@@ -2133,7 +2140,7 @@ def to_parquet(
                         filesystem=filesystem,
                     )
             if (
-                (check_range_layout or check_unnamed_index)
+                check_index_layout
                 and existing_directory
                 and not replaces_root
                 and existing_behavior != "error"
@@ -2159,8 +2166,15 @@ def to_parquet(
                         else kwargs.get("partitioning_flavor"),
                     )
                 layout = _existing_parquet_range_layout(
-                    existing, filesystem, df
+                    existing,
+                    filesystem,
+                    df if is_range_index or check_unnamed_index else None,
                 )
+                if isinstance(layout, dict) and not is_range_index:
+                    raise ValueError(
+                        "Cannot add a physical index to a Parquet dataset "
+                        "with a metadata-only RangeIndex"
+                    )
                 if isinstance(layout, str):
                     physical_range_field = layout
                 else:

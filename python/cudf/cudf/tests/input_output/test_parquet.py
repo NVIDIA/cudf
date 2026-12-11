@@ -6777,6 +6777,112 @@ def test_pyarrow_append_rejects_incompatible_metadata_range_layout(
     assert {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")} == original
 
 
+@pytest.mark.parametrize("index", [True, None])
+@pytest.mark.parametrize("kind", ["named", "unnamed", "multi"])
+def test_pyarrow_physical_append_to_metadata_range(tmp_path, kind, index):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    first.to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    original = tmp_path / "a-0.parquet"
+    before = original.read_bytes()
+    if kind == "multi":
+        rows = cudf.MultiIndex.from_tuples(
+            [("a", 2), ("b", 3)], names=["tag", "n"]
+        )
+    else:
+        rows = cudf.Index(
+            [20, 22], name="__index_level_0__" if kind == "named" else None
+        )
+    appended = cudf.DataFrame({"v": [2, 3]}, index=rows)
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        appended.to_parquet(tmp_path, engine="pyarrow", index=index)
+    assert list(tmp_path.glob("*.parquet")) == [original]
+    assert original.read_bytes() == before
+
+
+@pytest.mark.parametrize("index", [True, None])
+def test_pyarrow_physical_append_preserves_existing_index(tmp_path, index):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    second = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.Index([20, 22], name="__index_level_0__")
+    )
+    first.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=True,
+        basename_template="a-{i}.parquet",
+    )
+    second.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=index,
+        basename_template="b-{i}.parquet",
+    )
+    table = pq.ParquetDataset(tmp_path).read(columns=["__index_level_0__"])
+    assert table.column(0).to_pylist() == [10, 12, 20, 22]
+
+
+@pytest.mark.parametrize("omit_index", [False, True])
+def test_pyarrow_ordinary_index_new_layout(tmp_path, omit_index):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    second = cudf.DataFrame(
+        {"v": [2, 3]}, index=cudf.Index([20, 22], name="labels")
+    )
+    first.to_parquet(
+        tmp_path, engine="pyarrow", basename_template="a-{i}.parquet"
+    )
+    second.to_parquet(
+        tmp_path,
+        engine="pyarrow",
+        index=not omit_index,
+        existing_data_behavior="overwrite_or_ignore"
+        if omit_index
+        else "delete_matching",
+        basename_template="b-{i}.parquet",
+    )
+    old = tmp_path / "a-0.parquet"
+    assert old.exists() == omit_index
+    table = pq.read_table(tmp_path / "b-0.parquet")
+    if omit_index:
+        assert table.column_names == ["v"]
+    else:
+        assert table.column("labels").to_pylist() == [20, 22]
+
+
+@pytest.mark.parametrize("multiindex", [False, True])
+@pytest.mark.parametrize("surviving_partition", [False, True])
+def test_pyarrow_replacing_index_partition(
+    tmp_path, multiindex, surviving_partition
+):
+    first = cudf.DataFrame({"v": [0, 1]}, index=cudf.RangeIndex(10, 14, 2))
+    first.to_parquet(tmp_path / "tag=a", engine="pyarrow")
+    if surviving_partition:
+        first.to_parquet(tmp_path / "tag=b", engine="pyarrow")
+    rows = (
+        cudf.MultiIndex.from_tuples([("a", 7), ("a", 8)], names=["tag", "n"])
+        if multiindex
+        else cudf.Index(["a", "a"], name="tag")
+    )
+    second = cudf.DataFrame({"v": [2, 3]}, index=rows)
+    kwargs = {
+        "engine": "pyarrow",
+        "index": True,
+        "partition_cols": ["tag"],
+        "existing_data_behavior": "delete_matching",
+    }
+    if surviving_partition:
+        files = {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")}
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            second.to_parquet(tmp_path, **kwargs)
+        assert {
+            p: p.read_bytes() for p in tmp_path.rglob("*.parquet")
+        } == files
+    else:
+        second.to_parquet(tmp_path, **kwargs)
+        assert pq.read_table(tmp_path).column("v").to_pylist() == [2, 3]
+
+
 @pytest.mark.parametrize("relative", [False, True])
 def test_pyarrow_local_range_dataset_works_without_fsspec(
     tmp_path, monkeypatch, relative

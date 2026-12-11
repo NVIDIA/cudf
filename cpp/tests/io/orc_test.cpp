@@ -36,6 +36,8 @@
 #include <cuda/iterator>
 #include <cuda/std/limits>
 
+#include <src/io/orc/orc.hpp>
+
 #include <algorithm>
 #include <array>
 #include <numeric>
@@ -932,7 +934,7 @@ TEST_F(OrcWriterTest, WriterTimezoneStatisticsOutsideNanosecondRange)
       column_wrapper<cudf::timestamp_ns, cudf::timestamp_ns::rep>{value * 1'000'000'000};
 
     // The eastern offset leaves the range at the top, the western one at the bottom
-    for (auto const [timezone, offset] :
+    for (auto const& [timezone, offset] :
          {std::pair{"Etc/GMT-8", east_offset}, std::pair{"Etc/GMT+5", west_offset}}) {
       auto const expected_ms = (value + offset) * 1000;
       bounds_survive_the_shift(seconds, timezone, expected_ms);
@@ -1446,6 +1448,29 @@ TYPED_TEST(OrcChunkedWriterNumericTypeTest, UnalignedSize2)
   CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, *expected);
 }
 
+TEST_F(OrcReaderTest, ReadUsesMemoryResources)
+{
+  auto const stream = cudf::test::get_default_stream();
+  cudf::test::strings_column_wrapper strings({"alpha", "beta", "alpha"}, {true, false, true});
+  auto const input = cudf::table_view{{strings}};
+  std::vector<char> buffer;
+  cudf::io::write_orc(
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, input).build(), stream);
+  auto const options = cudf::io::orc_reader_options::builder(
+                         cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                         .build();
+
+  cudf::test::memory_resource_test_harness harness;
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](auto mr) { return cudf::io::read_orc(options, stream, mr); },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) { CUDF_TEST_EXPECT_TABLES_EQUAL(input, result.tbl->view()); },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
+}
+
 TEST_F(OrcReaderTest, CombinedSkipRowTest)
 {
   SkipRowTest skip_row;
@@ -1626,6 +1651,31 @@ TEST_F(OrcReaderTest, ZeroColumnsPreservesRowCount)
 
   EXPECT_EQ(result.tbl->view().num_columns(), 0);
   EXPECT_EQ(result.tbl->view().num_rows(), num_rows);
+}
+
+TEST_F(OrcReaderTest, TimestampTypeMustHaveSecondBasedUnit)
+{
+  // The decode kernel converts timestamps to seconds, milliseconds, microseconds or nanoseconds
+  // and stores 64-bit values, so a request for TIMESTAMP_DAYS would write 8-byte nanosecond
+  // counts into a column allocated at 4 bytes per row.
+  auto options = cudf::io::orc_reader_options{};
+  for (auto const id : {cudf::type_id::EMPTY,
+                        cudf::type_id::TIMESTAMP_SECONDS,
+                        cudf::type_id::TIMESTAMP_MILLISECONDS,
+                        cudf::type_id::TIMESTAMP_MICROSECONDS,
+                        cudf::type_id::TIMESTAMP_NANOSECONDS}) {
+    EXPECT_NO_THROW(options.set_timestamp_type(cudf::data_type{id}));
+    EXPECT_EQ(options.get_timestamp_type().id(), id);
+  }
+  for (auto const id :
+       {cudf::type_id::TIMESTAMP_DAYS, cudf::type_id::DURATION_SECONDS, cudf::type_id::INT64}) {
+    EXPECT_THROW(options.set_timestamp_type(cudf::data_type{id}), std::invalid_argument);
+  }
+  // A rejected type leaves the previous one in place.
+  EXPECT_EQ(options.get_timestamp_type().id(), cudf::type_id::TIMESTAMP_NANOSECONDS);
+  EXPECT_THROW(cudf::io::orc_reader_options_builder{}.timestamp_type(
+                 cudf::data_type{cudf::type_id::TIMESTAMP_DAYS}),
+               std::invalid_argument);
 }
 
 TEST_F(OrcReaderTest, SingleInputs)
@@ -2315,6 +2365,380 @@ TEST_F(OrcReaderTest, EmptyColumnsParam)
   EXPECT_EQ(result.tbl->num_rows(), 0);
 }
 
+TEST_F(OrcWriterTest, ProlepticCalendar)
+{
+  using calendar = cudf::io::orc::CalendarKind;
+  // 1001-01-01, 1200-01-01, both sides of the cutover, a date inside the hybrid
+  // calendar's gap, the Unix epoch, and a modern date. The last row is null.
+  column_wrapper<cudf::timestamp_D, int32_t> dates(
+    {-353920, -281237, -141438, -141432, -141427, 0, 19849, 0},
+    {true, true, true, true, true, true, true, false});
+  struct_col nested{dates};
+  cudf::test::lists_column_wrapper<cudf::timestamp_D, int32_t> lists{
+    {-353920}, {-281237}, {-141438}, {-141432}, {-141427}, {}, {19849}, {0}};
+  table_view expected({dates, nested, lists});
+
+  auto const compression = cudf::io::compression_type::SNAPPY;
+
+  for (bool chunked : {false, true}) {
+    SCOPED_TRACE(chunked);
+    std::vector<char> buffer;
+    if (chunked) {
+      auto opts = cudf::io::chunked_orc_writer_options::builder(cudf::io::sink_info{&buffer})
+                    .compression(compression)
+                    .calendar_kind(calendar::PROLEPTIC_GREGORIAN)
+                    .build();
+      cudf::io::orc_chunked_writer writer(opts);
+      auto const chunks = cudf::slice(expected, {0, 3, 3, 8});
+      writer.write(chunks[0]).write(chunks[1]);
+      writer.close();
+    } else {
+      // Exercise the default, which must describe the values the writer actually encodes.
+      auto opts = cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+                    .compression(compression)
+                    .build();
+      EXPECT_EQ(opts.get_calendar_kind(), calendar::UNKNOWN_CALENDAR);
+      cudf::io::write_orc(opts);
+    }
+    cudf::io::source_info source{cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+    EXPECT_EQ(cudf::io::read_orc_metadata(source).calendar_kind(), calendar::PROLEPTIC_GREGORIAN);
+    auto const result = cudf::io::read_orc(
+      cudf::io::orc_reader_options::builder(source).use_np_dtypes(false).build());
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected, result.tbl->view());
+    auto const stats = cudf::io::read_parsed_orc_statistics(source);
+    auto const date_stats =
+      std::get<cudf::io::date_statistics>(stats.file_stats[1].type_specific_stats);
+    EXPECT_EQ(date_stats.minimum, -353920);
+    EXPECT_EQ(date_stats.maximum, 19849);
+  }
+}
+
+TEST_F(OrcWriterTest, LegacyCalendar)
+{
+  using calendar = cudf::io::orc::CalendarKind;
+  column_wrapper<cudf::timestamp_D, int32_t> dates(
+    {-719528, -719162, -353920, -281237, -141438, -141427, 0, 19849, -141432},
+    {true, true, true, true, true, true, true, true, false});
+  std::vector<int64_t> expected_ms{
+    -719528, -719162, -353920, -281237, -141438, -141427, 0, 19849, -141432};
+  for (auto& day : expected_ms) {
+    day *= 86'400'000;
+  }
+  column_wrapper<cudf::timestamp_ms, int64_t> expected_numpy(
+    expected_ms.begin(),
+    expected_ms.end(),
+    {true, true, true, true, true, true, true, true, false});
+  struct_col nested{dates};
+  cudf::test::lists_column_wrapper<cudf::timestamp_D, int32_t> lists{
+    {-719528}, {}, {-353920}, {-281237}, {-141438}, {-141427}, {0}, {19849}, {}};
+  table_view input({dates, nested, lists});
+  auto const compression = cudf::io::compression_type::SNAPPY;
+
+  for (bool chunked : {false, true}) {
+    std::vector<char> buffer;
+    if (chunked) {
+      cudf::io::orc_chunked_writer writer(
+        cudf::io::chunked_orc_writer_options::builder(cudf::io::sink_info{&buffer})
+          .compression(compression)
+          .calendar_kind(calendar::JULIAN_GREGORIAN));
+      auto chunks = cudf::slice(input, {0, 3, 3, 9});
+      writer.write(chunks[0]).write(chunks[1]);
+      writer.close();
+    } else {
+      cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+                            .compression(compression)
+                            .calendar_kind(calendar::JULIAN_GREGORIAN));
+    }
+    cudf::io::source_info source{cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+    EXPECT_EQ(cudf::io::read_orc_metadata(source).calendar_kind(), calendar::JULIAN_GREGORIAN);
+    auto result = cudf::io::read_orc(
+      cudf::io::orc_reader_options::builder(source).use_np_dtypes(false).convert_dates_to_proleptic(
+        true));
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input, result.tbl->view());
+    auto numpy_result = cudf::io::read_orc(
+      cudf::io::orc_reader_options::builder(source).columns({"_col0"}).convert_dates_to_proleptic(
+        true));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_numpy, numpy_result.tbl->view().column(0));
+    // Independent Julian epoch-day values, including astronomical year zero.
+    column_wrapper<cudf::timestamp_D, int32_t> raw(
+      {-719530, -719164, -353914, -281230, -141428, -141427, 0, 19849, 0},
+      {true, true, true, true, true, true, true, true, false});
+    auto raw_result = cudf::io::read_orc(
+      cudf::io::orc_reader_options::builder(source).columns({"_col0"}).use_np_dtypes(false));
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(raw, raw_result.tbl->view().column(0));
+    auto stats      = cudf::io::read_parsed_orc_statistics(source);
+    auto date_stats = std::get<cudf::io::date_statistics>(stats.file_stats[1].type_specific_stats);
+    EXPECT_EQ(date_stats.minimum, -719530);
+    EXPECT_EQ(date_stats.maximum, 19849);
+  }
+}
+
+TEST_F(OrcWriterTest, LegacyCalendarRejectsLossyValues)
+{
+  using calendar = cudf::io::orc::CalendarKind;
+  std::vector<char> buffer;
+  auto options = cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, table_view{})
+                   .calendar_kind(calendar::JULIAN_GREGORIAN)
+                   .build();
+  for (int32_t day : {INT32_MIN, -141437, -141428}) {
+    column_wrapper<cudf::timestamp_D, int32_t> dates{day};
+    options.set_table(table_view{{dates}});
+    EXPECT_THROW(cudf::io::write_orc(options), cudf::logic_error);
+    EXPECT_TRUE(buffer.empty());
+  }
+  column_wrapper<cudf::timestamp_s, int64_t> timestamps{0};
+  struct_col nested{timestamps};
+  options.set_table(table_view{{nested}});
+  EXPECT_THROW(cudf::io::write_orc(options), cudf::logic_error);
+  EXPECT_TRUE(buffer.empty());
+}
+
+TEST_F(OrcWriterTest, LegacyCalendarSliceIgnoresUnwrittenGap)
+{
+  column_wrapper<cudf::timestamp_D, int32_t> dates{-141432, -353920, -141432};
+  struct_col nested{dates};
+  cudf::test::lists_column_wrapper<cudf::timestamp_D, int32_t> lists{
+    {-141432}, {-353920}, {-141432}};
+  auto input = cudf::slice(table_view{{nested, lists}}, {1, 2})[0];
+  std::vector<char> buffer;
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+                        .calendar_kind(cudf::io::orc::CalendarKind::JULIAN_GREGORIAN));
+  cudf::io::source_info source{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+  auto result = cudf::io::read_orc(
+    cudf::io::orc_reader_options::builder(source).use_np_dtypes(false).convert_dates_to_proleptic(
+      true));
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input, result.tbl->view());
+  auto const stats = cudf::io::read_parsed_orc_statistics(source);
+  for (auto column_id : {2, 4}) {
+    auto const date_stats =
+      std::get<cudf::io::date_statistics>(stats.file_stats[column_id].type_specific_stats);
+    EXPECT_EQ(date_stats.minimum, -353'914);
+    EXPECT_EQ(date_stats.maximum, -353'914);
+    EXPECT_EQ(stats.file_stats[column_id].number_of_values, 1);
+  }
+}
+
+TEST_F(OrcWriterTest, LegacyCalendarSliceAllocation)
+{
+  // All backing columns are allocated before installing the write-only allocation budget.
+  // An offset-sized DATE scratch buffer would request 4 MB for a one-row slice or empty list.
+  constexpr cudf::size_type rows = 1'000'000;
+  std::vector<int32_t> values(rows, -353'920);
+  std::vector<std::string> text(rows, "x");
+  column_wrapper<cudf::timestamp_D, int32_t> dates(values.begin(), values.end());
+  str_col strings(text.begin(), text.end());
+  struct_col nested{dates, strings};
+  auto const write_with_budget = [](table_view const& input) {
+    rmm::mr::cuda_memory_resource upstream;
+    rmm::mr::callback_memory_resource mr{
+      [&](cuda::stream_ref stream, std::size_t bytes, std::size_t alignment, void*) -> void* {
+        if (bytes > 1'048'576) { throw rmm::bad_alloc{"ORC slice allocation exceeds budget"}; }
+        return upstream.allocate(stream, bytes, alignment);
+      },
+      [&](cuda::stream_ref stream, void* ptr, std::size_t bytes, std::size_t alignment, void*) {
+        upstream.deallocate(stream, ptr, bytes, alignment);
+      }};
+    std::vector<char> buffer;
+    {
+      cudf::test::scoped_current_device_resource scope{mr};
+      cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+                            .compression(cudf::io::compression_type::NONE)
+                            .calendar_kind(cudf::io::orc::CalendarKind::JULIAN_GREGORIAN));
+    }
+    return buffer;
+  };
+  auto const check = [&](table_view const& input) {
+    auto buffer = write_with_budget(input);
+    cudf::io::source_info source{cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+    auto result = cudf::io::read_orc(
+      cudf::io::orc_reader_options::builder(source).use_np_dtypes(false).convert_dates_to_proleptic(
+        true));
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input, result.tbl->view());
+  };
+  // The compacted STRUCT also owns a STRING child whose statistics outlive encoding.
+  check(cudf::slice(table_view{{dates, nested, strings}}, {rows - 1, rows})[0]);
+  int32_col offsets{0, 0, rows - 1, rows};
+  auto lists = cudf::make_lists_column(3,
+                                       offsets.release(),
+                                       dates.release(),
+                                       0,
+                                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  check(cudf::slice(table_view{{lists->view()}}, {0, 1})[0]);
+  check(cudf::slice(table_view{{lists->view()}}, {2, 3})[0]);
+}
+
+TEST_F(OrcWriterTest, LegacyCalendarIndexedRead)
+{
+  column_wrapper<cudf::timestamp_D, int32_t> dates{-353'920, -281'237, -141'438, -141'427, 19'849};
+  table_view seed{{dates}};
+  auto input = cudf::concatenate(std::vector<table_view>(129, seed));
+  std::vector<char> buffer;
+  cudf::io::write_orc(
+    cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, input->view())
+      .row_index_stride(512)
+      .calendar_kind(cudf::io::orc::CalendarKind::JULIAN_GREGORIAN));
+  cudf::io::source_info source{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+  auto opts = cudf::io::orc_reader_options::builder(source)
+                .use_np_dtypes(false)
+                .convert_dates_to_proleptic(true)
+                .build();
+  for (bool index : {false, true}) {
+    opts.enable_use_index(index);
+    auto result = cudf::io::read_orc(opts);
+    CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input->view(), result.tbl->view());
+  }
+}
+
+TEST_F(OrcWriterTest, LegacyMixedCalendarsAndChunkedRead)
+{
+  using calendar = cudf::io::orc::CalendarKind;
+  column_wrapper<cudf::timestamp_D, int32_t> dates{-353920, -281237, -141438, -141427, 19849};
+  table_view input{{dates}};
+  std::vector<std::string> paths;
+  for (auto kind : {calendar::JULIAN_GREGORIAN, calendar::PROLEPTIC_GREGORIAN}) {
+    paths.push_back(
+      temp_env->get_temp_filepath("calendar-" + std::to_string(static_cast<int>(kind))));
+    cudf::io::write_orc(
+      cudf::io::orc_writer_options::builder(cudf::io::sink_info{paths.back()}, input)
+        .calendar_kind(kind));
+  }
+  auto opts = cudf::io::orc_reader_options::builder(cudf::io::source_info{paths})
+                .use_np_dtypes(false)
+                .convert_dates_to_proleptic(true)
+                .build();
+  auto expected = cudf::concatenate(std::vector<table_view>{input, input});
+  cudf::io::chunked_orc_reader reader(16, 0, 1, opts);
+  std::vector<std::unique_ptr<table>> chunks;
+  while (reader.has_next()) {
+    chunks.push_back(std::move(reader.read_chunk().tbl));
+  }
+  std::vector<table_view> views;
+  for (auto const& chunk : chunks) {
+    views.push_back(chunk->view());
+  }
+  auto result = cudf::concatenate(views);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected->view(), result->view());
+  opts.set_skip_rows(1);
+  opts.set_num_rows(8);
+  auto subset = cudf::io::read_orc(opts);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::slice(expected->view(), {1, 9})[0], subset.tbl->view());
+}
+
+TEST_F(OrcWriterTest, LegacyCalendarRetryAfterInvalidChunk)
+{
+  column_wrapper<cudf::timestamp_D, int32_t> good{-353920};
+  column_wrapper<cudf::timestamp_D, int32_t> gap{-141432};
+  std::vector<char> buffer;
+  cudf::io::orc_chunked_writer writer(
+    cudf::io::chunked_orc_writer_options::builder(cudf::io::sink_info{&buffer})
+      .calendar_kind(cudf::io::orc::CalendarKind::JULIAN_GREGORIAN));
+  writer.write(table_view{{good}});
+  auto const size = buffer.size();
+  EXPECT_THROW(writer.write(table_view{{gap}}), cudf::logic_error);
+  EXPECT_EQ(buffer.size(), size);
+  writer.write(table_view{{good}});
+  writer.close();
+  cudf::io::source_info source{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+  auto result = cudf::io::read_orc(
+    cudf::io::orc_reader_options::builder(source).use_np_dtypes(false).convert_dates_to_proleptic(
+      true));
+  column_wrapper<cudf::timestamp_D, int32_t> expected{-353920, -353920};
+  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, result.tbl->view().column(0));
+}
+
+TEST_F(OrcWriterTest, LegacyCalendarWideDateDomain)
+{
+  column_wrapper<cudf::timestamp_D, int32_t> dates{
+    INT32_MIN + 100000, -1800000000, -1000000000, -365000000, -10000000, INT32_MAX};
+  std::vector<char> buffer;
+  table_view input{{dates}};
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, input)
+                        .calendar_kind(cudf::io::orc::CalendarKind::JULIAN_GREGORIAN));
+  cudf::io::source_info source{cudf::host_span<std::byte const>{
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+  auto result = cudf::io::read_orc(
+    cudf::io::orc_reader_options::builder(source).use_np_dtypes(false).convert_dates_to_proleptic(
+      true));
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(input, result.tbl->view());
+}
+
+TEST_F(OrcWriterTest, CalendarRejectsUnsupportedModes)
+{
+  using calendar = cudf::io::orc::CalendarKind;
+  cudf::io::orc_writer_options opts;
+  cudf::io::chunked_orc_writer_options chunked_opts;
+  for (auto kind : {calendar::UNKNOWN_CALENDAR, static_cast<calendar>(3)}) {
+    EXPECT_THROW(opts.set_calendar_kind(kind), cudf::logic_error);
+    EXPECT_THROW(chunked_opts.set_calendar_kind(kind), cudf::logic_error);
+  }
+}
+
+TEST_F(OrcMetadataReaderTest, CalendarPresenceAndKinds)
+{
+  // A minimal uncompressed ORC file, expressed as wire bytes independently of libcudf's
+  // serializer. The footer contains header/content lengths, an empty root STRUCT, and no rows.
+  using calendar = cudf::io::orc::CalendarKind;
+  for (auto kind : std::vector<std::optional<calendar>>{std::nullopt,
+                                                        calendar::UNKNOWN_CALENDAR,
+                                                        calendar::JULIAN_GREGORIAN,
+                                                        calendar::PROLEPTIC_GREGORIAN,
+                                                        static_cast<calendar>(3),
+                                                        static_cast<calendar>(257),
+                                                        static_cast<calendar>(258),
+                                                        static_cast<calendar>(UINT32_MAX)}) {
+    std::vector<char> buffer{
+      'O', 'R', 'C', 0x08, 0x03, 0x10, 0x03, 0x22, 0x02, 0x08, 0x0c, 0x30, 0x00};
+    if (kind) {
+      buffer.push_back(0x58);  // Footer.calendar, protobuf field 11, varint
+      auto value = static_cast<uint32_t>(*kind);
+      while (value > 0x7f) {
+        buffer.push_back(static_cast<char>((value & 0x7f) | 0x80));
+        value >>= 7;
+      }
+      buffer.push_back(static_cast<char>(value));
+    }
+    auto const footer_size = static_cast<char>(buffer.size() - 3);
+    buffer.insert(buffer.end(), {0x08, footer_size, 0x10, 0x00, 0x04});
+    cudf::io::source_info source{cudf::host_span<std::byte const>{
+      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+    EXPECT_EQ(cudf::io::read_orc_metadata(source).calendar_kind(), kind);
+  }
+}
+
+TEST_F(OrcWriterTest, CalendarOnEmptyInput)
+{
+  column_wrapper<cudf::timestamp_D, int32_t> dates{};
+  for (auto kind : {cudf::io::orc::CalendarKind::PROLEPTIC_GREGORIAN,
+                    cudf::io::orc::CalendarKind::JULIAN_GREGORIAN}) {
+    for (bool chunked : {false, true}) {
+      std::vector<char> buffer;
+      table_view empty({dates});
+      if (chunked) {
+        cudf::io::orc_chunked_writer writer(
+          cudf::io::chunked_orc_writer_options::builder(cudf::io::sink_info{&buffer})
+            .calendar_kind(kind));
+        writer.write(empty);
+        writer.close();
+      } else {
+        cudf::io::write_orc(
+          cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, empty)
+            .calendar_kind(kind));
+      }
+      cudf::io::source_info source{cudf::host_span<std::byte const>{
+        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}};
+      auto const meta = cudf::io::read_orc_metadata(source);
+      EXPECT_EQ(meta.num_rows(), 0);
+      EXPECT_EQ(meta.calendar_kind(), kind);
+    }
+  }
+}
+
 TEST_F(OrcMetadataReaderTest, TestBasic)
 {
   auto const num_rows = 1'200'000;
@@ -2678,6 +3102,193 @@ TEST_F(OrcStatisticsTest, AllNulls)
   check_all_null_stats<cudf::io::string_statistics>(stats.file_stats[3]);
 }
 
+namespace {
+
+// The only stripe of an uncompressed ORC file
+struct orc_stripe {
+  cudf::io::orc::detail::StripeInformation info;
+  cudf::io::orc::detail::StripeFooter footer;
+
+  [[nodiscard]] size_t footer_offset() const
+  {
+    return info.offset + info.indexLength + info.dataLength;
+  }
+
+  // Returns the file offset and length of the given stream
+  [[nodiscard]] std::pair<size_t, size_t> find_stream(cudf::io::orc::StreamKind kind,
+                                                      uint32_t column_id) const
+  {
+    // Streams are laid out in the order the stripe footer lists them
+    auto const& streams = footer.streams;
+    auto const stream   = std::ranges::find_if(
+      streams, [&](auto const& s) { return s.kind == kind and s.column_id == column_id; });
+    CUDF_EXPECTS(stream != streams.end(), "Stream not found");
+    auto const preceding = std::ranges::subrange(streams.begin(), stream) |
+                           std::views::transform(&cudf::io::orc::detail::Stream::length);
+    return {info.offset + std::accumulate(preceding.begin(), preceding.end(), uint64_t{0}),
+            stream->length};
+  }
+};
+
+orc_stripe read_only_stripe(std::vector<char> const& file)
+{
+  using namespace cudf::io::orc::detail;
+  auto const data    = reinterpret_cast<uint8_t const*>(file.data());
+  auto const ps_len  = data[file.size() - 1];
+  auto const ps_data = data + file.size() - 1 - ps_len;
+  PostScript ps;
+  protobuf_reader(ps_data, ps_len).read(ps);
+  CUDF_EXPECTS(ps.compression == cudf::io::orc::NONE, "File must be uncompressed");
+  Footer footer;
+  protobuf_reader(ps_data - ps.footerLength, ps.footerLength).read(footer);
+  CUDF_EXPECTS(footer.stripes.size() == 1, "File must have a single stripe");
+  orc_stripe stripe{footer.stripes[0], {}};
+  protobuf_reader(data + stripe.footer_offset(), stripe.info.footerLength).read(stripe.footer);
+  return stripe;
+}
+
+// Reads the row index min/max of the first column in the only stripe of an uncompressed ORC file
+std::vector<cudf::io::minmax_statistics<double>> read_row_index_double_minmax(
+  std::vector<char> const& file)
+{
+  using namespace cudf::io::orc::detail;
+  auto const [offset, length] = read_only_stripe(file).find_stream(cudf::io::orc::ROW_INDEX, 1);
+  auto const stream_data      = reinterpret_cast<uint8_t const*>(file.data()) + offset;
+
+  // RowIndex { repeated RowIndexEntry entry = 1; }
+  // RowIndexEntry { repeated uint64 positions = 1 [packed]; ColumnStatistics statistics = 2; }
+  // All are length-delimited fields with one-byte keys
+  auto const next_field = [](uint8_t const*& cur) {
+    // Protobuf varint: 7 payload bits per byte, high bit means more bytes follow
+    auto constexpr payload_bits = 7;
+    auto constexpr payload_mask = 0x7f;
+    auto constexpr more_bytes   = 0x80;
+    uint64_t len                = 0;
+    ++cur;
+    for (int shift = 0;; shift += payload_bits) {
+      len |= static_cast<uint64_t>(*cur & payload_mask) << shift;
+      if ((*cur++ & more_bytes) == 0) { break; }
+    }
+    cur += len;
+    return std::pair{cur - len, static_cast<size_t>(len)};
+  };
+  std::vector<cudf::io::minmax_statistics<double>> result;
+  for (auto cur = stream_data; cur < stream_data + length;) {
+    auto entry = next_field(cur).first;
+    next_field(entry);  // positions
+    auto const [stats, stats_len] = next_field(entry);
+    column_statistics col_stats;
+    protobuf_reader(stats, stats_len).read(col_stats);
+    auto& minmax = result.emplace_back();
+    if (col_stats.double_stats) {
+      minmax.minimum = col_stats.double_stats->minimum;
+      minmax.maximum = col_stats.double_stats->maximum;
+    }
+  }
+  return result;
+}
+
+}  // namespace
+
+TEST_F(OrcStatisticsTest, RowGroupNaN)
+{
+  auto constexpr stride = 512;
+  auto constexpr nan    = std::numeric_limits<double>::quiet_NaN();
+  // Row groups: no NaN, half NaN, all NaN
+  auto const values = cudf::detail::make_counting_transform_iterator(0, [](auto i) {
+    if (i < stride) { return static_cast<double>(i); }
+    if (i < 2 * stride) { return i % 2 == 0 ? nan : -static_cast<double>(i); }
+    return nan;
+  });
+  float64_col col(values, values + 3 * stride);
+  table_view const tbl({col});
+
+  std::vector<char> out_buffer;
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&out_buffer}, tbl)
+                        .compression(cudf::io::compression_type::NONE)
+                        .row_index_stride(stride));
+
+  auto const row_groups = read_row_index_double_minmax(out_buffer);
+  ASSERT_EQ(row_groups.size(), 3ul);
+  EXPECT_EQ(row_groups[0].minimum, 0.);
+  EXPECT_EQ(row_groups[0].maximum, stride - 1.);
+  EXPECT_EQ(row_groups[1].minimum, -(2 * stride - 1.));
+  EXPECT_EQ(row_groups[1].maximum, -(stride + 1.));
+  EXPECT_FALSE(row_groups[2].minimum.has_value());
+  EXPECT_FALSE(row_groups[2].maximum.has_value());
+}
+
+TEST_F(OrcReaderTest, DictionaryLargerThanLengthStreamThrows)
+{
+  auto constexpr num_rows      = 1000;
+  auto constexpr num_dict_vals = 10;
+  auto const values            = cudf::detail::make_counting_transform_iterator(
+    0, [](auto i) { return "s" + std::to_string(i % num_dict_vals); });
+  str_col col(values, values + num_rows);
+  table_view const tbl({col});
+
+  std::vector<char> buffer;
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, tbl)
+                        .compression(cudf::io::compression_type::NONE));
+
+  // Claim more dictionary entries than the LENGTH stream holds.
+  // ColumnEncoding { kind = 1 (varint); dictionarySize = 2 (varint) }
+  auto const stripe       = read_only_stripe(buffer);
+  auto const footer_begin = buffer.begin() + stripe.footer_offset();
+  auto const footer_end   = footer_begin + stripe.info.footerLength;
+  std::array<char, 4> const encoding_bytes{0x08, cudf::io::orc::DICTIONARY_V2, 0x10, num_dict_vals};
+  auto const found =
+    std::ranges::search(footer_begin, footer_end, encoding_bytes.begin(), encoding_bytes.end());
+  ASSERT_FALSE(found.empty());
+  found.back() = 2 * num_dict_vals;
+
+  auto const read_opts = cudf::io::orc_reader_options::builder(
+                           cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                           .build();
+  EXPECT_THROW(cudf::io::read_orc(read_opts), cudf::logic_error);
+}
+
+TEST_F(OrcReaderTest, ListLengthOverflowThrows)
+{
+  // Lengths that don't follow a delta pattern, so the LENGTH stream is long enough to overwrite
+  auto constexpr num_rows = 100;
+  std::vector<int32_t> row_offsets(num_rows + 1, 0);
+  for (int i = 0; i < num_rows; ++i) {
+    row_offsets[i + 1] = row_offsets[i] + i % 7;
+  }
+  auto const list_col = cudf::make_lists_column(
+    num_rows,
+    int32_col(row_offsets.begin(), row_offsets.end()).release(),
+    cudf::make_numeric_column(cudf::data_type{cudf::type_id::INT32}, row_offsets.back()),
+    0,
+    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
+  table_view const tbl({*list_col});
+
+  std::vector<char> buffer;
+  cudf::io::write_orc(cudf::io::orc_writer_options::builder(cudf::io::sink_info{&buffer}, tbl)
+                        .compression(cudf::io::compression_type::NONE));
+
+  // Overwrite the list lengths with RLEv2 SHORT_REPEAT runs: three copies of 2^32, followed by runs
+  // of ten zeros to fill the rest of the stream.
+  // SHORT_REPEAT header: bits 5-3 are the value width in bytes - 1, bits 2-0 the count - 3
+  auto const [offset, length] = read_only_stripe(buffer).find_stream(cudf::io::orc::LENGTH, 1);
+  auto const value_width      = length % 2 == 0 ? 5 : 6;
+  auto const num_zero_runs    = (static_cast<int64_t>(length) - 1 - value_width) / 2;
+  ASSERT_GE(3 + 10 * num_zero_runs, num_rows);
+  auto const lengths = buffer.begin() + offset;
+  std::fill(lengths, lengths + length, 0);
+  lengths[0]               = (value_width - 1) << 3;
+  lengths[value_width - 4] = 1;  // 2^32, big-endian
+  for (size_t i = 1 + value_width; i < length; i += 2) {
+    lengths[i] = 0x07;
+  }
+
+  auto const read_opts = cudf::io::orc_reader_options::builder(
+                           cudf::io::source_info{cudf::host_span<char const>{buffer}})
+                           .build();
+  EXPECT_THROW(cudf::io::read_orc(read_opts), cudf::logic_error);
+}
+
 TEST_F(OrcWriterTest, UnorderedDictionary)
 {
   std::vector<char const*> strings{
@@ -2889,7 +3500,9 @@ TEST_F(OrcWriterTest, BounceBufferBug)
 TEST_F(OrcReaderTest, SizeTypeRowsOverflow)
 {
   // this test runs over 1.5 hours when racecheck is used
-  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP(); }
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) {
+    GTEST_SKIP() << "Takes over 1.5 hours under racecheck";
+  }
 
   using cudf::test::iterators::no_nulls;
   constexpr auto num_rows   = 500'000'000l;
@@ -3141,6 +3754,10 @@ TEST_F(OrcWriterTest, DISABLED_Over65kColumns)
 
 TEST_F(OrcWriterTest, MultipleBlocksInStripeFooter)
 {
+  // Regression test for host-side writing of stripe footers that span multiple compression
+  // blocks. Very slow under racecheck due to thousands of small kernel launches.
+  if (getenv("LIBCUDF_RACECHECK_ENABLED")) { GTEST_SKIP() << "Too slow under racecheck"; }
+
   std::vector<std::string> vals_col(8, "a");
   str_col col{vals_col.begin(), vals_col.end()};
   cudf::column_view col_view = col;

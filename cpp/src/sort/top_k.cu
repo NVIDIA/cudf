@@ -21,14 +21,13 @@
 #include <cudf/sorting.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/utilities/bit.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 #include <cudf/utilities/traits.hpp>
 #include <cudf/utilities/type_dispatcher.hpp>
-
-#include <rmm/device_uvector.hpp>
 
 #include <cub/device/device_partition.cuh>
 #include <cub/device/device_topk.cuh>
@@ -130,22 +129,20 @@ struct dispatch_top_k_fn {
     }
   }
 
-  template <typename T>
-    requires(cudf::is_fixed_width<T>() and !cudf::is_chrono<T>())
+  template <cudf::concepts::fixed_width T>
+    requires(not cudf::concepts::chrono<T>)
   void operator()() const
   {
     select_rows<T>();
   }
 
-  template <typename T>
-    requires(cudf::is_chrono<T>())
+  template <cudf::concepts::chrono T>
   void operator()() const
   {
     select_rows<typename T::rep>();
   }
 
   template <typename T>
-    requires(not cudf::is_fixed_width<T>())
   void operator()() const
   {
     CUDF_UNREACHABLE("unexpected type for top_k fast path");
@@ -159,7 +156,7 @@ struct dispatch_top_k_fn {
  * number of non-null rows, which `null_count()` gives without synchronizing. Nulls are partitioned
  * out rather than encoded as a sentinel key, since integral keys have no spare bit pattern.
  */
-[[nodiscard]] rmm::device_uvector<size_type> select_top_k_rows(column_view const& col,
+[[nodiscard]] cuda::device_buffer<size_type> select_top_k_rows(column_view const& col,
                                                                size_type k,
                                                                order topk_order,
                                                                cuda::stream_ref stream,
@@ -169,7 +166,7 @@ struct dispatch_top_k_fn {
   auto const size      = col.size();
   auto const num_valid = size - col.null_count();
 
-  auto output = rmm::device_uvector<size_type>(k, stream, mr.get_output_mr());
+  auto output = cuda::device_buffer<size_type>(stream, mr.get_output_mr(), k, cuda::no_init);
 
   if (col.null_count() == 0) {
     type_dispatcher<dispatch_storage_type>(
@@ -226,7 +223,6 @@ std::unique_ptr<column> top_k(column_view const& col,
   if (k >= col.size()) { return std::make_unique<column>(col, stream, mr); }
 
   auto const indices = [&]() -> std::unique_ptr<column> {
-    auto const temp_mr = mr.get_temporary_mr();
     if (is_fast_path(col)) {
       return std::make_unique<column>(
         select_top_k_rows(col, k, topk_order, stream, mr.as_temporary()),
@@ -234,10 +230,10 @@ std::unique_ptr<column> top_k(column_view const& col,
         0);
     }
     auto const nulls = topk_order == order::ASCENDING ? null_order::AFTER : null_order::BEFORE;
-    return sorted_order<sort_method::STABLE>(col, topk_order, nulls, stream, temp_mr);
+    return sorted_order<sort_method::STABLE>(col, topk_order, nulls, stream, mr.as_temporary());
   }();
 
-  auto const k_indices = cudf::detail::split(indices->view(), {k}, stream).front();
+  auto const k_indices = cudf::detail::split(indices->view(), {k}, stream, mr).front();
 
   auto const dont_check  = out_of_bounds_policy::DONT_CHECK;
   auto const not_allowed = negative_index_policy::NOT_ALLOWED;
@@ -256,20 +252,20 @@ std::unique_ptr<column> top_k_order(column_view const& col,
   if (k == 0 || col.is_empty()) { return make_empty_column(cudf::type_to_id<size_type>()); }
   if (k >= col.size()) {
     return cudf::detail::sequence(
-      col.size(), numeric_scalar<size_type>(0, true, stream, mr.get_temporary_mr()), stream, mr);
+      col.size(), numeric_scalar<size_type>(0, true, stream, mr.as_temporary()), stream, mr);
   }
 
-  auto const temp_mr = mr.get_temporary_mr();
   if (is_fast_path(col)) {
     return std::make_unique<column>(select_top_k_rows(col, k, topk_order, stream, mr),
                                     cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                                     0);
   }
   auto const nulls = topk_order == order::ASCENDING ? null_order::AFTER : null_order::BEFORE;
-  auto indices     = sorted_order<sort_method::STABLE>(col, topk_order, nulls, stream, temp_mr);
+  auto indices =
+    sorted_order<sort_method::STABLE>(col, topk_order, nulls, stream, mr.as_temporary());
 
   return std::make_unique<column>(
-    cudf::detail::split(indices->view(), {k}, stream).front(), stream, mr);
+    cudf::detail::split(indices->view(), {k}, stream, mr).front(), stream, mr);
 }
 
 }  // namespace detail

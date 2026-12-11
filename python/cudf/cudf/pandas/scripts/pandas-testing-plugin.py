@@ -2,13 +2,29 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import hashlib
+import importlib
 import json
+import math
 import sys
-import traceback
+import threading
 from collections import defaultdict
 from functools import wraps
+from pathlib import Path
+from statistics import median
 
 import pytest
+
+from cudf.pandas.fast_slow_proxy import (
+    _fast_function_call,
+    _slow_function_call,
+)
+
+_FILE_OWNERS = pytest.StashKey[dict[Path, int]]()
+_HEAVY_FILE_COUNT = 6
+# Importing the registrar registers decimal and decimal2. The consumer reads
+# that registry during collection and loses both cases on a different shard.
+_DECIMAL_REGISTRAR = "tests/arrays/test_array.py"
+_DECIMAL_CONSUMER = "tests/frame/indexing/test_setitem.py"
 
 
 def positive_int(value):
@@ -41,28 +57,92 @@ def pytest_addoption(parser):
         default=1,
         help="Total number of shards.",
     )
+    group.addoption(
+        "--shard-file-timings",
+        type=Path,
+        help="Enable hybrid sharding with a JSON mapping of test paths to durations.",
+    )
+    group.addoption(
+        "--collect-skipped",
+        dest="collect_skipped",
+        action="store_true",
+        default=False,
+        help=(
+            "Collect tests in NODEIDS_PATHS_TO_SKIP and NODEIDS_TO_SKIP "
+            "with skip markers instead of ignoring or deselecting them."
+        ),
+    )
 
 
 def _sha256_hash(value: str) -> int:
     return int.from_bytes(hashlib.sha256(value.encode()).digest(), "little")
 
 
-def partition_items_by_shard(items, shard_id, num_shards):
-    """Split ``items`` into those assigned to ``shard_id`` and the rest.
-
-    Assignment is by a stable hash of each item's node id, so every pytest
-    worker (and every shard) partitions the suite identically and the shards
-    are disjoint and collectively exhaustive.
-    """
+def partition_items_by_shard(items, shard_id, num_shards, owners):
+    """Keep files together where assigned, and hash remaining tests by node ID."""
     selected, deselected = [], []
     for item in items:
-        target = (
-            selected
-            if (_sha256_hash(item.nodeid) % num_shards == shard_id)
-            else deselected
-        )
-        target.append(item)
+        owner = owners.get(item.path)
+        if owner is None:
+            owner = _sha256_hash(item.nodeid) % num_shards
+        (selected if owner == shard_id else deselected).append(item)
     return selected, deselected
+
+
+def plan_file_shards(root, num_shards, timings):
+    try:
+        weights = json.loads(timings.read_text())
+    except (OSError, ValueError) as error:
+        raise pytest.UsageError(
+            f"Cannot read shard timings {timings}: {error}"
+        ) from error
+    if not isinstance(weights, dict) or any(
+        not isinstance(value, (int, float))
+        or not math.isfinite(value)
+        or value < 0
+        for value in weights.values()
+    ):
+        raise pytest.UsageError(
+            "Shard timings must map paths to nonnegative seconds"
+        )
+
+    files = sorted(
+        path.relative_to(root).as_posix()
+        for path in (root / "tests").rglob("*.py")
+        if path.name.startswith("test_") or path.name.endswith("_test.py")
+    )
+    known = {path: weights[path] for path in files if weights.get(path, 0) > 0}
+    together = {_DECIMAL_REGISTRAR, _DECIMAL_CONSUMER}.intersection(files)
+    measured = sorted(
+        known.keys() - together, key=lambda path: (-known[path], path)
+    )
+    if len(measured) < _HEAVY_FILE_COUNT:
+        raise pytest.UsageError(
+            f"Hybrid sharding requires at least {_HEAVY_FILE_COUNT} timed files to split"
+        )
+    split = set(measured[:_HEAVY_FILE_COUNT])
+    default = median(known.values())
+    totals = [0.0] * num_shards
+    owners = {}
+    # Break equal costs by path and equal shard loads by shard index.
+    for path in sorted(files, key=lambda path: -known.get(path, default)):
+        if path not in split:
+            shard = min(range(num_shards), key=totals.__getitem__)
+            totals[shard] += known.get(path, default)
+            owners[root / path] = shard
+    if len(together) == 2:
+        owners[root / _DECIMAL_REGISTRAR] = owners[root / _DECIMAL_CONSUMER]
+    return owners
+
+
+@pytest.hookimpl(tryfirst=True)
+def pytest_ignore_collect(collection_path, config):
+    owner = config.stash.get(_FILE_OWNERS, {}).get(collection_path)
+    if owner is not None and owner != config.getoption("shard_id"):
+        return True
+    if _is_skipped_path(collection_path, config):
+        return True
+    return None
 
 
 def pytest_report_collectionfinish(config, items):
@@ -88,6 +168,28 @@ def replace_kwargs(new_kwargs):
 @pytest.fixture(scope="session", autouse=True)
 def patch_testing_functions():
     pytest.raises = replace_kwargs({"match": None})(pytest.raises)
+
+
+# TODO: Remove this fixture once we test with pandas 3.1 or later.
+# https://github.com/pandas-dev/pandas/pull/68071
+@pytest.fixture(autouse=True)
+def restore_plotting_options(request):
+    """Restore pandas plotting options after tests that use ``mpl_cleanup``."""
+    # pandas' matplotlib cleanup restores figures and Matplotlib settings,
+    # but plotting options are a separate mutable global. Preserve them so
+    # tests that change xaxis.compat do not affect later plots on a worker.
+    if "mpl_cleanup" not in request.fixturenames:
+        yield
+        return
+
+    from pandas.plotting import plot_params
+
+    original = plot_params.copy()
+    try:
+        yield
+    finally:
+        plot_params.clear()
+        plot_params.update(original)
 
 
 # Node ids (matched by substring) whose only discrepancy from pandas is a
@@ -119,37 +221,66 @@ def relax_exact_index_compare(request):
 # Dictionary to store function call counts
 function_call_counts = defaultdict(lambda: defaultdict(int))  # type: ignore[var-annotated]
 
-# The specific functions to track
-FUNCTION_NAME = {"_slow_function_call", "_fast_function_call"}
-
 
 def find_pytest_file(frame) -> str | None:
-    for frame in traceback.extract_stack():
-        file = frame.filename
-        if "pandas-testing/pandas-tests/tests" in file and file.rsplit("/", 1)[
+    filename = None
+    # The outermost test owns calls that go through helpers in other modules.
+    while frame is not None:
+        path = frame.f_code.co_filename
+        if "pandas-testing/pandas-tests/tests" in path and path.rsplit("/", 1)[
             -1
         ].startswith("test_"):
-            return str(file).rsplit("pandas-tests/", 1)[-1]
-    return None
-
-
-def trace_calls(frame, event, arg):
-    if (
-        event == "call"
-        and (func_name := frame.f_code.co_name) in FUNCTION_NAME
-        and (filename := find_pytest_file(frame)) is not None
-    ):
-        function_call_counts[filename][func_name] += 1
+            filename = path.rsplit("pandas-tests/", 1)[-1]
+        frame = frame.f_back
+    return filename
 
 
 def pytest_sessionstart(session):
-    # Set the profile function to trace calls
-    sys.setprofile(trace_calls)
+    # TODO: Remove this import once we test with pandas 3.1 or later.
+    # https://github.com/pandas-dev/pandas/pull/68081
+    # pandas' TestApi.test_api expects internals in dir(pandas.api), and
+    # tests/internals/test_api.py (which imports it) is not collected.
+    # https://github.com/pandas-dev/pandas/blob/v3.0.6/pandas/tests/internals/test_api.py#L15
+    importlib.import_module("pandas.api.internals")
+    config = session.config
+    if config.getoption("numprocesses", default=0) and not hasattr(
+        config, "workerinput"
+    ):
+        return
 
+    event = sys.monitoring.events.PY_START
+    # Use the unreserved IDs so debuggers, coverage, and profilers can coexist.
+    tool_id = next(
+        (slot for slot in (3, 4) if sys.monitoring.get_tool(slot) is None),
+        None,
+    )
+    if tool_id is None:
+        raise pytest.UsageError(
+            "No free sys.monitoring tool ID for pandas dispatch counts"
+        )
 
-def pytest_sessionfinish(session, exitstatus):
-    # Remove the profile function
-    sys.setprofile(None)
+    codes = (_fast_function_call.__code__, _slow_function_call.__code__)
+    session_thread = threading.get_ident()
+
+    def count_dispatch(code, instruction_offset):
+        # Match sys.setprofile's per-thread scope.
+        if threading.get_ident() == session_thread:
+            filename = find_pytest_file(sys._getframe(1))
+            if filename is not None:
+                function_call_counts[filename][code.co_name] += 1
+
+    def stop_counting():
+        for code in codes:
+            sys.monitoring.set_local_events(tool_id, code, 0)
+        sys.monitoring.register_callback(tool_id, event, None)
+        sys.monitoring.free_tool_id(tool_id)
+
+    sys.monitoring.use_tool_id(tool_id, "pandas dispatch counts")
+    config.add_cleanup(stop_counting)
+    # Local events avoid tracing unrelated calls and survive sys.setprofile resets.
+    sys.monitoring.register_callback(tool_id, event, count_dispatch)
+    for code in codes:
+        sys.monitoring.set_local_events(tool_id, code, event)
 
 
 @pytest.hookimpl(trylast=True)
@@ -213,7 +344,6 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/floating/test_construction.py::test_to_array_none_is_nan[False-a3-b3]": "AssertionError: ExtensionArray NA mask are different",
     "tests/arrays/floating/test_construction.py::test_to_array_none_is_nan[False-a4-b4]": "AssertionError: ExtensionArray NA mask are different",
     "tests/arrays/floating/test_repr.py::test_frame_repr[Float32Dtype]": "AssertionError: assert '            ...  0.100000001' == '      A\n0  <NA>\n1   0.1'",
-    "tests/arrays/floating/test_to_numpy.py::test_to_numpy[False-series]": "AssertionError: numpy array are different",
     "tests/arrays/floating/test_to_numpy.py::test_to_numpy_copy": "TODO: Add a reason for failure",
     "tests/arrays/integer/test_arithmetic.py::test_values_multiplying_large_series_by_NA": "TODO: Add a reason for failure",
     "tests/arrays/integer/test_comparison.py::TestComparisonOps::test_ufunc_with_out[Int16Dtype]": "TODO: Add a reason for failure",
@@ -224,14 +354,14 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/integer/test_comparison.py::TestComparisonOps::test_ufunc_with_out[UInt32Dtype]": "TODO: Add a reason for failure",
     "tests/arrays/integer/test_comparison.py::TestComparisonOps::test_ufunc_with_out[UInt64Dtype]": "TODO: Add a reason for failure",
     "tests/arrays/integer/test_comparison.py::TestComparisonOps::test_ufunc_with_out[UInt8Dtype]": "TODO: Add a reason for failure",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[Int16Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[Int32Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[Int64Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[Int8Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[UInt16Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[UInt32Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[UInt64Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[UInt8Dtype-False]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-Int16Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-Int32Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-Int64Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-Int8Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt16Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt32Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt64Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
+    "tests/arrays/integer/test_construction.py::test_from_dtype_from_float[False-UInt8Dtype]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/arrays/integer/test_dtypes.py::test_astype_copy": "TODO: Add a reason for failure",
     "tests/arrays/integer/test_function.py::test_ufuncs_single_float[False-log]": "AssertionError: ColumnBase are different",
     "tests/arrays/integer/test_function.py::test_ufuncs_single_float[False-sqrt]": "AssertionError: ColumnBase are different",
@@ -242,25 +372,9 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/masked/test_arithmetic.py::test_series[boolean-__floordiv__]": "TODO: Add a reason for failure",
     "tests/arrays/masked/test_arithmetic.py::test_series[boolean-__rfloordiv__]": "TODO: Add a reason for failure",
     "tests/arrays/masked/test_arithmetic.py::test_series[boolean-__rtruediv__]": "TODO: Add a reason for failure",
-    "tests/arrays/numpy_/test_numpy.py::test_asarray_readonly[None]": "assert not True",
-    "tests/arrays/numpy_/test_numpy.py::test_asarray_readonly[int64]": "assert not True",
     "tests/arrays/numpy_/test_numpy.py::test_np_max_nested_tuples": "TODO: Add a reason for failure",
-    "tests/arrays/numpy_/test_numpy.py::test_setitem_preserves_views": "TODO: Add a reason for failure",
     "tests/arrays/sparse/test_accessor.py::TestFrameAccessor::test_from_spmatrix_columns[columns1]": "TODO: Add a reason for failure",
     "tests/arrays/sparse/test_accessor.py::TestFrameAccessor::test_subclassing": "AttributeError: 'SparseArray' object has no attribute 'reshape'. Did you mean: 'shape'?",
-    "tests/arrays/sparse/test_arithmetics.py::test_binary_ufuncs[add-a0-b0]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_arithmetics.py::test_binary_ufuncs[add-a1-b1]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_arithmetics.py::test_binary_ufuncs[greater-a0-b0]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_arithmetics.py::test_binary_ufuncs[greater-a1-b1]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_arithmetics.py::test_ufuncs[arr0-absolute]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_arithmetics.py::test_ufuncs[arr0-exp]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_arithmetics.py::test_ufuncs[arr1-absolute]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_arithmetics.py::test_ufuncs[arr1-exp]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_array.py::TestSparseArrayAnalytics::test_modf[0.0]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_array.py::TestSparseArrayAnalytics::test_modf[nan]": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_array.py::TestSparseArrayAnalytics::test_ufunc": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_array.py::TestSparseArrayAnalytics::test_ufunc_args": "TODO: Add a reason for failure",
-    "tests/arrays/sparse/test_array.py::test_array_interface": "TODO: Add a reason for failure",
     "tests/arrays/sparse/test_constructors.py::TestConstructors::test_constructor_copy": "TODO: Add a reason for failure",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[na_value0]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
     "tests/arrays/string_/test_string_arrow.py::test_pickle_roundtrip[nan]": "https://github.com/NVIDIA/cudf/issues/18659#issuecomment-3710985854",
@@ -308,7 +422,6 @@ NODEIDS_THAT_FAIL = {
     "tests/copy_view/test_array.py::test_dataframe_values[asarray]": "TODO: Add a reason for failure",
     "tests/copy_view/test_array.py::test_dataframe_values[values]": "TODO: Add a reason for failure",
     "tests/copy_view/test_array.py::test_series_to_numpy": "TODO: Add a reason for failure",
-    "tests/copy_view/test_array.py::test_series_values[array]": "TODO: Add a reason for failure",
     "tests/copy_view/test_array.py::test_series_values[np.array]": "AssertionError: assert False",
     "tests/copy_view/test_array.py::test_series_values[np.asarray]": "AssertionError: assert False",
     "tests/copy_view/test_array.py::test_series_values[values]": "TODO: Add a reason for failure",
@@ -602,55 +715,34 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/json/test_json.py::TestJSONArray::test_astype_string[string[pyarrow]]": "TODO: Add a reason for failure",
     "tests/extension/json/test_json.py::TestJSONArray::test_astype_string[string[python]]": "TODO: Add a reason for failure",
     "tests/extension/json/test_json.py::TestJSONArray::test_concat_mixed_dtypes": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[bool-cummax-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[bool-cummin-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[bool-cumprod-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ms]-ge]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ms]-gt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ms]-le]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ms]-lt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ms]-ne]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ns]-eq]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ns]-ge]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ns]-gt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ns]-le]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ns]-lt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ns]-ne]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[s]-ge]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[s]-gt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[s]-le]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[s]-lt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[s]-ne]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[us]-ge]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[us]-gt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[us]-le]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[us]-lt]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[us]-ne]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cummax-bool-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cummin-bool-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cumprod-bool-True]": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::TestArrowArray::test_groupby_agg_extension[decimal128(7, 3)]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[decimal128(7, 3)-mean-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[decimal128(7, 3)-mean-True]": "cudf returns float to match duckdb/Polars",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[decimal128(7, 3)-median-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[decimal128(7, 3)-prod-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[decimal128(7, 3)-sum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[double-skew-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[float-skew-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[int16-skew-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[int32-skew-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[int64-skew-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[int8-skew-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[uint16-skew-True]": "cudf skew differs from pandas bias-corrected skew",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[uint32-skew-True]": "cudf skew differs from pandas bias-corrected skew",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[uint64-skew-True]": "cudf skew differs from pandas bias-corrected skew",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[uint8-skew-True]": "cudf skew differs from pandas bias-corrected skew",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[float-kurt-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int16-kurt-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int32-kurt-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int64-kurt-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int8-kurt-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint16-kurt-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint32-kurt-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint64-kurt-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint8-kurt-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[mean-decimal128(7, 3)-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[mean-decimal128(7, 3)-True]": "cudf returns float to match duckdb/Polars",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[median-decimal128(7, 3)-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[prod-decimal128(7, 3)-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-double-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int16-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int32-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int64-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-int8-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint16-True]": "cudf skew differs from pandas bias-corrected skew",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint32-True]": "cudf skew differs from pandas bias-corrected skew",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint64-True]": "cudf skew differs from pandas bias-corrected skew",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[skew-uint8-True]": "cudf skew differs from pandas bias-corrected skew",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_frame[sum-decimal128(7, 3)-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-float-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int16-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int32-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int64-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int8-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint16-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint32-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint64-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint8-True]": "Failed: DID NOT RAISE <class 'TypeError'>",
     "tests/extension/test_arrow.py::TestArrowArray::test_setitem_with_expansion_row[string]": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='data') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-frame-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='('A', 'B')') are different",
@@ -658,14 +750,6 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-series-index1]": "AssertionError: DataFrame.iloc[:, 1] (column name='B') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-series-index2]": "AssertionError: DataFrame.iloc[:, 1] (column name='B') are different",
     "tests/extension/test_arrow.py::TestArrowArray::test_unstack[decimal128(7, 3)-series-index3]": "AssertionError: DataFrame.iloc[:, 0] (column name='A') are different",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_and": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_and_scalar[False-expected3]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_and_scalar[None-expected0]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_and_scalar[other1-expected1]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_or": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_or_scalar[None-expected0]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_or_scalar[True-expected2]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::TestLogicalOps::test_kleene_or_scalar[other1-expected1]": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::test_arrow_floordiv_floating_0_divisor[float[pyarrow]]": "AssertionError: Attributes of Series are different",
     "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type0]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
     "tests/extension/test_arrow.py::test_arrow_floordiv_integral_invalid[pa_type1]": "Failed: DID NOT RAISE <class 'pyarrow.lib.ArrowInvalid'>",
@@ -690,7 +774,6 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_arrow.py::test_str_extract_non_symbolic": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::test_str_repeat_unsupported": "TODO: Add a reason for failure",
     "tests/extension/test_arrow.py::test_str_replace_unsupported[pat-b]": "TODO: Add a reason for failure",
-    "tests/extension/test_arrow.py::test_timestamp_vs_dt64_comparison": "AssertionError: Attributes of Series are different",
     "tests/extension/test_categorical.py::Test2DCompat::test_copy_order": "TODO: Add a reason for failure",
     "tests/extension/test_categorical.py::TestCategorical::test_astype_own_type[False]": "TODO: Add a reason for failure",
     "tests/extension/test_categorical.py::TestCategorical::test_memory_usage": "AssertionError",
@@ -722,32 +805,32 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_interval.py::TestIntervalArray::test_EA_types[python]": "TODO: Add a reason for failure",
     "tests/extension/test_interval.py::TestIntervalArray::test_astype_own_type[False]": "TODO: Add a reason for failure",
     "tests/extension/test_interval.py::TestIntervalArray::test_in_numeric_groupby": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt16Dtype-cumprod-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt16Dtype-cumprod-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt16Dtype-cumsum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt16Dtype-cumsum-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt32Dtype-cumprod-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt32Dtype-cumprod-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt32Dtype-cumsum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt32Dtype-cumsum-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt64Dtype-cumprod-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt64Dtype-cumprod-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt64Dtype-cumsum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt64Dtype-cumsum-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt8Dtype-cumprod-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt8Dtype-cumprod-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt8Dtype-cumsum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[UInt8Dtype-cumsum-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_frame_with_scalar[Float32Dtype-__floordiv__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_frame_with_scalar[Float64Dtype-__floordiv__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[BooleanDtype-__floordiv__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[BooleanDtype-__rfloordiv__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[BooleanDtype-__rsub__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[BooleanDtype-__sub__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[Float32Dtype-__floordiv__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[Float64Dtype-__floordiv__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_scalar[Float32Dtype-__floordiv__]": "TODO: Add a reason for failure",
-    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_scalar[Float64Dtype-__floordiv__]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt16Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt16Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt32Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt32Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt64Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt64Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt8Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumprod-UInt8Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt16Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt16Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt32Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt32Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt64Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt64Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt8Dtype-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_accumulate_series[cumsum-UInt8Dtype-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_frame_with_scalar[__floordiv__-Float32Dtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_frame_with_scalar[__floordiv__-Float64Dtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[__floordiv__-BooleanDtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[__floordiv__-Float32Dtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[__floordiv__-Float64Dtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[__rfloordiv__-BooleanDtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[__rsub__-BooleanDtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_array[__sub__-BooleanDtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_scalar[__floordiv__-Float32Dtype]": "TODO: Add a reason for failure",
+    "tests/extension/test_masked.py::TestMaskedArrays::test_arith_series_with_scalar[__floordiv__-Float64Dtype]": "TODO: Add a reason for failure",
     "tests/extension/test_masked.py::TestMaskedArrays::test_astype_own_type[BooleanDtype-False]": "TODO: Add a reason for failure",
     "tests/extension/test_masked.py::TestMaskedArrays::test_astype_own_type[Float32Dtype-False]": "TODO: Add a reason for failure",
     "tests/extension/test_masked.py::TestMaskedArrays::test_astype_own_type[Float64Dtype-False]": "TODO: Add a reason for failure",
@@ -773,20 +856,20 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_masked.py::TestMaskedArrays::test_memory_usage[UInt64Dtype]": "AssertionError",
     "tests/extension/test_masked.py::TestMaskedArrays::test_memory_usage[UInt8Dtype]": "AssertionError",
     "tests/extension/test_numpy.py::Test2DCompat::test_copy_order[float]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cummax-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cummax-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cummin-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cummin-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cumprod-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cumprod-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cumsum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[float-cumsum-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[object-cummax-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[object-cummax-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[object-cummin-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[object-cummin-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[object-cumsum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[object-cumsum-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummax-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummax-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummax-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummax-object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummin-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummin-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummin-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cummin-object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumprod-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_accumulate_series[cumsum-object-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmax-False--1]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmax-True-0]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-argmin-False--1]": "TODO: Add a reason for failure",
@@ -795,25 +878,20 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmax-True-0]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmin-False--1]": "TypeError: '<' not supported between instances of 'float' and 'tuple'",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_argreduce_series[object-idxmin-True-2]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__add__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__floordiv__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__mod__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__pow__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__radd__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__rfloordiv__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__rmod__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__rpow__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__rsub__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__rtruediv__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__sub__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[object-__truediv__]": "ValueError: ((10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_array_interface[object]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_array_type[float]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_array_type[object]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_object_frame[object-data]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_object_frame[object-data_missing]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_own_type[float-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_own_type[object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__add__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__floordiv__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__mod__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__pow__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__radd__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__rfloordiv__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__rmod__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__rpow__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__rsub__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__rtruediv__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__sub__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_arith_series_with_scalar[__truediv__-object]": "ValueError: ((10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_object_frame[data-object]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_astype_object_frame[data_missing-object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_concat[float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_concat[float-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_concat[object-False]": "TODO: Add a reason for failure",
@@ -825,8 +903,8 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_container_shift[object--2-indices0-True]": "AssertionError: DataFrame.iloc[:, 0] (column name='A') are different",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_container_shift[object-2-indices2-False]": "AssertionError: Series are different",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_container_shift[object-2-indices2-True]": "AssertionError: DataFrame.iloc[:, 0] (column name='A') are different",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_contains[object-False]": "ValueError: ('Lengths must match to compare', (10,), (1,))",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_contains[object-True]": "ValueError: ('Lengths must match to compare', (10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_contains[False-object]": "ValueError: ('Lengths must match to compare', (10,), (1,))",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_contains[True-object]": "ValueError: ('Lengths must match to compare', (10,), (1,))",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_dataframe_constructor_from_dict[float-False]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_dataframe_constructor_from_dict[float-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_dataframe_constructor_from_dict[object-False]": "TODO: Add a reason for failure",
@@ -846,58 +924,55 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_grouping_grouper[float]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_grouping_grouper[object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_hash_pandas_object[object]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_hash_pandas_object_works[object-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_hash_pandas_object_works[object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_hash_pandas_object_works[False-object]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_hash_pandas_object_works[True-object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_index_from_array[float]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_index_from_array[object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_is_extension_array_dtype[float]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_merge[object]": "AssertionError: DataFrame.iloc[:, 0] (column name='ext') are different",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_pandas_array_dtype[object]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[float-all-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[float-all-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[float-any-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[float-any-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[object-all-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[object-all-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[object-any-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[object-any-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-count-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-count-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-kurt-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-kurt-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-max-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-max-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-mean-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-mean-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-median-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-median-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-min-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-min-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-prod-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-prod-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-sem-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-sem-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-skew-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-skew-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-std-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-std-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-sum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-sum-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-var-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[float-var-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[object-max-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[object-max-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[object-min-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[object-min-True]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[object-sum-False]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[object-sum-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[all-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[all-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[all-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[all-object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[any-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[any-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[any-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_boolean[any-object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[count-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[count-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[kurt-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[kurt-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[max-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[max-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[max-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[max-object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[mean-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[mean-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[median-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[median-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[min-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[min-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[min-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[min-object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[prod-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[prod-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[sem-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[sem-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[skew-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[skew-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[std-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[std-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[sum-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[sum-float-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[sum-object-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[sum-object-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[var-float-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reduce_series_numeric[var-float-True]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_reindex[object]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_series_constructor_no_data_with_index[object]": "AssertionError: Series are different",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_series_repr[object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_set_frame_overwrite_object[float]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_set_frame_overwrite_object[object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_2d_values[object]": "TODO: Add a reason for failure",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_to_numpy[object]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_unique[float-<lambda>-Series]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_unique[float-unique-Series]": "TODO: Add a reason for failure",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_unique[object-<lambda>-<lambda>]": "TODO: Add a reason for failure",
@@ -917,18 +992,12 @@ NODEIDS_THAT_FAIL = {
     "tests/extension/test_sparse.py::TestSparseArray::test_astype_own_type[nan-False]": "TODO: Add a reason for failure",
     "tests/extension/test_sparse.py::TestSparseArray::test_fillna_copy_series[0]": "TODO: Add a reason for failure",
     "tests/extension/test_sparse.py::TestSparseArray::test_fillna_copy_series[nan]": "TODO: Add a reason for failure",
-    "tests/extension/test_sparse.py::TestSparseArray::test_unary_ufunc_dunder_equivalence[0-absolute]": "TODO: Add a reason for failure",
-    "tests/extension/test_sparse.py::TestSparseArray::test_unary_ufunc_dunder_equivalence[0-negative]": "TODO: Add a reason for failure",
-    "tests/extension/test_sparse.py::TestSparseArray::test_unary_ufunc_dunder_equivalence[0-positive]": "TODO: Add a reason for failure",
-    "tests/extension/test_sparse.py::TestSparseArray::test_unary_ufunc_dunder_equivalence[nan-absolute]": "TODO: Add a reason for failure",
-    "tests/extension/test_sparse.py::TestSparseArray::test_unary_ufunc_dunder_equivalence[nan-negative]": "TODO: Add a reason for failure",
-    "tests/extension/test_sparse.py::TestSparseArray::test_unary_ufunc_dunder_equivalence[nan-positive]": "TODO: Add a reason for failure",
-    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[string=str[python]-False-__add__]": "AssertionError: Attributes of Series are different",
-    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[string=str[python]-True-__add__]": "AssertionError: Attributes of Series are different",
-    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[string=string[pyarrow]-False-__radd__]": "TODO: Add a reason for failure",
-    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[string=string[pyarrow]-True-__radd__]": "TODO: Add a reason for failure",
-    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[string=string[python]-False-__radd__]": "TODO: Add a reason for failure",
-    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[string=string[python]-True-__radd__]": "TODO: Add a reason for failure",
+    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[__add__-string=str[python]-False]": "AssertionError: Attributes of Series are different",
+    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[__add__-string=str[python]-True]": "AssertionError: Attributes of Series are different",
+    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[__radd__-string=string[pyarrow]-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[__radd__-string=string[pyarrow]-True]": "TODO: Add a reason for failure",
+    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[__radd__-string=string[python]-False]": "TODO: Add a reason for failure",
+    "tests/extension/test_string.py::TestStringArray::test_arith_series_with_array[__radd__-string=string[python]-True]": "TODO: Add a reason for failure",
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=str[pyarrow]-False-False]": "TODO: Add a reason for failure",
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=str[pyarrow]-True-False]": "TODO: Add a reason for failure",
     "tests/extension/test_string.py::TestStringArray::test_astype_own_type[string=str[python]-False-False]": "TODO: Add a reason for failure",
@@ -1220,7 +1289,6 @@ NODEIDS_THAT_FAIL = {
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_1d_object_array_does_not_copy": "TODO: Add a reason for failure",
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_2d_object_array_does_not_copy": "TODO: Add a reason for failure",
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_construction_nan_value_timedelta64_dtype": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
-    "tests/frame/test_constructors.py::TestDataFrameConstructors::test_constructor_dict": "TODO: Add a reason for failure",
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_constructor_dict_cast": "TODO: Add a reason for failure",
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_constructor_dict_multiindex": "TODO: Add a reason for failure",
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_constructor_dict_nan_key[None]": "TODO: Add a reason for failure",
@@ -1237,12 +1305,6 @@ NODEIDS_THAT_FAIL = {
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_constructor_with_datetimes2": "TODO: Add a reason for failure",
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_datetime_date_tuple_columns_from_dict": "TODO: Add a reason for failure",
     "tests/frame/test_constructors.py::TestDataFrameConstructors::test_dict_keys_returns_rangeindex": "AssertionError: Index are different",
-    "tests/frame/test_constructors.py::TestFromScalar::test_out_of_s_bounds_datetime64[DataFrame-dict]": "TODO: Add a reason for failure",
-    "tests/frame/test_constructors.py::TestFromScalar::test_out_of_s_bounds_datetime64[Series-None]": "TODO: Add a reason for failure",
-    "tests/frame/test_constructors.py::TestFromScalar::test_out_of_s_bounds_timedelta64[DataFrame-dict-datetime64]": "TODO: Add a reason for failure",
-    "tests/frame/test_constructors.py::TestFromScalar::test_out_of_s_bounds_timedelta64[DataFrame-dict-timedelta64]": "TODO: Add a reason for failure",
-    "tests/frame/test_constructors.py::TestFromScalar::test_out_of_s_bounds_timedelta64[Series-None-datetime64]": "TODO: Add a reason for failure",
-    "tests/frame/test_constructors.py::TestFromScalar::test_out_of_s_bounds_timedelta64[Series-None-timedelta64]": "TODO: Add a reason for failure",
     "tests/frame/test_iteration.py::TestIteration::test_iteritems": "TODO: Add a reason for failure",
     "tests/frame/test_iteration.py::TestIteration::test_iterrows_corner": "TODO: Add a reason for failure",
     "tests/frame/test_iteration.py::TestIteration::test_itertuples": "TODO: Add a reason for failure",
@@ -1398,7 +1460,6 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/test_missing.py::test_indices_with_missing": "TODO: Add a reason for failure",
     "tests/groupby/test_reductions.py::test_basic_aggregations[float32]": "AssertionError: Attributes of Series are different",
     "tests/groupby/test_reductions.py::test_basic_aggregations[int32]": "AssertionError: Attributes of Series are different",
-    "tests/groupby/test_reductions.py::test_groupby_mean_no_overflow": "TODO: Add a reason for failure",
     "tests/groupby/test_reductions.py::test_groupby_sum_mincount_boolean[0]": "TODO: Add a reason for failure",
     "tests/groupby/test_reductions.py::test_mean_numeric_only_validates_bool": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/groupby/test_reductions.py::test_multifunc_skipna[True-prod-values3-float64-float64]": "cudf returns NA for an all-null prod; pandas returns the empty-product identity 1.0 (min_count/empty-reduction semantics, not skipna)",
@@ -1563,12 +1624,8 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/interval/test_astype.py::TestFloatSubtype::test_subtype_integer[uint64]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_astype.py::TestFloatSubtype::test_subtype_integer_errors": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_constructors.py::TestFromBreaks::test_generic_errors": "TODO: Add a reason for failure",
-    "tests/indexes/interval/test_constructors.py::test_ea_dtype[Float64]": "https://github.com/pandas-dev/pandas/issues/64297",
-    "tests/indexes/interval/test_constructors.py::test_ea_dtype[float64[pyarrow]]": "https://github.com/pandas-dev/pandas/issues/64297",
     "tests/indexes/interval/test_indexing.py::TestGetIndexer::test_get_indexer_categorical_with_nans": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_indexing.py::TestGetIndexer::test_get_indexer_datetime": "TODO: Add a reason for failure",
-    "tests/indexes/interval/test_indexing.py::TestGetLoc::test_get_loc_datetimelike_nonoverlapping[datetime64[us, US/Eastern]]": "TypeError: Cannot interpret 'datetime64[us, US/Eastern]' as a data type",
-    "tests/indexes/interval/test_indexing.py::TestPutmask::test_putmask_dt64[US/Pacific]": "TypeError: Cannot interpret 'datetime64[us, US/Pacific]' as a data type",
     "tests/indexes/interval/test_interval.py::TestIntervalIndex::test_comparison": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_interval.py::TestIntervalIndex::test_ensure_copied_data[both]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_interval.py::TestIntervalIndex::test_ensure_copied_data[left]": "TODO: Add a reason for failure",
@@ -1576,7 +1633,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/interval/test_interval.py::TestIntervalIndex::test_ensure_copied_data[right]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_interval.py::TestIntervalIndex::test_insert[data0]": "TODO: Add a reason for failure",
     "tests/indexes/interval/test_interval.py::test_dir": "TODO: Add a reason for failure",
-    "tests/indexes/multi/test_analytics.py::test_map_dictlike[<lambda>1]": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_astype.py::test_astype": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_constructors.py::test_create_index_existing_name": "TODO: Add a reason for failure",
     "tests/indexes/multi/test_constructors.py::test_from_arrays_respects_none_names": "TODO: Add a reason for failure",
@@ -1802,8 +1858,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/test_indexing.py::TestGetIndexer::test_get_indexer_base[multi]": "TODO: Add a reason for failure",
     "tests/indexes/test_indexing.py::TestGetIndexer::test_get_indexer_base[tuples]": "TODO: Add a reason for failure",
     "tests/indexes/test_indexing.py::TestTake::test_take_indexer_type": "TODO: Add a reason for failure",
-    "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_basic[complex128-log2]": "GPU log2(0+0j) yields -inf+nanj vs CPU -inf+0j (structural nan-vs-0, not a tolerance difference)",
-    "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_basic[complex64-log2]": "GPU log2(0+0j) yields -inf+nanj vs CPU -inf+0j (structural nan-vs-0, not a tolerance difference)",
     "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_out[multi]": "TODO: Add a reason for failure",
     "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_out[tuples]": "TODO: Add a reason for failure",
     "tests/indexes/test_numpy_compat.py::test_numpy_ufuncs_reductions[multi-maximum]": "TODO: Add a reason for failure",
@@ -1920,7 +1974,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_setitem_frame_with_inverted_slice": 'AssertionError: Column name="A" are different',
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_setitem_slice": "Failed: DID NOT RAISE <class 'TypeError'>",
     "tests/indexing/test_loc.py::TestLocBaseIndependent::test_loc_uint64_disallow_negative": "TODO: Add a reason for failure",
-    "tests/indexing/test_loc.py::TestLocBooleanMask::test_loc_setitem_mask_with_datetimeindex_tz[UTC]": "ValueError: setting an array element with a sequence.",
     "tests/indexing/test_loc.py::TestLocBooleanMask::test_loc_setitem_ndframe_values_alignment": "TODO: Add a reason for failure",
     "tests/indexing/test_loc.py::TestLocListlike::test_loc_named_index": "AssertionError: DataFrame.index are different",
     "tests/indexing/test_loc.py::TestLocSeries::test_loc_set_multiple_items_in_multiple_new_columns": "AssertionError: Attributes of DataFrame.iloc[:, 0] (column name='a') are different",
@@ -2621,10 +2674,10 @@ NODEIDS_THAT_FAIL = {
     "tests/series/indexing/test_setitem.py::TestSeriesNoneCoercion::test_series_where[obj2-expected2]": "AssertionError: assert array(['2000-01-01T00:00:00.000000', '2000-01-02T00:00:00.000000',\n       '2000-01-03T00:00:0...",
     "tests/series/indexing/test_setitem.py::TestSeriesNoneCoercion::test_series_where[obj3-expected3]": "AssertionError: assert <ArrowStringArray>\n['foo', 'bar', 'baz']\nLength: 3, dtype: str is <ArrowStringArray>\n['foo'...",
     "tests/series/indexing/test_setitem.py::TestSetitemBooleanMask::test_setitem_mask_smallint_upcast": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_index_where[M8[ns]-None]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_index_where[m8[ns]-None]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_series_where[M8[ns]-None]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_series_where[m8[ns]-None]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_index_where[None-M8[ns]]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_index_where[None-m8[ns]]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_series_where[None-M8[ns]]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemDT64IntoInt::test_series_where[None-m8[ns]]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemDT64Values::test_setitem_with_tz_dst[iloc]": "AssertionError: Series are different",
     "tests/series/indexing/test_setitem.py::TestSetitemDT64Values::test_setitem_with_tz_dst[loc]": "AssertionError: Series are different",
     "tests/series/indexing/test_setitem.py::TestSetitemDT64Values::test_setitem_with_tz_dst[setitem]": "AssertionError: Series are different",
@@ -2637,33 +2690,33 @@ NODEIDS_THAT_FAIL = {
     "tests/series/indexing/test_setitem.py::TestSetitemMismatchedTZCastsToObject::test_int_key[loc]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemMismatchedTZCastsToObject::test_int_key[setitem]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemMismatchedTZCastsToObject::test_series_where": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int16-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int16-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int16-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int32-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int32-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int32-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int64-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int64-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int64-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int8-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int8-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[int8-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint16-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint16-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint16-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint32-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint32-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint32-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint64-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint64-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint64-setitem]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint8-iloc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint8-loc]": "TODO: Add a reason for failure",
-    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[uint8-setitem]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-int16]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-int32]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-int64]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-int8]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-int]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-uint16]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-uint32]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-uint64]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[iloc-uint8]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-int16]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-int32]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-int64]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-int8]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-int]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-uint16]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-uint32]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-uint64]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[loc-uint8]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-int16]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-int32]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-int64]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-int8]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-int]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-uint16]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-uint32]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-uint64]": "TODO: Add a reason for failure",
+    "tests/series/indexing/test_setitem.py::TestSetitemRangeIntoIntegerSeries::test_slice_key[setitem-uint8]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemTimedelta64IntoNumeric::test_index_where[int]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemTimedelta64IntoNumeric::test_series_where[int]": "TODO: Add a reason for failure",
     "tests/series/indexing/test_setitem.py::TestSetitemWithExpansion::test_setitem_enlarge_with_na[na5-target_na5-int64-object-2-False]": "AssertionError: Attributes of Series are different",
@@ -2714,8 +2767,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/methods/test_fillna.py::TestSeriesFillNA::test_fillna_nat": "TODO: Add a reason for failure",
     "tests/series/methods/test_fillna.py::TestSeriesFillNA::test_fillna_numeric_inplace": "assert None is z    0.0\na    1.0\nb    0.0\nc    3.0\nd    0.0\ndtype: float64",
     "tests/series/methods/test_fillna.py::TestSeriesFillNA::test_timedelta64_fillna_mismatched_reso_no_rounding[False]": "AssertionError: Attributes of Series are different",
-    "tests/series/methods/test_infer_objects.py::TestInferObjects::test_copy[index]": "TODO: Add a reason for failure",
-    "tests/series/methods/test_infer_objects.py::TestInferObjects::test_copy[series]": "TODO: Add a reason for failure",
     "tests/series/methods/test_info.py::test_info_memory": "TODO: Add a reason for failure",
     "tests/series/methods/test_info.py::test_info_memory_usage_deep_not_pypy": "TODO: Add a reason for failure",
     "tests/series/methods/test_info.py::test_info_series[False]": "TODO: Add a reason for failure",
@@ -2796,7 +2847,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/methods/test_sort_index.py::TestSeriesSortIndexKey::test_sort_index_na_position_key[None]": "AssertionError: Series.index are different",
     "tests/series/methods/test_truncate.py::TestTruncate::test_truncate_datetimeindex_tz": "AssertionError: Series.index are different",
     "tests/series/methods/test_tz_localize.py::TestTZLocalize::test_series_tz_localize_ambiguous_bool": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/series/methods/test_unique.py::TestUnique::test_tz_unique": "TypeError: Cannot interpret 'datetime64[us, US/Eastern]' as a data type",
     "tests/series/test_api.py::TestSeriesMisc::test_index_tab_completion[index0]": "TODO: Add a reason for failure",
     "tests/series/test_api.py::TestSeriesMisc::test_index_tab_completion[index10]": "TODO: Add a reason for failure",
     "tests/series/test_api.py::TestSeriesMisc::test_index_tab_completion[index11]": "TODO: Add a reason for failure",
@@ -2900,32 +2950,6 @@ NODEIDS_THAT_FAIL = {
     "tests/series/test_reductions.py::test_td64_summation_overflow": "TODO: Add a reason for failure",
     "tests/series/test_subclass.py::TestSeriesSubclassing::test_asof": "TODO: Add a reason for failure",
     "tests/series/test_subclass.py::TestSeriesSubclassing::test_equals": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_scalar[add-sparse-False]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_scalar[add-sparse-True]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_scalar[logaddexp-sparse-False]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_scalar[logaddexp-sparse-True]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_array[sparse-add-flipped]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_array[sparse-add-straight]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_array[sparse-logaddexp-flipped]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_array[sparse-logaddexp-straight]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_index[sparse-add-flipped]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_index[sparse-add-straight]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_index[sparse-logaddexp-flipped]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_index[sparse-logaddexp-straight]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-add-flipped-aligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-add-flipped-unaligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-add-straight-aligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-add-straight-unaligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-logaddexp-flipped-aligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-logaddexp-flipped-unaligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-logaddexp-straight-aligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_binary_ufunc_with_series[sparse-logaddexp-straight-unaligned]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_multiple_output_binary_ufuncs[sparse-False-divmod]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_multiple_output_binary_ufuncs[sparse-True-divmod]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_multiple_output_ufunc[sparse]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_unary_ufunc[sparse-exp]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_unary_ufunc[sparse-floor]": "TODO: Add a reason for failure",
-    "tests/series/test_ufunc.py::test_unary_ufunc[sparse-positive]": "TODO: Add a reason for failure",
     "tests/strings/test_api.py::test_api_mi_raises": "TODO: Add a reason for failure",
     "tests/strings/test_cat.py::test_str_cat[index-False]": "AssertionError: Index are different",
     "tests/strings/test_cat.py::test_str_cat[series-False]": "AssertionError: Attributes of Series are different",
@@ -2937,7 +2961,7 @@ NODEIDS_THAT_FAIL = {
     "tests/strings/test_cat.py::test_str_cat_categorical[series-category-category-None-False]": "AssertionError: Attributes of Series are different",
     "tests/strings/test_cat.py::test_str_cat_categorical[series-category-object--False]": "AssertionError: Attributes of Series are different",
     "tests/strings/test_cat.py::test_str_cat_categorical[series-category-object-None-False]": "AssertionError: Attributes of Series are different",
-    "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[datetime-string=object]": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
+    "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[datetime-string=object]": "The accelerated expected frame collapses object NaN to None",
     "tests/strings/test_extract.py::test_extract_expand_False_mixed_object": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
     "tests/strings/test_extract.py::test_extract_expand_True[string=object]": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
     "tests/strings/test_extract.py::test_extract_expand_True_mixed_object": "AssertionError: DataFrame.iloc[:, 0] (column name='0') are different",
@@ -3009,8 +3033,6 @@ NODEIDS_THAT_FAIL = {
     "tests/tools/test_to_datetime.py::TestToDatetime::test_mixed_offsets_with_native_datetime_utc_false_raises": "assert False",
     "tests/tools/test_to_datetime.py::TestToDatetime::test_to_datetime_arrow[index-None-False]": "AssertionError: assert DatetimeIndex([1965-04-03 00:00:00, 1965-04-17 00:00:00, 1965-05-01 00:00:00,\n       1965-05-...",
     "tests/tools/test_to_datetime.py::TestToDatetime::test_to_datetime_arrow[index-US/Central-False]": "AssertionError: assert Index([1965-04-03 00:00:00-06:00, 1965-04-17 00:00:00-06:00,\n       1965-05-01 00:00:00-05:00...",
-    "tests/tools/test_to_datetime.py::TestToDatetime::test_to_datetime_dt64d_out_of_bounds[False]": "TODO: Add a reason for failure",
-    "tests/tools/test_to_datetime.py::TestToDatetime::test_to_datetime_dt64d_out_of_bounds[True]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetime::test_to_datetime_dtarr[None]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetime::test_to_datetime_dtarr[US/Central]": "TODO: Add a reason for failure",
     "tests/tools/test_to_datetime.py::TestToDatetimeDataFrame::test_dataframe_str_dtype[False]": "TODO: Add a reason for failure",
@@ -3106,17 +3128,15 @@ NODEIDS_THAT_FAIL = {
     "tests/window/test_win_type.py::test_win_type_not_implemented": "TODO: Add a reason for failure",
 }
 
-# Keep keys in alphabeical order
+# Keep keys in alphabetical order.
+# Keys are file or directory paths that are not collected;
+# --collect-skipped collects them with skip markers instead.
 NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/arithmetic/test_array_ops.py": "Tests private pandas APIs, for example pandas.core.ops.array_ops.comparison_op",
     "tests/arrays/sparse/test_libsparse.py": "Tests private pandas APIs",
     "tests/arrays/test_ndarray_backed.py": "Tests private pandas APIs, for example pandas.core.arrays.Categorical._empty",
     "tests/construction/test_extract_array.py": "Tests private pandas APIs, for example pandas.core.construction.extract_array",
     "tests/copy_view/test_internals.py": "Tests private pandas APIs",
-    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg": "flaky test",
-    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg_inplace": "flaky test",
-    "tests/copy_view/test_methods.py::test_groupby_column_index_in_references": "flaky test",
-    "tests/copy_view/test_methods.py::test_groupby_modify_series": "flaky test",
     "tests/dtypes/cast/test_box_unbox.py": "Tests private pandas APIs, for example pandas.core.dtypes.cast.maybe_box_native",
     "tests/dtypes/cast/test_can_hold_element.py": "Tests private pandas APIs, for example pandas.core.dtypes.cast.can_hold_element",
     "tests/dtypes/cast/test_construct_from_scalar.py": "Tests private pandas APIs, for example pandas.core.dtypes.cast.construct_1d_arraylike_from_scalar",
@@ -3145,7 +3165,6 @@ NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/indexes/test_frozen.py": "Tests private pandas APIs, for example pandas.core.indexes.frozen.FrozenList",
     "tests/indexing/multiindex/test_chaining_and_caching.py": "Tests private pandas APIs",
     "tests/indexing/test_chaining_and_caching.py": "Tests private pandas APIs",
-    "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_frame_duplicate_columns_multiple_blocks": "flaky test",
     "tests/indexing/test_indexers.py": "Tests private pandas APIs, for example pandas.core.indexers.validate_indices",
     "tests/interchange/": "DataFrame interchange protocol unsupported in ecosystem",
     "tests/internals/": "Tests private pandas APIs",
@@ -3181,7 +3200,9 @@ NODEIDS_PATHS_TO_SKIP: dict[str, str] = {
     "tests/window/test_cython_aggregations.py": "Tests private pandas APIs, for example pandas._libs.window.aggregations.roll_sum",
 }
 
-# Keep keys in alphabeical order
+# Keep keys in alphabetical order.
+# Keys are node ids that are deselected;
+# --collect-skipped keeps them with skip markers instead.
 NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/apply/test_frame_apply.py::test_apply_empty_infer_type[python-0-False-mean-columns]": "Asserts private APIs",
     "tests/apply/test_frame_apply.py::test_apply_empty_infer_type[python-0-False-mean-index]": "Asserts private APIs",
@@ -4214,6 +4235,8 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/copy_view/test_interp_fillna.py::test_fillna_inplace_ea_noop_shares_memory[uint64[pyarrow]]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_interp_fillna.py::test_fillna_inplace_ea_noop_shares_memory[uint8[pyarrow]]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_interp_fillna.py::test_fillna_inplace_reference": "Tests private pandas APIs, for example the _mgr attribute",
+    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg": "flaky test",
+    "tests/copy_view/test_interp_fillna.py::test_fillna_series_empty_arg_inplace": "flaky test",
     "tests/copy_view/test_interp_fillna.py::test_interp_fill_functions_inplace[Float64-bfill]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_interp_fillna.py::test_interp_fill_functions_inplace[Float64-ffill]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_interp_fillna.py::test_interp_fill_functions_inplace[float64-bfill]": "Tests private pandas APIs, for example the _mgr attribute",
@@ -4231,6 +4254,8 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/copy_view/test_interp_fillna.py::test_interpolate_triggers_copy[vals1-ffill]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_methods.py::test_copy": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/copy_view/test_methods.py::test_copy_shallow": "Tests private pandas APIs, for example the _mgr attribute",
+    "tests/copy_view/test_methods.py::test_groupby_column_index_in_references": "flaky test",
+    "tests/copy_view/test_methods.py::test_groupby_modify_series": "flaky test",
     "tests/copy_view/test_methods.py::test_infer_objects_no_reference": "Flaky/version-sensitive cudf.pandas dispatch",
     "tests/copy_view/test_methods.py::test_infer_objects_reference": "Flaky/version-sensitive cudf.pandas dispatch",
     "tests/copy_view/test_methods.py::test_insert_series": "Tests private pandas APIs, for example the _mgr attribute",
@@ -5380,27 +5405,24 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/extension/decimal/test_decimal.py::TestDecimalArray::test_getitem_series_integer_with_missing_raises[integer-array]": "pandas xfails, but xpasses with cudf.pandas",
     "tests/extension/decimal/test_decimal.py::test_array_copy_on_write": "pandas xfails, but xpasses with cudf.pandas",
     "tests/extension/json/test_json.py::TestJSONArray::test_getitem_series_integer_with_missing_raises[integer-array]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[ns]-False-c-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[ns]-False-c-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[ns]-False-python-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[ns]-False-python-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[us]-False-c-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[us]-False-c-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[us]-False-python-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[timestamp[us]-False-python-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[bool-cumsum-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[bool-cumsum-True]": "pandas xfails (reason: cumsum not implemented for bool), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[uint16-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint16), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[uint32-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint32), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[uint64-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint64), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[uint8-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint8), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[uint16-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint16), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[uint32-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint32), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[uint64-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint64), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[uint8-__rpow__]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint8), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ms]-eq]": "Flaky/order-dependent",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[s]-eq]": "Flaky/order-dependent",
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[us]-eq]": "Flaky/order-dependent",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[ns]-c-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[ns]-c-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[ns]-python-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[ns]-python-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[us]-c-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[us]-c-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[us]-python-_NoDefault.no_default]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_EA_types[False-timestamp[us]-python-pyarrow]": "pandas xfails (reason: https://github.com/pandas-dev/pandas/issues/49767), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cumsum-bool-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_accumulate_series[cumsum-bool-True]": "pandas xfails (reason: cumsum not implemented for bool), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[__rpow__-uint16]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint16), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[__rpow__-uint32]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint32), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[__rpow__-uint64]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint64), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_frame_with_scalar[__rpow__-uint8]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint8), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[__rpow__-uint16]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint16), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[__rpow__-uint32]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint32), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[__rpow__-uint64]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint64), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_arith_series_with_scalar[__rpow__-uint8]": "pandas xfails (reason: GH#29997: 1**pandas.NA == 1 while 1**pyarrow.NA == NULL for uint8), but xpasses with cudf.pandas",
     "tests/extension/test_arrow.py::TestArrowArray::test_concat_mixed_dtypes[decimal128(7, 3)]": "pandas xfails, but xpasses with cudf.pandas",
     "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[binary]": "Tests private pandas APIs, for example the _pa_array attribute",
     "tests/extension/test_arrow.py::TestArrowArray::test_from_sequence_pa_array[bool]": "Tests private pandas APIs, for example the _pa_array attribute",
@@ -5503,37 +5525,37 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/extension/test_arrow.py::TestArrowArray::test_memory_usage[uint32]": "GPU/CPU memory_usage differs from sys.getsizeof",
     "tests/extension/test_arrow.py::TestArrowArray::test_memory_usage[uint64]": "GPU/CPU memory_usage differs from sys.getsizeof",
     "tests/extension/test_arrow.py::TestArrowArray::test_memory_usage[uint8]": "GPU/CPU memory_usage differs from sys.getsizeof",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_boolean[string-all-False]": "pandas xfails (reason: all is not implemented in pyarrow=23.0.1 for string), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_boolean[string-any-False]": "pandas xfails (reason: any is not implemented in pyarrow=23.0.1 for string), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[bool-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[bool-median-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[bool-skew-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[bool-std-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[bool-std-True]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[bool-var-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[bool-var-True]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[decimal128(7, 3)-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[double-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[double-kurt-True]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[double-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[float-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[float-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int16-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int16-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int32-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int32-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int64-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int64-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int8-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[int8-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint16-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint16-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint32-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint32-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint64-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint64-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint8-kurt-False]": "pandas xfails, but xpasses with cudf.pandas",
-    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[uint8-skew-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_boolean[all-string-False]": "pandas xfails (reason: all is not implemented in pyarrow=23.0.1 for string), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_boolean[any-string-False]": "pandas xfails (reason: any is not implemented in pyarrow=23.0.1 for string), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-bool-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-decimal128(7, 3)-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-double-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-double-True]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-float-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int16-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int32-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int64-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-int8-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint16-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint32-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint64-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[kurt-uint8-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[median-bool-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-bool-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-double-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-float-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-int16-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-int32-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-int64-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-int8-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-uint16-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-uint32-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-uint64-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[skew-uint8-True]": "pandas xfails (reason: https://github.com/apache/arrow/issues/45733), but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[std-bool-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[std-bool-True]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[var-bool-False]": "pandas xfails, but xpasses with cudf.pandas",
+    "tests/extension/test_arrow.py::TestArrowArray::test_reduce_series_numeric[var-bool-True]": "pandas xfails, but xpasses with cudf.pandas",
     "tests/extension/test_arrow.py::TestArrowArray::test_series_constructor[binary]": "Asserts private APIs",
     "tests/extension/test_arrow.py::TestArrowArray::test_series_constructor[bool]": "Asserts private APIs",
     "tests/extension/test_arrow.py::TestArrowArray::test_series_constructor[date32[day]]": "Asserts private APIs",
@@ -5620,14 +5642,14 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_memory_usage[object]": "GPU/CPU memory_usage differs from sys.getsizeof",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_series_constructor[float]": "Asserts private APIs",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_series_constructor[object]": "Asserts private APIs",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_integer_array[object-True-list]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_integer_array[object-True-numpy-array]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_integer_array[True-object-list]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_integer_array[True-object-numpy-array]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_loc_iloc_slice[object]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_mask[object-True-numpy-array]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_mask[True-object-numpy-array]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_mask_broadcast[object-None]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
     "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_mask_broadcast[object-loc]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_sequence_broadcasts[object-True]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
-    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_slice[object-True]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_sequence_broadcasts[True-object]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
+    "tests/extension/test_numpy.py::TestNumpyExtensionArray::test_setitem_slice[True-object]": "pandas xfails (reason: Fails for object dtype), but xpasses with cudf.pandas",
     "tests/extension/test_period.py::TestPeriodArray::test_getitem_series_integer_with_missing_raises[2D-integer-array]": "pandas xfails, but xpasses with cudf.pandas",
     "tests/extension/test_period.py::TestPeriodArray::test_getitem_series_integer_with_missing_raises[D-integer-array]": "pandas xfails, but xpasses with cudf.pandas",
     "tests/extension/test_period.py::TestPeriodArray::test_series_constructor[2D]": "Asserts private APIs",
@@ -7139,6 +7161,7 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_ea_inplace[Series-index-True]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_ea_inplace[Series-series-False]": "Tests private pandas APIs, for example the _mgr attribute",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_ea_inplace[Series-series-True]": "Tests private pandas APIs, for example the _mgr attribute",
+    "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_frame_duplicate_columns_multiple_blocks": "flaky test",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_fullcol_categorical[iloc-key0]": "Tests private pandas APIs, for example the _can_hold_element attribute",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_fullcol_categorical[iloc-key1]": "Tests private pandas APIs, for example the _can_hold_element attribute",
     "tests/indexing/test_iloc.py::TestiLocBaseIndependent::test_iloc_setitem_fullcol_categorical[iloc-key2]": "Tests private pandas APIs, for example the _can_hold_element attribute",
@@ -8978,7 +9001,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/io/json/test_pandas.py::TestPandasContainer::test_tz_range_is_utc[tz_range2]": "Tests private pandas APIs, for example pandas.io.json.ujson_dumps",
     "tests/io/json/test_readlines.py::test_readjson_chunks_closes[1]": "Tests private pandas APIs, for example pandas.io.json._json.JsonReader",
     "tests/io/json/test_readlines.py::test_readjson_chunks_closes[None]": "Tests private pandas APIs, for example pandas.io.json._json.JsonReader",
-    "tests/io/json/test_readlines.py::test_readjson_unicode[pyarrow]": "pandas xfails (reason: Pyarrow only supports a file path as an input and line delimited jsonand doesn't support chunksize parameter.), but xpasses with cudf.pandas",
     "tests/io/json/test_ujson.py::TestNumpyJSONTests::test_0d_array": "Tests private pandas APIs, for example pandas._libs.json.ujson_dumps",
     "tests/io/json/test_ujson.py::TestNumpyJSONTests::test_array_basic": "Tests private pandas APIs, for example pandas._libs.json.ujson_dumps",
     "tests/io/json/test_ujson.py::TestNumpyJSONTests::test_array_float": "Tests private pandas APIs, for example pandas._libs.json.ujson_dumps",
@@ -10171,48 +10193,48 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_normalize[ms]": "Tests private pandas APIs, for example the _creso attribute",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_normalize[s]": "Tests private pandas APIs, for example the _creso attribute",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_normalize[us]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'+01:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'-02:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'Asia/Tokyo']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'US/Eastern']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'UTC']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'UTC+01:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'UTC-02:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'dateutil/Asia/Singapore']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-'dateutil/US/Pacific']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-datetime.timezone(datetime.timedelta(days=-1, seconds=82800), 'foo')]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-datetime.timezone(datetime.timedelta(seconds=3600))]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-datetime.timezone.utc]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-tzlocal()]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[ms-tzutc()]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'+01:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'-02:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'Asia/Tokyo']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'US/Eastern']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'UTC']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'UTC+01:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'UTC-02:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'dateutil/Asia/Singapore']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-'dateutil/US/Pacific']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-datetime.timezone(datetime.timedelta(days=-1, seconds=82800), 'foo')]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-datetime.timezone(datetime.timedelta(seconds=3600))]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-datetime.timezone.utc]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-tzlocal()]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[s-tzutc()]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'+01:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'-02:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'Asia/Tokyo']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'US/Eastern']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'UTC']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'UTC+01:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'UTC-02:15']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'dateutil/Asia/Singapore']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-'dateutil/US/Pacific']": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-datetime.timezone(datetime.timedelta(days=-1, seconds=82800), 'foo')]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-datetime.timezone(datetime.timedelta(seconds=3600))]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-datetime.timezone.utc]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-tzlocal()]": "Tests private pandas APIs, for example the _creso attribute",
-    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[us-tzutc()]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['+01:15'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['+01:15'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['+01:15'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['-02:15'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['-02:15'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['-02:15'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['Asia/Tokyo'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['Asia/Tokyo'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['Asia/Tokyo'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['US/Eastern'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['US/Eastern'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['US/Eastern'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC+01:15'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC+01:15'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC+01:15'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC-02:15'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC-02:15'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['UTC-02:15'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['dateutil/Asia/Singapore'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['dateutil/Asia/Singapore'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['dateutil/Asia/Singapore'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['dateutil/US/Pacific'-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['dateutil/US/Pacific'-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle['dateutil/US/Pacific'-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone(datetime.timedelta(days=-1, seconds=82800), 'foo')-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone(datetime.timedelta(days=-1, seconds=82800), 'foo')-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone(datetime.timedelta(days=-1, seconds=82800), 'foo')-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone(datetime.timedelta(seconds=3600))-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone(datetime.timedelta(seconds=3600))-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone(datetime.timedelta(seconds=3600))-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone.utc-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone.utc-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[datetime.timezone.utc-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[tzlocal()-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[tzlocal()-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[tzlocal()-us]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[tzutc()-ms]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[tzutc()-s]": "Tests private pandas APIs, for example the _creso attribute",
+    "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_pickle[tzutc()-us]": "Tests private pandas APIs, for example the _creso attribute",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_resolution[ms]": "Tests private pandas APIs, for example the _creso attribute",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_resolution[s]": "Tests private pandas APIs, for example the _creso attribute",
     "tests/scalar/timestamp/test_timestamp.py::TestNonNano::test_resolution[us]": "Tests private pandas APIs, for example the _creso attribute",
@@ -10363,62 +10385,62 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/series/indexing/test_getitem.py::TestGetitemBooleanMask::test_getitem_boolean_dt64_copies": "Tests private pandas APIs, for example the _ndarray attribute",
     "tests/series/indexing/test_getitem.py::test_getitem_duplicate_index_mistyped_key_raises_keyerror": "Tests private pandas APIs, for example the _engine attribute",
     "tests/series/indexing/test_setitem.py::TestSetitemCasting::test_setitem_boolean_array_into_npbool": "Tests private pandas APIs, for example the _values attribute",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-None-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-None-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-None-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-nan-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-nan-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-nan-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-val2-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-val2-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-val2-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-val4-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-val4-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[M8[ns]-val4-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-None-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-None-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-None-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-nan-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-nan-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-nan-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-val2-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-val2-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, US/Central]-val2-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-None-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-None-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-None-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-nan-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-nan-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-nan-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-val2-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-val2-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[datetime64[ns, UTC]-val2-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-None-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-None-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-None-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-nan-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-nan-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-nan-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-val2-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-val2-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-val2-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-val3-iloc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-val3-loc]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[m8[ns]-val3-setitem]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[M8[ns]-None]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[M8[ns]-nan]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[M8[ns]-val2]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[M8[ns]-val4]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[datetime64[ns, US/Central]-None]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[datetime64[ns, US/Central]-nan]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[datetime64[ns, US/Central]-val2]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[datetime64[ns, UTC]-None]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[datetime64[ns, UTC]-nan]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[datetime64[ns, UTC]-val2]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[m8[ns]-None]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[m8[ns]-nan]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[m8[ns]-val2]": "Asserts private APIs",
-    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[m8[ns]-val3]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-iloc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-iloc-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-iloc-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-iloc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-loc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-loc-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-loc-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-loc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-setitem-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-setitem-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-setitem-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[None-setitem-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-iloc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-iloc-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-iloc-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-iloc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-loc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-loc-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-loc-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-loc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-setitem-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-setitem-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-setitem-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[nan-setitem-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-iloc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-iloc-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-iloc-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-iloc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-loc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-loc-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-loc-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-loc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-setitem-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-setitem-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-setitem-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val2-setitem-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val3-iloc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val3-loc-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val3-setitem-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val4-iloc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val4-loc-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_int_key[val4-setitem-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[None-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[None-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[None-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[None-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[nan-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[nan-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[nan-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[nan-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[val2-M8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[val2-datetime64[ns, US/Central]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[val2-datetime64[ns, UTC]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[val2-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[val3-m8[ns]]": "Asserts private APIs",
+    "tests/series/indexing/test_setitem.py::TestSetitemNADatetimeLikeDtype::test_series_where[val4-M8[ns]]": "Asserts private APIs",
     "tests/series/indexing/test_setitem.py::TestSetitemNAPeriodDtype::test_index_putmask[3-None]": "Asserts private APIs",
     "tests/series/indexing/test_setitem.py::TestSetitemNAPeriodDtype::test_index_putmask[3-nan]": "Asserts private APIs",
     "tests/series/indexing/test_setitem.py::TestSetitemNAPeriodDtype::test_index_putmask[key1-None]": "Asserts private APIs",
@@ -12250,7 +12272,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
 #: unsharded nightly and local runs keep exercising them -- skipping them
 #: everywhere would quietly drop the coverage instead of narrowing it.
 NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
-    "tests/extension/test_arrow.py::TestArrowArray::test_compare_array[timestamp[ns]-eq]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     # Failing in sharded pandas-tests CI run 32294121723 (shard 1, job
     # 96216291366). Nondeterministic rather than a deterministic
     # incompatibility: test_stack_multiple_out_of_bounds[True] and the
@@ -12261,15 +12282,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/frame/test_stack_unstack.py::TestStackUnstackMultiLevel::test_stack_names_and_numbers[True]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/frame/test_stack_unstack.py::TestStackUnstackMultiLevel::test_stack_unstack_multiple[False]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/frame/test_stack_unstack.py::TestStackUnstackMultiLevel::test_stack_unstack_multiple[True]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[False-False-False-None-True-proportion-function]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[False-False-True-False-False-count-column]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[False-False-True-False-False-count-function]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[False-False-True-True-True-proportion-column]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[True-False-False-None-True-proportion-function]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[True-False-True-False-False-count-column]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[True-False-True-False-True-proportion-function]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[True-False-True-True-False-count-function]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/groupby/methods/test_value_counts.py::test_against_frame_and_seriesgroupby[True-False-True-True-True-proportion-function]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/groupby/test_reductions.py::test_string_dtype_all_na[string=str[pyarrow]-min-False-False-0]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/groupby/test_reductions.py::test_string_dtype_all_na[string=str[pyarrow]-min-True-False-1]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/groupby/test_reductions.py::test_string_dtype_all_na[string=str[python]-min-True-False-0]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12278,91 +12290,7 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/groupby/test_reductions.py::test_string_dtype_all_na[string=string[pyarrow]-min-True-False-1]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/groupby/test_reductions.py::test_string_dtype_all_na[string=string[python]-min-False-False-0]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/groupby/test_reductions.py::test_string_dtype_all_na[string=string[python]-min-True-False-1]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/indexes/multi/test_formats.py::TestRepr::test_tuple_width": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_plot_period_index_makes_no_right_shift[120min]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_plot_period_index_makes_no_right_shift[3M]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_plot_period_index_makes_no_right_shift[60min]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_plot_period_index_makes_no_right_shift[7h]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_plot_period_index_makes_no_right_shift[h]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_scatter_line_xticks": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/frame/test_frame.py::TestDataFramePlots::test_xcompat_plot_period": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/frame/test_frame_subplots.py::TestDataFramePlotsSubplots::test_subplots_timeseries[area]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/frame/test_frame_subplots.py::TestDataFramePlotsSubplots::test_subplots_timeseries[line]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_axis_limits[obj1]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_business_freq": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_check_xticks_rot": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_finder_annual": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_finder_daily": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_finder_hourly": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_finder_monthly": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_finder_monthly_long": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_finder_quarterly": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_format_timedelta_ticks_wide[s]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_format_timedelta_ticks_wide[us]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[1B30Min]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[D]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[QE-DEC]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[W]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[YE]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[min]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_frame[s]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_series[1B30Min]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_series[ME]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_series[W]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_series[YE]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_series[h]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_series[min]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_datetime_series[s]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_inferred_freq[D]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_inferred_freq[ME]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_inferred_freq[h]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_inferred_freq[min]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_inferred_freq[s]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_frame[D]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_frame[ME]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_frame[QE]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_frame[W]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_frame[min]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_frame[s]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_frame[1s]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_frame[3s]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_frame[4D]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_frame[5min]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_frame[7h]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_frame[8W]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_series[11M]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_series[1s]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_series[3Y]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_series[3s]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_series[4D]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_series[5min]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_mlt_series[7h]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_series[M]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_series[Q]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_series[W]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_series[Y]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_series[h]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_line_plot_period_series[min]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_mixed_freq_hf_first": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_mixed_freq_lf_first": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_mixed_freq_lf_first_hourly": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_mixed_freq_regular_first": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_mixed_freq_shared_ax": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_pickle_fig[DataFrame-idx0]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_pickle_fig[DataFrame-idx1]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_pickle_fig[Series-idx0]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_pickle_fig[Series-idx3]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_secondary_upsample": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_secondary_y_ts": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_to_weekly_resampling_disallow_how_kwd": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_ts_plot_format_coord[D-t = 2014-01-01  y = 1.000000]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_datetimelike.py::TestTSPlot::test_ts_plot_format_coord[YE-DEC-t = 2014  y = 1.000000]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/plotting/test_series.py::TestSeriesPlots::test_ts_area_lim": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_api.py::test_api_per_method[index-empty1-partition2-object]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_api.py::test_api_per_method[index-empty1-rpartition1-category]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_api.py::test_api_per_method[index-empty1-rpartition1-object]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_api.py::test_api_per_method[index-empty1-rpartition2-category]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_api.py::test_api_per_method[index-empty1-rpartition2-object]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_api.py::test_api_per_method[index-empty1-split1-object]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[bool-dtype-string=object]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[bool-dtype-string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
@@ -12437,11 +12365,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[uint8-string=object]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[uint8-string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[uint8-string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_end_of_string[string=object]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_expand_True_single_capture_group[index-string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_expand_True_single_capture_group[index-string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_extract.py::test_extract_expand_True_single_capture_group[index-string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_extract.py::test_extract_expand_True_single_capture_group[index-string=string[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
@@ -12499,9 +12422,6 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[uint8-string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[uint8-string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_expand_capture_groups_index[uint8-string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_expand_index_raises": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_index_one_two_groups": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_extract.py::test_extract_lookarounds[string=object-(ab)-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_extract.py::test_extract_optional_groups[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_optional_groups[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_extract.py::test_extract_optional_groups[string=string[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
@@ -12513,21 +12433,9 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_extract.py::test_extract_series[string=string[python]-series_name]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_contains_compiled_regex[string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_contains_compiled_regex[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_compiled_regex_flags[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_contains_end_of_string[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_lookarounds[string=object-_NoDefault.no_default-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_lookarounds[string=object-na5-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_lookarounds[string=str[pyarrow]-None-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_lookarounds[string=str[python]-None-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_lookarounds[string=str[python]-na5-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_contains_lookarounds[string=string[pyarrow]-False-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_contains_lookarounds[string=string[pyarrow]-True-ab-expected_data4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_find_replace.py::test_contains_moar[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_na_kwarg_for_nullable_string_dtype[string[pyarrow]-False-False-False]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_na_kwarg_for_nullable_string_dtype[string[pyarrow]-False-None-expected0]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_na_kwarg_for_nullable_string_dtype[string[pyarrow]-False-True-True]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_na_kwarg_for_nullable_string_dtype[string[pyarrow]-True-False-False]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_contains_na_kwarg_for_nullable_string_dtype[string[pyarrow]-True-None-expected0]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_endswith[False-None-object-foo]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_endswith[False-None-object-pat1]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_find_nan[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12538,11 +12446,8 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_find_replace.py::test_match_anchored_alternation[string=string[pyarrow]-^foo|bar$]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_match_end_of_string[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_pyarrow_ambiguous_group_references[pyarrow_string_dtype0-(\\\\w+) (\\\\w+) (\\\\w+)-\\\\20]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
-    "tests/strings/test_find_replace.py::test_pyarrow_backend_group_replacement[\\\\[(\\\\d+)\\\\]-(\\\\1)-expected_list1]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
     "tests/strings/test_find_replace.py::test_replace_end_of_string[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_replace_end_of_string[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_startswith[False-None-object-pat1]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_find_replace.py::test_startswith[True-None-object-foo]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_find_replace.py::test_str_match_extra_cases[string=string[pyarrow]-(bc)|(ab)-True-exp5]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_str_match_extra_cases[string=string[pyarrow]-A[a-z]{1}-True-exp4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_find_replace.py::test_str_match_extra_cases[string=string[pyarrow]-bc-True-exp2]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12550,34 +12455,18 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_split_partition.py::test_rsplit_max_number[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_rsplit_max_number[string=str[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_rsplit_max_number[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_split_partition.py::test_rsplit_to_multiindex_expand_no_split": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split[string=str[pyarrow]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split[string=string[python]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split_more_than_one_char[string=str[python]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split_n[string=str[pyarrow]-0-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_split_partition.py::test_split_n[string=string[python]-0-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-contains]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-endswith2]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-endswith3]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-endswith4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-findall]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-isalnum]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-isdecimal]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-isdigit]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-islower]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-istitle]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-len]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-startswith0]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-startswith1]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[pyarrow]-startswith3]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array[string[python]-len]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_string_array.py::test_string_array[string[python]-rsplit]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_string_array.py::test_string_array_boolean_array[string[pyarrow]-isalnum-expected3]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_string_array.py::test_string_array_boolean_array[string[pyarrow]-isdigit-expected0]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_string_array.py::test_string_array_boolean_array[string[pyarrow]-isnumeric-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_string_array.py::test_string_array_numeric_integer_array[string[pyarrow]-find-expected1]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_empty_str_methods[string=object]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_strings.py::test_empty_str_methods[string=str[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_strings.py::test_empty_str_methods[string=string[python]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_index[series-string=string[pyarrow]-index-E-4-8-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
@@ -12586,36 +12475,19 @@ NODEIDS_TO_SKIP_WHEN_SHARDED: dict[str, str] = {
     "tests/strings/test_strings.py::test_index[series-string=string[python]-index-E-4-8-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_index[series-string=string[python]-index-EF-3-None-expected2]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_index[series-string=string[python]-rindex-EF-3-None-expected3]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_ismethods[string=string[pyarrow]-isalnum-expected1]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_strings.py::test_ismethods[string=string[pyarrow]-isalpha-expected2]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_ismethods[string=string[pyarrow]-isdigit-expected3]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_ismethods[string=string[pyarrow]-isnumeric-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
     "tests/strings/test_strings.py::test_ismethods[string=string[pyarrow]-isspace-expected5]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_ismethods[string=string[pyarrow]-istitle-expected8]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_isnumeric_unicode[string=string[pyarrow]-isnumeric-expected0]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_isnumeric_unicode_missing[string=string[pyarrow]-isdecimal-expected1]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
     "tests/strings/test_strings.py::test_len[string=string[pyarrow]]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_len[string=string[python]]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_strings.py::test_slice_replace[string=str[pyarrow]--1-None-z-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_slice_replace[string=str[python]--1-None-z-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_slice_replace[string=str[python]--10-3-z-expected7]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_strings.py::test_slice_replace[string=str[python]-None--2-z-expected5]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_strings.py::test_slice_replace[string=string[pyarrow]--10-3-z-expected7]": "Skipped: failing in pandas-tests sharded CI (PR #24099, run 34415333268)",
-    "tests/strings/test_strings.py::test_slice_replace[string=string[pyarrow]-None--2-z-expected5]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    "tests/strings/test_strings.py::test_slice_replace[string=string[python]--1-None-z-expected4]": "Skipped: failing in pandas-tests sharded CI (PR #22992, run 28204832469)",
-    # Failing in sharded pandas-tests CI run 32294121723 (shard 1, job
-    # 96216291366). Nondeterministic rather than a deterministic
-    # incompatibility: test_to_datetime_iso8601_fails passed in the previous
-    # run of this same shard.
-    "tests/tools/test_to_datetime.py::TestToDatetimeMisc::test_to_datetime_iso8601_fails[True-2012-01-01-%Y-%m-%d %H]": "Flaky under test sharding: cudf.pandas behavior is test-order-dependent (see #22992)",
 }
 
 # Keep keys in alphabetical order
 NODEIDS_THAT_MAY_FAIL = {
     "tests/groupby/test_numeric_only.py::TestNumericOnly::test_extrema[max]": "Environment-sensitive TypeError expectation",
     "tests/groupby/test_numeric_only.py::TestNumericOnly::test_extrema[min]": "Environment-sensitive TypeError expectation",
-    "tests/indexes/multi/test_formats.py::TestRepr::test_rjust": "TODO: Fails starting with pandas version 3.0.6",
-    "tests/indexes/multi/test_formats.py::TestRepr::test_tuple_width": "TODO: Fails starting with pandas version 3.0.6",
     "tests/io/test_spss.py::test_spss_metadata": "pandas 3.0.3 metadata expectation is incompatible with pyreadstat 1.3.6",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[bool-dtype-string=object]": "TODO: Fails starting with pandas version 3.0.6",
     "tests/strings/test_extract.py::test_extract_dataframe_capture_groups_index[categorical-string=object]": "TODO: Fails starting with pandas version 3.0.6",
@@ -12673,18 +12545,54 @@ def pytest_configure(config):
             f"--shard-id ({shard_id}) must be in "
             f"[0, --num-shards ({num_shards}))"
         )
+    timings = config.getoption("shard_file_timings")
+    if num_shards > 1 and timings is not None:
+        config.stash[_FILE_OWNERS] = plan_file_shards(
+            config.rootpath, num_shards, timings
+        )
+
+
+_SKIPPED_DIR_PATHS: tuple[str, ...] = tuple(
+    path for path in NODEIDS_PATHS_TO_SKIP if path.endswith("/")
+)
+_SKIPPED_DIR_NAMES: frozenset[str] = frozenset(
+    path.rstrip("/") for path in _SKIPPED_DIR_PATHS
+)
+
+
+def _is_skipped_path(collection_path: Path, config: pytest.Config) -> bool:
+    if config.getoption("collect_skipped"):
+        return False
+    try:
+        rel_path = collection_path.relative_to(config.rootpath).as_posix()
+    except ValueError:
+        return False
+    return (
+        rel_path in NODEIDS_PATHS_TO_SKIP
+        or rel_path in _SKIPPED_DIR_NAMES
+        or rel_path.startswith(_SKIPPED_DIR_PATHS)
+    )
 
 
 @pytest.hookimpl(trylast=True)
 def pytest_collection_modifyitems(session, config, items):
+    collect_skipped = config.getoption("collect_skipped")
+    if not collect_skipped:
+        kept, skipped_deselected = [], []
+        for item in items:
+            if item.nodeid in NODEIDS_TO_SKIP:
+                skipped_deselected.append(item)
+            else:
+                kept.append(item)
+        items[:] = kept
+        if skipped_deselected:
+            config.hook.pytest_deselected(items=skipped_deselected)
     num_shards = config.getoption("num_shards")
     sharded = num_shards > 1
     if sharded:
         shard_id = config.getoption("shard_id")
-        # Keep only this shard's items before applying skip/xfail markers so
-        # the markers are only attached to the tests this shard will run.
         items[:], deselected = partition_items_by_shard(
-            items, shard_id, num_shards
+            items, shard_id, num_shards, config.stash.get(_FILE_OWNERS, {})
         )
         if deselected:
             # Tell pytest what the other shards took, so reporting plugins

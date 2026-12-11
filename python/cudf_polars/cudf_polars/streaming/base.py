@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 """Multi-partition base classes."""
 
@@ -13,18 +13,18 @@ from cudf_polars.dsl.traversal import traversal
 if TYPE_CHECKING:
     from collections.abc import Generator
 
-    from cudf_polars.dsl.expr import NamedExpr
     from cudf_polars.dsl.ir import IR
 
 
 class PartitionInfo:
     """Partitioning information."""
 
-    __slots__ = ("count", "io_plan", "partitioned_on")
+    __slots__ = ("count", "io_plan")
     count: int
-    """Partition count."""
-    partitioned_on: tuple[NamedExpr, ...]
-    """Columns the data is hash-partitioned on."""
+    """Lowering-time chunk-count estimate, or one for a Repartition target.
+
+    Actual chunk counts are communicated through runtime channel metadata.
+    """
     io_plan: IOPartitionPlan | None
     """IO partitioning plan (Scan nodes only)."""
 
@@ -32,17 +32,14 @@ class PartitionInfo:
         self,
         count: int,
         *,
-        partitioned_on: tuple[NamedExpr, ...] = (),
         io_plan: IOPartitionPlan | None = None,
     ):
         self.count = count
-        self.partitioned_on = partitioned_on
         self.io_plan = io_plan
 
     def __rich_repr__(self) -> Generator[Any, None, None]:
         """Formatting for rich.pretty.pprint."""
         yield "count", self.count
-        yield "partitioned_on", self.partitioned_on
 
 
 class SerializedDataSourceInfo(TypedDict):

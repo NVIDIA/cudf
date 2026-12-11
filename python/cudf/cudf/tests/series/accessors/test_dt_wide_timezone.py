@@ -164,5 +164,11 @@ def test_strftime_nanoseconds(unit, timezone):
     expected = pd.Series(pd.DatetimeIndex(values, tz=timezone))
     actual = cudf.from_pandas(expected)
     with cudf.option_context("mode.pandas_compatible", True):
-        for fmt in ("%H:%M:%S.%N/%%N/%%%N", "%N %z" if timezone else "%N"):
+        for fmt in (
+            "%H:%M:%S.%N/%%N/%%%N",
+            "%N/%f",
+            "%f/%N",
+            "%%%N/%%f/%f",
+            "%N %z" if timezone else "%N",
+        ):
             assert_eq(expected.dt.strftime(fmt), actual.dt.strftime(fmt))

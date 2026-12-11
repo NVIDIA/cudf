@@ -48,7 +48,7 @@ namespace {
  */
 struct page_stats_caster : public stats_caster_base {
   cudf::size_type total_rows;
-  std::span<metadata_base const> per_file_metadata;
+  std::span<std::shared_ptr<metadata_base> const> per_file_metadata;
   std::span<std::vector<size_type> const> row_group_indices;
 
   /**
@@ -93,25 +93,13 @@ struct page_stats_caster : public stats_caster_base {
       cuda::counting_iterator{row_group_indices.size()},
       [&](auto src_idx) {
         auto const mapped_schema_idx = schema_indices_per_source[src_idx];
-        // Compute timestamp scale factor for precision conversion from the mapped source schema
-        auto const ts_scale = [&] {
-          if constexpr (cudf::is_timestamp<T>()) {
-            auto const& schema = per_file_metadata[src_idx].schema[mapped_schema_idx];
-            return parquet::detail::calc_timestamp_scale(schema.logical_type,
-                                                         static_cast<int32_t>(T::period::den));
-          }
-          return 0;
-        }();
-        // Whether values may be truncated to T, e.g. decimals read with a narrower decimal_width
-        auto const& schema = per_file_metadata[src_idx].schema[mapped_schema_idx];
-        auto const is_narrowing_column =
-          cuda::std::signed_integral<T> and
-          parquet::detail::is_column_wider_than(schema.type, schema.type_length, sizeof(T));
+        auto const [ts_scale, is_narrowing_column] =
+          compute_conversion_info<T>(per_file_metadata[src_idx]->schema[mapped_schema_idx]);
 
         // For all column chunks in this source
         auto const& rg_indices = row_group_indices[src_idx];
         std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto rg_idx) {
-          auto const& row_group = per_file_metadata[src_idx].row_groups[rg_idx];
+          auto const& row_group = per_file_metadata[src_idx]->row_groups[rg_idx];
           // Find colchunk_iter in row_group.columns. Guaranteed to be found as already verified
           // in compute_page_row_offsets_and_colchunk_page_offsets()
           auto colchunk_iter =
@@ -121,7 +109,7 @@ struct page_stats_caster : public stats_caster_base {
           auto const page_offset_in_colchunk = col_chunk_page_offsets[page_offset_idx++];
           // INT96 min/max without INT96_TIMESTAMP_ORDER have no defined order, so ignore them
           auto const ignore_int96_min_max = parquet::detail::is_unordered_int96(
-            per_file_metadata[src_idx],
+            *per_file_metadata[src_idx],
             colchunk.meta_data.type,
             std::distance(row_group.columns.begin(), colchunk_iter));
 
@@ -197,25 +185,12 @@ struct page_stats_caster : public stats_caster_base {
                                   column_index.nan_counts.has_value()
                                     ? std::make_optional(column_index.nan_counts.value()[page_idx])
                                     : std::nullopt));
-
-              // Check if the page doesn't have a null count
-              if (not column_index.null_counts.has_value()) {
-                all_null.set_value(column_page_idx, std::nullopt);
-                return;
-              }
-              // Use the null count to determine if the page is completely null
-              auto const page_row_count =
-                page_row_offsets[column_page_idx + 1] - page_row_offsets[column_page_idx];
-              auto const& null_count = column_index.null_counts.value()[page_idx];
-              if (null_count == 0) {
-                all_null.val[column_page_idx] = false;
-              } else if (null_count < page_row_count) {
-                all_null.set_value(column_page_idx, std::nullopt);
-              } else if (null_count == page_row_count) {
-                all_null.val[column_page_idx] = true;
-              } else {
-                CUDF_FAIL("Invalid null count");
-              }
+              all_null.set_all_null(
+                column_page_idx,
+                column_index.null_counts.has_value()
+                  ? std::make_optional(column_index.null_counts.value()[page_idx])
+                  : std::nullopt,
+                page_row_offsets[column_page_idx + 1] - page_row_offsets[column_page_idx]);
             });
         });
       });
@@ -258,12 +233,10 @@ struct page_stats_caster : public stats_caster_base {
 
       std::vector<std::unique_ptr<column>> columns;
       columns.reserve(parquet::detail::stats_cols_per_column);
-      columns.emplace_back(min.to_device(dtype, stream, mr.get_output_mr()));
-      columns.emplace_back(max.to_device(dtype, stream, mr.get_output_mr()));
-      columns.emplace_back(
-        all_null.to_device(data_type{type_id::BOOL8}, stream, mr.get_output_mr()));
-      columns.emplace_back(
-        has_nan.to_device(data_type{type_id::BOOL8}, stream, mr.get_output_mr()));
+      columns.emplace_back(min.to_device(dtype, stream, mr));
+      columns.emplace_back(max.to_device(dtype, stream, mr));
+      columns.emplace_back(all_null.to_device(data_type{type_id::BOOL8}, stream, mr));
+      columns.emplace_back(has_nan.to_device(data_type{type_id::BOOL8}, stream, mr));
 
       return page_statistics_input{
         .column_index = column_index,

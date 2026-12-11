@@ -22,14 +22,7 @@ Your job is to find the root cause and implement the fix.
 
 ## Unacceptable Fix Patterns
 
-The following patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of these categories.
-
-- **Esoteric/test-specific special cases**: Do not implement narrow, brittle logic targeting only the specific failing node IDs (e.g. special-casing a single dtype/shape combination). If a test is failing, find the general API contract mismatch and fix it at that level.
-- **Pandas CPU fallback as a fix**: Typically you should not make tests pass by simply raising an exception inside cudf to force CPU fallback. Falling back to pandas/CPU is only an acceptable fix if attempting to fix the bug leads to discovering that large features must be implemented in cudf to support the change (e.g. a completely new class).
-- **Private pandas APIs**: Do not import or call any symbol from `pandas.core`, `pandas.compat`, or any underscored pandas module (e.g. `pandas._libs.tslibs.parsing`). These are explicitly unstable per the pandas API policy. Use public pandas APIs or write equivalent local logic instead.
-- **PyArrow as a CPU execution backend**: Do not route GPU operations through `pyarrow.compute` on CPU as a substitute for cudf/libcudf semantics. Arrow is an interchange format; it is not an acceptable execution backend for cudf operations.
-- **Returning pandas objects from cudf APIs**: cudf public methods (`Series`, `Index`, `DataFrame` operations and accessors) must return cudf-native objects, not `pd.Series`, `pd.Index`, or `pd.DataFrame`. Use `_return_or_inplace` and the existing cudf container reconstruction helpers.
-- **Diverging from pandas to pass a test**: The goal is to match pandas behavior exactly. Do not implement proxy overrides that suppress exceptions or alter behavior that vanilla pandas exhibits. If pandas raises an error in a given scenario, cudf.pandas should raise the same error. A fix that makes cudf.pandas behave *differently* from pandas — even if it makes a test pass — is wrong.
+Read the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md) and in [`python/cudf/cudf/pandas/REVIEW_GUIDELINES.md`](../../../python/cudf/cudf/pandas/REVIEW_GUIDELINES.md) before you write a fix. Those patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of them.
 
 ---
 
@@ -37,7 +30,7 @@ The following patterns are prohibited regardless of whether they make a test pas
 
 Before starting, verify you are at the repository root. All commands in this skill assume the working directory is the cudf repository root.
 
-**Setting up and refreshing the test checkout.** The test harness lives in `pandas-testing/pandas-tests/`. The runner performs first-time setup (cloning pandas, copying the test tree, rewriting imports) *only* when the relevant directories are missing; once they exist it runs against them as-is and never refreshes them. The xfail/skip markers are applied by a pytest plugin loaded fresh on every run (`-p cudf.pandas.scripts.pandas-testing-plugin`), not by appending to the pandas `conftest.py`, so repeated runs do not accumulate duplicate hook registrations.
+**Setting up and refreshing the test checkout.** The test harness lives in `pandas-testing/pandas-tests/`. The runner performs first-time setup (cloning pandas, copying the test tree, rewriting imports) *only* when the relevant directories are missing; once they exist it runs against them as-is and never refreshes them. The plugin (`-p cudf.pandas.scripts.pandas-testing-plugin`) is loaded fresh on every run, not by appending to the pandas `conftest.py`, so repeated runs do not accumulate duplicate hook registrations. It ignores paths in `NODEIDS_PATHS_TO_SKIP`, deselects tests in `NODEIDS_TO_SKIP`, and applies xfail markers. Pass `--collect-skipped` to list ignored and deselected tests with skip markers.
 
 Because the runner never refreshes an existing checkout, do not rely on its contents being current, and be aware that any edit you make under `pandas-testing/` persists into every subsequent run. Never modify the vendored pandas test files (the `tests/**.py` tree — see the "never modify the pandas test files" rule below); a stray edit there will silently follow you and can derail your investigation. The one sanctioned in-place edit is the temporary `xfail_strict` flip in `pandas-tests/pyproject.toml` described in Step 0 — revert it (or delete the checkout) once you are done so it does not linger. Delete the checkout whenever it may be stale. In particular, if you change `python/cudf/cudf/pandas/scripts/run-pandas-tests.sh` in a way that affects what it places in `pandas-testing/`, the existing checkout will not reflect that change — delete it before re-running so the runner rebuilds it. The runner uses two independent guards: it clones pandas into `pandas-testing/pandas/` only if that directory is missing, and copies the test tree into `pandas-testing/pandas-tests/` only if *that* is missing. So removing just `pandas-tests/` re-copies a clean test tree **from the existing clone**, while picking up a new pandas version (the clone is pinned to the tag matching the installed pandas) requires removing the whole `pandas-testing/` so the clone is refetched:
 
@@ -68,8 +61,8 @@ Node IDs with parameters like `[Float64-False-False-first]` target a specific pa
 The file `python/cudf/cudf/pandas/scripts/pandas-testing-plugin.py` contains three dictionaries that gate how tests are handled:
 
 - **`NODEIDS_THAT_FAIL`** — tests marked `xfail` (expected to fail). Keys are alphabetically sorted.
-- **`NODEIDS_TO_SKIP`** — tests marked `skip` (not run at all). Keys are alphabetically sorted.
-- **`NODEIDS_PATHS_TO_SKIP`** — prefix-based path skips covering entire modules.
+- **`NODEIDS_TO_SKIP`** — tests deselected before running (pass `--collect-skipped` to list them with `skip` markers). Keys are alphabetically sorted.
+- **`NODEIDS_PATHS_TO_SKIP`** — file or directory paths ignored at collection (pass `--collect-skipped` to list them with `skip` markers).
 
 The pandas-tests harness runs with `xfail_strict = false` (set in the vendored `pandas-tests/pyproject.toml` to tolerate flaky XPASSes — [NVIDIA/cudf#22681](https://github.com/NVIDIA/cudf/issues/22681)). A test listed in `NODEIDS_THAT_FAIL` that now *passes* is therefore reported as `XPASS` **without failing the run**, so a stale entry will not flag itself. You must change the false to true yourself before testing your fix; otherwise the test reports `XPASS` instead of a genuine `PASSED` and the dead marker lingers silently. Do not commit this change in any commit.
 
@@ -240,10 +233,7 @@ Note: `mode.pandas_compatible` is automatically set to `True` when cudf.pandas i
 
 If the bug is not in cudf core, move to cudf.pandas-specific fixes.
 
-**Prohibited in cudf implementation fixes:**
-- Do not call `pandas._libs.*` or any other private/underscored pandas module. Use public pandas APIs (`pd.Timestamp`, `pd.to_datetime`, `pd.DateOffset`, etc.) and write equivalent local logic if needed.
-- Do not convert to pyarrow and use `pyarrow.compute` as a substitute for libcudf behavior. If libcudf doesn't support the exact semantics, consult the user before adding a pyarrow fallback.
-- Do not construct and return `pd.Series(...)`, `pd.Index(...)`, or `pd.DataFrame(...)` from cudf public methods. Use `_return_or_inplace`, `_from_column`, or other cudf container reconstruction helpers so that return types remain cudf-native.
+Check the fix against the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md). If libcudf does not support the exact semantics, consult the user before you add a pyarrow fallback.
 
 ---
 
@@ -376,7 +366,7 @@ For intentional divergence: stop and ask the user. In most cases, the goal is to
 
 - `mode.pandas_compatible` is automatically set to `True` when `cudf.pandas` is active. This is done at the end of `python/cudf/cudf/pandas/_wrappers/pandas.py`.
 - cudf Python is almost entirely pure Python — for inplace installs, changes to `.py` files take effect immediately without rebuilding.
-- The xfail/skip markers are applied by a pytest plugin (`-p cudf.pandas.scripts.pandas-testing-plugin`) loaded fresh on every run, not by appending to the pandas `conftest.py`. The runner sets up `pandas-testing/` only when it is missing and never refreshes it afterward, so if you modify `python/cudf/cudf/pandas/scripts/run-pandas-tests.sh` in a way that changes the `pandas-testing/` directory, delete it before re-running the script. Deleting only `pandas-tests/` re-copies the test tree from the existing clone; to pick up a new pandas version delete the whole `pandas-testing/`, since the `pandas/` clone is guarded separately and is not refetched by removing `pandas-tests/` alone.
+- The plugin (`-p cudf.pandas.scripts.pandas-testing-plugin`) is loaded fresh on every run, not by appending to the pandas `conftest.py`. It ignores paths in `NODEIDS_PATHS_TO_SKIP`, deselects tests in `NODEIDS_TO_SKIP`, and applies xfail markers. Pass `--collect-skipped` to list ignored and deselected tests with skip markers. The runner sets up `pandas-testing/` only when it is missing and never refreshes it afterward, so if you modify `python/cudf/cudf/pandas/scripts/run-pandas-tests.sh` in a way that changes the `pandas-testing/` directory, delete it before re-running the script. Deleting only `pandas-tests/` re-copies the test tree from the existing clone; to pick up a new pandas version delete the whole `pandas-testing/`, since the `pandas/` clone is guarded separately and is not refetched by removing `pandas-tests/` alone.
 - Keys in all three `pandas-testing-plugin.py` dictionaries must remain in alphabetical order.
 - Never write comments that explain what old code was replaced — write comments about what the code does and why.
 - Never modify the pandas test files themselves — fix cudf, not pandas.

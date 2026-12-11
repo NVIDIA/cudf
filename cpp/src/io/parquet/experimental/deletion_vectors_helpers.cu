@@ -14,7 +14,6 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_buffer.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
@@ -71,11 +70,12 @@ std::unique_ptr<cudf::column> compute_row_index_column(
   auto const num_row_groups = static_cast<size_type>(row_group_num_rows.size());
 
   if (row_group_offsets.empty()) {
-    auto row_indices = rmm::device_buffer(num_rows * sizeof(size_t), stream, mr.get_output_mr());
-    auto row_indices_iter = static_cast<size_t*>(row_indices.data());
-    thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    auto row_indices =
+      cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
+    auto row_indices_iter = row_indices.begin();
+    thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr),
                      row_indices_iter,
-                     row_indices_iter + num_rows,
+                     row_indices.end(),
                      start_row.value_or(size_t{0}));
     return std::make_unique<cudf::column>(
       cudf::data_type{cudf::type_id::UINT64},
@@ -95,45 +95,41 @@ std::unique_ptr<cudf::column> compute_row_index_column(
                "Encountered a mismatch in the number of rows in the row index column and the "
                "number of rows in the row group(s)");
 
-  auto row_indices      = rmm::device_buffer(num_rows * sizeof(size_t), stream, mr.get_output_mr());
-  auto row_indices_iter = static_cast<size_t*>(row_indices.data());
-  thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-               row_indices_iter,
-               row_indices_iter + num_rows,
-               1);
+  auto row_indices =
+    cuda::device_buffer<size_t>(stream, mr.get_output_mr(), num_rows, cuda::no_init);
+  auto row_indices_iter = row_indices.begin();
+  thrust::fill(
+    cudf::detail::exec_policy_nosync(stream, mr), row_indices_iter, row_indices.end(), 1);
 
-  auto row_group_keys = cuda::device_buffer<size_type>(
-    stream, cudf::get_current_device_resource_ref(), num_rows, cuda::no_init);
-  thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-               row_group_keys.begin(),
-               row_group_keys.end(),
-               0);
+  auto row_group_keys =
+    cuda::device_buffer<size_type>(stream, mr.get_temporary_mr(), num_rows, cuda::no_init);
+  thrust::fill(
+    cudf::detail::exec_policy_nosync(stream, mr), row_group_keys.begin(), row_group_keys.end(), 0);
 
-  auto d_row_group_offsets = cudf::detail::make_device_buffer_async(
-    row_group_offsets, stream, cudf::get_current_device_resource_ref());
-  auto d_row_group_span_offsets = cudf::detail::make_device_buffer_async(
-    row_group_span_offsets, stream, cudf::get_current_device_resource_ref());
+  auto d_row_group_offsets =
+    cudf::detail::make_device_buffer_async(row_group_offsets, stream, mr.as_temporary());
+  auto d_row_group_span_offsets =
+    cudf::detail::make_device_buffer_async(row_group_span_offsets, stream, mr.as_temporary());
   auto in_iter =
     cuda::make_zip_iterator(d_row_group_offsets.begin(), cuda::counting_iterator<size_type>(0));
   auto out_iter = cuda::make_zip_iterator(row_indices_iter, row_group_keys.begin());
-  thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                   in_iter,
                   in_iter + num_row_groups,
                   d_row_group_span_offsets.begin(),
                   out_iter);
 
-  thrust::inclusive_scan(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::inclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          row_group_keys.begin(),
                          row_group_keys.end(),
                          row_group_keys.begin(),
                          cuda::maximum<cudf::size_type>());
 
-  thrust::inclusive_scan_by_key(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    row_group_keys.begin(),
-    row_group_keys.end(),
-    row_indices_iter,
-    row_indices_iter);
+  thrust::inclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
+                                row_group_keys.begin(),
+                                row_group_keys.end(),
+                                row_indices_iter,
+                                row_indices_iter);
 
   stream.sync();
   return std::make_unique<cudf::column>(
@@ -194,13 +190,15 @@ namespace {
  * @param rows_per_deletion_vector Rows per deletion vector
  * @param output BOOL8 mutable column view to receive membership results
  * @param stream CUDA stream to launch the query kernel
+ * @param mr Memory resources used to allocate temporary device memory
  */
 void query_deletion_vectors(
   cudf::column_view const& row_index_column,
   cudf::host_span<std::reference_wrapper<cudf::roaring_bitmap const> const> deletion_vector_refs,
   cudf::host_span<size_type const> rows_per_deletion_vector,
   cudf::mutable_column_view const& output,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   auto const num_rows             = row_index_column.size();
   auto const num_deletion_vectors = static_cast<cudf::size_type>(deletion_vector_refs.size());
@@ -209,7 +207,7 @@ void query_deletion_vectors(
     CUDF_EXPECTS(
       std::cmp_greater_equal(rows_per_deletion_vector.front(), num_rows),
       "Encountered insufficient deletion vector size to query the entire row index column");
-    deletion_vector_refs.front().get().contains_async(row_index_column, output, stream);
+    deletion_vector_refs.front().get().contains_async(row_index_column, output, stream, mr);
     return;
   }
 
@@ -234,7 +232,8 @@ void query_deletion_vectors(
                     deletion_vector_refs[dv_idx].get().contains_async(
                       cudf::detail::slice(row_index_column, begin, end, streams[dv_idx]),
                       cudf::detail::slice(output, begin, end, streams[dv_idx]),
-                      streams[dv_idx]);
+                      streams[dv_idx],
+                      mr);
                   });
     cudf::detail::join_streams(streams, stream);
   } else {
@@ -246,7 +245,8 @@ void query_deletion_vectors(
                     deletion_vector_refs[dv_idx].get().contains_async(
                       cudf::detail::slice(row_index_column, begin, end, stream),
                       cudf::detail::slice(output, begin, end, stream),
-                      stream);
+                      stream,
+                      mr);
                   });
   }
 }
@@ -265,8 +265,12 @@ std::unique_ptr<cudf::column> compute_row_mask_column(
     cudf::data_type{cudf::type_id::BOOL8}, num_rows, mask_state::UNALLOCATED, stream, mr);
   auto const row_mask_view = row_mask_column->mutable_view();
 
-  query_deletion_vectors(
-    row_index_column, deletion_vector_refs, rows_per_deletion_vector, row_mask_view, stream);
+  query_deletion_vectors(row_index_column,
+                         deletion_vector_refs,
+                         rows_per_deletion_vector,
+                         row_mask_view,
+                         stream,
+                         mr.as_temporary());
 
   return row_mask_column;
 }

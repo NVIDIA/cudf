@@ -44,7 +44,7 @@ template <typename ReplacementIter>
 std::unique_ptr<column> replace_indices(column_view const& input,
                                         ReplacementIter replacement_iter,
                                         cuda::stream_ref stream,
-                                        rmm::device_async_resource_ref mr)
+                                        cudf::memory_resources mr)
 {
   auto const input_view = column_device_view::create(input, stream);
   auto const d_input    = *input_view;
@@ -66,12 +66,12 @@ std::unique_ptr<column> replace_indices(column_view const& input,
 
 /**
  * @copydoc cudf::dictionary::detail::replace_nulls(cudf::column_view const&,cudf::column_view
- * const&, cuda::stream_ref, rmm::device_async_resource_ref)
+ * const&, cuda::stream_ref, cudf::memory_resources)
  */
 std::unique_ptr<column> replace_nulls(dictionary_column_view const& input,
                                       dictionary_column_view const& replacement,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   if (input.is_empty()) { return cudf::empty_like(input.parent()); }
   if (!input.has_nulls()) { return std::make_unique<cudf::column>(input.parent(), stream, mr); }
@@ -101,12 +101,12 @@ std::unique_ptr<column> replace_nulls(dictionary_column_view const& input,
 
 /**
  * @copydoc cudf::dictionary::detail::replace_nulls(cudf::column_view const&,cudf::scalar
- * const&, cuda::stream_ref, rmm::device_async_resource_ref)
+ * const&, cuda::stream_ref, cudf::memory_resources)
  */
 std::unique_ptr<column> replace_nulls(dictionary_column_view const& input,
                                       scalar const& replacement,
                                       cuda::stream_ref stream,
-                                      rmm::device_async_resource_ref mr)
+                                      cudf::memory_resources mr)
 {
   if (input.is_empty()) { return cudf::empty_like(input.parent()); }
   if (!input.has_nulls() || !replacement.is_valid(stream)) {
@@ -118,14 +118,9 @@ std::unique_ptr<column> replace_nulls(dictionary_column_view const& input,
 
   // first add the replacement to the keys so only the indices need to be processed
   auto input_matched = dictionary::detail::add_keys(
-    input,
-    make_column_from_scalar(replacement, 1, stream, cudf::get_current_device_resource_ref())
-      ->view(),
-    stream,
-    mr);
-  auto const input_view = dictionary_column_view(input_matched->view());
-  auto const scalar_index =
-    get_index(input_view, replacement, stream, cudf::get_current_device_resource_ref());
+    input, make_column_from_scalar(replacement, 1, stream, mr.as_temporary())->view(), stream, mr);
+  auto const input_view   = dictionary_column_view(input_matched->view());
+  auto const scalar_index = get_index(input_view, replacement, stream, mr.as_temporary());
 
   // now build the new indices by doing replace-null on the updated indices
   auto const input_indices = input_view.get_indices_annotated();

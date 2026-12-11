@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2019-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -14,10 +14,18 @@
 #include <cudf/fixed_point/temporary.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <cuda/std/algorithm.max.h>
+#include <cuda/std/algorithm.min.h>
+#include <cuda/std/bit>
+#include <cuda/std/concepts>
+#include <cuda/std/cstdint>
 #include <cuda/std/functional>
+#include <cuda/std/limits>
+#include <cuda/std/type_traits>
 
 #include <type_traits>
 
@@ -25,23 +33,120 @@ namespace cudf {
 namespace detail {
 
 /**
- * @brief SFINAE enabled min function suitable for std::is_invocable
+ * @brief Constrained min function suitable for std::is_invocable
  */
 template <typename LHS, typename RHS>
 CUDF_HOST_DEVICE inline auto min(LHS const& lhs, RHS const& rhs)
-  requires(cudf::is_relationally_comparable<LHS, RHS>())
+  requires(cuda::std::totally_ordered_with<LHS, RHS>)
 {
   return cuda::std::min(lhs, rhs);
 }
 
 /**
- * @brief SFINAE enabled max function suitable for std::is_invocable
+ * @brief Constrained max function suitable for std::is_invocable
  */
 template <typename LHS, typename RHS>
 CUDF_HOST_DEVICE inline auto max(LHS const& lhs, RHS const& rhs)
-  requires(cudf::is_relationally_comparable<LHS, RHS>())
+  requires(cuda::std::totally_ordered_with<LHS, RHS>)
 {
   return cuda::std::max(lhs, rhs);
+}
+
+// The NaN tests and comparisons in the IEEE 754 helpers below operate on the integer bit pattern
+// rather than using floating-point instructions. On many GPUs (for example workstation and
+// consumer parts) double-precision throughput is 1/32 to 1/64 of single-precision, and the extra
+// FP64 instructions needed for the NaN and signed-zero checks made double min/max compute-bound:
+// reductions, scans, and groupby were up to 2x slower than the memory-bound single compare they
+// replace. Integer operations run at full rate on all GPUs.
+
+/**
+ * @brief Signed integer type with the same size as the floating-point type `T`
+ */
+template <typename T>
+  requires(cuda::std::is_floating_point_v<T>)
+using float_bits_t = cuda::std::conditional_t<sizeof(T) == sizeof(int32_t), int32_t, int64_t>;
+
+/**
+ * @brief Returns true if `value` is NaN
+ *
+ * The test uses integer operations on the bit pattern. This avoids double-precision instructions,
+ * which have low throughput on many GPUs.
+ */
+template <typename T>
+  requires(cuda::std::is_floating_point_v<T>)
+CUDF_HOST_DEVICE inline bool is_nan_bits(T value)
+{
+  using I = float_bits_t<T>;
+  auto constexpr inf_bits =
+    static_cast<I>(sizeof(T) == 4 ? 0x7f80'0000LL : 0x7ff0'0000'0000'0000LL);
+  return (cuda::std::bit_cast<I>(value) & cuda::std::numeric_limits<I>::max()) > inf_bits;
+}
+
+/**
+ * @brief Maps a non-NaN floating-point value to a signed integer with the same ordering
+ *
+ * Negative values have their magnitude bits inverted, so integer comparison orders the keys as
+ * the values, with -0 less than +0.
+ */
+template <typename T>
+  requires(cuda::std::is_floating_point_v<T>)
+CUDF_HOST_DEVICE inline float_bits_t<T> ordered_bits(T value)
+{
+  using I         = float_bits_t<T>;
+  auto const bits = cuda::std::bit_cast<I>(value);
+  return bits ^ ((bits >> (sizeof(I) * 8 - 1)) & cuda::std::numeric_limits<I>::max());
+}
+
+/**
+ * @brief IEEE 754-2019 `minimum` of two floating-point values
+ *
+ * NaN propagates and -0 is less than +0, so the operation is associative and commutative and the
+ * result does not depend on the evaluation order. A NaN result is always the canonical quiet NaN,
+ * so its sign and payload do not depend on the evaluation order either. Only integer operations
+ * are used.
+ */
+template <typename T>
+  requires(cuda::std::is_floating_point_v<T>)
+CUDF_HOST_DEVICE inline T ieee_minimum(T lhs, T rhs)
+{
+  if (is_nan_bits(lhs) || is_nan_bits(rhs)) { return cuda::std::numeric_limits<T>::quiet_NaN(); }
+  return ordered_bits(lhs) <= ordered_bits(rhs) ? lhs : rhs;
+}
+
+/**
+ * @brief IEEE 754-2019 `maximum` of two floating-point values
+ *
+ * NaN propagates and +0 is greater than -0, so the operation is associative and commutative and
+ * the result does not depend on the evaluation order. A NaN result is always the canonical quiet
+ * NaN, so its sign and payload do not depend on the evaluation order either. Only integer
+ * operations are used.
+ */
+template <typename T>
+  requires(cuda::std::is_floating_point_v<T>)
+CUDF_HOST_DEVICE inline T ieee_maximum(T lhs, T rhs)
+{
+  if (is_nan_bits(lhs) || is_nan_bits(rhs)) { return cuda::std::numeric_limits<T>::quiet_NaN(); }
+  return ordered_bits(lhs) >= ordered_bits(rhs) ? lhs : rhs;
+}
+
+/**
+ * @brief Returns true if `lhs` is selected before `rhs` by `ieee_minimum` (`IsMinimum`) or
+ * `ieee_maximum`
+ *
+ * NaN is selected before every other value, and the other values are ordered with -0 less than
+ * +0. This is a strict weak ordering in which every NaN is equivalent to every other NaN and any
+ * other value is equivalent only to itself. ARGMIN/ARGMAX use it to select the row that holds the
+ * MIN/MAX result: `ieee_minimum(lhs, rhs)` returns `rhs` exactly when
+ * `ieee_extremum_precedes<true>(rhs, lhs)`, and likewise for `ieee_maximum`.
+ */
+template <bool IsMinimum, typename T>
+  requires(cuda::std::is_floating_point_v<T>)
+CUDF_HOST_DEVICE inline bool ieee_extremum_precedes(T lhs, T rhs)
+{
+  auto const lhs_nan = is_nan_bits(lhs);
+  auto const rhs_nan = is_nan_bits(rhs);
+  if (lhs_nan || rhs_nan) { return lhs_nan && !rhs_nan; }
+  return IsMinimum ? ordered_bits(lhs) < ordered_bits(rhs) : ordered_bits(rhs) < ordered_bits(lhs);
 }
 }  // namespace detail
 
@@ -51,28 +156,25 @@ CUDF_HOST_DEVICE inline auto max(LHS const& lhs, RHS const& rhs)
 struct DeviceSum {
   template <typename T>
   CUDF_HOST_DEVICE inline auto operator()(T const& lhs, T const& rhs) -> decltype(lhs + rhs)
-    requires(!cudf::is_timestamp<T>())
+    requires(not cudf::concepts::timestamp<T>)
   {
     return lhs + rhs;
   }
 
-  template <typename T>
+  template <cudf::concepts::timestamp T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(cudf::is_timestamp<T>())
   {
     return T{typename T::duration{0}};
   }
 
   template <typename T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(!cudf::is_timestamp<T>() && !cudf::is_fixed_point<T>())
   {
     return T{0};
   }
 
-  template <typename T>
+  template <cudf::concepts::fixed_point T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(cudf::is_fixed_point<T>())
   {
 #ifndef __CUDA_ARCH__
     CUDF_FAIL("fixed_point does not yet support device operator identity");
@@ -87,16 +189,14 @@ struct DeviceSum {
  * @brief `count` operator - used in rolling windows
  */
 struct DeviceCount {
-  template <typename T>
+  template <cudf::concepts::timestamp T>
   CUDF_HOST_DEVICE inline T operator()(T const& lhs, T const& rhs)
-    requires(cudf::is_timestamp<T>())
   {
     return T{DeviceCount{}(lhs.time_since_epoch(), rhs.time_since_epoch())};
   }
 
   template <typename T>
   CUDF_HOST_DEVICE inline T operator()(T const&, T const& rhs)
-    requires(!cudf::is_timestamp<T>())
   {
     return rhs + T{1};
   }
@@ -110,25 +210,29 @@ struct DeviceCount {
 
 /**
  * @brief binary `min` operator
+ *
+ * Floating-point values follow the IEEE 754-2019 `minimum` operation (see `ieee_minimum`).
  */
 struct DeviceMin {
-  template <typename T>
+  template <cudf::concepts::fixed_width T>
   CUDF_HOST_DEVICE inline auto operator()(T const& lhs, T const& rhs)
     -> decltype(numeric::detail::min(lhs, rhs))
-    requires(cudf::is_fixed_width<T>())
   {
-    return numeric::detail::min(lhs, rhs);
+    if constexpr (cuda::std::is_floating_point_v<T>) {
+      return cudf::detail::ieee_minimum(lhs, rhs);
+    } else {
+      return numeric::detail::min(lhs, rhs);
+    }
   }
 
   template <typename T>
   CUDF_HOST_DEVICE inline auto operator()(T const& lhs, T const& rhs)
     -> decltype(cudf::detail::min(lhs, rhs))
-    requires(not cudf::is_fixed_width<T>())
   {
     return cudf::detail::min(lhs, rhs);
   }
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_numeric<T>() && !cudf::is_fixed_point<T>())>
+  template <cudf::concepts::arithmetic T>
   CUDF_HOST_DEVICE static constexpr T identity()
   {
     if constexpr (cuda::std::numeric_limits<T>::has_infinity) {
@@ -138,7 +242,7 @@ struct DeviceMin {
     }
   }
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_fixed_point<T>())>
+  template <cudf::concepts::fixed_point T>
   CUDF_HOST_DEVICE static constexpr T identity()
   {
 #ifndef __CUDA_ARCH__
@@ -152,14 +256,14 @@ struct DeviceMin {
   // identity specialized for string_view and chrono types
   // chrono types do not have std::numeric_limits specializations and should use T::max()
   // https://eel.is/c++draft/numeric.limits.general#6
-  template <typename T,
-            CUDF_ENABLE_IF(cuda::std::is_same_v<T, cudf::string_view> || cudf::is_chrono<T>())>
+  template <typename T>
+    requires(cudf::concepts::string_view<T> or cudf::concepts::chrono<T>)
   CUDF_HOST_DEVICE inline static constexpr T identity()
   {
     return T::max();
   }
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_dictionary<T>())>
+  template <cudf::concepts::dictionary T>
   CUDF_HOST_DEVICE static constexpr T identity()
   {
     return static_cast<T>(T::max_value());
@@ -168,25 +272,29 @@ struct DeviceMin {
 
 /**
  * @brief binary `max` operator
+ *
+ * Floating-point values follow the IEEE 754-2019 `maximum` operation (see `ieee_maximum`).
  */
 struct DeviceMax {
-  template <typename T>
+  template <cudf::concepts::fixed_width T>
   CUDF_HOST_DEVICE inline auto operator()(T const& lhs, T const& rhs)
     -> decltype(numeric::detail::max(lhs, rhs))
-    requires(cudf::is_fixed_width<T>())
   {
-    return numeric::detail::max(lhs, rhs);
+    if constexpr (cuda::std::is_floating_point_v<T>) {
+      return cudf::detail::ieee_maximum(lhs, rhs);
+    } else {
+      return numeric::detail::max(lhs, rhs);
+    }
   }
 
   template <typename T>
   CUDF_HOST_DEVICE inline auto operator()(T const& lhs, T const& rhs)
     -> decltype(cudf::detail::max(lhs, rhs))
-    requires(not cudf::is_fixed_width<T>())
   {
     return cudf::detail::max(lhs, rhs);
   }
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_numeric<T>() && !cudf::is_fixed_point<T>())>
+  template <cudf::concepts::arithmetic T>
   CUDF_HOST_DEVICE static constexpr T identity()
   {
     if constexpr (cuda::std::numeric_limits<T>::has_infinity) {
@@ -196,7 +304,7 @@ struct DeviceMax {
     }
   }
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_fixed_point<T>())>
+  template <cudf::concepts::fixed_point T>
   CUDF_HOST_DEVICE static constexpr T identity()
   {
 #ifndef __CUDA_ARCH__
@@ -210,14 +318,14 @@ struct DeviceMax {
   // identity specialized for string_view and chrono types
   // chrono types do not have std::numeric_limits specializations and should use T::min()
   // https://eel.is/c++draft/numeric.limits.general#6
-  template <typename T,
-            CUDF_ENABLE_IF(cuda::std::is_same_v<T, cudf::string_view> || cudf::is_chrono<T>())>
+  template <typename T>
+    requires(cudf::concepts::string_view<T> or cudf::concepts::chrono<T>)
   CUDF_HOST_DEVICE inline static constexpr T identity()
   {
     return T::min();
   }
 
-  template <typename T, CUDF_ENABLE_IF(cudf::is_dictionary<T>())>
+  template <cudf::concepts::dictionary T>
   CUDF_HOST_DEVICE static constexpr T identity()
   {
     return static_cast<T>(T::lowest_value());
@@ -230,21 +338,19 @@ struct DeviceMax {
 struct DeviceProduct {
   template <typename T>
   CUDF_HOST_DEVICE inline auto operator()(T const& lhs, T const& rhs) -> decltype(lhs * rhs)
-    requires(!cudf::is_timestamp<T>())
+    requires(not cudf::concepts::timestamp<T>)
   {
     return lhs * rhs;
   }
 
   template <typename T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(!cudf::is_fixed_point<T>())
   {
     return T{1};
   }
 
-  template <typename T>
+  template <cudf::concepts::fixed_point T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(cudf::is_fixed_point<T>())
   {
 #ifndef __CUDA_ARCH__
     CUDF_FAIL("fixed_point does not yet support DeviceProduct identity");
@@ -268,16 +374,14 @@ struct DeviceLeadLag {
  * @brief Binary bitwise `AND` operator
  */
 struct DeviceBitAnd {
-  template <typename T>
+  template <cuda::std::integral T>
   CUDF_HOST_DEVICE inline T operator()(T const& lhs, T const& rhs) const
-    requires(std::is_integral_v<T>)
   {
     return lhs & rhs;
   }
 
-  template <typename T>
+  template <cuda::std::integral T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(std::is_integral_v<T>)
   {
     if constexpr (std::is_same_v<T, bool>) {
       return true;
@@ -288,7 +392,6 @@ struct DeviceBitAnd {
 
   template <typename T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(!std::is_integral_v<T>)
   {
 #ifndef __CUDA_ARCH__
     CUDF_FAIL("Bitwise AND is only supported for integral types.");
@@ -303,23 +406,20 @@ struct DeviceBitAnd {
  * @brief Binary bitwise `OR` operator
  */
 struct DeviceBitOr {
-  template <typename T>
+  template <cuda::std::integral T>
   CUDF_HOST_DEVICE inline T operator()(T const& lhs, T const& rhs) const
-    requires(std::is_integral_v<T>)
   {
     return lhs | rhs;
   }
 
-  template <typename T>
+  template <cuda::std::integral T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(std::is_integral_v<T>)
   {
     return T{0};
   }
 
   template <typename T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(!std::is_integral_v<T>)
   {
 #ifndef __CUDA_ARCH__
     CUDF_FAIL("Bitwise OR is only supported for integral types.");
@@ -334,23 +434,20 @@ struct DeviceBitOr {
  * @brief Binary bitwise `XOR` operator
  */
 struct DeviceBitXor {
-  template <typename T>
+  template <cuda::std::integral T>
   CUDF_HOST_DEVICE inline T operator()(T const& lhs, T const& rhs) const
-    requires(std::is_integral_v<T>)
   {
     return lhs ^ rhs;
   }
 
-  template <typename T>
+  template <cuda::std::integral T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(std::is_integral_v<T>)
   {
     return T{0};
   }
 
   template <typename T>
   CUDF_HOST_DEVICE static constexpr T identity()
-    requires(!std::is_integral_v<T>)
   {
 #ifndef __CUDA_ARCH__
     CUDF_FAIL("Bitwise XOR is only supported for integral types.");

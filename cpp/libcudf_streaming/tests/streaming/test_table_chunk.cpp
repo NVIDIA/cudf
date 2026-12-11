@@ -297,10 +297,22 @@ TEST_F(StreamingTableChunk, ShapeOnAvailableAndSpilledChunk)
   EXPECT_FALSE(host_chunk.is_available());
   EXPECT_EQ(host_chunk.shape(), expected_shape);
 
+  auto const requester = rapidsmpf::ReservationContextCreator{}.create();
+  auto const nbytes    = host_chunk.make_available_cost();
+  br->start_memory_event_recording();
   device_chunk = host_chunk.make_available(
-    br->reserve_or_fail(host_chunk.make_available_cost(), rapidsmpf::MemoryType::DEVICE));
+    br->reserve_or_fail(nbytes, rapidsmpf::MemoryType::DEVICE, requester));
   EXPECT_TRUE(device_chunk.is_available());
   EXPECT_EQ(device_chunk.shape(), expected_shape);
+
+  auto const batch = br->stop_memory_event_recording();
+  ASSERT_EQ(batch.spill_events.size(), 1);
+  auto const& unspill = batch.spill_events.front();
+  EXPECT_EQ(unspill.source_type, rapidsmpf::MemoryType::HOST);
+  EXPECT_EQ(unspill.destination_type, rapidsmpf::MemoryType::DEVICE);
+  EXPECT_EQ(unspill.bytes, nbytes);
+  EXPECT_EQ(unspill.trigger, requester);
+  EXPECT_FALSE(unspill.owner.is_attributed());
 }
 
 TEST_P(StreamingTableChunk, RoundTripCopy)
@@ -348,14 +360,9 @@ TEST_P(StreamingTableChunk, RoundTripCopy)
     }
   }
 
-  // Disk-to-disk copies are unsupported (see DiskToDiskCopyUnsupported); keep the disk
-  // chunk for the round trip.
   auto const host_cost = host_copy.make_available_cost();
-  auto host_copy2      = [&] {
-    if (spill_mem_type == rapidsmpf::MemoryType::DISK) { return std::move(host_copy); }
-    auto host_res2 = br->reserve_or_fail(host_copy.data_alloc_size(spill_mem_type), spill_mem_type);
-    return host_copy.copy(host_res2);
-  }();
+  auto host_res2  = br->reserve_or_fail(host_copy.data_alloc_size(spill_mem_type), spill_mem_type);
+  auto host_copy2 = host_copy.copy(host_res2);
   EXPECT_FALSE(host_copy2.is_available());
   EXPECT_EQ(host_copy2.shape(), expected_shape);
   EXPECT_TRUE(host_copy2.is_spillable());
@@ -404,7 +411,7 @@ TEST_P(StreamingTableChunk, RoundTripCopy)
   }
 }
 
-TEST_F(StreamingTableChunk, DiskToDiskCopyUnsupported)
+TEST_F(StreamingTableChunk, DiskToDiskCopy)
 {
   auto expect = random_table(2025, 100, 2, 0, 5);
   table_chunk dev_chunk{std::make_unique<cudf::table>(expect), stream};
@@ -414,10 +421,16 @@ TEST_F(StreamingTableChunk, DiskToDiskCopyUnsupported)
   auto disk_chunk = dev_chunk.copy(disk_res);
   ASSERT_GT(disk_chunk.data_alloc_size(rapidsmpf::MemoryType::DISK), 0);
 
-  // A disk chunk can't be copied into another disk reservation, a documented restriction.
   auto disk_res2 = br->reserve_or_fail(disk_chunk.data_alloc_size(rapidsmpf::MemoryType::DISK),
                                        rapidsmpf::MemoryType::DISK);
-  EXPECT_THROW(std::ignore = disk_chunk.copy(disk_res2), std::invalid_argument);
+  auto disk_copy = disk_chunk.copy(disk_res2);
+  EXPECT_FALSE(disk_copy.is_available());
+  EXPECT_EQ(disk_copy.data_alloc_size(rapidsmpf::MemoryType::DISK),
+            disk_chunk.data_alloc_size(rapidsmpf::MemoryType::DISK));
+
+  auto dev_back = disk_copy.make_available(
+    br->reserve_or_fail(disk_copy.make_available_cost(), rapidsmpf::MemoryType::DEVICE));
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(dev_back.table_view(), expect);
 }
 
 TEST_F(StreamingTableChunk, DiskMoveToHost)
@@ -518,7 +531,17 @@ TEST_P(StreamingTableChunk, MoveThroughMessage)
   // Moving back closes the spill. One sample means both hops ran the move callback, so it
   // was passed on to the spilled message rather than dropped.
   auto dev_res = tracked_br->reserve_or_fail(spilled.copy_cost(), rapidsmpf::MemoryType::DEVICE);
-  auto back    = spilled.move(dev_res);
+  tracked_br->start_memory_event_recording();
+  auto back        = spilled.move(dev_res);
+  auto const batch = tracked_br->stop_memory_event_recording();
+  if (packed_size == 0) {
+    EXPECT_TRUE(batch.spill_events.empty());
+  } else {
+    ASSERT_EQ(batch.spill_events.size(), 1);
+    EXPECT_EQ(batch.spill_events.front().source_type, spill_mem_type);
+    EXPECT_EQ(batch.spill_events.front().destination_type, rapidsmpf::MemoryType::DEVICE);
+    EXPECT_EQ(batch.spill_events.front().bytes, packed_size);
+  }
   {
     auto const& cd = back.content_description();
     EXPECT_TRUE(cd.spillable());
@@ -678,7 +701,7 @@ TEST_F(StreamingTableChunk, ToMessageNotSpillable)
   EXPECT_FALSE(m.content_description().spillable());
   EXPECT_EQ(m.content_description().content_size(rapidsmpf::MemoryType::HOST), 0);
   EXPECT_EQ(m.content_description().content_size(rapidsmpf::MemoryType::DEVICE),
-            cudf::packed_size(expect.view(), stream, rmm::mr::get_current_device_resource_ref()));
+            cudf::packed_size(expect.view(), stream));
   // packed size is greater than or equal to the alloc size due to buffer alignments.
   EXPECT_GE(m.content_description().content_size(rapidsmpf::MemoryType::DEVICE),
             expect.alloc_size());
@@ -786,9 +809,8 @@ TEST_P(StreamingTableChunk, ToMessageCopy)
   constexpr std::int64_t seed = 2025;
   constexpr std::uint64_t seq = 7;
 
-  auto expect = random_table(seed, nrows, ncols, 0, 5);
-  auto const expected_packed_size =
-    cudf::packed_size(expect.view(), stream, rmm::mr::get_current_device_resource_ref());
+  auto expect                     = random_table(seed, nrows, ncols, 0, 5);
+  auto const expected_packed_size = cudf::packed_size(expect.view(), stream);
   EXPECT_GE(expected_packed_size, expect.alloc_size());
   auto chunk = std::make_unique<table_chunk>(std::make_unique<cudf::table>(expect), stream);
 

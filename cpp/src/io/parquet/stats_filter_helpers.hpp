@@ -382,7 +382,7 @@ class stats_caster_base {
                              cuda::device_buffer<size_type>,
                              cuda::device_buffer<size_type>>
     make_strings_children(std::span<cudf::string_view const> host_strings,
-                          std::span<char const> host_chars,
+                          cudf::host_span<char const> host_chars,
                           cuda::stream_ref stream,
                           cudf::memory_resources mr)
     {

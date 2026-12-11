@@ -6,6 +6,7 @@ import csv
 import inspect
 import itertools
 import os
+import tempfile
 from collections.abc import Collection, Mapping
 from io import BytesIO, StringIO, TextIOBase
 from typing import TYPE_CHECKING, cast
@@ -141,27 +142,40 @@ def _snapshot_csv_windows(
         # Match native lookahead, including the last selected record, even
         # if every subsequent row is blank or filtered by a comment.
         length = min(available, local_range[0] + size + padding + 1)
-        return read(start, length), local_range
+        return plc.io.SourceInfo([read(start, length)]), local_range
     # No representable table has an extra row beyond the size_type limit.
-    if nrows is None or nrows < 0 or nrows == np.iinfo(SIZE_TYPE_DTYPE).max:
-        return read(start, available), local_range
+    max_rows = nrows == np.iinfo(SIZE_TYPE_DTYPE).max
+    if nrows is None or nrows < 0 or (max_rows and not versioned):
+        return plc.io.SourceInfo([read(start, available)]), local_range
 
-    length = min(64 * 1024, available)
+    block_size = 1 << 20
+    length = min(block_size if max_rows else 64 * 1024, available)
     data = read(start, length)
-    while True:
-        if length == available:
-            return data, local_range
-        buf = plc.io.SourceInfo([data])
-        opts = reader_options(nrows + 1, 0, (0, 0), buf)
-        if plc.io.csv.read_csv(opts).tbl.num_rows() > nrows:
-            return data, local_range
-        next_length = min(length * 2, available)
+    source = plc.io.SourceInfo([data])
+    scratch = None
+    while length < available:
+        if not max_rows:
+            opts = reader_options(nrows + 1, 0, (0, 0), source)
+            if plc.io.csv.read_csv(opts).tbl.num_rows() > nrows:
+                break
+        next_length = available if max_rows else min(length * 2, available)
         if versioned:
-            data += read(start + length, next_length - length)
+            # Keep large skipped or filtered prefixes off the Python heap.
+            # Each conditional range is fetched once into a private file.
+            if scratch is None:
+                scratch = tempfile.TemporaryFile(buffering=0)
+                scratch.write(data)
+                source = plc.io.types._OpenedFile._from_file(scratch)
+                del data
+            for offset in range(length, next_length, block_size):
+                scratch.write(
+                    read(start + offset, min(block_size, next_length - offset))
+                )
         else:
             # Unversioned rerouted sources need a self-contained candidate.
-            data = read(start, next_length)
+            source = plc.io.SourceInfo([read(start, next_length)])
         length = next_length
+    return source, local_range
 
 
 def _snapshot_s3_csv(
@@ -201,7 +215,7 @@ def _snapshot_s3_csv(
         if "max_concurrency" in inspect.signature(fs.cat_file).parameters
         else {}
     )
-    return fs.cat_file(key, **kwargs), byte_range
+    return plc.io.SourceInfo([fs.cat_file(key, **kwargs)]), byte_range
 
 
 def _unsupported_compression_error(fmt: str) -> NotImplementedError:
@@ -418,7 +432,7 @@ def read_csv(
         and isinstance(cudf_dtypes, list)
         and len(cudf_dtypes) > 1
         and (
-            names is None
+            not names
             or (
                 bool(selected_positions)
                 and len(names) == len(selected_positions)
@@ -427,7 +441,6 @@ def read_csv(
     )
     s3_path = None
     local_path = None
-    source_version = None
     opened_file = None
     rerouting_enabled = False
     if has_inferred_categories and isinstance(filepath_or_buffer, str):
@@ -462,7 +475,6 @@ def read_csv(
         opened_file = source_info._open_file(
             track_changes=not rerouting_enabled
         )
-        source_version = opened_file.version
         source_info = opened_file
 
     def reader_options(
@@ -528,7 +540,9 @@ def read_csv(
                 padding,
             )
         if c_compression != plc.io.types.CompressionType.NONE:
-            return opened_file.read(0, opened_file.size), byte_range
+            return plc.io.SourceInfo(
+                [opened_file.read(0, opened_file.size)]
+            ), byte_range
         return _snapshot_csv_windows(
             opened_file.read,
             opened_file.size,
@@ -565,8 +579,7 @@ def read_csv(
             raise ValueError("Invalid byte range offset")
         if byte_range[0] and header >= 0:
             raise RuntimeError("byte_range offset with header not supported")
-        filepath_or_buffer, byte_range = snapshot()
-        source_info = plc.io.SourceInfo([filepath_or_buffer])
+        source_info, byte_range = snapshot()
         s3_path = None
         rerouting_enabled = False
 
@@ -592,7 +605,7 @@ def read_csv(
                 options.set_names([])
                 detected = plc.io.csv.read_csv(options).column_names()
                 width = len(detected) or len(column_names)
-                if names is None:
+                if not names:
                     column_names = cast("list[str]", detected)
             else:
                 width = len(column_names)
@@ -604,7 +617,7 @@ def read_csv(
                 selected_positions[0] < 0 or selected_positions[-1] >= width
             ):
                 raise ValueError("Usecols do not match columns")
-            if names is None and selected_positions and not mangle_dupe_cols:
+            if not names and selected_positions and not mangle_dupe_cols:
                 # The final parser gives a selected duplicate its original name.
                 options = reader_options(probe_rows, 0, byte_range)
                 options.set_use_cols_indexes(selected_positions)
@@ -697,8 +710,7 @@ def read_csv(
         # Discard the speculative KvikIO read. Column names, inferred types,
         # and null counts may all differ in the object fetched for recovery.
         del df
-        filepath_or_buffer, byte_range = snapshot()
-        source_info = plc.io.SourceInfo([filepath_or_buffer])
+        source_info, byte_range = snapshot()
         options = data_options()
         df, categorical_columns, ambiguous = read_data()
     raw_columns = [n for n in ambiguous if df._data[n].dtype.kind != "b"]
@@ -738,10 +750,9 @@ def read_csv(
         )
         raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
     if (
-        source_version is not None
-        and (discover_schema or ambiguous)
+        (discover_schema or ambiguous)
         and opened_file is not None
-        and opened_file.version != source_version
+        and opened_file.changed
     ):
         raise OSError("CSV source changed between reads")
     for name in raw_columns:

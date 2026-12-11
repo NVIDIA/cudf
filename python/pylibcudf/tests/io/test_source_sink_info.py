@@ -3,6 +3,7 @@
 
 import io
 import os
+import weakref
 
 import pytest
 
@@ -65,6 +66,16 @@ def test_source_info_ctor_multiple(io_class, sources, tmp_path):
     io_class(sources)
 
 
+def test_source_info_retains_input_buffer():
+    data = io.BytesIO(b"abc")
+    reference = weakref.ref(data)
+    source = plc.io.SourceInfo([data])
+    del data
+    assert reference() is not None
+    del source
+    assert reference() is None
+
+
 def test_open_file_survives_rename(tmp_path):
     path = tmp_path / "data"
     path.write_bytes(b"abc")
@@ -86,15 +97,15 @@ def test_tracked_file_without_procfs(tmp_path, monkeypatch, initial):
 
     monkeypatch.setattr(os.path, "isfile", without_procfs)
     opened = plc.io.SourceInfo([path])._open_file(track_changes=True)
-    version = opened.version
+    assert not opened.changed
     archive = path.rename(tmp_path / "archive")
     path.write_bytes(b"replacement")
-    assert opened.version == version
+    assert not opened.changed
     assert opened.read(0, 2) == initial[:2]
     assert opened.read(len(initial), 3) == b""
     with archive.open("ab") as file:
         file.write(b"x")
-    assert opened.version != version
+    assert opened.changed
 
 
 @pytest.mark.parametrize("sources", [[], [b"abc"], [b"a", b"b"]])

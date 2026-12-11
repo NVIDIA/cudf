@@ -53,6 +53,7 @@ jobs:
     uses: rapidsai/shared-workflows/.github/workflows/compute-matrix.yaml@main
     with:
       build_type: ${{ inputs.build_type }}
+      # Combined Conda builds need the Python matrix for pylibcudf and its bindings.
       matrix_name: ${{ inputs.package-format == 'conda' && 'conda-python-build' || 'wheels-build' }}
       matrix_type: ${{ inputs.matrix_type }}
       matrix_filter: ${{ inputs.matrix_filter }}
@@ -135,6 +136,8 @@ jobs:
         with:
           path: ${{ github.workspace }}/.cache/cython
           key: ${{ steps.cython-cache-restore.outputs.cache-primary-key }}
+      # Conda uploads two channels containing all C++ and Python outputs;
+      # wheels use one artifact per distribution, with libcudf/cudf sharing slots.
       - name: Upload C++ Conda channel or libcudf wheel
         uses: actions/upload-artifact@043fb46d1a93c77aae656e7c1c64a875d1fc6a0a # v7.0.1
         if: inputs.pure-package == false

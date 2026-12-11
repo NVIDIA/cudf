@@ -10,6 +10,8 @@ source ./ci/build_conda_common.sh
 trap 'cleanup_builds' EXIT
 
 PARALLEL_OUTPUT_DIR="${RAPIDS_CONDA_BLD_OUTPUT_DIR}-parallel"
+# These packages are independent. Isolate their writable channels during the
+# parallel builds, then merge them into the single artifact downstream expects.
 builds=()
 for package in cudf dask-cudf cudf-polars custreamz; do
   run_logged_build "${package}-parallel-build.log" \

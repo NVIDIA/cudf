@@ -5,6 +5,8 @@
 # shellcheck source=ci/build_common.sh
 source ./ci/build_common.sh
 
+# Initialize once in the parent so every child recipe receives the same version
+# and base Rattler arguments; per-build changes remain inside its subshell.
 source rapids-datetime-string
 export CMAKE_GENERATOR=Ninja
 rapids-generate-version | tee ./VERSION > ./python/cudf/cudf/VERSION
@@ -23,6 +25,19 @@ build_conda_package() (
       build_args[index+1]="${output_dir}"
     fi
   done
+
+  if [[ "${package}" == "libcudf" ]]; then
+    # Unlike the Python recipes, libcudf restores a staging cache that replaces
+    # its work directory. Start the daemon beforehand with its client cache
+    # outside that directory so restoration cannot delete files it still needs.
+    # The daemon needs the recipe's cache settings before the recipe runs;
+    # other packages start their daemon automatically from inside their recipe.
+    XDG_CACHE_HOME="${output_dir}-sccache" \
+      SCCACHE_S3_KEY_PREFIX="libcudf-${RAPIDS_CONDA_ARCH}" \
+      SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE="${SCCACHE_S3_USE_PREPROCESSOR_CACHE_MODE:-true}" \
+      SCCACHE_S3_PREPROCESSOR_CACHE_KEY_PREFIX="libcudf-${RAPIDS_CONDA_ARCH}-cuda${RAPIDS_CUDA_VERSION%%.*}-conda-preprocessor-cache" \
+      sccache --start-server
+  fi
 
   rapids-logger "Building ${package}"
   # Specifying conda:9 lowers Zstandard from its default level 15 to reduce

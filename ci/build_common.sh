@@ -2,6 +2,9 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+# Each build owns its environment and sccache server so concurrent jobs cannot
+# mix cache settings or statistics. Buffer logs to keep workflow groups intact;
+# callers pass the background PID and log path together to wait_for_builds.
 run_logged_build() (
   local log_file=$1
   shift
@@ -14,6 +17,7 @@ run_logged_build() (
   export SCCACHE_SERVER_UDS="${socket_dir}/server.sock"
   trap '
     build_status=$?
+    # Pure-Python builds may never start a server; querying stats would start one.
     if [[ -S "${SCCACHE_SERVER_UDS}" ]]; then
       sccache --show-adv-stats || true
       sccache --stop-server >/dev/null 2>&1 || true
@@ -25,6 +29,8 @@ run_logged_build() (
   "$@"
 )
 
+# Accept PID/log pairs and replay each log after its child exits. Drain all jobs
+# even when one fails so their diagnostics and cleanup finish before we return.
 wait_for_builds() {
   local status=0
   local pid log_file build_status
@@ -46,7 +52,7 @@ wait_for_builds() {
 }
 
 cleanup_builds() {
-  # Prerequisite failures can exit before the regular waits and child cleanup.
+  # An early parent exit must still wait for children to run their own cleanup.
   wait || true
 }
 
@@ -66,6 +72,7 @@ record_package_artifact() {
   local package_key=$1
   local output_dir=$2
   local artifact_name=$3
+  # package-build.yaml uses these keys to upload Conda channels or individual wheels.
   {
     echo "${package_key}_artifact_name=${artifact_name}"
     echo "${package_key}_output_dir=${output_dir}"

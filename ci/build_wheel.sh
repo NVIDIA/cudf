@@ -70,16 +70,10 @@ build_libcudf_wheel() {
     "${libcudf_max_wheel_size}" \
     "$(rapids-artifact-name wheel_cpp libcudf cudf --cuda "${RAPIDS_CUDA_VERSION}")"
 
-  # Dependent builds consume the constraint file, not this subshell's wheel-directory variable.
+  # Child shell variables do not reach sibling builds; publish the repaired
+  # wheel through their shared constraint file instead.
   add_wheel_constraint libcudf "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/libcudf_*.whl"
 }
-run_logged_build libcudf-serial-build.log build_libcudf_wheel &
-wait_for_builds "$!" libcudf-serial-build.log
-
-# libcudf-streaming and pylibcudf both depend only on libcudf, so build them in
-# parallel. RAPIDS_PY_API only affects --stable builds (pylibcudf), so exporting
-# it here is a no-op for the libcudf-streaming C++ wheel.
-export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
 
 build_libcudf_streaming_wheel() {
   build_package_wheel libcudf_streaming libcudf_streaming python/libcudf_streaming
@@ -94,9 +88,6 @@ build_libcudf_streaming_wheel() {
 
   add_wheel_constraint libcudf-streaming "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/libcudf_streaming_*.whl"
 }
-run_logged_build libcudf-streaming-parallel-build.log \
-  build_libcudf_streaming_wheel &
-libcudf_streaming_pid=$!
 
 build_pylibcudf_wheel() {
   build_package_wheel \
@@ -117,10 +108,6 @@ build_pylibcudf_wheel() {
 
   add_wheel_constraint pylibcudf "${RAPIDS_WHEEL_BLD_OUTPUT_DIR}/pylibcudf_*.whl"
 }
-run_logged_build pylibcudf-parallel-build.log \
-  build_pylibcudf_wheel &
-pylibcudf_pid=$!
-wait_for_builds "${libcudf_streaming_pid}" libcudf-streaming-parallel-build.log "${pylibcudf_pid}" pylibcudf-parallel-build.log
 
 build_cudf_streaming_wheel() {
   build_package_wheel \
@@ -139,6 +126,29 @@ build_cudf_streaming_wheel() {
     2M \
     "$(rapids-artifact-name wheel_python cudf-streaming cudf --stable --cuda "${RAPIDS_CUDA_VERSION}")"
 }
+
+# Repair and validate libcudf before dependent builds resolve its local wheel.
+run_logged_build libcudf-serial-build.log build_libcudf_wheel &
+wait_for_builds "$!" libcudf-serial-build.log
+
+# libcudf-streaming and pylibcudf both depend only on libcudf, so build them in
+# parallel. RAPIDS_PY_API only affects --stable builds (pylibcudf), so exporting
+# it here is a no-op for the libcudf-streaming C++ wheel.
+export RAPIDS_PY_API="cp${RAPIDS_PY_VERSION//./}"
+run_logged_build libcudf-streaming-parallel-build.log \
+  build_libcudf_streaming_wheel &
+libcudf_streaming_pid=$!
+
+run_logged_build pylibcudf-parallel-build.log \
+  build_pylibcudf_wheel &
+pylibcudf_pid=$!
+
+# cudf-streaming requires both wheels. Join their builds before its resolver
+# reads the constraint file they each appended to.
+wait_for_builds \
+  "${libcudf_streaming_pid}" libcudf-streaming-parallel-build.log \
+  "${pylibcudf_pid}" pylibcudf-parallel-build.log
+
 run_logged_build cudf-streaming-parallel-build.log \
   build_cudf_streaming_wheel &
 wait_for_builds "$!" cudf-streaming-parallel-build.log

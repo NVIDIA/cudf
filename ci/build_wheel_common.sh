@@ -5,6 +5,8 @@
 # shellcheck source=ci/build_common.sh
 source ./ci/build_common.sh
 
+# Repeated sourcing must not regenerate the version or replace constraints that
+# already record wheels built earlier in the step.
 if [[ "${RAPIDS_WHEEL_COMMON_INITIALIZED:-}" != "true" ]]; then
   source rapids-configure-sccache
   source rapids-datetime-string

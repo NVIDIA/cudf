@@ -47,10 +47,13 @@ def test_pandas_input_byteorder_override(box, dtype):
             )
 
 
+@pytest.mark.parametrize("box", ["frame", "series"])
 @pytest.mark.parametrize("rows", [[0], [1]])
-def test_pandas_non_native_rows_selected_before_cast(rows):
-    source = pd.DataFrame({"a": np.array([1.0, np.nan], dtype=">f8")})
-    kwargs = {"index": rows, "columns": ["a"], "dtype": "int64"}
+def test_pandas_non_native_rows_selected_before_cast(rows, box):
+    source = pd.Series(np.array([1.0, np.nan], dtype=">f8"))
+    if box == "frame":
+        source = source.to_frame()
+    kwargs = {"index": rows, "dtype": "int64"}
     # pandas' row selection on a non-native buffer can raise before the cast.
     with cudf.option_context("mode.pandas_compatible", True):
         try:
@@ -78,3 +81,22 @@ def test_from_pandas_normalizes_non_native_series(dtype):
     pd.testing.assert_series_equal(
         result.to_pandas(), source.astype(np.dtype(dtype).newbyteorder("="))
     )
+
+
+@pytest.mark.parametrize("values", [[1.0, np.nan], ["1", "invalid"]])
+def test_pandas_unnamed_series_selected_before_dtype_cast(values):
+    source = pd.Series(values, index=["keep", "drop"])
+    kwargs = {"index": ["keep", "keep"], "dtype": "int64"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.DataFrame(source, **kwargs)
+    assert_eq(actual, pd.DataFrame(source, **kwargs))
+
+
+def test_pandas_named_series_cast_before_row_selection():
+    source = pd.Series(["1", "invalid"], name="a")
+    kwargs = {"index": [0], "dtype": "int64"}
+    with pytest.raises(ValueError):
+        pd.DataFrame(source, **kwargs)
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(ValueError):
+            cudf.DataFrame(source, **kwargs)

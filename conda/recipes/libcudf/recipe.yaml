@@ -51,7 +51,8 @@ outputs:
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
-          # Use runtime passthrough so the random socket path does not invalidate the staging cache.
+          # script.env values are included in the build hash. Use runtime passthrough
+          # so the random socket path does not invalidate the staging cache.
           - SCCACHE_SERVER_UDS
         env:
           BUILD_CPP_TESTS: ${{ env.get("BUILD_CPP_TESTS", default="true") }}
@@ -287,7 +288,8 @@ outputs:
           - AWS_SECRET_ACCESS_KEY
           - AWS_SESSION_TOKEN
           - SCCACHE_DIST_AUTH_TOKEN
-          # Use runtime passthrough so the random socket path does not invalidate the staging cache.
+          # script.env values are included in the build hash. Use runtime passthrough
+          # so the random socket path does not invalidate the staging cache.
           - SCCACHE_SERVER_UDS
         env:
           CMAKE_C_COMPILER_LAUNCHER: ${{ env.get("CMAKE_C_COMPILER_LAUNCHER") }}

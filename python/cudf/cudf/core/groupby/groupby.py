@@ -19,7 +19,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 from cudf.api.types import is_list_like, is_scalar
-from cudf.core._compat import uses_float_validity
+from cudf.core._compat import uses_float_validity, uses_masked_float_validity
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -1407,6 +1407,20 @@ class GroupBy(Serializable, Reducible, Scannable):
                     result_col = result_col - 1
                 if cast_dtype is not None:
                     result_col = result_col.astype(cast_dtype)
+                if (
+                    get_option("mode.pandas_compatible")
+                    and uses_masked_float_validity(orig_dtype)
+                    and uses_masked_float_validity(result_col.dtype)
+                ):
+                    if (
+                        agg_kind in {"MEAN", "STD", "VAR"}
+                        and result_col.dtype != orig_dtype
+                    ):
+                        result_col = result_col.astype(orig_dtype)
+                    # pandas applies the current construction policy to the
+                    # new floating result, independently of the input mask.
+                    if not pd.options.future.distinguish_nan_and_na:
+                        result_col = result_col.nans_to_nulls()
                 data[key] = result_col
         # Preserve the column axis label-dtype/level_names from the source
         # DataFrame so that aggregations such as ``nunique`` keep the column

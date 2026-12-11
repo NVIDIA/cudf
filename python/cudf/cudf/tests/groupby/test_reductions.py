@@ -1643,3 +1643,28 @@ def test_groupby_key_preserves_float_validity(
             .to_pandas()
         )
         pd.testing.assert_series_equal(actual, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize("distinguish", [False, True])
+def test_groupby_masked_float_output_uses_current_option(dtype, distinguish):
+    keys = [0, 0, 1]
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        expected = pd.Series([np.nan, 2, 3], dtype=dtype)
+        actual = cudf.from_pandas(expected, nan_as_null=False)
+    with (
+        pd.option_context("future.distinguish_nan_and_na", distinguish),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        grouped = actual.groupby(cudf.Series(keys))
+        reference = expected.groupby(keys)
+        for op in ("sum", "prod", "mean", "std", "var", "first", "last"):
+            result = getattr(grouped, op)()
+            want = getattr(reference, op)()
+            pd.testing.assert_series_equal(result.to_pandas(), want)
+            assert result.to_arrow().is_valid().to_pylist() == (
+                want.array.__arrow_array__().is_valid().to_pylist()
+            )

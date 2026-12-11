@@ -9,6 +9,7 @@ import inspect
 import operator
 import os
 import pickle
+from functools import cached_property
 
 import pandas as pd
 
@@ -40,6 +41,7 @@ from pandas.tseries.holiday import (
 
 import cudf
 from cudf.core._compat import PANDAS_GE_31
+from cudf.options import _env_get_bool
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -50,6 +52,7 @@ from ..fast_slow_proxy import (
     _FastSlowAttribute,
     _FunctionProxy,
     _maybe_wrap_result,
+    _raise_fallback_error,
     _setattr_fsproxy_no_mirror,
     _State,
     _Unusable,
@@ -652,6 +655,33 @@ CategoricalDtype = make_final_proxy_type(
     },
 )
 
+
+def _inferred_freq(self):
+    index = self._fsproxy_wrapped
+    if self._fsproxy_state is _State.FAST:
+        try:
+            if (
+                not isinstance(index, cudf.DatetimeIndex)
+                or index.tz is not None
+            ):
+                raise NotImplementedError(
+                    "Frequency inference requires pandas"
+                )
+            if len(index) < 3:
+                return None
+            if not isinstance(index.inferred_freq, pd.offsets.Tick):
+                raise NotImplementedError("Cannot infer a fixed interval")
+            # cuDF checked the full index. Three timestamps suffice for
+            # pandas to canonicalize fixed ticks (e.g. 24h to D).
+            index = pd.DatetimeIndex(index[:3]._column.to_arrow().to_pandas())
+        except NotImplementedError as err:
+            if _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
+                _raise_fallback_error(err, "inferred_freq")
+            # A warning promoted to an error must leave the receiver fast.
+            index = self._fsproxy_fast_to_slow()
+    return index.inferred_freq
+
+
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
@@ -660,9 +690,9 @@ DatetimeIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
-        "inferred_freq": _FastSlowAttribute(
-            "inferred_freq", private=PANDAS_GE_31
-        ),
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),
@@ -712,9 +742,9 @@ TimedeltaIndex = make_final_proxy_type(
     slow_to_fast=cudf.from_pandas,
     bases=(Index,),
     additional_attributes={
-        "inferred_freq": _FastSlowAttribute(
-            "inferred_freq", private=PANDAS_GE_31
-        ),
+        "inferred_freq": cached_property(_inferred_freq)
+        if PANDAS_GE_31
+        else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "_data": _FastSlowAttribute("_data", private=True),

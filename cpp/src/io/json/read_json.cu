@@ -767,6 +767,9 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
   auto delimiter_map = cudf::detail::make_empty_host_vector<std::size_t>(sources.size(), stream);
   std::vector<std::size_t> prefsum_source_sizes(sources.size());
   std::vector<std::unique_ptr<datasource::buffer>> h_buffers;
+  // No-op on normal exit; on exception, drains pending async reads of `h_buffers` and
+  // `delimiter_map` before cleanup.
+  cudf::detail::stream_sync_on_exception const sync_guard{stream};
   std::size_t bytes_read = 0;
   std::transform_inclusive_scan(sources.begin(),
                                 sources.end(),
@@ -809,10 +812,8 @@ device_span<char> ingest_raw_input(device_span<char> buffer,
     delimiter_map.push_back(bytes_read + (num_delimiter_chars * delimiter_map.size()));
   }
   cudf::detail::join_streams(stream_pool, stream);
-  if (!batch_dsts.empty()) {
-    CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
-      batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), batch_dsts.size(), stream));
-  }
+  CUDF_CUDA_TRY(cudf::detail::memcpy_batch_async(
+    batch_dsts.data(), batch_srcs.data(), batch_sizes.data(), batch_dsts.size(), stream));
   // Removing delimiter inserted after last non-empty source is read
   if (!delimiter_map.empty()) { delimiter_map.pop_back(); }
 

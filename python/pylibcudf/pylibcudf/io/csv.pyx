@@ -3,6 +3,7 @@
 
 from libcpp cimport bool
 from libcpp.map cimport map
+from libcpp.memory cimport shared_ptr
 from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
@@ -11,7 +12,7 @@ from rmm.pylibrmm.stream cimport Stream
 from cuda.bindings.cyruntime cimport cudaStream_t
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
-from pylibcudf.io.types cimport SourceInfo, SinkInfo, TableWithMetadata
+from pylibcudf.io.types cimport SourceInfo, SinkInfo, TableWithMetadata, _OpenedFile
 
 from pylibcudf.libcudf.io.csv cimport (
     csv_reader_options,
@@ -21,9 +22,11 @@ from pylibcudf.libcudf.io.csv cimport (
     is_supported_write_csv as cpp_is_supported_write_csv,
 )
 
+from pylibcudf.libcudf.io.datasource cimport datasource
 from pylibcudf.libcudf.io.types cimport (
     compression_type,
     quote_style,
+    source_info,
     table_with_metadata,
 )
 
@@ -48,21 +51,31 @@ __all__ = [
     "CsvReaderOptionsBuilder",
 ]
 
+cdef source_info _reader_source(object source):
+    if isinstance(source, _OpenedFile):
+        # The file may close while the options exist. Set its native pointer
+        # during read_csv, when it has its own reference.
+        return source_info()
+    if not isinstance(source, SourceInfo):
+        raise TypeError("Expected SourceInfo or an opened file")
+    return (<SourceInfo>source).c_obj
+
+
 cdef class CsvReaderOptions:
     """The settings to use for ``read_csv``
     For details, see :cpp:class:`cudf::io::csv_reader_options`
     """
     @staticmethod
-    def builder(SourceInfo source) -> CsvReaderOptionsBuilder:
+    def builder(source) -> CsvReaderOptionsBuilder:
         """
-        Create a CsvWriterOptionsBuilder object
+        Create a CsvReaderOptionsBuilder object
 
         For details, see :cpp:func:`cudf::io::csv_reader_options::builder`
 
         Parameters
         ----------
-        sink : SourceInfo
-            The source to read the CSV file from.
+        source : SourceInfo or _OpenedFile
+            The CSV input. An opened file must be open when the read begins.
 
         Returns
         -------
@@ -72,9 +85,13 @@ cdef class CsvReaderOptions:
         cdef CsvReaderOptionsBuilder csv_builder = CsvReaderOptionsBuilder.__new__(
             CsvReaderOptionsBuilder
         )
-        csv_builder.c_obj = csv_reader_options.builder(source.c_obj)
+        csv_builder.c_obj = csv_reader_options.builder(_reader_source(source))
         csv_builder.source = source
         return csv_builder
+
+    def _get_byte_range_padding(self) -> int:
+        """Return the native lookahead for the last selected record."""
+        return self.c_obj.get_byte_range_padding()
 
     cpdef void set_header(self, size_type header):
         """
@@ -339,20 +356,21 @@ cdef class CsvReaderOptions:
             vec.push_back(val.encode())
         self.c_obj.set_na_values(vec)
 
-    cpdef void set_source(self, SourceInfo src):
+    cpdef void set_source(self, object src):
         """
         Set a new source info location.
 
         Parameters
         ----------
-        src : SourceInfo
-            New source information, replacing existing information.
+        src : SourceInfo or _OpenedFile
+            The replacement CSV input. An opened file must be open when the read begins.
 
         Returns
         -------
         None
         """
-        self.c_obj.set_source(src.c_obj)
+        self.c_obj.set_source(_reader_source(src))
+        self.source = src
 
 
 cdef class CsvReaderOptionsBuilder:
@@ -684,7 +702,8 @@ cpdef TableWithMetadata read_csv(
     Read from CSV format.
 
     The source to read from and options are encapsulated
-    by the `options` object.
+    by the `options` object. The source may be a SourceInfo or an _OpenedFile.
+    An opened file must be open when the read begins.
 
     For details, see :cpp:func:`read_csv`.
 
@@ -701,8 +720,21 @@ cpdef TableWithMetadata read_csv(
     cdef Stream s = _get_stream(stream)
     cdef cudaStream_t _cs = s.view().get()
     mr = _get_memory_resource(mr)
+    # Hold the owner and the matching options through the native read, even
+    # if the caller subsequently replaces the source on the original options.
+    cdef object owner = options.source
+    cdef csv_reader_options read_options = options.c_obj
+    cdef _OpenedFile opened
+    cdef shared_ptr[datasource] file
+    if isinstance(owner, _OpenedFile):
+        opened = <_OpenedFile>owner
+        with opened.io_lock:
+            file = opened.file
+        if file.get() == NULL:
+            raise ValueError("I/O operation on closed file")
+        read_options.set_source(source_info(file.get()))
     with nogil:
-        c_result = move(cpp_read_csv(options.c_obj, _cs, mr.get_mr()))
+        c_result = move(cpp_read_csv(read_options, _cs, mr.get_mr()))
 
     cdef TableWithMetadata tbl_meta = TableWithMetadata.from_libcudf(c_result, s, mr)
     return tbl_meta

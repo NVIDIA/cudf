@@ -2,7 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 import io
 import os
-from collections.abc import Mapping, Sequence
+from collections.abc import Buffer, Mapping, Sequence
 from enum import IntEnum
 from typing import Any, Literal, TypeAlias, overload
 
@@ -127,8 +127,24 @@ class SourceInfo:
         | Sequence[FilepathSource]
         | Sequence[Datasource],
     ) -> None: ...
+    def _open_file(self, track_changes: bool = False) -> _OpenedFile: ...
     @staticmethod
     def _is_remote_uri(path: str | os.PathLike[Any]) -> bool: ...
+
+class _OpenedFile:
+    def close(self) -> None: ...
+    @staticmethod
+    def _from_file(file: io.IOBase) -> _OpenedFile: ...
+    @property
+    def tracks_changes(self) -> bool: ...
+    @property
+    def changed(self) -> bool: ...
+    @property
+    def size(self) -> int: ...
+    def read(self, offset: int, size: int) -> bytes: ...
+    def readinto(self, offset: int, destination: Buffer) -> int:
+        """Read into a writable, one-dimensional, C-contiguous unsigned byte buffer."""
+        ...
 
 class SinkInfo:
     def __init__(

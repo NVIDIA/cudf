@@ -4,12 +4,14 @@
 import uuid
 from contextlib import nullcontext
 from io import BytesIO, StringIO
+from itertools import pairwise
 
 import pandas as pd
 import pytest
 from fsspec.core import get_fs_token_paths
 
 import cudf
+from cudf.core._compat import PANDAS_GE_31
 from cudf.io.parquet import ParquetDatasetWriter
 from cudf.testing import assert_eq
 
@@ -133,6 +135,223 @@ def test_read_csv(s3_bucket_public, fs_kwargs, pdf, bytes_per_thread):
         **fs_kwargs,
     )
     assert_eq(pdf, got)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("use_filesystem", [False, True])
+@pytest.mark.parametrize("spec", ["positional", "recovery", "single-pass"])
+def test_csv_categories_use_kvikio_endpoint(
+    s3_bucket_public, monkeypatch, use_filesystem, spec
+):
+    s3fs = pytest.importorskip("s3fs")
+    original = b"key,cat\n100,1.2-\n200,001\n"
+    if spec == "single-pass":
+        original = b"key,cat\n100,1\n200,2\n"
+    s3_bucket_public.put_object(Key="data.csv", Body=original)
+    uri = f"s3://{s3_bucket_public.name}/data.csv"
+    endpoint = "http://127.0.0.1:1"
+    alternate = {"client_kwargs": {"endpoint_url": endpoint}, "anon": True}
+    options = (
+        {"filesystem": s3fs.S3FileSystem(**alternate)}
+        if use_filesystem
+        else {"storage_options": alternate}
+    )
+    # The same bucket and key on the caller's endpoint identify another object.
+    call_s3 = s3fs.S3FileSystem.call_s3
+
+    class AlternateBody(BytesIO):
+        async def read(self, size):
+            return super().read(size)
+
+    def read_object(self, method, *args, **kwargs):
+        if self.client_kwargs.get("endpoint_url") == endpoint:
+            assert method == "get_object"
+            return {"Body": AlternateBody(b"key,cat\n300,2.1-\n400,002\n")}
+        return call_s3(self, method, *args, **kwargs)
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "call_s3", read_object)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        got = cudf.read_csv(
+            uri,
+            dtype=[int, "category"]
+            if spec == "positional"
+            else {"cat": "category"},
+            **options,
+        )
+    assert_eq(pd.read_csv(BytesIO(original), dtype={"cat": "category"}), got)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("requested", ["positional", "named", "range", "rows"])
+def test_csv_categories_from_rerouted_file(
+    s3_bucket_public, tmp_path, monkeypatch, requested
+):
+    import pylibcudf as plc
+
+    data = b"100,1.2-\n200,001\n" * 24
+    name = "data.csv"
+    path = tmp_path / name
+    path.write_bytes(b"local,placeholder\n")
+    s3_bucket_public.put_object(Key=name, Body=data)
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", str(tmp_path))
+    monkeypatch.setenv(
+        "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN",
+        f"s3://{s3_bucket_public.name}",
+    )
+    options = {"header": None, "dtype": [int, "category"]}
+    if requested == "named":
+        options.update(names=["id", "cat"], dtype={"cat": "category"})
+    elif requested == "range":
+        options["byte_range"] = (35, 60)
+    elif requested == "rows":
+        options["nrows"] = 3
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = cudf.read_csv(BytesIO(data), **options)
+        # Once inference has started, publish a new version. The category
+        # recovery and the rest of the columns must come from one version.
+        updated = data.replace(b"100,1.2-", b"300,2.1-").replace(
+            b"200,001", b"400,002"
+        )
+        replacement = cudf.read_csv(BytesIO(updated), **options)
+        read = plc.io.csv.read_csv
+        published = False
+
+        def read_and_publish(opts):
+            nonlocal published
+            result = read(opts)
+            if not published:
+                published = True
+                s3_bucket_public.put_object(Key=name, Body=updated)
+            return result
+
+        monkeypatch.setattr(plc.io.csv, "read_csv", read_and_publish)
+        actual = cudf.read_csv(path, **options)
+    assert_eq(replacement if requested == "named" else expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("supports_fallocate", [False, True])
+@pytest.mark.parametrize("grows", [False, True])
+def test_csv_spools_large_rerouted_prefix(
+    s3_bucket_public, tmp_path, monkeypatch, supports_fallocate, grows
+):
+    import errno
+    import os
+    import tempfile
+
+    import pylibcudf as plc
+
+    if not supports_fallocate:
+
+        def unavailable(*args):
+            raise OSError(errno.EOPNOTSUPP, "Allocation is unsupported")
+
+        monkeypatch.setattr(os, "posix_fallocate", unavailable)
+
+    name = "large.csv"
+    path = tmp_path / name
+    path.write_bytes(b"local source")
+    first = b"100,1.2-\n#" + b"x" * (5 << 20) + b"\n200,001\n300,002\n400,x\n"
+    second = first.replace(b"100,1.2-", b"901,9.2-").replace(
+        b"200,001", b"902,009"
+    )
+    if grows:
+        second += b"500,003\n"
+    s3_bucket_public.put_object(Key=name, Body=first)
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", str(tmp_path))
+    monkeypatch.setenv(
+        "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN",
+        f"s3://{s3_bucket_public.name}",
+    )
+    files = []
+    temporary = tempfile.TemporaryFile
+
+    def open_scratch(**kwargs):
+        file = temporary(**kwargs)
+        if kwargs.get("buffering") == 0:
+            files.append(file)
+        return file
+
+    read = plc.io.csv.read_csv
+    published = False
+
+    def replace_after_probe(opts):
+        nonlocal published
+        parsed = read(opts)
+        if not published:
+            published = True
+            s3_bucket_public.put_object(Key=name, Body=second)
+        return parsed
+
+    options = {
+        "header": None,
+        "dtype": [int, "category"],
+        "comment": "#",
+        "nrows": 3,
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = cudf.read_csv(BytesIO(second), **options)
+        monkeypatch.setattr(tempfile, "TemporaryFile", open_scratch)
+        monkeypatch.setattr(plc.io.csv, "read_csv", replace_after_probe)
+        if grows:
+            with pytest.raises(OSError, match="CSV source size changed"):
+                cudf.read_csv(path, **options)
+        else:
+            assert_eq(expected, cudf.read_csv(path, **options))
+    assert len(files) == 1
+    assert files[0].closed
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_spools_unlimited_rerouted_skiprows(
+    s3_bucket_public, tmp_path, monkeypatch
+):
+    import tempfile
+
+    name = "full.csv"
+    path = tmp_path / name
+    path.write_bytes(b"local file")
+    skiprows = 120_000
+    data = b"999,skipped\n" * skiprows + b"1,001\n2,1.2-\n"
+    s3_bucket_public.put_object(Key=name, Body=data)
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", str(tmp_path))
+    monkeypatch.setenv(
+        "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN",
+        f"s3://{s3_bucket_public.name}",
+    )
+    options = {
+        "header": None,
+        "dtype": [int, "category"],
+        "skiprows": skiprows,
+    }
+    files = []
+    temporary = tempfile.TemporaryFile
+
+    def open_scratch(**kwargs):
+        file = temporary(**kwargs)
+        if kwargs.get("buffering") == 0:
+            files.append(file)
+        return file
+
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = cudf.read_csv(BytesIO(data), **options)
+        monkeypatch.setattr(tempfile, "TemporaryFile", open_scratch)
+        assert_eq(expected, cudf.read_csv(path, **options))
+    assert len(files) == 1
+    assert files[0].closed
 
 
 @pytest.mark.parametrize("bytes_per_thread", [32, 1024])
@@ -548,3 +767,102 @@ def test_filesystem_and_storage_options_are_exclusive(
 
     with pytest.raises(ValueError, match=match):
         cudf.from_pandas(pdf).to_csv(path, filesystem=fs, storage_options=s3so)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_streams_unlimited_direct_s3_skiprows(
+    s3_bucket_public, monkeypatch
+):
+    import s3fs
+
+    name = "unlimited.csv"
+    skiprows = 140_000
+    payload = b"999,skipped\n" * skiprows + b"1,001\n2,1.2-\n"
+    s3_bucket_public.put_object(Key=name, Body=payload)
+    options = {
+        "header": None,
+        "dtype": [int, "category"],
+        "skiprows": skiprows,
+    }
+    reads = []
+    requests = []
+    call_s3 = s3fs.S3FileSystem.call_s3
+
+    class Body:
+        def __init__(self, response):
+            self.response = response
+
+        async def read(self, size):
+            reads.append(size)
+            return await self.response.read(size)
+
+        def close(self):
+            self.response.close()
+
+    def record_get(fs, method, *args, **kwargs):
+        response = call_s3(fs, method, *args, **kwargs)
+        if method == "get_object":
+            requests.append(kwargs.get("Range"))
+            response["Body"] = Body(response["Body"])
+        return response
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "call_s3", record_get)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        expected = cudf.read_csv(BytesIO(payload), **options)
+        actual = cudf.read_csv(
+            f"s3://{s3_bucket_public.name}/{name}", **options
+        )
+    assert_eq(expected, actual)
+    assert requests == [None]
+    assert len(reads) > 1 and 0 < max(reads) < len(payload)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("positional", [False, True])
+def test_csv_streams_large_direct_s3_byte_range(
+    s3_bucket_public, monkeypatch, positional
+):
+    import s3fs
+
+    name = "range.csv"
+    payload = b"100,1.2-\n200,001\n" * (1 << 18)
+    etag = s3_bucket_public.put_object(Key=name, Body=payload).e_tag
+    offset, size = 123, (1 << 20) + 17
+    options = {
+        "header": None,
+        "names": ["id", "cat"],
+        "usecols": [1],
+        "dtype": [int, "category"] if positional else {"cat": "category"},
+        "byte_range": (offset, size),
+    }
+    ranges = []
+    call_s3 = s3fs.S3FileSystem._call_s3
+
+    async def record(fs, method, *args, **kwargs):
+        if method == "get_object":
+            assert kwargs["IfMatch"] == etag
+            bounds = kwargs["Range"].removeprefix("bytes=").split("-")
+            ranges.append(tuple(map(int, bounds)))
+        return await call_s3(fs, method, *args, **kwargs)
+
+    monkeypatch.setattr(s3fs.S3FileSystem, "_call_s3", record)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        expected = cudf.read_csv(BytesIO(payload), **options)
+        actual = cudf.read_csv(
+            f"s3://{s3_bucket_public.name}/{name}", **options
+        )
+    assert_eq(expected, actual)
+    assert ranges[0][0] == offset - 1
+    # The two named columns require less than 2 KiB of record lookahead.
+    assert offset + size <= ranges[-1][1] <= offset + size + 2 * 1024
+    assert ranges[-1][1] < len(payload) - 1
+    assert max(last - first + 1 for first, last in ranges) <= 1 << 20
+    assert all(left[1] + 1 == right[0] for left, right in pairwise(ranges))

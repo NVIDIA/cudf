@@ -6,7 +6,7 @@ from libcpp.vector cimport vector
 
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
-from pylibcudf.io.types cimport SinkInfo, SourceInfo, TableWithMetadata
+from pylibcudf.io.types cimport SinkInfo, TableWithMetadata
 
 from pylibcudf.libcudf.io.csv cimport (
     csv_writer_options,
@@ -30,7 +30,7 @@ from pylibcudf.types cimport DataType
 
 cdef class CsvReaderOptions:
     cdef csv_reader_options c_obj
-    cdef SourceInfo source
+    cdef object source
     cpdef void set_header(self, size_type header)
     cpdef void set_names(self, list col_names)
     cpdef void set_prefix(self, str prefix)
@@ -45,12 +45,12 @@ cdef class CsvReaderOptions:
     cpdef void set_true_values(self, list true_values)
     cpdef void set_false_values(self, list false_values)
     cpdef void set_na_values(self, list na_values)
-    cpdef void set_source(self, SourceInfo src)
+    cpdef void set_source(self, object src)
 
 
 cdef class CsvReaderOptionsBuilder:
     cdef csv_reader_options_builder c_obj
-    cdef SourceInfo source
+    cdef object source
     cpdef CsvReaderOptionsBuilder compression(self, compression_type compression)
     cpdef CsvReaderOptionsBuilder mangle_dupe_cols(self, bool mangle_dupe_cols)
     cpdef CsvReaderOptionsBuilder byte_range_offset(self, size_t byte_range_offset)

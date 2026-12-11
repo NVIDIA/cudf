@@ -36,6 +36,7 @@ from cudf.api.types import (
     is_scalar,
     is_string_dtype,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying
 from cudf.core.column import (
     CategoricalColumn,
@@ -7074,7 +7075,6 @@ class IndexedFrame(Frame):
                 and eff_dtype.name in numpy_to_nullable
             ):
                 col_filled = col.fillna(0)
-                as_int = col_filled.astype(np.dtype(np.int64))
                 nan_blocks_int = (
                     pd.options.future.distinguish_nan_and_na
                     and col.nan_count > 0
@@ -7082,7 +7082,16 @@ class IndexedFrame(Frame):
                 if (
                     convert_integer
                     and not nan_blocks_int
-                    and bool(cp.allclose(col_filled, as_int))
+                    and (
+                        col_filled.can_cast_safely(np.dtype(np.int64))
+                        if PANDAS_GE_31
+                        else bool(
+                            cp.allclose(
+                                col_filled,
+                                col_filled.astype(np.dtype(np.int64)),
+                            )
+                        )
+                    )
                 ):
                     selected = True
                     new_col = col.nans_to_nulls().astype(

@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from cpython.buffer cimport PyBUF_READ
+from cpython.bytes cimport PyBytes_AsString, PyBytes_FromStringAndSize
 from cpython.memoryview cimport PyMemoryView_FromMemory
 
 from cython.operator cimport dereference
@@ -13,10 +14,13 @@ from libcpp.string cimport string
 from libcpp.utility cimport move
 from libcpp.vector cimport vector
 
+from pylibcudf.io._file_descriptor_source cimport file_descriptor_source
 from pylibcudf.io.datasource cimport Datasource
 
 from pylibcudf.libcudf.io.data_sink cimport data_sink
-from pylibcudf.libcudf.io.datasource cimport datasource
+from pylibcudf.libcudf.io.datasource cimport (
+    datasource, make_datasources, make_file_source_with_descriptor,
+)
 from pylibcudf.libcudf.io.types cimport (
     const_byte,
     column_encoding,
@@ -41,6 +45,7 @@ import errno
 import io
 import os
 import re
+from threading import Lock
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from pylibcudf.libcudf.io.json import \
@@ -602,7 +607,6 @@ cdef class SourceInfo:
 
                 new_sources.append(buffer.read().encode())
             sources = new_sources
-            self.byte_sources = sources
         if isinstance(sources[0], bytes):
             self._init_byte_like_sources(sources, bytes)
         elif isinstance(sources[0], io.BytesIO):
@@ -624,6 +628,59 @@ cdef class SourceInfo:
 
         self.c_obj = source_info(host_span[host_span[const_byte]](self._hspans))
 
+    def _open_file(self, track_changes=False) -> _OpenedFile:
+        """Keep a native file datasource open across multiple reader calls."""
+        cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
+        cdef vector[unique_ptr[datasource]] sources
+        cdef unique_ptr[datasource] tracked_file
+        cdef SourceInfo source = self
+        cdef vector[filepath_source] files = self.c_obj.filepath_sources()
+        cdef int fd = -1
+        if files.size() != 1:
+            raise ValueError("Expected one file source")
+        try:
+            if track_changes:
+                result.tracked_path = files[0].path.decode()
+                if os.environ.get("LIBCUDF_MMAP_ENABLED", "OFF") != "ON":
+                    # The native factory knows whether this particular local
+                    # path was rerouted. Its descriptor tracks the same inode
+                    # as the reader without reopening the pathname.
+                    with nogil:
+                        tracked_file = make_file_source_with_descriptor(files[0], fd)
+                        result.file = shared_ptr[datasource](move(tracked_file))
+                else:
+                    result.local_file = open(result.tracked_path, "rb")
+                    fd = result.local_file.fileno()
+                    descriptor_path = f"/proc/self/fd/{fd}"
+                    try:
+                        source = SourceInfo([descriptor_path])
+                        with nogil:
+                            sources = make_datasources(source.c_obj)
+                    except (OSError, RuntimeError):
+                        # Only bypass native I/O when the descriptor path itself
+                        # cannot be opened. Preserve other native read errors.
+                        if os.path.isfile(descriptor_path):
+                            try:
+                                with open(descriptor_path, "rb"):
+                                    pass
+                            except OSError:
+                                pass
+                            else:
+                                raise
+                        result.file.reset(new file_descriptor_source(fd))
+                if fd >= 0:
+                    result.tracked_fd = fd
+                    result.initial_stat = os.fstat(fd)
+            else:
+                with nogil:
+                    sources = make_datasources(source.c_obj)
+            if not sources.empty():
+                result.file = shared_ptr[datasource](move(sources[0]))
+            return result
+        except BaseException:
+            result.close()
+            raise
+
     @staticmethod
     def _is_remote_uri(path: str | os.PathLike) -> bool:
         # Regular expression that match remote file paths supported by libcudf
@@ -635,6 +692,7 @@ cdef class SourceInfo:
         cdef const unsigned char[::1] c_buffer
         cdef bint empty_buffer = True
 
+        self.byte_sources = sources
         for src in sources:
             if not isinstance(src, expected_type):
                 raise ValueError("All sources must be of the same type!")
@@ -676,6 +734,91 @@ cdef cppclass iobase_data_sink(data_sink):
 
     size_t bytes_written() with gil:
         return buf.tell()
+
+
+cdef class _OpenedFile:
+    """A closeable file whose native datasource is borrowed during a CSV read."""
+    def __cinit__(self):
+        self.io_lock = Lock()
+
+    def close(self):
+        """Release the native datasource and its local file, if any."""
+        with self.io_lock:
+            self.file.reset()
+            if self.local_file is not None:
+                self.local_file.close()
+                self.local_file = None
+            self.initial_stat = None
+
+    @property
+    def tracks_changes(self):
+        return self.initial_stat is not None
+
+    @property
+    def changed(self):
+        with self.io_lock:
+            if self.initial_stat is None:
+                return False
+            stat = os.fstat(self.tracked_fd)
+            if (stat.st_size != self.initial_stat.st_size
+                    or stat.st_mtime_ns != self.initial_stat.st_mtime_ns):
+                return True
+            if stat.st_ctime_ns == self.initial_stat.st_ctime_ns:
+                return False
+            # Renaming or unlinking the open inode changes its ctime, too.
+            try:
+                return os.path.samestat(stat, os.stat(self.tracked_path))
+            except FileNotFoundError:
+                return False
+
+    @staticmethod
+    def _from_file(file):
+        """Read a temporary binary file by descriptor and retain its owner."""
+        cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
+        result.local_file = file
+        result.file.reset(new file_descriptor_source(file.fileno()))
+        return result
+
+    def __init__(self, *args, **kwargs):
+        raise TypeError("Use SourceInfo._open_file()")
+
+    @property
+    def size(self) -> int:
+        if self.file.get() == NULL:
+            raise ValueError("I/O operation on closed file")
+        return self.file.get().size()
+
+    def read(self, size_t offset, size_t size) -> bytes:
+        cdef size_t available, count
+        cdef bytes output
+        cdef uint8_t* dest
+        with self.io_lock:
+            available = self.size
+            if offset > available:
+                raise ValueError("Invalid file offset")
+            size = min(size, available - offset)
+            if size == 0:
+                return b""
+            output = PyBytes_FromStringAndSize(NULL, size)
+            dest = <uint8_t*>PyBytes_AsString(output)
+            with nogil:
+                count = self.file.get().host_read_range(offset, size, dest)
+        return output if count == size else output[:count]
+
+    def readinto(self, size_t offset, uint8_t[::1] destination):
+        """Read into a writable, one-dimensional, C-contiguous unsigned byte buffer."""
+        cdef size_t size = destination.shape[0]
+        cdef uint8_t* dest
+        cdef size_t count
+        with self.io_lock:
+            if offset > self.size:
+                raise ValueError("Invalid file offset")
+            if size == 0:
+                return 0
+            dest = &destination[0]
+            with nogil:
+                count = self.file.get().host_read_range(offset, size, dest)
+        return count
 
 
 cdef class SinkInfo:

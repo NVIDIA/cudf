@@ -1276,6 +1276,19 @@ GPU ``DataFrame`` object.
 
 Notes
 -----
+Keep local file contents stable during reads that infer categorical values.
+A producer can publish a new file by atomically replacing the pathname while
+the reader finishes reading the opened file. Keep that original file's contents
+stable even after its pathname has been replaced. For native local-path
+reroutes to unversioned remote objects, keep the object stable until the read
+completes. The reader checks its size before accepting the end of a snapshot.
+
+Categorical reads through KvikIO may spool the raw contents of S3 objects
+and local paths rerouted to remote URLs in Python's temporary directory
+(configurable with TMPDIR). Skipped rows and unselected columns count towards
+scratch space. Reads with or without a row limit can require up to the
+object's full size per call. The temporary file closes after the read.
+
 {remote_data_sources}
 
 Examples

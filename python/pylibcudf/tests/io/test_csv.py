@@ -207,6 +207,24 @@ def test_read_csv_dtypes(csv_table_data, source_or_sink, usecols):
     assert_table_and_meta_eq(new_table, res)
 
 
+@pytest.mark.parametrize("by_name", [False, True])
+def test_csv_partial_dtype_inference(by_name):
+    names = ["number", "label"]
+    infer = plc.DataType(plc.TypeId.EMPTY)
+    string = plc.DataType(plc.TypeId.STRING)
+    types = (
+        dict(zip(names, [infer, string], strict=True))
+        if by_name
+        else [infer, string]
+    )
+    options = plc.io.csv.CsvReaderOptions.builder(
+        plc.io.SourceInfo([b"number,label\n1,012\n2,000\n"])
+    ).build()
+    options.set_dtypes(types)
+    expected = pa.table({"number": [1, 2], "label": ["012", "000"]})
+    assert_table_and_meta_eq(expected, plc.io.csv.read_csv(options))
+
+
 @pytest.mark.parametrize("skip_blanks", [True, False])
 @pytest.mark.parametrize("decimal, quotechar", [(".", "'"), ("_", '"')])
 @pytest.mark.parametrize("lineterminator", ["\n", "\t"])

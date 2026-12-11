@@ -8,10 +8,12 @@ from typing import TYPE_CHECKING, Literal
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 
 import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import is_integer, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core.column import (
     ColumnBase,
     as_column,
@@ -789,7 +791,7 @@ def get_dummies(
     columns=None,
     sparse=False,
     drop_first=False,
-    dtype="bool",
+    dtype=None,
 ):
     """Returns a dataframe whose columns are the one hot encodings of all
     columns in `df`
@@ -816,8 +818,12 @@ def get_dummies(
         Names of columns to encode. If not provided, will attempt to encode all
         columns. Note this is different from pandas default behavior, which
         encodes all columns with dtype object or categorical
-    dtype : str, optional
-        Output dtype, default 'bool'
+    dtype : dtype, optional
+        Output dtype for the indicator columns. By default, Arrow-backed
+        inputs produce Arrow booleans, pandas strings using ``pd.NA``
+        produce nullable pandas booleans, and other inputs produce NumPy
+        booleans. For categorical inputs, the category dtype determines
+        the default.
 
     Examples
     --------
@@ -871,10 +877,21 @@ def get_dummies(
     if sparse:
         raise NotImplementedError("sparse is not supported yet")
 
-    dtype = cudf_dtype(dtype)
+    if dtype is not None:
+        dtype = cudf_dtype(dtype)
 
     if isinstance(data, cudf.DataFrame):
-        encode_fallback_dtypes = [DEFAULT_STRING_DTYPE, "category"]
+        encode_fallback_dtypes = (
+            [
+                pd.StringDtype,
+                pd.ArrowDtype(pa.string()),
+                pd.ArrowDtype(pa.large_string()),
+                np.dtype("object"),
+                "category",
+            ]
+            if PANDAS_GE_31
+            else [DEFAULT_STRING_DTYPE, np.dtype("object"), "category"]
+        )
 
         if columns is None or len(columns) == 0:
             columns = data.select_dtypes(
@@ -1464,7 +1481,7 @@ def _one_hot_encode_column(
     column: ColumnBase,
     prefix: str | None,
     prefix_sep: str | None,
-    dtype: DtypeObj,
+    dtype: DtypeObj | None,
     drop_first: bool,
     dummy_na: bool,
 ) -> dict[str, ColumnBase]:
@@ -1473,6 +1490,21 @@ def _one_hot_encode_column(
     `prefix`, separated with category name with `prefix_sep`. The encoding
     columns maybe coerced into `dtype`.
     """
+    if dtype is None:
+        input_dtype = (
+            column.dtype.categories.dtype
+            if isinstance(column.dtype, CategoricalDtype)
+            else column.dtype
+        )
+        if isinstance(input_dtype, pd.ArrowDtype):
+            dtype = pd.ArrowDtype(pa.bool_())
+        elif (
+            isinstance(input_dtype, pd.StringDtype)
+            and input_dtype.na_value is pd.NA
+        ):
+            dtype = pd.BooleanDtype()
+        else:
+            dtype = np.dtype("bool")
     if isinstance(column.dtype, CategoricalDtype):
         categories = column.categories  # type: ignore[attr-defined]
     else:

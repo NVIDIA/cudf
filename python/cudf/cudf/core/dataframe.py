@@ -9701,16 +9701,23 @@ def _align_duplicate_datetime_rows(lhs, rhs):
     # A repeated instant has one result per matching pair, in original
     # left-row then right-row order. Sorting only by timestamp loses ties.
     left = DataFrame._from_data(
-        {"time": lhs.index._column, "left": ColumnBase.from_range(range(len(lhs)))}
+        {
+            "time": lhs.index._column,
+            "left": ColumnBase.from_range(range(len(lhs))),
+        }
     )
     right = DataFrame._from_data(
-        {"time": rhs.index._column, "right": ColumnBase.from_range(range(len(rhs)))}
+        {
+            "time": rhs.index._column,
+            "right": ColumnBase.from_range(range(len(rhs))),
+        }
     )
     pairs = left.merge(right, how="outer", on="time").sort_values(
         ["time", "left", "right"]
     )
     index = DatetimeIndex._from_column(
-        pairs._data["time"], name=lhs.index.name if len(lhs) else rhs.index.name
+        pairs._data["time"],
+        name=lhs.index.name if len(lhs) else rhs.index.name,
     )
     aligned = []
     for frame, name in ((lhs, "left"), (rhs, "right")):

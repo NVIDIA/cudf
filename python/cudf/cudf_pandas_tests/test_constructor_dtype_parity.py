@@ -295,7 +295,9 @@ def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
         ([3, 2, 1, 0], [3, 2, 1, 0]),
     ],
 )
-def test_irregular_mixed_timezone_arithmetic(left_order, right_order, monkeypatch):
+def test_irregular_mixed_timezone_arithmetic(
+    left_order, right_order, monkeypatch
+):
     import cudf
 
     with disable_module_accelerator():
@@ -303,11 +305,14 @@ def test_irregular_mixed_timezone_arithmetic(left_order, right_order, monkeypatc
             "2024-03-09", periods=4, freq="24h", tz="US/Eastern"
         )
         left = pd.DataFrame(
-            {"a": range(len(left_order))}, index=idx.take(left_order).rename("left")
+            {"a": range(len(left_order))},
+            index=idx.take(left_order).rename("left"),
         )
         right = pd.DataFrame(
             {"a": np.arange(len(right_order)) * 10},
-            index=idx.take(right_order).tz_convert("Europe/Moscow").rename("right"),
+            index=idx.take(right_order)
+            .tz_convert("Europe/Moscow")
+            .rename("right"),
         )
         expected = left + right
     left_gpu = xpd.DataFrame._fsproxy_wrap(cudf.from_pandas(left), None)

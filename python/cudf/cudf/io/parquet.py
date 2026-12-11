@@ -1603,13 +1603,13 @@ def _read_parquet(
 def _empty_frame_to_pandas_for_parquet(df: DataFrame) -> pd.DataFrame:
     row_index = df.index
     if not isinstance(row_index, RangeIndex):
-        # NumPy integers with nulls pass through float64 on conversion to
-        # pandas, which can round index labels before Arrow sees them.
+        # pandas converts NumPy integers with nulls to floats and booleans
+        # with nulls to object. Preserve their Arrow values and field types.
         nullable_levels = {
             name: col.astype(np_dtypes_to_pandas_dtypes[col.dtype])
             for name, col in row_index._data.items()
             if isinstance(col.dtype, np.dtype)
-            and col.dtype.kind in "iu"
+            and col.dtype.kind in "biu"
             and col.null_count
         }
         if nullable_levels:
@@ -1771,6 +1771,8 @@ def to_parquet(
             and get_option("mode.pandas_compatible")
             and df._num_columns == 0
         )
+        if empty_column_frame and filesystem is not None and storage_options:
+            raise ValueError("Cannot combine filesystem and storage_options")
         dataset_options = False
         if empty_column_frame and kwargs:
             from pyarrow.dataset import write_dataset
@@ -1834,10 +1836,6 @@ def to_parquet(
                     filesystem, path = url_to_fs(
                         path, **(storage_options or {})
                     )
-            elif storage_options:
-                raise ValueError(
-                    "Cannot combine filesystem and storage_options"
-                )
             # pandas uses partition_cols to select a dataset writer, but
             # Arrow also allows its own partitioning object instead.
             pa_table = pa.Table.from_pandas(

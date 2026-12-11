@@ -155,3 +155,29 @@ def test_frame_projection_skips_non_native_column(
     actual = xpd.DataFrame(source, columns=columns)
     assert actual._fsproxy_state is _State.FAST
     assert_eq(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("wrapped", [False, True])
+@pytest.mark.parametrize(
+    "index,columns", [(None, ["b"]), ([10], ["b"]), (None, []), ([10], [])]
+)
+def test_frame_projection_skips_non_native_series(
+    wrapped, index, columns, monkeypatch
+):
+    source = pd.Series(np.array([1, 256], dtype=">i4"), index=[4, 8], name="a")
+    expected = pd.DataFrame(source, index=index, columns=columns)
+    if wrapped:
+        with monkeypatch.context() as setup:
+            setup.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+            source = xpd.Series(source)
+        assert source._fsproxy_state is _State.SLOW
+    if index is not None and columns:
+        # pandas pads the object column with NaN, which cuDF cannot store.
+        monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+        actual = xpd.DataFrame(source, index=index, columns=columns)
+        assert actual._fsproxy_state is _State.SLOW
+    else:
+        monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual = xpd.DataFrame(source, index=index, columns=columns)
+        assert actual._fsproxy_state is _State.FAST
+    assert_eq(actual._fsproxy_slow, expected)

@@ -61,3 +61,10 @@ def test_pandas_non_native_rows_selected_before_cast(rows):
             assert str(caught.value) == str(err)
         else:
             assert_eq(cudf.DataFrame(source, **kwargs), expected)
+
+
+def test_pandas_non_native_rows_use_native_selection_in_default_mode():
+    source = pd.DataFrame({"a": np.array([1.0, 2.0], dtype=">f8")})
+    with cudf.option_context("mode.pandas_compatible", False):
+        actual = cudf.DataFrame(source, index=[1])
+    assert_eq(actual, pd.DataFrame({"a": [2.0]}, index=[1]))

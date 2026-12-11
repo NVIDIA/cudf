@@ -1204,6 +1204,23 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if isinstance(data, Iterator) and not is_scalar(data):
             data = list(data)
 
+        if (
+            isinstance(data, pd.Series)
+            and data.name is not None
+            and columns is not None
+            and not columns.isin([data.name]).any()
+            and get_option("mode.pandas_compatible")
+        ):
+            # The named Series contributes no values. Import only the requested
+            # axes and empty columns, preserving pandas' dtype for missing data.
+            data = pd.DataFrame(
+                data,
+                index=None if index is None else index.to_pandas(),
+                columns=columns,
+                dtype=dtype,
+            )
+            index = columns = None
+
         second_index = None
         second_columns = None
         attrs = None
@@ -1214,9 +1231,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             if isinstance(data, pd.DataFrame):
                 if columns is not None:
                     data = data.reindex(columns=columns)
-                if index is not None and any(
-                    isinstance(dt, np.dtype) and not dt.isnative
-                    for dt in data.dtypes
+                if (
+                    index is not None
+                    and get_option("mode.pandas_compatible")
+                    and any(
+                        isinstance(dt, np.dtype) and not dt.isnative
+                        for dt in data.dtypes
+                    )
                 ):
                     # pandas aligns host rows before casting non-native buffers.
                     data = data.reindex(index=index.to_pandas())

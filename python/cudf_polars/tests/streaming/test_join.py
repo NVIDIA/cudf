@@ -171,7 +171,8 @@ def test_chunk_sampler_exceeds_chunk_estimate(spmd_engine):
 
     _, sample = asyncio.run(
         gather_in_task_group(
-            produce(), sampler.sample(channel_reservation_context=None)
+            produce(),
+            sampler.sample(reservation_context=None, channel_reservation_context=None),
         )
     )
     assert len(sample.local_sample.chunks) == sample.total_chunks == 4

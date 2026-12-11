@@ -148,10 +148,11 @@ class RangeBufferedChunk(BufferedChunk):
     overlap: RangeOverlap
 
 
+@dataclass(kw_only=True)
 class _OverlapPolicy[BufferedChunkT: BufferedChunk]:
     """Base policy for finding the rows needed to evaluate a cursor."""
 
-    reservation_context: ReservationContext | None = None
+    reservation_context: ReservationContext | None
 
     def observe(self, chunk: BufferedChunkT) -> None:
         """Record resources that must remain valid while using a chunk."""
@@ -238,7 +239,13 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
     previous_last_owned: int | None = field(default=None, init=False, repr=False)
 
     @classmethod
-    def from_ir(cls, ir: Rolling, stream: Stream) -> RangeOverlapPolicy:
+    def from_ir(
+        cls,
+        ir: Rolling,
+        stream: Stream,
+        *,
+        reservation_context: ReservationContext | None,
+    ) -> RangeOverlapPolicy:
         """Create actor-local range-bound state for a rolling node."""
         (index_position,) = names_to_indices([ir.index.name], ir.children[0].schema)
         side = ir.closed_window
@@ -262,6 +269,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
             end_closed,
             stream,
             ir.index.name,
+            reservation_context=reservation_context,
         )
 
     def observe(self, chunk: RangeBufferedChunk) -> None:

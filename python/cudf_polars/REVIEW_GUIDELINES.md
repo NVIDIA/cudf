@@ -267,13 +267,25 @@ which can be long after the query ends. `ShuffleManager`,
 ```python
 # Bad: an exception in the loop skips insert_finished(), and the shuffler
 # is never released
-shuffle = ShuffleManager(context, comm, num_partitions, collective_id)
+shuffle = ShuffleManager(
+    context,
+    comm,
+    num_partitions,
+    collective_id,
+    reservation_context=reservation_context,
+)
 for chunks in partitioned_chunks:
     shuffle.shuffler.insert(chunks)
 await shuffle.shuffler.insert_finished()
 
 # Good
-async with ShuffleManager(context, comm, num_partitions, collective_id) as shuffle:
+async with ShuffleManager(
+    context,
+    comm,
+    num_partitions,
+    collective_id,
+    reservation_context=reservation_context,
+) as shuffle:
     async with shuffle.inserting() as inserter:
         for chunk in chunks:
             await inserter.insert_hash(chunk, columns_to_hash)

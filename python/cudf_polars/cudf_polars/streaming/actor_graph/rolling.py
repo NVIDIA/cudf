@@ -294,9 +294,6 @@ async def rolling_actor(
             policy: OverlapPolicy[BufferedChunkT],
         ) -> None:
             """Prepare input and execute one concrete overlap policy."""
-            policy.reservation_context = ir_context.maybe_reservation_context(
-                ReservationSite.OVERLAP_RESERVE
-            )
             with RollingManager(context, ir, ir_context, policy) as manager:
                 async with OverlapInput(
                     context,
@@ -308,13 +305,24 @@ async def rolling_actor(
                 ) as rolling_input:
                     await manager.execute(ch_out, tracer, rolling_input)
 
+        reservation_context = ir_context.maybe_reservation_context(
+            ReservationSite.OVERLAP_RESERVE
+        )
         if isinstance(ir, Rolling):
             await _execute_policy(
-                RangeOverlapPolicy.from_ir(ir, ir_context.get_cuda_stream())
+                RangeOverlapPolicy.from_ir(
+                    ir,
+                    ir_context.get_cuda_stream(),
+                    reservation_context=reservation_context,
+                )
             )
         else:
             await _execute_policy(
-                RowCountOverlapPolicy(ir.preceding_overlap, ir.following_overlap)
+                RowCountOverlapPolicy(
+                    ir.preceding_overlap,
+                    ir.following_overlap,
+                    reservation_context=reservation_context,
+                )
             )
 
 

@@ -54,7 +54,7 @@ class SparseExchange:
         *,
         sources: Sequence[int],
         destinations: Sequence[int],
-        reservation_context: ReservationContext | None = None,
+        reservation_context: ReservationContext | None,
     ) -> None:
         sources = tuple(sources)
         destinations = tuple(destinations)

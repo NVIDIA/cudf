@@ -95,7 +95,7 @@ class AllGatherManager:
         comm: Communicator,
         op_id: int,
         *,
-        reservation_context: ReservationContext | None = None,
+        reservation_context: ReservationContext | None,
     ):
         self.context = context
         self.reservation_context = reservation_context

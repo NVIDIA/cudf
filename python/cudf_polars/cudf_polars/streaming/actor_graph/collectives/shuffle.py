@@ -352,7 +352,7 @@ class ShuffleManager:
         collective_id: int,
         *,
         partition_assignment: PartitionAssignment = PartitionAssignment.ROUND_ROBIN,
-        reservation_context: ReservationContext | None = None,
+        reservation_context: ReservationContext | None,
     ):
         self.context = context
         self.comm = comm

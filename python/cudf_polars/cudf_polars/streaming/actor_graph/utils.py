@@ -1293,7 +1293,7 @@ class ChunkSampler:
     async def sample(
         self,
         *,
-        reservation_context: ReservationContext | None = None,
+        reservation_context: ReservationContext | None,
         channel_reservation_context: ReservationContext | None,
     ) -> TableSizeStats:
         """Sample the configured channel and return extrapolated statistics."""
@@ -1405,7 +1405,7 @@ async def _sample_chunks(
     *,
     cardinality_estimator: CardinalityEstimator | None = None,
     cardinality_columns: Sequence[int] = (),
-    reservation_context: ReservationContext | None = None,
+    reservation_context: ReservationContext | None,
     channel_reservation_context: ReservationContext | None,
 ) -> TableSizeStats:
     """
@@ -1772,7 +1772,7 @@ async def allgather_reduce(
     comm: Communicator,
     op_id: int,
     *local_values: int,
-    reservation_context: ReservationContext | None = None,
+    reservation_context: ReservationContext | None,
 ) -> tuple[int, ...]:
     """
     Allgather local scalar values and sum each across all ranks.

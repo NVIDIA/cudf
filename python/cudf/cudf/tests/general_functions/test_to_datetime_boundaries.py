@@ -17,6 +17,8 @@ from cudf.testing import assert_eq
     "values,kwargs",
     [
         (np.array([float(2**63)]), {"unit": "ns"}),
+        (np.array([np.nextafter(float(-(2**63)), -np.inf)]), {"unit": "ns"}),
+        (np.array([-1e20]), {"unit": "ns"}),
         (np.array([np.iinfo(np.uint64).max], dtype="uint64"), {"unit": "ns"}),
         (["1677-09-21 00:12:43.145224192"], {}),
         (
@@ -39,6 +41,8 @@ def test_to_datetime_rejects_reserved_or_overflowed_storage(
     "values,kwargs",
     [
         (np.array([np.nextafter(float(2**63), -np.inf)]), {"unit": "ns"}),
+        (np.array([float(-(2**63))]), {"unit": "ns"}),
+        (np.array([np.nextafter(float(-(2**63)), np.inf)]), {"unit": "ns"}),
         (np.array([np.iinfo(np.int64).max], dtype="uint64"), {"unit": "ns"}),
         (["1677-09-21 00:12:43.145224193"], {}),
         (

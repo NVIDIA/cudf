@@ -611,7 +611,9 @@ async def sort_actor(
 
         with ChunkStore(
             context,
-            ir_context.maybe_reservation_context(ReservationSite.CHUNK_STORE_INSERT),
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.CHUNK_STORE_INSERT
+            ),
         ) as chunk_store:
             _, local_candidates_list = await gather_in_task_group(
                 replay_buffered_channel(

@@ -43,7 +43,7 @@ def test_concat_single_preserves_sortedness():
 def test_chunk_store_clears_unconsumed_messages_on_exception(spmd_engine):
     context = spmd_engine.context
     stream = context.br().stream_pool.get_stream()
-    store = ChunkStore(context)
+    store = ChunkStore(context, reservation_context=None)
     spillable = context.spillable_messages()
 
     with suppress(asyncio.CancelledError), store:

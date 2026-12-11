@@ -757,7 +757,7 @@ def test_send_remote_partition_spilled_single_piece(
     spilled = chunk.copy(reservation)
     del df, chunk
     assert not TableChunk.is_available(spilled)
-    store = ChunkStore(context)
+    store = ChunkStore(context, reservation_context=None)
     store.insert(Message(0, spilled))
     exchange = _RecordingExchange()
 

@@ -189,7 +189,7 @@ async def buffer_and_project_keys(
     The key channel is produced in full before replay begins. Its consumer must
     therefore run concurrently with this coroutine.
     """
-    with ChunkStore(context, reservation_context) as chunks:
+    with ChunkStore(context, reservation_context=reservation_context) as chunks:
         async with shutdown_channels_on_error(context, ch_in, ch_keys, ch_replay):
             metadata = await recv_metadata(ch_in, context)
             key_metadata = ChannelMetadata(

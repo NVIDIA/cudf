@@ -391,7 +391,9 @@ async def _allgather_and_broadcast(
 
     with ChunkStore(
         context,
-        ir_context.maybe_reservation_context(ReservationSite.CHUNK_STORE_INSERT),
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.CHUNK_STORE_INSERT
+        ),
     ) as buffer:
         partial_aggs: list[TableChunk] = []
 

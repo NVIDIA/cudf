@@ -87,7 +87,7 @@ async def _gather_right(
     reservation_context: ReservationContext | None,
 ) -> ChunkStore:
     """Gather right chunks into registered spillable storage in rank order."""
-    store = ChunkStore(context, reservation_context)
+    store = ChunkStore(context, reservation_context=reservation_context)
     try:
         async with AllGatherManager(
             context, comm, collective_id, reservation_context=reservation_context

@@ -96,7 +96,7 @@ class ChunkStore:
     """Ordered spillable buffer for Messages."""
 
     def __init__(
-        self, ctx: Context, reservation_context: ReservationContext | None = None
+        self, ctx: Context, *, reservation_context: ReservationContext | None
     ) -> None:
         self._mids: deque[int] = deque()
         self._store = ctx.spillable_messages()
@@ -1293,7 +1293,7 @@ class ChunkSampler:
         -------
         ChunkStore containing the chunks from the channel.
         """
-        chunks = ChunkStore(self.context, reservation_context)
+        chunks = ChunkStore(self.context, reservation_context=reservation_context)
         while (msg := await ch_in.recv(self.context)) is not None:
             chunk = TableChunk.from_message(msg, br=self.context.br())
             chunks.insert(Message(msg.sequence_number, chunk))

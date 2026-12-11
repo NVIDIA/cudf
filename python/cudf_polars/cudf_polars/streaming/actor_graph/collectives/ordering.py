@@ -284,7 +284,9 @@ async def extract_orderscheme_partitioning(
     endpoint_rows: list[plc.Table] = []
     chunks = ChunkStore(
         context,
-        ir_context.maybe_reservation_context(ReservationSite.CHUNK_STORE_INSERT),
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.CHUNK_STORE_INSERT
+        ),
     )
     stream = ir_context.get_cuda_stream()
     row_indices = plc.Column.from_iterable_of_py(
@@ -890,7 +892,7 @@ def _store_chunk(
     reservation_context: ReservationContext | None,
 ) -> None:
     if pid not in stores:
-        stores[pid] = ChunkStore(context, reservation_context)
+        stores[pid] = ChunkStore(context, reservation_context=reservation_context)
     stores[pid].insert(Message(pid, chunk))
 
 

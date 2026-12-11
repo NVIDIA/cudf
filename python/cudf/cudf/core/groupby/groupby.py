@@ -1492,6 +1492,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                 result_col = ColumnBase.create(plc_result, create_dtype)
                 if (
                     isinstance(self.grouping, _ResampleGrouping)
+                    and not is_scan
                     and agg_kind in {"SUM", "PRODUCT"}
                     and result_col.null_count
                 ):

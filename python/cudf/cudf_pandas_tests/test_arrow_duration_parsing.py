@@ -6,7 +6,11 @@ import pyarrow as pa
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31
-from cudf.pandas.fast_slow_proxy import _slow_arg, _State
+from cudf.pandas.fast_slow_proxy import (
+    NotImplementedFallbackError,
+    _slow_arg,
+    _State,
+)
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
@@ -179,3 +183,16 @@ def test_legacy_duration_clock_uses_source_dtype(
     assert actual._fsproxy_state is (_State.FAST if fast else _State.SLOW)
     with disable_module_accelerator():
         pd.testing.assert_series_equal(actual._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_strict_list_cast_keeps_input_on_gpu(as_frame, monkeypatch):
+    values = pd.Series([[1], None], dtype=pd.ArrowDtype(pa.list_(pa.int64())))
+    if as_frame:
+        values = values.to_frame()
+    values.as_gpu_object()
+    assert values._fsproxy_state is _State.FAST
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    with pytest.raises(NotImplementedFallbackError):
+        values.astype(pd.ArrowDtype(pa.list_(pa.float64())), errors="ignore")
+    assert values._fsproxy_state is _State.FAST

@@ -47,7 +47,7 @@ class _Resampler(GroupBy):
             )
         return result
 
-    def agg(self, func, *args, engine=None, engine_kwargs=None, **kwargs):
+    def agg(self, func=None, *args, engine=None, engine_kwargs=None, **kwargs):
         if (
             PANDAS_GE_31
             and isinstance(self.obj, cudf.Series)

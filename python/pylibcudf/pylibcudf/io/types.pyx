@@ -634,35 +634,39 @@ cdef class SourceInfo:
         cdef int fd
         if self.c_obj.filepath_sources().size() != 1:
             raise ValueError("Expected one file source")
-        if track_changes:
-            paths = self.c_obj.filepaths()
-            result.local_file = open(paths[0].decode(), "rb")
-            fd = result.local_file.fileno()
-            result.initial_stat = os.fstat(fd)
-            descriptor_path = f"/proc/self/fd/{fd}"
-            try:
-                source = SourceInfo([descriptor_path])
+        try:
+            if track_changes:
+                paths = self.c_obj.filepaths()
+                result.local_file = open(paths[0].decode(), "rb")
+                fd = result.local_file.fileno()
+                result.initial_stat = os.fstat(fd)
+                descriptor_path = f"/proc/self/fd/{fd}"
+                try:
+                    source = SourceInfo([descriptor_path])
+                    with nogil:
+                        sources = make_datasources(source.c_obj)
+                except (OSError, RuntimeError):
+                    # Only bypass native I/O when the descriptor path itself
+                    # cannot be opened. Preserve other native read errors.
+                    if os.path.isfile(descriptor_path):
+                        try:
+                            with open(descriptor_path, "rb"):
+                                pass
+                        except OSError:
+                            pass
+                        else:
+                            raise
+                    result.file.reset(new file_descriptor_source(fd))
+            else:
                 with nogil:
                     sources = make_datasources(source.c_obj)
-            except (OSError, RuntimeError):
-                # Only bypass native I/O when the descriptor path itself
-                # cannot be opened. Preserve other native read errors.
-                if os.path.isfile(descriptor_path):
-                    try:
-                        with open(descriptor_path, "rb"):
-                            pass
-                    except OSError:
-                        pass
-                    else:
-                        raise
-                result.file.reset(new file_descriptor_source(fd))
-        else:
-            with nogil:
-                sources = make_datasources(source.c_obj)
-        if not sources.empty():
-            result.file = move(sources[0])
-        result.c_obj = move(source_info(result.file.get()))
-        return result
+            if not sources.empty():
+                result.file = move(sources[0])
+            result.c_obj = move(source_info(result.file.get()))
+            return result
+        except BaseException:
+            result.close()
+            raise
 
     @staticmethod
     def _is_remote_uri(path: str | os.PathLike) -> bool:
@@ -724,6 +728,15 @@ cdef class _OpenedFile(SourceInfo):
     cdef object local_file
     cdef object initial_stat
 
+    def close(self):
+        """Release the native datasource and its local file, if any."""
+        self.c_obj = move(source_info())
+        self.file.reset()
+        if self.local_file is not None:
+            self.local_file.close()
+            self.local_file = None
+        self.initial_stat = None
+
     @property
     def changed(self):
         if self.initial_stat is None:
@@ -754,11 +767,13 @@ cdef class _OpenedFile(SourceInfo):
 
     @property
     def size(self) -> int:
+        if self.file.get() == NULL:
+            raise ValueError("I/O operation on closed file")
         return self.file.get().size()
 
     def read(self, size_t offset, size_t size) -> bytes:
         cdef unique_ptr[datasource.buffer] data
-        if offset > self.file.get().size():
+        if offset > self.size:
             raise ValueError("Invalid file offset")
         with nogil:
             data = self.file.get().host_read(offset, size)

@@ -8,7 +8,7 @@ import itertools
 import os
 import tempfile
 from collections.abc import Collection, Mapping
-from contextlib import ExitStack
+from contextlib import ExitStack, closing
 from io import BytesIO, StringIO, TextIOBase
 from typing import TYPE_CHECKING, cast
 
@@ -481,12 +481,6 @@ def read_csv(
     if has_inferred_categories and isinstance(filepath_or_buffer, BytesIO):
         filepath_or_buffer = filepath_or_buffer.getvalue()
     source_info = plc.io.SourceInfo([filepath_or_buffer])
-    if local_path is not None:
-        # Keep one native handle through header discovery and raw recovery.
-        opened_file = source_info._open_file(
-            track_changes=not rerouting_enabled
-        )
-        source_info = opened_file
 
     def reader_options(
         rows, footer, source_range, source=None, *, mangle=mangle_dupe_cols
@@ -572,6 +566,14 @@ def read_csv(
         and c_compression != plc.io.types.CompressionType.NONE
     )
     with ExitStack() as snapshot_files:
+        if local_path is not None:
+            # Keep one native handle through header discovery and raw recovery.
+            opened_file = snapshot_files.enter_context(
+                closing(
+                    source_info._open_file(track_changes=not rerouting_enabled)
+                )
+            )
+            source_info = opened_file
         if (s3_path is not None or rerouting_enabled) and (
             discover_schema or row_limited_compressed
         ):
@@ -583,11 +585,11 @@ def read_csv(
                     "Reading compressed data using `byte range` is unsupported"
                 )
             # Validate the original native source before snapshotting payload.
-            source_size = (
-                source_info._open_file().size
-                if opened_file is None
-                else opened_file.size
-            )
+            if opened_file is None:
+                with closing(source_info._open_file()) as native_source:
+                    source_size = native_source.size
+            else:
+                source_size = opened_file.size
             if byte_range[0] > source_size:
                 raise ValueError("Invalid byte range offset")
             if byte_range[0] and header >= 0:
@@ -611,12 +613,9 @@ def read_csv(
                 if discover_schema:
                     # A nonzero byte range can have a different field count from
                     # the first record in the file. Discover from that same range.
-                    probe_rows = -1 if any(byte_range) else 0
                     # Unique field names retain one entry per physical column even
                     # when the final parser suppresses duplicate headers.
-                    options = reader_options(
-                        probe_rows, 0, byte_range, mangle=True
-                    )
+                    options = reader_options(0, 0, byte_range, mangle=True)
                     options.set_names([])
                     detected = plc.io.csv.read_csv(options).column_names()
                     width = len(detected) or len(column_names)
@@ -635,7 +634,7 @@ def read_csv(
                     raise ValueError("Usecols do not match columns")
                 if not names and selected_positions and not mangle_dupe_cols:
                     # The final parser gives a selected duplicate its original name.
-                    options = reader_options(probe_rows, 0, byte_range)
+                    options = reader_options(0, 0, byte_range)
                     options.set_use_cols_indexes(selected_positions)
                     column_names = cast(
                         "list[str]",
@@ -771,12 +770,12 @@ def read_csv(
                 else [raw_type(typ) for typ in plc_dtypes]
             )
             raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
-    if (
-        (discover_schema or ambiguous)
-        and opened_file is not None
-        and opened_file.changed
-    ):
-        raise OSError("CSV source changed between reads")
+        if (
+            (discover_schema or ambiguous)
+            and opened_file is not None
+            and opened_file.changed
+        ):
+            raise OSError("CSV source changed between reads")
     for name in raw_columns:
         if raw._data[name].null_count < df._data[name].null_count:
             df._data[name] = raw._data[name]

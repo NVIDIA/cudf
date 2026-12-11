@@ -415,10 +415,12 @@ std::pair<selected_buffer<char>, selected_rows_offsets> load_data_and_gather_row
       }
       // num_rows does not include blank rows
       if (num_rows >= 0) {
-        if (all_row_offsets.size() > header_rows + static_cast<size_t>(num_rows)) {
+        // Headerless input still needs its first complete record to determine the schema.
+        auto const required_rows = std::max(header_rows + static_cast<size_t>(num_rows), size_t{1});
+        if (all_row_offsets.size() > required_rows) {
           size_t num_blanks = cudf::io::csv::gpu::count_blank_rows(
             parse_opts.view(), d_data, all_row_offsets, stream);
-          if (all_row_offsets.size() - num_blanks > header_rows + static_cast<size_t>(num_rows)) {
+          if (all_row_offsets.size() - num_blanks > required_rows) {
             // Got the desired number of rows
             break;
           }

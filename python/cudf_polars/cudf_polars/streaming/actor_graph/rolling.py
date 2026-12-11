@@ -216,6 +216,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         ch_out,
                         result,
                         output_sequence_number,
+                        reservation_context=self.ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
                     output_sequence_number += 1
@@ -244,6 +245,7 @@ class RollingManager[BufferedChunkT: BufferedChunk]:
                         ch_out,
                         result,
                         output_sequence_number,
+                        reservation_context=self.ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
                     output_sequence_number += 1

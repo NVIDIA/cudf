@@ -265,7 +265,14 @@ async def default_node_multi(
             with opaque_memory_usage(extra):
                 output_chunk = await ir_context.to_thread(evaluate, *dfs)
                 del dfs
-            await send_chunk(context, ch_out, output_chunk, seq_num, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                output_chunk,
+                seq_num,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
+            )
             seq_num += 1
 
         # Drain the output channel
@@ -306,6 +313,7 @@ async def fanout_node_bounded(
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
+        channel_reservation_context = ir_context.channel_reservation_context()
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -337,6 +345,7 @@ async def fanout_node_bounded(
                             br=context.br(),
                         ),
                     ),
+                    reservation_context=channel_reservation_context,
                 )
             del table_chunk
 
@@ -384,6 +393,7 @@ async def fanout_node_unbounded(
         ir_context=ir_context,
     ) as actor_scope:
         ir_context = actor_scope.require_ir_context()
+        channel_reservation_context = ir_context.channel_reservation_context()
         # Forward metadata to all outputs.
         metadata = await recv_metadata(ch_in, context)
         await gather_in_task_group(
@@ -435,7 +445,9 @@ async def fanout_node_unbounded(
                 if buffer_ids[idx]:
                     mid = buffer_ids[idx].pop(0)
                     msg: Message[TableChunk] = output_buffers[idx].extract(mid=mid)
-                    await chs_out[idx].send(context, msg)
+                    await chs_out[idx].send(
+                        context, msg, reservation_context=channel_reservation_context
+                    )
 
             async def drain_output(idx: int) -> None:
                 """Drain output channel idx."""
@@ -657,7 +669,14 @@ async def empty_node(
             df.table, df.stream, exclusive_view=True, br=context.br()
         )
         del df
-        await send_chunk(context, ch_out, chunk, 0, tracer=actor_scope.tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            chunk,
+            0,
+            reservation_context=ir_context.channel_reservation_context(),
+            tracer=actor_scope.tracer,
+        )
 
         await ch_out.drain(context)
 
@@ -729,7 +748,7 @@ async def metadata_drain_node(
     context: Context,
     ir_context: IRExecutionContext,
     ch_in: Channel[TableChunk],
-    ch_out: Any,
+    ch_out: Channel[TableChunk],
     metadata_collector: list[ChannelMetadata] | None,
 ) -> None:
     """
@@ -755,7 +774,10 @@ async def metadata_drain_node(
         chs_in=(ch_in,),
         chs_out=(ch_out,),
         ir_context=ir_context,
-    ):
+    ) as actor_scope:
+        reservation_context = (
+            actor_scope.require_ir_context().channel_reservation_context()
+        )
         # Drain metadata channel (we don't need it after this point)
         msg = await ch_in.recv_metadata(context)
         if msg is None:
@@ -766,6 +788,6 @@ async def metadata_drain_node(
             metadata_collector.append(metadata)
 
         while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=reservation_context)
 
         await ch_out.drain(context)

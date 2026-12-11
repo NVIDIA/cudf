@@ -102,7 +102,6 @@ if TYPE_CHECKING:
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
     from rapidsmpf.memory.buffer_resource import BufferResource
-    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rmm.pylibrmm.stream import Stream
@@ -462,7 +461,12 @@ async def _allgather_and_broadcast(
                 global_agg_per_row_size,
             )
             await send_chunk(
-                context, ch_out, result, msg.sequence_number, tracer=tracer
+                context,
+                ch_out,
+                result,
+                msg.sequence_number,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
             )
 
         await ch_out.drain(context)
@@ -477,7 +481,7 @@ async def _choose_modulus(
     target_partition_size: int,
     sample_byte_count: int,
     *,
-    reservation_context: ReservationContext,
+    ir_context: IRExecutionContext,
 ) -> tuple[TableSizeStats, int]:
     """
     Sample input, AllGather size estimates, and derive the forward-shuffle modulus.
@@ -485,12 +489,16 @@ async def _choose_modulus(
     Returns the sample (whose chunks must be replayed back to the consumer)
     and the chosen number of forward-shuffle partitions.
     """
+    reservation_context = ir_context.maybe_reservation_context(
+        ReservationSite.SAMPLE_STATISTICS
+    )
     sample = await _sample_chunks(
         context,
         ch_in,
         sample_byte_count,
         metadata_in.local_count,
         reservation_context=reservation_context,
+        channel_reservation_context=ir_context.channel_reservation_context(),
     )
     if comm.nranks > 1 and not metadata_in.duplicated:
         total_bytes, total_count = await allgather_reduce(
@@ -690,7 +698,14 @@ async def _reassemble_input_chunks(
                 )
                 del sorted_tbl
             del tbl
-            await send_chunk(context, ch_out, chunk, sequence_number, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                chunk,
+                sequence_number,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
+            )
 
 
 async def _shuffle_and_reassemble(
@@ -730,9 +745,7 @@ async def _shuffle_and_reassemble(
         size_collective_id,
         target_partition_size,
         sample_byte_count,
-        reservation_context=ir_context.maybe_reservation_context(
-            ReservationSite.SAMPLE_STATISTICS
-        ),
+        ir_context=ir_context,
     )
 
     ch_replay: Channel[TableChunk] = context.create_channel()
@@ -774,6 +787,7 @@ async def _shuffle_and_reassemble(
                     ch_in,
                     sample.local_sample.chunks,
                     metadata_in,
+                    reservation_context=ir_context.channel_reservation_context(),
                 ),
             )
 

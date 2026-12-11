@@ -70,6 +70,7 @@ async def pushdown_filter_actor(
     ) as actor_scope:
         tracer = actor_scope.tracer
         ir_context = actor_scope.require_ir_context()
+        channel_reservation_context = ir_context.channel_reservation_context()
         try:
             target_metadata, domain_metadata = await gather_in_task_group(
                 recv_metadata(ch_target, context),
@@ -103,6 +104,7 @@ async def pushdown_filter_actor(
                 reservation_context=ir_context.maybe_reservation_context(
                     ReservationSite.PREFILTER_SAMPLE_INPUTS
                 ),
+                channel_reservation_context=channel_reservation_context,
             )
             if len(collected_samples) != 2:
                 raise ValueError("Standalone prefilters require two input samples")
@@ -138,6 +140,7 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
+                        reservation_context=channel_reservation_context,
                     ),
                 )
             else:
@@ -158,6 +161,7 @@ async def pushdown_filter_actor(
                         ch_target,
                         target_sample.local_sample.chunks,
                         target_metadata,
+                        reservation_context=channel_reservation_context,
                     )
                 )
                 execution.add_task(
@@ -167,6 +171,7 @@ async def pushdown_filter_actor(
                         ch_domain,
                         domain_sample.local_sample.chunks,
                         domain_metadata,
+                        reservation_context=channel_reservation_context,
                     )
                 )
                 add_prefilter(

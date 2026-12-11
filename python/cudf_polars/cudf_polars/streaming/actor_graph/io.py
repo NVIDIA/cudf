@@ -62,6 +62,7 @@ if TYPE_CHECKING:
     from polars import polars as plrs  # type: ignore[attr-defined]
 
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -116,7 +117,7 @@ class Lineariser:
         await self._producer_slots[producer_id].acquire()
         return self.input_channels[producer_id]
 
-    async def drain(self) -> None:
+    async def drain(self, *, reservation_context: ReservationContext | None) -> None:
         """
         Drain producer channels and forward messages in sequence-number order.
 
@@ -146,7 +147,9 @@ class Lineariser:
             # Forward consecutive messages
             while next_seq in buffer:
                 msg, producer_id = buffer.pop(next_seq)
-                await self.ch_out.send(self.context, msg)
+                await self.ch_out.send(
+                    self.context, msg, reservation_context=reservation_context
+                )
                 self._producer_slots[producer_id].release()
                 ch = self.input_channels[producer_id]
                 new_task = asyncio.create_task(ch.recv(self.context))
@@ -156,7 +159,9 @@ class Lineariser:
         # Forward any remaining buffered messages
         for seq in sorted(buffer.keys()):
             msg, producer_id = buffer.pop(seq)
-            await self.ch_out.send(self.context, msg)
+            await self.ch_out.send(
+                self.context, msg, reservation_context=reservation_context
+            )
             self._producer_slots[producer_id].release()
 
         await self.ch_out.drain(self.context)
@@ -326,7 +331,9 @@ async def dataframescan_node(
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
             await gather_in_task_group(
-                lineariser.drain(),
+                lineariser.drain(
+                    reservation_context=ir_context.channel_reservation_context()
+                ),
                 *(_producer(i) for i in range(num_producers)),
             )
 
@@ -435,7 +442,14 @@ async def _process_and_send_chunk(
         df.table, df.stream, exclusive_view=df is not chunk, br=context.br()
     )
     del df
-    await send_chunk(context, ch_out, chunk_out, seq_num, tracer=tracer)
+    await send_chunk(
+        context,
+        ch_out,
+        chunk_out,
+        seq_num,
+        reservation_context=ir_context.channel_reservation_context(),
+        tracer=tracer,
+    )
 
 
 @define_actor()
@@ -631,7 +645,14 @@ async def read_chunk(
         )
         del df
 
-    await send_chunk(context, ch_out, chunk, seq_num, tracer=tracer)
+    await send_chunk(
+        context,
+        ch_out,
+        chunk,
+        seq_num,
+        reservation_context=ir_context.channel_reservation_context(),
+        tracer=tracer,
+    )
 
 
 @define_actor()
@@ -764,7 +785,9 @@ async def scan_node(
         ) as inner_actor_scope:
             ir_context = inner_actor_scope.require_ir_context()
             await gather_in_task_group(
-                lineariser.drain(),
+                lineariser.drain(
+                    reservation_context=ir_context.channel_reservation_context()
+                ),
                 *(_producer(i) for i in range(num_producers)),
             )
 
@@ -965,7 +988,11 @@ async def callback_sink_actor(
             await consumer.finish()
 
         empty_chunk = empty_table_chunk(ir, context, ir_context.get_cuda_stream())
-        await ch_out.send(context, Message(0, empty_chunk))
+        await ch_out.send(
+            context,
+            Message(0, empty_chunk),
+            reservation_context=ir_context.channel_reservation_context(),
+        )
         await ch_out.drain(context)
 
 
@@ -1126,7 +1153,11 @@ async def sink_node(
         # Signal completion on the metadata and data channels with empty results
         stream = ir_context.get_cuda_stream()
         empty_chunk = empty_table_chunk(ir, context, stream)
-        await ch_out.send(context, Message(0, empty_chunk))
+        await ch_out.send(
+            context,
+            Message(0, empty_chunk),
+            reservation_context=ir_context.channel_reservation_context(),
+        )
         await ch_out.drain(context)
 
 

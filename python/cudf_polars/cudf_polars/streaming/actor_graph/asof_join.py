@@ -910,6 +910,7 @@ async def asof_join_actor(
                         ch_out,
                         TableChunk.from_message(msg, br=context.br()),
                         msg.sequence_number,
+                        reservation_context=ir_context.channel_reservation_context(),
                         tracer=tracer,
                     )
             else:
@@ -947,6 +948,7 @@ async def asof_join_actor(
                             ch_out,
                             result,
                             msg.sequence_number,
+                            reservation_context=ir_context.channel_reservation_context(),
                             tracer=tracer,
                         )
                         del chunk, result

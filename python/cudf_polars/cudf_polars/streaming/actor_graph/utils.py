@@ -1096,7 +1096,14 @@ async def chunkwise_evaluate(
             ordering_metadata=input_ordering_metadata,
             input_mode=ChunkInputMode.CONSUME,
         )
-        await send_chunk(context, ch_out, result, seq_num, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            result,
+            seq_num,
+            reservation_context=ir_context.channel_reservation_context(),
+            tracer=tracer,
+        )
 
     if handle_empty_input and not received_any:
         chunk = empty_table_chunk(ir.children[0], context, ir_context.get_cuda_stream())
@@ -1107,7 +1114,14 @@ async def chunkwise_evaluate(
             ir_context=ir_context,
             ordering_metadata=input_ordering_metadata,
         )
-        await send_chunk(context, ch_out, result, 0, tracer=tracer)
+        await send_chunk(
+            context,
+            ch_out,
+            result,
+            0,
+            reservation_context=ir_context.channel_reservation_context(),
+            tracer=tracer,
+        )
 
     await ch_out.drain(context)
 
@@ -1212,6 +1226,8 @@ class ChunkSampler:
     async def sample_channel(
         self,
         ch_out: Channel[TableChunk],
+        *,
+        reservation_context: ReservationContext | None,
     ) -> tuple[bool, int, int]:
         """
         Sample a prefix from the input channel.
@@ -1220,6 +1236,8 @@ class ChunkSampler:
         ----------
         ch_out
             Channel to forward samples into.
+        reservation_context
+            Attribution for spills of samples in the output channel.
 
         Returns
         -------
@@ -1242,7 +1260,11 @@ class ChunkSampler:
             chunk = TableChunk.from_message(msg, br=self.context.br())
             sampled_bytes += chunk.data_alloc_size()
             sampled_rows += chunk.shape[0]
-            await ch_out.send(self.context, Message(msg.sequence_number, chunk))
+            await ch_out.send(
+                self.context,
+                Message(msg.sequence_number, chunk),
+                reservation_context=reservation_context,
+            )
         await ch_out.drain(self.context)
         return exhausted, sampled_bytes, sampled_rows
 
@@ -1272,13 +1294,19 @@ class ChunkSampler:
         self,
         *,
         reservation_context: ReservationContext | None = None,
+        channel_reservation_context: ReservationContext | None,
     ) -> TableSizeStats:
         """Sample the configured channel and return extrapolated statistics."""
         ch_sampled: Channel[TableChunk] = self.context.create_channel()
         temporary_channels: list[Channel[Any]] = [ch_sampled]
         tasks: list[Coroutine[Any, Any, Any]]
         if self.cardinality_estimator is None:
-            tasks = [self.sample_channel(ch_sampled), self.store_sample(ch_sampled)]
+            tasks = [
+                self.sample_channel(
+                    ch_sampled, reservation_context=channel_reservation_context
+                ),
+                self.store_sample(ch_sampled),
+            ]
         else:
             ch_cardinality_input: Channel[TableChunk] = self.context.create_channel()
             ch_cardinality: Channel[CardinalityEstimate] = self.context.create_channel()
@@ -1287,7 +1315,10 @@ class ChunkSampler:
             # backpressure there can prevent the cardinality result from being
             # produced.
             tasks = [
-                self.sample_channel(ch_cardinality_input),
+                self.sample_channel(
+                    ch_cardinality_input,
+                    reservation_context=channel_reservation_context,
+                ),
                 self.cardinality_estimator.estimate(
                     self.context,
                     ch_cardinality_input,
@@ -1343,13 +1374,17 @@ async def sample_inputs(
     collective_id: int,
     *,
     reservation_context: ReservationContext,
+    channel_reservation_context: ReservationContext | None,
 ) -> tuple[TableSizeStats, ...]:
     """Sample input channels concurrently and aggregate their statistics."""
     if not samplers:
         return ()
     local_samples = await gather_in_task_group(
         *(
-            sampler.sample(reservation_context=reservation_context)
+            sampler.sample(
+                reservation_context=reservation_context,
+                channel_reservation_context=channel_reservation_context,
+            )
             for sampler in samplers
         )
     )
@@ -1371,6 +1406,7 @@ async def _sample_chunks(
     cardinality_estimator: CardinalityEstimator | None = None,
     cardinality_columns: Sequence[int] = (),
     reservation_context: ReservationContext | None = None,
+    channel_reservation_context: ReservationContext | None,
 ) -> TableSizeStats:
     """
     Sample chunks from a channel and extrapolate to a per-rank size estimate.
@@ -1393,6 +1429,8 @@ async def _sample_chunks(
         all columns.
     reservation_context
         Optional reservation telemetry context for cardinality estimation.
+    channel_reservation_context
+        Attribution for spills of samples in the output channel.
 
     Returns
     -------
@@ -1405,7 +1443,10 @@ async def _sample_chunks(
         ch_in_chunk_count=local_count,
         cardinality_estimator=cardinality_estimator,
         cardinality_columns=tuple(cardinality_columns),
-    ).sample(reservation_context=reservation_context)
+    ).sample(
+        reservation_context=reservation_context,
+        channel_reservation_context=channel_reservation_context,
+    )
 
 
 async def replay_buffered_channel(
@@ -1414,6 +1455,8 @@ async def replay_buffered_channel(
     ch_in: Channel[TableChunk],
     buffered_chunks: ChunkStore,
     metadata: ChannelMetadata,
+    *,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """
     Replay a buffered input channel into an output channel.
@@ -1431,6 +1474,8 @@ async def replay_buffered_channel(
         coroutine exits, including on cancellation or error.
     metadata
         The metadata to send to the output channel.
+    reservation_context
+        Attribution for spills of replayed messages in the output channel.
     """
     with buffered_chunks:
         async with shutdown_on_error(
@@ -1440,9 +1485,11 @@ async def replay_buffered_channel(
         ):
             await send_metadata(ch_out, context, metadata)
             for buffered in buffered_chunks:
-                await ch_out.send(context, buffered)
+                await ch_out.send(
+                    context, buffered, reservation_context=reservation_context
+                )
             while (msg := await ch_in.recv(context)) is not None:
-                await ch_out.send(context, msg)
+                await ch_out.send(context, msg, reservation_context=reservation_context)
             await ch_out.drain(context)
 
 

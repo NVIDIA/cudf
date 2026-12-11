@@ -518,7 +518,12 @@ async def broadcast_join(
         del large_chunk
         output_rows += output_chunk.shape[0]
         await send_chunk(
-            context, ch_out, output_chunk, msg.sequence_number, tracer=tracer
+            context,
+            ch_out,
+            output_chunk,
+            msg.sequence_number,
+            reservation_context=ir_context.channel_reservation_context(),
+            tracer=tracer,
         )
 
     if prefilter_statistics is not None:
@@ -561,6 +566,7 @@ def add_prefilter(
             reservation_context=ir_context.maybe_reservation_context(
                 ReservationSite.PREFILTER_BLOOM
             ),
+            channel_reservation_context=ir_context.channel_reservation_context(),
         )
     elif decision.method == "broadcast_semi_join":
         domain_schema = {key.name: key.value.dtype for key in spec.domain_on}
@@ -612,6 +618,7 @@ def make_prefilter_execution(
         reservation_context=ir_context.maybe_reservation_context(
             ReservationSite.PREFILTER_PROJECT_KEYS
         ),
+        channel_reservation_context=ir_context.channel_reservation_context(),
     )
 
     # Prepare every required domain before connecting target-side filters. This
@@ -644,6 +651,7 @@ def make_prefilter_execution(
                     candidate.domain.channel,
                     sample.local_sample.chunks,
                     candidate.domain.metadata,
+                    reservation_context=ir_context.channel_reservation_context(),
                 )
             )
 
@@ -881,6 +889,7 @@ async def _join_chunks(
             ch_out,
             output_chunk,
             left_msg.sequence_number,
+            reservation_context=ir_context.channel_reservation_context(),
             tracer=tracer,
         )
 
@@ -1040,6 +1049,7 @@ async def _adjust_ordered_join_side(
             ch_in,
             ChunkStore(context),
             output_metadata,
+            reservation_context=ir_context.channel_reservation_context(),
         )
         return
 
@@ -1466,7 +1476,7 @@ async def collect_samples(
     sample_byte_count: int,
     collective_id: int,
     *,
-    reservation_context: ReservationContext,
+    ir_context: IRExecutionContext,
 ) -> None:
     """Sample inputs and attach aggregate estimates to their planning state."""
     if not inputs:
@@ -1514,7 +1524,10 @@ async def collect_samples(
         comm,
         samplers,
         collective_id,
-        reservation_context=reservation_context,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.PLANNING_COLLECTIVE
+        ),
+        channel_reservation_context=ir_context.channel_reservation_context(),
     )
     for (input_, _), sample in zip(sampling_inputs, samples, strict=True):
         input_.sample = sample
@@ -1549,7 +1562,7 @@ async def resolve_prefilters(
     executor: StreamingExecutor,
     collective_id: int,
     *,
-    reservation_context: ReservationContext,
+    ir_context: IRExecutionContext,
 ) -> None:
     """Resolve optional prefilters after selecting the join strategy."""
     config = executor.join_filter_pushdown
@@ -1576,7 +1589,7 @@ async def resolve_prefilters(
         ),
         executor.dynamic_planning.sample_byte_count,
         collective_id,
-        reservation_context=reservation_context,
+        ir_context=ir_context,
     )
     choose_prefilters(
         join_state,
@@ -1675,7 +1688,7 @@ async def choose_strategy(
     collective_ids: JoinCollectiveIds,
     *,
     tracer: ActorTracer | None,
-    reservation_context: ReservationContext,
+    ir_context: IRExecutionContext,
 ) -> JoinStrategy:
     """Collect any required samples and choose broadcast vs shuffle."""
     left, right = ir.children[:2]
@@ -1752,7 +1765,7 @@ async def choose_strategy(
             right_partitioning,
             executor,
             collective_ids.size_estimate,
-            reservation_context=reservation_context,
+            ir_context=ir_context,
         )
         return ordered_strategy
     else:
@@ -1763,7 +1776,7 @@ async def choose_strategy(
             (join_state.left, join_state.right),
             executor.dynamic_planning.sample_byte_count,
             collective_ids.size_estimate,
-            reservation_context=reservation_context,
+            ir_context=ir_context,
         )
 
     left_sample = join_state.left.sample
@@ -1797,7 +1810,9 @@ async def choose_strategy(
             can_join_build_chunks_separately=_allow_decomposed_broadcast(
                 comm, ir, candidate_input.metadata
             ),
-            reservation_context=reservation_context,
+            reservation_context=ir_context.maybe_reservation_context(
+                ReservationSite.PLANNING_COLLECTIVE
+            ),
         ):
             strategy: JoinStrategy = broadcast_candidate
         else:
@@ -1840,7 +1855,7 @@ async def choose_strategy(
         right_partitioning,
         executor,
         collective_ids.size_estimate,
-        reservation_context=reservation_context,
+        ir_context=ir_context,
     )
     return strategy
 
@@ -1926,9 +1941,7 @@ async def join_actor(
             executor,
             collective_ids,
             tracer=tracer,
-            reservation_context=ir_context.maybe_reservation_context(
-                ReservationSite.PLANNING_COLLECTIVE
-            ),
+            ir_context=ir_context,
         )
         for candidate in join_state.candidates:
             if candidate.decision is None:
@@ -1969,6 +1982,7 @@ async def join_actor(
                     ch_left,
                     left_sample.local_sample.chunks,
                     left_metadata,
+                    reservation_context=ir_context.channel_reservation_context(),
                 ),
                 replay_buffered_channel(
                     context,
@@ -1976,6 +1990,7 @@ async def join_actor(
                     ch_right,
                     right_sample.local_sample.chunks,
                     right_metadata,
+                    reservation_context=ir_context.channel_reservation_context(),
                 ),
                 *prefilter_execution.tasks,
             ]

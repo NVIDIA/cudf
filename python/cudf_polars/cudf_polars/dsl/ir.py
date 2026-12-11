@@ -61,6 +61,7 @@ from cudf_polars.dsl.utils.windows import (
     offsets_to_windows,
     range_window_bounds,
 )
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.utils import dtypes, sorting
 from cudf_polars.utils.config import RankLocalCPUComputeMode
 from cudf_polars.utils.cuda_stream import (
@@ -94,7 +95,6 @@ if TYPE_CHECKING:
         ActorBoundQuentIRExecutionState,
         UnboundQuentIRExecutionState,
     )
-    from cudf_polars.quent._reservation_sites import ReservationSite
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
     from cudf_polars.streaming.rank_aware_source import RankAwareSource
     from cudf_polars.typing import CSECache, ClosedInterval, Schema, Slice as Zlice
@@ -240,12 +240,16 @@ class IRExecutionContext:
     def maybe_reservation_context(
         self, site: ReservationSite
     ) -> ReservationContext | None:
-        """Retern a new ReservationContext for the given actor-site, when Quent is enabled."""
+        """Return the stable reservation context for the actor and site, if traced."""
         if (actor_state := self.actor_bound_quent_ir_execution_state) is not None:
             return actor_state.query_worker_state.create_reservation_context(
                 actor_state.actor_id, site
             )
         return None
+
+    def channel_reservation_context(self) -> ReservationContext | None:
+        """Return the channel-buffer token for the current actor, if traced."""
+        return self.maybe_reservation_context(ReservationSite.CHANNEL_BUFFER)
 
 
 @dataclass(frozen=True)

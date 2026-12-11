@@ -123,7 +123,7 @@ def test_lineariser_backpressures_each_producer(spmd_engine: SPMDEngine) -> None
                 output.append(ArbitraryChunk.from_message(msg).release())
 
         async with asyncio.TaskGroup() as tg:
-            tg.create_task(lineariser.drain())
+            tg.create_task(lineariser.drain(reservation_context=None))
             tg.create_task(producer(0, [0, 2, 4]))
             tg.create_task(producer(1, [1, 3, 5]))
             tg.create_task(consumer())

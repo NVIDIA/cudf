@@ -30,6 +30,7 @@ class ReservationSite(StrEnum):
     BROADCAST_LARGE = "broadcast.large"
     CALLBACK_CONSUME = "callback.consume"
     CALLBACK_EXCHANGE = "callback.exchange"
+    CHANNEL_BUFFER = "channel.buffer"
     CHUNK_COLLECTION = "chunk.collection"
     CONCATENATE_BATCH = "concatenate.batch"
     CONCATENATE_INPUTS = "concatenate.inputs"

@@ -433,12 +433,13 @@ async def ensure_ordering_metadata(
             buffered_chunks = result.chunks
 
     await send_metadata(ch_out, context, metadata)
+    reservation_context = ir_context.channel_reservation_context()
     if buffered_chunks is None:
         while (msg := await ch_in.recv(context)) is not None:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=reservation_context)
     else:
         for msg in buffered_chunks:
-            await ch_out.send(context, msg)
+            await ch_out.send(context, msg, reservation_context=reservation_context)
     await ch_out.drain(context)
 
 
@@ -973,7 +974,11 @@ async def _emit_partition(
         ir_context,
         chunks,
     )
-    await ch_out.send(context, Message(pid, chunk))
+    await ch_out.send(
+        context,
+        Message(pid, chunk),
+        reservation_context=ir_context.channel_reservation_context(),
+    )
 
 
 async def _adjust_ordering_impl(
@@ -1116,7 +1121,11 @@ async def _adjust_ordering_impl(
             ir_context,
             chunks,
         )
-        await ch_out.send(context, Message(pid, partition))
+        await ch_out.send(
+            context,
+            Message(pid, partition),
+            reservation_context=ir_context.channel_reservation_context(),
+        )
     await buffer.assert_input_drained()
     await ch_out.drain(context)
 

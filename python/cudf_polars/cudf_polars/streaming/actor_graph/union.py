@@ -182,7 +182,7 @@ async def _send_chunk(
     ch_out: Channel[TableChunk],
     chunk: TableChunk,
     sequence_number: int,
-    reservation_context: ReservationContext,
+    ir_context: IRExecutionContext,
 ) -> int:
     """Make ``chunk`` available, send it, and return the next sequence number."""
     chunk, _ = await make_table_chunks_available_or_wait(
@@ -190,9 +190,15 @@ async def _send_chunk(
         chunk,
         reserve_extra=0,
         net_memory_delta=0,
-        reservation_context=reservation_context,
+        reservation_context=ir_context.maybe_reservation_context(
+            ReservationSite.DATA_EMIT
+        ),
     )
-    await ch_out.send(context, Message(sequence_number, chunk))
+    await ch_out.send(
+        context,
+        Message(sequence_number, chunk),
+        reservation_context=ir_context.channel_reservation_context(),
+    )
     return sequence_number + 1
 
 
@@ -246,7 +252,11 @@ async def _passthrough_union(
                         ReservationSite.DATA_FORWARD
                     ),
                 )
-            await ch_out.send(context, Message(sequence_number, out_chunk))
+            await ch_out.send(
+                context,
+                Message(sequence_number, out_chunk),
+                reservation_context=ir_context.channel_reservation_context(),
+            )
             num_ch_chunks += 1
         seq_num_offset += num_ch_chunks
 
@@ -332,7 +342,6 @@ async def _ordered_union(
     exchange_attributes = ir_context.maybe_reservation_context(
         ReservationSite.DATA_EXCHANGE
     )
-    emit_attributes = ir_context.maybe_reservation_context(ReservationSite.DATA_EMIT)
     nchildren = len(chs_in)
     if len(collective_ids) != nchildren:
         raise RuntimeError(
@@ -404,7 +413,7 @@ async def _ordered_union(
                         ch_out,
                         TableChunk.from_message(msg, br=context.br()),
                         sequence_number,
-                        emit_attributes,
+                        ir_context,
                     )
 
     try:

@@ -137,7 +137,14 @@ async def concatenate_actor(
                 )
             del result_table
 
-            await send_chunk(context, ch_out, output_chunk, 0, tracer=tracer)
+            await send_chunk(
+                context,
+                ch_out,
+                output_chunk,
+                0,
+                reservation_context=ir_context.channel_reservation_context(),
+                tracer=tracer,
+            )
         else:
             metadata = ChannelMetadata(local_count=1, duplicated=output_duplicated)
             await send_metadata(ch_out, context, metadata)
@@ -162,7 +169,14 @@ async def concatenate_actor(
                         site=ReservationSite.CONCATENATE_INPUTS,
                     )
                     del chunks
-                await send_chunk(context, ch_out, merged_chunk, 0, tracer=tracer)
+                await send_chunk(
+                    context,
+                    ch_out,
+                    merged_chunk,
+                    0,
+                    reservation_context=ir_context.channel_reservation_context(),
+                    tracer=tracer,
+                )
 
         await ch_out.drain(context)
 

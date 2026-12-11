@@ -2033,6 +2033,9 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/test_reductions.py::test_sum_skipna_object[False]": "Inherent cudf.pandas None-vs-NaN difference for object-dtype null (skipna logic is correct)",
     "tests/groupby/test_timegrouper.py::TestGroupBy::test_groupby_with_timegrouper": "TODO: Add a reason for failure",
     "tests/groupby/test_timegrouper.py::TestGroupBy::test_scalar_call_versus_list_call": "TODO: Add a reason for failure",
+    "tests/indexes/base_class/test_formats.py::TestIndexRendering::test_repr_is_valid_construction_code": "Index is absent from the lazy pandas module namespace used to evaluate its repr"
+    if PANDAS_GE_31
+    else None,
     "tests/indexes/base_class/test_indexing.py::test_getitem_boolean_ea_indexer": "TODO: Fails starting with pandas version 3.1.1 (existing boolean extension indexer loses the expected RangeIndex subtype, also on unchanged main with pandas 3.0.6)"
     if PANDAS_GE_31
     else None,
@@ -7786,7 +7789,6 @@ NODEIDS_TO_SKIP: dict[str, str] = {
     "tests/groupby/test_timegrouper.py::TestGroupBy::test_pyarrow_index_retention": "Tests private pandas APIs, for example the _grouper attribute",
     "tests/groupby/transform/test_transform.py::test_transform_fastpath_raises": "Tests private pandas APIs, for example the _define_paths attribute",
     "tests/indexes/base_class/test_constructors.py::TestIndexConstructor::test_constructor_not_read_only": "Tests private pandas APIs, for example the _values attribute",
-    "tests/indexes/base_class/test_formats.py::TestIndexRendering::test_repr_is_valid_construction_code": "Inspects the lazy pandas module __dict__ with vars(pandas)",
     "tests/indexes/base_class/test_formats.py::TestIndexRendering::test_summary_bug": "Tests private pandas APIs, for example the _summary attribute",
     "tests/indexes/base_class/test_setops.py::TestIndexSetOps::test_setops_preserve_object_dtype": "Tests private pandas APIs, for example the _union attribute",
     "tests/indexes/categorical/test_category.py::TestCategoricalIndex2::test_engine_type[int16-Int16Engine]": "Tests private pandas APIs, for example the _engine attribute",

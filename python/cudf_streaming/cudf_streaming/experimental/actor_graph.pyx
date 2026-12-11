@@ -272,6 +272,28 @@ async def _map_chunks(ctx, ch_in, ch_out, evaluate, transform_metadata, metadata
         del result
 
 
+cdef class _MapFactory:
+    cdef object _bind
+    cdef cpp_bool _has_metadata_policy
+
+    def __cinit__(self, bind, preserve_metadata, transform_metadata):
+        if transform_metadata is not None and (preserve_metadata or not callable(transform_metadata)):
+            raise ValueError("Choose either preserve_metadata or a metadata transform")
+        self._bind = bind
+        self._has_metadata_policy = transform_metadata is not None or bool(preserve_metadata)
+
+    cdef void _validate(self, bint has_input, bint has_output, bint has_ids, MetadataMode mode) except *:
+        if not has_input or not has_output or has_ids:
+            raise ValueError("Map needs an input, an output, and no collective IDs")
+        if mode == MetadataMode.SINGLE_MESSAGE_FIRST and not self._has_metadata_policy:
+            raise ValueError("Metadata-first map needs a metadata policy")
+
+    def __call__(self, Context ctx not None, Channel ch_in, Channel ch_out, ids,
+                 MetadataMode metadata_mode):
+        self._validate(ch_in is not None, ch_out is not None, bool(ids), metadata_mode)
+        return self._bind(ctx, ch_in, ch_out, ids, metadata_mode)
+
+
 def map(evaluate, *, preserve_metadata=False, transform_metadata=None):
     """Apply an async evaluator to each chunk, keeping its sequence number.
 
@@ -285,19 +307,11 @@ def map(evaluate, *, preserve_metadata=False, transform_metadata=None):
     """
     if not callable(evaluate):
         raise TypeError("Map evaluator must be callable")
-    if transform_metadata is not None and (preserve_metadata or not callable(transform_metadata)):
-        raise ValueError("Choose either preserve_metadata or a metadata transform")
 
     def bind(ctx, ch_in, ch_out, ids, metadata_mode):
-        if ch_in is None or ch_out is None or ids:
-            raise ValueError("Map needs an input, an output, and no collective IDs")
-        if metadata_mode == MetadataMode.SINGLE_MESSAGE_FIRST and not (
-            preserve_metadata or transform_metadata is not None
-        ):
-            raise ValueError("Metadata-first map needs a metadata policy")
         return _map_chunks(ctx, ch_in, ch_out, evaluate, transform_metadata, metadata_mode)
 
-    return bind
+    return _MapFactory(bind, preserve_metadata, transform_metadata)
 
 
 cdef class _SyncMap:
@@ -385,14 +399,8 @@ def map_sync(evaluate, *, estimate_bytes, preserve_metadata=False, transform_met
     """
     if not callable(evaluate) or not callable(estimate_bytes):
         raise TypeError("Map evaluator and memory estimate must be callable")
-    if transform_metadata is not None and (preserve_metadata or not callable(transform_metadata)):
-        raise ValueError("Choose either preserve_metadata or a metadata transform")
 
     def bind(Context ctx, ch_in, ch_out, ids, metadata_mode):
-        if metadata_mode == MetadataMode.SINGLE_MESSAGE_FIRST and not (
-            preserve_metadata or transform_metadata is not None
-        ):
-            raise ValueError("Metadata-first map needs a metadata policy")
         cdef _SyncMap state = _SyncMap()
         state.context = ctx
         state.evaluate = evaluate
@@ -406,7 +414,7 @@ def map_sync(evaluate, *, estimate_bytes, preserve_metadata=False, transform_met
         )
         return factory(ctx, ch_in, ch_out, ids, metadata_mode)
 
-    return bind
+    return _MapFactory(bind, preserve_metadata, transform_metadata)
 
 
 @define_actor()
@@ -502,7 +510,7 @@ cdef class ActorGraphBuilder:
     def add(self, factory, DataReference input=None, *, output=None, size_t collective_id_count=0):
         """Register an actor and return its output reference, if it has one.
 
-        Use ``collective_id_count`` for custom callables. Native factories declare
+        Use ``collective_id_count`` for custom callables. Built-in factories declare
         their own input, output, and collective ID requirements.
         """
         cdef const cpp_data_reference* reference = NULL
@@ -511,7 +519,13 @@ cdef class ActorGraphBuilder:
         cdef DataReference result
         if not callable(factory):
             raise TypeError("Actor factory must be callable")
-        if isinstance(factory, _NativeFactory):
+        if isinstance(factory, _MapFactory):
+            (<_MapFactory>factory)._validate(
+                input is not None, output is None or bool(output),
+                collective_id_count != 0, self._metadata_mode,
+            )
+            output = True
+        elif isinstance(factory, _NativeFactory):
             spec = (<_NativeFactory>factory)._spec.get()
             if spec == NULL:
                 raise ValueError("Uninitialized native factory")

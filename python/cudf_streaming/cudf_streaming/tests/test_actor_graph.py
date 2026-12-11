@@ -107,6 +107,39 @@ def test_builder_initialization_and_output_binding(context):
     assert set(completed) == {"source", "sink"}
 
 
+@pytest.mark.parametrize("synchronous", [False, True])
+def test_builder_validates_builtin_maps(synchronous, tmp_path):
+    async def evaluate(ctx, chunk, metadata):
+        return chunk
+
+    def evaluate_sync(ctx, chunk, metadata):
+        return chunk
+
+    def actor(**kwargs):
+        if synchronous:
+            return map_sync(
+                evaluate_sync, estimate_bytes=lambda _: 0, **kwargs
+            )
+        return map(evaluate, **kwargs)
+
+    builder = ActorGraphBuilder(
+        metadata_mode=MetadataMode.SINGLE_MESSAGE_FIRST
+    )
+    rows = builder.add(parquet_scan([]))
+    valid_map = actor(preserve_metadata=True)
+    with pytest.raises(ValueError, match="needs an input"):
+        builder.add(valid_map)
+    with pytest.raises(ValueError, match="an output"):
+        builder.add(valid_map, rows, output=False)
+    with pytest.raises(ValueError, match="no collective IDs"):
+        builder.add(valid_map, rows, collective_id_count=1)
+    with pytest.raises(ValueError, match="needs a metadata policy"):
+        builder.add(actor(), rows)
+    mapped = builder.add(valid_map, rows)
+    builder.add(parquet_directory_sink(tmp_path, ["key"]), mapped)
+    builder.build()
+
+
 @pytest.mark.parametrize("fails_in_native", [True, False])
 def test_mixed_actor_failure_keeps_context_usable(
     context, tmp_path, fails_in_native

@@ -184,7 +184,8 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
 
   parquet_filter_normalizer(std::optional<std::reference_wrapper<ast::expression const>> expr,
                             table_metadata const& metadata,
-                            bool case_sensitive_names);
+                            bool case_sensitive_names,
+                            nan_semantics semantics);
 
   /**
    * @copydoc ast::detail::expression_transformer::visit(ast::literal const& )
@@ -244,6 +245,16 @@ class parquet_filter_normalizer : public ast::detail::expression_transformer {
    */
   [[nodiscard]] std::reference_wrapper<ast::expression const> negate(
     ast::expression const& operand);
+
+  /**
+   * @brief Sets the NaN semantics of every converted operation, so that the converted root has it
+   *
+   * @throws std::invalid_argument if `expr` sets NaN semantics other than `semantics`
+   *
+   * @param expr Input filter expression
+   * @param semantics NaN semantics of the reader options
+   */
+  void set_nan_semantics(ast::expression const& expr, nan_semantics semantics);
 
   column_path_map<size_type> _column_name_to_index;
   std::optional<std::reference_wrapper<ast::expression const>> _converted_expr;
@@ -396,8 +407,24 @@ class parquet_expression_simplifier {
    */
   void validate_column_reference(ast::column_reference const& col_ref) const;
 
+  /**
+   * @brief Wraps a membership expression for `col == literal` so that a chunk is kept for a `NaN`
+   * literal under `nan_semantics::TOTALLY_ORDERED`
+   *
+   * Bloom filters and dictionaries cannot find a `NaN`, which equals itself under this setting.
+   *
+   * @param col_ref Column being compared
+   * @param literal Literal being compared against
+   * @param membership Membership expression, already pushed onto the tree
+   * @return The guarded membership expression
+   */
+  [[nodiscard]] ast::expression const& push_nan_equality_guard(ast::column_reference const& col_ref,
+                                                               ast::literal const& literal,
+                                                               ast::expression const& membership);
+
   std::span<cudf::data_type const> _output_dtypes;
   ast::tree _tree;
+  nan_semantics _nan_semantics{nan_semantics::DEFAULT};  ///< Setting of the root expression
 
  private:
   /**

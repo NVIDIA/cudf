@@ -1420,7 +1420,8 @@ class dictionary_expression_converter final : public parquet_expression_simplifi
     // For EQUAL operator, evaluate boolean is_true(value) expression as IDENTITY(value)
     // The value indicates if the row group should be kept (if the literal is present in the
     // hash set)
-    return _tree.push(ast::operation{ast_operator::IDENTITY, value});
+    return push_nan_equality_guard(
+      col_ref, literal, _tree.push(ast::operation{ast_operator::IDENTITY, value}));
   }
 
  private:

@@ -3063,3 +3063,48 @@ TEST_F(HybridScanFiltersTest, FilterRowGroupsWithBloomFiltersValidatesBitsets)
                  spans(15, 32), row_groups, options, stream),
                std::invalid_argument);
 }
+
+TEST_F(HybridScanFiltersTest, FilterRowGroupsWithMembershipEqualNaN)
+{
+  using T = float;
+
+  // 4 row groups with dictionary pages and no NaN
+  auto const& file_buffer = std::get<1>(create_parquet_with_stats<T, 1>());
+
+  auto const stream  = cudf::get_default_stream();
+  auto const mr      = cudf::get_current_device_resource_ref();
+  auto nan_value     = cudf::numeric_scalar<T>(std::numeric_limits<T>::quiet_NaN(), true, stream);
+  auto nan           = cudf::ast::literal(nan_value);
+  auto col_ref       = cudf::ast::column_name_reference("col0");
+  auto filter        = cudf::ast::operation(cudf::ast::ast_operator::EQUAL, col_ref, nan);
+  auto const options = cudf::io::parquet_reader_options::builder().filter(filter).build();
+
+  auto const datasource    = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(file_buffer.data()), file_buffer.size()));
+  auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
+  auto const reader =
+    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer_buffer, options);
+  auto const row_groups = reader->all_row_groups(options);
+  ASSERT_EQ(row_groups.size(), 4);
+
+  // An all-zero bloom filter bitset per row group, which holds no values
+  auto const buffer = cudf::detail::make_zeroed_device_buffer<uint8_t>(64, stream, mr);
+  auto const bitsets =
+    std::vector<cudf::device_span<uint8_t const>>(row_groups.size(), {buffer.data(), 64});
+
+  // Bloom filters and dictionaries cannot find a NaN, so `col0 == NaN` keeps every row group only
+  // with TOTALLY_ORDERED, where a NaN equals a NaN literal
+  for (auto const semantics :
+       {cudf::nan_semantics::UNORDERED, cudf::nan_semantics::TOTALLY_ORDERED}) {
+    auto const nan_options =
+      cudf::io::parquet_reader_options::builder().filter(filter).nan_semantics(semantics).build();
+    auto const expected = semantics == cudf::nan_semantics::TOTALLY_ORDERED
+                            ? row_groups
+                            : std::vector<cudf::size_type>{};
+    EXPECT_EQ(
+      reader->filter_row_groups_with_bloom_filters(bitsets, row_groups, nan_options, stream),
+      expected);
+    EXPECT_EQ(filter_row_groups_with_dictionaries(*datasource, *reader, nan_options, stream, mr),
+              expected);
+  }
+}

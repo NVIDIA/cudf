@@ -673,8 +673,8 @@ reader_impl::reader_impl(std::size_t chunk_read_limit,
   // Save the normalized output filter for `preprocess_file()` and `finalize_output()`.
   table_metadata metadata;
   populate_metadata(metadata);
-  _expr_conv =
-    parquet_filter_normalizer(options.get_filter(), metadata, _options.case_sensitive_names);
+  _expr_conv = parquet_filter_normalizer(
+    options.get_filter(), metadata, _options.case_sensitive_names, options.get_nan_semantics());
 }
 
 void reader_impl::prepare_data(read_mode mode)

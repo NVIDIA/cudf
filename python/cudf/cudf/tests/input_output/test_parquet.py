@@ -7156,6 +7156,79 @@ def test_pyarrow_range_writer_replacing_unreadable_fragments(
         assert original.read_bytes() == b"invalid footer"
 
 
+@pytest.mark.parametrize("flavor", [None, "hive", "filename"])
+@pytest.mark.parametrize(
+    "basename", ["part-0", "part-1", "part-2", "part-01", "other"]
+)
+def test_pyarrow_overwrite_matching_basename(tmp_path, flavor, basename):
+    import pyarrow.dataset as ds
+
+    directory = tmp_path / "region=a" if flavor == "hive" else tmp_path
+    directory.mkdir(exist_ok=True)
+    prefix = "a_" if flavor == "filename" else ""
+    old = directory / f"{prefix}{basename}.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(10, 12, 2)).to_parquet(old)
+    original = old.read_bytes()
+    data = {"v": [2, 3, 5]}
+    if flavor:
+        data["region"] = ["a", "a", "a"]
+    frame = cudf.DataFrame(data, index=cudf.Index([11, 13, 17], name="labels"))
+    options = {
+        "engine": "pyarrow",
+        "index": True,
+        "basename_template": "part-{i}.parquet",
+        "existing_data_behavior": "overwrite_or_ignore",
+        "max_rows_per_file": 2,
+        "row_group_size": 2,
+    }
+    if flavor:
+        options["partitioning"] = ds.partitioning(
+            pa.schema([("region", pa.string())]), flavor=flavor
+        )
+    if basename in {"part-0", "part-1"}:
+        frame.to_parquet(tmp_path, **options)
+        result = (
+            pq.read_table(directory, partitioning=None)
+            .to_pandas()
+            .sort_index()
+        )
+        expected = pd.DataFrame(
+            {"v": [2, 3, 5]}, index=pd.Index([11, 13, 17], name="labels")
+        )
+        pd.testing.assert_frame_equal(result, expected)
+    else:
+        with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+            frame.to_parquet(tmp_path, **options)
+        assert {part: part.read_bytes() for part in directory.iterdir()} == {
+            old: original
+        }
+
+
+@pytest.mark.parametrize("directory", ["region=b", "region=missing"])
+def test_pyarrow_overwrite_keeps_unwritten_partition_file(tmp_path, directory):
+    location = tmp_path / directory
+    location.mkdir()
+    old = location / "part-1.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(10, 12, 2)).to_parquet(old)
+    original = old.read_bytes()
+    frame = cudf.DataFrame(
+        {"region": ["a", "a", "a", "b"], "v": [1, 2, 3, 4]},
+        index=cudf.Index([11, 13, 17, 19], name="labels"),
+    )
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        frame.to_parquet(
+            tmp_path,
+            engine="pyarrow",
+            partition_cols=["region"],
+            basename_template="part-{i}.parquet",
+            max_rows_per_file=2,
+            row_group_size=2,
+        )
+    assert {
+        part: part.read_bytes() for part in tmp_path.rglob("*.parquet")
+    } == {old: original}
+
+
 @pytest.mark.parametrize("physical_index", [False, True])
 def test_pyarrow_range_write_without_directory_creation(
     tmp_path, physical_index

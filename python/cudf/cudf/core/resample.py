@@ -37,7 +37,14 @@ class _Resampler(GroupBy):
         ):
             # pandas interprets tuples as deprecated multi-column selection,
             # including when a tuple is also a genuine column label.
-            result = DataFrameResampler(self.obj[list(key)], self.grouping)
+            selected = self.obj[list(key)]
+            if len(selected) != len(self.obj):
+                # pandas can treat a boolean tuple as a row mask while
+                # retaining the original bins. Aggregation is pandas-specific.
+                raise NotImplementedError(
+                    "Boolean tuple selection changes the resampler's row count"
+                )
+            result = DataFrameResampler(selected, self.grouping)
             _warn_pandas_31_deprecation(
                 "Passing a tuple to __getitem__ is deprecated and "
                 "will raise a KeyError in a future version. Use a list instead."

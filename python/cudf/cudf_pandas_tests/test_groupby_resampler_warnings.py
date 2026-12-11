@@ -76,3 +76,25 @@ def test_groupby_duplicate_level_name_warning(monkeypatch):
         recorded.append([(type(w.message), str(w.message)) for w in caught])
     assert recorded[0] == recorded[1]
     assert_eq(results[0], results[1]._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
+@pytest.mark.parametrize(
+    "rows, freq, error",
+    [(2, "2D", None), (2, "1D", IndexError), (3, "2D", ValueError)],
+)
+def test_resampler_tuple_boolean_labels(rows, freq, error):
+    def select(module):
+        data = {True: range(rows), False: range(5, 5 + rows)}
+        frame = module.DataFrame(
+            data, index=module.date_range("2024-01-01", periods=rows)
+        )
+        with pytest.warns(pd.errors.Pandas4Warning, match="tuple"):
+            return frame.resample(freq)[(False, True)].sum()
+
+    if error is None:
+        assert_eq(select(pd), select(xpd)._fsproxy_slow, check_freq=False)
+    else:
+        for module in (pd, xpd):
+            with pytest.raises(error):
+                select(module)

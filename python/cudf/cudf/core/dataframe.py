@@ -7270,8 +7270,13 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         ):
             columns = source._columns
             if not all(col.dtype == columns[0].dtype for col in columns):
-                common_dtype = find_common_type([col.dtype for col in columns])
-                columns = tuple(col.astype(common_dtype) for col in columns)
+                # Booleans participate as zero and one in numeric moments.
+                moment_dtype = (
+                    np.dtype("float64")
+                    if any(col.dtype.kind == "b" for col in columns)
+                    else find_common_type([col.dtype for col in columns])
+                )
+                columns = tuple(col.astype(moment_dtype) for col in columns)
             return getattr(concat_columns(columns), op)(**kwargs)
         elif reduction_axis == 1:
             return source._apply_cupy_method_axis_1(op, **kwargs)

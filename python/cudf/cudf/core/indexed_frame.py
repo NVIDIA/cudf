@@ -1879,6 +1879,11 @@ class IndexedFrame(Frame):
         -------
         Series or scalar
 
+        Notes
+        -----
+        A DataFrame reduction with ``axis=None`` combines the selected
+        numeric columns into one column with at most 2,147,483,647 values.
+
         Examples
         --------
         **Series**
@@ -1934,6 +1939,11 @@ class IndexedFrame(Frame):
         Returns
         -------
         Series
+
+        Notes
+        -----
+        A DataFrame reduction with ``axis=None`` combines the selected
+        numeric columns into one column with at most 2,147,483,647 values.
 
         Examples
         --------

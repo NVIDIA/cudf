@@ -71,3 +71,8 @@ def _warn_pandas_31_deprecation(message: str) -> None:
             stacklevel += 1
             frame = frame.f_back
         warnings.warn(message, pd.errors.Pandas4Warning, stacklevel=stacklevel)
+
+
+_reindex_promotion_warning = ContextVar(
+    "_reindex_promotion_warning", default=_warn_pandas_31_deprecation
+)

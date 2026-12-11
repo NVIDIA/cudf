@@ -10,7 +10,6 @@ import operator
 import os
 import pickle
 import re
-import warnings
 from collections import deque
 from functools import cached_property
 
@@ -49,6 +48,7 @@ import cudf
 from cudf.core._compat import PANDAS_GE_31
 from cudf.core.dataframe import _resolve_join_suffixes
 from cudf.options import _env_get_bool
+from cudf.utils._warnings import _reindex_promotion_warning
 
 from ... import testing as cudf_testing
 from ..annotation import nvtx
@@ -275,36 +275,24 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 
 
 def _fast_reindex(obj, *args, **kwargs):
-    if not PANDAS_GE_31 or not isinstance(kwargs.get("fill_value"), str):
+    if (
+        not PANDAS_GE_31
+        or not isinstance(kwargs.get("fill_value"), str)
+        or _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False)
+    ):
         return obj.reindex(*args, **kwargs)
-    # pandas emits the promotion warnings itself when the GPU call falls back.
-    # Preserve the caller's filters and every other warning.
+    # pandas emits promotion warnings itself on fallback. Delay only these
+    # warnings until the GPU operation succeeds.
+    messages = []
+    token = _reindex_promotion_warning.set(messages.append)
     try:
-        with warnings.catch_warnings(record=True) as caught:
-            return obj.reindex(*args, **kwargs)
-    except Exception:
-        if not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
-            caught[:] = [
-                w
-                for w in caught
-                if not (
-                    w.category is pd.errors.Pandas4Warning
-                    and str(w.message).startswith(
-                        "reindexing with a fill_value"
-                    )
-                )
-            ]
-        raise
+        result = obj.reindex(*args, **kwargs)
     finally:
-        for warning in caught:
-            warnings.showwarning(
-                warning.message,
-                warning.category,
-                warning.filename,
-                warning.lineno,
-                file=warning.file,
-                line=warning.line,
-            )
+        _reindex_promotion_warning.reset(token)
+    warn_promotion = _reindex_promotion_warning.get()
+    for message in messages:
+        warn_promotion(message)
+    return result
 
 
 def _check_arrow_timezone_cast(result):

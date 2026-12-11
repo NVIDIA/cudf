@@ -847,11 +847,11 @@ class DatetimeColumn(TemporalBaseColumn):
             and cudf.get_option("mode.pandas_compatible")
             and not isinstance(self.dtype, pd.ArrowDtype)
         ):
-            # Consume escaped percent pairs before translating nanoseconds.
+            # libcudf retains the previous fractional width for bare %f.
+            # Give each pandas directive its own width and keep %% literal.
+            directives = {"%%": "%%", "%N": "%9f", "%f": "%6f"}
             format = re.sub(
-                r"%%|%N",
-                lambda match: "%9f" if match[0] == "%N" else "%%",
-                format,
+                r"%[%Nf]", lambda match: directives[match[0]], format
             )
         if re.search("%[aAbB]", format):
             names = self._strftime_names

@@ -4246,7 +4246,7 @@ class DatetimeProperties(BaseDatelikeProperties):
     2    2
     dtype: int16
     >>> weekday_series = cudf.Series(pd.date_range("2000-01-01", periods=3,
-    ...     freq="q"))
+    ...     freq="QE"))
     >>> weekday_series
     0   2000-03-31
     1   2000-06-30
@@ -5238,7 +5238,7 @@ class DatetimeProperties(BaseDatelikeProperties):
         >>> import cudf
         >>> import pandas as pd
         >>> weekday_series = cudf.Series(pd.date_range("2000-01-01", periods=3,
-        ...      freq="q"))
+        ...      freq="QE"))
         >>> weekday_series.dt.strftime("%Y-%m-%d")
         >>> weekday_series
         0   2000-03-31

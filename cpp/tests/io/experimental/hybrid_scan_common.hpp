@@ -16,11 +16,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -29,6 +28,7 @@
 #include <functional>
 #include <memory>
 #include <random>
+#include <span>
 #include <utility>
 #include <vector>
 
@@ -64,7 +64,7 @@ struct multifile_inputs {
  * @brief Device buffers and spans from multiple input sources
  */
 struct multisource_device_data {
-  std::vector<rmm::device_buffer> buffers;
+  std::vector<cuda::device_buffer<uint8_t>> buffers;
   std::vector<std::vector<cudf::device_span<uint8_t const>>> per_source_spans;
   std::vector<cudf::device_span<uint8_t const>> flat_spans;
 };
@@ -74,6 +74,18 @@ struct multisource_device_data {
  */
 [[nodiscard]] cudf::io::source_info build_source_info(
   std::vector<std::vector<char>> const& file_buffers);
+
+/**
+ * @brief Deep copy shared Parquet file metadata into owned `FileMetaData`
+ */
+[[nodiscard]] std::vector<cudf::io::parquet::FileMetaData> copy_parquet_metadatas(
+  std::span<std::shared_ptr<cudf::io::parquet::FileMetaData const> const> metadatas);
+
+/**
+ * @brief Parse the footers of all sources into shareable multi-file metadata
+ */
+[[nodiscard]] cudf::io::parquet::experimental::hybrid_scan_multifile_metadata
+make_multifile_metadata(multifile_inputs const& inputs);
 
 /**
  * @brief Fetch and set up page indexes for all sources in a multifile reader
@@ -97,7 +109,7 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
   std::pair<std::vector<cudf::io::text::byte_range_info>, std::vector<cudf::size_type>> const&
     byte_ranges_and_source_map,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Concatenate a vector of tables and return the resultant table
@@ -111,10 +123,10 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
 [[nodiscard]] std::unique_ptr<cudf::table> concatenate_tables(
   std::vector<std::unique_ptr<cudf::table>>&& tables,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
- * @brief Creates a table and writes it to Parquet host buffer with column level statistics
+ * @brief Reuse an encoded statistics fixture instead of rebuilding it for each hybrid-scan test
  *
  * This function creates a table with three columns:
  * - col0: ascending T values
@@ -141,18 +153,27 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
  * @note `column_order` must be a permutation of {0, 1, 2}; passing a non-permutation (e.g.
  *       {0, 0, 1}) is undefined behavior.
  *
- * @return Tuple of table and Parquet host buffer
+ * @note Cached fixtures use the current device memory resource when first created. That resource
+ * and the stream must remain alive until the GTest environment teardown releases the fixtures;
+ * test-local streams and resources are unsafe.
+ *
+ * @return Reference to the shared table and Parquet host buffer, owned by the GTest
+ * environment until teardown
  */
 template <typename T,
           size_t NumTableConcats,
           bool IsConstantStrings = true,
           bool IsNullable        = false>
-[[nodiscard]] std::pair<std::unique_ptr<cudf::table>, std::vector<char>> create_parquet_with_stats(
-  cudf::size_type str_col_value             = 100,
-  cudf::io::compression_type compression    = cudf::io::compression_type::AUTO,
-  std::vector<std::string> column_names     = {"col0", "col1", "col2"},
-  std::vector<cudf::size_type> column_order = {0, 1, 2},
-  cuda::stream_ref stream                   = cudf::get_default_stream());
+// The returned reference belongs to the cache, not to any temporary argument.
+#if __has_cpp_attribute(gnu::no_dangling)
+[[gnu::no_dangling]]
+#endif
+[[nodiscard]] std::pair<std::unique_ptr<cudf::table const>, std::vector<char>> const&
+create_parquet_with_stats(cudf::size_type str_col_value          = 100,
+                          cudf::io::compression_type compression = cudf::io::compression_type::AUTO,
+                          std::vector<std::string> column_names  = {"col0", "col1", "col2"},
+                          std::vector<cudf::size_type> column_order = {0, 1, 2},
+                          cuda::stream_ref stream                   = cudf::get_default_stream());
 
 /**
  * @brief Prune row groups using column chunk dictionaries via the single-file hybrid scan reader
@@ -164,7 +185,7 @@ template <typename T,
   cudf::io::parquet::experimental::hybrid_scan_reader& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Prune row groups using column chunk dictionaries via the multi-file hybrid scan reader
@@ -176,4 +197,4 @@ template <typename T,
   cudf::io::parquet::experimental::hybrid_scan_multifile& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);

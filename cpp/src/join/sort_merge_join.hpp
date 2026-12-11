@@ -15,8 +15,6 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 #include <cuda/stream>
 
@@ -52,11 +50,14 @@ class sort_merge_join {
    * @param is_right_sorted Enum to indicate if right table is pre-sorted
    * @param compare_nulls Controls whether null join-key values should match or not
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources: the output resource backs the preprocessed right table, which
+   * lives as long as this object; the temporary resource backs construction scratch
    */
   sort_merge_join(table_view const& right,
                   sorted is_right_sorted,
                   null_equality compare_nulls,
-                  cuda::stream_ref stream);
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr);
 
   /**
    * @brief Returns the row indices for an inner join.
@@ -64,10 +65,10 @@ class sort_merge_join {
    * @param left The left table
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
-   * @return A pair of device vectors [`left_indices`, `right_indices`]
+   * @return A pair of device buffers [`left_indices`, `right_indices`]
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   inner_join(table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr) const;
 
   /**
@@ -76,10 +77,10 @@ class sort_merge_join {
    * @param left The left table
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
-   * @return A pair of device vectors [`left_indices`, `right_indices`]
+   * @return A pair of device buffers [`left_indices`, `right_indices`]
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   left_join(table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr) const;
 
   /**
@@ -100,10 +101,10 @@ class sort_merge_join {
    * @param context The partition context containing match information and partition bounds
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
-   * @return A pair of device vectors [`left_indices`, `right_indices`]
+   * @return A pair of device buffers [`left_indices`, `right_indices`]
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_inner_join(cudf::join_partition_context const& context,
                          cuda::stream_ref stream,
                          cudf::memory_resources mr) const;
@@ -137,50 +138,58 @@ class sort_merge_join {
      * @param compare_nulls Controls whether null join-key values should match or not
      * @param is_sorted Enum to indicate if the table is pre-sorted
      * @param stream CUDA stream used for device memory operations and kernel launches
+     * @param mr Memory resources: the output resource backs the state kept in this table
      * @return A preprocessed_table ready for join operations
      */
     static preprocessed_table create(table_view const& table,
                                      null_equality compare_nulls,
                                      sorted is_sorted,
-                                     cuda::stream_ref stream);
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr);
 
     /**
      * @brief Mark rows in unprocessed table with nulls at root or child levels by populating the
      * _validity_mask
      *
      * @param stream CUDA stream used for device memory operations and kernel launches
+     * @param mr Memory resources: the output resource backs the state kept in this table
      */
-    void populate_nonnull_filter(cuda::stream_ref stream);
+    void populate_nonnull_filter(cuda::stream_ref stream, cudf::memory_resources mr);
 
     /**
      * @brief Apply _validity_mask to the _table_view to create a null-free table
      *
      * @param stream CUDA stream used for device memory operations and kernel launches
+     * @param mr Memory resources: the output resource backs the state kept in this table
      */
-    void apply_nonnull_filter(cuda::stream_ref stream);
+    void apply_nonnull_filter(cuda::stream_ref stream, cudf::memory_resources mr);
 
     /**
      * @brief Pre-process the unprocessed table when null equality is set to unequal
      *
      * @param stream CUDA stream used for device memory operations and kernel launches
+     * @param mr Memory resources: the output resource backs the state kept in this table
      */
-    void preprocess_unprocessed_table(cuda::stream_ref stream);
+    void preprocess_unprocessed_table(cuda::stream_ref stream, cudf::memory_resources mr);
 
     /**
      * @brief Compute sorted ordering of the processed table
      *
      * @param stream CUDA stream used for device memory operations and kernel launches
+     * @param mr Memory resources: the output resource backs the state kept in this table
      */
-    void compute_sorted_order(cuda::stream_ref stream);
+    void compute_sorted_order(cuda::stream_ref stream, cudf::memory_resources mr);
 
     /**
      * @brief Create mapping from processed table indices to unprocessed table indices
      *
      * @param stream CUDA stream used for device memory operations and kernel launches
-     * @return A device vector containing the mapping from processed table indices to unprocessed
+     * @param mr Memory resources used to allocate the returned mapping and temporaries
+     * @return A device buffer containing the mapping from processed table indices to unprocessed
      * table indices
      */
-    cuda::device_buffer<size_type> map_table_to_unprocessed(cuda::stream_ref stream) const;
+    cuda::device_buffer<size_type> map_table_to_unprocessed(cuda::stream_ref stream,
+                                                            cudf::memory_resources mr) const;
   };
 
   /**
@@ -230,11 +239,13 @@ class sort_merge_join {
    * result
    * @param larger_indices Indices for the larger processed table used to construct the join result
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources; only the temporary resource is used
    */
   void postprocess_indices(preprocessed_table const& preprocessed_left,
                            device_span<size_type> smaller_indices,
                            device_span<size_type> larger_indices,
-                           cuda::stream_ref stream) const;
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr) const;
 
   /**
    * @brief Core merge operation implementation for the sort-merge join algorithm.
@@ -244,13 +255,15 @@ class sort_merge_join {
    * @param left_view The preprocessed left table view
    * @param op The merge operation functor to execute during the merge
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources; only the temporary resource is used
    * @return The result of the merge operation as defined by the MergeOperation functor
    */
   template <typename MergeOperation>
   auto invoke_merge(table_view right_view,
                     table_view left_view,
                     MergeOperation&& op,
-                    cuda::stream_ref stream) const;
+                    cuda::stream_ref stream,
+                    cudf::memory_resources mr) const;
 };
 
 }  // namespace detail

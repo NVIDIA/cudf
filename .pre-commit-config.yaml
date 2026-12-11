@@ -33,6 +33,13 @@ repos:
             ^python/cudf/cudf/tests/data/vocab.txt
           )
       - id: check-xml
+      - id: check-json
+        files: ^cpp/.*[.]json$
+        exclude: ^cpp/examples/nested_types/example[.]json$
+      - id: pretty-format-json
+        files: ^cpp/.*[.]json$
+        exclude: ^cpp/examples/nested_types/example[.]json$
+        args: ["--autofix", "--indent=2", "--no-sort-keys"]
   - repo: https://github.com/MarcoGorelli/cython-lint
     rev: v0.21.1
     hooks:
@@ -48,6 +55,7 @@ repos:
           "pyarrow-stubs>=19.0",
           "pyarrow>=19.0.0,<24.0.0",  # https://github.com/NVIDIA/cudf/issues/22229
           "pytest>=8.0.0,<9.1.0",
+          "typing_extensions>=4.12.0",
           "rmm-cu12==27.2.*,>=0.0.0a0; sys_platform=='linux'",
           "--extra-index-url=https://pypi.anaconda.org/rapidsai-wheels-nightly/simple/"
         ]

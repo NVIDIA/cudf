@@ -69,7 +69,7 @@ void decode_dictionary_page_headers(
                    chunk_page_offsets.end(),
                    0);
 
-  parquet::kernel_error error_code(stream, mr.as_temporary());
+  cudf::io::kernel_error error_code(stream, mr.as_temporary());
 
   // Decode dictionary page headers, one thread per page
   parquet::detail::decode_page_headers_from_page_data(
@@ -83,7 +83,7 @@ void decode_dictionary_page_headers(
 
   if (auto const error = error_code.value_sync(stream); error != 0) {
     CUDF_FAIL("Parquet header parsing failed with code(s) " +
-              parquet::kernel_error::to_string(error));
+              cudf::io::kernel_error::to_string(error));
   }
 
   // Point each chunk at its dictionary page. A chunk whose span is empty keeps a zeroed page and is
@@ -100,7 +100,7 @@ void decode_dictionary_page_headers(
                        chunk.dict_page = &page;
                      } else if (chunk.compressed_size > 0) {
                        parquet::detail::set_error(
-                         static_cast<parquet::kernel_error::value_type>(
+                         static_cast<cudf::io::kernel_error::value_type>(
                            parquet::detail::decode_error::INVALID_PAGE_TYPE),
                          error_code);
                      }
@@ -108,7 +108,7 @@ void decode_dictionary_page_headers(
 
   if (auto const error = error_code.value_sync(stream); error != 0) {
     CUDF_FAIL("Dictionary page data holds a non-dictionary page, code(s) " +
-              parquet::kernel_error::to_string(error));
+              cudf::io::kernel_error::to_string(error));
   }
 
   pages.device_to_host_async(stream);
@@ -404,12 +404,12 @@ bool hybrid_scan_reader_impl::are_all_rows_pruned(cudf::column_view const& row_m
 {
   CUDF_EXPECTS(row_mask.type().id() == type_id::BOOL8,
                "Input row mask column must be a boolean column");
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref();
-  return cudf::detail::all_of(cuda::counting_iterator<cudf::size_type>{0},
-                              cuda::counting_iterator{row_mask.size()},
-                              is_row_pruned_fn{*column_device_view::create(row_mask, stream)},
-                              stream,
-                              mr.as_temporary());
+  return cudf::detail::all_of(
+    cuda::counting_iterator<cudf::size_type>{0},
+    cuda::counting_iterator{row_mask.size()},
+    is_row_pruned_fn{*column_device_view::create(row_mask, stream, _mr.as_temporary())},
+    stream,
+    _mr.as_temporary());
 }
 
 void hybrid_scan_reader_impl::update_row_mask(cudf::column_view const& in_row_mask,

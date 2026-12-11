@@ -16,6 +16,7 @@
 #include <rapidsmpf/memory/packed_data.hpp>
 #include <rapidsmpf/shuffler/shuffler.hpp>
 
+#include <cstdint>
 #include <memory>
 #include <optional>
 #include <unordered_map>
@@ -34,6 +35,7 @@ namespace cudf_streaming {
  * @param stream CUDA stream used for device memory operations and kernel launches.
  * @param br Buffer resource for memory allocations.
  * @param allow_overbooking If true, allow overbooking (true by default)
+ * @param reservation_context Opaque telemetry context attached to the memory reservation request.
  * @return A vector of each partition and a table that owns the device memory.
  *
  * @throws std::out_of_range if index is `columns_to_hash` is invalid
@@ -50,7 +52,8 @@ partition_and_split(
   std::uint32_t seed,
   cuda::stream_ref stream,
   rapidsmpf::BufferResource* br,
-  rapidsmpf::AllowOverbooking allow_overbooking = rapidsmpf::AllowOverbooking::YES);
+  rapidsmpf::AllowOverbooking allow_overbooking     = rapidsmpf::AllowOverbooking::YES,
+  rapidsmpf::ReservationContext reservation_context = {});
 
 /**
  * @brief Peak device memory (in bytes) required by `partition_and_pack()`.

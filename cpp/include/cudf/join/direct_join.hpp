@@ -53,8 +53,8 @@ namespace CUDF_EXPORT cudf {
  * result of performing an inner join between two tables with `left_keys` and `right_keys` as the
  * join keys.
  */
-[[nodiscard]] CUDF_EXPORT std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
-                                    std::unique_ptr<cuda::device_buffer<size_type>>>
+[[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                        std::unique_ptr<cuda::device_buffer<size_type>>>
 direct_inner_join(column_view const& left_keys,
                   column_view const& right_keys,
                   std::size_t capacity,

@@ -2533,6 +2533,116 @@ def test_csv_category_inference_quoting(dtype, rows, quoting):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+@pytest.mark.parametrize("stage", ["header", "category"])
+@pytest.mark.parametrize("change", ["replace", "rewrite"])
+def test_csv_category_detects_changed_file(
+    tmp_path, monkeypatch, stage, change
+):
+    import pylibcudf as plc
+
+    path = tmp_path / "data.csv"
+    original = "key,cat\n100,1.2-\n200,001\n"
+    updated = "key,cat\n300,2.1-\n400,002\n"
+    path.write_text(original)
+    reader = plc.io.csv.read_csv
+
+    def read_and_change(options):
+        result = reader(options)
+        if path.read_text() == original:
+            if change == "replace":
+                new_path = tmp_path / "new.csv"
+                new_path.write_text(updated)
+                new_path.replace(path)
+            else:
+                path.write_text(updated)
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
+    dtype = [int, "category"] if stage == "header" else {"cat": "category"}
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(OSError, match="CSV source changed"),
+    ):
+        cudf.read_csv(path, dtype=dtype)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize(
+    "version", ["stable", "changed", "unavailable", "one-pass"]
+)
+def test_csv_category_verifies_remote_object(monkeypatch, version):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    filesystem = s3fs.S3FileSystem(anon=True)
+    data = (
+        b"key,cat\n100,1\n200,2\n"
+        if version == "one-pass"
+        else b"key,cat\n100,1.2-\n200,001\n"
+    )
+    source_info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io, "SourceInfo", lambda paths: source_info([data])
+    )
+    etags = iter(["a", "b" if version == "changed" else "a"])
+
+    def info(path, refresh=False):
+        assert refresh
+        assert path == "bucket/data.csv"
+        if version == "one-pass":
+            raise PermissionError
+        return (
+            {"VersionId": "null"}
+            if version == "unavailable"
+            else {"ETag": next(etags)}
+        )
+
+    monkeypatch.setattr(filesystem, "info", info)
+    dtype = {"cat": "category"}
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        if version in {"stable", "one-pass"}:
+            actual = cudf.read_csv(
+                "s3://bucket/data.csv", filesystem=filesystem, dtype=dtype
+            )
+            assert_eq(pd.read_csv(BytesIO(data), dtype=dtype), actual)
+        else:
+            with pytest.raises(OSError, match="CSV source changed"):
+                cudf.read_csv(
+                    "s3://bucket/data.csv", filesystem=filesystem, dtype=dtype
+                )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_category_uses_buffer_snapshot(monkeypatch):
+    import pylibcudf as plc
+
+    original = b"key,cat\n100,1.2-\n200,001\n"
+    updated = b"key,cat\n300,2.1-\n400,002\n"
+    source = BytesIO(original)
+    reader = plc.io.csv.read_csv
+
+    def read_and_change(options):
+        result = reader(options)
+        source.seek(0)
+        source.write(updated)
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
+    dtype = {"cat": "category"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(source, dtype=dtype)
+    assert_eq(pd.read_csv(BytesIO(original), dtype=dtype), actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 @pytest.mark.parametrize("spec", ["scalar", "mapping", "positional"])
 @pytest.mark.parametrize("usecols", [None, [1, 2]])
 @pytest.mark.parametrize(

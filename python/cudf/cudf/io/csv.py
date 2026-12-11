@@ -82,6 +82,34 @@ def _unreadable_compression(path_or_data) -> str | None:
     return None
 
 
+def _csv_path_version(path, filesystem, storage_options):
+    if path.startswith("s3://"):
+        # KvikIO can read S3 paths directly. Bypass fsspec's directory cache
+        # when checking the object that libcudf will reopen.
+        fs, paths = ioutils._get_filesystem_and_paths(
+            path, storage_options, filesystem=filesystem
+        )
+        try:
+            info = fs.info(paths[0], refresh=True)
+        except OSError:
+            # A single-pass read does not need object metadata.
+            return None
+        version = info.get("VersionId")
+        etag = info.get("ETag")
+        return (
+            (version, etag) if etag or version not in (None, "null") else None
+        )
+
+    stat = os.stat(path)
+    return (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+
+
 def _unsupported_compression_error(fmt: str) -> NotImplementedError:
     return NotImplementedError(
         f"cudf's CSV reader cannot decompress {fmt!r} data; libcudf supports "
@@ -274,6 +302,24 @@ def read_csv(
         quoting, plc.io.types.QuoteStyle.MINIMAL
     )
 
+    category_candidates: Collection[DtypeObj]
+    if isinstance(cudf_dtypes, dict):
+        category_candidates = cudf_dtypes.values()
+    elif isinstance(cudf_dtypes, list):
+        category_candidates = cudf_dtypes
+    else:
+        category_candidates = (cudf_dtypes,)
+    has_inferred_categories = any(map(infer_categorical, category_candidates))
+    check_path = has_inferred_categories and isinstance(
+        filepath_or_buffer, str
+    )
+    source_version = (
+        _csv_path_version(filepath_or_buffer, filesystem, storage_options)
+        if check_path
+        else None
+    )
+    if has_inferred_categories and isinstance(filepath_or_buffer, BytesIO):
+        filepath_or_buffer = filepath_or_buffer.getvalue()
     source_info = plc.io.SourceInfo([filepath_or_buffer])
 
     def reader_options(rows, footer, source_range):
@@ -318,9 +364,8 @@ def read_csv(
 
         return options
 
-    if isinstance(cudf_dtypes, list) and any(
-        map(infer_categorical, cudf_dtypes)
-    ):
+    read_header = False
+    if isinstance(cudf_dtypes, list) and has_inferred_categories:
         # libcudf accepts inferred columns in a name-to-dtype mapping. A
         # positional vector would force a parse type for every column.
         if len(cudf_dtypes) == 1:
@@ -328,6 +373,7 @@ def read_csv(
             cudf_dtypes = cudf_dtypes[0]
             dtype = cudf_dtypes
         else:
+            read_header = names is None
             column_names = (
                 [str(name) for name in names]
                 if names is not None
@@ -412,9 +458,23 @@ def read_csv(
             dict.fromkeys(ambiguous, plc.DataType(plc.TypeId.STRING))
         )
         raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
-        for name in ambiguous:
-            if raw._data[name].null_count < df._data[name].null_count:
-                df._data[name] = raw._data[name]
+    if (
+        check_path
+        and (read_header or ambiguous)
+        and (
+            source_version is None
+            or _csv_path_version(
+                filepath_or_buffer, filesystem, storage_options
+            )
+            != source_version
+        )
+    ):
+        raise OSError(
+            "CSV source changed or could not be verified between reads"
+        )
+    for name in ambiguous:
+        if raw._data[name].null_count < df._data[name].null_count:
+            df._data[name] = raw._data[name]
     for name, typ in categorical_columns.items():
         if isinstance(typ, CategoricalDtype) and name in df._data:
             col = df._data[name]

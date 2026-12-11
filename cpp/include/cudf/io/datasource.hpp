@@ -204,6 +204,19 @@ class datasource {
   virtual size_t host_read(size_t offset, size_t size, uint8_t* dst) = 0;
 
   /**
+   * @brief Reads a contiguous byte range into host memory.
+   *
+   * A native remote file uses a single range request, so bytes in the destination
+   * belong to the same response. Other sources use their synchronous host read.
+   *
+   * @param offset Starting byte offset, at most the source size
+   * @param size Maximum number of bytes to read
+   * @param dst Writable host memory of at least the requested size
+   * @return Number of bytes read
+   */
+  size_t host_read_range(size_t offset, size_t size, uint8_t* dst);
+
+  /**
    * @brief Asynchronously reads data from the source into the provided host memory buffer.
    *
    * This function initiates an asynchronous read operation from the data source starting at the
@@ -461,8 +474,6 @@ std::vector<std::unique_ptr<cudf::io::datasource>> make_datasources(source_info 
                                                                     size_t offset            = 0,
                                                                     size_t max_size_estimate = 0);
 
-/** @} */  // end of group
-namespace detail {
 /**
  * @brief Opens a file source and identifies a local non-memory-mapped file.
  *
@@ -473,7 +484,7 @@ namespace detail {
  */
 std::unique_ptr<datasource> make_file_source_with_descriptor(filepath_source const& file,
                                                              int& local_fd);
-}  // namespace detail
 
+/** @} */  // end of group
 }  // namespace io
 }  // namespace CUDF_EXPORT cudf

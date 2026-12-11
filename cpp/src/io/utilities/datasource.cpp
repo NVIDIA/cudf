@@ -387,6 +387,11 @@ class remote_file_source : public kvikio_source<kvikio::RemoteHandle> {
 
   ~remote_file_source() override = default;
 
+  size_t read_range(size_t offset, size_t size, uint8_t* dst)
+  {
+    return _kvikio_handle.read(dst, size, offset);
+  }
+
   /**
    * @brief Checks if a path has a URL scheme format that could indicate a remote resource
    *
@@ -496,10 +501,24 @@ std::unique_ptr<datasource> datasource::create(std::string const& filepath,
   return open_file_source(filepath, offset, max_size_estimate, known_size, local_fd);
 }
 
-std::unique_ptr<datasource> detail::make_file_source_with_descriptor(filepath_source const& file,
-                                                                     int& local_fd)
+std::unique_ptr<datasource> make_file_source_with_descriptor(filepath_source const& file,
+                                                             int& local_fd)
 {
   return open_file_source(file.path, 0, 0, file.size, local_fd);
+}
+
+size_t datasource::host_read_range(size_t offset, size_t size, uint8_t* dst)
+{
+  auto const length = this->size();
+  CUDF_EXPECTS(offset <= length, "Invalid file offset", std::out_of_range);
+  size = std::min(size, length - offset);
+  if (size == 0) { return 0; }
+#ifdef CUDF_KVIKIO_REMOTE_IO
+  if (auto* remote = dynamic_cast<remote_file_source*>(this)) {
+    return remote->read_range(offset, size, dst);
+  }
+#endif
+  return host_read(offset, size, dst);
 }
 
 std::unique_ptr<datasource> datasource::create(cudf::host_span<std::byte const> buffer)

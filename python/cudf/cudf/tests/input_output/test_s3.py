@@ -230,6 +230,76 @@ def test_csv_categories_from_rerouted_file(
     assert_eq(replacement if requested == "named" else expected, actual)
 
 
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("supports_fallocate", [False, True])
+def test_csv_spools_large_rerouted_prefix(
+    s3_bucket_public, tmp_path, monkeypatch, supports_fallocate
+):
+    import errno
+    import os
+    import tempfile
+
+    import pylibcudf as plc
+
+    if not supports_fallocate:
+
+        def unavailable(*args):
+            raise OSError(errno.EOPNOTSUPP, "Allocation is unsupported")
+
+        monkeypatch.setattr(os, "posix_fallocate", unavailable)
+
+    name = "large.csv"
+    path = tmp_path / name
+    path.write_bytes(b"local source")
+    first = b"100,1.2-\n#" + b"x" * (5 << 20) + b"\n200,001\n300,002\n400,x\n"
+    second = first.replace(b"100,1.2-", b"901,9.2-").replace(
+        b"200,001", b"902,009"
+    )
+    s3_bucket_public.put_object(Key=name, Body=first)
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", "OFF")
+    monkeypatch.setenv("LIBCUDF_IO_REROUTE_LOCAL_DIR_PATTERN", str(tmp_path))
+    monkeypatch.setenv(
+        "LIBCUDF_IO_REROUTE_REMOTE_DIR_PATTERN",
+        f"s3://{s3_bucket_public.name}",
+    )
+    files = []
+    temporary = tempfile.TemporaryFile
+
+    def open_scratch(**kwargs):
+        file = temporary(**kwargs)
+        if kwargs.get("buffering") == 0:
+            files.append(file)
+        return file
+
+    read = plc.io.csv.read_csv
+    published = False
+
+    def replace_after_probe(opts):
+        nonlocal published
+        parsed = read(opts)
+        if not published:
+            published = True
+            s3_bucket_public.put_object(Key=name, Body=second)
+        return parsed
+
+    options = {
+        "header": None,
+        "dtype": [int, "category"],
+        "comment": "#",
+        "nrows": 3,
+    }
+    with cudf.option_context("mode.pandas_compatible", True):
+        expected = cudf.read_csv(BytesIO(second), **options)
+        monkeypatch.setattr(tempfile, "TemporaryFile", open_scratch)
+        monkeypatch.setattr(plc.io.csv, "read_csv", replace_after_probe)
+        actual = cudf.read_csv(path, **options)
+    assert_eq(expected, actual)
+    assert len(files) == 1
+    assert files[0].closed
+
+
 @pytest.mark.parametrize("bytes_per_thread", [32, 1024])
 def test_read_csv_byte_range(s3_bucket_public, s3so, pdf, bytes_per_thread):
     # Write to buffer

@@ -1281,8 +1281,8 @@ A producer can publish a new file by atomically replacing the pathname while
 the reader finishes reading the opened file. Keep that original file's contents
 stable even after its pathname has been replaced.
 
-With KvikIO remote I/O enabled, row-limited categorical reads may spool the
-raw prefix of an uncompressed S3 object to a private file in Python's temporary
+Row-limited categorical reads through KvikIO may spool the raw prefix of
+an uncompressed S3 object or a file rerouted to a remote URL to a private file in Python's temporary
 directory (configurable with TMPDIR). The prefix includes skipped rows and
 unselected columns and can reach the object's full size. The file is closed
 after the read.

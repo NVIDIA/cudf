@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2025, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import numpy as np
@@ -230,3 +230,10 @@ def test_dataframe_roundtrip_arrow_list_dtype(data):
     expected = cudf.DataFrame.from_arrow(table)
 
     assert_eq(gdf, expected)
+
+
+@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
+def test_from_arrow_zero_column_projection(offset, size):
+    table = pa.table({"a": [1, 2, 3]}).select([]).slice(offset, size)
+    result = cudf.DataFrame.from_arrow(table)
+    pd.testing.assert_frame_equal(result.to_pandas(), table.to_pandas())

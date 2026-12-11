@@ -380,3 +380,16 @@ def test_pandas_backed_reduction_preserves_frequency(axis, offset):
         pd.testing.assert_series_equal(actual, source.sum(axis=axis))
     assert actual.index.freq == labels.freq
     assert proxy._fsproxy_state is _State.SLOW
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow conversion")
+@pytest.mark.parametrize("offset,size", [(0, 3), (1, 2), (0, 0)])
+def test_from_arrow_keeps_rows_without_columns(offset, size, monkeypatch):
+    table = pa.table({"a": [0, 1, 2]}).select([]).slice(offset, size)
+    with disable_module_accelerator():
+        expected = pd.DataFrame.from_arrow(data=table)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DataFrame.from_arrow(data=table)
+    assert actual._fsproxy_state is _State.FAST
+    with disable_module_accelerator():
+        pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)

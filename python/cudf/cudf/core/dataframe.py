@@ -6503,6 +6503,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         """
         out = super().from_arrow(table)
         if table.num_columns == 0:
+            # Arrow retains its row count when a projection drops every field.
+            out._index = cudf.RangeIndex(table.num_rows)
             # Match pyarrow's to_pandas: empty tables produce object dtype
             # columns, not the cudf default string dtype.
             out._data.label_dtype = np.dtype("O")

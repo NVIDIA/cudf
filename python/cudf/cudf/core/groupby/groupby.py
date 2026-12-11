@@ -4548,12 +4548,7 @@ class _Grouping(Serializable):
                 and col.null_count == len(col)
             ):
                 col = column_empty(len(col), np.dtype("float64"))
-            if not (
-                get_option("mode.pandas_compatible")
-                and uses_float_validity(col.dtype)
-            ):
-                col = col.nans_to_nulls()
-            normalized.append(col)
+            normalized.append(col._prepare_for_null_handling())
         self._key_columns = normalized
 
         if len(obj) and not len(self._key_columns):

@@ -247,3 +247,58 @@ def test_masked_float_binary_operations_preserve_validity(
                 assert result.to_arrow().is_valid().to_pylist() == (
                     expected.array.__arrow_array__().is_valid().to_pylist()
                 )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float32", "Float64"])
+@pytest.mark.parametrize("distinguish", [False, True])
+@pytest.mark.parametrize("skipna", [False, True])
+def test_masked_float_scalar_reductions(dtype, distinguish, skipna):
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context("future.distinguish_nan_and_na", distinguish):
+            expected = pd.Series([np.nan, 1.0, pd.NA], dtype=dtype)
+            actual = cudf.from_pandas(expected, nan_as_null=False)
+        # Existing values keep their physical mask when the option changes.
+        with pd.option_context(
+            "future.distinguish_nan_and_na", not distinguish
+        ):
+            for name in ("min", "max", "sum", "prod", "mean", "std", "var"):
+                result = getattr(actual, name)(skipna=skipna)
+                value = getattr(expected, name)(skipna=skipna)
+                if value is pd.NA:
+                    assert result is pd.NA
+                else:
+                    assert result == value
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+def test_masked_float_nunique_tracks_compatibility_mode():
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        expected = pd.Series([np.nan, 1.0, pd.NA], dtype="Float64")
+        actual = cudf.from_pandas(expected, nan_as_null=False)
+    for compatible in (True, False, True):
+        with cudf.option_context("mode.pandas_compatible", compatible):
+            assert actual.nunique() == (
+                expected.nunique() if compatible else 1
+            )
+            assert actual.nunique(dropna=False) == 3
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 masked float NaN policy"
+)
+@pytest.mark.parametrize("dtype", ["Float64", "float64[pyarrow]"])
+def test_nullable_float_hasnans_uses_current_bitmap_policy(dtype):
+    with pd.option_context("future.distinguish_nan_and_na", True):
+        expected = pd.Series([np.nan, 1.0], dtype=dtype)
+        actual = cudf.from_pandas(expected, nan_as_null=False)
+    index = cudf.Index(actual)
+    for compatible in (True, False, True):
+        with cudf.option_context("mode.pandas_compatible", compatible):
+            missing = not compatible and dtype == "Float64"
+            assert actual.hasnans is missing
+            assert index.hasnans is missing

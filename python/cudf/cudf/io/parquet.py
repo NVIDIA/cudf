@@ -10,6 +10,7 @@ import json
 import math
 import operator
 import posixpath
+import re
 import shutil
 import tempfile
 import warnings
@@ -1635,19 +1636,11 @@ def _available_parquet_range_field(df):
             return field
 
 
-def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
-    from pathlib import PurePosixPath
-
-    import pyarrow as pa
+def _parquet_partition_sizes(df, partitioning, flavor):
     import pyarrow.dataset as ds
 
-    # Discover paths without reading a footer from data Arrow will replace.
-    dataset = ds.dataset(
-        path, filesystem=filesystem, format="parquet", schema=pa.schema([])
-    )
-    files = list(dataset.get_fragments())
-    if partitioning is None or not files or not len(df):
-        return files
+    if partitioning is None:
+        return {(".", ""): len(df)}
     explicit = isinstance(partitioning, ds.Partitioning)
     names = partitioning.schema.names if explicit else partitioning
     data = {str(name): column for name, column in df._data.items()}
@@ -1665,34 +1658,110 @@ def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
             keys[name] = df.index._column
         elif not explicit:
             # Arrow validates every requested column before it opens any output.
-            return []
+            return None
     # An explicit Partitioning uses only fields present in the output. With
     # no such fields, Arrow writes to (and clears) the unpartitioned root.
     if not keys:
-        return []
-    values = DataFrame._from_data(keys).drop_duplicates(ignore_index=True)
-    table = values.to_arrow(preserve_index=False)
+        return {(".", ""): len(df)}
+    counts = (
+        DataFrame._from_data(keys)
+        .groupby(list(keys), dropna=False, sort=False, observed=True)
+        .size()
+    )
+    table = counts.index.to_frame(index=False).to_arrow(preserve_index=False)
     if not explicit:
         partitioning = ds.partitioning(table.schema, flavor=flavor)
-    replaced = set()
-    for row in zip(*table.columns, strict=True):
+    sizes = defaultdict(int)
+    for row, count in zip(
+        zip(*table.columns, strict=True),
+        counts._column.to_arrow(),
+        strict=True,
+    ):
         terms = [
             ds.field(name) == scalar
             if scalar.is_valid
             else ds.field(name).is_null()
             for name, scalar in zip(keys, row, strict=True)
         ]
-        directory, _ = partitioning.format(reduce(operator.and_, terms))
-        replaced.add(PurePosixPath(directory))
-    # delete_matching clears the entire destination directory, including
-    # nested fragments. Arrow itself formats nulls and escaped partition keys.
-    return [
-        file
-        for file in files
-        if replaced.isdisjoint(
-            PurePosixPath(posixpath.relpath(file.path, path)).parents
+        directory, prefix = partitioning.format(reduce(operator.and_, terms))
+        sizes[posixpath.normpath(directory), prefix] += count.as_py()
+    return sizes
+
+
+def _surviving_parquet_fragments(
+    path,
+    filesystem,
+    df,
+    partitioning,
+    flavor,
+    *,
+    delete_matching,
+    basename_template,
+    max_rows_per_file,
+):
+    from pathlib import PurePosixPath
+
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+
+    # Discover paths without reading a footer from data Arrow will replace.
+    dataset = ds.dataset(
+        path, filesystem=filesystem, format="parquet", schema=pa.schema([])
+    )
+    files = list(dataset.get_fragments())
+    if not files or not len(df):
+        return files
+    if not delete_matching:
+        if (
+            not isinstance(basename_template, str)
+            or basename_template.count("{i}") != 1
+        ):
+            # Arrow chooses a fresh basename if the writer supplies none.
+            return files
+        before, after = basename_template.split("{i}")
+        pattern = re.compile(
+            r"(.*?)"
+            + re.escape(before)
+            + r"(0|[1-9][0-9]*)"
+            + re.escape(after),
+            re.DOTALL,
         )
-    ]
+        if not any(
+            pattern.fullmatch(posixpath.basename(file.path)) for file in files
+        ):
+            return files
+    sizes = _parquet_partition_sizes(df, partitioning, flavor)
+    if sizes is None:
+        return []  # Let Arrow report the invalid partition specification.
+    if delete_matching:
+        directories = {PurePosixPath(directory) for directory, _ in sizes}
+        # Arrow clears the whole directory, including nested fragments.
+        return [
+            file
+            for file in files
+            if directories.isdisjoint(
+                PurePosixPath(posixpath.relpath(file.path, path)).parents
+            )
+        ]
+    rows_per_file = (
+        int(max_rows_per_file)
+        if isinstance(max_rows_per_file, (int, np.integer))
+        and max_rows_per_file > 0
+        else len(df)
+    )
+    surviving = []
+    for fragment in files:
+        relative = PurePosixPath(posixpath.relpath(fragment.path, path))
+        match = pattern.fullmatch(relative.name)
+        if match:
+            prefix, number = match.groups()
+            count = sizes.get((str(relative.parent), prefix), 0)
+            # Numbering starts at zero in every partition. Skip a file only
+            # if these rows guarantee that Arrow will create its exact name.
+            if int(number) * rows_per_file < count:
+                continue
+        surviving.append(fragment)
+    return surviving
 
 
 def _existing_parquet_range_layout(fragments, df):
@@ -2156,16 +2225,18 @@ def to_parquet(
                 replacing_partitions = (
                     existing_behavior == "delete_matching"
                     and kwargs.get("create_dir", True)
-                    and (partition_cols or partitioning)
                 )
                 surviving = _surviving_parquet_fragments(
                     path,
                     filesystem,
                     df,
-                    replacing_partitions or None,
+                    partition_cols or partitioning,
                     "hive"
                     if partition_cols
                     else kwargs.get("partitioning_flavor"),
+                    delete_matching=replacing_partitions,
+                    basename_template=kwargs.get("basename_template"),
+                    max_rows_per_file=kwargs.get("max_rows_per_file"),
                 )
                 layout = _existing_parquet_range_layout(
                     surviving,

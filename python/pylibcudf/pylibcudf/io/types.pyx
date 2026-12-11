@@ -45,6 +45,7 @@ import errno
 import io
 import os
 import re
+from threading import Lock
 from typing import TYPE_CHECKING, Any, TypeAlias
 
 from pylibcudf.libcudf.io.json import \
@@ -743,14 +744,20 @@ cdef class _OpenedFile(SourceInfo):
     cdef object tracked_path
     cdef int tracked_fd
 
+    cdef object io_lock
+
+    def __cinit__(self):
+        self.io_lock = Lock()
+
     def close(self):
         """Release the native datasource and its local file, if any."""
-        self.c_obj = move(source_info())
-        self.file.reset()
-        if self.local_file is not None:
-            self.local_file.close()
-            self.local_file = None
-        self.initial_stat = None
+        with self.io_lock:
+            self.c_obj = move(source_info())
+            self.file.reset()
+            if self.local_file is not None:
+                self.local_file.close()
+                self.local_file = None
+            self.initial_stat = None
 
     @property
     def tracks_changes(self):
@@ -758,19 +765,20 @@ cdef class _OpenedFile(SourceInfo):
 
     @property
     def changed(self):
-        if self.initial_stat is None:
-            return False
-        stat = os.fstat(self.tracked_fd)
-        if (stat.st_size != self.initial_stat.st_size
-                or stat.st_mtime_ns != self.initial_stat.st_mtime_ns):
-            return True
-        if stat.st_ctime_ns == self.initial_stat.st_ctime_ns:
-            return False
-        # Renaming or unlinking the open inode changes its ctime, too.
-        try:
-            return os.path.samestat(stat, os.stat(self.tracked_path))
-        except FileNotFoundError:
-            return False
+        with self.io_lock:
+            if self.initial_stat is None:
+                return False
+            stat = os.fstat(self.tracked_fd)
+            if (stat.st_size != self.initial_stat.st_size
+                    or stat.st_mtime_ns != self.initial_stat.st_mtime_ns):
+                return True
+            if stat.st_ctime_ns == self.initial_stat.st_ctime_ns:
+                return False
+            # Renaming or unlinking the open inode changes its ctime, too.
+            try:
+                return os.path.samestat(stat, os.stat(self.tracked_path))
+            except FileNotFoundError:
+                return False
 
     @staticmethod
     def _from_file(file):
@@ -791,30 +799,35 @@ cdef class _OpenedFile(SourceInfo):
         return self.file.get().size()
 
     def read(self, size_t offset, size_t size) -> bytes:
-        cdef size_t available = self.size
-        if offset > available:
-            raise ValueError("Invalid file offset")
-        size = min(size, available - offset)
-        if size == 0:
-            return b""
-        cdef bytes output = PyBytes_FromStringAndSize(NULL, size)
-        cdef uint8_t* dest = <uint8_t*>PyBytes_AsString(output)
-        cdef size_t count
-        with nogil:
-            count = self.file.get().host_read_range(offset, size, dest)
+        cdef size_t available, count
+        cdef bytes output
+        cdef uint8_t* dest
+        with self.io_lock:
+            available = self.size
+            if offset > available:
+                raise ValueError("Invalid file offset")
+            size = min(size, available - offset)
+            if size == 0:
+                return b""
+            output = PyBytes_FromStringAndSize(NULL, size)
+            dest = <uint8_t*>PyBytes_AsString(output)
+            with nogil:
+                count = self.file.get().host_read_range(offset, size, dest)
         return output if count == size else output[:count]
 
     def readinto(self, size_t offset, uint8_t[::1] destination):
-        """Read one range directly into a contiguous writable buffer."""
-        if offset > self.size:
-            raise ValueError("Invalid file offset")
+        """Read into a writable, one-dimensional, C-contiguous unsigned byte buffer."""
         cdef size_t size = destination.shape[0]
-        if size == 0:
-            return 0
-        cdef uint8_t* dest = &destination[0]
+        cdef uint8_t* dest
         cdef size_t count
-        with nogil:
-            count = self.file.get().host_read_range(offset, size, dest)
+        with self.io_lock:
+            if offset > self.size:
+                raise ValueError("Invalid file offset")
+            if size == 0:
+                return 0
+            dest = &destination[0]
+            with nogil:
+                count = self.file.get().host_read_range(offset, size, dest)
         return count
 
 

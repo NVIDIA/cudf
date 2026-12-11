@@ -3585,7 +3585,7 @@ def as_column(
                     storage.plc_column, arbitrary.dtype
                 ).astype(dtype)
             if (
-                nan_as_null is False
+                nan_as_null is not True
                 and isinstance(arbitrary, pd.arrays.FloatingArray)
                 and dtype == arbitrary.dtype
             ):

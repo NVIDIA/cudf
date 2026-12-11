@@ -1312,18 +1312,15 @@ class NumericalColumn(NumericalBaseColumn):
                 return True
             else:
                 if self_dtype_numpy.kind == "f":
-                    # Exclude 'np.inf', '-np.inf'
-                    not_inf = (self != np.inf) & (self != -np.inf)
-                    col = self.apply_retention_mask(not_inf)
+                    # NaNs and infinities are representable at both widths.
+                    finite = (self > -np.inf) & (self < np.inf)
+                    col = self.apply_retention_mask(finite)
                 else:
                     col = self
 
-                min_ = col.min()
-                # TODO: depending on implementation of cudf scalar and future
-                # refactor of min/max, change the test method
-                if np.isnan(min_):
-                    # Column contains only infs
+                if not col.valid_count:
                     return True
+                min_, max_ = col.minmax()
 
                 # Kinds are the same but to_dtype is smaller
                 if "float" in to_dtype_numpy.name:
@@ -1347,7 +1344,7 @@ class NumericalColumn(NumericalBaseColumn):
                     iinfo = np.iinfo(to_dtype_numpy)
                     lower_, upper_ = iinfo.min, iinfo.max
 
-                return (min_ >= lower_) and (col.max() <= upper_)
+                return (min_ >= lower_) and (max_ <= upper_)
 
         # want to cast int to uint
         elif self_dtype_numpy.kind == "i" and to_dtype_numpy.kind == "u":

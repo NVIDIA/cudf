@@ -228,3 +228,32 @@ def test_arrow_float_series_broadcast_preserves_stored_nan(op, dtype):
         with pd.option_context(option, False):
             assert_eq(op(frame, series), op(cudf.from_pandas(frame), rhs))
             assert_eq(series, rhs)
+
+
+@pytest.mark.parametrize("dtype", ["float32", "float64"])
+@pytest.mark.parametrize("nan_as_null", [None, False, True])
+def test_from_pandas_float_preserves_existing_mask(dtype, nan_as_null):
+    array = pd.arrays.FloatingArray(
+        np.array([np.nan, 0, 1.5], dtype=dtype), np.array([False, True, False])
+    )
+    result = cudf.from_pandas(pd.Series(array), nan_as_null=nan_as_null)
+    stored = result.to_arrow()
+    assert stored.is_valid().to_pylist() == [
+        nan_as_null is not True,
+        False,
+        True,
+    ]
+    if nan_as_null is not True:
+        assert np.isnan(stored[0].as_py())
+
+
+@pytest.mark.parametrize(
+    "finite,expected", [(1.5, True), (1e100, False), (None, True)]
+)
+def test_float_narrowing_checks_finite_values_with_valid_nan(finite, expected):
+    values = [np.nan, np.inf, -np.inf, None, finite]
+    with cudf.option_context("mode.pandas_compatible", True):
+        column = cudf.Series(
+            values, dtype="Float64", nan_as_null=False
+        )._column
+        assert column.can_cast_safely(pd.Float32Dtype()) == expected

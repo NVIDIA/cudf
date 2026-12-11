@@ -73,7 +73,10 @@ from cudf.core.window import ExponentialMovingWindow, Rolling
 from cudf.errors import MixedTypeError
 from cudf.utils import docutils, ioutils
 from cudf.utils._numba import _CUDFNumbaConfig
-from cudf.utils._warnings import _warn_pandas_31_deprecation
+from cudf.utils._warnings import (
+    _reindex_promotion_warning,
+    _warn_pandas_31_deprecation,
+)
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     SIZE_TYPE_DTYPE,
@@ -4197,8 +4200,9 @@ class IndexedFrame(Frame):
                                 temporal_fill_is_nat = parsed is pd.NaT
                         if promoted_dtype != dtype:
                             promotions[dtype] = promoted_dtype
+                    warn_promotion = _reindex_promotion_warning.get()
                     for promoted_dtype in promotions.values():
-                        _warn_pandas_31_deprecation(
+                        warn_promotion(
                             "reindexing with a fill_value that cannot be "
                             "held by the original dtype is deprecated. "
                             "Explicitly cast to a common dtype "

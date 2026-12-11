@@ -68,6 +68,27 @@ def test_temporal_string_reindex_warning_and_dtype(
     assert_eq(results[0], results[1]._fsproxy_slow)
 
 
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 reindex promotion")
+def test_reindex_delivers_unrelated_warning_during_fast_call(monkeypatch):
+    source = xpd.Series([None], dtype="datetime64[us]")
+    reindex = cudf.Series.reindex
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+
+        def warn_then_reindex(*args, **kwargs):
+            warnings.warn("unrelated warning", UserWarning)
+            assert [str(w.message) for w in caught] == ["unrelated warning"]
+            return reindex(*args, **kwargs)
+
+        monkeypatch.setattr(cudf.Series, "reindex", warn_then_reindex)
+        result = source.reindex([0, 1], fill_value="2001-01-01")
+    assert result._fsproxy_state is _State.FAST
+    assert [w.category for w in caught] == [
+        UserWarning,
+        pd.errors.Pandas4Warning,
+    ]
+
+
 @pytest.mark.parametrize("unit", ["us", "ns"])
 def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(unit):
     dtype = pd.ArrowDtype(pa.timestamp(unit, "US/Eastern"))

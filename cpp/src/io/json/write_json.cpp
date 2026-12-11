@@ -51,18 +51,18 @@ std::unique_ptr<column> make_strings_column_from_host(host_span<std::string cons
 {
   std::string const host_chars =
     std::accumulate(host_strings.begin(), host_strings.end(), std::string(""));
-  auto d_chars = cudf::detail::make_device_buffer_async(
-    host_span<char const>{host_chars}, stream, mr.get_output_mr());
+  auto d_chars =
+    cudf::detail::make_device_buffer_async(host_span<char const>{host_chars}, stream, mr);
   std::vector<cudf::size_type> offsets(host_strings.size() + 1, 0);
   std::transform_inclusive_scan(host_strings.begin(),
                                 host_strings.end(),
                                 offsets.begin() + 1,
                                 std::plus<cudf::size_type>{},
                                 [](auto& str) { return str.size(); });
-  auto d_offsets = std::make_unique<cudf::column>(
-    cudf::detail::make_device_buffer(offsets, stream, mr.get_output_mr()),
-    cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
-    0);
+  auto d_offsets =
+    std::make_unique<cudf::column>(cudf::detail::make_device_buffer(offsets, stream, mr),
+                                   cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
+                                   0);
   return cudf::make_strings_column(host_strings.size(),
                                    std::move(d_offsets),
                                    std::move(d_chars),
@@ -87,7 +87,7 @@ std::unique_ptr<column> make_column_names_column(host_span<column_name_info cons
   }
   auto unescaped_string_col =
     make_strings_column_from_host(unescaped_column_names, stream, mr.as_temporary());
-  auto d_column = column_device_view::create(*unescaped_string_col, stream);
+  auto d_column = column_device_view::create(*unescaped_string_col, stream, mr.as_temporary());
   return make_escaped_json_strings(*d_column,
                                    unescaped_string_col->size(),
                                    unescaped_string_col->null_count(),
@@ -124,7 +124,7 @@ std::unique_ptr<column> duration_to_strings(column_view const& column,
                                             cudf::memory_resources mr)
 {
   auto duration_string = cudf::io::detail::csv::pandas_format_durations(column, stream, mr);
-  auto d_column        = column_device_view::create(duration_string->view(), stream);
+  auto d_column = column_device_view::create(duration_string->view(), stream, mr.as_temporary());
   return make_escaped_json_strings(*d_column,
                                    duration_string->size(),
                                    duration_string->null_count(),
@@ -140,7 +140,7 @@ std::unique_ptr<column> string_to_strings(column_view const& column,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr)
 {
-  auto d_column = column_device_view::create(column, stream);
+  auto d_column = column_device_view::create(column, stream, mr.as_temporary());
   return make_escaped_json_strings(*d_column,
                                    column.size(),
                                    column.null_count(),
@@ -357,7 +357,8 @@ void write_chunked(data_sink* out_sink,
 void write_json_uncompressed(data_sink* out_sink,
                              table_view const& table,
                              json_writer_options const& options,
-                             cuda::stream_ref stream)
+                             cuda::stream_ref stream,
+                             cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
   std::vector<column_name_info> user_column_names = [&]() {
@@ -376,12 +377,10 @@ void write_json_uncompressed(data_sink* out_sink,
 
   auto const line_terminator = std::string(options.is_enabled_lines() ? "\n" : ",");
   string_scalar const d_line_terminator_with_row_end{
-    "}" + line_terminator, true, stream, cudf::get_current_device_resource_ref()};
-  string_scalar const d_line_terminator{
-    line_terminator, true, stream, cudf::get_current_device_resource_ref()};
+    "}" + line_terminator, true, stream, mr.as_temporary()};
+  string_scalar const d_line_terminator{line_terminator, true, stream, mr.as_temporary()};
   std::string const list_braces{"[]"};
-  string_scalar const d_list_braces{
-    list_braces, true, stream, cudf::get_current_device_resource_ref()};
+  string_scalar const d_list_braces{list_braces, true, stream, mr.as_temporary()};
 
   if (!options.is_enabled_lines()) {
     if (out_sink->is_device_write_preferred(1)) {
@@ -411,7 +410,7 @@ void write_json_uncompressed(data_sink* out_sink,
       vector_views = cudf::detail::split(table, splits, stream);
     }
 
-    column_to_strings_fn converter{options, stream, cudf::get_current_device_resource_ref()};
+    column_to_strings_fn converter{options, stream, mr.as_temporary()};
 
     for (auto&& sub_view : vector_views) {
       if (sub_view.num_rows() == 0) continue;
@@ -447,12 +446,13 @@ void write_json_uncompressed(data_sink* out_sink,
 void write_json(data_sink* out_sink,
                 table_view const& table,
                 json_writer_options const& options,
-                cuda::stream_ref stream)
+                cuda::stream_ref stream,
+                cudf::memory_resources mr)
 {
   if (options.get_compression() != compression_type::NONE) {
     std::vector<char> hbuf;
     auto hbuf_sink_ptr = data_sink::create(&hbuf);
-    write_json_uncompressed(hbuf_sink_ptr.get(), table, options, stream);
+    write_json_uncompressed(hbuf_sink_ptr.get(), table, options, stream, mr);
     stream.sync();
     auto comp_hbuf = cudf::io::detail::compress(
       options.get_compression(),
@@ -461,7 +461,7 @@ void write_json(data_sink* out_sink,
     return;
   }
 
-  write_json_uncompressed(out_sink, table, options, stream);
+  write_json_uncompressed(out_sink, table, options, stream, mr);
 }
 
 }  // namespace cudf::io::json::detail

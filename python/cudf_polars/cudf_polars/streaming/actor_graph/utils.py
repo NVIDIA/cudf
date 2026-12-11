@@ -13,6 +13,7 @@ import struct
 from collections import deque
 from contextlib import aclosing, asynccontextmanager
 from dataclasses import dataclass, replace
+from enum import Enum, auto
 from functools import reduce
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -29,6 +30,7 @@ from cudf_streaming.table_chunk import (
     TableChunk,
     make_table_chunks_available_or_wait,
 )
+from pylibcudf.gpumemoryview import _CudaDeviceBuffer
 from rapidsmpf.memory.buffer import MemoryType
 from rapidsmpf.memory.memory_reservation import opaque_memory_usage
 from rapidsmpf.memory.packed_data import PackedData
@@ -38,6 +40,8 @@ from rapidsmpf.streaming.core.message import Message
 
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.cpu_evaluate import evaluate_ir
+from cudf_polars.dsl.expressions.base import Col
+from cudf_polars.dsl.ir import Select
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.partitioning import NormalizedPartitioning
 from cudf_polars.streaming.actor_graph.tracing import (
@@ -47,6 +51,7 @@ from cudf_polars.streaming.actor_graph.tracing import (
 )
 from cudf_polars.streaming.utils import _concat
 from cudf_polars.utils.config import RankLocalCPUComputeMode
+from cudf_polars.utils.cuda_stream import stream_ordered_after
 from cudf_polars.utils.dtypes import make_empty_column
 
 if TYPE_CHECKING:
@@ -64,7 +69,7 @@ if TYPE_CHECKING:
     from cudf_streaming import CardinalityEstimator
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
-    from rapidsmpf.memory.buffer_resource import BufferResource
+    from rapidsmpf.memory.buffer_resource import BufferResource, SpillRecorder
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
     from rapidsmpf.streaming.core.spillable_messages import SpillableMessages
@@ -455,43 +460,260 @@ async def run_with_reservation[**P, T](
         return await ir_context.to_thread(func, *args, **kwargs)
 
 
+def _column_buffer_tokens(column: plc.Column) -> Iterator[int]:
+    for span in (column.data(), column.null_mask()):
+        # Even a zero-byte span can keep the entire input chunk alive.
+        if span is None:
+            continue
+        buffer = span
+        # Byte slices retain their parent span, which can itself be a slice.
+        # The live columns keep these objects alive during the comparison.
+        while isinstance(buffer, plc.gpumemoryview) and isinstance(
+            buffer.obj, plc.gpumemoryview
+        ):
+            buffer = buffer.obj
+        yield id(buffer)
+    for child in column.children():
+        yield from _column_buffer_tokens(child)
+
+
+def _copy_shared_output_columns(df: DataFrame, *sources: DataFrame) -> plc.Table:
+    """
+    Copy output columns that share source buffers so the output can spill.
+
+    Source buffers must be valid on their respective streams. Copies run on
+    ``df.stream`` and may synchronize it for variable-width columns.
+    """
+    input_tokens = {
+        token
+        for source in sources
+        for column in source.table.columns()
+        for token in _column_buffer_tokens(column)
+    }
+    columns = df.table.columns()
+    shared = [
+        any(token in input_tokens for token in _column_buffer_tokens(column))
+        for column in columns
+    ]
+    if not any(shared):
+        return df.table
+
+    # A cross-stream copy must finish before its source can be freed.
+    upstreams = tuple(source.stream for source in sources if source.stream != df.stream)
+    ordered = (
+        stream_ordered_after(lambda: df.stream, upstreams=upstreams)
+        if upstreams
+        else contextlib.nullcontext(df.stream)
+    )
+    with ordered as stream:
+        return plc.Table(
+            [
+                column.copy(stream=stream) if aliases_input else column
+                for column, aliases_input in zip(columns, shared, strict=True)
+            ],
+            num_rows=df.num_rows,
+        )
+
+
+def _independent_column_buffer(column: plc.Column) -> plc.gpumemoryview | None:
+    """Return the view of a complete, nonempty allocation with no other buffers."""
+    data = column.data()
+    if (
+        column.null_mask() is None
+        and not column.num_children()
+        and not column.offset()
+        and isinstance(data, plc.gpumemoryview)
+        and isinstance(data.obj, (rmm.DeviceBuffer, _CudaDeviceBuffer))
+        and data.size
+    ):
+        return data
+    return None
+
+
+def _try_append_to_consumed_chunk(
+    chunk: AvailableTableChunk, result: DataFrame, source: DataFrame, br: BufferResource
+) -> AvailableTableChunk | None:
+    """Reuse a surrendered backing allocation when the spill sizes are additive."""
+    # Reuse the backing columns to avoid wrapping every previous append in a view.
+    original = chunk._consumable_table()
+    inherited = source.table.columns() if original is None else original.columns()
+    appended = [col.obj for col in result.columns[source.num_columns :]]
+    appended_bytes = 0
+    owners: set[int] = set()
+    appended_tokens: set[int] = set()
+    for column in appended:
+        data = _independent_column_buffer(column)
+        # libcudf pads each packed buffer to 64 bytes. Reject obvious mismatches
+        # before packed sizing can synchronize the stream.
+        if data is None or data.size % 64 or id(data.obj) in owners:
+            return None
+        owners.add(id(data.obj))
+        appended_tokens.add(id(data))
+        appended_bytes += data.size
+    if not appended_tokens.isdisjoint(
+        token for column in inherited for token in _column_buffer_tokens(column)
+    ):
+        return None
+
+    output = TableChunk.from_pylibcudf_table(
+        plc.Table([*inherited, *appended], num_rows=result.num_rows),
+        result.stream,
+        exclusive_view=True,
+        br=br,
+    )
+    if output.data_alloc_size() != chunk.data_alloc_size() + appended_bytes:
+        return None
+    return output
+
+
+def _try_rebuild_consumed_chunk(
+    chunk: AvailableTableChunk, result: DataFrame, source: DataFrame, br: BufferResource
+) -> AvailableTableChunk | None:
+    """Transfer retained allocations and release any dropped input allocations."""
+    original = chunk._consumable_table()
+    if original is None:
+        return None
+
+    indices = {id(column.obj): i for i, column in enumerate(source.columns)}
+    selected = [indices.get(id(column.obj)) for column in result.columns]
+    retained = {index for index in selected if index is not None}
+    if not retained or len(retained) != sum(index is not None for index in selected):
+        return None
+
+    columns = original.columns()
+    sizes = []
+    owners = set()
+    for column in columns:
+        # Retained columns must be separable from allocations the output drops.
+        data = _independent_column_buffer(column)
+        if data is None or id(data.obj) in owners:
+            return None
+        owners.add(id(data.obj))
+        sizes.append(data.size)
+    if sum(sizes) != chunk.data_alloc_size():
+        return None
+
+    output_columns = []
+    output_bytes = 0
+    for output_column, index in zip(result.columns, selected, strict=True):
+        if index is not None:
+            output_columns.append(columns[index])
+            output_bytes += sizes[index]
+        else:
+            data = _independent_column_buffer(output_column.obj)
+            if data is None or data.size % 64 or id(data.obj) in owners:
+                return None
+            owners.add(id(data.obj))
+            output_columns.append(output_column.obj)
+            output_bytes += data.size
+    output = TableChunk.from_pylibcudf_table(
+        plc.Table(output_columns, num_rows=result.num_rows),
+        result.stream,
+        exclusive_view=True,
+        br=br,
+    )
+    if output.data_alloc_size() != output_bytes:
+        return None
+    return output
+
+
 def _evaluate_chunk_sync(
     chunk: AvailableTableChunk,
-    ir: IR,
+    irs: tuple[IR, ...],
     ir_context: IRExecutionContext,
     br: BufferResource,
     *,
     ordering_metadata: OrderingMetadata | None = None,
+    consume_input: bool = False,
 ) -> AvailableTableChunk:
-    """
-    Apply an IR node's do_evaluate to a table chunk (synchronous).
-
-    This is an internal helper. Use `evaluate_chunk` for the async version
-    with memory reservation.
-
-    Parameters
-    ----------
-    chunk
-        The input table chunk (must be available).
-    ir
-        The IR node to evaluate.
-    ir_context
-        The IR execution context.
-    br
-        The buffer resource for lifetime tracking.
-    ordering_metadata
-        Optional precomputed ordering metadata to synthesize local DataFrame
-        metadata from.
-
-    Returns
-    -------
-    The resulting table chunk after evaluation.
-    """
-    df_in = chunk_to_frame(chunk, ir.children[0], ordering_metadata=ordering_metadata)
-    df = evaluate_ir(ir, df_in, context=ir_context)
-    return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=br
+    """Evaluate a chain of IR nodes and return an independently spillable chunk."""
+    handoff_input = result = chunk_to_frame(
+        chunk, irs[0].children[0], ordering_metadata=ordering_metadata
     )
+    for i, ir in enumerate(irs):
+        if i:
+            # Preserve the child schema and metadata reset of a chunk handoff.
+            schema = ir.children[0].schema
+            result = DataFrame.from_table(
+                result.table, list(schema), list(schema.values()), result.stream
+            )
+        node_input = result
+        result = evaluate_ir(ir, node_input, context=ir_context)
+        if result.stream == node_input.stream:
+            continue
+        consume_input = False
+        if i == len(irs) - 1:
+            # The final handoff can detach buffers from the old stream directly.
+            handoff_input = node_input
+            continue
+        # Later GPU work on the new stream can outlive this node's input.
+        table = _copy_shared_output_columns(result, node_input)
+        if table is not result.table:
+            result = DataFrame.from_table(
+                table, result.column_names, result.dtypes, result.stream
+            )
+        del table
+
+    # Drop buffers the last node discarded before allocating the output chunk.
+    del node_input
+    # Keeping all input columns preserves the backing allocation's spill accounting.
+    # Partial transfer requires dropped buffers to be releasable independently,
+    # which is impossible when retained columns still reference the same packed buffer.
+    if (
+        consume_input
+        and chunk.is_spillable()
+        and result.num_rows == handoff_input.num_rows
+    ):
+        if result.num_columns >= handoff_input.num_columns and all(
+            output.obj is source.obj
+            for output, source in zip(
+                result.columns[: handoff_input.num_columns],
+                handoff_input.columns,
+                strict=True,
+            )
+        ):
+            if result.num_columns == handoff_input.num_columns:
+                return chunk
+            if (
+                appended := _try_append_to_consumed_chunk(
+                    chunk, result, handoff_input, br
+                )
+            ) is not None:
+                return appended
+        elif (
+            rebuilt := _try_rebuild_consumed_chunk(chunk, result, handoff_input, br)
+        ) is not None:
+            return rebuilt
+
+    output = _copy_shared_output_columns(result, handoff_input)
+    return TableChunk.from_pylibcudf_table(
+        output, result.stream, exclusive_view=True, br=br
+    )
+
+
+def _is_unchanged_select(ir: IR) -> bool:
+    """Recognize a select that forwards every input column in the same order."""
+    if type(ir) is not Select:
+        return False
+    schema = ir.children[0].schema
+    return (
+        bool(schema)
+        and len(ir.exprs) == len(schema)
+        and all(
+            type(expr.value) is Col
+            and expr.name == name == expr.value.name
+            and expr.value.dtype == dtype
+            for expr, (name, dtype) in zip(ir.exprs, schema.items(), strict=True)
+        )
+    )
+
+
+class ChunkInputMode(Enum):
+    """Availability and ownership contract for chunk evaluation."""
+
+    DETACH_ALIASES = auto()
+    BORROW_AVAILABLE = auto()
+    CONSUME = auto()
 
 
 async def evaluate_chunk(
@@ -500,7 +722,7 @@ async def evaluate_chunk(
     *irs: IR,
     ir_context: IRExecutionContext,
     ordering_metadata: OrderingMetadata | None = None,
-    already_available: bool = False,
+    input_mode: ChunkInputMode = ChunkInputMode.DETACH_ALIASES,
 ) -> AvailableTableChunk:
     """
     Make chunk available, reserve memory, and evaluate.
@@ -535,10 +757,13 @@ async def evaluate_chunk(
     ordering_metadata
         Optional precomputed ordering metadata to synthesize local DataFrame
         metadata from during the first evaluation.
-    already_available
-        If true, ``chunk`` must already be available on device. The caller
-        keeps ownership of the input chunk, so this helper only reserves memory
-        for evaluation.
+    input_mode
+        With ``DETACH_ALIASES``, evaluation moves the input handle and copies
+        any input buffers retained by the output. With ``BORROW_AVAILABLE``,
+        the caller keeps the handle and supplies an already available chunk.
+        With ``CONSUME``, the caller surrenders the handle and releases all
+        outstanding views so evaluation can reuse the backing storage and
+        the output can reclaim it on spill.
 
     Returns
     -------
@@ -548,12 +773,22 @@ async def evaluate_chunk(
     on_oom = ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.ON_OOM
     overbooked = 0
     available: AvailableTableChunk | None = None
-    if already_available:
+    consume_input = input_mode is ChunkInputMode.CONSUME
+    if input_mode is ChunkInputMode.BORROW_AVAILABLE:
         if not TableChunk.is_available(chunk):
-            raise ValueError("already_available=True requires an available TableChunk")
+            raise ValueError("BORROW_AVAILABLE requires an available TableChunk")
         available = chunk
+    reserve_extra = chunk.data_alloc_size()
+    if (
+        consume_input
+        and ir_context.rank_local_cpu_compute == RankLocalCPUComputeMode.NEVER
+        and chunk.is_spillable()
+        and len(irs) == 1
+        and _is_unchanged_select(irs[0])
+    ):
+        reserve_extra = 0
     if on_oom:
-        size = chunk.data_alloc_size()
+        size = reserve_extra
         if available is None:
             size += chunk.make_available_cost()
         reservation, overbooked = await context.memory(
@@ -563,13 +798,13 @@ async def evaluate_chunk(
             available = chunk.make_available(reservation)
     elif available is not None:
         reservation = await reserve_memory(
-            context, size=available.data_alloc_size(), net_memory_delta=0
+            context, size=reserve_extra, net_memory_delta=0
         )
     else:
         available, reservation = await make_table_chunks_available_or_wait(
             context,
             chunk,
-            reserve_extra=chunk.data_alloc_size(),
+            reserve_extra=reserve_extra,
             net_memory_delta=0,
         )
     if overbooked > 0:
@@ -580,17 +815,15 @@ async def evaluate_chunk(
             ir_context, rank_local_cpu_compute=RankLocalCPUComputeMode.ALWAYS
         )
     with opaque_memory_usage(reservation):
-        for single_ir in irs:
-            available = await ir_context.to_thread(
-                _evaluate_chunk_sync,
-                available,
-                single_ir,
-                ir_context,
-                context.br(),
-                ordering_metadata=ordering_metadata,
-            )
-            ordering_metadata = None
-        return available
+        return await ir_context.to_thread(
+            _evaluate_chunk_sync,
+            available,
+            irs,
+            ir_context,
+            context.br(),
+            ordering_metadata=ordering_metadata,
+            consume_input=consume_input,
+        )
 
 
 async def allgather_and_reduce(
@@ -600,6 +833,8 @@ async def allgather_and_reduce(
     local_chunk: TableChunk,
     reduce_ir: IR,
     ir_context: IRExecutionContext,
+    *,
+    sequence_number: int = 0,
 ) -> AvailableTableChunk:
     """
     AllGather ``local_chunk`` across ranks and apply ``reduce_ir`` to the result.
@@ -618,6 +853,8 @@ async def allgather_and_reduce(
         IR node applied to the concatenated AllGather output.
     ir_context
         The IR execution context.
+    sequence_number
+        Sequence number of the local contribution.
 
     Returns
     -------
@@ -626,7 +863,7 @@ async def allgather_and_reduce(
     stream = ir_context.get_cuda_stream()
     async with AllGatherManager(context, comm, collective_id) as allgather:
         with allgather.inserting() as inserter:
-            await inserter.insert(0, local_chunk)
+            await inserter.insert(sequence_number, local_chunk)
         concat_table = await allgather.extract_concatenated(
             stream, ir_context=ir_context
         )
@@ -689,9 +926,9 @@ async def concat_batch(
             ],
             context=ir_context,
         )
-    return TableChunk.from_pylibcudf_table(
-        df.table, df.stream, exclusive_view=True, br=context.br()
-    )
+        return TableChunk.from_pylibcudf_table(
+            df.table, df.stream, exclusive_view=True, br=context.br()
+        )
 
 
 async def evaluate_batch(
@@ -797,6 +1034,7 @@ async def chunkwise_evaluate(
             ir,
             ir_context=chunk_ir_context,
             ordering_metadata=input_ordering_metadata,
+            input_mode=ChunkInputMode.CONSUME,
         )
         await send_chunk(context, ch_out, result, seq_num, tracer=tracer)
 
@@ -1334,7 +1572,7 @@ def _is_already_partitioned(
 def make_spill_function(
     spillable_messages_list: list[SpillableMessages],
     context: Context,
-) -> Callable[[int], int]:
+) -> Callable[[int, SpillRecorder | None], int]:
     """
     Create a spill function for a list of SpillableMessages containers.
 
@@ -1356,8 +1594,9 @@ def make_spill_function(
 
     Returns
     -------
-    A spill function that takes an amount (in bytes) and returns the
-    actual amount spilled (in bytes).
+    A spill function that takes an amount (in bytes) and the recorder of the
+    spill request, and returns the actual amount spilled (in bytes). The
+    recorder is optional, since older rapidsmpf versions only pass the amount.
 
     Notes
     -----
@@ -1367,7 +1606,7 @@ def make_spill_function(
     data can remain in slower memory before it's needed.
     """
 
-    def spill_func(amount: int) -> int:
+    def spill_func(amount: int, recorder: SpillRecorder | None = None) -> int:
         """Spill messages from the buffers to free device/host memory."""
         spilled = 0
 
@@ -1394,7 +1633,10 @@ def make_spill_function(
             if spilled >= amount:
                 break
             # Try to spill this message
-            spilled += sm.spill(mid=message_id, br=context.br())
+            if recorder is None:
+                spilled += sm.spill(mid=message_id, br=context.br())
+            else:
+                spilled += sm.spill(mid=message_id, br=context.br(), recorder=recorder)
 
         return spilled
 

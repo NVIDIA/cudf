@@ -25,6 +25,7 @@ from cudf_polars.containers import DataType
 from cudf_polars.containers.datatype import _contains_dtype
 from cudf_polars.dsl import expr, ir
 from cudf_polars.dsl.expressions.base import ExecutionContext
+from cudf_polars.dsl.expressions.rolling import grouped_cumulative_expr
 from cudf_polars.dsl.to_ast import insert_colrefs, split_join_predicate
 from cudf_polars.dsl.traversal import traversal
 from cudf_polars.dsl.utils.aggregations import decompose_single_agg
@@ -156,12 +157,7 @@ def _read_file_bytes(path: Path, num_bytes: int = 4) -> bytes:
 
 
 def _unsupported_fill_over_window(value: expr.Expr) -> bool:
-    """
-    Check if a fill_null_with_strategy over a window function is unsupported.
-
-    The only supported pattern is fill_null_with_strategy(cum_sum(...)) where
-    cum_sum is the direct and only windowed child.
-    """
+    """Check if a fill_null_with_strategy over a window function is unsupported."""
     if not (
         isinstance(value, expr.UnaryFunction)
         and value.name == "fill_null_with_strategy"
@@ -171,16 +167,30 @@ def _unsupported_fill_over_window(value: expr.Expr) -> bool:
         node
         for node in traversal([value])
         if isinstance(node, expr.UnaryFunction)
-        and node.name in {"rank", "cum_sum", "shift", "shift_and_fill"}
+        and node.name in {"rank", "cum_sum", "cum_max", "shift", "shift_and_fill"}
     ]
     if not windowed:
         return False
-    child = value.children[0]
-    return not (
-        len(windowed) == 1
-        and windowed[0] is child
-        and isinstance(child, expr.UnaryFunction)
-        and child.name == "cum_sum"
+    cumulative = grouped_cumulative_expr(value)
+    if len(windowed) != 1 or windowed[0] is not cumulative:
+        return True
+    assert cumulative is not None
+    return cumulative.name == "cum_max" and (
+        # A series literal can carry values sized for an individual group.
+        any(
+            not node.is_pointwise
+            or isinstance(node, expr.LiteralColumn)
+            # A fill reads other rows, so it cannot run on each group's rows.
+            or (
+                isinstance(node, expr.UnaryFunction)
+                and node.name == "fill_null_with_strategy"
+            )
+            for node in traversal(cumulative.children)
+        )
+        or not (
+            plc.traits.is_fixed_width(cumulative.dtype.plc_type)
+            or cumulative.dtype.id() == plc.TypeId.STRING
+        )
     )
 
 
@@ -1540,7 +1550,14 @@ def _translate_function(
             return expr.Cast(dtype, True, result_expr)  # noqa: FBT003
         return result_expr
     elif isinstance(name, plrs._expr_nodes.StructFunction):
-        if name == plrs._expr_nodes.StructFunction.RenameFields:
+        if name in {
+            getattr(plrs._expr_nodes.StructFunction, "DropFields", None),
+            getattr(plrs._expr_nodes.StructFunction, "Drop", None),
+        }:
+            # The output dtype describes the retained fields; the original
+            # options may contain a list and are not hashable IR metadata.
+            options = ()
+        elif name == plrs._expr_nodes.StructFunction.RenameFields:
             (new_field_names,) = options
             options = (tuple(new_field_names),)
         elif name == plrs._expr_nodes.StructFunction.MapFieldNames:
@@ -1869,8 +1886,8 @@ def _(
                 )
             if _unsupported_fill_over_window(named_agg.value):
                 raise NotImplementedError(
-                    "fill_null with strategy over a window is only supported when "
-                    "applied directly to cum_sum()"
+                    "fill_null with strategy over a window requires a supported "
+                    "cumulative expression as its direct input"
                 )
 
         by_exprs = [
@@ -1880,13 +1897,8 @@ def _(
         child_deps: list[expr.Expr] = []
         for ne in named_aggs:
             v = ne.value
-            if (
-                isinstance(v, expr.UnaryFunction)
-                and v.name == "fill_null_with_strategy"
-                and isinstance(v.children[0], expr.UnaryFunction)
-                and v.children[0].name == "cum_sum"
-            ):
-                child_deps.append(v.children[0].children[0])
+            if cumulative := grouped_cumulative_expr(v):
+                child_deps.append(cumulative.children[0])
             elif isinstance(v, expr.RollingWindow):
                 child_deps.append(v.children[0])
                 child_deps.append(expr.Col(schema[v.orderby], v.orderby))
@@ -1896,7 +1908,6 @@ def _(
                 in {
                     "rank",
                     "fill_null_with_strategy",
-                    "cum_sum",
                     "diff",
                     "shift",
                     "shift_and_fill",
@@ -2296,7 +2307,7 @@ def _(
             ),
         )
 
-    return expr.BinOp(
+    return expr.BinOp.from_polars(
         dtype,
         expr.BinOp._MAPPING[node.op],
         left,

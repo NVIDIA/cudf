@@ -7542,6 +7542,39 @@ def _drop_rows_by_labels(
                 attrs=obj.attrs,
             )
 
+    elif (
+        isinstance(obj.index, cudf.DatetimeIndex)
+        and obj.index.freq is not None
+        and obj.index.is_unique
+    ):
+        locations = obj.index.get_indexer(labels)
+        if errors == "raise" and (locations < 0).any():
+            raise KeyError("One or more values not found in axis")
+        if errors == "ignore":
+            locations = locations[locations >= 0]
+        if not len(locations):
+            return obj.copy(deep=False)
+
+        # pandas preserves frequency only when the labels delete an ordered
+        # prefix or suffix, including the entire index.
+        start = locations[0].item()
+        if (
+            start in (0, len(obj) - len(locations))
+            and (locations == cp.arange(start, start + len(locations))).all()
+        ):
+            remaining = (
+                slice(len(locations), None) if start == 0 else slice(start)
+            )
+            result = obj._slice(remaining)
+            result.index = obj.index[remaining]
+            return result
+
+        keep = cp.ones(len(obj), dtype=bool)
+        keep[locations] = False
+        result = obj.iloc[keep]
+        result.index._freq = None
+        return result
+
     else:
         orig_index_type = obj.index.dtype
         if errors == "raise" and not labels.isin(obj.index).all():
@@ -7551,19 +7584,6 @@ def _drop_rows_by_labels(
             idx = cudf.Index._from_column(labels, name=obj.index.name)
         else:
             idx = cudf.Index(labels, name=labels.name)
-        if (
-            isinstance(obj.index, cudf.DatetimeIndex)
-            and obj.index.freq is not None
-        ):
-            # pandas retains frequency when deleting one ordered, contiguous
-            # run of positions from either end. Repeated or reordered labels
-            # do not qualify even when they remove the same rows.
-            removed = idx[idx.isin(obj.index)] if errors == "ignore" else idx
-            count = len(removed)
-            if obj.index[:count].equals(removed):
-                return obj.iloc[count:]
-            if count and obj.index[-count:].equals(removed):
-                return obj.iloc[:-count]
         key_df = cudf.DataFrame._from_data(data={}, index=idx)
         if isinstance(obj, cudf.DataFrame):
             res = obj.join(key_df, how="leftanti")

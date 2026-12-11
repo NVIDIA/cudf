@@ -181,3 +181,26 @@ def test_drop_datetime_frequency_at_edges(frame, positions):
     result = cudf.from_pandas(source).drop(labels)
     assert_eq(result, expected)
     assert result.index.freq == expected.index.freq
+
+
+@pytest.mark.parametrize("frame", [False, True])
+@pytest.mark.parametrize("tz", [None, "US/Pacific"])
+@pytest.mark.parametrize(
+    "locations",
+    [[], [0], [0, 1], [4, 5], [1, 0], [0, 0], [0, 5], [2], list(range(6))],
+)
+def test_drop_datetime_labels_frequency(frame, tz, locations):
+    index = pd.date_range(
+        "2020-11-01", periods=6, freq="h", tz=tz, name="when"
+    )
+    expected = pd.Series(range(len(index)), index=index, name="values")
+    result = cudf.from_pandas(expected)
+    if frame:
+        expected = expected.to_frame()
+        result = result.to_frame()
+    labels = index[locations]
+    labels = labels.append(pd.DatetimeIndex([index[0] - pd.Timedelta(days=1)]))
+    actual = result.drop(cudf.from_pandas(labels), errors="ignore")
+    expected = expected.drop(labels, errors="ignore")
+    assert_eq(actual, expected)
+    assert actual.index.freq == expected.index.freq

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+from contextlib import ExitStack
+
 import numpy as np
 import pandas as xpd
 import pyarrow as pa
@@ -43,9 +45,11 @@ def test_non_native_byteorder_constructor(dtype, box):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 constructor axis isolation"
 )
-def test_shared_constructor_axes_have_independent_names():
+def test_shared_constructor_axes_have_independent_names(monkeypatch):
     labels = xpd.Index(["a", "b"])
-    result = xpd.DataFrame([[1, 2], [3, 4]], index=labels, columns=labels)
+    with monkeypatch.context() as patch:
+        patch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        result = xpd.DataFrame([[1, 2], [3, 4]], index=labels, columns=labels)
     result.index.name = "rows"
     assert result.columns.name is None
     assert labels.name is None
@@ -56,11 +60,16 @@ def test_shared_constructor_axes_have_independent_names():
 )
 def test_from_arrow_uses_pandas_conversion_policy():
     table = pa.table({"a": pa.array(["a", "b", None])})
-    with pytest.warns(pd.errors.Pandas4Warning, match="future.infer_string"):
-        with pd.option_context("future.infer_string", False):
-            with disable_module_accelerator():
-                expected = pd.DataFrame.from_arrow(table)
-            actual = xpd.DataFrame.from_arrow(table)
+    with ExitStack() as stack:
+        with pytest.warns(
+            pd.errors.Pandas4Warning, match="future.infer_string"
+        ):
+            stack.enter_context(
+                pd.option_context("future.infer_string", False)
+            )
+        with disable_module_accelerator():
+            expected = pd.DataFrame.from_arrow(table)
+        actual = xpd.DataFrame.from_arrow(table)
     with disable_module_accelerator():
         pd.testing.assert_frame_equal(actual._fsproxy_slow, expected)
     assert actual["a"].dtype == expected["a"].dtype

@@ -1365,12 +1365,24 @@ NODEIDS_THAT_FAIL = {
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-prod-large_int-True]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-sum-large_int-False]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data1-sum-large_int-True]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-False]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-True]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-False]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-True]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-False]": "TODO: Add a reason for failure",
-    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-True]": "TODO: Add a reason for failure",
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-False]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-mean-always_float-True]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-False]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-median-always_float-True]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-False]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
+    "tests/groupby/aggregate/test_cython.py::test_cython_agg_EA_known_dtypes[data2-var-always_float-True]": "cuDF widens masked Float32 grouped statistics to Float64 with pandas 3.0"
+    if not PANDAS_GE_31
+    else None,
     "tests/groupby/aggregate/test_cython.py::test_cythonized_aggers[prod]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_cython.py::test_cythonized_aggers[sum]": "TODO: Add a reason for failure",
     "tests/groupby/aggregate/test_other.py::test_agg_over_numpy_arrays": "TODO: Add a reason for failure",

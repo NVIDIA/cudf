@@ -19,13 +19,9 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/type_checks.hpp>
 
-#include <rmm/exec_policy.hpp>
-#include <rmm/resource_ref.hpp>
-
 #include <cuda/buffer>
 #include <cuda/iterator>
 #include <cuda/std/functional>
-#include <cuda/std/iterator>
 #include <cuda/std/tuple>
 #include <cuda/stream>
 #include <thrust/copy.h>
@@ -72,17 +68,16 @@ VectorPair get_trivial_left_join_indices(table_view const& left,
 {
   auto left_indices = std::make_unique<cuda::device_buffer<size_type>>(
     stream, mr.get_output_mr(), left.num_rows(), cuda::no_init);
-  thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr),
                    left_indices->begin(),
                    left_indices->end(),
                    left_offset);
   auto right_indices = std::make_unique<cuda::device_buffer<size_type>>(
     stream, mr.get_output_mr(), left.num_rows(), cuda::no_init);
-  thrust::uninitialized_fill(
-    rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-    right_indices->begin(),
-    right_indices->end(),
-    cudf::JoinNoMatch);
+  thrust::uninitialized_fill(cudf::detail::exec_policy_nosync(stream, mr),
+                             right_indices->begin(),
+                             right_indices->end(),
+                             cudf::JoinNoMatch);
   return std::pair(std::move(left_indices), std::move(right_indices));
 }
 
@@ -110,13 +105,13 @@ struct to_no_match_pair {
 cuda::device_buffer<size_type> mark_right_matches(
   host_span<device_span<size_type const> const> right_partials,
   size_type right_rows,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
-  auto const temp_mr = cudf::get_current_device_resource_ref();
   auto flags =
-    cudf::detail::make_zeroed_device_buffer_async<size_type>(right_rows, stream, temp_mr);
+    cudf::detail::make_zeroed_device_buffer_async<size_type>(right_rows, stream, mr.as_temporary());
   for (auto const indices : right_partials) {
-    thrust::scatter_if(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::scatter_if(cudf::detail::exec_policy_nosync(stream, mr),
                        cuda::make_constant_iterator(size_type{1}),
                        cuda::make_constant_iterator(size_type{1}) + indices.size(),
                        indices.begin(),
@@ -127,12 +122,12 @@ cuda::device_buffer<size_type> mark_right_matches(
   return flags;
 }
 
-std::size_t count_unmatched(device_span<size_type const> flags, cuda::stream_ref stream)
+std::size_t count_unmatched(device_span<size_type const> flags,
+                            cuda::stream_ref stream,
+                            cudf::memory_resources mr)
 {
-  return thrust::count(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                       flags.begin(),
-                       flags.end(),
-                       size_type{0});
+  return thrust::count(
+    cudf::detail::exec_policy_nosync(stream, mr), flags.begin(), flags.end(), size_type{0});
 }
 
 void emit_unmatched(VectorPair const& output,
@@ -145,7 +140,7 @@ void emit_unmatched(VectorPair const& output,
   if (match_total == output.first->size()) { return; }
 
   if (flags.empty()) {
-    auto const policy = rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref());
+    auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
     thrust::sequence(
       policy, output.second->begin() + match_total, output.second->end(), size_type{0});
     thrust::uninitialized_fill(
@@ -213,18 +208,18 @@ VectorPair finalize_full_join(VectorPair&& indices,
   if (right_table_num_rows == 0) { return std::move(indices); }
 
   std::array const right{device_span<size_type const>{*indices.second}};
-  auto const temp_mr       = cudf::get_current_device_resource_ref();
+  auto const temp_mr       = mr.get_temporary_mr();
   auto const all_unmatched = left_table_num_rows == 0 || match_total == 0;
-  auto flags               = all_unmatched
-                               ? cuda::device_buffer<size_type>{stream, temp_mr}
-                               : mark_right_matches({right.data(), right.size()}, right_table_num_rows, stream);
-  auto const unmatched =
-    all_unmatched ? static_cast<std::size_t>(right_table_num_rows) : count_unmatched(flags, stream);
+  auto flags               = all_unmatched ? cuda::device_buffer<size_type>{stream, temp_mr}
+                                           : mark_right_matches(
+                                 {right.data(), right.size()}, right_table_num_rows, stream, mr);
+  auto const unmatched     = all_unmatched ? static_cast<std::size_t>(right_table_num_rows)
+                                           : count_unmatched(flags, stream, mr);
   if (unmatched == 0) { return std::move(indices); }
 
   // TODO(https://github.com/NVIDIA/cccl/issues/12051): Grow the existing buffers when supported.
   auto output       = allocate_join_indices(match_total + unmatched, stream, mr);
-  auto const policy = rmm::exec_policy_nosync(stream, temp_mr);
+  auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
   thrust::copy(policy, indices.first->begin(), indices.first->end(), output.first->begin());
   thrust::copy(policy, indices.second->begin(), indices.second->end(), output.second->begin());
   emit_unmatched(output, match_total, right_table_num_rows, flags, stream, mr);
@@ -239,11 +234,11 @@ void append_full_join_complement(VectorPair const& output,
 {
   if (match_total == output.first->size()) { return; }
 
-  auto const temp_mr = cudf::get_current_device_resource_ref();
+  auto const temp_mr = mr.get_temporary_mr();
   std::array const right{device_span<size_type const>{output.second->data(), match_total}};
   auto flags = match_total == 0
                  ? cuda::device_buffer<size_type>{stream, temp_mr}
-                 : mark_right_matches({right.data(), right.size()}, right_rows, stream);
+                 : mark_right_matches({right.data(), right.size()}, right_rows, stream, mr);
   emit_unmatched(output, match_total, right_rows, flags, stream, mr);
 }
 
@@ -269,14 +264,14 @@ VectorPair finalize_full_join(
 
   // TODO(https://github.com/NVIDIA/cccl/issues/12051): Revisit appending the complement in place
   // when device_buffer can grow and shrink. Count first to allocate the exact final size.
-  auto const temp_mr                = cudf::get_current_device_resource_ref();
+  auto const temp_mr                = mr.get_temporary_mr();
   auto const all_unmatched          = left_table_num_rows == 0 || match_total == 0;
   auto flags                        = all_unmatched || right_table_num_rows == 0
                                         ? cuda::device_buffer<size_type>{stream, temp_mr}
-                                        : mark_right_matches(right_partials, right_table_num_rows, stream);
+                                        : mark_right_matches(right_partials, right_table_num_rows, stream, mr);
   auto const unmatched              = all_unmatched || right_table_num_rows == 0
                                         ? static_cast<std::size_t>(right_table_num_rows)
-                                        : count_unmatched(flags, stream);
+                                        : count_unmatched(flags, stream, mr);
   auto output                       = allocate_join_indices(match_total + unmatched, stream, mr);
   auto const& [left_out, right_out] = output;
 

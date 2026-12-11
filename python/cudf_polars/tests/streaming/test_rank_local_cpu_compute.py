@@ -1039,9 +1039,9 @@ def test_on_oom_overbooking_evaluates_on_cpu(
     assert cpu_calls["Filter"] > 0
 
 
-def test_on_oom_overbooking_already_available(overbooking_engine, evaluate_ir_modes):
+def test_on_oom_overbooking_borrow_available(overbooking_engine, evaluate_ir_modes):
     # Rolling reserves memory for an input that is already available, which
-    # takes the already_available branch of evaluate_chunk.
+    # uses the BORROW_AVAILABLE mode of evaluate_chunk.
     df = pl.LazyFrame(
         {"orderby": [1, 4, 8, 10, 12, 13, 14, 22], "values": [1, 2, 3, 4, 5, 6, 7, 8]}
     )

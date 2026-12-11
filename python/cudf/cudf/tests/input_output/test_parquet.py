@@ -6412,6 +6412,35 @@ def test_pyarrow_append_named_range_index_keeps_physical_field(
     assert table.to_pandas().index.name == "rows"
 
 
+@pytest.mark.parametrize("legacy", [False, True])
+@pytest.mark.parametrize("dtype", ["int64", "Int8", "str"])
+def test_empty_frame_append_preserves_unnamed_index_field(
+    tmp_path, legacy, dtype
+):
+    values = ["a", "b", "c", "d"] if dtype == "str" else [7, 11, 19, 3]
+    if dtype == "Int8":
+        values[1] = None
+    index = pd.Index(values, dtype=dtype)
+    old = pd.DataFrame(index=index[:2])
+    table = (
+        cudf.from_pandas(old).to_arrow(preserve_index=True)
+        if legacy
+        else pa.Table.from_pandas(old, preserve_index=True)
+    )
+    pq.write_to_dataset(table, tmp_path, basename_template="a-{i}.parquet")
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(pd.DataFrame(index=index[2:])).to_parquet(
+            tmp_path, engine="pyarrow", basename_template="b-{i}.parquet"
+        )
+    old_part, new_part = sorted(tmp_path.glob("*.parquet"))
+    assert pq.read_schema(old_part).names == pq.read_schema(new_part).names
+    result = pq.read_table([old_part, new_part])
+    assert result.column(0).type == table.column(0).type
+    assert result.column(0).to_pylist() == values
+    assert result.schema.pandas_metadata["index_columns"] == table.column_names
+    assert result.to_pandas().index.name is None
+
+
 @pytest.mark.parametrize("compatible", [False, True])
 def test_pyarrow_explicit_range_index_physical_projection(
     tmp_path, compatible

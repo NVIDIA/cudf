@@ -163,7 +163,18 @@ def test_groupby(dataframe):
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow group medians")
 @pytest.mark.parametrize("distinguish", [False, True])
-def test_arrow_group_median_preserves_nan_order(distinguish, monkeypatch):
+@pytest.mark.parametrize(
+    "keys,dropna,state",
+    [
+        ([0, 0, 0, 1, 1, 1], True, _State.SLOW),
+        ([0, 1, 0, 1, 0, 1], True, _State.FAST),
+        ([0, 1, 0, None, None, 1], True, _State.FAST),
+        ([0, 1, 0, None, None, 1], False, _State.SLOW),
+    ],
+)
+def test_arrow_group_median_preserves_nan_order(
+    distinguish, keys, dropna, state, monkeypatch
+):
     source = pa.array(
         [np.nan, 2, None, 2, np.nan, None],
         type=pa.float64(),
@@ -171,15 +182,19 @@ def test_arrow_group_median_preserves_nan_order(distinguish, monkeypatch):
     )
     with pd.option_context("future.distinguish_nan_and_na", distinguish):
         data = {
-            "key": [0, 0, 0, 1, 1, 1],
+            "key": keys,
             "value": pd.arrays.ArrowExtensionArray(source),
         }
-        expected = pd.DataFrame(data).groupby("key")["value"].median()
-        actual = xpd.DataFrame(data).groupby("key")["value"]
+        expected = (
+            pd.DataFrame(data).groupby("key", dropna=dropna)["value"].median()
+        )
+        actual = xpd.DataFrame(data).groupby("key", dropna=dropna)["value"]
         with monkeypatch.context() as patch:
-            patch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
+            patch.setenv(
+                "CUDF_PANDAS_FAIL_ON_FALLBACK", str(int(state is _State.FAST))
+            )
             result = actual.median()
-        assert result._fsproxy_state is _State.SLOW
+        assert result._fsproxy_state is state
         tm.assert_series_equal(result._fsproxy_slow, expected)
 
 

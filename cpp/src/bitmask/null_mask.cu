@@ -688,6 +688,53 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> bitmask_and(table_
   return std::pair(std::move(null_mask), 0);
 }
 
+namespace {
+
+// Struct children are not sliced with their parent, so their rows also start at `begin_bit`
+void append_row_masks(column_view const& col,
+                      size_type begin_bit,
+                      std::vector<bitmask_type const*>& masks,
+                      std::vector<size_type>& begin_bits)
+{
+  if (col.has_nulls()) {
+    masks.push_back(col.null_mask());
+    begin_bits.push_back(begin_bit);
+  }
+  if (col.type().id() == type_id::STRUCT) {
+    std::for_each(col.child_begin(), col.child_end(), [&](auto const& child) {
+      append_row_masks(child, begin_bit, masks, begin_bits);
+    });
+  }
+}
+
+}  // namespace
+
+std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_row_bitmask(
+  table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr)
+{
+  std::vector<bitmask_type const*> masks;
+  std::vector<size_type> begin_bits;
+  masks.reserve(input.num_columns());
+  begin_bits.reserve(input.num_columns());
+  // The unsliced fields of a struct can have nulls even when the table has no rows
+  if (input.num_rows() > 0) {
+    for (auto const& col : input) {
+      append_row_masks(col, col.offset(), masks, begin_bits);
+    }
+  }
+
+  // A single mask starting at its first bit is the row bitmask
+  if (masks.empty() || (masks.size() == 1 && begin_bits.front() == 0)) {
+    return {cudf::create_null_mask(0, mask_state::UNALLOCATED, stream, mr),
+            masks.empty() ? nullptr : masks.front()};
+  }
+
+  auto row_bitmask =
+    cudf::detail::bitmask_and(masks, begin_bits, input.num_rows(), stream, mr).first;
+  auto const row_bitmask_ptr = row_bitmask.data();
+  return {std::move(row_bitmask), row_bitmask_ptr};
+}
+
 // Identity of bitwise AND, used to seed each segment's reduction
 constexpr bitmask_type all_set_mask = ~bitmask_type{0};
 

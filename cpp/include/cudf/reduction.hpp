@@ -213,6 +213,10 @@ std::unique_ptr<column> segmented_reduce(
  * The null values are skipped for the operation, and if an input element
  * at `i` is null, then the output element at `i` will also be null.
  *
+ * The COUNT_ALL and COUNT_VALID aggregations support any input type and produce a
+ * `size_type` column. For an inclusive scan, the output element at `i` is the number of
+ * (valid) rows in `[0, i]`; for an exclusive scan it is the number of (valid) rows in `[0, i)`.
+ *
  * @throws cudf::logic_error if column datatype is not numeric type.
  *
  * @param[in] input The input column view for the scan

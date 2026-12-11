@@ -16,6 +16,7 @@
 #include <cudf/detail/sizes_to_offsets_iterator.cuh>
 #include <cudf/detail/stream_compaction.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/join/sort_merge_join.hpp>
 #include <cudf/lists/lists_column_view.hpp>
@@ -61,13 +62,6 @@ namespace cudf {
 
 namespace {
 
-auto make_cub_env(cuda::stream_ref stream, rmm::device_async_resource_ref temp_mr)
-{
-  auto mr_prop = cuda::std::execution::prop{cuda::mr::get_memory_resource, temp_mr};
-  auto env     = cuda::std::execution::env{cuda::stream_ref{stream.get()}, mr_prop};
-  return env;
-}
-
 /**
  * @brief Functor to map indices through a provided mapping container.
  *
@@ -105,14 +99,14 @@ struct shift_offset {
  * @param begin_bits Position of the first row of `col` in each collected mask
  * @param owned Storage of the masks computed for list columns
  * @param stream CUDA stream used for device memory operations and kernel launches
- * @param temp_mr Device memory resource used to allocate the computed masks
+ * @param mr Memory resources used to allocate the computed masks and scratch space
  */
 void append_nested_null_masks(column_view const& col,
                               std::vector<bitmask_type const*>& masks,
                               std::vector<size_type>& begin_bits,
                               std::vector<cuda::device_buffer<bitmask_type>>& owned,
                               cuda::stream_ref stream,
-                              rmm::device_async_resource_ref temp_mr)
+                              cudf::memory_resources mr)
 {
   // The children of a zero-row slice can still have nulls
   if (col.size() == 0) { return; }
@@ -125,19 +119,19 @@ void append_nested_null_masks(column_view const& col,
     structs_column_view const structs{col};
     for (size_type idx = 0; idx < structs.num_children(); ++idx) {
       append_nested_null_masks(
-        structs.get_sliced_child(idx, stream), masks, begin_bits, owned, stream, temp_mr);
+        structs.get_sliced_child(idx, stream), masks, begin_bits, owned, stream, mr);
     }
   } else if (col.type().id() == type_id::LIST) {
     lists_column_view const lists{col};
     auto const elements = lists.get_sliced_child(stream);
     std::vector<bitmask_type const*> element_masks;
     std::vector<size_type> element_begin_bits;
-    append_nested_null_masks(elements, element_masks, element_begin_bits, owned, stream, temp_mr);
+    append_nested_null_masks(elements, element_masks, element_begin_bits, owned, stream, mr);
     if (element_masks.empty()) { return; }
     if (element_masks.size() > 1) {
-      owned.push_back(cudf::detail::bitmask_and(
-                        element_masks, element_begin_bits, elements.size(), stream, temp_mr)
-                        .first);
+      owned.push_back(
+        cudf::detail::bitmask_and(element_masks, element_begin_bits, elements.size(), stream, mr)
+          .first);
       element_masks      = {owned.back().data()};
       element_begin_bits = {0};
     }
@@ -152,7 +146,7 @@ void append_nested_null_masks(column_view const& col,
                                                           null_policy::INCLUDE,
                                                           true,
                                                           stream,
-                                                          temp_mr)
+                                                          mr)
                       .first);
     masks.push_back(owned.back().data());
     begin_bits.push_back(0);
@@ -218,7 +212,7 @@ right_run_index build_right_run_index(SortedOrderIterator sorted_order,
                                       cudf::memory_resources mr)
 {
   auto const temp_mr = mr.get_temporary_mr();
-  auto env           = make_cub_env(stream, temp_mr);
+  auto env           = cudf::detail::make_env(stream, mr);
   auto rows          = std::make_unique<cuda::device_buffer<size_type>>(
     stream, mr.get_output_mr(), num_rows, cuda::no_init);
   auto offsets = std::make_unique<cuda::device_buffer<size_type>>(
@@ -407,11 +401,8 @@ void batched_copy(InputIts input_iterators,
                   cuda::stream_ref stream,
                   cudf::memory_resources mr)
 {
-  CUDF_CUDA_TRY(cub::DeviceCopy::Batched(input_iterators,
-                                         output_iterators,
-                                         sizes,
-                                         num_ranges,
-                                         make_cub_env(stream, mr.get_temporary_mr())));
+  CUDF_CUDA_TRY(cub::DeviceCopy::Batched(
+    input_iterators, output_iterators, sizes, num_ranges, cudf::detail::make_env(stream, mr)));
 }
 
 /// Whether to materialize per-row match start offsets.
@@ -507,7 +498,7 @@ struct typed_run_keys_view {
  * @param match_starts Optional matching-run start output; nullptr skips it
  * @param match_counts Output matching-row count per left row
  * @param stream CUDA stream used for device operations
- * @param temp_mr Memory resource used for temporary allocations
+ * @param mr Memory resources; only the temporary resource is used
  */
 void find_typed_match_ranges(typed_run_keys_view run_keys,
                              column_view const& left,
@@ -515,7 +506,7 @@ void find_typed_match_ranges(typed_run_keys_view run_keys,
                              size_type* match_starts,
                              size_type* match_counts,
                              cuda::stream_ref stream,
-                             rmm::device_async_resource_ref temp_mr)
+                             cudf::memory_resources mr)
 {
   dispatch_typed_search_key(left.type(), [&](auto key) {
     using T                = decltype(key);
@@ -523,7 +514,7 @@ void find_typed_match_ranges(typed_run_keys_view run_keys,
     auto const keys        = static_cast<T const*>(run_keys.keys);
     auto const num_samples = cuda::ceil_div(num_runs, run_sample_stride);
     thrust::for_each_n(
-      rmm::exec_policy_nosync(stream, temp_mr),
+      cudf::detail::exec_policy_nosync(stream, mr),
       cuda::counting_iterator<size_type>{0},
       left.size(),
       sampled_run_search<T>{
@@ -620,7 +611,7 @@ typename merge<SmallerIterator>::match_ranges merge<SmallerIterator>::find_match
                             match_starts_data,
                             match_counts.data(),
                             stream,
-                            mr.get_temporary_mr());
+                            mr);
     return {std::move(match_starts),
             std::make_unique<rmm::device_uvector<size_type>>(std::move(match_counts))};
   }
@@ -641,7 +632,7 @@ typename merge<SmallerIterator>::match_ranges merge<SmallerIterator>::find_match
     // These comparisons are data-dependent binary-search probes. Materializing them ahead of
     // time would require a pass per search level (or a quadratic comparison table), so keep them
     // in one bulk search and emit the scalar start/count ranges directly.
-    thrust::lower_bound(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    thrust::lower_bound(cudf::detail::exec_policy_nosync(stream, mr),
                         unique_smaller_it,
                         unique_smaller_it + num_smaller_runs,
                         cudf::detail::row::rhs_iterator(0),
@@ -672,14 +663,13 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
           std::unique_ptr<rmm::device_uvector<size_type>>>
 merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto const temp_mr        = mr.get_temporary_mr();
   auto const larger_numrows = larger.num_rows();
 
   auto [match_starts, match_counts] =
     find_match_ranges(compute_match_starts::YES, stream, mr.as_temporary());
 
   if (has_distinct_right_keys()) {
-    auto const policy = rmm::exec_policy_nosync(stream, temp_mr);
+    auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
     auto const counts = match_counts->begin();
     auto const total  = thrust::count_if(policy, counts, counts + larger_numrows, is_matched{});
     rmm::device_uvector<size_type> larger_indices(total, stream, mr.get_output_mr());
@@ -703,13 +693,13 @@ merge<SmallerIterator>::inner(cuda::stream_ref stream, cudf::memory_resources mr
 
   // Use 64-bit prefix sums to handle large output sizes (> INT32_MAX rows)
   // The prefix sums can exceed INT32_MAX even though individual match counts are small
-  auto match_offsets =
-    cudf::detail::make_zeroed_device_buffer_async<int64_t>(match_counts->size(), stream, temp_mr);
+  auto match_offsets = cudf::detail::make_zeroed_device_buffer_async<int64_t>(
+    match_counts->size(), stream, mr.as_temporary());
   // Use pinned memory as bounce buffer for efficient device-to-host transfer of the last element
-  auto last_element = cudf::detail::device_scalar<int64_t>(0, stream, temp_mr);
+  auto last_element = cudf::detail::device_scalar<int64_t>(0, stream, mr.get_temporary_mr());
   auto output_itr   = cudf::detail::make_sizes_to_offsets_iterator(
     match_offsets.begin(), match_offsets.end(), last_element.data());
-  thrust::exclusive_scan(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          match_counts->begin(),
                          match_counts->end(),
                          output_itr,
@@ -753,14 +743,13 @@ std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
           std::unique_ptr<rmm::device_uvector<size_type>>>
 merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto const temp_mr        = mr.get_temporary_mr();
   auto const larger_numrows = larger.num_rows();
 
   auto [match_starts, match_counts] =
     find_match_ranges(compute_match_starts::YES, stream, mr.as_temporary());
 
   if (has_distinct_right_keys()) {
-    auto const policy = rmm::exec_policy_nosync(stream, temp_mr);
+    auto const policy = cudf::detail::exec_policy_nosync(stream, mr);
     rmm::device_uvector<size_type> larger_indices(larger_numrows, stream, mr.get_output_mr());
     rmm::device_uvector<size_type> smaller_indices(larger_numrows, stream, mr.get_output_mr());
     thrust::sequence(policy, larger_indices.begin(), larger_indices.end(), 0);
@@ -774,9 +763,9 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
             std::make_unique<rmm::device_uvector<size_type>>(std::move(larger_indices))};
   }
 
-  cudf::detail::device_scalar<int64_t> total_matches(stream, temp_mr);
-  auto match_offsets =
-    cudf::detail::make_zeroed_device_buffer_async<int64_t>(match_counts->size(), stream, temp_mr);
+  cudf::detail::device_scalar<int64_t> total_matches(stream, mr.get_temporary_mr());
+  auto match_offsets = cudf::detail::make_zeroed_device_buffer_async<int64_t>(
+    match_counts->size(), stream, mr.as_temporary());
   auto const output_sizes = cuda::transform_iterator(
     cuda::counting_iterator<size_type>{0},
     [match_counts = match_counts->begin(), larger_numrows] __device__(auto idx) -> size_type {
@@ -785,7 +774,7 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
     });
   auto output_itr = cudf::detail::make_sizes_to_offsets_iterator(
     match_offsets.begin(), match_offsets.end(), total_matches.data());
-  thrust::exclusive_scan(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          output_sizes,
                          output_sizes + match_counts->size(),
                          output_itr,
@@ -813,62 +802,71 @@ merge<SmallerIterator>::left(cuda::stream_ref stream, cudf::memory_resources mr)
 
 namespace detail {
 
-void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::populate_nonnull_filter(cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr)
 {
-  auto table   = this->_table_view;
-  auto temp_mr = cudf::get_current_device_resource_ref();
+  auto const table = this->_table_view;
   // remove rows that have nulls at any nesting level
   std::vector<bitmask_type const*> masks;
   std::vector<size_type> begin_bits;
   std::vector<cuda::device_buffer<bitmask_type>> owned;
   for (auto const& col : table) {
-    append_nested_null_masks(col, masks, begin_bits, owned, stream, temp_mr);
+    append_nested_null_masks(col, masks, begin_bits, owned, stream, mr.as_temporary());
   }
   // Subsequent operations need a bitmask even when no mask was collected
   auto validity_mask =
     masks.empty()
-      ? cudf::create_null_mask(table.num_rows(), mask_state::ALL_VALID, stream, temp_mr)
-      : cudf::detail::bitmask_and(masks, begin_bits, table.num_rows(), stream, temp_mr).first;
-  this->_num_nulls     = null_count(validity_mask.data(), 0, table.num_rows(), stream);
+      ? cudf::create_null_mask(table.num_rows(), mask_state::ALL_VALID, stream, mr)
+      : cudf::detail::bitmask_and(masks, begin_bits, table.num_rows(), stream, mr).first;
+  this->_num_nulls =
+    cudf::detail::null_count(validity_mask.data(), 0, table.num_rows(), stream, mr.as_temporary());
   this->_validity_mask = std::move(validity_mask);
 }
 
-void sort_merge_join::preprocessed_table::apply_nonnull_filter(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::apply_nonnull_filter(cuda::stream_ref stream,
+                                                               cudf::memory_resources mr)
 {
-  auto temp_mr = cudf::get_current_device_resource_ref();
+  auto temp_mr = mr.get_temporary_mr();
   // construct bool column to apply mask
   cudf::scalar_type_t<bool> true_scalar(true, true, stream, temp_mr);
   auto bool_mask =
-    cudf::make_column_from_scalar(true_scalar, _table_view.num_rows(), stream, temp_mr);
+    cudf::make_column_from_scalar(true_scalar, _table_view.num_rows(), stream, mr.as_temporary());
   CUDF_EXPECTS(_validity_mask.has_value() && _num_nulls.has_value(),
                "Something went wrong while dropping nulls in the unprocessed tables");
-  bool_mask->set_null_mask(_validity_mask.value(), _num_nulls.value(), stream);
+  bool_mask->set_null_mask(
+    cuda::device_buffer<cudf::bitmask_type>{stream, temp_mr, _validity_mask.value()},
+    _num_nulls.value());
 
   // Use the internal apply_mask directly to avoid the public API overhead (NVTX range).
   _null_processed_table = detail::apply_mask(
-    _table_view, *bool_mask, detail::mask_type::RETENTION, null_policy::EXCLUDE, stream, temp_mr);
+    _table_view, *bool_mask, detail::mask_type::RETENTION, null_policy::EXCLUDE, stream, mr);
   _null_processed_table_view = _null_processed_table.value()->view();
 }
 
-void sort_merge_join::preprocessed_table::preprocess_unprocessed_table(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::preprocess_unprocessed_table(cuda::stream_ref stream,
+                                                                       cudf::memory_resources mr)
 {
-  populate_nonnull_filter(stream);
-  apply_nonnull_filter(stream);
+  populate_nonnull_filter(stream, mr);
+  apply_nonnull_filter(stream, mr);
 }
 
-void sort_merge_join::preprocessed_table::compute_sorted_order(cuda::stream_ref stream)
+void sort_merge_join::preprocessed_table::compute_sorted_order(cuda::stream_ref stream,
+                                                               cudf::memory_resources mr)
 {
-  auto temp_mr = cudf::get_current_device_resource_ref();
   std::vector<cudf::order> column_order(_null_processed_table_view.num_columns(),
                                         cudf::order::ASCENDING);
   std::vector<cudf::null_order> null_precedence(_null_processed_table_view.num_columns(),
                                                 cudf::null_order::BEFORE);
   this->_null_processed_table_sorted_order =
-    cudf::sorted_order(_null_processed_table_view, column_order, null_precedence, stream, temp_mr);
+    cudf::sorted_order(_null_processed_table_view, column_order, null_precedence, stream, mr);
 }
 
 sort_merge_join::preprocessed_table sort_merge_join::preprocessed_table::create(
-  table_view const& table, null_equality compare_nulls, sorted is_sorted, cuda::stream_ref stream)
+  table_view const& table,
+  null_equality compare_nulls,
+  sorted is_sorted,
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   preprocessed_table result;
   result._table_view = table;
@@ -878,13 +876,13 @@ sort_merge_join::preprocessed_table sort_merge_join::preprocessed_table::create(
   } else {
     // if a table has no nullable column, then there's no preprocessing to be done
     if (has_nested_nulls(table)) {
-      result.preprocess_unprocessed_table(stream);
+      result.preprocess_unprocessed_table(stream, mr);
     } else {
       result._null_processed_table_view = table;
     }
   }
 
-  if (is_sorted == cudf::sorted::NO) { result.compute_sorted_order(stream); }
+  if (is_sorted == cudf::sorted::NO) { result.compute_sorted_order(stream, mr); }
 
   return result;
 }
@@ -892,8 +890,10 @@ sort_merge_join::preprocessed_table sort_merge_join::preprocessed_table::create(
 sort_merge_join::sort_merge_join(table_view const& right,
                                  sorted is_right_sorted,
                                  null_equality compare_nulls,
-                                 cuda::stream_ref stream)
-  : preprocessed_right{preprocessed_table::create(right, compare_nulls, is_right_sorted, stream)},
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+  : preprocessed_right{preprocessed_table::create(
+      right, compare_nulls, is_right_sorted, stream, mr)},
     compare_nulls{compare_nulls}
 {
   cudf::scoped_range range{"sort_merge_join::sort_merge_join"};
@@ -902,8 +902,6 @@ sort_merge_join::sort_merge_join(table_view const& right,
                "Number of columns the keys table must be non-zero for a join",
                std::invalid_argument);
 
-  // The run index is owned by this object, which takes no caller-provided resource.
-  cudf::memory_resources const mr{cudf::get_current_device_resource_ref()};
   auto const& right_view = preprocessed_right._null_processed_table_view;
   auto run_index         = [&] {
     if (preprocessed_right._null_processed_table_sorted_order.has_value()) {
@@ -920,7 +918,7 @@ sort_merge_join::sort_merge_join(table_view const& right,
   auto const right_keys = right_view.column(0);
   dispatch_typed_search_key(right_keys.type(), [&](auto key) {
     using T                = decltype(key);
-    auto const policy      = rmm::exec_policy_nosync(stream, mr.get_temporary_mr());
+    auto const policy      = cudf::detail::exec_policy_nosync(stream, mr);
     auto const num_samples = cuda::ceil_div(num_right_runs, run_sample_stride);
     auto keys              = cuda::device_buffer<std::byte>(
       stream, mr.get_output_mr(), num_right_runs * sizeof(T), cuda::no_init);
@@ -941,13 +939,12 @@ sort_merge_join::sort_merge_join(table_view const& right,
 }
 
 cuda::device_buffer<size_type> sort_merge_join::preprocessed_table::map_table_to_unprocessed(
-  cuda::stream_ref stream) const
+  cuda::stream_ref stream, cudf::memory_resources mr) const
 {
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref();
   CUDF_EXPECTS(_validity_mask.has_value() && _num_nulls.has_value(), "Mapping is not possible");
   auto const table_mapping_size = _table_view.num_rows() - _num_nulls.value();
   cuda::device_buffer<size_type> table_mapping(
-    stream, mr.get_temporary_mr(), table_mapping_size, cuda::no_init);
+    stream, mr.get_output_mr(), table_mapping_size, cuda::no_init);
   cudf::detail::copy_if_async(cuda::counting_iterator<size_type>{0},
                               cuda::counting_iterator<size_type>{_table_view.num_rows()},
                               cuda::counting_iterator<size_type>{0},
@@ -961,13 +958,14 @@ cuda::device_buffer<size_type> sort_merge_join::preprocessed_table::map_table_to
 void sort_merge_join::postprocess_indices(preprocessed_table const& preprocessed_left,
                                           device_span<size_type> smaller_indices,
                                           device_span<size_type> larger_indices,
-                                          cuda::stream_ref stream) const
+                                          cuda::stream_ref stream,
+                                          cudf::memory_resources mr) const
 {
   if (compare_nulls == null_equality::UNEQUAL) {
-    auto env = make_cub_env(stream, cudf::get_current_device_resource_ref());
+    auto env = cudf::detail::make_env(stream, mr);
     // if a table has no nullable column, then there's no postprocessing to be done
     if (has_nested_nulls(preprocessed_left._table_view)) {
-      auto left_mapping = preprocessed_left.map_table_to_unprocessed(stream);
+      auto left_mapping = preprocessed_left.map_table_to_unprocessed(stream, mr.as_temporary());
       // Use cub API to handle large arrays (> INT32_MAX)
       CUDF_CUDA_TRY(
         cub::DeviceTransform::Transform(larger_indices.begin(),
@@ -977,7 +975,7 @@ void sort_merge_join::postprocess_indices(preprocessed_table const& preprocessed
                                         env));
     }
     if (has_nested_nulls(preprocessed_right._table_view)) {
-      auto right_mapping = preprocessed_right.map_table_to_unprocessed(stream);
+      auto right_mapping = preprocessed_right.map_table_to_unprocessed(stream, mr.as_temporary());
       // Use cub API to handle large arrays (> INT32_MAX)
       CUDF_CUDA_TRY(
         cub::DeviceTransform::Transform(smaller_indices.begin(),
@@ -993,7 +991,8 @@ template <typename MergeOperation>
 auto sort_merge_join::invoke_merge(table_view right_view,
                                    table_view left_view,
                                    MergeOperation&& op,
-                                   cuda::stream_ref stream) const
+                                   cuda::stream_ref stream,
+                                   cudf::memory_resources mr) const
 {
   auto const unique_right_rows =
     device_span<size_type const>{right_run_rows->data(), static_cast<std::size_t>(num_right_runs)};
@@ -1004,7 +1003,7 @@ auto sort_merge_join::invoke_merge(table_view right_view,
       ? typed_run_keys_view{right_typed_run_keys->keys.data(), right_typed_run_keys->samples.data()}
       : typed_run_keys_view{};
   // The merge object is a temporary; this class takes no caller-provided temporary resource.
-  cudf::memory_resources const merge_mr{cudf::get_current_device_resource_ref()};
+  auto const merge_mr          = mr.as_temporary();
   auto has_right_sorting_order = preprocessed_right._null_processed_table_sorted_order.has_value();
   if (has_right_sorting_order) {
     auto r_view = preprocessed_right._null_processed_table_sorted_order.value()->view();
@@ -1046,7 +1045,7 @@ sort_merge_join::inner_join(table_view const& left,
 
   // Match discovery probes rows in their original order, so skip the unused probe-side sort.
   auto preprocessed_left =
-    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream);
+    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream, mr.as_temporary());
 
   return invoke_merge(
     preprocessed_right._null_processed_table_view,
@@ -1054,10 +1053,11 @@ sort_merge_join::inner_join(table_view const& left,
     [this, &preprocessed_left, stream, mr](auto& obj) {
       auto [preprocessed_right_indices, preprocessed_left_indices] = obj.inner(stream, mr);
       postprocess_indices(
-        preprocessed_left, *preprocessed_right_indices, *preprocessed_left_indices, stream);
+        preprocessed_left, *preprocessed_right_indices, *preprocessed_left_indices, stream, mr);
       return std::pair{std::move(preprocessed_left_indices), std::move(preprocessed_right_indices)};
     },
-    stream);
+    stream,
+    mr);
 }
 
 std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
@@ -1077,7 +1077,7 @@ sort_merge_join::left_join(table_view const& left,
 
   // Match discovery probes rows in their original order, so skip the unused probe-side sort.
   auto preprocessed_left =
-    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream);
+    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream, mr.as_temporary());
 
   return invoke_merge(
     preprocessed_right._null_processed_table_view,
@@ -1085,7 +1085,7 @@ sort_merge_join::left_join(table_view const& left,
     [this, &preprocessed_left, left, stream, mr](auto& obj) {
       auto [preprocessed_right_indices, preprocessed_left_indices] = obj.left(stream, mr);
       postprocess_indices(
-        preprocessed_left, *preprocessed_right_indices, *preprocessed_left_indices, stream);
+        preprocessed_left, *preprocessed_right_indices, *preprocessed_left_indices, stream, mr);
 
       //  For left join with UNEQUAL nulls, we need to add back rows that were filtered out.
       //  Remaining configs can return directly
@@ -1105,39 +1105,38 @@ sort_merge_join::left_join(table_view const& left,
         preprocessed_left_indices->size() + static_cast<int64_t>(num_filtered_nulls);
 
       auto const validity_mask = preprocessed_left._validity_mask.value().data();
-      cudf::memory_resources mrs(mr);
-      auto temp_mr = mrs.get_temporary_mr();
       cuda::device_buffer<size_type> null_left_indices(
-        stream, temp_mr, static_cast<std::size_t>(num_filtered_nulls), cuda::no_init);
+        stream, mr.get_temporary_mr(), static_cast<std::size_t>(num_filtered_nulls), cuda::no_init);
       cudf::detail::copy_if_async(cuda::counting_iterator<size_type>{0},
                                   cuda::counting_iterator<size_type>{left.num_rows()},
                                   cuda::counting_iterator<size_type>{0},
                                   null_left_indices.begin(),
                                   is_row_null{validity_mask},
                                   stream,
-                                  mrs.as_temporary());
+                                  mr.as_temporary());
 
       rmm::device_uvector<size_type> left_result_indices(
         total_output_size, stream, mr.get_output_mr());
       rmm::device_uvector<size_type> right_result_indices(
         total_output_size, stream, mr.get_output_mr());
-      CUDF_CUDA_TRY(cub::DeviceMerge::MergePairs(
-        preprocessed_left_indices->begin(),
-        preprocessed_right_indices->begin(),
-        static_cast<int64_t>(preprocessed_left_indices->size()),
-        null_left_indices.begin(),
-        cuda::constant_iterator<size_type>{JoinNoMatch},
-        static_cast<int64_t>(null_left_indices.size()),
-        left_result_indices.begin(),
-        right_result_indices.begin(),
-        cuda::std::less<>{},
-        make_cub_env(stream, cudf::get_current_device_resource_ref())));
+      CUDF_CUDA_TRY(
+        cub::DeviceMerge::MergePairs(preprocessed_left_indices->begin(),
+                                     preprocessed_right_indices->begin(),
+                                     static_cast<int64_t>(preprocessed_left_indices->size()),
+                                     null_left_indices.begin(),
+                                     cuda::constant_iterator<size_type>{JoinNoMatch},
+                                     static_cast<int64_t>(null_left_indices.size()),
+                                     left_result_indices.begin(),
+                                     right_result_indices.begin(),
+                                     cuda::std::less<>{},
+                                     cudf::detail::make_env(stream, mr)));
 
       return std::pair{
         std::make_unique<rmm::device_uvector<size_type>>(std::move(left_result_indices)),
         std::make_unique<rmm::device_uvector<size_type>>(std::move(right_result_indices))};
     },
-    stream);
+    stream,
+    mr);
 }
 
 std::unique_ptr<cudf::join_match_context> sort_merge_join::inner_join_match_context(
@@ -1154,7 +1153,7 @@ std::unique_ptr<cudf::join_match_context> sort_merge_join::inner_join_match_cont
 
   // Match counts are produced in original probe-row order, so skip the unused probe-side sort.
   auto preprocessed_left =
-    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream);
+    preprocessed_table::create(left, compare_nulls, cudf::sorted::YES, stream, mr);
 
   auto match_counts = invoke_merge(
     preprocessed_right._null_processed_table_view,
@@ -1169,8 +1168,8 @@ std::unique_ptr<cudf::join_match_context> sort_merge_join::inner_join_match_cont
         auto unprocessed_matches_per_row =
           cudf::detail::make_zeroed_device_uvector_async<size_type>(
             preprocessed_left._table_view.num_rows(), stream, mr.get_output_mr());
-        auto mapping = preprocessed_left.map_table_to_unprocessed(stream);
-        thrust::scatter(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        auto mapping = preprocessed_left.map_table_to_unprocessed(stream, mr.as_temporary());
+        thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
                         matches_per_row->begin(),
                         matches_per_row->end(),
                         mapping.begin(),
@@ -1180,7 +1179,8 @@ std::unique_ptr<cudf::join_match_context> sort_merge_join::inner_join_match_cont
       }
       return matches_per_row;
     },
-    stream);
+    stream,
+    mr);
   return std::make_unique<cudf::join_match_context>(join_match_state::make_context(
     left,
     std::move(match_counts),
@@ -1208,19 +1208,19 @@ sort_merge_join::partitioned_inner_join(cudf::join_partition_context const& cont
   auto null_processed_table_start_idx = left_partition_start_idx;
   auto null_processed_table_end_idx   = left_partition_end_idx;
   if (compare_nulls == null_equality::UNEQUAL && has_nested_nulls(preprocessed_left._table_view)) {
-    auto left_mapping              = preprocessed_left.map_table_to_unprocessed(stream);
-    null_processed_table_start_idx = cuda::std::distance(
-      left_mapping.begin(),
-      thrust::lower_bound(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                          left_mapping.begin(),
-                          left_mapping.end(),
-                          left_partition_start_idx));
-    null_processed_table_end_idx = cuda::std::distance(
-      left_mapping.begin(),
-      thrust::upper_bound(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                          left_mapping.begin(),
-                          left_mapping.end(),
-                          left_partition_end_idx - 1));
+    auto left_mapping = preprocessed_left.map_table_to_unprocessed(stream, mr.as_temporary());
+    null_processed_table_start_idx =
+      cuda::std::distance(left_mapping.begin(),
+                          thrust::lower_bound(cudf::detail::exec_policy_nosync(stream, mr),
+                                              left_mapping.begin(),
+                                              left_mapping.end(),
+                                              left_partition_start_idx));
+    null_processed_table_end_idx =
+      cuda::std::distance(left_mapping.begin(),
+                          thrust::upper_bound(cudf::detail::exec_policy_nosync(stream, mr),
+                                              left_mapping.begin(),
+                                              left_mapping.end(),
+                                              left_partition_end_idx - 1));
   }
   auto null_processed_left_partition =
     cudf::slice(preprocessed_left._null_processed_table_view,
@@ -1231,7 +1231,8 @@ sort_merge_join::partitioned_inner_join(cudf::join_partition_context const& cont
     preprocessed_right._null_processed_table_view,
     null_processed_left_partition,
     [this, left_partition_start_idx, stream, mr](auto& obj) { return obj.inner(stream, mr); },
-    stream);
+    stream,
+    mr);
   // Map from slice to total null processed table
   // Use cub API to handle large arrays (> INT32_MAX)
   CUDF_CUDA_TRY(cub::DeviceTransform::Transform(
@@ -1241,10 +1242,10 @@ sort_merge_join::partitioned_inner_join(cudf::join_partition_context const& cont
     [null_processed_table_start_idx] __device__(auto idx) -> size_type {
       return null_processed_table_start_idx + idx;
     },
-    make_cub_env(stream, cudf::get_current_device_resource_ref())));
+    cudf::detail::make_env(stream, mr)));
   // Map from total null processed table to unprocessed table
   postprocess_indices(
-    preprocessed_left, *preprocessed_right_indices, *preprocessed_left_indices, stream);
+    preprocessed_left, *preprocessed_right_indices, *preprocessed_left_indices, stream, mr);
   return std::pair{std::move(preprocessed_left_indices), std::move(preprocessed_right_indices)};
 }
 
@@ -1255,8 +1256,9 @@ sort_merge_join::~sort_merge_join() = default;
 sort_merge_join::sort_merge_join(table_view const& right,
                                  sorted is_right_sorted,
                                  null_equality compare_nulls,
-                                 cuda::stream_ref stream)
-  : _impl{std::make_unique<impl_type>(right, is_right_sorted, compare_nulls, stream)}
+                                 cuda::stream_ref stream,
+                                 cudf::memory_resources mr)
+  : _impl{std::make_unique<impl_type>(right, is_right_sorted, compare_nulls, stream, mr)}
 {
 }
 

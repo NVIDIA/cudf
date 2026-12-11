@@ -14,6 +14,7 @@
 #include <cudf/detail/row_operator/primitive_equality.cuh>
 #include <cudf/detail/row_operator/primitive_hashing.cuh>
 #include <cudf/detail/utilities/cuda.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/hashing.hpp>
@@ -282,10 +283,11 @@ class key_remap_table : public key_remap_table_interface {
     cudf::null_equality compare_nulls,
     bool compute_metrics,
     cuda::stream_ref stream,
-    cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+    cudf::memory_resources mr)
     : _right_has_nested_columns{cudf::has_nested_columns(right)},
       _compare_nulls{compare_nulls},
       _right{right},
+      _mr{mr},
       _preprocessed_right{std::move(preprocessed_right)},
       _hash_table{cuco::extent{static_cast<std::size_t>(right.num_rows())},
                   LOAD_FACTOR,
@@ -295,7 +297,7 @@ class key_remap_table : public key_remap_table_interface {
                   {},
                   cuco::thread_scope_device,
                   cuco_storage_type{},
-                  rmm::mr::polymorphic_allocator<char>{std::move(mr)},
+                  rmm::mr::polymorphic_allocator<char>{_mr.get_output_mr()},
                   stream.get()},
       _has_metrics{compute_metrics},
       _distinct_count{0},
@@ -315,8 +317,8 @@ class key_remap_table : public key_remap_table_interface {
 
     auto const row_bitmask =
       skip_nulls
-        ? cudf::detail::bitmask_and(_right, stream, cudf::get_current_device_resource_ref()).first
-        : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED);
+        ? cudf::detail::bitmask_and(_right, stream, _mr.as_temporary()).first
+        : cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, _mr.as_temporary());
     auto const bitmask_ptr = skip_nulls ? row_bitmask.data() : nullptr;
 
     if (compute_metrics) {
@@ -326,7 +328,7 @@ class key_remap_table : public key_remap_table_interface {
       // No metrics - simple insert
       auto set_ref = _hash_table.ref(cuco::op::insert);
       thrust::for_each_n(
-        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+        cudf::detail::exec_policy_nosync(stream, _mr),
         cuda::counting_iterator<cudf::size_type>{0},
         right_num_rows,
         insert_only_fn<decltype(set_ref), decltype(key_iter)>{set_ref, key_iter, bitmask_ptr});
@@ -341,14 +343,11 @@ class key_remap_table : public key_remap_table_interface {
                               cuda::stream_ref stream)
   {
     cuda::device_buffer<cudf::size_type> counts(
-      stream, cudf::get_current_device_resource_ref(), right_num_rows, cuda::no_init);
-    thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                 counts.begin(),
-                 counts.end(),
-                 0);
+      stream, _mr.get_temporary_mr(), right_num_rows, cuda::no_init);
+    thrust::fill(cudf::detail::exec_policy_nosync(stream, _mr), counts.begin(), counts.end(), 0);
 
     cudf::detail::device_scalar<cudf::size_type> d_distinct_count{
-      0, stream, cudf::get_current_device_resource_ref()};
+      0, stream, _mr.get_temporary_mr()};
 
     auto set_ref = _hash_table.ref(cuco::op::insert_and_find);
 
@@ -360,12 +359,11 @@ class key_remap_table : public key_remap_table_interface {
 
     _distinct_count = d_distinct_count.value(stream);
 
-    _max_duplicate_count =
-      thrust::reduce(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-                     counts.begin(),
-                     counts.end(),
-                     cudf::size_type{0},
-                     cuda::maximum<cudf::size_type>{});
+    _max_duplicate_count = thrust::reduce(cudf::detail::exec_policy_nosync(stream, _mr),
+                                          counts.begin(),
+                                          counts.end(),
+                                          cudf::size_type{0},
+                                          cuda::maximum<cudf::size_type>{});
   }
 
  public:
@@ -382,12 +380,10 @@ class key_remap_table : public key_remap_table_interface {
       return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
     }
 
-    auto const temp_mr = cudf::get_current_device_resource_ref();
-
     if (this->_right.num_rows() == 0) {
       auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
         stream, mr.get_output_mr(), left_num_rows, cuda::no_init);
-      thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
+      thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                    result->begin(),
                    result->end(),
                    cudf::JoinNoMatch);
@@ -400,7 +396,7 @@ class key_remap_table : public key_remap_table_interface {
       cuda::make_transform_output_iterator(result->begin(), extract_index{});
 
     auto preprocessed_left =
-      cudf::detail::row::equality::preprocessed_table::create(left_keys, stream, temp_mr);
+      cudf::detail::row::equality::preprocessed_table::create(left_keys, stream, mr.as_temporary());
 
     if (cudf::detail::is_primitive_row_op_compatible(_right)) {
       auto const d_hasher = cudf::detail::row::primitive::row_hasher{
@@ -416,7 +412,7 @@ class key_remap_table : public key_remap_table_interface {
                    left_keys,
                    output_begin,
                    stream,
-                   cudf::get_current_device_resource_ref());
+                   mr);
     } else {
       auto const two_table_equal =
         cudf::detail::row::equality::two_table_comparator(preprocessed_left, _preprocessed_right);
@@ -432,21 +428,13 @@ class key_remap_table : public key_remap_table_interface {
       if (_right_has_nested_columns) {
         auto const device_comparator = two_table_equal.equal_to<true>(
           cudf::nullate::DYNAMIC{HAS_NULLS}, _compare_nulls, physical_comparator{});
-        find_matches(iter,
-                     probe_comparator{device_comparator},
-                     left_keys,
-                     output_begin,
-                     stream,
-                     cudf::get_current_device_resource_ref());
+        find_matches(
+          iter, probe_comparator{device_comparator}, left_keys, output_begin, stream, mr);
       } else {
         auto const device_comparator = two_table_equal.equal_to<false>(
           cudf::nullate::DYNAMIC{HAS_NULLS}, _compare_nulls, physical_comparator{});
-        find_matches(iter,
-                     probe_comparator{device_comparator},
-                     left_keys,
-                     output_begin,
-                     stream,
-                     cudf::get_current_device_resource_ref());
+        find_matches(
+          iter, probe_comparator{device_comparator}, left_keys, output_begin, stream, mr);
       }
     }
     return result;
@@ -484,7 +472,7 @@ class key_remap_table : public key_remap_table_interface {
     } else {
       auto stencil = cuda::counting_iterator<cudf::size_type>{0};
       auto const row_bitmask =
-        cudf::detail::bitmask_and(left_keys, stream, mr.get_temporary_mr()).first;
+        cudf::detail::bitmask_and(left_keys, stream, mr.as_temporary()).first;
       auto const pred = row_is_valid{row_bitmask.data()};
 
       _hash_table.find_if_async(iter,
@@ -501,6 +489,7 @@ class key_remap_table : public key_remap_table_interface {
   bool _right_has_nested_columns;
   cudf::null_equality _compare_nulls;
   cudf::table_view _right;
+  cudf::memory_resources _mr;
   std::shared_ptr<cudf::detail::row::equality::preprocessed_table> _preprocessed_right;
   hash_table_type _hash_table;
   bool _has_metrics;
@@ -511,19 +500,18 @@ class key_remap_table : public key_remap_table_interface {
 /**
  * @brief Factory function to create a key remap hash table.
  */
-std::unique_ptr<key_remap_table_interface> create_key_remap_table(
-  cudf::table_view const& right,
-  cudf::null_equality compare_nulls,
-  bool compute_metrics,
-  cuda::stream_ref stream,
-  cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+std::unique_ptr<key_remap_table_interface> create_key_remap_table(cudf::table_view const& right,
+                                                                  cudf::null_equality compare_nulls,
+                                                                  bool compute_metrics,
+                                                                  cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
   if (right.num_rows() == 0 || right.num_columns() == 0) { return nullptr; }
 
-  auto preprocessed_right = cudf::detail::row::equality::preprocessed_table::create(
-    right, stream, cudf::get_current_device_resource_ref());
+  auto preprocessed_right =
+    cudf::detail::row::equality::preprocessed_table::create(right, stream, mr);
 
   if (cudf::detail::is_primitive_row_op_compatible(right)) {
     auto const d_hasher = cudf::detail::row::primitive::row_hasher{
@@ -539,7 +527,7 @@ std::unique_ptr<key_remap_table_interface> create_key_remap_table(
                                                               compare_nulls,
                                                               compute_metrics,
                                                               stream,
-                                                              std::move(mr));
+                                                              mr);
   }
 
   auto const has_nested = cudf::has_nested_columns(right);
@@ -559,7 +547,7 @@ std::unique_ptr<key_remap_table_interface> create_key_remap_table(
                                                               compare_nulls,
                                                               compute_metrics,
                                                               stream,
-                                                              std::move(mr));
+                                                              mr);
   } else {
     auto const d_equal =
       self_equal.equal_to<false>(cudf::nullate::DYNAMIC{HAS_NULLS}, compare_nulls);
@@ -572,7 +560,7 @@ std::unique_ptr<key_remap_table_interface> create_key_remap_table(
                                                               compare_nulls,
                                                               compute_metrics,
                                                               stream,
-                                                              std::move(mr));
+                                                              mr);
   }
 }
 
@@ -589,11 +577,11 @@ class key_remapping_impl {
                      cudf::null_equality compare_nulls,
                      bool compute_metrics,
                      cuda::stream_ref stream,
-                     cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                     cudf::memory_resources mr)
     : _right{right},
       _compare_nulls{compare_nulls},
       _compute_metrics{compute_metrics},
-      _table{create_key_remap_table(right, compare_nulls, compute_metrics, stream, std::move(mr))}
+      _table{create_key_remap_table(right, compare_nulls, compute_metrics, stream, mr)}
   {
   }
 
@@ -616,7 +604,7 @@ class key_remapping_impl {
     if (_table == nullptr) {
       auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
         stream, mr.get_output_mr(), keys.num_rows(), cuda::no_init);
-      thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                    result->begin(),
                    result->end(),
                    cudf::JoinNoMatch);
@@ -660,9 +648,9 @@ key_remapping::key_remapping(cudf::table_view const& right,
                              null_equality compare_nulls,
                              cudf::compute_metrics metrics,
                              cuda::stream_ref stream,
-                             cuda::mr::any_resource<cuda::mr::device_accessible> mr)
+                             cudf::memory_resources mr)
   : _impl{std::make_unique<detail::key_remapping_impl>(
-      right, compare_nulls, static_cast<bool>(metrics), stream, std::move(mr))}
+      right, compare_nulls, static_cast<bool>(metrics), stream, mr)}
 {
   CUDF_EXPECTS(right.num_columns() > 0, "Right table must have at least one column");
 }
@@ -680,7 +668,7 @@ std::unique_ptr<cudf::column> remap_keys_internal(detail::key_remapping_impl con
 
   if (indices->size() == 0) { return cudf::make_empty_column(cudf::type_id::INT32); }
 
-  thrust::replace(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::replace(cudf::detail::exec_policy_nosync(stream, mr),
                   indices->begin(),
                   indices->end(),
                   cudf::JoinNoMatch,

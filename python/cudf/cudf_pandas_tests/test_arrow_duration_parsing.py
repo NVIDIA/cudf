@@ -127,7 +127,9 @@ def test_astype_ignore_preserves_copy_warning(valid, copy):
     "value, state",
     [
         ("99999 days 23:59:59", _State.FAST),
-        ("100000 days 00:00:00", _State.SLOW),
+        ("100000 days 00:00:00", _State.FAST),
+        ("106751 days 23:47:16", _State.FAST),
+        ("106751 days 23:47:17", _State.SLOW),
         ("1 days 24:00:00", _State.SLOW),
         ("-1 days 23:59:59", _State.SLOW),
     ],

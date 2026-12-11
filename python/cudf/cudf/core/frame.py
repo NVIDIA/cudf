@@ -1529,9 +1529,13 @@ class Frame(BinaryOperand, Scannable, Serializable):
             raise ValueError("Mismatch number of columns to search for.")
 
         if cudf.get_option("mode.pandas_compatible"):
-            if PANDAS_GE_31 and self.ndim == 1 and any(
-                col.dtype.kind == "m" and val.dtype.kind in "biuf"
-                for col, val in zip(self._columns, values, strict=True)
+            if (
+                PANDAS_GE_31
+                and self.ndim == 1
+                and any(
+                    col.dtype.kind == "m" and val.dtype.kind in "biuf"
+                    for col, val in zip(self._columns, values, strict=True)
+                )
             ):
                 raise TypeError(
                     "searchsorted requires compatible dtype or scalar"

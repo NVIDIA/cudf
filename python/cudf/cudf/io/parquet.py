@@ -1662,13 +1662,20 @@ def _existing_parquet_range_layout(path, filesystem, df):
 
 
 def _parquet_fsspec_path(path, storage_options):
-    from fsspec.core import get_fs_token_paths
+    import fsspec
 
-    # A one-element output list keeps the caller's destination literal.
-    filesystem, _, (normalized,) = get_fs_token_paths(
-        [path], mode="wb", storage_options=storage_options
-    )
-    return filesystem, normalized
+    # Resolve the filesystem without expanding a literal dataset root as a glob.
+    if hasattr(fsspec.core, "url_to_fs"):
+        return fsspec.core.url_to_fs(path, **(storage_options or {}))
+
+    # fsspec 0.6 predates url_to_fs and chained filesystem URLs.
+    from fsspec.utils import update_storage_options
+
+    protocol, _ = fsspec.core.split_protocol(path)
+    cls = fsspec.get_filesystem_class(protocol)
+    options = cls._get_kwargs_from_urls(path)
+    update_storage_options(options, storage_options)
+    return cls(**options), cls._strip_protocol(path)
 
 
 def _parquet_range_fragment(df, options):
@@ -2006,6 +2013,8 @@ def to_parquet(
                 except pa.ArrowInvalid:
                     if "://" not in path and "::" not in path:
                         filesystem = LocalFileSystem()
+                    else:
+                        filesystem, path = _parquet_fsspec_path(path, None)
 
             check_directory = check_range_layout or (
                 empty_column_frame

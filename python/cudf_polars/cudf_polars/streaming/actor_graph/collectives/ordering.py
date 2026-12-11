@@ -909,6 +909,8 @@ async def _send_remote_partition(
     npartitions: int,
     pid: int,
     store: ChunkStore | None,
+    *,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """Send one packed payload for one remote-owned output partition."""
     chunks = (
@@ -924,7 +926,11 @@ async def _send_remote_partition(
     )
     # A single stored piece is returned as is and may be spilled.
     chunk, _ = await make_table_chunks_available_or_wait(
-        context, chunk, reserve_extra=0, net_memory_delta=0
+        context,
+        chunk,
+        reserve_extra=0,
+        net_memory_delta=0,
+        reservation_context=reservation_context,
     )
     stream = chunk.stream
     table = chunk.table_view()
@@ -933,7 +939,12 @@ async def _send_remote_partition(
     )
     # The packed copy replaces the chunk, which is freed on return.
     with opaque_memory_usage(
-        await reserve_memory(context, size=pack_bytes, net_memory_delta=0)
+        await reserve_memory(
+            context,
+            size=pack_bytes,
+            net_memory_delta=0,
+            reservation_context=reservation_context,
+        )
     ):
         packed = pack(table, stream, mr=context.br().device_mr)
     exchange.insert(
@@ -1045,6 +1056,7 @@ async def _adjust_ordering_impl(
                     plan.npartitions,
                     pid,
                     piece,
+                    reservation_context=remote_context,
                 )
             elif owner == comm.rank and piece is not None:
                 local_pieces[pid] = piece

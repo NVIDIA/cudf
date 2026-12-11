@@ -1929,6 +1929,9 @@ class IndexedFrame(Frame):
 
         Parameters
         ----------
+        axis : {0, None}, default 0
+            For a DataFrame, 0 reduces each column and None reduces all
+            selected values. Row-wise skew (axis=1) is unsupported.
         skipna: bool, default True
             Exclude NA/null values when computing the result.
         numeric_only : bool, default False
@@ -1938,7 +1941,7 @@ class IndexedFrame(Frame):
 
         Returns
         -------
-        Series
+        Series or scalar
 
         Notes
         -----

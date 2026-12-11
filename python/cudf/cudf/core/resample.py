@@ -195,10 +195,18 @@ class DataFrameResampler(_Resampler, DataFrameGroupBy):
                 raise NotImplementedError(
                     "Boolean selection changes the resampler's row count"
                 )
-            child = DataFrameResampler(selected, self.grouping)
+            child = DataFrameGroupBy(
+                selected,
+                self.grouping,
+                sort=self._sort,
+                dropna=self._dropna,
+                as_index=self._as_index,
+                group_keys=self._group_keys,
+            )
             # The child owns a copy of the bins. Every selected column,
             # including an explicitly selected `on` column, is a value.
             child.grouping._named_columns.clear()
+            child._selection = tuple(key)
             return child
         return super().__getitem__(key)
 
@@ -209,6 +217,45 @@ class SeriesResampler(_Resampler, SeriesGroupBy):
 
 class _ResampleGrouping(_Grouping):
     bin_labels: Index
+
+    def _complete_reduction(self, result, func):
+        # Selected columns return a GroupBy, but their reduced results still
+        # include unobserved time bins. Scans retain the source row index.
+        index = cudf.DatetimeIndex._from_column(
+            self.bin_labels._column, name=self.names[0], freq=self._freq
+        )
+        neutral = {
+            "sum": 0,
+            "size": 0,
+            "count": 0,
+            "nunique": 0,
+            "prod": 1,
+            "any": False,
+            "all": True,
+        }
+        if isinstance(func, str) and func in {"all", "any", "size"}:
+            result = result.reindex(index, fill_value=neutral[func])
+        else:
+            result = (
+                result._align_to_index(
+                    index, how="right", sort=False, allow_non_unique=True
+                )
+                if len(result) != len(index)
+                else result.sort_index()
+            )
+            for name, col in result._column_labels_and_values:
+                if isinstance(func, str):
+                    op = func
+                elif result._data.multiindex:
+                    op = name[-1]
+                elif isinstance(func, dict):
+                    op = func.get(name)
+                else:
+                    op = None
+                if isinstance(op, str) and op in neutral and col.null_count:
+                    result._data[name] = col.fillna(neutral[op])
+        result.index = index
+        return result
 
     def __init__(self, obj, by=None, level=None):
         self._freq = getattr(by, "freq", None)

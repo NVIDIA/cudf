@@ -365,3 +365,34 @@ def test_resampler_all_true_tuple_mask(on):
             with pytest.warns(pd.errors.Pandas4Warning, match="tuple"):
                 results.append(frame.resample("2D", on=on)[(True, True)].min())
         assert_eq(*results)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize("use_on", [True, False])
+def test_resampler_selection_scan_preserves_rows(use_on):
+    dates = pd.to_datetime(["2020-01-01", "2020-01-01", "2020-01-03"])
+    frame = pd.DataFrame({"x": [1, 2, 4], "when": dates}, index=[8, 4, 2])
+    if not use_on:
+        frame = frame.set_index("when")
+    kwargs = {"on": "when"} if use_on else {}
+    with (
+        pd.option_context("future.infer_freq_returns_offset", False),
+        cudf.option_context("mode.pandas_compatible", True),
+    ):
+        actual = cudf.from_pandas(frame).resample("D", **kwargs)[["x"]]
+        expected = frame.resample("D", **kwargs)[["x"]]
+        for method in [
+            "cumsum",
+            "cummax",
+            "cumcount",
+            "sum",
+            "min",
+            "size",
+            "all",
+            "any",
+        ]:
+            assert_eq(getattr(actual, method)(), getattr(expected, method)())
+        assert_eq(
+            actual.agg(["sum", "min", "count", "prod"]),
+            expected.agg(["sum", "min", "count", "prod"]),
+        )

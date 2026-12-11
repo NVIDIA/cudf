@@ -2008,7 +2008,8 @@ def test_csv_reader_category(dtype):
     df = cudf.DataFrame({"a": [1, 2, 3, None], "b": ["a", "b", None, "c"]})
     csv_buf = df.to_csv()
 
-    actual = cudf.read_csv(StringIO(csv_buf), dtype=dtype)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(csv_buf), dtype=dtype)
     expected = pd.read_csv(StringIO(csv_buf), dtype=dtype)
 
     assert_eq(expected, actual, check_dtype=True)
@@ -2473,3 +2474,16 @@ def test_to_csv_quoting_empty_dataframe(quoting):
     pandas_output = pdf.to_csv(quoting=quoting)
 
     assert cudf_output == pandas_output
+
+
+@pytest.mark.parametrize("dtype", ["category", {"a": "category"}])
+@pytest.mark.parametrize("options", [{"decimal": ","}, {"thousands": "."}])
+def test_csv_category_numeric_separators(dtype, options):
+    data = "a\n001\n1\nNA\n"
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), sep=";", dtype=dtype, **options)
+    assert_eq(
+        pd.read_csv(StringIO(data), sep=";", dtype=dtype, **options), actual
+    )
+    classic = cudf.read_csv(StringIO(data), dtype=dtype)
+    assert classic["a"].cat.categories.to_arrow().to_pylist() == ["001", "1"]

@@ -7785,6 +7785,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 or is_decimal128_dtype(spec)
                 for spec in specs
             ):
+                exact_categories = any(
+                    isinstance(spec, (CategoricalDtype, pd.CategoricalDtype))
+                    and spec.categories is not None
+                    for spec in specs
+                )
 
                 def pandas_spec(spec):
                     if spec is CategoricalDtype:
@@ -7810,7 +7815,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 # the actual column values stay on the device.
                 metadata = {}
                 for position, (_, dtype) in enumerate(self._dtypes):
-                    if isinstance(dtype, (CategoricalDtype, IntervalDtype)):
+                    if (
+                        isinstance(dtype, CategoricalDtype)
+                        and not exact_categories
+                    ):
+                        dtype = pd.CategoricalDtype(ordered=dtype.ordered)
+                    elif isinstance(dtype, (CategoricalDtype, IntervalDtype)):
                         dtype = dtype.to_pandas()
                     elif isinstance(
                         dtype,

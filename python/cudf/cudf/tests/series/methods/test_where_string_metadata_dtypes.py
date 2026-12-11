@@ -84,3 +84,16 @@ def test_where_rejects_unordered_numeric_ea_replacements(dtype, cond):
             source.where(cond, {7, 8, 9})
         with pytest.raises(TypeError):
             cudf.from_pandas(source).where(cond, {7, 8, 9})
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 where behavior")
+def test_where_labeled_singleton_and_float_narrowing():
+    s = pd.Series([1, 2], index=["a", "b"])
+    other = pd.Series([9], index=["b"])
+    assert_eq(
+        s.where([False, False], other),
+        cudf.from_pandas(s).where([False, False], cudf.from_pandas(other)),
+    )
+    source = cudf.Series([1], dtype="float32")
+    result = source.where([False], cudf.Series([16777217.0], dtype="float64"))
+    assert result.iloc[0] == 16777217.0

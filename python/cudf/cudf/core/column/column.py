@@ -3254,6 +3254,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         ) or (
             is_dtype_obj_numeric(self.dtype, include_decimal=False)
             and other_col.can_cast_safely(self.dtype)
+            and (
+                other_col.dtype.kind != "f"
+                or self.dtype.kind != "f"
+                or other_col.dtype.itemsize <= self.dtype.itemsize
+                or other_col.astype(self.dtype)
+                .astype(other_col.dtype)
+                .equals(other_col)
+            )
         ):
             common_dtype = self.dtype
         else:
@@ -3604,7 +3612,7 @@ def as_column(
             )
             if (
                 cudf.get_option("mode.pandas_compatible")
-                and not isinstance(dtype, DecimalDtype)
+                and dtype is None
                 and inferred_dtype == "decimal"
                 and any(
                     isinstance(value, Decimal) and not value.is_finite()

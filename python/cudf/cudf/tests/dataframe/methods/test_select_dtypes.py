@@ -332,3 +332,19 @@ def test_select_dtypes_empty_selection_preserves_rangeindex_columns(
     actual = cudf.from_pandas(pdf).select_dtypes(**selection).to_pandas()
     pd.testing.assert_index_equal(expected.columns, actual.columns, exact=True)
     pd.testing.assert_frame_equal(expected, actual)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 dtype matching")
+def test_category_family_selection_stays_on_device(monkeypatch):
+    frame = cudf.DataFrame(
+        {"c": cudf.Series(["x", "y"], dtype="category"), "n": [1, 2]}
+    )
+
+    def unexpected_transfer(self):
+        pytest.fail("categorical dictionary transferred to host")
+
+    monkeypatch.setattr(
+        cudf.CategoricalDtype, "to_pandas", unexpected_transfer
+    )
+    assert list(frame.select_dtypes("number").columns) == ["n"]
+    assert list(frame.select_dtypes("category").columns) == ["c"]

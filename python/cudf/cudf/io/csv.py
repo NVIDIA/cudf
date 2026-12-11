@@ -199,6 +199,12 @@ def read_csv(
     hex_cols: list[int | str] = []
     cudf_dtypes: list[DtypeObj] | dict[str, DtypeObj] | DtypeObj = []
     plc_dtypes: list[plc.DataType] | dict[str, plc.DataType] = []
+    infer_category = (
+        PANDAS_GE_31
+        and get_option("mode.pandas_compatible")
+        and decimal == "."
+        and thousands is None
+    )
     if dtype is not None:
         if isinstance(dtype, Mapping):
             plc_dtypes = {}
@@ -212,7 +218,7 @@ def read_csv(
                 typ = cudf_dtype(col_type)
                 cudf_dtypes[k_str] = typ
                 if not (
-                    PANDAS_GE_31
+                    infer_category
                     and isinstance(typ, CategoricalDtype)
                     and typ._categories is None
                 ):
@@ -234,7 +240,7 @@ def read_csv(
                 dtype = cudf_dtype(dtype)
             cudf_dtypes = dtype
             if not (
-                PANDAS_GE_31
+                infer_category
                 and isinstance(dtype, CategoricalDtype)
                 and dtype._categories is None
             ):

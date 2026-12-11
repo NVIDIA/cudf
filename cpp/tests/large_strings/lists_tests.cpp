@@ -53,10 +53,8 @@ struct ListsLevelsTest : public cudf::test::BaseFixture {
   }
 
   /**
-   * @brief Expects sorting and writing to Parquet, which compute the Dremel encoding of the column
-   * with `get_comparator_data` and `get_dremel_data`, to throw `std::overflow_error`, and a
-   * comparison of the column without its last empty list, which has exactly INT_MAX level values,
-   * to succeed.
+   * @brief Expects sorting and writing the column to throw `std::overflow_error`, and a comparison
+   * of the column without its last empty list (exactly INT_MAX level values) to succeed.
    */
   static void expect_overflow(cudf::column_view const& lists)
   {

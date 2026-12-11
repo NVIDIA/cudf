@@ -9692,8 +9692,35 @@ def _align_indices(lhs, rhs):
     the aligned dataframes, or the original arguments if the indices are the
     same, or if rhs isn't a DataFrame.
     """
+    if not isinstance(rhs, DataFrame):
+        return lhs, rhs
+    mixed_zones = (
+        isinstance(lhs.index, DatetimeIndex)
+        and isinstance(rhs.index, DatetimeIndex)
+        and lhs.index.tz is not None
+        and rhs.index.tz is not None
+        and lhs.index.tz != rhs.index.tz
+    )
+    if mixed_zones:
+        # A mixed-zone outer join sorts UTC instants and matches repeated
+        # labels even when the two axes started in the same order.
+        lhs = DataFrame._from_data(
+            lhs._data, index=lhs.index.tz_convert("UTC")
+        )
+        rhs = DataFrame._from_data(
+            rhs._data, index=rhs.index.tz_convert("UTC")
+        )
     lhs_out, rhs_out = lhs, rhs
-    if isinstance(rhs, DataFrame) and not lhs.index.equals(rhs.index):
+    same = lhs.index.equals(rhs.index)
+    if mixed_zones:
+        if same and lhs.index.is_unique and lhs.index.is_monotonic_increasing:
+            return lhs, rhs
+        if cudf.get_option("mode.pandas_compatible"):
+            # pandas can infer different offset aliases during an outer join.
+            raise NotImplementedError(
+                "Irregular mixed-timezone alignment requires pandas"
+            )
+    if not same or mixed_zones:
         df = lhs.merge(
             rhs,
             sort=True,

@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 
+import numpy as np
 import pandas as pd
 import pytest
 
@@ -291,3 +292,18 @@ def test_constructor_inherits_only_omitted_frequency(gpu_input, kwargs):
     expected = pd.DatetimeIndex(data, **kwargs)
     assert actual.freq == expected.freq
     pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "US/Eastern"])
+@pytest.mark.parametrize("freq", ["D", "24h", "ME"])
+def test_imported_frequency_after_scalar_shift(tz, freq):
+    source = pd.date_range("2024-03-08", periods=4, freq=freq, tz=tz)
+    shift = np.timedelta64(2, "h")
+    with cudf.option_context("mode.pandas_compatible", True):
+        index = cudf.from_pandas(source)
+        for actual, expected in (
+            (index + shift, source + shift),
+            (index - shift, source - shift),
+        ):
+            assert actual.freq == expected.freq
+            pd.testing.assert_index_equal(actual.to_pandas(), expected)

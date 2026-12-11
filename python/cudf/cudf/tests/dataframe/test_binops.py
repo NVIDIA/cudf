@@ -732,3 +732,21 @@ def test_binop_dot_nullable_extension_dtype_with_nulls_not_supported(
         other = cudf.Series([1, None], index=["a", "b"], dtype="Int32")
     with pytest.raises(NotImplementedError, match="nullable extension"):
         df.dot(other)
+
+
+@pytest.mark.parametrize("right_zone", ["US/Eastern", "Europe/Moscow"])
+def test_frame_arithmetic_aligns_aware_timezones(right_zone):
+    index = pd.date_range("2024-03-09", periods=4, freq="24h", tz="US/Eastern")
+    left = pd.DataFrame({"a": [0, 1, 2, 3]}, index=index)
+    right = left.tz_convert(right_zone)
+    with cudf.option_context("mode.pandas_compatible", True):
+        lhs = cudf.from_pandas(left)
+        rhs = cudf.from_pandas(right)
+        for result, expected in (
+            (lhs + rhs, left + right),
+            (rhs + lhs, right + left),
+        ):
+            assert result.index.tz is expected.index.tz
+            pd.testing.assert_frame_equal(result.to_pandas(), expected)
+        assert str(lhs.index.tz) == "US/Eastern"
+        assert str(rhs.index.tz) == right_zone

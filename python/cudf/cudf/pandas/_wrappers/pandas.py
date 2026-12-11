@@ -659,6 +659,8 @@ CategoricalDtype = make_final_proxy_type(
 def _inferred_freq(self):
     index = self._fsproxy_wrapped
     if self._fsproxy_state is _State.FAST:
+        if len(index) < 3 or index._column.null_count:
+            return None
         try:
             if (
                 not isinstance(index, cudf.DatetimeIndex)
@@ -667,19 +669,28 @@ def _inferred_freq(self):
                 raise NotImplementedError(
                     "Frequency inference requires pandas"
                 )
-            if len(index) < 3:
-                return None
-            if not isinstance(index.inferred_freq, pd.offsets.Tick):
+            if not isinstance(
+                index.inferred_freq, (pd.offsets.Tick, pd.offsets.Day)
+            ):
                 raise NotImplementedError("Cannot infer a fixed interval")
-            # cuDF checked the full index. Three timestamps suffice for
-            # pandas to canonicalize fixed ticks (e.g. 24h to D).
-            index = pd.DatetimeIndex(index[:3]._column.to_arrow().to_pandas())
+            sample = pd.DatetimeIndex(
+                index[:3]._column.to_arrow().to_pandas(), freq="infer"
+            )
+            # Uniform ticks determine daily and weekly aliases. A calendar
+            # alias in the prefix can change (e.g. month starts versus 31D).
+            if len(index) > len(sample) and not isinstance(
+                sample.freq, (pd.offsets.Tick, pd.offsets.Day, pd.offsets.Week)
+            ):
+                raise NotImplementedError(
+                    "Calendar frequency requires the complete index"
+                )
+            index = sample
         except NotImplementedError as err:
             if _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
                 _raise_fallback_error(err, "inferred_freq")
             # A warning promoted to an error must leave the receiver fast.
             index = self._fsproxy_fast_to_slow()
-    return index.inferred_freq
+    return _maybe_wrap_result(index.inferred_freq, None)
 
 
 DatetimeIndex = make_final_proxy_type(

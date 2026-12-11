@@ -362,7 +362,9 @@ def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind):
 
 @pytest.mark.parametrize("axis", [0, 1])
 @pytest.mark.parametrize("offset", ["ME", "custom"])
-def test_pandas_backed_reduction_preserves_frequency(axis, offset, monkeypatch):
+def test_pandas_backed_reduction_preserves_frequency(
+    axis, offset, monkeypatch
+):
     if offset == "custom":
         offset = pd.offsets.CustomBusinessDay(holidays=["2024-03-11"])
     labels = pd.date_range(

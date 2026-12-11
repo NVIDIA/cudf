@@ -144,10 +144,13 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
                             0,
                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
+  auto const input    = cudf::table_view{{ints, strs, decimals, *lists}};
+  auto input_metadata = cudf::io::table_input_metadata{input};
+  input_metadata.column_metadata[1].set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
   auto const filepath = temp_env->get_temp_filepath("ReadUsesMemoryResources.parquet");
   cudf::io::write_parquet(
-    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath},
-                                              cudf::table_view{{ints, strs, decimals, *lists}})
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{filepath}, input)
+      .metadata(std::move(input_metadata))
       .compression(cudf::io::compression_type::SNAPPY)
       .dictionary_policy(cudf::io::dictionary_policy::NEVER)
       .row_group_size_rows(num_rows / 4)
@@ -156,22 +159,30 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
 
   // Reads with distinct output and temporary resources. The output resource must allocate the
   // returned table and nothing else.
-  auto const expect_read_uses_memory_resources =
-    [](cudf::io::parquet_reader_options const& options) {
-      auto const stream   = cudf::test::get_default_stream();
-      auto const expected = cudf::io::read_parquet(options, stream);
+  auto const expect_read_uses_memory_resources = [](cudf::io::parquet_reader_options const& options,
+                                                    bool guard_current_resource = true) {
+    auto const stream   = cudf::test::get_default_stream();
+    auto const expected = cudf::io::read_parquet(options, stream);
 
-      cudf::test::memory_resource_test_harness harness;
-      {
-        auto const result = cudf::io::read_parquet(options, stream, harness.resources());
-        harness.expect_resource_usage(result.tbl->alloc_size(),
-                                      {cudf::test::output_allocation_expectation::EXACT,
-                                       cudf::test::temporary_allocation_expectation::SOME},
-                                      stream);
-        CUDF_TEST_EXPECT_TABLES_EQUAL(expected.tbl->view(), result.tbl->view());
-      }
-      harness.expect_no_live_allocations(stream);
-    };
+    cudf::test::memory_resource_test_harness harness;
+    {
+      auto const result = [&] {
+        if (not guard_current_resource) {
+          return cudf::io::read_parquet(options, stream, harness.resources());
+        }
+        auto const scope = harness.fail_on_current_device_resource_use();
+        auto result      = cudf::io::read_parquet(options, stream, harness.resources());
+        harness.synchronize(stream);
+        return result;
+      }();
+      harness.expect_resource_usage(result.tbl->alloc_size(),
+                                    {cudf::test::output_allocation_expectation::EXACT,
+                                     cudf::test::temporary_allocation_expectation::SOME},
+                                    stream);
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected.tbl->view(), result.tbl->view());
+    }
+    harness.expect_no_live_allocations(stream);
+  };
 
   auto literal_value = cudf::numeric_scalar<int32_t>(num_rows / 3);
   auto literal       = cudf::ast::literal(literal_value);
@@ -186,13 +197,20 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
     expect_read_uses_memory_resources(builder().build());
   }
   {
+    SCOPED_TRACE("delta byte array with skipped rows");
+    expect_read_uses_memory_resources(builder().skip_rows(7).build());
+  }
+  {
+    // The shared dictionary encoder still allocates row-comparison scratch from the current
+    // resource.
     SCOPED_TRACE("decimal cast, dictionary output and synthetic columns");
     expect_read_uses_memory_resources(builder()
                                         .decimal_width(cudf::type_id::DECIMAL128)
                                         .output_dict_columns(true)
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
-                                        .build());
+                                        .build(),
+                                      false);
   }
   {
     // The STRING column is read as binary, which is not dictionary encoded
@@ -204,10 +222,12 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
       builder().output_dict_columns(true).set_column_schema(schema).build());
   }
   {
+    // The shared AST evaluator still allocates its table device view from the current resource.
     SCOPED_TRACE("filter");
-    expect_read_uses_memory_resources(builder().filter(filter).build());
+    expect_read_uses_memory_resources(builder().filter(filter).build(), false);
   }
   {
+    // Both AST evaluation and dictionary encoding still use the current resource.
     SCOPED_TRACE("filter with decimal cast, dictionary output and synthetic columns");
     expect_read_uses_memory_resources(builder()
                                         .filter(filter)
@@ -215,7 +235,8 @@ TEST_F(ParquetReaderTest, ReadUsesMemoryResources)
                                         .output_dict_columns(true)
                                         .prepend_row_index_column(true)
                                         .prepend_source_index_column(true)
-                                        .build());
+                                        .build(),
+                                      false);
   }
 }
 

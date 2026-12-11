@@ -1922,15 +1922,25 @@ TEST_F(ParquetReaderTest, ColumnSelectionModesAreExclusive)
   selected_by_name.set_column_names({});
   EXPECT_THROW(selected_by_name.set_column_indices({}), cudf::logic_error);
   EXPECT_THROW(selected_by_name.set_column_field_ids({}), cudf::logic_error);
+  EXPECT_TRUE(selected_by_name.get_column_names().has_value());
+  selected_by_name.set_column_names(std::nullopt);
+  EXPECT_FALSE(selected_by_name.get_column_names().has_value());
+  EXPECT_NO_THROW(selected_by_name.set_column_indices({}));
 
   auto selected_by_index = cudf::io::parquet_reader_options{};
   selected_by_index.set_column_indices({});
   EXPECT_THROW(selected_by_index.set_column_field_ids({}), cudf::logic_error);
   EXPECT_THROW(selected_by_index.enable_allow_mismatched_pq_schemas(true), cudf::logic_error);
+  selected_by_index.set_column_indices(std::nullopt);
+  EXPECT_FALSE(selected_by_index.get_column_indices().has_value());
+  EXPECT_NO_THROW(selected_by_index.set_column_field_ids({}));
 
   auto selected_by_field_id = cudf::io::parquet_reader_options{};
   selected_by_field_id.set_column_field_ids({});
   EXPECT_THROW(selected_by_field_id.set_column_names({}), cudf::logic_error);
+  selected_by_field_id.set_column_field_ids(std::nullopt);
+  EXPECT_FALSE(selected_by_field_id.get_column_field_ids().has_value());
+  EXPECT_NO_THROW(selected_by_field_id.set_column_names({}));
 
   auto mismatched_schemas_allowed = cudf::io::parquet_reader_options{};
   mismatched_schemas_allowed.enable_allow_mismatched_pq_schemas(true);
@@ -2003,8 +2013,8 @@ TEST_F(ParquetReaderTest, SelectNestedColumn)
     cudf::test::expect_metadata_equal(expected_metadata, result.metadata);
 
     // Test selecting a single leaf by Parquet field ID
-    read_args = cudf::io::parquet_reader_options::builder(cudf::io::source_info(filepath))
-                  .column_field_ids({5});
+    read_args.set_column_names(std::nullopt);
+    read_args.set_column_field_ids({5});
     result = cudf::io::read_parquet(read_args);
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
     cudf::test::expect_metadata_equal(expected_metadata, result.metadata);
@@ -2033,8 +2043,8 @@ TEST_F(ParquetReaderTest, SelectNestedColumn)
     cudf::test::expect_metadata_equal(expected_metadata, result.metadata);
 
     // Test selecting a non-leaf by Parquet field ID
-    read_args = cudf::io::parquet_reader_options::builder(cudf::io::source_info(filepath))
-                  .column_field_ids({3});
+    read_args.set_column_names(std::nullopt);
+    read_args.set_column_field_ids({3});
     result = cudf::io::read_parquet(read_args);
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
     cudf::test::expect_metadata_equal(expected_metadata, result.metadata);
@@ -3438,10 +3448,9 @@ TEST_F(ParquetReaderTest, BinaryAsStrings)
   auto result = cudf::io::read_parquet(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected_string, result.tbl->view());
-
-  cudf::io::parquet_reader_options default_in_opts =
-    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath});
-  result = cudf::io::read_parquet(default_in_opts);
+  in_opts.set_column_schema(std::nullopt);
+  EXPECT_FALSE(in_opts.get_column_schema().has_value());
+  result = cudf::io::read_parquet(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected_string, result.tbl->view());
 
@@ -3988,6 +3997,8 @@ TEST_F(ParquetReaderTest, FilterSimple)
   auto result = cudf::io::read_parquet(read_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, *expected);
+  read_opts.set_filter(std::nullopt);
+  EXPECT_FALSE(read_opts.get_filter().has_value());
 }
 
 auto create_parquet_with_stats(std::string const& filename)
@@ -4036,9 +4047,8 @@ TEST_F(ParquetReaderTest, FilterIdentity)
       .filter(filter_expression);
   auto result = cudf::io::read_parquet(read_opts);
 
-  cudf::io::parquet_reader_options read_opts2 =
-    cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath});
-  auto result2 = cudf::io::read_parquet(read_opts2);
+  read_opts.set_filter(std::nullopt);
+  auto result2 = cudf::io::read_parquet(read_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, *result2.tbl);
 }
@@ -4070,18 +4080,12 @@ TEST_F(ParquetReaderTest, FilterWithColumnProjection)
     CUDF_TEST_EXPECT_TABLES_EQUAL(result.tbl->view().select({1}), *expected);
 
     // Repeat but select columns using indices instead of names
-    read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                  .column_indices({2})
-                  .case_sensitive_names(false)
-                  .filter(read_expr);
+    read_opts.column_names(std::nullopt).column_indices({2}).prepend_source_index_column(false);
     result = cudf::io::read_parquet(read_opts);
     CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, *expected);
 
     // Repeat but select columns using field IDs instead of names
-    read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                  .column_field_ids({12})
-                  .case_sensitive_names(false)
-                  .filter(read_expr);
+    read_opts.column_indices(std::nullopt).column_field_ids({12});
     result = cudf::io::read_parquet(read_opts);
     CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, *expected);
   }
@@ -4100,15 +4104,11 @@ TEST_F(ParquetReaderTest, FilterWithColumnProjection)
     CUDF_TEST_EXPECT_TABLES_EQUAL(*(cudf::io::read_parquet(read_opts).tbl), *expected);
 
     // Repeat but select columns using indices instead of names
-    read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                  .column_indices({2, 0})
-                  .filter(read_ref_expr);
+    read_opts.column_names(std::nullopt).column_indices({2, 0});
     CUDF_TEST_EXPECT_TABLES_EQUAL(*(cudf::io::read_parquet(read_opts).tbl), *expected);
 
     // Repeat but select columns using field IDs instead of names
-    read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                  .column_field_ids({12, 10})
-                  .filter(read_ref_expr);
+    read_opts.column_indices(std::nullopt).column_field_ids({12, 10});
     CUDF_TEST_EXPECT_TABLES_EQUAL(*(cudf::io::read_parquet(read_opts).tbl), *expected);
   }
 
@@ -4124,15 +4124,11 @@ TEST_F(ParquetReaderTest, FilterWithColumnProjection)
       EXPECT_ANY_THROW(cudf::io::read_parquet(read_opts));
 
       // Repeat but select columns using indices instead of names
-      read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                    .column_indices({2, 0})
-                    .filter(read_ref_expr);
+      read_opts.column_names(std::nullopt).column_indices({2, 0});
       EXPECT_ANY_THROW(cudf::io::read_parquet(read_opts));
 
       // Repeat but select columns using field IDs instead of names
-      read_opts = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
-                    .column_field_ids({12, 10})
-                    .filter(read_ref_expr);
+      read_opts.column_indices(std::nullopt).column_field_ids({12, 10});
       EXPECT_ANY_THROW(cudf::io::read_parquet(read_opts));
     }
   }
@@ -7634,6 +7630,13 @@ TEST_F(ParquetReaderTest, ByteBoundsOptions)
                      .num_bytes(100)
                      .row_groups({{1}})
                      .build());
+  EXPECT_NO_THROW(cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                    .num_bytes(100)
+                    .num_bytes(std::nullopt)
+                    .num_rows(100)
+                    .num_rows(std::nullopt)
+                    .skip_bytes(100)
+                    .build());
 
   // Cannot set skip_bytes/num_bytes and skip_rows/num_rows together
   EXPECT_ANY_THROW(cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})

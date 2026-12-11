@@ -5,7 +5,7 @@ from libcpp cimport bool
 from libcpp.functional cimport reference_wrapper
 from libcpp.map cimport map
 from libcpp.memory cimport shared_ptr, unique_ptr
-from libcpp.optional cimport optional
+from libcpp.optional cimport nullopt_t, optional
 from libcpp.string cimport string
 from libcpp.vector cimport vector
 from pylibcudf.exception_handler cimport libcudf_exception_handler
@@ -49,16 +49,21 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
 
         void set_source(source_info src) except +libcudf_exception_handler
         void set_filter(expression &filter) except +libcudf_exception_handler
+        void set_filter(nullopt_t) except +libcudf_exception_handler
         void set_columns(vector[string] col_names) except +libcudf_exception_handler
         void set_column_names(
                 vector[string] col_names) except +libcudf_exception_handler
+        void set_column_names(nullopt_t) except +libcudf_exception_handler
         void set_column_indices(
             vector[size_type] col_indices
         ) except +libcudf_exception_handler
+        void set_column_indices(nullopt_t) except +libcudf_exception_handler
         void set_column_field_ids(
             vector[int32_t] column_field_ids
         ) except +libcudf_exception_handler
+        void set_column_field_ids(nullopt_t) except +libcudf_exception_handler
         void set_num_rows(int64_t val) except +libcudf_exception_handler
+        void set_num_rows(nullopt_t) except +libcudf_exception_handler
         void set_row_groups(
             vector[vector[size_type]] row_grp
         ) except +libcudf_exception_handler
@@ -93,11 +98,20 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         parquet_reader_options_builder& column_names(
             vector[string] col_names
         ) except +libcudf_exception_handler
+        parquet_reader_options_builder& column_names(
+            nullopt_t
+        ) except +libcudf_exception_handler
         parquet_reader_options_builder& column_indices(
             vector[size_type] col_indices
         ) except +libcudf_exception_handler
+        parquet_reader_options_builder& column_indices(
+            nullopt_t
+        ) except +libcudf_exception_handler
         parquet_reader_options_builder& column_field_ids(
             vector[int32_t] column_field_ids
+        ) except +libcudf_exception_handler
+        parquet_reader_options_builder& column_field_ids(
+            nullopt_t
         ) except +libcudf_exception_handler
         parquet_reader_options_builder& row_groups(
             vector[vector[size_type]] row_grp
@@ -125,6 +139,9 @@ cdef extern from "cudf/io/parquet.hpp" namespace "cudf::io" nogil:
         ) except +libcudf_exception_handler
         parquet_reader_options_builder& filter(
             const expression & f
+        ) except +libcudf_exception_handler
+        parquet_reader_options_builder& filter(
+            nullopt_t
         ) except +libcudf_exception_handler
         parquet_reader_options_builder& use_jit_filter(
             bool use_jit_filter

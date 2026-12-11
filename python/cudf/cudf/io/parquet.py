@@ -1635,10 +1635,85 @@ def _available_parquet_range_field(df):
             return field
 
 
+def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
+    from pathlib import PurePosixPath
+
+    import pyarrow as pa
+    import pyarrow.dataset as ds
+
+    # Discover paths without reading a footer from data Arrow will replace.
+    files = ds.dataset(
+        path, filesystem=filesystem, format="parquet", schema=pa.schema([])
+    ).files
+    if not files or not len(df):
+        return files
+    names = (
+        partitioning.schema.names
+        if isinstance(partitioning, ds.Partitioning)
+        else partitioning
+    )
+    if not names:
+        return []
+    data = {str(name): column for name, column in df._data.items()}
+    keys = {}
+    for name in names:
+        if name in data:
+            keys[name] = data[name]
+        elif name in {str(df.index.name), _available_parquet_range_field(df)}:
+            keys[name] = df.index._column
+        else:
+            # Leave unknown partition fields to the writer's validation.
+            return files
+    values = DataFrame._from_data(keys).drop_duplicates(ignore_index=True)
+    table = values.to_arrow(preserve_index=False)
+    if not isinstance(partitioning, ds.Partitioning):
+        partitioning = ds.partitioning(table.schema, flavor=flavor)
+    replaced = set()
+    for row in zip(*table.columns, strict=True):
+        terms = [
+            ds.field(name) == scalar
+            if scalar.is_valid
+            else ds.field(name).is_null()
+            for name, scalar in zip(names, row, strict=True)
+        ]
+        directory, _ = partitioning.format(reduce(operator.and_, terms))
+        replaced.add(PurePosixPath(directory))
+    # delete_matching clears the entire destination directory, including
+    # nested fragments. Arrow itself formats nulls and escaped partition keys.
+    return [
+        file
+        for file in files
+        if replaced.isdisjoint(
+            PurePosixPath(posixpath.relpath(file, path)).parents
+        )
+    ]
+
+
 def _existing_parquet_range_layout(path, filesystem, df):
     import pyarrow.parquet as pq
 
-    schema = pq.ParquetDataset(path, filesystem=filesystem).schema
+    if isinstance(path, list):
+        layouts = (
+            _parquet_range_layout(
+                pq.read_schema(file, filesystem=filesystem), df
+            )
+            for file in path
+        )
+        first = next(layouts, None)
+        for layout in layouts:
+            if isinstance(first, dict) and isinstance(layout, dict):
+                continue  # Metadata-only ranges can differ between fragments.
+            if first != layout:
+                raise ValueError(
+                    "Surviving Parquet fragments have incompatible index layouts"
+                )
+        return first
+    return _parquet_range_layout(
+        pq.ParquetDataset(path, filesystem=filesystem).schema, df
+    )
+
+
+def _parquet_range_layout(schema, df):
     metadata = schema.pandas_metadata
     legacy = "__index_level_0__"
     fields = metadata.get("index_columns", []) if metadata else [legacy]
@@ -2068,7 +2143,24 @@ def to_parquet(
                         path, storage_options
                     )
                     storage_options = None
-                layout = _existing_parquet_range_layout(path, filesystem, df)
+                existing = path
+                if (
+                    existing_behavior == "delete_matching"
+                    and kwargs.get("create_dir", True)
+                    and (partition_cols or partitioning)
+                ):
+                    existing = _surviving_parquet_fragments(
+                        path,
+                        filesystem,
+                        df,
+                        partition_cols or partitioning,
+                        "hive"
+                        if partition_cols
+                        else kwargs.get("partitioning_flavor"),
+                    )
+                layout = _existing_parquet_range_layout(
+                    existing, filesystem, df
+                )
                 if isinstance(layout, str):
                     physical_range_field = layout
                 else:

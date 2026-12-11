@@ -2050,15 +2050,12 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[s]": "AssertionError: Series.index are different",
     "tests/indexes/datetimes/methods/test_shift.py::TestDatetimeIndexShift::test_dti_shift_across_dst[us]": "AssertionError: Series.index are different",
     "tests/indexes/datetimes/methods/test_tz_convert.py::TestTZConvert::test_dti_tz_convert_dst": "ValueError: Inferred frequency None from passed values does not conform to passed frequency h",
-    "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize[]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize_ambiguous_nat[pytz/US/Eastern]": "TODO: Fails starting with pandas version 3.1.1 (existing asi8 null values become float NaN rather than int64 NaT sentinel, also on unchanged main with pandas 3.0.6)"
     if PANDAS_GE_31
     else None,
     "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize_ambiguous_nat[tz1]": "TODO: Fails starting with pandas version 3.1.1 (existing asi8 null values become float NaN rather than int64 NaT sentinel, also in 3.0.6)"
     if PANDAS_GE_31
     else None,
-    "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize_nonexistent_raise_coerce": "Failed: DID NOT RAISE <class 'ValueError'>",
-    "tests/indexes/datetimes/methods/test_tz_localize.py::TestTZLocalize::test_dti_tz_localize_utc_conversion[tz2]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/methods/test_tz_localize.py::test_dti_tz_localize_non_tick_freq_invalidated_by_nat[2020-03-28 01:30-kwargs1]": "TODO: Fails starting with pandas version 3.1.1 (existing timezone localization retains frequency metadata despite NaT, also in 3.0.6)"
     if PANDAS_GE_31
     else None,

@@ -3894,10 +3894,28 @@ class DatetimeIndex(Index):
         return result
 
     def _intersection(self, other, sort: bool | None = None) -> Index:
+        if not isinstance(other, DatetimeIndex) or self.dtype != other.dtype:
+            return super()._intersection(other, sort)
+        if self.freq is None or other.freq is None:
+            # Removing a timezone can leave gaps or repeated wall times.
+            # If the left index is increasing, preserve that order in the join.
+            ordered = self.is_monotonic_increasing
+            result = super()._intersection(other, True if ordered else sort)
+            if (
+                ordered
+                and self.tz is None
+                and isinstance(result, DatetimeIndex)
+                and len(result) >= 3
+            ):
+                try:
+                    result._freq = result.inferred_freq
+                except NotImplementedError:
+                    # The GPU can infer fixed strides and common calendar
+                    # frequencies; irregular dates need no cached frequency.
+                    pass
+            return result
         if not (
-            isinstance(other, DatetimeIndex)
-            and self.dtype == other.dtype
-            and isinstance(self.freq, (pd.offsets.Tick, pd.offsets.Day))
+            isinstance(self.freq, (pd.offsets.Tick, pd.offsets.Day))
             and self.freq.n > 0
             and isinstance(other.freq, (pd.offsets.Tick, pd.offsets.Day))
             and other.freq.n > 0
@@ -4826,9 +4844,7 @@ class DatetimeIndex(Index):
             # Several offsets can describe the same dates (e.g. 144h and
             # 6D). Keep the declared frequency whenever pandas accepts it.
             try:
-                result.freq = (
-                    _validate_freq(self._freq) if PANDAS_GE_31 else self._freq
-                )
+                result.freq = _validate_freq(self._freq)
             except (TypeError, ValueError):
                 if len(result) >= 3:
                     result.freq = (
@@ -4990,8 +5006,24 @@ class DatetimeIndex(Index):
         to 'NaT'.
         """
         result_col = self._column.tz_localize(tz, ambiguous, nonexistent)
+        freq = self._freq
+        if freq is not None:
+            # Localization may change the elapsed interval between ticks.
+            preserves_freq = (
+                str(getattr(result_col.dtype, "tz", None)) == "UTC"
+                or (self.tz is None and tz is None)
+                or (len(result_col) == 1 and not result_col.null_count)
+                or (
+                    PANDAS_GE_31
+                    and not isinstance(freq, pd.offsets.Tick)
+                    and nonexistent in ("raise", "NaT")
+                    and not result_col.null_count
+                )
+            )
+            if not preserves_freq:
+                freq = None
         return DatetimeIndex._from_column(
-            result_col, name=self.name, freq=self._freq
+            result_col, name=self.name, freq=freq
         )
 
     def tz_convert(self, tz: str | None) -> Self:

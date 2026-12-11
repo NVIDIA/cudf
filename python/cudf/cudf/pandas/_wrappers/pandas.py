@@ -971,6 +971,44 @@ def _inferred_freq(self):
     return _maybe_wrap_result(index.inferred_freq, None)
 
 
+def _datetime_index_tz_localize(
+    self, tz, ambiguous="raise", nonexistent="raise"
+):
+    def localize(index, tz, ambiguous, nonexistent):
+        if not isinstance(index, cudf.DatetimeIndex):
+            return index.tz_localize(
+                tz, ambiguous=ambiguous, nonexistent=nonexistent
+            )
+        raise_ambiguous = isinstance(ambiguous, str) and ambiguous == "raise"
+        raise_nonexistent = (
+            isinstance(nonexistent, str) and nonexistent == "raise"
+        )
+        result = index.tz_localize(
+            tz,
+            ambiguous="NaT" if raise_ambiguous else ambiguous,
+            nonexistent="NaT" if raise_nonexistent else nonexistent,
+        )
+        if (
+            raise_ambiguous or raise_nonexistent
+        ) and result._column.null_count > index._column.null_count:
+            if raise_ambiguous != raise_nonexistent:
+                # The other transition policy may explicitly allow these nulls.
+                fold, gap = index._column._find_ambiguous_and_nonexistent(
+                    str(result.tz)
+                )
+                rejected = fold if raise_ambiguous else gap
+                if rejected is False or not rejected.any():
+                    return result
+            raise NotImplementedError(
+                "Use pandas to report the offending local timestamp"
+            )
+        return result
+
+    return _fast_slow_function_call(
+        localize, self, tz, ambiguous, nonexistent
+    )[0]
+
+
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
@@ -984,6 +1022,7 @@ DatetimeIndex = make_final_proxy_type(
         if PANDAS_GE_31
         else _FastSlowAttribute("inferred_freq"),
         "__init__": _DELETE,
+        "tz_localize": _datetime_index_tz_localize,
         "__setattr__": Index__setattr__,
         "rename": _Index_rename,
         "_data": _FastSlowAttribute("_data", private=True),

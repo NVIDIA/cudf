@@ -632,6 +632,7 @@ cdef class SourceInfo:
         """Keep a native file datasource open across multiple reader calls."""
         cdef _OpenedFile result = _OpenedFile.__new__(_OpenedFile)
         cdef vector[unique_ptr[datasource]] sources
+        cdef unique_ptr[datasource] tracked_file
         cdef SourceInfo source = self
         cdef vector[filepath_source] files = self.c_obj.filepath_sources()
         cdef int fd = -1
@@ -645,9 +646,8 @@ cdef class SourceInfo:
                     # path was rerouted. Its descriptor tracks the same inode
                     # as the reader without reopening the pathname.
                     with nogil:
-                        result.file = make_file_source_with_descriptor(
-                            files[0], fd
-                        )
+                        tracked_file = make_file_source_with_descriptor(files[0], fd)
+                        result.file = shared_ptr[datasource](move(tracked_file))
                 else:
                     result.local_file = open(result.tracked_path, "rb")
                     fd = result.local_file.fileno()
@@ -675,7 +675,7 @@ cdef class SourceInfo:
                 with nogil:
                     sources = make_datasources(source.c_obj)
             if not sources.empty():
-                result.file = move(sources[0])
+                result.file = shared_ptr[datasource](move(sources[0]))
             return result
         except BaseException:
             result.close()

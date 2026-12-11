@@ -3,7 +3,7 @@
 from libc.stdint cimport uint8_t, int32_t
 
 from libcpp cimport bool
-from libcpp.memory cimport unique_ptr
+from libcpp.memory cimport shared_ptr, unique_ptr
 from libcpp.vector cimport vector
 
 from pylibcudf.libcudf.io.data_sink cimport data_sink
@@ -105,7 +105,7 @@ cdef class SourceInfo:
     cdef list device_sources
 
 cdef class _OpenedFile:
-    cdef unique_ptr[datasource] file
+    cdef shared_ptr[datasource] file
     cdef object local_file
     cdef object initial_stat
     cdef object tracked_path

@@ -1,5 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
+from pylibcudf.exception_handler cimport libcudf_exception_handler
 from pylibcudf.libcudf.io.datasource cimport datasource
 
 
@@ -76,4 +77,4 @@ cdef extern from * nogil:
     }  // namespace
     """
     cdef cppclass file_descriptor_source(datasource):
-        file_descriptor_source(int fd) except +
+        file_descriptor_source(int fd) except +libcudf_exception_handler

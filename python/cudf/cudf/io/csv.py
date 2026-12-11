@@ -146,12 +146,18 @@ def _spool_csv_range(file, readinto, start, length):
             raise OSError("Incomplete CSV source read")
 
 
+def _csv_scratch_source(scratch, snapshot_files):
+    return snapshot_files.enter_context(
+        closing(plc.io.types._OpenedFile._from_file(scratch))
+    )
+
+
 def _snapshot_csv_range(read, readinto, start, length, snapshot_files):
     if readinto is None or length <= 1 << 20:
         return plc.io.SourceInfo([read(start, length)])
     scratch = snapshot_files.enter_context(tempfile.TemporaryFile(buffering=0))
     _spool_csv_range(scratch, readinto, start, length)
-    return plc.io.types._OpenedFile._from_file(scratch)
+    return _csv_scratch_source(scratch, snapshot_files)
 
 
 def _snapshot_csv_windows(
@@ -211,7 +217,7 @@ def _snapshot_csv_windows(
             snapshot_files.callback(scratch.close)
             if readinto is None:
                 _write_csv_snapshot_block(scratch, data)
-            source = plc.io.types._OpenedFile._from_file(scratch)
+            source = _csv_scratch_source(scratch, snapshot_files)
             del data
         if readinto is None:
             # Versioned or conditional ranges can safely append their suffix.
@@ -289,7 +295,7 @@ def _snapshot_s3_csv(
     if size <= block_size:
         scratch.seek(0)
         return plc.io.SourceInfo([scratch.read()]), byte_range
-    return plc.io.types._OpenedFile._from_file(scratch), byte_range
+    return _csv_scratch_source(scratch, snapshot_files), byte_range
 
 
 def _unsupported_compression_error(fmt: str) -> NotImplementedError:

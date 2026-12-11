@@ -2891,6 +2891,7 @@ def test_csv_s3_category_bounded_reads(
     )
     requests = []
     scratch_files = []
+    scratch_descriptors = []
     if selection in {
         "skipped-prefix",
         "stalled-write",
@@ -2905,6 +2906,7 @@ def test_csv_s3_category_bounded_reads(
             def __init__(self, **kwargs):
                 self.file = temp_file(**kwargs)
                 scratch_files.append(self.file)
+                scratch_descriptors.append(os.fstat(self.file.fileno()))
 
             def fileno(self):
                 return self.file.fileno()
@@ -2972,6 +2974,13 @@ def test_csv_s3_category_bounded_reads(
                 cudf.read_csv(uri, filesystem=fs, **options)
             assert exc.traceback
             assert len(scratch_files) == 1 and scratch_files[0].closed
+            # The traceback still holds the parser frame and its native options.
+            for fd in os.listdir("/proc/self/fd"):
+                try:
+                    stat = os.fstat(int(fd))
+                except OSError:
+                    continue
+                assert not os.path.samestat(stat, scratch_descriptors[0])
             return
         actual = cudf.read_csv(uri, filesystem=fs, **options)
     assert_eq(expected, actual)

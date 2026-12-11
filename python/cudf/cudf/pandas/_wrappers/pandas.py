@@ -10,6 +10,7 @@ import operator
 import os
 import pickle
 import re
+import warnings
 from collections import deque
 from functools import cached_property
 
@@ -271,6 +272,39 @@ _CategoricalAccessor = make_intermediate_proxy_type(
     cudf.core.accessors.categorical.CategoricalAccessor,
     pd.core.arrays.categorical.CategoricalAccessor,
 )
+
+
+def _fast_reindex(obj, *args, **kwargs):
+    if not PANDAS_GE_31 or not isinstance(kwargs.get("fill_value"), str):
+        return obj.reindex(*args, **kwargs)
+    # pandas emits the promotion warnings itself when the GPU call falls back.
+    # Preserve the caller's filters and every other warning.
+    try:
+        with warnings.catch_warnings(record=True) as caught:
+            return obj.reindex(*args, **kwargs)
+    except Exception:
+        if not _env_get_bool("CUDF_PANDAS_FAIL_ON_FALLBACK", False):
+            caught[:] = [
+                w
+                for w in caught
+                if not (
+                    w.category is pd.errors.Pandas4Warning
+                    and str(w.message).startswith(
+                        "reindexing with a fill_value"
+                    )
+                )
+            ]
+        raise
+    finally:
+        for warning in caught:
+            warnings.showwarning(
+                warning.message,
+                warning.category,
+                warning.filename,
+                warning.lineno,
+                file=warning.file,
+                line=warning.line,
+            )
 
 
 def _check_arrow_timezone_cast(result):
@@ -613,6 +647,7 @@ DataFrame = make_final_proxy_type(
         "__sizeof__": _FastSlowAttribute("__sizeof__"),
         "to_xarray": _to_xarray,
         "astype": _astype,
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
     },
 )
 
@@ -721,6 +756,7 @@ Series = make_final_proxy_type(
         "dtype": property(_Series_dtype),
         "to_xarray": _to_xarray,
         "astype": _astype,
+        "reindex": _FastSlowAttribute("reindex", fast=_fast_reindex),
         "attrs": _FastSlowAttribute("attrs"),
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "array": _FastSlowAttribute("array", private=True),

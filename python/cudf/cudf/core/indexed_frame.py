@@ -4263,6 +4263,13 @@ class IndexedFrame(Frame):
                                 temporal_fill_is_nat = parsed is pd.NaT
                         if promoted_dtype != dtype:
                             promotions[dtype] = promoted_dtype
+                    for promoted_dtype in promotions.values():
+                        _warn_pandas_31_deprecation(
+                            "reindexing with a fill_value that cannot be "
+                            "held by the original dtype is deprecated. "
+                            "Explicitly cast to a common dtype "
+                            f"(in this case {promoted_dtype}) instead."
+                        )
                     if promotions and cudf.get_option(
                         "mode.pandas_compatible"
                     ):
@@ -4272,7 +4279,10 @@ class IndexedFrame(Frame):
                                 "object storage."
                             )
                         for name, col in rhs._column_labels_and_values:
-                            if col.dtype in promotions:
+                            if (
+                                isinstance(col.dtype, np.dtype)
+                                and col.dtype in promotions
+                            ):
                                 target = promotions[col.dtype]
                                 # pandas promotes the source before selecting
                                 # rows, even if an out-of-range row is dropped.
@@ -4300,13 +4310,6 @@ class IndexedFrame(Frame):
                             df.loc[diff, other_names] = fill_value
                     else:
                         df.loc[diff] = fill_value
-                    for promoted_dtype in promotions.values():
-                        _warn_pandas_31_deprecation(
-                            "reindexing with a fill_value that cannot be "
-                            "held by the original dtype is deprecated. "
-                            "Explicitly cast to a common dtype "
-                            f"(in this case {promoted_dtype}) instead."
-                        )
 
         index = index if index is not None else df.index
 

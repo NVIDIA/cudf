@@ -234,6 +234,7 @@ def test_from_arrow_requires_metadata_conversion(source, monkeypatch):
     with disable_module_accelerator():
         table = pa.Table.from_pandas(source)
         expected = pd.DataFrame.from_arrow(table)
+    monkeypatch.delenv("CUDF_PANDAS_FAIL_ON_FALLBACK", raising=False)
     actual = xpd.DataFrame.from_arrow(table)
     assert actual._fsproxy_state is _State.SLOW
     with disable_module_accelerator():

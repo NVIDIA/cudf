@@ -537,6 +537,10 @@ def _supports_arrow_index_metadata(data, metadata):
                 or pa.types.is_boolean(col.type)
                 or pa.types.is_timestamp(col.type)
                 and col.type.tz is None
+                and not (
+                    info.get("pandas_type") == "datetimetz"
+                    and (info.get("metadata") or {}).get("timezone")
+                )
             )
             or info.get("numpy_type")
             != np.dtype(col.type.to_pandas_dtype()).name

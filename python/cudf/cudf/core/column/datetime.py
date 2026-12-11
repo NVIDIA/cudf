@@ -1280,24 +1280,18 @@ class DatetimeTZColumn(DatetimeColumn):
                 casted = self
             return casted.tz_convert(str(dtype.tz))
         elif isinstance(dtype, pd.ArrowDtype):
-            if dtype.pyarrow_dtype.unit != self.time_unit:
-                casted_plc = (
-                    super()
-                    .as_datetime_column(_get_base_dtype(dtype))
-                    .plc_column
-                )
-                casted = cast(
-                    "DatetimeTZColumn", ColumnBase.create(casted_plc, dtype)
-                )
-            else:
-                casted = self
             if dtype.pyarrow_dtype.tz != str(self.tz):
                 raise NotImplementedError(
                     "Casting to a different timezone with ArrowDtype is not supported."
                 )
-            return cast(
-                "DatetimeTZColumn", ColumnBase.create(casted.plc_column, dtype)
-            )
+            if self.null_count != len(self):
+                # Populated Arrow timestamps require timezone-aware formatting
+                # and reductions that preserve the Arrow extension dtype.
+                raise NotImplementedError(
+                    "Casting timezone-aware timestamps to ArrowDtype "
+                    "is only supported for all-null data."
+                )
+            return cast("DatetimeTZColumn", column_empty(len(self), dtype))
         raise TypeError(
             "Cannot use .astype to convert from timezone-aware dtype to timezone-naive dtype. "
             "Use tz_localize(None) instead."

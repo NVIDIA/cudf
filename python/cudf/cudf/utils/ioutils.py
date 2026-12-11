@@ -293,10 +293,12 @@ index : bool, default None
     When appending to a metadata-only dataset, size-split fragments store their
     own ranges. PyArrow dataset readers can return positional labels when
     combining these ranges. Start the dataset with ``index=True`` to preserve
-    the labels for those readers. To switch to a partitioned or physical
-    index layout, write a new dataset. Coordinate the index layout across
-    concurrent PyArrow writers. Each writer can inspect only the fragments
-    already present when it checks the destination.
+    the labels for those readers. With PyArrow before 26, the pandas reader
+    can return zero rows for an empty column projection of a metadata-only
+    range. Use the cuDF reader or write with ``index=True`` for that case.
+    To switch to a partitioned or physical index layout, write a new dataset.
+    Coordinate the index layout across concurrent PyArrow writers. Each writer
+    can inspect only the fragments already present when it checks the destination.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

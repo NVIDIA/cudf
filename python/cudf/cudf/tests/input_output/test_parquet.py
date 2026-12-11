@@ -6433,7 +6433,12 @@ def test_empty_frame_append_preserves_unnamed_index_field(
             tmp_path, engine="pyarrow", basename_template="b-{i}.parquet"
         )
     old_part, new_part = sorted(tmp_path.glob("*.parquet"))
-    assert pq.read_schema(old_part).names == pq.read_schema(new_part).names
+    appended = pq.ParquetFile(new_part).read()
+    assert appended.schema.names == pq.read_schema(old_part).names
+    assert (
+        appended.schema.pandas_metadata["index_columns"] == table.column_names
+    )
+    assert appended.to_pandas().index.tolist() == values[2:]
     result = pq.read_table([old_part, new_part])
     assert result.column(0).type == table.column(0).type
     assert result.column(0).to_pylist() == values
@@ -6881,6 +6886,12 @@ def test_pyarrow_replacing_index_partition(
     else:
         second.to_parquet(tmp_path, **kwargs)
         assert pq.read_table(tmp_path).column("v").to_pylist() == [2, 3]
+        if multiindex:
+            (fragment,) = (tmp_path / "tag=a").glob("*.parquet")
+            result = pq.ParquetFile(fragment).read().to_pandas()
+            pd.testing.assert_index_equal(
+                result.index, pd.Index([7, 8], name="n")
+            )
 
 
 @pytest.mark.parametrize("relative", [False, True])
@@ -7137,18 +7148,27 @@ def test_pyarrow_replace_only_matching_partition_footers(tmp_path, target):
         pd.DataFrame({"v": [3]}, index=pd.Index([20], name="rows")).to_parquet(
             readable
         )
+        original = {part: part.read_bytes() for part in (old, readable)}
         with pytest.raises(pa.ArrowInvalid):
             frame.to_parquet(tmp_path, **kwargs)
-        assert set(tmp_path.rglob("*.parquet")) == {old, readable}
-        assert old.read_bytes() == b"unreadable footer"
+        assert {
+            part: part.read_bytes() for part in tmp_path.rglob("*.parquet")
+        } == original
     else:
         frame.to_parquet(tmp_path, **kwargs)
         assert not old.exists()
-        recovered = (
-            pq.read_table(tmp_path, partitioning=None).to_pandas().sort_index()
-        )
-        assert list(recovered.index) == [10, 12]
-        assert recovered["v"].tolist() == [1, 2]
+        for directory, row, value in (
+            ("part=a%2Fb", 10, 1),
+            ("part=__HIVE_DEFAULT_PARTITION__", 12, 2),
+        ):
+            (fragment,) = (tmp_path / directory).glob("*.parquet")
+            result = pq.ParquetFile(fragment).read().to_pandas()
+            pd.testing.assert_frame_equal(
+                result,
+                pd.DataFrame(
+                    {"v": [value]}, index=pd.Index([row], name="rows")
+                ),
+            )
 
 
 @pytest.mark.parametrize("protocol", ["file", "memory"])

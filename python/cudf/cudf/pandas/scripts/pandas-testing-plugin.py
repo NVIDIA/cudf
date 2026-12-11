@@ -3290,23 +3290,37 @@ NODEIDS_THAT_FAIL = {
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_drop_first_with_na[dense]": "AssertionError: DataFrame.columns are different",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_prefix_str[dense]": "TODO: Add a reason for failure",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=object]": "AssertionError: DataFrame are different",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=string[pyarrow]]": "TODO: Add a reason for failure",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=string[python]]": "TODO: Add a reason for failure",
+    "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=string[pyarrow]]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_string_dtype[string=string[python]]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_with_na[dense-None]": "AssertionError: DataFrame.columns are different",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_with_na[dense-bool]": "AssertionError: DataFrame.columns are different",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_with_na[dense-float64]": "AssertionError: DataFrame.columns are different",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_with_na[dense-i8]": "AssertionError: DataFrame.columns are different",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_dataframe_dummies_with_na[dense-uint8]": "AssertionError: DataFrame.columns are different",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_arrow_dtype": "TODO: Add a reason for failure",
+    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_arrow_dtype": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_arrow_object_fallback_encoded": "TODO: Fails starting with pandas version 3.1.1 (existing get_dummies Arrow object-encoding fallback limitation, also on unchanged main with pandas 3.0.6)"
     if PANDAS_GE_31
     else None,
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_basic_drop_first_NA[dense]": "TODO: Add a reason for failure",
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_basic_drop_first_one_level[dense]": "TODO: Add a reason for failure",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[pyarrow]-category]": "TODO: Add a reason for failure",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[pyarrow]-string]": "TODO: Add a reason for failure",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[python]-category]": "TODO: Add a reason for failure",
-    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[python]-string]": "TODO: Add a reason for failure",
+    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[pyarrow]-category]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[pyarrow]-string]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[python]-category]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
+    "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_ea_dtype[string=string[python]-string]": "TODO: Add a reason for failure"
+    if not PANDAS_GE_31
+    else None,
     "tests/reshape/test_get_dummies.py::TestGetDummies::test_get_dummies_int_int": "TODO: Add a reason for failure",
     "tests/reshape/test_melt.py::TestMelt::test_melt_ea_columns": "TODO: Add a reason for failure",
     "tests/reshape/test_melt.py::TestMelt::test_melt_mixed_int_str_id_vars": "AssertionError: Attributes of DataFrame.iloc[:, 2] (column name='variable') are different",

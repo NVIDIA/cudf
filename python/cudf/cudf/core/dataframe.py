@@ -229,10 +229,18 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
     def __getitem__(self, arg):
         indexing_utils.check_dict_or_set_indexers(arg)
         if isinstance(self._frame.index, MultiIndex):
+            if isinstance(arg, tuple) and len(arg) > 2:
+                # A DataFrame has two axes. A longer tuple indexes row levels.
+                return self._getitem_tuple_arg(
+                    (arg, slice(None)), per_level=True
+                )
             # This try/except block allows the use of pandas-like
             # tuple arguments to index into MultiIndex dataframes.
             try:
                 return self._getitem_tuple_arg(arg)
+            except pd.errors.UnsortedIndexError:
+                # An invalid column slice must not be retried as a row lookup.
+                raise
             except _RowLabelKeyError as e:
                 # A genuine row-label miss must raise, not retry positionally.
                 raise KeyError(*e.args) from None

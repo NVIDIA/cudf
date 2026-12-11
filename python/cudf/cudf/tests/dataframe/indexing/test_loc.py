@@ -17,6 +17,39 @@ from cudf.testing import assert_eq
 from cudf.testing._utils import assert_exceptions_equal, expect_warning_if
 
 
+@pytest.mark.parametrize("multi_rows", [False, True])
+def test_loc_multiindex_column_slice_lexsort_depth(multi_rows):
+    columns = pd.MultiIndex.from_tuples(
+        [("a", "foo"), ("a", "bar"), ("b", "foo"), ("b", "bah")]
+    )
+    index = pd.MultiIndex.from_tuples([("x", 0)]) if multi_rows else ["x"]
+    expected = pd.DataFrame([[1, 2, 3, 4]], index=index, columns=columns)
+    actual = cudf.from_pandas(expected)
+    key = ("x", ("a", slice("foo")))
+    with pytest.raises(
+        pd.errors.UnsortedIndexError, match="lexsort depth 1"
+    ) as error:
+        expected.loc[key]
+    with pytest.raises(pd.errors.UnsortedIndexError) as result:
+        actual.loc[key]
+    assert str(result.value) == str(error.value)
+    assert_eq(
+        expected.sort_index(axis=1).loc[key],
+        actual.sort_index(axis=1).loc[key],
+    )
+
+
+@pytest.mark.parametrize("length", [1, 3])
+def test_loc_multiindex_row_key_uses_every_level(length):
+    index = pd.MultiIndex.from_tuples(
+        [("x", "a", "z"), ("x", "b", "other"), ("x", "c", "z")][:length],
+        names=["first", "middle", "last"],
+    )
+    expected = pd.DataFrame({"value": range(length)}, index=index)
+    actual = cudf.from_pandas(expected)
+    assert_eq(expected.loc["x", :, "z"], actual.loc["x", :, "z"])
+
+
 def test_dataframe_midx_columns_loc():
     idx_1 = ["Hi", "Lo"]
     idx_2 = ["I", "II", "III"]
@@ -81,7 +114,6 @@ def test_multiindex_wildcard_selection_all():
     assert_eq(expect, got)
 
 
-@pytest.mark.xfail(reason="Not yet properly supported.")
 def test_multiindex_wildcard_selection_partial():
     midx = cudf.MultiIndex.from_tuples(
         [(c1, c2) for c1 in "abc" for c2 in "ab"]

@@ -807,6 +807,12 @@ class ColumnAccessor(MutableMapping):
         )
 
     def _select_by_label_with_wildcard(self, key: tuple) -> Self:
+        if self.multiindex and any(
+            isinstance(level, slice) and level != slice(None) for level in key
+        ):
+            columns = self.to_pandas_index
+            assert isinstance(columns, pd.MultiIndex)
+            return self.select_by_index(columns.get_locs(key))
         pad_key = self._pad_key(key, slice(None))
         data = {
             k: self._data[k]

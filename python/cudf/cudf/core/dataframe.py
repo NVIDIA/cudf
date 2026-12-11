@@ -705,10 +705,7 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
             def write(candidate):
                 type(self)(candidate)._set_expanding_value(row, name, value)
 
-            with indexing_utils._defer_pandas_31_deprecations() as staged:
-                write(frame.copy(deep=False))
-            indexing_utils.warn_at_expansion(frame, staged)
-            indexing_utils.apply_expanding_write(frame, write, staged)
+            indexing_utils.apply_expanding_write(frame, write, via_at=True)
         else:
             self._set_expanding_value(row, name, value)
 

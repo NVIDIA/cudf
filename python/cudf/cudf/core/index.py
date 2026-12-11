@@ -6429,9 +6429,9 @@ def _validate_freq(freq: Any) -> pd.tseries.offsets.BaseOffset | None:
         # cudf's DateOffset (which raises for unsupported ones) and store
         # the equivalent pandas offset.
         offset = DateOffset._from_freqstr(freq)._maybe_as_fast_pandas_offset()
-        if PANDAS_GE_31:
-            # Retain explicit tick aliases such as 24h, and weekly anchors,
-            # after validating the frequency against cudf's supported set.
+        if PANDAS_GE_31 or isinstance(offset, pd.offsets.Week):
+            # Retain explicit tick aliases such as 24h and the requested
+            # weekday after validating the supported frequency.
             return pd.tseries.frequencies.to_offset(freq)
         return offset
     if not isinstance(freq, pd.tseries.offsets.BaseOffset):

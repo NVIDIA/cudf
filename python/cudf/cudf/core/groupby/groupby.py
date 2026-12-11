@@ -19,6 +19,7 @@ import pyarrow as pa
 import pylibcudf as plc
 
 from cudf.api.types import infer_dtype, is_list_like, is_scalar
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import aggregation, copying, sorting
 from cudf.core.abc import Serializable
 from cudf.core.column import access_columns
@@ -1423,14 +1424,24 @@ class GroupBy(Serializable, Reducible, Scannable):
                     isinstance(self.grouping, _ResampleGrouping)
                     and not is_scan
                     and agg_kind in {"SUM", "PRODUCT"}
-                    and result_col.null_count
                 ):
                     # libcudf marks an all-null reduction null but leaves
                     # arithmetic NaNs valid. Apply the identity before pandas
                     # dtype conversion can turn those NaNs into missing values.
-                    result_col = self.grouping._fill_reduction_identity(
-                        result_col, agg_kind, result_col.is_valid()
-                    )
+                    if result_col.null_count:
+                        result_col = self.grouping._fill_reduction_identity(
+                            result_col, agg_kind, result_col.is_valid()
+                        )
+                    if (
+                        get_option("mode.pandas_compatible")
+                        and isinstance(orig_dtype, pd.ArrowDtype)
+                        and orig_dtype.kind == "f"
+                        and (
+                            not PANDAS_GE_31
+                            or not pd.options.future.distinguish_nan_and_na
+                        )
+                    ):
+                        result_col = result_col.nans_to_nulls()
                 if agg == "cumcount":
                     # pandas 0-indexes cumulative count, see
                     # https://github.com/NVIDIA/cudf/issues/10237

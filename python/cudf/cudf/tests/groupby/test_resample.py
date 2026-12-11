@@ -504,3 +504,39 @@ def test_resample_scan_retains_null_rows(operation, dtype, selection):
             cudf.from_pandas(frame).resample("D")[selection].agg(operation)
         )
         assert_eq(result, expected)
+
+
+@pytest.mark.parametrize("operation,other", [("sum", -np.inf), ("prod", 0.0)])
+@pytest.mark.parametrize(
+    "distinguish", [False, True] if PANDAS_GE_31 else [False]
+)
+def test_resample_arrow_undefined_result_mask(operation, other, distinguish):
+    pdf = pd.DataFrame(
+        {"v": pd.array([np.inf, other, None, 4.0], dtype="float64[pyarrow]")},
+        index=pd.DatetimeIndex(
+            ["2024-01-01", "2024-01-01", "2024-01-02", "2024-01-04"]
+        ),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context(
+            "future.infer_freq_returns_offset",
+            False,
+            "future.distinguish_nan_and_na",
+            distinguish,
+        )
+        if PANDAS_GE_31
+        else nullcontext(),
+        np.errstate(invalid="ignore"),
+    ):
+        expected = pdf.resample("D").agg(total=("v", operation))
+        actual = (
+            cudf.from_pandas(pdf).resample("D").agg(total=("v", operation))
+        )
+        assert_eq(actual, expected)
+        assert actual["total"].to_arrow().is_valid().to_pylist() == [
+            distinguish,
+            True,
+            True,
+            True,
+        ]

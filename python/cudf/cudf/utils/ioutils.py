@@ -277,11 +277,13 @@ index : bool, default None
     doesn't require much space and is faster. Other indexes will
     be included as columns in the file output.
     For PyArrow datasets with data columns, this metadata-only default
-    applies in both native and pandas-compatible modes unless a partition
-    key requires the physical index. Use ``index=True`` when readers project
-    the physical RangeIndex field ``__index_level_0__``. Appending preserves
-    the index field of an existing dataset and requires read access to its
-    Parquet schema before the writer creates new parts.
+    applies in both native and pandas-compatible modes. Partitioned or
+    size-split writes to a new dataset store physical index values. Use
+    ``index=True`` when readers project the physical RangeIndex field.
+    Appends retain the existing layout and require read access to the
+    Parquet schema. When appending to a metadata-only dataset, size-split
+    fragments store their own ranges. To switch to a partitioned or physical
+    index layout, write a new dataset.
 partition_cols : list, optional, default None
     Column names by which to partition the dataset
     Columns are partitioned in the order they are given.

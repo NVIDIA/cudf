@@ -6582,3 +6582,94 @@ def test_read_dataset_ignores_copied_full_range_metadata(tmp_path, low_memory):
     pd.testing.assert_frame_equal(
         result.to_pandas(), frame.reset_index(drop=True)
     )
+
+
+@pytest.mark.parametrize("backend", ["local", "memory"])
+@pytest.mark.parametrize(
+    "callback", [None, "file_visitor", "metadata_collector"]
+)
+@pytest.mark.parametrize("template", [None, "b-{i}.parquet"])
+def test_pyarrow_split_append_preserves_metadata_range(
+    tmp_path, backend, callback, template
+):
+    import fsspec
+
+    path = str(tmp_path / "append")
+    fs = fsspec.filesystem(backend if backend == "memory" else "file")
+    first = pd.DataFrame(
+        {"v": [1, 2]}, index=pd.RangeIndex(10, 14, 2, name="rows")
+    )
+    second = pd.DataFrame(
+        {"v": [3, 4, 5]}, index=pd.RangeIndex(30, 24, -2, name="rows")
+    )
+    cudf.from_pandas(first).to_parquet(
+        path,
+        filesystem=fs,
+        engine="pyarrow",
+        basename_template="a-{i}.parquet",
+    )
+    observed = []
+    kwargs = {"basename_template": template}
+    if callback == "file_visitor":
+        kwargs["schema"] = pa.schema(
+            [("v", pa.int64())], metadata={b"custom": b"yes"}
+        )
+    if callback:
+        kwargs[callback] = (
+            observed.append if callback == "file_visitor" else observed
+        )
+    cudf.from_pandas(second).to_parquet(
+        path,
+        filesystem=fs,
+        engine="pyarrow",
+        max_rows_per_file=2,
+        row_group_size=1,
+        **kwargs,
+    )
+    paths = fs.glob(path + "/*.parquet")
+    assert len(paths) == 3
+    if template:
+        assert {p.rsplit("/", 1)[-1] for p in paths} == {
+            "a-0.parquet",
+            "b-0.parquet",
+            "b-1.parquet",
+        }
+    appended = sorted(p for p in paths if not p.endswith("/a-0.parquet"))
+    assert appended[0].rsplit("-0.parquet", 1)[0] + "-1.parquet" == appended[1]
+    assert [
+        pq.ParquetFile(p, filesystem=fs).read().to_pandas().index.tolist()
+        for p in appended
+    ] == [[30, 28], [26]]
+    if callback:
+        assert len(observed) == 2
+        if callback == "file_visitor":
+            assert all(fs.size(part.path) == part.size for part in observed)
+            observed = [part.metadata for part in observed]
+        assert {
+            path + "/" + meta.row_group(0).column(0).file_path
+            for meta in observed
+        } == set(paths) - {path + "/a-0.parquet"}
+    for part in paths:
+        schema = pq.read_schema(part, filesystem=fs)
+        if callback == "file_visitor" and not part.endswith("/a-0.parquet"):
+            assert schema.metadata[b"custom"] == b"yes"
+        assert schema.names == ["v"]
+        assert schema.pandas_metadata["index_columns"][0]["kind"] == "range"
+    result = (
+        cudf.read_parquet(paths, filesystem=fs).to_pandas().sort_values("v")
+    )
+    pd.testing.assert_frame_equal(result, pd.concat([first, second]))
+
+
+@pytest.mark.parametrize(
+    "kwargs", [{"index": True}, {"partition_cols": ["v"]}]
+)
+def test_pyarrow_append_rejects_incompatible_metadata_range_layout(
+    tmp_path, kwargs
+):
+    frame = cudf.DataFrame({"v": [1, 2]}, index=cudf.RangeIndex(10, 14, 2))
+    frame.to_parquet(tmp_path, engine="pyarrow")
+    original = {p: p.read_bytes() for p in tmp_path.glob("*.parquet")}
+    with pytest.raises(ValueError, match="metadata-only RangeIndex"):
+        frame.to_parquet(tmp_path, engine="pyarrow", **kwargs)
+    assert {p: p.read_bytes() for p in tmp_path.rglob("*.parquet")} == original

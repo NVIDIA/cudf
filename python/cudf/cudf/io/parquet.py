@@ -1620,6 +1620,14 @@ def _empty_frame_to_pandas_for_parquet(df: DataFrame) -> pd.DataFrame:
     return df.to_pandas()
 
 
+def _available_parquet_range_field(df):
+    data_fields = {str(name) for name in df._column_names}
+    for level in itertools.count():
+        field = f"__index_level_{level}__"
+        if field not in data_fields:
+            return field
+
+
 def _existing_parquet_range_field(path, filesystem, df):
     import pyarrow.parquet as pq
 
@@ -1628,12 +1636,18 @@ def _existing_parquet_range_field(path, filesystem, df):
     legacy = "__index_level_0__"
     fields = metadata.get("index_columns", []) if metadata else [legacy]
     if len(fields) == 1 and isinstance(field := fields[0], str):
-        if (
-            field in schema.names
-            and field not in df._data
-            and (field == legacy or field == str(df.index.name))
-        ):
-            return field
+        if field in schema.names:
+            if field in df._data:
+                if metadata:
+                    raise ValueError(
+                        f"Data column {field!r} conflicts with the existing "
+                        "Parquet index field"
+                    )
+            elif field in {
+                legacy,
+                str(df.index.name),
+            } or field == _available_parquet_range_field(df):
+                return field
     return None
 
 
@@ -1954,34 +1968,28 @@ def to_parquet(
                     preserve_index=True if index is None else index,
                 )
         else:
+            if (
+                physical_range_field is None
+                and index is not False
+                and isinstance(df.index, RangeIndex)
+            ):
+                partitioning = kwargs.get("partitioning")
+                max_rows = kwargs.get("max_rows_per_file")
+                splits_rows = (
+                    bool(partition_cols or partitioning)
+                    or isinstance(max_rows, (int, np.integer))
+                    and 0 < max_rows < len(df)
+                )
+                if index is True or splits_rows:
+                    # Fragments can contain nonconsecutive slices of the index.
+                    physical_range_field = _available_parquet_range_field(df)
             if physical_range_field is not None:
-                index = True
-                if physical_range_field != "__index_level_0__":
-                    # A materialized integer index uses its logical name.
-                    df = df.copy(deep=False)
-                    df.index = df.index._as_int_index()
-            elif index is None and df._num_columns == 0:
-                # A zero-column dataset needs a physical field to store rows.
-                index = True
-            elif index is None and isinstance(df.index, RangeIndex):
-                partition_fields = partition_cols
-                if partition_fields is None and "partitioning" in kwargs:
-                    from pyarrow.dataset import Partitioning
-
-                    partitioning = kwargs["partitioning"]
-                    if isinstance(partitioning, Partitioning):
-                        partition_fields = partitioning.schema.names
-                    elif isinstance(partitioning, list):
-                        partition_fields = partitioning
-                # to_arrow materializes a RangeIndex under this field name.
-                index_field = "__index_level_0__"
-                if (
-                    partition_fields is not None
-                    and index_field in partition_fields
-                    and index_field not in df._data
-                ):
+                pa_table = df._to_arrow(True, physical_range_field)
+            else:
+                if index is None and df._num_columns == 0:
+                    # A zero-column dataset needs a physical field to store rows.
                     index = True
-            pa_table = df.to_arrow(preserve_index=index)
+                pa_table = df.to_arrow(preserve_index=index)
         # Type ignore: mypy complains about potential duplicate arguments from *args
         # but our API design allows passing additional args/kwargs to pyarrow
         # pyarrow accepts both native pyarrow and fsspec filesystems.

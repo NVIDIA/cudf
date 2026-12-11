@@ -6269,7 +6269,7 @@ def test_pyarrow_native_index_only_dataset(tmp_path, index_name):
     pd.testing.assert_frame_equal(table.to_pandas(), expected)
 
 
-@pytest.mark.parametrize("spec", ["columns", "arrow"])
+@pytest.mark.parametrize("spec", ["columns", "arrow", "tuple"])
 @pytest.mark.parametrize("data_key", [False, True])
 def test_pyarrow_dataset_partitions_by_generated_index_field(
     tmp_path, spec, data_key
@@ -6282,6 +6282,8 @@ def test_pyarrow_dataset_partitions_by_generated_index_field(
         frame[key] = [10, 11]
     if spec == "columns":
         kwargs = {"partition_cols": [key]}
+    elif spec == "tuple":
+        kwargs = {"partitioning": (key,), "partitioning_flavor": "hive"}
     else:
         kwargs = {
             "partitioning": ds.partitioning(
@@ -6419,3 +6421,65 @@ def test_pyarrow_append_requires_readable_existing_schema(
     ):
         old.to_parquet(tmp_path, engine="pyarrow")
     assert {part: part.read_bytes() for part in tmp_path.iterdir()} == parts
+
+
+@pytest.mark.parametrize("compatible", [True, False])
+@pytest.mark.parametrize("shape", ["partition", "split_files"])
+@pytest.mark.parametrize("collides", [False, True])
+@pytest.mark.parametrize("index", [None, True, False])
+def test_pyarrow_split_range_index_preserves_fragment_row_labels(
+    tmp_path, compatible, shape, collides, index
+):
+    frame = pd.DataFrame(
+        {"key": ["a", "b", "a", "b"], "value": [1, 2, 3, 4]},
+        index=pd.RangeIndex(10, 18, 2, name="rows"),
+    )
+    if collides:
+        frame["__index_level_0__"] = [70, 71, 72, 73]
+    options = (
+        {"partition_cols": ["key"]}
+        if shape == "partition"
+        else {"max_rows_per_file": 2, "row_group_size": 2}
+    )
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        cudf.from_pandas(frame).to_parquet(
+            tmp_path, engine="pyarrow", index=index, **options
+        )
+    parts = list(tmp_path.rglob("*.parquet"))
+    assert len(parts) == 2
+    recovered = pd.concat(
+        [pq.ParquetFile(part).read().to_pandas() for part in parts]
+    ).sort_index()
+    expected = frame.drop(columns="key") if shape == "partition" else frame
+    if index is False:
+        assert recovered.index.name is None
+        recovered = recovered.sort_values("value").reset_index(drop=True)
+        expected = expected.reset_index(drop=True)
+    pd.testing.assert_frame_equal(recovered, expected)
+
+
+def test_pyarrow_partition_append_rejects_data_using_existing_index_field(
+    tmp_path,
+):
+    key = "__index_level_0__"
+    first = cudf.DataFrame(
+        {"part": ["a", "a"], "value": [0, 1]},
+        index=cudf.RangeIndex(10, 12, name="rows"),
+    )
+    pq.write_to_dataset(
+        first.to_arrow(True), tmp_path, partition_cols=["part"]
+    )
+    before = list(tmp_path.rglob("*.parquet"))
+    second = cudf.DataFrame(
+        {"part": ["a", "a"], "value": [2, 3], key: [102, 103]},
+        index=cudf.RangeIndex(12, 14, name="rows"),
+    )
+    with pytest.raises(
+        ValueError, match="conflicts with the existing Parquet index"
+    ):
+        second.to_parquet(tmp_path, engine="pyarrow", partition_cols=["part"])
+    assert list(tmp_path.rglob("*.parquet")) == before
+    assert pq.ParquetFile(before[0]).read().to_pandas().index.tolist() == [
+        10,
+        11,
+    ]

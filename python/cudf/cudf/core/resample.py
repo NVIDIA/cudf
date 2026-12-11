@@ -203,12 +203,13 @@ class DataFrameResampler(_Resampler, DataFrameGroupBy):
                 as_index=self._as_index,
                 group_keys=self._group_keys,
             )
-            # The child owns a copy of the bins. Every selected column,
-            # including an explicitly selected `on` column, is a value.
-            child.grouping._named_columns.clear()
             child._selection = tuple(key)
-            return child
-        return super().__getitem__(key)
+        else:
+            child = super().__getitem__(key)
+        # The child owns a copy of the bins. Every selected column,
+        # including an explicitly selected `on` column, is a value.
+        child.grouping._named_columns.clear()
+        return child
 
 
 class SeriesResampler(_Resampler, SeriesGroupBy):

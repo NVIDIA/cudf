@@ -7630,6 +7630,12 @@ def _append_new_row(
     ) or (
         (PANDAS_GE_31 or val_col.dtype.kind != "f")
         and val_col.can_cast_safely(col.dtype)
+        and (
+            val_col.dtype.kind != "f"
+            or col.dtype.kind != "f"
+            or val_col.dtype.itemsize <= col.dtype.itemsize
+            or val_col.astype(col.dtype).astype(val_col.dtype).equals(val_col)
+        )
     ):
         # If the value can be cast to the column dtype, do so
         val_col = val_col.astype(col.dtype)

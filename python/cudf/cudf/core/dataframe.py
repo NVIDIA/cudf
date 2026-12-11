@@ -630,7 +630,11 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
 
     @_performance_tracking
     def _setitem_tuple_arg(self, key, value):
-        if is_list_like(key[1]) and getattr(key[0], "ndim", 1) != 1:
+        if (
+            is_list_like(key[1])
+            and not is_integer(key[0])
+            and getattr(key[0], "ndim", 1) != 1
+        ):
             raise ValueError("Cross index must be 1 dimensional")
         columns_df = self._frame._from_data(
             self._frame._data.select_by_index(key[1]), self._frame.index
@@ -3846,9 +3850,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if verify_integrity and not idx.is_unique:
             raise ValueError(f"Values in Index are not unique: {idx}")
 
-        if to_drop:
-            for name in to_drop:
-                df._drop_column(name)
+        for name in dict.fromkeys(to_drop):
+            df._drop_column(name)
 
         df.index = idx
         return df if not inplace else None

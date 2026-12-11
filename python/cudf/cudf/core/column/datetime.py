@@ -1286,11 +1286,13 @@ class DatetimeTZColumn(DatetimeColumn):
                 )
             else:
                 casted = self
-            if dtype.pyarrow_dtype.tz != self.tz:
+            if dtype.pyarrow_dtype.tz != str(self.tz):
                 raise NotImplementedError(
                     "Casting to a different timezone with ArrowDtype is not supported."
                 )
-            return casted
+            return cast(
+                "DatetimeTZColumn", ColumnBase.create(casted.plc_column, dtype)
+            )
         raise TypeError(
             "Cannot use .astype to convert from timezone-aware dtype to timezone-naive dtype. "
             "Use tz_localize(None) instead."

@@ -4166,8 +4166,10 @@ class IndexedFrame(Frame):
                         if PANDAS_GE_31 and isinstance(fill_value, str)
                         else set()
                     )
-                    if PANDAS_GE_31 and isinstance(
-                        fill_value, datetime.datetime
+                    if (
+                        PANDAS_GE_31
+                        and fill_value is not pd.NaT
+                        and isinstance(fill_value, datetime.datetime)
                     ):
                         for _, dtype in df._dtypes:
                             if (

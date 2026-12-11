@@ -21,6 +21,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
 #include <cudf/fixed_point/fixed_point.hpp>
 #include <cudf/null_mask.hpp>
@@ -76,9 +77,10 @@ struct m2_functor {
                 SumType const* sum,
                 cudf::detail::input_offsetalator count,
                 size_type size,
-                cuda::stream_ref stream) const noexcept
+                cuda::stream_ref stream,
+                cudf::memory_resources mr) const
   {
-    thrust::tabulate(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::tabulate(cudf::detail::exec_policy_nosync(stream, mr),
                      target,
                      target + size,
                      [sum_sqr, sum, count] __device__(size_type const idx) {
@@ -97,7 +99,8 @@ struct m2_functor {
                   column_view const& sum_sqr,
                   column_view const& sum,
                   column_view const& count,
-                  cuda::stream_ref stream) const noexcept  //
+                  cuda::stream_ref stream,
+                  cudf::memory_resources mr) const  //
     requires(is_m2_supported<Source>())
   {
     using Target     = cudf::detail::target_type_t<Source, aggregation::M2>;
@@ -111,7 +114,8 @@ struct m2_functor {
              sum.begin<SumType>(),
              cudf::detail::offsetalator_factory::make_input_iterator(count, count.offset()),
              target.size(),
-             stream);
+             stream,
+             mr);
   }
 };
 
@@ -127,7 +131,8 @@ std::unique_ptr<column> compute_raw_m2(data_type source_type,
                                     mask_state::UNALLOCATED,
                                     stream,
                                     mr);
-  type_dispatcher(source_type, m2_functor{}, output->mutable_view(), sum_sqr, sum, count, stream);
+  type_dispatcher(
+    source_type, m2_functor{}, output->mutable_view(), sum_sqr, sum, count, stream, mr);
   return output;
 }
 
@@ -405,7 +410,7 @@ std::unique_ptr<table> aggregate_state::make_aggregate_results(size_type capacit
   auto const output_types =
     std::span<data_type const>{_aggregate_output_types}.subspan(first_column, num_columns);
   auto results = detail::hash::create_results_table(
-    capacity, schema.view(), kinds, intermediates, output_types, stream, mr.get_output_mr());
+    capacity, schema.view(), kinds, intermediates, output_types, stream, mr);
   // Future batches may introduce all-null groups even when the first values were valid.
   for (size_type i = 0; i < results->num_columns(); ++i) {
     auto& result = results->get_column(i);
@@ -467,7 +472,7 @@ void aggregate_state::reshape_aggregate_results(size_type old_groups,
         mutable_table_device_view::create(next->mutable_view(), stream, mr.get_temporary_mr());
       // The pitch changes with capacity. Collapse live groups into the first new partial;
       // every other partial and padding row retains its identity.
-      thrust::for_each_n(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+      thrust::for_each_n(cudf::detail::exec_policy_nosync(stream, mr),
                          cuda::counting_iterator<int64_t>{0},
                          static_cast<int64_t>(old_groups) * _partials_per_group,
                          merge_partial_aggs_fn{nullptr,
@@ -527,7 +532,7 @@ std::unique_ptr<table> aggregate_state::gather_agg_results(size_type size,
         mutable_table_view{{result->get_column(i).mutable_view()}}, stream, mr.get_temporary_mr());
       auto const partials = i < _num_grown_agg_columns ? 1 : _partials_per_group;
       thrust::for_each_n(
-        rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+        cudf::detail::exec_policy_nosync(stream, mr),
         cuda::counting_iterator<int64_t>{0},
         static_cast<int64_t>(size) * partials,
         merge_partial_aggs_fn{
@@ -551,7 +556,7 @@ std::unique_ptr<table> aggregate_state::gather_agg_results(size_type size,
   // Finish the host copy as well: destructive finalization also retires the host vector.
   auto const kinds = cudf::detail::make_device_buffer(_agg_kinds, stream, mr.as_temporary());
   thrust::for_each_n(
-    rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+    cudf::detail::exec_policy_nosync(stream, mr),
     cuda::counting_iterator<int64_t>{0},
     static_cast<int64_t>(size) * _partials_per_group * _agg_kinds.size(),
     merge_partial_aggs_fn{
@@ -629,7 +634,7 @@ std::vector<aggregation_result> aggregate_state::finalize_gathered(
                            cache.get_result(ar.values, *make_sum_aggregation()),
                            cache.get_result(ar.values, *make_count_aggregation()),
                            stream,
-                           mr.get_output_mr()));
+                           mr));
         }
       }
       cudf::detail::aggregation_dispatcher(agg.kind, finalizer, agg);
@@ -638,7 +643,7 @@ std::vector<aggregation_result> aggregate_state::finalize_gathered(
   }
 
   return detail::extract_results(
-    std::span<aggregation_request const>{user_requests}, cache, stream, mr.get_output_mr());
+    std::span<aggregation_request const>{user_requests}, cache, stream, mr);
 }
 
 std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
@@ -648,7 +653,7 @@ streaming_groupby::impl::do_finalize(cuda::stream_ref stream, cudf::memory_resou
   CUDF_EXPECTS(_initialized, "Cannot finalize streaming_groupby with no accumulated data.");
   _aggregate_done.wait(stream);
   try {
-    auto keys    = gather_distinct_keys(stream, mr.get_output_mr());
+    auto keys    = gather_distinct_keys(stream, mr);
     auto results = finalize_gathered(
       gather_agg_results(_distinct_keys.load(std::memory_order_relaxed), stream, mr), stream, mr);
     record_result_read(stream);
@@ -663,7 +668,7 @@ streaming_groupby::impl::do_finalize(cuda::stream_ref stream, cudf::memory_resou
 std::pair<std::unique_ptr<table>, std::vector<aggregation_result>>
 streaming_groupby::impl::do_finalize_and_release(cuda::stream_ref stream, cudf::memory_resources mr)
 {
-  auto keys = gather_distinct_keys(stream, mr.get_output_mr());
+  auto keys = gather_distinct_keys(stream, mr);
   _compacted_batches.clear();
   _empty_key_schema.reset();
 

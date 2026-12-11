@@ -7,6 +7,7 @@
 #include "cudf_jni_apis.hpp"
 #include "jni_utils.hpp"
 
+#include <cudf/detail/utilities/cuda_memcpy.hpp>
 #include <cudf/io/data_sink.hpp>
 
 namespace cudf::jni {
@@ -89,8 +90,7 @@ class jni_writer_data_sink final : public cudf::io::data_sink {
         left_to_copy < buffer_amount_available ? left_to_copy : buffer_amount_available;
       char* copy_to = current_buffer_data + current_buffer_written;
 
-      CUDF_CUDA_TRY(
-        cudaMemcpyAsync(copy_to, copy_from, amount_to_copy, cudaMemcpyDefault, stream.get()));
+      CUDF_CUDA_TRY(cudf::detail::memcpy_async(copy_to, copy_from, amount_to_copy, stream));
 
       copy_from = copy_from + amount_to_copy;
       current_buffer_written += amount_to_copy;

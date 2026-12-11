@@ -22,7 +22,7 @@ git diff --name-only $BASE                  # the touched files
 git diff $BASE                              # the diff, including uncommitted work
 ```
 
-As you work, consult the developer guide for the area (`cpp/doxygen/developer_guide/` for libcudf; the package's `developer_guide` or `developer_docs.md` under `docs/cudf/source/` for Python) and the `REVIEW_GUIDELINES.md` nearest the touched path. Apply them and the steps below with judgment: they guide the change and are not a checklist to satisfy line by line.
+As you work, consult the developer guide for the area (`cpp/doxygen/developer_guide/` for libcudf; the package's `developer_guide` or `developer_docs.md` under `docs/cudf/source/` for Python) and the review guides that the table in the `review-cudf` skill selects for the touched paths. Apply them and the steps below with judgment: they guide the change and are not a checklist to satisfy line by line.
 
 ## 1. Read the history of the files you will touch
 
@@ -59,9 +59,10 @@ Read `git diff $BASE` hunk by hunk, leaving code it only moves as it was.
 ## 5. Verify before pushing
 
 - Fetch the target branch and list its new commits on the touched files (`git log --oneline $BASE..$REMOTE/main -- <touched files>`). If there are any, merge the target and repeat the search in step 2.
-- Run `/review-cudf` on the diff and fix the findings you can confirm. Leave its `.agents/reviews/` output out of the commit.
+- Run `/review-cudf` on the diff, which reads the review guides from its table for the touched paths, and fix the findings you can confirm. Leave its `.agents/reviews/` output out of the commit.
 - Commit, then run `pre-commit run --from-ref $BASE --to-ref HEAD`, which checks committed files only, and commit its fixes.
 - Build and run the tests that exercise the changed functions, not only the suite you edited (see the `build-test-cudf` skill). For a widely included header, cover its nearest users and leave the rest to CI.
+- When the diff changes device code, run the tests (C++ and/or Python) that exercise it again under `compute-sanitizer` with `memcheck`, `racecheck`, and `synccheck` with variables and flags from `ci/run_compute_sanitizer_test.sh`. Look for and only report new hazards introduced by the current changes vs the base commit. Some tests skip themselves under a sanitizer run (`LIBCUDF_RACECHECK_ENABLED`), and the script excludes some kernels by name (such as `_no_racecheck`): tell the user about any changed code left unchecked.
 
 ## 6. Write the PR
 

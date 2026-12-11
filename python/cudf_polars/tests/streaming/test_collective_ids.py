@@ -6,6 +6,7 @@ from __future__ import annotations
 import threading
 import uuid
 from contextlib import ExitStack
+from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 import pytest
@@ -114,9 +115,10 @@ def test_evaluate_on_rank_uses_fresh_scope(monkeypatch) -> None:
         cudf_polars.engine.core, "_evaluate_on_rank", fake_evaluate_on_rank
     )
     unused: Any = None
+    config_options: Any = SimpleNamespace(executor=SimpleNamespace(quent_context=None))
     with reserve_op_id():
         cudf_polars.engine.core.evaluate_on_rank(
-            unused, unused, unused, unused, unused, query_id=uuid.uuid4()
+            unused, unused, unused, unused, config_options, query_id=uuid.uuid4()
         )
     assert seen == [expected]
 

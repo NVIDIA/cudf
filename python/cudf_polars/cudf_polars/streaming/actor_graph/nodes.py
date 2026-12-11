@@ -30,6 +30,7 @@ from cudf_polars.streaming.actor_graph.partitioning import maybe_remap_partition
 from cudf_polars.streaming.actor_graph.tracing import send_chunk
 from cudf_polars.streaming.actor_graph.utils import (
     ChannelManager,
+    _copy_shared_output_columns,
     _leading_order_keys,
     chunk_to_frame,
     chunkwise_evaluate,
@@ -197,6 +198,14 @@ async def default_node_multi(
         ready_chunks: list[TableChunk | None] = [None] * n_children
         chunk_count: list[int] = [0] * n_children
 
+        def evaluate(*dfs: DataFrame) -> TableChunk:
+            df = evaluate_ir(ir, *dfs, context=ir_context)
+            # The actor keeps the input chunks to reuse after a channel drains.
+            table = _copy_shared_output_columns(df, *dfs)
+            return TableChunk.from_pylibcudf_table(
+                table, df.stream, exclusive_view=True, br=context.br()
+            )
+
         # Recv/send data.
         while True:
             # Receive from all non-finished channels
@@ -250,17 +259,8 @@ async def default_node_multi(
             ]
             del chunks, available
             with opaque_memory_usage(extra):
-                df = await ir_context.to_thread(
-                    evaluate_ir, ir, *dfs, context=ir_context
-                )
+                output_chunk = await ir_context.to_thread(evaluate, *dfs)
                 del dfs
-            output_chunk = TableChunk.from_pylibcudf_table(
-                df.table,
-                df.stream,
-                exclusive_view=True,
-                br=context.br(),
-            )
-            del df
             await send_chunk(context, ch_out, output_chunk, seq_num, tracer=tracer)
             seq_num += 1
 

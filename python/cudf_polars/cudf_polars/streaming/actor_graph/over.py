@@ -400,7 +400,7 @@ async def _allgather_and_broadcast(
                 partial = await ir_context.to_thread(
                     _evaluate_chunk_sync,
                     chunk,
-                    piecewise_ir,
+                    (piecewise_ir,),
                     ir_context,
                     context.br(),
                 )

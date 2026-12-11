@@ -6,6 +6,7 @@
 #include "jni_utils.hpp"
 
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/logger.hpp>
 
 #include <rmm/detail/runtime_capabilities.hpp>
 #include <rmm/device_buffer.hpp>
@@ -402,7 +403,7 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_eventSynchronize(JNIEnv* env, jc
 }
 
 JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_memcpyOnStream(
-  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jint, jlong jstream)
+  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jlong jstream)
 {
   if (count == 0) { return; }
   JNI_ARG_CHECK(env, count > 0, "count cannot be negative", );
@@ -422,7 +423,7 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_memcpyOnStream(
 }
 
 JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_asyncMemcpyOnStream(
-  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jint, jlong jstream)
+  JNIEnv* env, jclass, jlong jdst, jlong jsrc, jlong count, jlong jstream)
 {
   if (count == 0) { return; }
   JNI_ARG_CHECK(env, count > 0, "count cannot be negative", );
@@ -483,12 +484,18 @@ JNIEXPORT void JNICALL Java_ai_rapids_cudf_Cuda_multiBufferCopyOnStream(
     copy_sizes.cancel();
     if (dsts.empty()) { return; }
 
-    auto const stream      = reinterpret_cast<cudaStream_t>(jstream);
+    auto const stream = reinterpret_cast<cudaStream_t>(jstream);
+    // Batch entries must be independent and non-overlapping.
     auto const copy_status = cudf::detail::memcpy_batch_async(
       dsts.data(), srcs.data(), sizes.data(), dsts.size(), cuda::stream_ref{stream});
     if (copy_status != cudaSuccess) {
       // Drain earlier copies on the stream before unwinding to the caller.
-      cudaStreamSynchronize(stream);
+      auto const sync_status = cudaStreamSynchronize(stream);
+      if (sync_status != cudaSuccess) {
+        cudaGetLastError();
+        CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
+                       cudaGetErrorString(sync_status));
+      }
       CUDF_CUDA_TRY(copy_status);
     }
   }

@@ -14,6 +14,7 @@ import java.util.Random;
 import static org.junit.jupiter.api.Assertions.assertArrayEquals;
 import static org.junit.jupiter.api.Assertions.assertEquals;
 import static org.junit.jupiter.api.Assertions.assertNotEquals;
+import static org.junit.jupiter.api.Assertions.assertNotNull;
 import static org.junit.jupiter.api.Assertions.assertThrows;
 
 public class CudaTest {
@@ -80,8 +81,8 @@ public class CudaTest {
         Arrays.fill(sentinel, (byte) 0x5A);
 
         DeviceMemoryBuffer src = DeviceMemoryBuffer.allocate(size, stream);
-        DeviceMemoryBuffer dst = DeviceMemoryBuffer.allocate(size, stream);
         srcBufs.set(i, src);
+        DeviceMemoryBuffer dst = DeviceMemoryBuffer.allocate(size, stream);
         dstBufs.set(i, dst);
 
         try (HostMemoryBuffer hostInit = HostMemoryBuffer.allocate(size, false);
@@ -184,6 +185,108 @@ public class CudaTest {
       hostLarge.getBytes(actualLarge, 0, 0, largeSize);
       assertArrayEquals(expectedSmall, actualSmall);
       assertArrayEquals(expectedLarge, actualLarge);
+    }
+  }
+
+  @Test
+  public void testMultiBufferCopyAsyncHostAndDevice() {
+    int pinnedH2dSize = 4 * 1024 + 13;
+    int pageableH2dSize = 128 * 1024 + 7;
+    int pinnedD2hSize = 8 * 1024 + 5;
+    int pageableD2hSize = 131 * 1024 + 3;
+    int d2dSize = 64 * 1024 + 11;
+    // Pool size must be a multiple of 256 bytes for RMM's pool_memory_resource.
+    HostMemoryBufferTest.initPinnedPoolIfNeeded(64 * 1024L);
+
+    byte[] expectedPinnedH2d = randomBytes(pinnedH2dSize, 201L);
+    byte[] expectedPageableH2d = randomBytes(pageableH2dSize, 202L);
+    byte[] expectedPinnedD2h = randomBytes(pinnedD2hSize, 203L);
+    byte[] expectedPageableD2h = randomBytes(pageableD2hSize, 204L);
+    byte[] expectedD2d = randomBytes(d2dSize, 205L);
+
+    try (Cuda.Stream stream = new Cuda.Stream(true);
+         HostMemoryBuffer pinnedSrc = PinnedMemoryPool.tryAllocate(pinnedH2dSize);
+         HostMemoryBuffer pageableSrc = HostMemoryBuffer.allocate(pageableH2dSize, false);
+         HostMemoryBuffer pinnedDst = PinnedMemoryPool.tryAllocate(pinnedD2hSize);
+         HostMemoryBuffer pageableDst = HostMemoryBuffer.allocate(pageableD2hSize, false);
+         DeviceMemoryBuffer devDstFromPinned = DeviceMemoryBuffer.allocate(pinnedH2dSize, stream);
+         DeviceMemoryBuffer devDstFromPageable = DeviceMemoryBuffer.allocate(pageableH2dSize, stream);
+         DeviceMemoryBuffer devSrcForPinned = DeviceMemoryBuffer.allocate(pinnedD2hSize, stream);
+         DeviceMemoryBuffer devSrcForPageable = DeviceMemoryBuffer.allocate(pageableD2hSize, stream);
+         DeviceMemoryBuffer devSrcD2d = DeviceMemoryBuffer.allocate(d2dSize, stream);
+         DeviceMemoryBuffer devDstD2d = DeviceMemoryBuffer.allocate(d2dSize, stream)) {
+      assertNotNull(pinnedSrc, "PinnedMemoryPool allocation failed for pinnedSrc");
+      assertNotNull(pinnedDst, "PinnedMemoryPool allocation failed for pinnedDst");
+
+      pinnedSrc.setBytes(0, expectedPinnedH2d, 0, pinnedH2dSize);
+      pageableSrc.setBytes(0, expectedPageableH2d, 0, pageableH2dSize);
+
+      byte[] pinnedDstSentinel = new byte[pinnedD2hSize];
+      Arrays.fill(pinnedDstSentinel, (byte) 0x5A);
+      pinnedDst.setBytes(0, pinnedDstSentinel, 0, pinnedD2hSize);
+
+      byte[] pageableDstSentinel = new byte[pageableD2hSize];
+      Arrays.fill(pageableDstSentinel, (byte) 0x5A);
+      pageableDst.setBytes(0, pageableDstSentinel, 0, pageableD2hSize);
+
+      try (HostMemoryBuffer initPinnedD2h = HostMemoryBuffer.allocate(pinnedD2hSize, false);
+           HostMemoryBuffer initPageableD2h = HostMemoryBuffer.allocate(pageableD2hSize, false);
+           HostMemoryBuffer initD2d = HostMemoryBuffer.allocate(d2dSize, false)) {
+        initPinnedD2h.setBytes(0, expectedPinnedD2h, 0, pinnedD2hSize);
+        initPageableD2h.setBytes(0, expectedPageableD2h, 0, pageableD2hSize);
+        initD2d.setBytes(0, expectedD2d, 0, d2dSize);
+        devSrcForPinned.copyFromHostBuffer(initPinnedD2h, stream);
+        devSrcForPageable.copyFromHostBuffer(initPageableD2h, stream);
+        devSrcD2d.copyFromHostBuffer(initD2d, stream);
+      }
+
+      long[] destAddrs = {
+          devDstFromPinned.getAddress(),
+          devDstFromPageable.getAddress(),
+          pinnedDst.getAddress(),
+          pageableDst.getAddress(),
+          devDstD2d.getAddress()
+      };
+      long[] srcAddrs = {
+          pinnedSrc.getAddress(),
+          pageableSrc.getAddress(),
+          devSrcForPinned.getAddress(),
+          devSrcForPageable.getAddress(),
+          devSrcD2d.getAddress()
+      };
+      long[] copySizes = {
+          pinnedH2dSize,
+          pageableH2dSize,
+          pinnedD2hSize,
+          pageableD2hSize,
+          d2dSize
+      };
+      Cuda.multiBufferCopyAsync(destAddrs, srcAddrs, copySizes, stream);
+      stream.sync();
+
+      byte[] actualPinnedH2d = new byte[pinnedH2dSize];
+      byte[] actualPageableH2d = new byte[pageableH2dSize];
+      byte[] actualPinnedD2h = new byte[pinnedD2hSize];
+      byte[] actualPageableD2h = new byte[pageableD2hSize];
+      byte[] actualD2d = new byte[d2dSize];
+      try (HostMemoryBuffer outPinnedH2d = HostMemoryBuffer.allocate(pinnedH2dSize, false);
+           HostMemoryBuffer outPageableH2d = HostMemoryBuffer.allocate(pageableH2dSize, false);
+           HostMemoryBuffer outD2d = HostMemoryBuffer.allocate(d2dSize, false)) {
+        outPinnedH2d.copyFromDeviceBuffer(devDstFromPinned, stream);
+        outPinnedH2d.getBytes(actualPinnedH2d, 0, 0, pinnedH2dSize);
+        outPageableH2d.copyFromDeviceBuffer(devDstFromPageable, stream);
+        outPageableH2d.getBytes(actualPageableH2d, 0, 0, pageableH2dSize);
+        outD2d.copyFromDeviceBuffer(devDstD2d, stream);
+        outD2d.getBytes(actualD2d, 0, 0, d2dSize);
+      }
+      pinnedDst.getBytes(actualPinnedD2h, 0, 0, pinnedD2hSize);
+      pageableDst.getBytes(actualPageableD2h, 0, 0, pageableD2hSize);
+
+      assertArrayEquals(expectedPinnedH2d, actualPinnedH2d, "Pinned H2D mismatch");
+      assertArrayEquals(expectedPageableH2d, actualPageableH2d, "Pageable H2D mismatch");
+      assertArrayEquals(expectedPinnedD2h, actualPinnedD2h, "Pinned D2H mismatch");
+      assertArrayEquals(expectedPageableD2h, actualPageableD2h, "Pageable D2H mismatch");
+      assertArrayEquals(expectedD2d, actualD2d, "D2D mismatch");
     }
   }
 

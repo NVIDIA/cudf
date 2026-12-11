@@ -29,7 +29,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
   public final void copyFromHostBuffer(long destOffset, HostMemoryBuffer src, long srcOffset, long length) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.memcpy(address + destOffset, src.address + srcOffset, length, CudaMemcpyKind.HOST_TO_DEVICE);
+    Cuda.memcpy(address + destOffset, src.address + srcOffset, length);
   }
 
   /**
@@ -46,8 +46,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
       long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.memcpy(address + destOffset, src.address + srcOffset, length,
-        CudaMemcpyKind.HOST_TO_DEVICE, stream);
+    Cuda.memcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**
@@ -65,8 +64,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
                                             long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length,
-        CudaMemcpyKind.HOST_TO_DEVICE, stream);
+    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**
@@ -84,8 +82,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
                                               long srcOffset, long length, Cuda.Stream stream) {
     addressOutOfBoundsCheck(address + destOffset, length, "copy range dest");
     src.addressOutOfBoundsCheck(src.address + srcOffset, length, "copy range src");
-    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length,
-        CudaMemcpyKind.DEVICE_TO_DEVICE, stream);
+    Cuda.asyncMemcpy(address + destOffset, src.address + srcOffset, length, stream);
   }
 
   /**
@@ -141,7 +138,7 @@ public abstract class BaseDeviceMemoryBuffer extends MemoryBuffer {
     boolean success = false;
     try {
       ret = DeviceMemoryBuffer.allocate(len);
-      Cuda.memcpy(ret.getAddress(), getAddress() + offset, len, CudaMemcpyKind.DEVICE_TO_DEVICE);
+      Cuda.memcpy(ret.getAddress(), getAddress() + offset, len);
       success = true;
       return ret;
     } finally {

@@ -299,14 +299,12 @@ public class Cuda {
    * Copies bytes between buffers using the default CUDA stream.
    * The copy has completed when this returns, but the memory copy could overlap with
    * operations occurring on other streams.
-   * Specifying pointers that do not match the copy direction results in undefined behavior.
    * @param dst   - Destination memory address
    * @param src   - Source memory address
    * @param count - Size in bytes to copy
-   * @param kind  - Type of transfer. {@link CudaMemcpyKind}
    */
-  static void memcpy(long dst, long src, long count, CudaMemcpyKind kind) {
-    memcpy(dst, src, count, kind, DEFAULT_STREAM);
+  static void memcpy(long dst, long src, long count) {
+    memcpy(dst, src, count, DEFAULT_STREAM);
   }
 
   /**
@@ -315,14 +313,12 @@ public class Cuda {
    * overlap with operations occurring on other streams.
    * Source and destination buffers must remain valid and unmodified until the stream is
    * synchronized.
-   * Specifying pointers that do not match the copy direction results in undefined behavior.
    * @param dst   - Destination memory address
    * @param src   - Source memory address
    * @param count - Size in bytes to copy
-   * @param kind  - Type of transfer. {@link CudaMemcpyKind}
    */
-  static void asyncMemcpy(long dst, long src, long count, CudaMemcpyKind kind) {
-    asyncMemcpy(dst, src, count, kind, DEFAULT_STREAM);
+  static void asyncMemcpy(long dst, long src, long count) {
+    asyncMemcpy(dst, src, count, DEFAULT_STREAM);
   }
 
   /**
@@ -528,18 +524,16 @@ public class Cuda {
    * Copies bytes between buffers using the specified CUDA stream.
    * The copy has completed when this returns, but the memory copy could overlap with
    * operations occurring on other streams.
-   * Specifying pointers that do not match the copy direction results in undefined behavior.
    * @param dst destination memory address
    * @param src source memory address
    * @param count size in bytes to copy
-   * @param kind direction of transfer. {@link CudaMemcpyKind}
    * @param stream CUDA stream to use for the copy
    */
-  static void memcpy(long dst, long src, long count, CudaMemcpyKind kind, Stream stream) {
-    memcpyOnStream(dst, src, count, kind.getValue(), stream.getStream());
+  static void memcpy(long dst, long src, long count, Stream stream) {
+    memcpyOnStream(dst, src, count, stream.getStream());
   }
 
-  private static native void memcpyOnStream(long dst, long src, long count, int kind,
+  private static native void memcpyOnStream(long dst, long src, long count,
       long stream) throws CudaException;
 
   /**
@@ -548,18 +542,16 @@ public class Cuda {
    * overlap with operations occurring on other streams.
    * Source and destination buffers must remain valid and unmodified until the stream is
    * synchronized.
-   * Specifying pointers that do not match the copy direction results in undefined behavior.
    * @param dst destination memory address
    * @param src source memory address
    * @param count size in bytes to copy
-   * @param kind direction of transfer. {@link CudaMemcpyKind}
    * @param stream CUDA stream to use for the copy
    */
-  static void asyncMemcpy(long dst, long src, long count, CudaMemcpyKind kind, Stream stream) {
-    asyncMemcpyOnStream(dst, src, count, kind.getValue(), stream.getStream());
+  static void asyncMemcpy(long dst, long src, long count, Stream stream) {
+    asyncMemcpyOnStream(dst, src, count, stream.getStream());
   }
 
-  private static native void asyncMemcpyOnStream(long dst, long src, long count, int kind,
+  private static native void asyncMemcpyOnStream(long dst, long src, long count,
                                                  long stream) throws CudaException;
 
   /**
@@ -592,13 +584,15 @@ public class Cuda {
   public static native boolean isPtdsEnabled();
 
   /**
-   * Copy data from multiple device buffer sources to multiple device buffer destinations.
+   * Copy data from multiple buffer sources to multiple buffer destinations (host or device).
    * For each buffer to copy there is a corresponding entry in the destination address, source
    * address, and copy size vectors.
+   * Copy entries must be independent and non-overlapping; dependent or overlapping copies within
+   * a single batch are not supported.
    * The copies are async and may not have completed when this returns; source and destination
    * buffers must remain valid and unmodified until the stream is synchronized.
-   * @param destAddrs vector of device destination addresses
-   * @param srcAddrs vector of device source addresses
+   * @param destAddrs vector of destination addresses
+   * @param srcAddrs vector of source addresses
    * @param copySizes vector of copy sizes
    * @param stream CUDA stream to use for the copy
    */

@@ -577,8 +577,7 @@ public class HostMemoryBuffer extends MemoryBuffer {
   public final void copyFromDeviceBuffer(BaseDeviceMemoryBuffer deviceMemoryBuffer) {
     addressOutOfBoundsCheck(address, deviceMemoryBuffer.length, "copy range dest");
     assert !deviceMemoryBuffer.closed;
-    Cuda.memcpy(address, deviceMemoryBuffer.address, deviceMemoryBuffer.length,
-        CudaMemcpyKind.DEVICE_TO_HOST);
+    Cuda.memcpy(address, deviceMemoryBuffer.address, deviceMemoryBuffer.length);
   }
 
   /**
@@ -592,8 +591,7 @@ public class HostMemoryBuffer extends MemoryBuffer {
                                          Cuda.Stream stream) {
     addressOutOfBoundsCheck(address, deviceMemoryBuffer.length, "copy range dest");
     assert !deviceMemoryBuffer.closed;
-    Cuda.memcpy(address, deviceMemoryBuffer.address, deviceMemoryBuffer.length,
-        CudaMemcpyKind.DEVICE_TO_HOST, stream);
+    Cuda.memcpy(address, deviceMemoryBuffer.address, deviceMemoryBuffer.length, stream);
   }
 
   /**
@@ -608,8 +606,7 @@ public class HostMemoryBuffer extends MemoryBuffer {
                                               Cuda.Stream stream) {
     addressOutOfBoundsCheck(address, deviceMemoryBuffer.length, "copy range dest");
     assert !deviceMemoryBuffer.closed;
-    Cuda.asyncMemcpy(address, deviceMemoryBuffer.address, deviceMemoryBuffer.length,
-        CudaMemcpyKind.DEVICE_TO_HOST, stream);
+    Cuda.asyncMemcpy(address, deviceMemoryBuffer.address, deviceMemoryBuffer.length, stream);
   }
 
   /**

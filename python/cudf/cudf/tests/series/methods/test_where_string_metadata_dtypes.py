@@ -45,6 +45,7 @@ def test_where_preserves_string_dtype(dtype, other):
     "other",
     [
         [Decimal("3.0"), Decimal("4.0"), Decimal("5.0")],
+        [Decimal("3.0"), None, Decimal("5.0")],
         [Decimal("3.0")],
         Decimal("3.0"),
         None,
@@ -97,3 +98,30 @@ def test_where_labeled_singleton_and_float_narrowing():
     source = cudf.Series([1], dtype="float32")
     result = source.where([False], cudf.Series([16777217.0], dtype="float64"))
     assert result.iloc[0] == 16777217.0
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled replacements")
+@pytest.mark.parametrize("labels", [[10, 20], [20, 10], [10, 10]])
+@pytest.mark.parametrize("inplace", [True, False])
+def test_where_aligns_compatible_index_dtypes(labels, inplace):
+    source = pd.Series(
+        [1.0, 2.0], index=pd.Index(sorted(labels), dtype="int32")
+    )
+    other = pd.Series([3.0, 4.0], index=pd.Index(labels, dtype="int64"))
+    actual = cudf.from_pandas(source)
+    result = actual.where(
+        [False, False], cudf.from_pandas(other), inplace=inplace
+    )
+    expected = source.where([False, False], other, inplace=inplace)
+    assert_eq(source if inplace else expected, actual if inplace else result)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow decimal replacement"
+)
+@pytest.mark.parametrize("scale", [0, 2])
+def test_where_rejects_wider_arrow_decimal(scale):
+    dtype = pd.ArrowDtype(pa.decimal128(3, scale))
+    source = cudf.Series([Decimal("1")], dtype=dtype)
+    with pytest.raises(NotImplementedError, match="wider precision"):
+        source.where([False], Decimal("1000"))

@@ -3963,7 +3963,11 @@ class Series(SingleColumnFrame, IndexedFrame):
                 raise NotImplementedError(
                     "Tuple or mapping replacements in string columns are not supported"
                 )
-        if PANDAS_GE_31 and isinstance(other, Series):
+        if (
+            PANDAS_GE_31
+            and isinstance(other, Series)
+            and not other.index.equals(self.index)
+        ):
             other = other.reindex(self.index)
         if not is_scalar(other):
             other = as_column(other)

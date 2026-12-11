@@ -377,3 +377,20 @@ def test_select_dtypes_mixed_decimal_and_datetime(compatible):
             frame.select_dtypes(
                 cudf.Decimal128Dtype, exclude=cudf.Decimal128Dtype
             )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 exact dtype matching")
+def test_select_dtypes_mixed_decimal_and_nullable_int():
+    frame = cudf.DataFrame(
+        {
+            "numpy": cudf.Series([1], dtype="int64"),
+            "nullable": cudf.Series([1], dtype="Int64"),
+            "dec": cudf.Series([1], dtype=cudf.Decimal64Dtype(5, 0)),
+        }
+    )
+    selector = [pd.Int64Dtype(), cudf.Decimal64Dtype]
+    assert list(frame.select_dtypes(include=selector).columns) == [
+        "nullable",
+        "dec",
+    ]
+    assert list(frame.select_dtypes(exclude=selector).columns) == ["numpy"]

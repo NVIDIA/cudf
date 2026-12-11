@@ -2512,3 +2512,19 @@ def test_csv_positional_category_inference(names, usecols):
         assert actual["c"].cat.categories.to_arrow().to_pylist() == [1, 2]
         single = cudf.read_csv(StringIO("a\n001\n1\n"), dtype=["category"])
         assert single["a"].cat.categories.to_arrow().to_pylist() == [1]
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("dtype", ["category", {"a": "category"}])
+@pytest.mark.parametrize(
+    "rows", ["9007199254740992\n9007199254740993", "NA\nNA", ""]
+)
+@pytest.mark.parametrize("quoting", [csv.QUOTE_MINIMAL, csv.QUOTE_NONNUMERIC])
+def test_csv_category_inference_quoting(dtype, rows, quoting):
+    data = f"a\n{rows}\n"
+    expected = pd.read_csv(StringIO(data), dtype=dtype, quoting=quoting)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(StringIO(data), dtype=dtype, quoting=quoting)
+    assert_eq(expected, actual)

@@ -378,23 +378,30 @@ def read_csv(
     if get_option("mode.pandas_compatible") and len(df._column_names) == 0:
         raise pd.errors.EmptyDataError("No columns to parse from file")
 
-    # Cast result to categorical if specified in dtype=
-    # since categorical is not handled in pylibcudf
-    if isinstance(cudf_dtypes, dict):
-        to_category = {
-            k: v
-            for k, v in cudf_dtypes.items()
-            if isinstance(v, CategoricalDtype) and k in df._data
-        }
-        if to_category:
-            df = df.astype(to_category)
-    elif isinstance(cudf_dtypes, CategoricalDtype):
-        df = df.astype(dtype)
+    # libcudf reads the values before cuDF constructs the categories.
+    if isinstance(cudf_dtypes, CategoricalDtype):
+        categorical_columns = dict.fromkeys(df._column_names, cudf_dtypes)
+    elif isinstance(cudf_dtypes, dict):
+        categorical_columns = cudf_dtypes
     elif isinstance(cudf_dtypes, list):
-        for index, col_dtype in enumerate(cudf_dtypes):
-            if isinstance(col_dtype, CategoricalDtype):
-                col_name = df._column_names[index]
-                df._data[col_name] = df._data[col_name].astype(col_dtype)
+        categorical_columns = dict(
+            zip(df._column_names, cudf_dtypes, strict=False)
+        )
+    else:
+        categorical_columns = {}
+    for name, typ in categorical_columns.items():
+        if isinstance(typ, CategoricalDtype) and name in df._data:
+            col = df._data[name]
+            if infer_categorical(typ):
+                if col.is_all_null:
+                    typ = CategoricalDtype(
+                        pd.Index([], dtype=object), ordered=typ.ordered
+                    )
+                elif (
+                    quoting == csv.QUOTE_NONNUMERIC and col.dtype.kind in "iu"
+                ):
+                    col = col.astype(np.dtype("float64"))
+            df._data[name] = col.astype(typ)
 
     if names is not None and len(names) and isinstance(names[0], int):
         df.columns = [int(x) for x in df._data]

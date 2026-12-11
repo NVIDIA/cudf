@@ -3031,7 +3031,6 @@ NODEIDS_THAT_FAIL = {
     "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-ns-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
     "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-s-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
     "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz['Asia/Tokyo'-us-YS-JAN-dates0]": "AssertionError: assert <DateOffset: days=365> == 'YS-JAN'",
-    "tests/tseries/frequencies/test_inference.py::test_infer_freq_tz_transition_custom": "AssertionError: assert <DateOffset: hours=3> is None",
     "tests/tseries/holiday/test_calendar.py::test_calendar_2031": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_memorial_day": "TODO: Add a reason for failure",
     "tests/tseries/holiday/test_federal.py::test_no_mlk_before_1986": "TODO: Add a reason for failure",

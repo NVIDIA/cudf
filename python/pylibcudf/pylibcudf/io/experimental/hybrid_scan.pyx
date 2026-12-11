@@ -351,7 +351,8 @@ cdef class HybridScanReader:
 
     @staticmethod
     def from_metadata(
-        HybridScanMetadata metadata not None, ParquetReaderOptions options
+        HybridScanMetadata metadata not None,
+        ParquetReaderOptions options not None,
     ):
         """Create a HybridScanReader that shares pre-parsed metadata.
 

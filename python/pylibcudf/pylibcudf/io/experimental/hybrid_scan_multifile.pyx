@@ -163,7 +163,8 @@ cdef class HybridScanMultiFile:
 
     @staticmethod
     def from_metadata(
-        HybridScanMetadata metadata not None, ParquetReaderOptions options
+        HybridScanMetadata metadata not None,
+        ParquetReaderOptions options not None,
     ) -> HybridScanMultiFile:
         """Create a HybridScanMultiFile that shares pre-parsed metadata.
 

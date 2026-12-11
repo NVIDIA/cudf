@@ -2739,7 +2739,9 @@ def test_csv_s3_category_bounded_reads(
             < len(data) // 4
         )
         if selection == "offset":
-            assert any(first > 900_000 for first, _ in requests)
+            assert all(
+                first >= options["byte_range"][0] - 1 for first, _ in requests
+            )
 
 
 @pytest.mark.skipif(
@@ -2926,4 +2928,52 @@ def test_csv_category_recovery_respects_partial_names_and_positions(
     expected = pd.read_csv(StringIO(rows), **options)
     with cudf.option_context("mode.pandas_compatible", True):
         actual = cudf.read_csv(StringIO(rows), **options)
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("usecols", [[1, 2], [2, 1], [2, 1, 2]])
+def test_csv_positional_dtype_selected_names(usecols):
+    data = BytesIO(b"9,1.2-,01\n8,003,02\n")
+    options = {"names": ["cat", "n"], "header": None, "usecols": usecols}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            data, **options, dtype=["int64", "category", "int32"]
+        )
+        data.seek(0)
+        with pytest.raises(
+            ValueError, match="Specify data types for all columns"
+        ):
+            cudf.read_csv(data, **options, dtype=["category", "int32"])
+    expected = pd.DataFrame(
+        {
+            "cat": pd.Categorical(["1.2-", "003"]),
+            "n": np.array([1, 2], dtype="int32"),
+        }
+    )
+    assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_positional_dtype_uses_ranged_schema(tmp_path):
+    path = tmp_path / "part.csv"
+    # Only the selected data has three columns.
+    path.write_bytes(b"x,zz\n9,1.2-,01\n8,003,02\n1,2,3\n")
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(
+            path,
+            header=None,
+            byte_range=(5, 60),
+            dtype=["int64", "category", "int32"],
+        )
+        expected = cudf.read_csv(
+            path,
+            header=None,
+            byte_range=(5, 60),
+            dtype={"0": "int64", "1": "category", "2": "int32"},
+        )
     assert_eq(expected, actual)

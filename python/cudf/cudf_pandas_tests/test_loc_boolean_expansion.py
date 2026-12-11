@@ -25,6 +25,7 @@ def test_loc_partial_boolean_expansion_keeps_object_nan():
     actual = xpd.DataFrame(index=range(4))
     expected.loc[[0, 1, 2], "data"] = [True, False, True]
     actual.loc[[0, 1, 2], "data"] = [True, False, True]
+    assert isinstance(actual._fsproxy_wrapped, pd.DataFrame)
     result = actual._fsproxy_slow
     assert_eq(expected, result)
     assert result["data"].iloc[3] is np.nan

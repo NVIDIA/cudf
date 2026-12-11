@@ -35,9 +35,9 @@ def test_loc_expansion_retains_string_metadata(dtype, monkeypatch):
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
         actual.loc[3] = "d"
+    actual_frame = xpd.DataFrame({"a": actual.iloc[:3]})
     assert_eq(expected, actual._fsproxy_slow)
     expected_frame = pd.DataFrame({"a": expected.iloc[:3]})
-    actual_frame = xpd.DataFrame({"a": xpd.Series(expected.iloc[:3])})
     expected_frame.loc[3] = ["d"]
     with monkeypatch.context() as context:
         context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")

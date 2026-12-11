@@ -1716,17 +1716,16 @@ def test_at_iat(indexer):
 
 def test_at_setitem_empty():
     df = xpd.DataFrame({"name": []}, dtype="float64")
-    context = (
-        pytest.warns(
-            pd.errors.Pandas4Warning,
-            match="Setting a value on a DataFrame via .at",
-        )
-        if PANDAS_GE_31
-        else contextlib.nullcontext()
-    )
-    with context:
-        df.at[0, "name"] = 1.0
-        df.at[0, "new"] = 2.0
+    for column, value in [("name", 1.0), ("new", 2.0)]:
+        with (
+            pytest.warns(
+                pd.errors.Pandas4Warning,
+                match="Setting a value on a DataFrame via .at",
+            )
+            if PANDAS_GE_31
+            else contextlib.nullcontext()
+        ):
+            df.at[0, column] = value
     expected = pd.DataFrame({"name": [1.0], "new": [2.0]})
     tm.assert_frame_equal(df, expected)
 

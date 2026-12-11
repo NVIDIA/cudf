@@ -498,3 +498,11 @@ def test_iloc_columns_with_cudf_object(obj):
     result = cudf.DataFrame(data).iloc[:, col_indexer]
     expected = pd.DataFrame(data).iloc[:, col_indexer.to_pandas()]
     assert_eq(result, expected)
+
+
+def test_iloc_numpy_integer_row_position():
+    expected = pd.DataFrame({"a": [1]})
+    actual = cudf.from_pandas(expected)
+    for frame in (expected, actual):
+        frame.iloc[np.int64(0), [0]] = 7
+    assert_eq(expected, actual)

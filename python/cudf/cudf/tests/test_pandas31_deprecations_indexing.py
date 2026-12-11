@@ -27,33 +27,6 @@ def _assert_warning_parity(expected, actual):
     assert all(x.filename == __file__ for x in actual)
 
 
-_METHODS = [
-    ("DataFrame", name)
-    for name in (
-        "drop",
-        "rename",
-        "reset_index",
-        "set_index",
-        "dropna",
-        "drop_duplicates",
-        "sort_values",
-        "sort_index",
-        "eval",
-    )
-] + [
-    ("Series", name)
-    for name in (
-        "drop",
-        "rename",
-        "reset_index",
-        "dropna",
-        "drop_duplicates",
-        "sort_values",
-        "sort_index",
-    )
-]
-
-
 @pytest.mark.parametrize(
     "dtype,value",
     [
@@ -65,10 +38,15 @@ _METHODS = [
     ],
 )
 @pytest.mark.parametrize("kind", ["Series", "DataFrame"])
-def test_loc_expansion_dtype_promotion_warning(dtype, value, kind):
+@pytest.mark.parametrize("nullable_input", [False, True])
+def test_loc_expansion_dtype_promotion_warning(
+    dtype, value, kind, nullable_input
+):
     if not PANDAS_GE_31 and kind == "Series" and dtype == "int8":
         pytest.skip("pandas 3.1 widens expanded integer Series to int64")
-    series = pd.Series([1, 2], dtype=dtype)
+    if nullable_input and dtype in ("int64", "int8"):
+        pytest.skip("NumPy integer series require non-null input")
+    series = pd.Series([1, None if nullable_input else 2], dtype=dtype)
     expected = series if kind == "Series" else series.to_frame("a")
     actual = cudf.from_pandas(expected)
 

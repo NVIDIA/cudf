@@ -41,6 +41,9 @@ def test_loc_expansion_warns_once_on_gpu(dtype, value):
     _, expected_warnings = _capture(lambda: expand(expected))
     _, actual_warnings = _capture(lambda: expand(actual))
     assert expected_warnings == actual_warnings
+    assert [category for category, _ in actual_warnings] == (
+        ["Pandas4Warning"] if PANDAS_GE_31 else []
+    )
     assert isinstance(actual._fsproxy_wrapped, cudf.Series)
     assert_eq(expected, actual._fsproxy_slow)
 
@@ -58,4 +61,6 @@ def test_loc_boolean_promotion_uses_object_fallback():
     _, expected_warnings = _capture(lambda: expand(expected))
     _, actual_warnings = _capture(lambda: expand(actual))
     assert expected_warnings == actual_warnings
+    assert isinstance(actual._fsproxy_wrapped, pd.Series)
+    assert actual._fsproxy_slow.dtype == object
     assert_eq(expected, actual._fsproxy_slow)

@@ -768,7 +768,18 @@ def parse_single_row_loc_key(
                 )
             key = key.reindex(index)._column
         else:
-            key = as_column(key)
+            labels = key
+            key = as_column(labels)
+            if (
+                index.dtype.kind == "f"
+                and key.dtype.kind == "O"
+                and isinstance(labels, (list, tuple))
+                and labels
+                and all(isinstance(label, (float, np.floating)) for label in labels)
+            ):
+                # An all-NaN list otherwise infers object. Preserve float
+                # label semantics without treating None as a numeric label.
+                key = as_column(labels, dtype=index.dtype, nan_as_null=index._column.has_nulls())
         if (
             isinstance(key.dtype, CategoricalDtype)
             and index.dtype != key.dtype

@@ -526,13 +526,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
                             "overflow in timedelta operation"
                         )
             elif max(abs(float(minimum)), abs(float(maximum))) >= float(upper):
-                # pandas 3.0 reduces durations as float64. Its rounded int64
-                # boundary converts to NaT; larger magnitudes raise.
-                magnitude = abs(values.astype(np.dtype("float64")).sum())
-                if magnitude > float(upper):
+                # pandas 3.0 casts the signed float64 reduction on the host.
+                # At the rounded int64 limit, that cast is platform-dependent.
+                total = np.float64(values.astype(np.dtype("float64")).sum())
+                if abs(total) > float(upper):
                     raise ValueError("overflow in timedelta operation")
-                if magnitude == float(upper):
-                    return pd.NaT
+                if abs(total) == float(upper):
+                    return pd.Timedelta(np.int64(total).astype(self.dtype))
         return self._PD_SCALAR(
             values.sum(skipna=skipna, min_count=min_count, **kwargs),
             unit=self.time_unit,

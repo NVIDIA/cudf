@@ -55,7 +55,13 @@ def test_timedelta_sum_nat_boundary(unit):
                 series.sum()
     else:
         with np.errstate(invalid="ignore"):
-            assert gs.sum() is ps.sum() is pd.NaT
+            expected = ps.sum()
+            actual = gs.sum()
+            if expected is pd.NaT:
+                assert actual is pd.NaT
+            else:
+                assert actual == expected
+                assert actual.unit == expected.unit
 
 
 @pytest.mark.parametrize("value", [2**62, -(2**62)])

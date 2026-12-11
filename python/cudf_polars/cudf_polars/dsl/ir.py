@@ -26,7 +26,7 @@ import sys
 import uuid
 import warnings
 from collections.abc import Sized
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from functools import cache
 from pathlib import Path
 from typing import (
@@ -83,6 +83,7 @@ if TYPE_CHECKING:
 
     from polars import _plr as polars
 
+    from rapidsmpf.memory.buffer_resource import BufferResource
     from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.statistics import Statistics
     from rmm.pylibrmm.stream import Stream
@@ -93,6 +94,7 @@ if TYPE_CHECKING:
     from cudf_polars.dsl.utils.lake import LakehouseScanOptions
     from cudf_polars.quent._context import (
         ActorBoundQuentIRExecutionState,
+        QuentQueryWorkerState,
         UnboundQuentIRExecutionState,
     )
     from cudf_polars.streaming.actor_graph.tracing import ActorTracer
@@ -250,6 +252,31 @@ class IRExecutionContext:
     def channel_reservation_context(self) -> ReservationContext | None:
         """Return the channel-buffer token for the current actor, if traced."""
         return self.maybe_reservation_context(ReservationSite.CHANNEL_BUFFER)
+
+    @contextlib.contextmanager
+    def maybe_result_materialization_context(
+        self,
+        ir: IR,
+        buffer_resource: BufferResource,
+        *,
+        quent_query_worker_state: QuentQueryWorkerState | None,
+        quent_operator_map: dict[IR, uuid.UUID] | None,
+    ) -> Iterator[ReservationContext | None]:
+        """Yield a reservation token for final-result materialization, if traced."""
+        operator_id = quent_operator_map.get(ir) if quent_operator_map else None
+        if quent_query_worker_state is None or operator_id is None:
+            yield None
+            return
+
+        with quent_query_worker_state.runtime.root_actor(
+            quent_query_worker_state, operator_id, buffer_resource
+        ) as actor_state:
+            root_context = replace(
+                self, actor_bound_quent_ir_execution_state=actor_state
+            )
+            yield root_context.maybe_reservation_context(
+                ReservationSite.RESULT_MATERIALIZE
+            )
 
 
 @dataclass(frozen=True)

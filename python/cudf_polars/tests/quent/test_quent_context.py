@@ -129,7 +129,7 @@ def test_ir_execution_state_bind_actor() -> None:
         assert attribution[1] is site
 
 
-def test_actor_exit_drains_spills_but_preserves_attribution_until_query_exit() -> None:
+def test_materialization_spill_attribution_survives_actor_exit() -> None:
     pytest.importorskip("cudf_polars_quent")
     context = MagicMock()
     worker_id = uuid.uuid4()
@@ -155,9 +155,9 @@ def test_actor_exit_drains_spills_but_preserves_attribution_until_query_exit() -
                 SpillEvent(
                     start_ns=timestamp,
                     end_ns=timestamp + 1,
-                    reason=SpillReason.PERIODIC,
-                    trigger=ReservationContext(),
-                    owner=token,
+                    reason=SpillReason.DEVICE_RESERVATION,
+                    trigger=token,
+                    owner=ReservationContext(),
                     source_type=MemoryType.DEVICE,
                     destination_type=MemoryType.HOST,
                     bytes=8,
@@ -165,20 +165,33 @@ def test_actor_exit_drains_spills_but_preserves_attribution_until_query_exit() -
             ],
         )
 
+    ir = MagicMock()
+    operator_id = uuid.uuid4()
     with runtime.query(uuid.uuid4(), buffer_resource) as state:
-        with runtime.root_actor(state, uuid.uuid4(), buffer_resource) as actor:
-            token = state.create_reservation_context(
-                actor.actor_id, ReservationSite.CHANNEL_BUFFER
+        with IRExecutionContext().maybe_result_materialization_context(
+            ir,
+            buffer_resource,
+            quent_query_worker_state=state,
+            quent_operator_map={ir: operator_id},
+        ) as token:
+            assert token is not None
+            observer = context.actor_observer.return_value
+            (actor_id,) = observer.handle.call_args.args
+            observer.handle.return_value.started.assert_called_once_with(
+                operator=operator_id, worker=worker_id
             )
             buffer_resource.drain_memory_events.return_value = batch(token, 100)
 
         assert spill.transferring_at.call_count == 1
-        assert spill.transferring_at.call_args.kwargs["owner"] == actor.actor_id
-        assert spill.transferring_at.call_args.kwargs["owner_site"] == "channel.buffer"
+        assert spill.transferring_at.call_args.kwargs["trigger"] == actor_id
+        assert (
+            spill.transferring_at.call_args.kwargs["trigger_site"]
+            == "result.materialize"
+        )
         buffer_resource.stop_memory_event_recording.return_value = batch(token, 110)
 
     assert spill.transferring_at.call_count == 2
-    assert spill.transferring_at.call_args.kwargs["owner"] == actor.actor_id
+    assert spill.transferring_at.call_args.kwargs["trigger"] == actor_id
 
     with runtime.query(uuid.uuid4(), buffer_resource) as next_state:
         assert next_state.resolve_reservation_context(token) is None
@@ -192,10 +205,15 @@ def test_actor_exit_drains_spills_but_preserves_attribution_until_query_exit() -
 
 
 def test_unattributed_reservation_context() -> None:
-    assert (
-        IRExecutionContext().maybe_reservation_context(ReservationSite.EVALUATE_MAIN)
-        is None
-    )
+    context = IRExecutionContext()
+    assert context.maybe_reservation_context(ReservationSite.EVALUATE_MAIN) is None
+    with context.maybe_result_materialization_context(
+        MagicMock(),
+        MagicMock(),
+        quent_query_worker_state=None,
+        quent_operator_map=None,
+    ) as token:
+        assert token is None
 
 
 def test_reservation_site_values_are_unique_lowercase_dotted() -> None:

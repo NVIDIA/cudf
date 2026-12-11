@@ -356,6 +356,16 @@ class QuentWorkerRuntime:
         buffer_resource: BufferResource,
     ) -> Iterator[ActorBoundQuentIRExecutionState]:
         """Attribute result materialization after the actor network finishes."""
+        # `execute_ir_on_rank` runs the streaming network, which results in
+        # a bunch of Message[TableChunk] objects sitting in the output channel.
+        # The contents of these messages can, in theory, be spilled, and we'd
+        # like to know when that happens.
+        #
+        # However, we're *outside* the streaming actor network, and so our usual
+        # tools like `shutdown_on_error()` to trace Actor setup, execution, and
+        # shutdown aren't available. We'll mimic just a small bit of that here,
+        # enough to ensure that we have an Actor for the final root node Operator
+        # with some meaningful telemetry.
         from cudf_polars.quent._context import UnboundQuentIRExecutionState
 
         assert _quent is not None

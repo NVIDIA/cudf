@@ -46,3 +46,38 @@ def test_legacy_stack_duplicate_positions():
     with pytest.warns(FutureWarning):
         result = actual.stack([0, 0], future_stack=False, dropna=True)
     assert_eq(expected, result)
+
+
+@pytest.mark.parametrize(
+    "names,levels",
+    [
+        ([0, 1, 2], [0, 0]),
+        ([2, 0, 1], [0, 0]),
+        ([0, 1, 2], [1, 1]),
+        (["a", "b", "c"], ["a", "a"]),
+    ],
+)
+def test_legacy_stack_resolves_repeated_names_on_remaining_levels(
+    names, levels
+):
+    columns = pd.MultiIndex.from_product(
+        [["a", "b"], ["c", "d"], ["e", "f"]], names=names
+    )
+    pdf = pd.DataFrame(np.arange(8).reshape(1, 8), columns=columns)
+    gdf = cudf.from_pandas(pdf)
+    if isinstance(levels[0], str):
+        for frame, warning in (
+            (pdf, pd.errors.Pandas4Warning),
+            (gdf, FutureWarning),
+        ):
+            with (
+                pytest.warns(warning),
+                pytest.raises(KeyError, match="not found"),
+            ):
+                frame.stack(levels, future_stack=False, dropna=True)
+    else:
+        with pytest.warns(pd.errors.Pandas4Warning):
+            expected = pdf.stack(levels, future_stack=False, dropna=True)
+        with pytest.warns(FutureWarning):
+            actual = gdf.stack(levels, future_stack=False, dropna=True)
+        assert_eq(expected, actual)

@@ -8241,7 +8241,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         )
                     level_indices.append(lv)
 
-        if PANDAS_GE_31 and len(set(level_indices)) != len(level_indices):
+        if (PANDAS_GE_31 or not future_stack) and len(
+            set(level_indices)
+        ) != len(level_indices):
             if future_stack:
                 raise ValueError(
                     "level should not contain duplicate values, "
@@ -8251,16 +8253,24 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             # selects the next remaining level at that position.
             remaining = list(range(self._data.nlevels))
             if all(lv in self._data.level_names for lv in level):
-                duplicate = next(
-                    lv for i, lv in enumerate(level) if lv in level[:i]
-                )
-                raise KeyError(f"Level {duplicate} not found")
-            positions = list(level_indices)
-            level_indices = []
-            while positions:
-                pos = positions.pop(0)
-                level_indices.append(remaining.pop(pos))
-                positions = [i - (i > pos) for i in positions]
+                level_indices = []
+                names = list(self._data.level_names)
+                for lv in level:
+                    if lv in names:
+                        pos = names.index(lv)
+                    elif isinstance(lv, int):
+                        pos = lv
+                    else:
+                        raise KeyError(f"Level {lv} not found")
+                    level_indices.append(remaining.pop(pos))
+                    names.pop(pos)
+            else:
+                positions = list(level_indices)
+                level_indices = []
+                while positions:
+                    pos = positions.pop(0)
+                    level_indices.append(remaining.pop(pos))
+                    positions = [i - (i > pos) for i in positions]
 
         unnamed_levels_indices = [
             i for i in range(self._data.nlevels) if i not in level_indices

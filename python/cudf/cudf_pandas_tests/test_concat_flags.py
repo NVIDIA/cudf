@@ -8,16 +8,20 @@ import pandas._testing as tm
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31
+from cudf.pandas.fast_slow_proxy import FallbackError
 
 pd = xpd._fsproxy_slow
 
 
-def test_str_cat_iterator_flags():
+def test_str_cat_iterator_flags(monkeypatch):
     series = xpd.Series(["a", "b", "c", "d"])
     other = xpd.Series(["d", "a", "e", "b"], index=[3, 0, 4, 1])
-    result = series.str.cat(
-        iter([other, series.to_numpy()]), join="outer", na_rep="-"
-    )
+    values = [other, series.to_numpy()]
+    with monkeypatch.context() as strict:
+        strict.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        with pytest.raises(FallbackError, match="function called was cat"):
+            series.str.cat(iter(values), join="outer", na_rep="-")
+    result = series.str.cat(iter(values), join="outer", na_rep="-")
     expected = pd.Series(["aaa", "bbb", "c-c", "ddd", "-e-"])
     tm.assert_series_equal(result, expected)
 

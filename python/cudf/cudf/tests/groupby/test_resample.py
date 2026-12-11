@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import warnings
+from contextlib import nullcontext
 
 import numpy as np
 import pandas as pd
@@ -396,3 +397,56 @@ def test_resampler_selection_scan_preserves_rows(use_on):
             actual.agg(["sum", "min", "count", "prod"]),
             expected.agg(["sum", "min", "count", "prod"]),
         )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
+@pytest.mark.parametrize(
+    "operation", ["count", "nunique", "numeric", "named", "tuple_label"]
+)
+def test_selected_resampler_empty_bins_use_aggregation(operation):
+    index = pd.DatetimeIndex(["2020-01-01", "2020-01-03"])
+    frame = pd.DataFrame({"x": [1, 4]}, index=index)
+    if operation == "tuple_label":
+        frame.columns = pd.MultiIndex.from_tuples(
+            [("a", "sum")], names=["first", "second"]
+        )
+
+    def reduce(obj):
+        selected = obj.resample("D")[list(frame.columns)]
+        if operation == "numeric":
+            return selected.sum(numeric_only=True)
+        if operation == "named":
+            return selected.agg(total=("x", "sum"), lowest=("x", "min"))
+        if operation == "tuple_label":
+            return selected.agg({("a", "sum"): "min"})
+        return getattr(selected, operation)()
+
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False),
+    ):
+        pd.testing.assert_frame_equal(
+            reduce(cudf.from_pandas(frame)).to_pandas(), reduce(frame)
+        )
+
+
+@pytest.mark.parametrize("selection", ["x", ["x"]])
+@pytest.mark.parametrize("min_count", [0, 1])
+def test_selected_resampler_string_sum_empty_bin(selection, min_count):
+    frame = pd.DataFrame(
+        {"x": pd.array(["abc", None], dtype="string")},
+        index=pd.DatetimeIndex(["2020-01-01", "2020-01-03"]),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        got = (
+            cudf.from_pandas(frame)
+            .resample("D")[selection]
+            .sum(min_count=min_count)
+        )
+        expected = frame.resample("D")[selection].sum(min_count=min_count)
+        assert_eq(got, expected)

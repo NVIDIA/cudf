@@ -218,23 +218,28 @@ class SeriesResampler(_Resampler, SeriesGroupBy):
 class _ResampleGrouping(_Grouping):
     bin_labels: Index
 
-    def _complete_reduction(self, result, func):
+    @property
+    def _selection_keys(self):
+        return self
+
+    def _complete_reduction(self, result, func, *, min_count=0):
         # Selected columns return a GroupBy, but their reduced results still
         # include unobserved time bins. Scans retain the source row index.
         index = cudf.DatetimeIndex._from_column(
             self.bin_labels._column, name=self.names[0], freq=self._freq
         )
         neutral = {
-            "sum": 0,
-            "size": 0,
-            "count": 0,
-            "nunique": 0,
-            "prod": 1,
-            "any": False,
-            "all": True,
+            "SUM": 0,
+            "STRING_SUM": None if min_count > 0 else "",
+            "SIZE": 0,
+            "COUNT": 0,
+            "NUNIQUE": 0,
+            "PRODUCT": 1,
+            "ANY": False,
+            "ALL": True,
         }
-        if isinstance(func, str) and func in {"all", "any", "size"}:
-            result = result.reindex(index, fill_value=neutral[func])
+        if isinstance(func, str):
+            result = result.reindex(index, fill_value=neutral[func.upper()])
         else:
             result = (
                 result._align_to_index(
@@ -243,17 +248,13 @@ class _ResampleGrouping(_Grouping):
                 if len(result) != len(index)
                 else result.sort_index()
             )
-            for name, col in result._column_labels_and_values:
-                if isinstance(func, str):
-                    op = func
-                elif result._data.multiindex:
-                    op = name[-1]
-                elif isinstance(func, dict):
-                    op = func.get(name)
-                else:
-                    op = None
-                if isinstance(op, str) and op in neutral and col.null_count:
-                    result._data[name] = col.fillna(neutral[op])
+            # libcudf reports the actual reduction for each output. Source
+            # labels, named outputs and callable names need not identify it.
+            for (name, col), kind in zip(
+                result._column_labels_and_values, func, strict=True
+            ):
+                if kind in neutral and col.null_count:
+                    result._data[name] = col.fillna(neutral[kind])
         result.index = index
         return result
 

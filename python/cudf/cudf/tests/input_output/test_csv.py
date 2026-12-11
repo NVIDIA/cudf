@@ -1817,6 +1817,54 @@ def test_csv_writer_timezone_single_field(tz, quoting):
             ) == expected.to_csv(index=False, quoting=quoting)
 
 
+@pytest.mark.parametrize(
+    "ticks, tz",
+    [
+        (np.iinfo("int64").max, "Asia/Kathmandu"),
+        (np.iinfo("int64").min + 1, "America/New_York"),
+    ],
+)
+@pytest.mark.parametrize("arrow", [False, True])
+def test_csv_writer_timezone_out_of_bounds(ticks, tz, arrow):
+    dtype = (
+        pd.ArrowDtype(pa.timestamp("ns", tz))
+        if arrow
+        else pd.DatetimeTZDtype("ns", tz)
+    )
+    # pandas 3.0 wraps these values for Arrow dtypes. Its native dtype
+    # reports the same overflow as either backend on pandas 3.1.
+    expected = pd.DataFrame(
+        {"when": pd.array([ticks], dtype=pd.DatetimeTZDtype("ns", tz))}
+    )
+    with pytest.raises(pd.errors.OutOfBoundsDatetime):
+        expected.to_csv(index=False)
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"when": cudf.Series([ticks], dtype="int64").astype(dtype)}
+        )
+        with pytest.raises(pd.errors.OutOfBoundsDatetime):
+            frame.to_csv(index=False)
+
+
+@pytest.mark.parametrize("as_index", [False, True])
+@pytest.mark.parametrize("na_rep", ["NaT", "2024-01-01", "missing"])
+def test_csv_writer_timezone_categorical_replacement(as_index, na_rep):
+    times = pd.DatetimeIndex(["2024-11-03 08:00", None], tz="America/New_York")
+    source = pd.DataFrame({"when": pd.Categorical(times), "value": [1, 2]})
+    if as_index:
+        source = source.set_index("when")
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(source)
+        try:
+            expected = source.to_csv(na_rep=na_rep)
+        except TypeError as err:
+            with pytest.raises(TypeError) as got:
+                frame.to_csv(na_rep=na_rep)
+            assert str(got.value) == str(err)
+        else:
+            assert frame.to_csv(na_rep=na_rep) == expected
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"

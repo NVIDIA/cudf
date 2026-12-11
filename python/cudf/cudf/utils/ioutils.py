@@ -1380,6 +1380,9 @@ Notes
 -----
 - Supports ``csv.QUOTE_MINIMAL`` and ``csv.QUOTE_NONE`` quoting styles,
   consistent with pandas. Other quoting styles raise ``NotImplementedError``.
+- By default, timestamps include the clock time and a trailing ``Z``.
+  With ``mode.pandas_compatible=True``, timezone-naive timestamps can be
+  written as dates when every timestamp in the chunk falls at midnight.
 - The default behaviour is to write all rows of the dataframe at once.
   This can lead to memory or overflow errors for large tables. If this
   happens, consider setting the ``chunksize`` argument to some

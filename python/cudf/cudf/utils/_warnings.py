@@ -36,6 +36,10 @@ def _skip_delivered_deprecations(messages: list[str]):
         _delivered_deprecations.reset(token)
 
 
+def _is_deferring_deprecations() -> bool:
+    return _pending_deprecations.get() is not None
+
+
 @contextmanager
 def _defer_pandas_31_deprecations():
     messages: list[str] = []

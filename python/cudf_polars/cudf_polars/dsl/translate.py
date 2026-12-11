@@ -1991,7 +1991,10 @@ def _(
         if translator._list_literals_as_elements and not _contains_nested_lists(
             node.value
         ):
-            return expr.LiteralColumn(dtype, pl.Series(node.value))
+            return expr.LiteralColumn(
+                dtype,
+                pl.Series(node.value, dtype=cast("pl.List", dtype.polars_type).inner),
+            )
         if isinstance(cast("pl.List", dtype.polars_type).inner, pl.Null):
             raise NotImplementedError("List literals of null values are not supported")
         return expr.LiteralColumn(

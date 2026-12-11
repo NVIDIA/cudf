@@ -16,11 +16,10 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_buffer.hpp>
-#include <rmm/resource_ref.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <algorithm>
@@ -65,7 +64,7 @@ struct multifile_inputs {
  * @brief Device buffers and spans from multiple input sources
  */
 struct multisource_device_data {
-  std::vector<rmm::device_buffer> buffers;
+  std::vector<cuda::device_buffer<uint8_t>> buffers;
   std::vector<std::vector<cudf::device_span<uint8_t const>>> per_source_spans;
   std::vector<cudf::device_span<uint8_t const>> flat_spans;
 };
@@ -110,7 +109,7 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
   std::pair<std::vector<cudf::io::text::byte_range_info>, std::vector<cudf::size_type>> const&
     byte_ranges_and_source_map,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Concatenate a vector of tables and return the resultant table
@@ -124,7 +123,7 @@ void setup_page_indexes(cudf::io::parquet::experimental::hybrid_scan_multifile c
 [[nodiscard]] std::unique_ptr<cudf::table> concatenate_tables(
   std::vector<std::unique_ptr<cudf::table>>&& tables,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Reuse an encoded statistics fixture instead of rebuilding it for each hybrid-scan test
@@ -186,7 +185,7 @@ create_parquet_with_stats(cudf::size_type str_col_value          = 100,
   cudf::io::parquet::experimental::hybrid_scan_reader& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);
 
 /**
  * @brief Prune row groups using column chunk dictionaries via the multi-file hybrid scan reader
@@ -198,4 +197,4 @@ create_parquet_with_stats(cudf::size_type str_col_value          = 100,
   cudf::io::parquet::experimental::hybrid_scan_multifile& reader,
   cudf::io::parquet_reader_options const& options,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr);
+  cudf::memory_resources mr);

@@ -121,7 +121,7 @@ def _parse_hardware_binding(value: str) -> HardwareBindingPolicy:
     return HardwareBindingPolicy(**json.loads(value))
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(kw_only=True)
 class StreamingOptions:
     """
     High-level configuration for the cudf-polars streaming executor and RapidsMPF.
@@ -131,10 +131,12 @@ class StreamingOptions:
       - **Executor**: query execution and partitioning behavior.
       - **Engine**: Polars integration, IO configuration, hardware binding.
 
-    All fields default to :data:`UNSPECIFIED` and follow this precedence:
-      1. Explicit value.
-      2. Environment variable.
-      3. Built-in default.
+    All fields are keyword-only. They default to :data:`UNSPECIFIED` and follow
+    this precedence:
+
+    1. Explicit value.
+    2. Environment variable.
+    3. Built-in default.
 
     Parameters
     ----------
@@ -163,6 +165,12 @@ class StreamingOptions:
         Timeout for memory reservations (e.g. ``"100ms"``).
         Env: ``RAPIDSMPF_MEMORY_RESERVE_TIMEOUT``.
         Default: ``"100ms"``.
+        Category: rapidsmpf.
+    memory_reserve_spill_on_timeout
+        When a memory reservation reaches ``memory_reserve_timeout``, ask the
+        spill thread for room for it before forcing progress.
+        Env: ``RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT``.
+        Default: ``False``.
         Category: rapidsmpf.
     allow_overbooking_by_default
         Allow overallocation in reservation APIs.
@@ -233,6 +241,17 @@ class StreamingOptions:
         Workers for the internal Python ``ThreadPoolExecutor``.
         Env: ``CUDF_POLARS__EXECUTOR__NUM_PY_EXECUTORS``.
         Default: ``8``.
+        Category: executor.
+    kvikio_nthreads
+        Number of threads in kvikio's thread pool. The pool serves local file
+        I/O under both backends, and remote I/O under ``EASY_THREADPOOL``.
+        With ``EASY_THREADPOOL`` and local files, consider setting this too:
+        the default of 256 is sized for cloud object stores, where each thread
+        waits on one network request. Local reads need far fewer threads;
+        the ``MULTI_POLL`` default of 16 is a good starting point.
+        Env: ``CUDF_POLARS__EXECUTOR__KVIKIO_NTHREADS``, then ``KVIKIO_NTHREADS``.
+        Default: ``16`` for the ``MULTI_POLL`` backend, ``256`` for
+        ``EASY_THREADPOOL``.
         Category: executor.
     kvikio_statistics
         Collect KvikIO I/O statistics, reachable through
@@ -383,6 +402,9 @@ class StreamingOptions:
     )
     memory_reserve_timeout: str | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_TIMEOUT"
+    )
+    memory_reserve_spill_on_timeout: bool | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", parse_boolean
     )
     allow_overbooking_by_default: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT", parse_boolean
@@ -710,6 +732,15 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Global timeout for memory reservation requests (e.g. "100ms").
                 Env: RAPIDSMPF_MEMORY_RESERVE_TIMEOUT. Built-in default: 100ms."""),
+        )
+        g.add_argument(
+            "--memory-reserve-spill-on-timeout",
+            dest="memory_reserve_spill_on_timeout",
+            default=None,
+            action=argparse.BooleanOptionalAction,
+            help=textwrap.dedent("""\
+                Ask the spill thread for room when a memory reservation times out.
+                Env: RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT. Built-in default: false."""),
         )
         g.add_argument(
             "--allow-overbooking",

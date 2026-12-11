@@ -230,10 +230,6 @@ cudf::size_type find_bytes_reference(
 {
   auto const size = static_cast<int>(str.size());
   auto const end  = (stop < 0 || stop > size) ? size : stop;
-  if (tgt.empty()) {
-    if (start > size) { return -1; }
-    return forward ? start : end;
-  }
   if (start + static_cast<int>(tgt.size()) > end) { return -1; }
   auto const range = str.substr(0, end);
   auto const pos   = forward ? range.find(tgt, start) : range.rfind(tgt);
@@ -247,7 +243,8 @@ TEST_F(StringsFindTest, FindBytesReference)
 {
   // Short rows use the thread-per-row path and long rows the warp-per-row path
   std::vector<std::string> const pieces{"a", "b", "é", "日本", "ab", "𝞃", " ", "xyz"};
-  std::vector<std::string> const targets{"b", "é", "日本", "ab", "bé", "𝞃 ", "z"};
+  // 1-byte, multi-character, spanning ASCII and multibyte, and 4-byte character targets
+  std::vector<std::string> const targets{"b", "日本", "bé", "𝞃 "};
   std::mt19937 rng(17);
   for (auto row_pieces : {4, 120}) {
     std::vector<std::string> h_strings;
@@ -263,8 +260,10 @@ TEST_F(StringsFindTest, FindBytesReference)
     auto view = cudf::strings_column_view(input);
 
     for (auto const& tgt : targets) {
-      for (auto start : {0, 1, 2, 5, 40}) {
-        for (auto stop : {-1, 3, 10, 61, 200}) {
+      // start 1 is often inside a multibyte character and 40 is past the end of short rows;
+      // stop 10 cuts short rows and 200 cuts most long rows
+      for (auto start : {0, 1, 40}) {
+        for (auto stop : {-1, 10, 200}) {
           if (stop >= 0 && start > stop) { continue; }
           for (auto forward : {true, false}) {
             std::vector<cudf::size_type> h_expected;

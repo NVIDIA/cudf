@@ -11,8 +11,7 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <memory>
@@ -63,11 +62,16 @@ class sort_merge_join {
    * @param is_right_sorted Enum to indicate if right table is pre-sorted
    * @param compare_nulls Controls whether null join-key values should match or not
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used by the join object. The output resource backs allocations that
+   * live as long as the join object, such as the preprocessed right table; the temporary resource
+   * backs scratch used during construction. Both are non-owning references, so the resources they
+   * refer to must outlive the join object.
    */
   sort_merge_join(table_view const& right,
                   sorted is_right_sorted,
                   null_equality compare_nulls = null_equality::EQUAL,
-                  cuda::stream_ref stream     = cudf::get_default_stream());
+                  cuda::stream_ref stream     = cudf::get_default_stream(),
+                  cudf::memory_resources mr   = cudf::get_current_device_resource_ref());
 
   /**
    * @brief Returns the row indices that can be used to construct the result of performing
@@ -82,11 +86,11 @@ class sort_merge_join {
    * @param mr Device memory resource used to allocate the join indices' device
    * memory.
    *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] that can be used to
+   * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to
    * construct the result of performing an inner join between two tables
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   inner_join(table_view const& left,
              cuda::stream_ref stream   = cudf::get_default_stream(),
              cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -103,11 +107,11 @@ class sort_merge_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
    *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] that can be used to
+   * @return A pair of device buffers [`left_indices`, `right_indices`] that can be used to
    * construct the result of performing a left join between two tables
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   left_join(table_view const& left,
             cuda::stream_ref stream   = cudf::get_default_stream(),
             cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -167,7 +171,7 @@ class sort_merge_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
    *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] containing the row indices
+   * @return A pair of device buffers [`left_indices`, `right_indices`] containing the row indices
    *         from both tables that satisfy the join condition for this partition. The left_indices
    *         are relative to the complete left table, not just the partition.
    *
@@ -196,8 +200,8 @@ class sort_merge_join {
    * }
    * @endcode
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_inner_join(cudf::join_partition_context const& context,
                          cuda::stream_ref stream   = cudf::get_default_stream(),
                          cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;

@@ -120,22 +120,22 @@ void bench_read_encoding(nvbench::state& state,
                          std::vector<cudf::type_id> const& d_types,
                          bool const use_nullable_page_size_matrix = false)
 {
-  auto const encoding    = retrieve_column_encoding_enum(state.get_string("encoding"));
-  auto const source_type = retrieve_io_type_enum(state.get_string("io_type"));
-  auto const data_size   = static_cast<size_t>(state.get_int64("data_size"));
-  auto const cardinality = static_cast<cudf::size_type>(state.get_int64("cardinality"));
-  auto const run_length  = static_cast<cudf::size_type>(state.get_int64("run_length"));
-  auto const nesting     = use_nullable_page_size_matrix
-                             ? cudf::size_type{0}
-                             : static_cast<cudf::size_type>(state.get_int64("nesting"));
-  auto const validity    = state.get_string("validity");
-  auto const page_rows   = use_nullable_page_size_matrix
-                             ? static_cast<cudf::size_type>(state.get_int64("page_rows"))
-                             : cudf::size_type{0};
+  auto const encoding     = retrieve_column_encoding_enum(state.get_string("encoding"));
+  auto const source_type  = retrieve_io_type_enum(state.get_string("io_type"));
+  auto const data_size    = static_cast<size_t>(state.get_int64("data_size"));
+  auto const cardinality  = static_cast<cudf::size_type>(state.get_int64("cardinality"));
+  auto const run_length   = static_cast<cudf::size_type>(state.get_int64("run_length"));
+  auto const nesting      = use_nullable_page_size_matrix
+                              ? cudf::size_type{0}
+                              : static_cast<cudf::size_type>(state.get_int64("nesting"));
+  auto const null_percent = state.get_int64("null_percent");
+  auto const page_rows    = use_nullable_page_size_matrix
+                              ? static_cast<cudf::size_type>(state.get_int64("page_rows"))
+                              : cudf::size_type{0};
   // `create_nested_table` builds its own profile with the default 1% null probability, so run the
-  // nested configuration once, under the `validity` value that describes it.
-  if (nesting > 0 and validity != "nullable_1") {
-    state.skip("validity does not apply to the nested table builder");
+  // nested configuration once, under the `null_percent` value that describes it.
+  if (nesting > 0 and null_percent != 1) {
+    state.skip("null_percent does not apply to the nested table builder");
     return;
   }
 
@@ -143,13 +143,19 @@ void bench_read_encoding(nvbench::state& state,
 
   auto const num_rows_written = [&]() {
     auto const leaf_types = cycle_dtypes(d_types, num_cols);
+    // Set the string length distribution so the `max_string_length` axis can raise the maximum
+    // string length above the generator's default of 32, which the axis also defaults to. Nested
+    // tables do not use this profile.
     auto profile_builder =
-      data_profile_builder().cardinality(cardinality).avg_run_length(run_length);
-    if (validity == "no_validity") {
-      profile_builder.no_validity();
-    } else {
-      profile_builder.null_probability(validity == "nullable_1" ? 0.01 : 0.50);
-    }
+      data_profile_builder()
+        .cardinality(cardinality)
+        .avg_run_length(run_length)
+        .distribution(
+          cudf::type_id::STRING,
+          distribution_id::NORMAL,
+          0,
+          static_cast<cudf::size_type>(state.get_int64_or_default("max_string_length", 32)))
+        .null_probability(null_probability_from_percent(null_percent));
     auto const tbl =
       nesting > 0 ? create_nested_table(leaf_types, data_size, cardinality, run_length, nesting)
                   : create_random_table(leaf_types, table_size_bytes{data_size}, profile_builder);
@@ -168,7 +174,12 @@ void bench_read_encoding(nvbench::state& state,
                              ? cudf::io::dictionary_policy::ALWAYS
                              : cudf::io::dictionary_policy::NEVER)
         .write_v2_headers(true);
-    if (use_nullable_page_size_matrix) { write_opts.set_max_page_size_rows(page_rows); }
+    if (use_nullable_page_size_matrix) {
+      // Cap the fragment size too: the writer ends pages only at fragment boundaries (5000 rows by
+      // default).
+      write_opts.set_max_page_size_rows(page_rows);
+      write_opts.set_max_page_fragment_size(page_rows);
+    }
     cudf::io::write_parquet(write_opts);
     return view.num_rows();
   }();
@@ -268,7 +279,7 @@ void BM_parquet_read_delta_string_nullable_page_sizes(nvbench::state& state)
 
 NVBENCH_BENCH(BM_parquet_read_delta_binary)
   .set_name("parquet_read_delta_binary")
-  .add_string_axis("validity", {"no_validity", "nullable_1", "nullable_50"})
+  .add_int64_axis("null_percent", {-1, 1, 50})
   .add_string_axis("encoding", {"PLAIN", "DELTA_BINARY_PACKED"})
   .add_string_axis("io_type", {"DEVICE_BUFFER"})
   .set_min_samples(4)
@@ -279,20 +290,21 @@ NVBENCH_BENCH(BM_parquet_read_delta_binary)
 
 NVBENCH_BENCH(BM_parquet_read_delta_string)
   .set_name("parquet_read_delta_string")
-  .add_string_axis("validity", {"no_validity", "nullable_1", "nullable_50"})
+  .add_int64_axis("null_percent", {-1, 1, 50})
   .add_string_axis("encoding", {"PLAIN", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"})
   .add_string_axis("io_type", {"DEVICE_BUFFER"})
   .set_min_samples(4)
   .add_int64_axis("cardinality", {0, 1000})
   .add_int64_axis("run_length", {1, 32})
   .add_int64_axis("nesting", {0, 1})
+  .add_int64_axis("max_string_length", {32})
   .add_int64_axis("data_size", {512 << 20});
 
 NVBENCH_BENCH(BM_parquet_read_delta_binary_nullable_page_sizes)
   .set_name("parquet_read_delta_binary_nullable_page_sizes")
   .add_string_axis("encoding", {"PLAIN", "DELTA_BINARY_PACKED"})
   .add_string_axis("io_type", {"DEVICE_BUFFER"})
-  .add_string_axis("validity", {"nullable_1", "nullable_50"})
+  .add_int64_axis("null_percent", {1, 50})
   .set_min_samples(4)
   .add_int64_axis("cardinality", {0})
   .add_int64_axis("run_length", {1})
@@ -303,7 +315,7 @@ NVBENCH_BENCH(BM_parquet_read_delta_string_nullable_page_sizes)
   .set_name("parquet_read_delta_string_nullable_page_sizes")
   .add_string_axis("encoding", {"PLAIN", "DELTA_LENGTH_BYTE_ARRAY", "DELTA_BYTE_ARRAY"})
   .add_string_axis("io_type", {"DEVICE_BUFFER"})
-  .add_string_axis("validity", {"nullable_1", "nullable_50"})
+  .add_int64_axis("null_percent", {1, 50})
   .set_min_samples(4)
   .add_int64_axis("cardinality", {0})
   .add_int64_axis("run_length", {1})

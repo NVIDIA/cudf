@@ -135,8 +135,6 @@ EXPECTED_FAILURES: Mapping[str, str] = {
     "tests/expr_and_series/str/contains_test.py::test_series_contains_literal_vs_regex[cudf]": "cudf's str.contains fills nulls with False (pandas-3 str semantics); Narwhals expects None.",
     "tests/expr_and_series/str/contains_test.py::test_series_contains_str_pattern[cudf-Parrot|dove-True-expected_with_null2-expected_without_null2]": "cudf's str.contains fills nulls with False (pandas-3 str semantics); Narwhals expects None.",
     "tests/expr_and_series/str/contains_test.py::test_series_contains_str_pattern[cudf-parrot|Dove-False-expected_with_null1-expected_without_null1]": "cudf's str.contains fills nulls with False (pandas-3 str semantics); Narwhals expects None.",
-    "tests/expr_and_series/str/replace_test.py::test_str_replace_edge_expr_scalar[cudf-empty_pattern]": "RuntimeError: CUDF failure at: cpp/src/strings/replace/replace.cu:484: Parameter target must not be empty string.",
-    "tests/expr_and_series/str/replace_test.py::test_str_replace_edge_series_scalar[cudf-empty_pattern]": "RuntimeError: CUDF failure at: cpp/src/strings/replace/replace.cu:484: Parameter target must not be empty string.",
     "tests/expr_and_series/str/starts_with_ends_with_test.py::test_empty_pattern[cudf-contains]": "AssertionError: Mismatch at index 1, key match: False != None",
     "tests/expr_and_series/str/starts_with_ends_with_test.py::test_empty_pattern[cudf-ends_with]": "AssertionError: Mismatch at index 1, key match: False != None",
     "tests/expr_and_series/str/starts_with_ends_with_test.py::test_empty_pattern[cudf-starts_with]": "AssertionError: Mismatch at index 1, key match: False != None",

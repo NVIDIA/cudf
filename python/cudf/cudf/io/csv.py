@@ -1114,7 +1114,9 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
     level_formats = {}
     if index and isinstance(table.index, MultiIndex):
         for i, col in enumerate(table.index._columns):
-            if isinstance(col, DatetimeColumn):
+            if isinstance(col, DatetimeColumn) and not isinstance(
+                col.dtype, pd.ArrowDtype
+            ):
                 # pandas chooses one format across the used labels of each
                 # datetime level. ISO formats sort from date to nanoseconds.
                 level_formats[i] = max(
@@ -1133,12 +1135,30 @@ def _csv_column_chunks(table, index, rows_per_chunk, format_datetimes):
                 else col.slice(start, end)
             )
             if isinstance(current, DatetimeColumn):
-                current = current.as_string_column(
-                    DEFAULT_STRING_DTYPE, format=level_formats.get(i)
-                )
+                if isinstance(current.dtype, pd.ArrowDtype):
+                    current = _csv_arrow_timestamp_strings(current)
+                else:
+                    current = current.as_string_column(
+                        DEFAULT_STRING_DTYPE, format=level_formats.get(i)
+                    )
             chunk.append(current)
         yield chunk
         del chunk, current
+
+
+def _csv_arrow_timestamp_strings(col):
+    # pandas renders each Arrow scalar at second, microsecond or nanosecond
+    # precision, independent of the other timestamps in the chunk.
+    base = "%Y-%m-%d %H:%M:%S"
+    if col.time_unit == "s":
+        return col.as_string_column(DEFAULT_STRING_DTYPE, format=base)
+    nanos = col.time_unit == "ns"
+    result = col.as_string_column(
+        DEFAULT_STRING_DTYPE, format=base + (".%9f" if nanos else ".%6f")
+    )
+    if nanos:
+        result = result.replace_with_backrefs(r"(\.[0-9]{6})000$", r"\1")
+    return result.replace_re(r"\.000000$", "")
 
 
 def _plc_write_csv(

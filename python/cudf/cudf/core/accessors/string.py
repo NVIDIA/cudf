@@ -28,7 +28,7 @@ from cudf.core.accessors.base_accessor import BaseAccessor
 from cudf.core.accessors.lists import ListMethods
 from cudf.core.column.column import ColumnBase, as_column, column_empty
 from cudf.core.dtypes import ListDtype
-from cudf.errors import MixedTypeError
+from cudf.errors import MixedTypeError, _PandasArgumentError
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
     can_convert_to_column,
@@ -4706,12 +4706,12 @@ class StringMethods(BaseAccessor):
         if PANDAS_GE_31 and case is not no_default:
             if isinstance(pat, re.Pattern):
                 if case != (not bool(pat.flags & re.IGNORECASE)):
-                    raise ValueError(
+                    raise _PandasArgumentError(
                         "Cannot both specify 'case' and pass a compiled "
                         "regexp object with conflicting case-sensitivity"
                     )
             elif case and flags & re.IGNORECASE:
-                raise ValueError(
+                raise _PandasArgumentError(
                     "Cannot both specify case=True and pass 'flags' "
                     "containing re.IGNORECASE"
                 )

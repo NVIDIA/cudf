@@ -9,6 +9,7 @@ import inspect
 import operator
 import os
 import pickle
+import re
 from collections import deque
 from functools import cached_property
 
@@ -21,7 +22,7 @@ import pyarrow as pa
 # I suspect it relates to pyarrow's pandas-shim that gets imported
 # with this module https://github.com/NVIDIA/cudf/issues/14521#issue-2015198786
 import pyarrow.dataset as ds  # noqa: F401
-from pandas._config import using_string_dtype
+from pandas._libs import lib
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
 from pandas.compat._optional import import_optional_dependency
@@ -210,10 +211,40 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
 )
 
+_string_contains = _FunctionProxy(
+    cudf.core.accessors.string.StringMethods.contains,
+    pd.core.strings.accessor.StringMethods.contains,
+)
+
+
+@functools.wraps(pd.core.strings.accessor.StringMethods.contains)
+def _StringMethods_contains(
+    self, pat, case=True, flags=0, na=pd.api.extensions.no_default, regex=True
+):
+    if (
+        regex
+        and isinstance(pat, str)
+        and "\\" in pat
+        and self._fsproxy_state is _State.FAST
+    ):
+        try:
+            re.compile(pat)
+        except re.error:
+            # Python and Arrow can disagree on regex syntax. Validate with
+            # the same pandas dtype before allowing fallback to copy the input.
+            column = self._fsproxy_fast._column
+            sample = pd.Series([""] if len(column) else [], dtype=column.dtype)
+            sample.str.contains(
+                pat, case=case, flags=flags, na=na, regex=regex
+            )
+    return _string_contains(self, pat, case, flags, na, regex)
+
+
 StringMethods = make_intermediate_proxy_type(
     "StringMethods",
     cudf.core.accessors.string.StringMethods,
     pd.core.strings.accessor.StringMethods,
+    additional_attributes={"contains": _StringMethods_contains},
 )
 
 ListMethods = make_intermediate_proxy_type(
@@ -238,6 +269,40 @@ _CategoricalAccessor = make_intermediate_proxy_type(
     cudf.core.accessors.categorical.CategoricalAccessor,
     pd.core.arrays.categorical.CategoricalAccessor,
 )
+
+
+def _fast_astype(frame, dtype, copy=lib.no_default, errors="raise"):
+    if not PANDAS_GE_31:
+        # The older native parser accepts a restricted strptime format and
+        # can silently parse other Arrow duration strings as zero.
+        mapping = cudf.api.types.is_dict_like(dtype)
+        targets = dtype.items() if mapping else ((None, dtype),)
+        for name, target in targets:
+            target = cudf.dtype(target)
+            if isinstance(target, pd.ArrowDtype) and target.kind == "m":
+                columns = (frame._data[name],) if mapping else frame._columns
+                if any(
+                    isinstance(col, cudf.core.column.StringColumn)
+                    for col in columns
+                ):
+                    raise NotImplementedError(
+                        "Use the pandas Arrow duration parser"
+                    )
+    # Let pandas apply "ignore" if the GPU cannot complete the cast. This
+    # also lets pandas handle partially convertible DataFrame dtype mappings.
+    result = frame.astype(
+        dtype, errors="raise" if errors == "ignore" else errors
+    )
+    pd.DataFrame._check_copy_deprecation(copy)
+    return result
+
+
+_pandas_astype = _FunctionProxy(_fast_astype, pd.DataFrame.astype)
+
+
+@functools.wraps(pd.DataFrame.astype)
+def _astype(self, *args, **kwargs):
+    return _pandas_astype(self, *args, **kwargs)
 
 
 def _DataFrame__dir__(self):
@@ -339,6 +404,10 @@ def _dataframe_from_arrow(data):
         raise NotImplementedError(
             "Arrow conversion requires pandas schema handling"
         )
+    if len(set(data.column_names)) != data.num_columns:
+        raise NotImplementedError(
+            "Arrow conversion requires unique column names"
+        )
     for col in data.columns:
         typ = col.type
         if (
@@ -347,7 +416,7 @@ def _dataframe_from_arrow(data):
             or pa.types.is_boolean(typ)
             and not col.null_count
             or (pa.types.is_string(typ) or pa.types.is_large_string(typ))
-            and using_string_dtype()
+            and isinstance(cudf.api.types.pandas_dtype(str), pd.StringDtype)
             or pa.types.is_timestamp(typ)
             and typ.tz is None
             or pa.types.is_duration(typ)
@@ -423,6 +492,7 @@ DataFrame = make_final_proxy_type(
         "memory_usage": _FastSlowAttribute("memory_usage"),
         "__sizeof__": _FastSlowAttribute("__sizeof__"),
         "to_xarray": _to_xarray,
+        "astype": _astype,
     },
 )
 
@@ -511,6 +581,7 @@ Series = make_final_proxy_type(
         "_accessors": set(),
         "dtype": property(_Series_dtype),
         "to_xarray": _to_xarray,
+        "astype": _astype,
         "attrs": _FastSlowAttribute("attrs"),
         "_mgr": _FastSlowAttribute("_mgr", private=True),
         "array": _FastSlowAttribute("array", private=True),
@@ -1581,10 +1652,25 @@ Resampler = make_intermediate_proxy_type(
     "Resampler", cudf.core.resample._Resampler, pd.api.typing.Resampler
 )
 
+
+_resampler_getitem = _FunctionProxy(
+    cudf.core.resample.DataFrameResampler.__getitem__,
+    pd.api.typing.Resampler.__getitem__,
+)
+
+
+def _DataFrameResampler_getitem(self, key):
+    if PANDAS_GE_31:
+        # Normalize once so both backends see the same list when a call replays.
+        key = cudf.core.resample._resampler_selection_key(key)
+    return _resampler_getitem(self, key)
+
+
 DataFrameResampler = make_intermediate_proxy_type(
     "DataFrameResampler",
     cudf.core.resample.DataFrameResampler,
     pd.api.typing.Resampler,
+    additional_attributes={"__getitem__": _DataFrameResampler_getitem},
 )
 
 SeriesResampler = make_intermediate_proxy_type(
@@ -3002,6 +3088,7 @@ for typ in _PANDAS_OBJ_INTERMEDIATE_TYPES:
 # Save the original __init__ methods
 _original_Series_init = cudf.Series.__init__
 _original_DataFrame_init = cudf.DataFrame.__init__
+_original_proxy_dataframe_init = DataFrame.__init__
 _original_Index_init = cudf.Index.__init__
 _original_from_pandas = cudf.from_pandas
 
@@ -3098,10 +3185,31 @@ def wrap_from_pandas_multiindex(original_call):
     return wrapped_from_pandas_multiindex
 
 
+def _dataframe_constructor_data(data, columns, dtype):
+    if (
+        (columns is not None or dtype is not None)
+        and is_proxy_object(data)
+        and isinstance(data._fsproxy_wrapped, (pd.Series, pd.DataFrame))
+    ):
+        # Apply projection and casting before requiring GPU-representable data.
+        return data._fsproxy_wrapped
+    return data
+
+
+@functools.wraps(pd.DataFrame.__init__)
+def _proxy_dataframe_init(
+    self, data=None, index=None, columns=None, dtype=None, copy=None
+):
+    data = _dataframe_constructor_data(data, columns, dtype)
+    _original_proxy_dataframe_init(self, data, index, columns, dtype, copy)
+
+
 @functools.wraps(_original_DataFrame_init)
 def DataFrame_init_(
     self, data=None, index=None, columns=None, *args, **kwargs
 ):
+    dtype = args[0] if args else kwargs.get("dtype")
+    data = _dataframe_constructor_data(data, columns, dtype)
     data_is_proxy = is_proxy_object(data)
 
     if data_is_proxy:
@@ -3133,6 +3241,7 @@ def initial_setup():
     """
     cudf.Series.__init__ = wrap_init(_original_Series_init)
     cudf.Index.__init__ = wrap_init(_original_Index_init)
+    DataFrame.__init__ = _proxy_dataframe_init
     cudf.DataFrame.__init__ = DataFrame_init_
     cudf.from_pandas = wrap_from_pandas(_original_from_pandas)
     cudf.set_option("mode.pandas_compatible", True)

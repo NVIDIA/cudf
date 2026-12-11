@@ -9,10 +9,13 @@ PANDAS_GE_31 = version.parse(pd.__version__) >= version.parse("3.1.0")
 PYARROW_GE_26 = version.parse(pa.__version__) >= version.parse("26.0.0")
 
 
+def uses_arrow_validity(dtype: object) -> bool:
+    """Whether stored Arrow values use the physical null bitmap."""
+    return PANDAS_GE_31 and isinstance(dtype, pd.ArrowDtype)
+
+
 def distinguish_arrow_nan(dtype: object) -> bool:
-    """Whether pandas preserves valid NaNs in an Arrow extension array."""
+    """Whether pandas preserves NaNs when creating new Arrow values."""
     return (
-        isinstance(dtype, pd.ArrowDtype)
-        and PANDAS_GE_31
-        and pd.options.future.distinguish_nan_and_na
+        uses_arrow_validity(dtype) and pd.options.future.distinguish_nan_and_na
     )

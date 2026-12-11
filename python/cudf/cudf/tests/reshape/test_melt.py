@@ -225,3 +225,17 @@ def test_melt_named_value_axis_keeps_native_source_labels():
     pdf.columns.name = "value"
     result = cudf.from_pandas(pdf).melt()
     assert_eq(result, pdf.melt(var_name="variable"))
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="pandas 3.0 duplicate melt labels")
+@pytest.mark.parametrize("melt", [cudf.melt, cudf.DataFrame.melt])
+def test_melt_named_value_axis_compatible_mode(melt):
+    pdf = pd.DataFrame({"a": [1], "b": [2]})
+    pdf.columns.name = "value"
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.from_pandas(pdf)
+        with pytest.raises(NotImplementedError, match="Use distinct names"):
+            melt(frame)
+        assert_eq(
+            melt(frame, var_name="variable"), pdf.melt(var_name="variable")
+        )

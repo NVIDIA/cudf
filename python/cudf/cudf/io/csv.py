@@ -82,6 +82,27 @@ def _unreadable_compression(path_or_data) -> str | None:
     return None
 
 
+def _snapshot_s3_csv(path, filesystem, storage_options):
+    fs, paths = ioutils._get_filesystem_and_paths(
+        path, storage_options, filesystem=filesystem
+    )
+    # s3fs versions with concurrent range requests must use one GET, even
+    # when the caller configured a filesystem with multipart reads enabled.
+    kwargs = {"max_concurrency": 1} if hasattr(fs, "max_concurrency") else {}
+    return fs.cat_file(paths[0], **kwargs)
+
+
+def _csv_path_version(path):
+    stat = os.stat(path)
+    return (
+        stat.st_dev,
+        stat.st_ino,
+        stat.st_size,
+        stat.st_mtime_ns,
+        stat.st_ctime_ns,
+    )
+
+
 def _unsupported_compression_error(fmt: str) -> NotImplementedError:
     return NotImplementedError(
         f"cudf's CSV reader cannot decompress {fmt!r} data; libcudf supports "
@@ -274,6 +295,46 @@ def read_csv(
         quoting, plc.io.types.QuoteStyle.MINIMAL
     )
 
+    category_candidates: Collection[DtypeObj]
+    if isinstance(cudf_dtypes, dict):
+        category_candidates = cudf_dtypes.values()
+    elif isinstance(cudf_dtypes, list):
+        category_candidates = cudf_dtypes
+    else:
+        category_candidates = (cudf_dtypes,)
+    has_inferred_categories = any(map(infer_categorical, category_candidates))
+    read_header = (
+        has_inferred_categories
+        and isinstance(cudf_dtypes, list)
+        and len(cudf_dtypes) > 1
+        and names is None
+    )
+    s3_path = None
+    source_version = None
+    if has_inferred_categories and isinstance(filepath_or_buffer, str):
+        if filepath_or_buffer.startswith("s3://"):
+            if compression == "infer":
+                # libcudf infers these formats from paths, but treats a host
+                # buffer with AUTO compression as uncompressed.
+                suffix = os.path.splitext(filepath_or_buffer)[1].lower()
+                c_compression = {
+                    ".gz": plc.io.types.CompressionType.GZIP,
+                    ".zip": plc.io.types.CompressionType.ZIP,
+                    ".bz2": plc.io.types.CompressionType.BZIP2,
+                    ".zst": plc.io.types.CompressionType.ZSTD,
+                    ".zstd": plc.io.types.CompressionType.ZSTD,
+                    ".sz": plc.io.types.CompressionType.SNAPPY,
+                }.get(suffix, plc.io.types.CompressionType.NONE)
+            if read_header:
+                filepath_or_buffer = _snapshot_s3_csv(
+                    filepath_or_buffer, filesystem, storage_options
+                )
+            else:
+                s3_path = filepath_or_buffer
+        else:
+            source_version = _csv_path_version(filepath_or_buffer)
+    if has_inferred_categories and isinstance(filepath_or_buffer, BytesIO):
+        filepath_or_buffer = filepath_or_buffer.getvalue()
     source_info = plc.io.SourceInfo([filepath_or_buffer])
 
     def reader_options(rows, footer, source_range):
@@ -318,9 +379,7 @@ def read_csv(
 
         return options
 
-    if isinstance(cudf_dtypes, list) and any(
-        map(infer_categorical, cudf_dtypes)
-    ):
+    if isinstance(cudf_dtypes, list) and has_inferred_categories:
         # libcudf accepts inferred columns in a name-to-dtype mapping. A
         # positional vector would force a parse type for every column.
         if len(cudf_dtypes) == 1:
@@ -375,34 +434,47 @@ def read_csv(
     if na_values is not None:
         options.set_na_values([str(val) for val in na_values])
 
-    table_w_meta = plc.io.csv.read_csv(options)
-    df = DataFrame.from_pylibcudf(table_w_meta)
+    def read_data():
+        df = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
 
-    if get_option("mode.pandas_compatible") and len(df._column_names) == 0:
-        raise pd.errors.EmptyDataError("No columns to parse from file")
+        if get_option("mode.pandas_compatible") and len(df._column_names) == 0:
+            raise pd.errors.EmptyDataError("No columns to parse from file")
 
-    # libcudf reads the values before cuDF constructs the categories.
-    if isinstance(cudf_dtypes, CategoricalDtype):
-        categorical_columns = dict.fromkeys(df._column_names, cudf_dtypes)
-    elif isinstance(cudf_dtypes, dict):
-        categorical_columns = cudf_dtypes
-    elif isinstance(cudf_dtypes, list):
-        categorical_columns = dict(
-            zip(df._column_names, cudf_dtypes, strict=False)
+        # libcudf reads the values before cuDF constructs the categories.
+        if isinstance(cudf_dtypes, CategoricalDtype):
+            categorical_columns = dict.fromkeys(df._column_names, cudf_dtypes)
+        elif isinstance(cudf_dtypes, dict):
+            categorical_columns = cudf_dtypes
+        elif isinstance(cudf_dtypes, list):
+            categorical_columns = dict(
+                zip(df._column_names, cudf_dtypes, strict=False)
+            )
+        else:
+            categorical_columns = {}
+        # Inferred numeric columns may contain nulls for malformed numeric text.
+        # Re-read those categorical columns as strings to distinguish parse
+        # failures from the configured NA tokens without losing their spelling.
+        ambiguous = [
+            name
+            for name, typ in categorical_columns.items()
+            if infer_categorical(typ)
+            and name in df._data
+            and df._data[name].dtype.kind in "iuf"
+            and df._data[name].null_count
+        ]
+        return df, categorical_columns, ambiguous
+
+    df, categorical_columns, ambiguous = read_data()
+    if ambiguous and s3_path is not None:
+        # Discard the speculative KvikIO read. Column names, inferred types,
+        # and null counts may all differ in the object fetched for recovery.
+        del df
+        filepath_or_buffer = _snapshot_s3_csv(
+            s3_path, filesystem, storage_options
         )
-    else:
-        categorical_columns = {}
-    # Inferred numeric columns may contain nulls for malformed numeric text.
-    # Re-read those categorical columns as strings to distinguish parse
-    # failures from the configured NA tokens without losing their spelling.
-    ambiguous = [
-        name
-        for name, typ in categorical_columns.items()
-        if infer_categorical(typ)
-        and name in df._data
-        and df._data[name].dtype.kind in "iuf"
-        and df._data[name].null_count
-    ]
+        source_info = plc.io.SourceInfo([filepath_or_buffer])
+        options.set_source(source_info)
+        df, categorical_columns, ambiguous = read_data()
     if ambiguous:
         # With positional usecols, a short list of names labels the selected
         # fields. Switching to name selection would read the leading fields.
@@ -412,9 +484,15 @@ def read_csv(
             dict.fromkeys(ambiguous, plc.DataType(plc.TypeId.STRING))
         )
         raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
-        for name in ambiguous:
-            if raw._data[name].null_count < df._data[name].null_count:
-                df._data[name] = raw._data[name]
+    if (
+        source_version is not None
+        and (read_header or ambiguous)
+        and _csv_path_version(filepath_or_buffer) != source_version
+    ):
+        raise OSError("CSV source changed between reads")
+    for name in ambiguous:
+        if raw._data[name].null_count < df._data[name].null_count:
+            df._data[name] = raw._data[name]
     for name, typ in categorical_columns.items():
         if isinstance(typ, CategoricalDtype) and name in df._data:
             col = df._data[name]

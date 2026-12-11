@@ -5,8 +5,10 @@ import re
 
 import numpy as np
 import pandas as xpd
+import pyarrow as pa
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
 from cudf.pandas.fast_slow_proxy import NotImplementedFallbackError, _State
 from cudf.testing import assert_eq
@@ -58,3 +60,61 @@ def test_regex_refusal_leaves_input_on_gpu(monkeypatch):
     ):
         series.str.contains(r"\u20ac")
     assert series._fsproxy_state is _State.FAST
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 match case validation"
+)
+@pytest.mark.parametrize("box", ["Series", "Index"])
+@pytest.mark.parametrize("strict", [False, True])
+@pytest.mark.parametrize(
+    "pattern,kwargs",
+    [
+        ("ab", {"case": True, "flags": re.IGNORECASE}),
+        (re.compile("ab", re.IGNORECASE), {"case": True}),
+        (re.compile("ab"), {"case": False}),
+    ],
+)
+def test_match_invalid_case_preserves_gpu_backing(
+    monkeypatch, box, strict, pattern, kwargs
+):
+    expected = getattr(pd, box)(["AB", "cd"])
+    actual = getattr(xpd, box)(["AB", "cd"])
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", str(int(strict)))
+    with pytest.raises(ValueError) as error:
+        expected.str.match(pattern, **kwargs)
+    wrapped = actual._fsproxy_wrapped
+    assert actual._fsproxy_state is _State.FAST
+    with pytest.raises(ValueError, match=re.escape(str(error.value))):
+        actual.str.match(pattern, **kwargs)
+    assert actual._fsproxy_wrapped is wrapped
+
+
+@pytest.mark.parametrize("box", ["Series", "Index"])
+@pytest.mark.parametrize("values", [[], ["u"]])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        object,
+        pd.StringDtype(storage="python"),
+        pd.StringDtype(storage="pyarrow"),
+        pd.ArrowDtype(pa.string()),
+    ],
+)
+def test_malformed_regex_preserves_gpu_backing(box, values, dtype):
+    expected = getattr(pd, box)(values, dtype=dtype)
+    actual = getattr(xpd, box)(values, dtype=dtype)
+    wrapped = actual._fsproxy_wrapped
+    assert actual._fsproxy_state is _State.FAST
+    pattern = r"[\u20]"
+    try:
+        result = expected.str.contains(pattern)
+    except (re.error, pa.ArrowInvalid) as error:
+        with pytest.raises(type(error), match=re.escape(str(error))):
+            actual.str.contains(pattern)
+        assert actual._fsproxy_wrapped is wrapped
+    else:
+        assert_eq(
+            pd.Series(result),
+            pd.Series(actual.str.contains(pattern)._fsproxy_slow),
+        )

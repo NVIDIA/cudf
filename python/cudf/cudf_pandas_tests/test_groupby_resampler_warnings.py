@@ -103,16 +103,25 @@ def test_resampler_tuple_boolean_labels(rows, freq, error):
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")
-def test_resampler_tuple_missing_column_labels():
+@pytest.mark.parametrize("warning_filter", ["always", "error"])
+def test_resampler_tuple_missing_column_labels(warning_filter):
+    results = []
+    index = pd.date_range("2024-01-01", periods=2).to_numpy()
     for module in (pd, xpd):
-        source = module.DataFrame(
-            {"a": [1, 2]}, index=module.date_range("2024-01-01", periods=2)
+        source = module.DataFrame({"a": [1, 2]}, index=index)
+        with warnings.catch_warnings(record=True) as caught:
+            warnings.simplefilter(warning_filter, pd.errors.Pandas4Warning)
+            expected = (
+                pd.errors.Pandas4Warning
+                if warning_filter == "error"
+                else KeyError
+            )
+            with pytest.raises(expected) as exc:
+                source.resample("2D")[(True, True)]
+        results.append(
+            (str(exc.value), [(w.category, str(w.message)) for w in caught])
         )
-        with (
-            pytest.warns(pd.errors.Pandas4Warning, match="tuple"),
-            pytest.raises(KeyError, match="Columns not found"),
-        ):
-            source.resample("2D")[(True, True)]
+    assert results[0] == results[1]
 
 
 @pytest.mark.skipif(not PANDAS_GE_31, reason="tuple selection on a resampler")

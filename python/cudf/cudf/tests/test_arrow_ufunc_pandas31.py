@@ -153,3 +153,41 @@ def test_arrow_reductions_preserve_valid_nan(op, values, skipna):
             assert actual is pd.NA
         else:
             np.testing.assert_equal(actual, expected)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 Arrow NaN option")
+@pytest.mark.parametrize("construct_distinct", [False, True])
+@pytest.mark.parametrize("import_after_toggle", [False, True])
+def test_arrow_nan_option_change_preserves_stored_values(
+    construct_distinct, import_after_toggle
+):
+    option = "future.distinguish_nan_and_na"
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pd.option_context(option, construct_distinct):
+            expected = pd.Series([np.nan, 1.0], dtype="double[pyarrow]")
+            if not import_after_toggle:
+                actual = cudf.from_pandas(expected, nan_as_null=False)
+        with pd.option_context(option, not construct_distinct):
+            if import_after_toggle:
+                actual = cudf.from_pandas(expected, nan_as_null=False)
+            assert actual.to_arrow().is_valid().to_pylist() == (
+                expected.array.__arrow_array__().is_valid().to_pylist()
+            )
+            assert_eq(actual.isna(), expected.isna())
+            assert_eq(actual.notna(), expected.notna())
+            assert_eq(actual.dropna(), expected.dropna())
+            assert_eq(actual.fillna(0.0), expected.fillna(0.0))
+            assert_eq(actual.fillna(np.nan), expected.fillna(np.nan))
+            assert_eq(
+                actual.to_frame("value").dropna(axis=1),
+                expected.to_frame("value").dropna(axis=1),
+            )
+            assert_eq(actual == 0.0, expected == 0.0)
+            for op in ("sum", "min", "max"):
+                for skipna in (False, True):
+                    result = getattr(actual, op)(skipna=skipna)
+                    reference = getattr(expected, op)(skipna=skipna)
+                    if reference is pd.NA:
+                        assert result is pd.NA
+                    else:
+                        np.testing.assert_equal(result, reference)

@@ -1,6 +1,8 @@
 # SPDX-FileCopyrightText: Copyright (c) 2021-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import warnings
+
 import numpy as np
 import pandas as pd
 import pytest
@@ -294,3 +296,38 @@ def test_series_resample_empty_aggregation_column_metadata():
             source.resample("D").agg({}),
             cudf.from_pandas(source).resample("D").agg({}),
         )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 resampler tuple selection"
+)
+@pytest.mark.parametrize("warning_filter", ["always", "error"])
+@pytest.mark.parametrize("key", [("a", "b"), (True, True)])
+def test_resampler_tuple_warning_precedes_validation(key, warning_filter):
+    columns = {"a": [1, 2]}
+    if key == ("a", "b"):
+        columns["b"] = [3, 4]
+    pdf = pd.DataFrame(
+        columns, index=pd.date_range("2024-01-01", periods=2).to_numpy()
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.from_pandas(pdf)
+        results = []
+        for frame in (pdf, gdf):
+            with warnings.catch_warnings(record=True) as caught:
+                warnings.simplefilter(warning_filter, pd.errors.Pandas4Warning)
+                try:
+                    selected = frame.resample("2D")[key].sum()
+                except (KeyError, pd.errors.Pandas4Warning) as error:
+                    outcome = type(error), str(error)
+                else:
+                    outcome = selected
+            results.append(
+                (outcome, [(w.category, str(w.message)) for w in caught])
+            )
+    (expected, expected_warnings), (actual, actual_warnings) = results
+    assert actual_warnings == expected_warnings
+    if isinstance(expected, tuple):
+        assert actual == expected
+    else:
+        assert_eq(expected, actual, check_freq=False)

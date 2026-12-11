@@ -1411,6 +1411,8 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             attrs = deepcopy(data.attrs)
             allows_duplicate_labels = data.flags.allows_duplicate_labels
             if isinstance(data, pd.DataFrame):
+                if columns is not None:
+                    data = data.reindex(columns=columns)
                 cols = {}
                 for i, (_, col_value) in enumerate(data.items()):
                     if (
@@ -2866,7 +2868,9 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 and fn not in {"__eq__", "__ne__"}
             ):
                 raise NotImplementedError(
-                    "Categorical broadcasting requires pandas dispatch"
+                    "Cannot broadcast a categorical Series in pandas-compatible mode. "
+                    "To operate on the category values, first cast the Series to "
+                    "its cat.categories.dtype."
                 )
             if (
                 not (self_pd_columns := self._data.to_pandas_index).equals(

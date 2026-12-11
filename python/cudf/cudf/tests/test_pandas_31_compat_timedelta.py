@@ -77,3 +77,32 @@ def test_timedelta_series_sum_boundaries(value, count, dtype):
                 assert gser.sum() is pd.NaT
             else:
                 assert_eq(gser.sum(), expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Arrow duration parsing"
+)
+@pytest.mark.parametrize("as_frame", [False, True])
+def test_native_ignore_unsupported_arrow_duration_cast(as_frame):
+    data = cudf.Series(["1 day"], dtype="string[pyarrow]")
+    if as_frame:
+        data = data.to_frame()
+    dtype = pd.ArrowDtype(pa.duration("ns"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        with pytest.raises(
+            NotImplementedError, match="require pandas parsing"
+        ):
+            data.astype(dtype)
+        assert data.astype(dtype, errors="ignore") is data
+
+
+@pytest.mark.skipif(PANDAS_GE_31, reason="legacy native Arrow duration parser")
+def test_native_ignore_preserves_supported_legacy_duration_cast():
+    value = "1 days 00:00:00"
+    dtype = pd.ArrowDtype(pa.duration("ns"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.Series([value], dtype="string[pyarrow]").astype(
+            dtype, errors="ignore"
+        )
+    expected = pd.Series([value], dtype="string[pyarrow]").astype(dtype)
+    assert_eq(expected, actual)

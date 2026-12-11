@@ -166,32 +166,36 @@ class _Resampler(GroupBy):
         return out
 
 
+def _resampler_selection_key(key):
+    if isinstance(key, tuple):
+        _warn_pandas_31_deprecation(
+            "Passing a tuple to __getitem__ is deprecated and "
+            "will raise a KeyError in a future version. Use a list instead."
+        )
+        return list(key)
+    return key
+
+
 class DataFrameResampler(_Resampler, DataFrameGroupBy):
     def __getitem__(self, key):
         if (
             PANDAS_GE_31
             and get_option("mode.pandas_compatible")
-            and isinstance(key, tuple)
+            and isinstance(key, (tuple, list))
         ):
-            # pandas interprets tuples as deprecated multi-column selection,
-            # including when a tuple is also a genuine column label.
-            columns = self.obj.columns
+            key = _resampler_selection_key(key)
+            columns = self.obj._data.to_pandas_index
             if len(columns.intersection(key)) != len(set(key)):
                 missing = list(set(key).difference(columns))
                 raise KeyError(f"Columns not found: {str(missing)[1:-1]}")
-            selected = self.obj[list(key)]
+            selected = self.obj[key]
             if len(selected) != len(self.obj):
-                # pandas can treat a boolean tuple as a row mask while
+                # pandas can treat boolean selectors as a row mask while
                 # retaining the original bins. Aggregation is pandas-specific.
                 raise NotImplementedError(
-                    "Boolean tuple selection changes the resampler's row count"
+                    "Boolean selection changes the resampler's row count"
                 )
-            result = DataFrameResampler(selected, self.grouping)
-            _warn_pandas_31_deprecation(
-                "Passing a tuple to __getitem__ is deprecated and "
-                "will raise a KeyError in a future version. Use a list instead."
-            )
-            return result
+            return DataFrameResampler(selected, self.grouping)
         return super().__getitem__(key)
 
 

@@ -2533,6 +2533,153 @@ def test_csv_category_inference_quoting(dtype, rows, quoting):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+@pytest.mark.parametrize("stage", ["header", "category"])
+@pytest.mark.parametrize("change", ["replace", "rewrite"])
+def test_csv_category_detects_changed_file(
+    tmp_path, monkeypatch, stage, change
+):
+    import pylibcudf as plc
+
+    path = tmp_path / "data.csv"
+    original = "key,cat\n100,1.2-\n200,001\n"
+    updated = "key,cat\n300,2.1-\n400,002\n"
+    path.write_text(original)
+    reader = plc.io.csv.read_csv
+
+    def read_and_change(options):
+        result = reader(options)
+        if path.read_text() == original:
+            if change == "replace":
+                new_path = tmp_path / "new.csv"
+                new_path.write_text(updated)
+                new_path.replace(path)
+            else:
+                path.write_text(updated)
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
+    dtype = [int, "category"] if stage == "header" else {"cat": "category"}
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(OSError, match="CSV source changed"),
+    ):
+        cudf.read_csv(path, dtype=dtype)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("compressed", [False, True])
+@pytest.mark.parametrize(
+    "phase", ["header", "recovery", "new-schema", "one-pass"]
+)
+def test_csv_category_uses_one_s3_object(
+    tmp_path, monkeypatch, phase, compressed
+):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True)
+    if hasattr(fs, "max_concurrency"):
+        monkeypatch.setattr(fs, "max_concurrency", 8)
+    original = b"key,cat\n100,1.2-\n200,001\n"
+    replacement = b"key,cat\n300,2.1-\n400,002\n"
+    if phase == "one-pass":
+        original = b"key,cat\n100,1\n200,2\n"
+    elif phase == "new-schema":
+        replacement = b"key,changed\n300,7\n"
+    path = tmp_path / ("data.csv.gz" if compressed else "data.csv")
+    uri = f"s3://bucket/{path.name}"
+    encode = gzip.compress if compressed else bytes
+    original_bytes, replacement_bytes = encode(original), encode(replacement)
+    path.write_bytes(original_bytes)
+    requests = []
+
+    # Model an unversioned object that changes from A to B and back to A.
+    # libcudf reads a real local file for the direct KvikIO path.
+    source_info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io,
+        "SourceInfo",
+        lambda sources: source_info([path] if sources == [uri] else sources),
+    )
+    reader = plc.io.csv.read_csv
+    parses = 0
+
+    def read_csv(options):
+        nonlocal parses
+        result = reader(options)
+        parses += 1
+        path.write_bytes(replacement_bytes if parses == 1 else original_bytes)
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_csv)
+
+    class Body(BytesIO):
+        async def read(self):
+            return super().read()
+
+    async def call_s3(method, **kwargs):
+        assert method == "get_object" and "Range" not in kwargs
+        requests.append(method)
+        body = Body(path.read_bytes())
+        path.write_bytes(
+            replacement_bytes if phase == "header" else original_bytes
+        )
+        return {"Body": body}
+
+    monkeypatch.setattr(fs, "_call_s3", call_s3)
+    monkeypatch.setattr(fs, "info", lambda *args, **kwargs: {"ETag": "A"})
+    expected_bytes = (
+        original if phase in {"header", "one-pass"} else replacement
+    )
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        actual = cudf.read_csv(
+            uri,
+            filesystem=fs,
+            dtype=[int, "category"]
+            if phase == "header"
+            else {"cat": "category"},
+        )
+    assert_eq(
+        pd.read_csv(BytesIO(expected_bytes), dtype={"cat": "category"}), actual
+    )
+    assert requests == ([] if phase == "one-pass" else ["get_object"])
+    assert (
+        parses
+        == {"header": 3, "recovery": 3, "new-schema": 2, "one-pass": 1}[phase]
+    )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+def test_csv_category_uses_buffer_snapshot(monkeypatch):
+    import pylibcudf as plc
+
+    original = b"key,cat\n100,1.2-\n200,001\n"
+    updated = b"key,cat\n300,2.1-\n400,002\n"
+    source = BytesIO(original)
+    reader = plc.io.csv.read_csv
+
+    def read_and_change(options):
+        result = reader(options)
+        source.seek(0)
+        source.write(updated)
+        return result
+
+    monkeypatch.setattr(plc.io.csv, "read_csv", read_and_change)
+    dtype = {"cat": "category"}
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(source, dtype=dtype)
+    assert_eq(pd.read_csv(BytesIO(original), dtype=dtype), actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 @pytest.mark.parametrize("spec", ["scalar", "mapping", "positional"])
 @pytest.mark.parametrize("usecols", [None, [1, 2]])
 @pytest.mark.parametrize(

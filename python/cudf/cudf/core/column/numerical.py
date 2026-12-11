@@ -393,7 +393,11 @@ class NumericalColumn(NumericalBaseColumn):
                 and other._has_nan_string_categories
                 and isinstance(self.dtype, np.dtype)
             ):
-                return other._binaryop(self, op)
+                # NumPy numbers and strings are disjoint. Categorical
+                # comparisons return non-nullable booleans, even at nulls.
+                return as_column(
+                    op == "__ne__", dtype=np.dtype(np.bool_), length=len(self)
+                )
             if op not in {"NULL_EQUALS", "NULL_NOT_EQUALS"} and (
                 op not in {"__eq__", "__ne__"}
                 or is_pandas_nullable_extension_dtype(

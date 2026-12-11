@@ -7187,6 +7187,57 @@ def test_pyarrow_range_write_without_directory_creation(
 
 
 @pytest.mark.parametrize(
+    "fields, survivor, explicit",
+    [
+        (["absent", "tag"], False, True),
+        (["tag", "absent"], True, True),
+        (["absent"], False, True),
+        (["tag", "absent"], False, False),
+    ],
+)
+def test_pyarrow_replace_partition_fields_missing_from_table(
+    tmp_path, fields, survivor, explicit
+):
+    import pyarrow.dataset as ds
+
+    directory = tmp_path / ("tag=b" if survivor else "tag=a")
+    directory.mkdir()
+    old = directory / "old.parquet"
+    pd.DataFrame({"v": [0]}, index=pd.RangeIndex(5, 6)).to_parquet(old)
+    previous = old.read_bytes()
+    frame = cudf.DataFrame(
+        {"tag": ["a"], "v": [4]}, index=cudf.RangeIndex(10, 11)
+    )
+    options = {
+        "engine": "pyarrow",
+        "existing_data_behavior": "delete_matching",
+    }
+    if explicit:
+        options["partitioning"] = ds.partitioning(
+            pa.schema([(field, pa.string()) for field in fields]),
+            flavor="hive",
+        )
+    else:
+        options["partition_cols"] = fields
+    if survivor or not explicit:
+        error = ValueError if survivor else KeyError
+        match = "metadata-only" if survivor else "absent"
+        with pytest.raises(error, match=match):
+            frame.to_parquet(tmp_path, **options)
+        assert old.read_bytes() == previous
+        assert list(tmp_path.rglob("*.parquet")) == [old]
+    else:
+        frame.to_parquet(tmp_path, **options)
+        expected_dir = directory if "tag" in fields else tmp_path
+        (replacement,) = tmp_path.rglob("*.parquet")
+        assert replacement.parent == expected_dir
+        assert not old.exists()
+        assert pq.read_table(replacement, partitioning=None).to_pydict()[
+            "v"
+        ] == [4]
+
+
+@pytest.mark.parametrize(
     "target", ["part=a%2Fb", "part=other", "part=__HIVE_DEFAULT_PARTITION__"]
 )
 def test_pyarrow_replace_only_matching_partition_footers(tmp_path, target):

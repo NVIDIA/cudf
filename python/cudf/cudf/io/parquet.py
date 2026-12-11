@@ -1648,13 +1648,8 @@ def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
     files = list(dataset.get_fragments())
     if partitioning is None or not files or not len(df):
         return files
-    names = (
-        partitioning.schema.names
-        if isinstance(partitioning, ds.Partitioning)
-        else partitioning
-    )
-    if not names:
-        return []
+    explicit = isinstance(partitioning, ds.Partitioning)
+    names = partitioning.schema.names if explicit else partitioning
     data = {str(name): column for name, column in df._data.items()}
     if not isinstance(df.index, RangeIndex):
         for name, column in df.index._data.items():
@@ -1668,12 +1663,16 @@ def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
             _available_parquet_range_field(df),
         }:
             keys[name] = df.index._column
-        else:
-            # Leave unknown partition fields to the writer's validation.
-            return files
+        elif not explicit:
+            # Arrow validates every requested column before it opens any output.
+            return []
+    # An explicit Partitioning uses only fields present in the output. With
+    # no such fields, Arrow writes to (and clears) the unpartitioned root.
+    if not keys:
+        return []
     values = DataFrame._from_data(keys).drop_duplicates(ignore_index=True)
     table = values.to_arrow(preserve_index=False)
-    if not isinstance(partitioning, ds.Partitioning):
+    if not explicit:
         partitioning = ds.partitioning(table.schema, flavor=flavor)
     replaced = set()
     for row in zip(*table.columns, strict=True):
@@ -1681,7 +1680,7 @@ def _surviving_parquet_fragments(path, filesystem, df, partitioning, flavor):
             ds.field(name) == scalar
             if scalar.is_valid
             else ds.field(name).is_null()
-            for name, scalar in zip(names, row, strict=True)
+            for name, scalar in zip(keys, row, strict=True)
         ]
         directory, _ = partitioning.format(reduce(operator.and_, terms))
         replaced.add(PurePosixPath(directory))

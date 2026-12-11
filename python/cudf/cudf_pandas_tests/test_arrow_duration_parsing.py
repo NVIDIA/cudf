@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31
-from cudf.pandas.fast_slow_proxy import _State, _slow_arg
+from cudf.pandas.fast_slow_proxy import _slow_arg, _State
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 

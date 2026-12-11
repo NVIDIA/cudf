@@ -1765,8 +1765,14 @@ def to_parquet(
                 ),
             ):
                 partition_cols = []
-                if index is None:
-                    index = True
+            if (
+                index is None
+                and partition_cols is not None
+                and not len(partition_cols)
+            ):
+                # Unpartitioned datasets need a physical row count when
+                # the frame has no data columns.
+                index = True
             return df.to_pandas().to_parquet(
                 path,
                 engine=engine,

@@ -2850,7 +2850,16 @@ def test_string_named_backreference_not_supported(klass, method):
 
 
 @pytest.mark.parametrize("klass", [pd.Series, pd.Index])
-@pytest.mark.parametrize("values", [[], ["a1"], ["a1", "b2", None]])
+@pytest.mark.parametrize(
+    "values,dtype",
+    [
+        ([], "str"),
+        (["a1"], "str"),
+        (["a1", "b2", None], "str"),
+        (["a1", "b2", None], "string"),
+        (["a1", "a1"], object),
+    ],
+)
 @pytest.mark.parametrize(
     "pat",
     [
@@ -2862,8 +2871,8 @@ def test_string_named_backreference_not_supported(klass, method):
     ],
 )
 @pytest.mark.parametrize("expand", [True, False])
-def test_string_extract_result_structure(klass, values, pat, expand):
-    ps = klass(values, name="source", dtype="str")
+def test_string_extract_result_structure(klass, values, pat, expand, dtype):
+    ps = klass(values, name="source", dtype=dtype)
     gs = cudf.from_pandas(ps)
 
     if klass is pd.Index and not expand and re.compile(pat).groups > 1:

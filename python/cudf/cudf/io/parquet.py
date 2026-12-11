@@ -1653,10 +1653,15 @@ def _existing_parquet_range_layout(path, filesystem, df):
                         f"Data column {field!r} conflicts with the existing "
                         "Parquet index field"
                     )
-            elif field in {
-                legacy,
-                str(df.index.name),
-            } or field == _available_parquet_range_field(df):
+            elif (
+                field in {legacy, str(df.index.name)}
+                or field == _available_parquet_range_field(df)
+                or (
+                    field == "index"
+                    and df.index.name is None
+                    and not df._num_columns
+                )
+            ):
                 return field
     return None
 
@@ -1990,6 +1995,12 @@ def to_parquet(
                 )
             )
         )
+        check_unnamed_index = (
+            empty_column_frame
+            and index is not False
+            and df.index.name is None
+            and not isinstance(df.index, (RangeIndex, MultiIndex))
+        )
         if empty_column_frame or check_range_layout:
             import pyarrow as pa
             from pyarrow.fs import (
@@ -2024,10 +2035,14 @@ def to_parquet(
                     else:
                         filesystem, path = _parquet_fsspec_path(path, None)
 
-            check_directory = check_range_layout or (
-                empty_column_frame
-                and partition_cols is None
-                and not use_dataset_writer
+            check_directory = (
+                check_range_layout
+                or check_unnamed_index
+                or (
+                    empty_column_frame
+                    and partition_cols is None
+                    and not use_dataset_writer
+                )
             )
             existing_directory = False
             if check_directory and isinstance(path, str):
@@ -2043,7 +2058,7 @@ def to_parquet(
                         filesystem=filesystem,
                     )
             if (
-                check_range_layout
+                (check_range_layout or check_unnamed_index)
                 and existing_directory
                 and not replaces_root
                 and existing_behavior != "error"
@@ -2111,13 +2126,16 @@ def to_parquet(
             # pandas uses partition_cols to select a dataset writer, but
             # Arrow also allows its own partitioning object instead.
             schema = kwargs.pop("schema", None)
-            if physical_range_field == "__index_level_0__":
+            native_field = (
+                "index" if check_unnamed_index else "__index_level_0__"
+            )
+            if physical_range_field == native_field:
                 pa_table = df.to_arrow(preserve_index=True)
                 if schema is not None:
                     if schema.names != pa_table.column_names:
                         raise ValueError(
                             "The supplied schema must preserve the existing "
-                            f"RangeIndex field {physical_range_field!r}"
+                            f"{type(df.index).__name__} field {physical_range_field!r}"
                         )
                     pa_table = pa_table.cast(
                         schema.with_metadata(

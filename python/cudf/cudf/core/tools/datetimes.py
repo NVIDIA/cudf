@@ -449,7 +449,9 @@ def _process_col(
             )
         if unit is not None and format is None:
             integer_values = col.nans_to_nulls()
-            if integer_values.can_cast_safely(np.dtype("int64")):
+            if integer_values.is_all_null or integer_values.can_cast_safely(
+                np.dtype("int64")
+            ):
                 return _process_col(
                     integer_values.astype(np.dtype("int64")),
                     unit=unit,

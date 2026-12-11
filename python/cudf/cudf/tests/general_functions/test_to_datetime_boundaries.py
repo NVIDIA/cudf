@@ -59,3 +59,8 @@ def test_to_datetime_keeps_literal_nat_and_nulls():
     assert_eq(
         pd.to_datetime(values, **kwargs), cudf.to_datetime(values, **kwargs)
     )
+
+
+def test_to_datetime_all_null_numeric_unit():
+    result = cudf.to_datetime(cudf.Series([None], dtype="float64"), unit="s")
+    assert result.isna().all()

@@ -38,6 +38,7 @@ from cudf.api.types import (
 from cudf.core._compat import (
     PANDAS_GE_31,
     distinguish_arrow_nan,
+    distinguish_masked_float_nan,
     uses_arrow_validity,
 )
 from cudf.core._internals import (
@@ -4100,6 +4101,11 @@ def as_column(
             )
         except (pa.ArrowInvalid, pa.ArrowTypeError) as err:
             if err.args[0].startswith("Could not convert <NA>"):
+                # Preserve valid NaNs while letting pandas apply its pd.NA mask.
+                if distinguish_masked_float_nan(dtype) and not from_pandas:
+                    return as_column(
+                        pd.array(arbitrary, dtype=dtype), nan_as_null=False
+                    )
                 # nan_as_null=False, but we want to allow pd.NA values
                 arbitrary = pa.array(
                     arbitrary,

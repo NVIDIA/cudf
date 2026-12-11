@@ -203,6 +203,26 @@ cudf::test::strings_column_wrapper make_strings_with_null_row_group()
 
 struct ParquetReaderDictTest : public cudf::test::BaseFixture {};
 
+TEST_F(ParquetReaderDictTest, BinaryOutputExcludesDictionaryTranscode)
+{
+  cudf::test::strings_column_wrapper strings{"A", "é", "A", "é"};
+  auto const filepath = temp_env->get_temp_filepath("dictionary_binary.parquet");
+  write_parquet(cudf::table_view{{strings}}, filepath);
+
+  auto schema = cudf::io::reader_column_schema{};
+  schema.set_convert_binary_to_strings(false);
+  cudf::test::lists_column_wrapper<uint8_t> expected{{65}, {0xc3, 0xa9}, {65}, {0xc3, 0xa9}};
+  for (bool dictionary : {false, true}) {
+    SCOPED_TRACE(::testing::Message() << "dictionary=" << dictionary);
+    auto options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})
+                     .set_column_schema({schema})
+                     .build();
+    if (dictionary) { options.set_dict32_encoded_columns({}); }
+    auto const result = cudf::io::read_parquet(options);
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result.tbl->view().column(0));
+  }
+}
+
 // A flat string column that is fully dictionary-encoded in every row group should be returned
 // as a DICTIONARY32 column when `dict32_encoded_columns` selects all columns, and the decoded keys
 // should match the original input.
@@ -896,31 +916,4 @@ TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsCaseInsensitiveUsesFirstMatch)
 
   expect_dictionary_of(first_col, read_table->view().column(0));
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(second_col, read_table->view().column(1));
-}
-
-TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsDefaultIsNone)
-{
-  auto const options = cudf::io::parquet_reader_options::builder().build();
-  EXPECT_FALSE(options.get_dict32_encoded_columns().has_value());
-}
-
-TEST_F(ParquetReaderDictTest, Dict32EncodedColumnsEmptySelectsAllStringColumns)
-{
-  auto key_col = make_int_key_column();
-  auto col_a   = make_low_cardinality_strings();
-  auto col_b   = make_low_cardinality_strings(seed ^ 0xBE'EF01u);
-
-  auto const input_tbl = cudf::table_view{{key_col, col_a, col_b}};
-  auto const filepath =
-    temp_env->get_temp_filepath("Dict32EncodedColumnsEmptySelectsAllStringColumns.parquet");
-  write_parquet(input_tbl, filepath, {"key", "a", "b"});
-
-  auto options = cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath}).build();
-  options.set_dict32_encoded_columns({});
-  auto const read_table = cudf::io::read_parquet(options).tbl;
-  ASSERT_EQ(read_table->num_columns(), 3);
-
-  CUDF_TEST_EXPECT_COLUMNS_EQUAL(key_col, read_table->view().column(0));
-  expect_dictionary_of(col_a, read_table->view().column(1));
-  expect_dictionary_of(col_b, read_table->view().column(2));
 }

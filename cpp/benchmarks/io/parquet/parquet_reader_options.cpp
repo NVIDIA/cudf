@@ -200,11 +200,8 @@ NVBENCH_BENCH_TYPES(
   .add_int64_axis("row_group_size_bytes", {0})
   .add_int64_axis("row_group_size_rows", {0});
 
-// Sweep DICTIONARY32 output of all flat STRING columns on/off. Only flat STRING columns are
-// dictionary-transcoded, so this case reports read throughput and peak memory for both the direct
-// transcode (YES) and the plain STRING materialization (NO). Varying `row_group_size_rows`
-// exercises the single-row-group fast path (few, large row groups) versus the multi-row-group
-// concatenate path (many, small ones).
+// Sweeps DICTIONARY32 output of all flat STRING columns on and off. Varying `row_group_size_rows`
+// compares the single-row-group fast path with the multi-row-group concatenate path.
 NVBENCH_BENCH_TYPES(BM_parquet_read_options,
                     NVBENCH_TYPE_AXES(nvbench::enum_type_list<column_selection::ALL>,
                                       nvbench::enum_type_list<row_selection::ALL>,

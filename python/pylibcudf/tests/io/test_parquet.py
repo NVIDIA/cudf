@@ -2009,16 +2009,6 @@ def dictionary32_source(tmp_path) -> os.PathLike[str]:
     return path
 
 
-def test_read_parquet_dict32_encoded_columns_default(
-    dictionary32_source,
-) -> None:
-    options = plc.io.parquet.ParquetReaderOptions.builder(
-        plc.io.SourceInfo([dictionary32_source])
-    ).build()
-
-    assert options.get_dict32_encoded_columns() is None
-
-
 @pytest.mark.parametrize("use_builder", [False, True])
 def test_read_parquet_dict32_encoded_columns(
     dictionary32_source, use_builder
@@ -2030,6 +2020,7 @@ def test_read_parquet_dict32_encoded_columns(
         options = builder.dict32_encoded_columns(["b", "missing"]).build()
     else:
         options = builder.build()
+        assert options.get_dict32_encoded_columns() is None
         options.set_dict32_encoded_columns(["b", "missing"])
 
     assert options.get_dict32_encoded_columns() == ["b", "missing"]
@@ -2068,6 +2059,60 @@ def test_read_parquet_dict32_encoded_columns_non_string_raises(
     ).build()
     with pytest.raises(TypeError, match="must be strings"):
         options.set_dict32_encoded_columns([1])
+    options.set_dict32_encoded_columns(["key"])
+    with pytest.raises(TypeError, match="DICTIONARY32"):
+        plc.io.parquet.read_parquet(options)
+
+
+@pytest.mark.parametrize(
+    "case_sensitive,dict32,ignore_missing,expect",
+    [
+        (True, ["a"], True, ["a"]),
+        (False, ["A"], True, ["a"]),
+        (True, ["s.b.a"], True, []),
+        (True, ["s.b.a"], False, ValueError),
+        (True, ["s"], True, TypeError),
+    ],
+)
+def test_read_parquet_dict32_encoded_columns_top_level_only(
+    tmp_path, case_sensitive, dict32, ignore_missing, expect
+) -> None:
+    path = tmp_path / "nested.parquet"
+    pq.write_table(
+        pa.table(
+            {
+                "a": ["x", "y"],
+                "A": ["u", "v"],
+                "s": [{"b": {"a": "p"}}, {"b": {"a": "q"}}],
+            }
+        ),
+        path,
+    )
+    options = (
+        plc.io.parquet.ParquetReaderOptions.builder(
+            plc.io.SourceInfo([str(path)])
+        )
+        .case_sensitive_names(case_sensitive)
+        .ignore_missing_columns(ignore_missing)
+        .dict32_encoded_columns(dict32)
+        .build()
+    )
+    if isinstance(expect, type):
+        with pytest.raises(expect):
+            plc.io.parquet.read_parquet(options)
+        return
+    result = plc.io.parquet.read_parquet(options)
+    types = dict(
+        zip(
+            result.column_names(),
+            (col.type().id() for col in result.tbl.columns()),
+            strict=True,
+        )
+    )
+    assert [
+        name for name, tid in types.items() if tid == plc.TypeId.DICTIONARY32
+    ] == expect
+    assert types["s"] == plc.TypeId.STRUCT
 
 
 @pytest.mark.parametrize(

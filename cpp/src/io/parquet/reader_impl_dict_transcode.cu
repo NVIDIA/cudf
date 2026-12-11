@@ -298,10 +298,12 @@ void reader_impl::prepare_dict_transcode(read_mode mode)
 
   auto const elig = compute_dict_transcode_eligibility(pass, _input_columns, _output_buffers);
   for (std::size_t i = 0; i < elig.size(); ++i) {
-    auto const top_level_index  = static_cast<std::size_t>(_input_columns[i].nesting[0]);
-    _dict_transcode_eligible[i] = elig[i].is_eligible() and
-                                  _output_dict_column_indices.contains(top_level_index) and
-                                  not filter_columns[top_level_index];
+    auto const top_level_index = static_cast<std::size_t>(_input_columns[i].nesting[0]);
+    // Respect binary output overrides before changing the buffer to INT32
+    _dict_transcode_eligible[i] =
+      elig[i].is_eligible() and
+      is_intermediate_column(_output_buffers[top_level_index], top_level_index) and
+      not filter_columns[top_level_index];
   }
 
   auto const num_eligible =

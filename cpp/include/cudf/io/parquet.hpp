@@ -346,19 +346,16 @@ class parquet_reader_options {
   }
 
   /**
-   * @brief Returns names of top-level string columns to output as DICTIONARY32 encoded columns.
+   * @brief Returns names of top-level string columns encoded as DICTIONARY32 in the output.
    *
-   * A DICTIONARY32 column consists of an INT32 indices child and a STRING keys child.
+   * When AST/JIT filters are set, a string column referenced by the filter is materialized as
+   * STRING, filtered, and then encoded as DICTIONARY32. Other eligible columns take the direct
+   * transcode fast path and keep all of their Parquet dictionary entries as keys. Some keys may
+   * therefore be unused by the surviving rows. Use `cudf::dictionary::remove_unused_keys` to drop
+   * them. An empty vector means all flat string columns.
    *
-   * When AST/JIT filters are set, a string column the filter references is materialized as
-   * STRING, operated on by the filter, and its filtered result is then encoded as a DICTIONARY32
-   * column. Every other eligible column still takes the direct transcode fast path, and the filter
-   * is applied to its DICTIONARY32 column. Such a column keeps all of its Parquet dictionary
-   * entries as keys, so some keys may be unused by the surviving rows; use
-   * `cudf::dictionary::remove_unused_keys` to drop them.
-   *
-   * @return Names of top-level string columns to output as DICTIONARY32 encoded columns. An empty
-   * vector means all flat string columns, and `std::nullopt` means no columns.
+   * @return Names of top-level string columns to encode as DICTIONARY32, or `nullopt` if the
+   * option is not set
    */
   [[nodiscard]] std::optional<std::vector<std::string>> const& get_dict32_encoded_columns() const
   {
@@ -689,21 +686,17 @@ class parquet_reader_options {
   void enable_prepend_row_index_column(bool val) { _prepend_row_index_column = val; }
 
   /**
-   * @brief Sets names of top-level string columns to output as DICTIONARY32 encoded columns.
+   * @brief Sets names of top-level string columns to output as DICTIONARY32 columns.
    *
-   * An empty `col_names` outputs all flat STRING columns as DICTIONARY32 encoded columns.
+   * An empty vector outputs all flat string columns as DICTIONARY32 columns. Names are matched
+   * according to `is_enabled_case_sensitive_names()`.
    *
-   * Reading throws `cudf::data_type_error` if a name matches a selected column that is not a flat
-   * STRING column. Names that do not match a column selected for output, including a column used
-   * only by the filter, are ignored silently. This behavior can be changed by setting
-   * `enable_ignore_missing_columns` to false. Names are matched according to
-   * `is_enabled_case_sensitive_names()`.
+   * Names that do not match a selected output column, including a column used only by the filter,
+   * are ignored by default. This behavior can be changed by setting `enable_ignore_missing_columns`
+   * to false. Reading throws `cudf::data_type_error` if a name matches a column that is not a flat
+   * string column.
    *
-   * When AST/JIT filters are set, the selected string columns are materialized, then operated on
-   * by the filter. The filtered results are then encoded as DICTIONARY32 columns.
-   *
-   * @param col_names Names of top-level string columns to output as DICTIONARY32 encoded columns,
-   * or an empty vector for all flat string columns
+   * @param col_names A vector of top-level string column names to output as DICTIONARY32 columns
    */
   void set_dict32_encoded_columns(std::vector<std::string> col_names)
   {

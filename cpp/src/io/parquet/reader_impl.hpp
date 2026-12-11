@@ -231,15 +231,30 @@ class reader_impl {
    * @brief Resolves DICTIONARY32 column names to indices of the given output buffers.
    */
   [[nodiscard]] std::unordered_set<std::size_t> resolve_output_dict_column_indices(
-    std::vector<std::string> const& column_names,
+    std::span<std::string const> column_names,
     std::span<cudf::io::detail::inline_column_buffer const> output_buffers,
     bool ignore_missing_columns) const;
 
   /**
+   * @brief Gathers the rows of a table that the mask retains.
+   *
+   * Selected STRING columns are gathered on the temporary resource since they are encoded as
+   * DICTIONARY32 afterwards. Other columns are gathered on the output resource.
+   */
+  [[nodiscard]] std::vector<std::unique_ptr<column>> filter_output_columns(
+    table_view input,
+    column_view mask,
+    std::size_t num_prepended_columns,
+    cuda::stream_ref stream,
+    cudf::memory_resources mr) const;
+
+  /**
    * @brief Encodes the selected flat STRING columns of a table as DICTIONARY32 columns.
    */
-  [[nodiscard]] std::unique_ptr<table> encode_output_dict_columns(
-    std::unique_ptr<table> tbl, std::size_t num_prepended_columns) const;
+  [[nodiscard]] std::unique_ptr<table> encode_output_dict_columns(std::unique_ptr<table> tbl,
+                                                                  std::size_t num_prepended_columns,
+                                                                  cuda::stream_ref stream,
+                                                                  cudf::memory_resources mr) const;
 
   /**
    * @brief Copies over the relevant page mask information for the subpass

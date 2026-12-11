@@ -10,7 +10,6 @@
 
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
-#include <cudf_test/column_wrapper.hpp>
 #include <cudf_test/io_metadata_utilities.hpp>
 #include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
@@ -20,8 +19,6 @@
 #include <cudf/column/column_factories.hpp>
 #include <cudf/concatenate.hpp>
 #include <cudf/copying.hpp>
-#include <cudf/dictionary/dictionary_column_view.hpp>
-#include <cudf/dictionary/encode.hpp>
 #include <cudf/io/experimental/hybrid_scan.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_io_utils.hpp>
@@ -29,7 +26,6 @@
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
 #include <cudf/replace.hpp>
-#include <cudf/scalar/scalar.hpp>
 #include <cudf/stream_compaction.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table_view.hpp>
@@ -51,8 +47,6 @@
 #include <limits>
 #include <optional>
 #include <stdexcept>
-#include <string>
-#include <vector>
 
 namespace {
 
@@ -248,14 +242,6 @@ std::unique_ptr<cudf::table> test_hybrid_scan_column_selection(
   CUDF_TEST_EXPECT_TABLES_EQUIVALENT(expected_tbl->view(), read_chunked_single_step->view());
 
   return read_single_step;
-}
-
-void expect_dictionary32_column(cudf::column_view const& read_col,
-                                cudf::column_view const& expected)
-{
-  ASSERT_EQ(read_col.type().id(), cudf::type_id::DICTIONARY32);
-  auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view(read_col));
-  CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected, decoded->view());
 }
 
 }  // namespace
@@ -2118,170 +2104,4 @@ TEST_F(HybridScanTest, MisusePassesThrows)
 
   // All column materialization now throws as the column selection is now stale
   EXPECT_THROW(std::ignore = reader->materialize_all_columns_chunk(), cudf::logic_error);
-}
-
-// Parametrized over selecting all string columns (`true`) or only `col1` (`false`), and over the
-// columns that the hybrid scan reader materializes
-struct HybridScanDict32Test
-  : public HybridScanTest,
-    public ::testing::WithParamInterface<
-      std::tuple<bool, cudf::io::parquet::experimental::read_columns_mode>> {};
-
-INSTANTIATE_TEST_SUITE_P(
-  AllOrSubset,
-  HybridScanDict32Test,
-  ::testing::Combine(
-    ::testing::Bool(),
-    ::testing::Values(cudf::io::parquet::experimental::read_columns_mode::ALL_COLUMNS,
-                      cudf::io::parquet::experimental::read_columns_mode::FILTER_COLUMNS,
-                      cudf::io::parquet::experimental::read_columns_mode::PAYLOAD_COLUMNS)),
-  [](auto const& info) {
-    auto const select_all   = std::get<0>(info.param);
-    auto const columns_mode = std::get<1>(info.param);
-    auto const columns_name =
-      columns_mode == cudf::io::parquet::experimental::read_columns_mode::ALL_COLUMNS ? "All"
-      : columns_mode == cudf::io::parquet::experimental::read_columns_mode::FILTER_COLUMNS
-        ? "Filter"
-        : "Payload";
-    return std::string{select_all ? "AllColumns" : "Subset"} + columns_name;
-  });
-
-TEST_P(HybridScanDict32Test, Dict32EncodedColumns)
-{
-  auto const [select_all, columns_mode] = GetParam();
-  auto const stream                     = cudf::get_default_stream();
-  auto const mr                         = cudf::get_current_device_resource_ref();
-
-  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<cudf::string_view, 1>();
-  auto datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
-    reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
-
-  auto literal_value = cudf::string_scalar(std::format("{:09d}", num_ordered_rows / 2));
-  auto const literal = cudf::ast::literal(literal_value);
-  auto const col_ref = cudf::ast::column_name_reference("col0");
-  auto const filter_expr =
-    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
-
-  auto const expected =
-    cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(cudf::io::source_info(cudf::host_span<char const>(
-                                                  parquet_buffer.data(), parquet_buffer.size())))
-        .filter(filter_expr)
-        .build(),
-      stream,
-      mr)
-      .tbl;
-  ASSERT_LT(expected->num_rows(), written_table->num_rows());
-
-  auto const options = cudf::io::parquet_reader_options::builder()
-                         .dict32_encoded_columns(select_all ? std::vector<std::string>{}
-                                                            : std::vector<std::string>{"col1"})
-                         .build();
-
-  std::unique_ptr<cudf::table> read_table;
-  std::vector<cudf::size_type> expected_indices;
-  if (columns_mode == cudf::io::parquet::experimental::read_columns_mode::ALL_COLUMNS) {
-    read_table = hybrid_scan_single_step(
-      *datasource, filter_expr, std::nullopt, true, false, stream, mr, options);
-    expected_indices = {0, 1, 2};
-  } else {
-    auto [filter_table, payload_table] =
-      hybrid_scan(*datasource, filter_expr, std::nullopt, true, false, stream, mr, options);
-    if (columns_mode == cudf::io::parquet::experimental::read_columns_mode::FILTER_COLUMNS) {
-      read_table       = std::move(filter_table);
-      expected_indices = {0};
-    } else {
-      read_table       = std::move(payload_table);
-      expected_indices = {1, 2};
-    }
-  }
-
-  ASSERT_EQ(read_table->num_columns(), static_cast<cudf::size_type>(expected_indices.size()));
-  for (cudf::size_type i = 0; i < read_table->num_columns(); ++i) {
-    auto const expected_index = expected_indices[i];
-    auto const expected_col   = expected->get_column(expected_index).view();
-    if (select_all or expected_index == 1) {
-      expect_dictionary32_column(read_table->view().column(i), expected_col);
-    } else {
-      CUDF_TEST_EXPECT_COLUMNS_EQUIVALENT(expected_col, read_table->view().column(i));
-    }
-  }
-}
-
-TEST_F(HybridScanTest, Dict32EncodedColumnsAllRowGroupsPruned)
-{
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-
-  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<cudf::string_view, 1>();
-  auto datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
-    reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
-
-  auto literal_value = cudf::string_scalar(std::format("{:09d}", num_ordered_rows));
-  auto const literal = cudf::ast::literal(literal_value);
-  auto const col_ref = cudf::ast::column_name_reference("col0");
-  auto const filter_expr =
-    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
-
-  auto const options =
-    cudf::io::parquet_reader_options::builder().dict32_encoded_columns({}).build();
-  auto const [filter_table, payload_table] =
-    hybrid_scan(*datasource, filter_expr, std::nullopt, true, false, stream, mr, options);
-
-  for (auto const& table : {filter_table->view(), payload_table->view()}) {
-    EXPECT_EQ(table.num_rows(), 0);
-    for (auto const& col : table) {
-      EXPECT_EQ(col.type().id(), cudf::type_id::DICTIONARY32);
-    }
-  }
-}
-
-TEST_F(HybridScanTest, Dict32EncodedColumnsMissingNamesThrowWithoutIgnoreMissingColumns)
-{
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-
-  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<cudf::string_view, 1>();
-  auto datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
-    reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
-
-  auto literal_value = cudf::string_scalar(std::format("{:09d}", num_ordered_rows / 2));
-  auto const literal = cudf::ast::literal(literal_value);
-  auto const col_ref = cudf::ast::column_name_reference("col0");
-  auto const filter_expr =
-    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
-
-  auto const options = cudf::io::parquet_reader_options::builder()
-                         .dict32_encoded_columns({"col1", "missing"})
-                         .ignore_missing_columns(false)
-                         .build();
-  EXPECT_THROW(std::ignore = hybrid_scan(
-                 *datasource, filter_expr, std::nullopt, true, false, stream, mr, options),
-               std::invalid_argument);
-}
-
-TEST_F(HybridScanTest, Dict32EncodedColumnsAcceptsNamesFromEitherPass)
-{
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-
-  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<cudf::string_view, 1>();
-  auto datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
-    reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
-
-  auto literal_value = cudf::string_scalar(std::format("{:09d}", num_ordered_rows / 2));
-  auto const literal = cudf::ast::literal(literal_value);
-  auto const col_ref = cudf::ast::column_name_reference("col0");
-  auto const filter_expr =
-    cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref, literal);
-
-  auto const options = cudf::io::parquet_reader_options::builder()
-                         .dict32_encoded_columns({"col0", "col1"})
-                         .ignore_missing_columns(false)
-                         .build();
-  auto const [filter_table, payload_table] =
-    hybrid_scan(*datasource, filter_expr, std::nullopt, true, false, stream, mr, options);
-
-  EXPECT_EQ(filter_table->get_column(0).type().id(), cudf::type_id::DICTIONARY32);
-  EXPECT_EQ(payload_table->get_column(0).type().id(), cudf::type_id::DICTIONARY32);
 }

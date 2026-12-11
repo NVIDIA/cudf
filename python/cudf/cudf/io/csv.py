@@ -8,6 +8,7 @@ import itertools
 import os
 import tempfile
 from collections.abc import Collection, Mapping
+from contextlib import ExitStack
 from io import BytesIO, StringIO, TextIOBase
 from typing import TYPE_CHECKING, cast
 
@@ -131,7 +132,7 @@ def _snapshot_csv_windows(
     reader_options,
     padding,
     *,
-    versioned=False,
+    snapshot_files=None,
 ):
     offset, size = byte_range
     # libcudf checks the preceding byte at a nonzero offset.
@@ -145,7 +146,7 @@ def _snapshot_csv_windows(
         return plc.io.SourceInfo([read(start, length)]), local_range
     # No representable table has an extra row beyond the size_type limit.
     max_rows = nrows == np.iinfo(SIZE_TYPE_DTYPE).max
-    if nrows is None or nrows < 0 or (max_rows and not versioned):
+    if nrows is None or nrows < 0 or (max_rows and snapshot_files is None):
         return plc.io.SourceInfo([read(start, available)]), local_range
 
     block_size = 1 << 20
@@ -159,11 +160,12 @@ def _snapshot_csv_windows(
             if plc.io.csv.read_csv(opts).tbl.num_rows() > nrows:
                 break
         next_length = available if max_rows else min(length * 2, available)
-        if versioned:
+        if snapshot_files is not None:
             # Keep large skipped or filtered prefixes off the Python heap.
             # Each conditional range is fetched once into a private file.
             if scratch is None:
                 scratch = tempfile.TemporaryFile(buffering=0)
+                snapshot_files.callback(scratch.close)
                 _write_csv_snapshot_block(scratch, data)
                 source = plc.io.types._OpenedFile._from_file(scratch)
                 del data
@@ -182,7 +184,13 @@ def _snapshot_csv_windows(
 
 
 def _snapshot_s3_csv(
-    path, byte_range, nrows, compression, reader_options, padding
+    path,
+    byte_range,
+    nrows,
+    compression,
+    reader_options,
+    padding,
+    snapshot_files,
 ):
     fs = _kvikio_s3_filesystem(path)
     key = path.removeprefix("s3://")
@@ -209,7 +217,7 @@ def _snapshot_s3_csv(
                 nrows,
                 reader_options,
                 padding,
-                versioned=True,
+                snapshot_files=snapshot_files,
             )
 
     # s3fs versions with concurrent range requests must use one GET.
@@ -541,6 +549,7 @@ def read_csv(
                 c_compression,
                 reader_options,
                 padding,
+                snapshot_files,
             )
         if c_compression != plc.io.types.CompressionType.NONE:
             return plc.io.SourceInfo(
@@ -562,196 +571,206 @@ def read_csv(
         and nrows >= 0
         and c_compression != plc.io.types.CompressionType.NONE
     )
-    if (s3_path is not None or rerouting_enabled) and (
-        discover_schema or row_limited_compressed
-    ):
-        if (
-            any(byte_range)
-            and c_compression != plc.io.types.CompressionType.NONE
+    with ExitStack() as snapshot_files:
+        if (s3_path is not None or rerouting_enabled) and (
+            discover_schema or row_limited_compressed
         ):
-            raise RuntimeError(
-                "Reading compressed data using `byte range` is unsupported"
-            )
-        # Validate the original native source before snapshotting payload.
-        source_size = (
-            source_info._open_file().size
-            if opened_file is None
-            else opened_file.size
-        )
-        if byte_range[0] > source_size:
-            raise ValueError("Invalid byte range offset")
-        if byte_range[0] and header >= 0:
-            raise RuntimeError("byte_range offset with header not supported")
-        source_info, byte_range = snapshot()
-        s3_path = None
-        rerouting_enabled = False
-
-    if isinstance(cudf_dtypes, list) and has_inferred_categories:
-        # Keep positional types for the native parser. Map category metadata
-        # to the labels of the columns it returns after projection.
-        if len(cudf_dtypes) == 1:
-            cudf_dtypes = cudf_dtypes[0]
-            dtype = cudf_dtypes
-        else:
-            column_names = (
-                [] if names is None else [str(name) for name in names]
-            )
-            if discover_schema:
-                # A nonzero byte range can have a different field count from
-                # the first record in the file. Discover from that same range.
-                probe_rows = -1 if any(byte_range) else 0
-                # Unique field names retain one entry per physical column even
-                # when the final parser suppresses duplicate headers.
-                options = reader_options(
-                    probe_rows, 0, byte_range, mangle=True
-                )
-                options.set_names([])
-                detected = plc.io.csv.read_csv(options).column_names()
-                width = len(detected) or len(column_names)
-                if not names:
-                    column_names = cast("list[str]", detected)
-            else:
-                width = len(column_names)
-            if len(cudf_dtypes) != width:
-                raise ValueError(
-                    "Specify data types for all columns in file, or use a dictionary/map"
-                )
-            if selected_positions and (
-                selected_positions[0] < 0 or selected_positions[-1] >= width
+            if (
+                any(byte_range)
+                and c_compression != plc.io.types.CompressionType.NONE
             ):
-                raise ValueError("Usecols do not match columns")
-            if not names and selected_positions and not mangle_dupe_cols:
-                # The final parser gives a selected duplicate its original name.
-                options = reader_options(probe_rows, 0, byte_range)
-                options.set_use_cols_indexes(selected_positions)
-                column_names = cast(
-                    "list[str]", plc.io.csv.read_csv(options).column_names()
+                raise RuntimeError(
+                    "Reading compressed data using `byte range` is unsupported"
                 )
-            if len(column_names) < width:
-                cudf_dtypes = [cudf_dtypes[i] for i in selected_positions]
-            cudf_dtypes = dict(zip(column_names, cudf_dtypes, strict=True))
+            # Validate the original native source before snapshotting payload.
+            source_size = (
+                source_info._open_file().size
+                if opened_file is None
+                else opened_file.size
+            )
+            if byte_range[0] > source_size:
+                raise ValueError("Invalid byte range offset")
+            if byte_range[0] and header >= 0:
+                raise RuntimeError(
+                    "byte_range offset with header not supported"
+                )
+            source_info, byte_range = snapshot()
+            s3_path = None
+            rerouting_enabled = False
 
-    if parse_dates is not None:
-        parse_dates = list(parse_dates)
-    if true_values is not None:
-        true_values = [str(val) for val in true_values]
-    if false_values is not None:
-        false_values = [str(val) for val in false_values]
-    if na_values is not None:
-        na_values = [str(val) for val in na_values]
-
-    def data_options(*, custom_booleans=True):
-        options = reader_options(
-            nrows if nrows is not None else -1, skipfooter, byte_range
-        )
-        if usecols is not None:
-            if positional_usecols:
-                options.set_use_cols_indexes(usecols)
+        if isinstance(cudf_dtypes, list) and has_inferred_categories:
+            # Keep positional types for the native parser. Map category metadata
+            # to the labels of the columns it returns after projection.
+            if len(cudf_dtypes) == 1:
+                cudf_dtypes = cudf_dtypes[0]
+                dtype = cudf_dtypes
             else:
-                options.set_use_cols_names([str(name) for name in usecols])
+                column_names = (
+                    [] if names is None else [str(name) for name in names]
+                )
+                if discover_schema:
+                    # A nonzero byte range can have a different field count from
+                    # the first record in the file. Discover from that same range.
+                    probe_rows = -1 if any(byte_range) else 0
+                    # Unique field names retain one entry per physical column even
+                    # when the final parser suppresses duplicate headers.
+                    options = reader_options(
+                        probe_rows, 0, byte_range, mangle=True
+                    )
+                    options.set_names([])
+                    detected = plc.io.csv.read_csv(options).column_names()
+                    width = len(detected) or len(column_names)
+                    if not names:
+                        column_names = cast("list[str]", detected)
+                else:
+                    width = len(column_names)
+                if len(cudf_dtypes) != width:
+                    raise ValueError(
+                        "Specify data types for all columns in file, or use a dictionary/map"
+                    )
+                if selected_positions and (
+                    selected_positions[0] < 0
+                    or selected_positions[-1] >= width
+                ):
+                    raise ValueError("Usecols do not match columns")
+                if not names and selected_positions and not mangle_dupe_cols:
+                    # The final parser gives a selected duplicate its original name.
+                    options = reader_options(probe_rows, 0, byte_range)
+                    options.set_use_cols_indexes(selected_positions)
+                    column_names = cast(
+                        "list[str]",
+                        plc.io.csv.read_csv(options).column_names(),
+                    )
+                if len(column_names) < width:
+                    cudf_dtypes = [cudf_dtypes[i] for i in selected_positions]
+                cudf_dtypes = dict(zip(column_names, cudf_dtypes, strict=True))
 
         if parse_dates is not None:
-            options.set_parse_dates(parse_dates)
-
-        if hex_cols is not None:
-            options.set_parse_hex(list(hex_cols))
-
-        options.set_dtypes(plc_dtypes)
-
-        if custom_booleans and true_values is not None:
-            options.set_true_values(true_values)
-
-        if custom_booleans and false_values is not None:
-            options.set_false_values(false_values)
-
+            parse_dates = list(parse_dates)
+        if true_values is not None:
+            true_values = [str(val) for val in true_values]
+        if false_values is not None:
+            false_values = [str(val) for val in false_values]
         if na_values is not None:
-            options.set_na_values(na_values)
-        return options
+            na_values = [str(val) for val in na_values]
 
-    options = data_options()
-
-    def read_data():
-        df = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
-
-        if get_option("mode.pandas_compatible") and len(df._column_names) == 0:
-            raise pd.errors.EmptyDataError("No columns to parse from file")
-
-        # libcudf reads the values before cuDF constructs the categories.
-        if isinstance(cudf_dtypes, CategoricalDtype):
-            categorical_columns = dict.fromkeys(df._column_names, cudf_dtypes)
-        elif isinstance(cudf_dtypes, dict):
-            categorical_columns = cudf_dtypes
-        elif isinstance(cudf_dtypes, list):
-            categorical_columns = dict(
-                zip(df._column_names, cudf_dtypes, strict=False)
+        def data_options(*, custom_booleans=True):
+            options = reader_options(
+                nrows if nrows is not None else -1, skipfooter, byte_range
             )
-        else:
-            categorical_columns = {}
-        # Inferred numeric columns may contain nulls for malformed numeric text.
-        # Re-read those categorical columns as strings to distinguish parse
-        # failures from the configured NA tokens without losing their spelling.
-        ambiguous = [
-            name
-            for name, typ in categorical_columns.items()
-            if infer_categorical(typ)
-            and name in df._data
-            and (
-                (
-                    df._data[name].dtype.kind in "iuf"
-                    and df._data[name].null_count
-                )
-                or (
-                    df._data[name].dtype.kind == "b"
-                    and (true_values or false_values)
-                )
-            )
-        ]
-        return df, categorical_columns, ambiguous
+            if usecols is not None:
+                if positional_usecols:
+                    options.set_use_cols_indexes(usecols)
+                else:
+                    options.set_use_cols_names([str(name) for name in usecols])
 
-    df, categorical_columns, ambiguous = read_data()
-    if ambiguous and (s3_path is not None or rerouting_enabled):
-        # Discard the speculative KvikIO read. Column names, inferred types,
-        # and null counts may all differ in the object fetched for recovery.
-        del df
-        source_info, byte_range = snapshot()
+            if parse_dates is not None:
+                options.set_parse_dates(parse_dates)
+
+            if hex_cols is not None:
+                options.set_parse_hex(list(hex_cols))
+
+            options.set_dtypes(plc_dtypes)
+
+            if custom_booleans and true_values is not None:
+                options.set_true_values(true_values)
+
+            if custom_booleans and false_values is not None:
+                options.set_false_values(false_values)
+
+            if na_values is not None:
+                options.set_na_values(na_values)
+            return options
+
         options = data_options()
-        df, categorical_columns, ambiguous = read_data()
-    raw_columns = [n for n in ambiguous if df._data[n].dtype.kind != "b"]
-    bool_columns = [n for n in ambiguous if df._data[n].dtype.kind == "b"]
-    if bool_columns:
-        # pandas tries numbers before custom boolean tokens, including when
-        # the caller assigns boolean meanings to numeric strings.
-        numeric_options = data_options(custom_booleans=False)
-        if not positional_usecols:
-            numeric_options.set_use_cols_names(bool_columns)
-        numeric = DataFrame.from_pylibcudf(
-            plc.io.csv.read_csv(numeric_options)
-        )
-        for name in bool_columns:
-            candidate = numeric._data[name]
+
+        def read_data():
+            df = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
+
             if (
-                candidate.dtype.kind in "iuf"
-                and candidate.null_count == df._data[name].null_count
+                get_option("mode.pandas_compatible")
+                and len(df._column_names) == 0
             ):
-                df._data[name] = candidate
-    if raw_columns:
-        # Preserve positional selection and the full schema width on retries.
-        if not positional_usecols:
-            options.set_use_cols_names(raw_columns)
+                raise pd.errors.EmptyDataError("No columns to parse from file")
 
-        def raw_type(typ):
-            return (
-                plc.DataType(plc.TypeId.STRING)
-                if typ.id() == plc.TypeId.EMPTY
-                else typ
+            # libcudf reads the values before cuDF constructs the categories.
+            if isinstance(cudf_dtypes, CategoricalDtype):
+                categorical_columns = dict.fromkeys(
+                    df._column_names, cudf_dtypes
+                )
+            elif isinstance(cudf_dtypes, dict):
+                categorical_columns = cudf_dtypes
+            elif isinstance(cudf_dtypes, list):
+                categorical_columns = dict(
+                    zip(df._column_names, cudf_dtypes, strict=False)
+                )
+            else:
+                categorical_columns = {}
+            # Inferred numeric columns may contain nulls for malformed numeric text.
+            # Re-read those categorical columns as strings to distinguish parse
+            # failures from the configured NA tokens without losing their spelling.
+            ambiguous = [
+                name
+                for name, typ in categorical_columns.items()
+                if infer_categorical(typ)
+                and name in df._data
+                and (
+                    (
+                        df._data[name].dtype.kind in "iuf"
+                        and df._data[name].null_count
+                    )
+                    or (
+                        df._data[name].dtype.kind == "b"
+                        and (true_values or false_values)
+                    )
+                )
+            ]
+            return df, categorical_columns, ambiguous
+
+        df, categorical_columns, ambiguous = read_data()
+        if ambiguous and (s3_path is not None or rerouting_enabled):
+            # Discard the speculative KvikIO read. Column names, inferred types,
+            # and null counts may all differ in the object fetched for recovery.
+            del df
+            source_info, byte_range = snapshot()
+            options = data_options()
+            df, categorical_columns, ambiguous = read_data()
+        raw_columns = [n for n in ambiguous if df._data[n].dtype.kind != "b"]
+        bool_columns = [n for n in ambiguous if df._data[n].dtype.kind == "b"]
+        if bool_columns:
+            # pandas tries numbers before custom boolean tokens, including when
+            # the caller assigns boolean meanings to numeric strings.
+            numeric_options = data_options(custom_booleans=False)
+            if not positional_usecols:
+                numeric_options.set_use_cols_names(bool_columns)
+            numeric = DataFrame.from_pylibcudf(
+                plc.io.csv.read_csv(numeric_options)
             )
+            for name in bool_columns:
+                candidate = numeric._data[name]
+                if (
+                    candidate.dtype.kind in "iuf"
+                    and candidate.null_count == df._data[name].null_count
+                ):
+                    df._data[name] = candidate
+        if raw_columns:
+            # Preserve positional selection and the full schema width on retries.
+            if not positional_usecols:
+                options.set_use_cols_names(raw_columns)
 
-        options.set_dtypes(
-            {name: raw_type(typ) for name, typ in plc_dtypes.items()}
-            if isinstance(plc_dtypes, dict)
-            else [raw_type(typ) for typ in plc_dtypes]
-        )
-        raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
+            def raw_type(typ):
+                return (
+                    plc.DataType(plc.TypeId.STRING)
+                    if typ.id() == plc.TypeId.EMPTY
+                    else typ
+                )
+
+            options.set_dtypes(
+                {name: raw_type(typ) for name, typ in plc_dtypes.items()}
+                if isinstance(plc_dtypes, dict)
+                else [raw_type(typ) for typ in plc_dtypes]
+            )
+            raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
     if (
         (discover_schema or ambiguous)
         and opened_file is not None

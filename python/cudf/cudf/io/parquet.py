@@ -57,6 +57,9 @@ if TYPE_CHECKING:
     from cudf.core.series import Series
 
 
+_RANGE_INDEX_SCOPE = b"cudf:range_index_scope"
+
+
 BYTE_SIZES = {
     "kb": 1000,
     "mb": 1000000,
@@ -1668,6 +1671,18 @@ def _parquet_fsspec_path(path, storage_options):
     return filesystem, normalized
 
 
+def _parquet_range_fragment(df, options):
+    table = df.to_arrow(preserve_index=None)
+    # Arrow's pandas metadata does not say whether a range refers to this
+    # fragment or the whole input dataset. Record the scope when it is known.
+    metadata = table.schema.metadata | {_RANGE_INDEX_SCOPE: b"fragment"}
+    if (schema := options.get("schema")) is not None:
+        options["schema"] = schema.with_metadata(
+            (schema.metadata or {}) | metadata
+        )
+    return table.replace_schema_metadata(metadata)
+
+
 def _write_metadata_range_fragments(
     df, path, filesystem, max_rows, args, options
 ):
@@ -1680,7 +1695,6 @@ def _write_metadata_range_fragments(
         template = options["basename_template"] = (
             f"{uuid4().hex}-{{i}}.parquet"
         )
-    schema = options.get("schema")
     visitor = options.get("file_visitor")
     collector = options.get("metadata_collector")
     if visitor is not None and collector is not None:
@@ -1745,14 +1759,9 @@ def _write_metadata_range_fragments(
     if not isinstance(backing, pafs.FileSystem):
         backing = pafs.PyFileSystem(pafs.FSSpecHandler(filesystem))
     for number, start in enumerate(range(0, len(df), max_rows)):
-        fragment = df.iloc[start : start + max_rows].to_arrow(
-            preserve_index=None
+        fragment = _parquet_range_fragment(
+            df.iloc[start : start + max_rows], options
         )
-        if schema is not None:
-            options["schema"] = schema.with_metadata(
-                (schema.metadata or {})
-                | {b"pandas": fragment.schema.metadata[b"pandas"]}
-            )
         handler = FragmentHandler(backing, number)
         if visitor is not None or collector is not None:
             options.pop("metadata_collector", None)
@@ -2141,6 +2150,12 @@ def to_parquet(
                     physical_range_field = _available_parquet_range_field(df)
             if physical_range_field is not None:
                 pa_table = df._to_arrow(True, physical_range_field)
+            elif (
+                index is None
+                and df._num_columns
+                and isinstance(df.index, RangeIndex)
+            ):
+                pa_table = _parquet_range_fragment(df, kwargs)
             else:
                 if index is None and df._num_columns == 0:
                     # A zero-column dataset needs a physical field to store rows.
@@ -3026,11 +3041,16 @@ def _num_rows(
     return num_rows if nrows < 0 else min(num_rows, nrows)
 
 
-def _parquet_file_ranges(descriptors, sources, rows_per_file):
-    if len(descriptors) != len(sources) or not any(
-        d["start"] != 0 or d["step"] != 1 or d["name"] is not None
+def _parquet_file_ranges(
+    descriptors, sources, rows_per_file, fragment_scopes, *, row_groups=False
+):
+    if len(descriptors) != len(sources):
+        return None
+    default_ranges = all(
+        d["start"] == 0 and d["step"] == 1 and d["name"] is None
         for d in descriptors
-    ):
+    )
+    if default_ranges and not any(fragment_scopes):
         return None
 
     ranges = [range(d["start"], d["stop"], d["step"]) for d in descriptors]
@@ -3045,7 +3065,17 @@ def _parquet_file_ranges(descriptors, sources, rows_per_file):
             for n in metadata.num_rowgroups_per_file()
         ]
     # Some dataset writers copy the full input range into every fragment.
-    return ranges if [len(r) for r in ranges] == rows_per_file else None
+    if [len(r) for r in ranges] != rows_per_file:
+        return None
+    if default_ranges and not row_groups and not all(fragment_scopes):
+        # Unmarked default ranges historically use dataset row positions.
+        start = 0
+        for i, fragment_scope in enumerate(fragment_scopes):
+            stop = start + rows_per_file[i]
+            if not fragment_scope:
+                ranges[i] = range(start, stop)
+            start = stop
+    return ranges
 
 
 def _slice_parquet_ranges(ranges, skip_rows, nrows):
@@ -3136,8 +3166,12 @@ def _process_metadata(
                 return df
 
             file_ranges = None
-            combine_ranges = (
-                len(per_file_user_data) > 1 and use_pandas_metadata
+            fragment_scopes = [
+                metadata.get(_RANGE_INDEX_SCOPE) == b"fragment"
+                for metadata in per_file_user_data
+            ]
+            combine_ranges = use_pandas_metadata and (
+                len(per_file_user_data) > 1 or any(fragment_scopes)
             )
             if row_groups is not None:
                 import pyarrow.parquet as pq
@@ -3155,6 +3189,8 @@ def _process_metadata(
                         range_descriptors,
                         filepaths_or_buffers,
                         [meta.num_rows for meta in per_file_metadata],
+                        fragment_scopes,
+                        row_groups=True,
                     )
                 filtered_idx = []
                 for i, file_meta in enumerate(per_file_metadata):
@@ -3189,6 +3225,7 @@ def _process_metadata(
                         None
                         if skip_rows or nrows >= 0 or not any(rows_per_file)
                         else rows_per_file,
+                        fragment_scopes,
                     )
                 if file_ranges is None:
                     idx = RangeIndex(skip_rows, skip_rows + len(df))

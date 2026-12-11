@@ -26,6 +26,7 @@
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/fused_for.hpp>
 #include <cudf/io/detail/codec.hpp>
 #include <cudf/lists/lists_column_view.hpp>
 #include <cudf/null_mask.hpp>
@@ -3779,6 +3780,9 @@ class fused_for_plan {
 };
 
 }  // namespace fused_for
+}  // namespace detail
+
+namespace experimental {
 
 std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
                                                        std::span<size_type const> splits,
@@ -3794,7 +3798,7 @@ std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
                "Fused FOR tile size must be a supported power of two");
 
   if (check_inputs(input, splits)) {
-    return fused_for::make_unencoded_results(
+    return detail::fused_for::make_unencoded_results(
       cudf::detail::contiguous_split(input, splits, stream, mr));
   }
 
@@ -3803,7 +3807,8 @@ std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
   auto const num_src_bufs   = count_src_bufs(input.begin(), input.end());
   std::vector<src_buf_info> sources(num_src_bufs);
   setup_source_buf_info(input.begin(), input.end(), sources.data(), sources.data(), stream);
-  auto [buffers, logical_sizes] = fused_for::plan_buffers(input, splits, sources, stream, temp_mr);
+  auto [buffers, logical_sizes] =
+    detail::fused_for::plan_buffers(input, splits, sources, stream, temp_mr);
 
   // Tiles are cut from the buffers before their valid counts are resolved: a buffer's valid count
   // flags it as validity for the copy.
@@ -3826,8 +3831,8 @@ std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
   for (std::size_t partition = 0; partition < num_partitions; ++partition) {
     auto const count = static_cast<std::size_t>(batch_offsets[(partition + 1) * num_src_bufs] -
                                                 batch_offsets[partition * num_src_bufs]);
-    auto const descriptor_bytes = cudf::detail::round_up_safe(count * sizeof(fused_for_segment),
-                                                              fused_for_impl::wire_alignment);
+    auto const descriptor_bytes = cudf::detail::round_up_safe(
+      count * sizeof(detail::fused_for_segment), fused_for_impl::wire_alignment);
     wire_buffers.emplace_back(
       descriptor_bytes + logical_sizes[partition] + count * fused_for_impl::max_segment_padding,
       stream,
@@ -3839,15 +3844,16 @@ std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
 
   std::vector<std::uint8_t const*> src_bufs(num_src_bufs);
   setup_src_buf_data(input.begin(), input.end(), src_bufs.data());
-  auto plan = fused_for::fused_for_plan(buffers,
-                                        batch_offsets,
-                                        options.tile_bytes,
-                                        fused_for::make_storages(input, num_src_bufs),
-                                        src_bufs,
-                                        wire_data,
-                                        segment_bases,
-                                        stream,
-                                        temp_mr);
+  auto plan =
+    detail::fused_for::fused_for_plan(buffers,
+                                      batch_offsets,
+                                      options.tile_bytes,
+                                      detail::fused_for::make_storages(input, num_src_bufs),
+                                      src_bufs,
+                                      wire_data,
+                                      segment_bases,
+                                      stream,
+                                      temp_mr);
   plan.launch(options.tile_bytes, stream);
 
   if (splits.empty()) {
@@ -3869,7 +3875,7 @@ std::vector<packed_columns> contiguous_split_fused_for(table_view const& input,
     CUDF_EXPECTS(wire_sizes[partition] <= wire_buffer.size(),
                  "fused FOR wire output exceeded its allocation");
     wire_buffer.resize(wire_sizes[partition], stream);
-    result.emplace_back(fused_for::make_metadata(
+    result.emplace_back(detail::fused_for::make_metadata(
                           segment_counts[partition], logical_sizes[partition], builder.build()),
                         std::make_unique<rmm::device_buffer>(std::move(wire_buffer)));
   }
@@ -3883,7 +3889,7 @@ packed_columns pack_fused_for(table_view const& input,
 {
   auto result = contiguous_split_fused_for(input, {}, options, stream, mr);
   if (result.empty()) {
-    return packed_columns{fused_for::make_metadata(0, 0, {}),
+    return packed_columns{detail::fused_for::make_metadata(0, 0, {}),
                           std::make_unique<rmm::device_buffer>(0, stream, mr.get_output_mr())};
   }
   return std::move(result.front());
@@ -3914,7 +3920,7 @@ packed_columns decode_fused_for(packed_columns&& input,
   auto const info            = get_fused_for_info(*input.metadata);
   auto const wire_size       = input.gpu_data->size();
   auto const descriptor_size = cudf::detail::round_up_safe(
-    info.segment_count * sizeof(fused_for_segment), fused_for_impl::wire_alignment);
+    info.segment_count * sizeof(detail::fused_for_segment), fused_for_impl::wire_alignment);
   CUDF_EXPECTS(descriptor_size <= wire_size, "fused FOR descriptors exceed the device buffer");
   CUDF_EXPECTS(info.segment_count != 0 || (info.decoded_size == 0 && wire_size == 0),
                "non-empty fused FOR payload has no segments");
@@ -3931,7 +3937,7 @@ packed_columns decode_fused_for(packed_columns&& input,
       decode_segments<<<info.segment_count, fused_for_impl::threads_per_block, 0, stream.get()>>>(
         wire,
         static_cast<std::uint8_t*>(output->data()),
-        reinterpret_cast<fused_for_segment const*>(wire));
+        reinterpret_cast<detail::fused_for_segment const*>(wire));
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 
@@ -3940,6 +3946,10 @@ packed_columns decode_fused_for(packed_columns&& input,
                         input.metadata->begin() + sizeof(fused_for_impl::metadata_header));
   return packed_columns{std::move(input.metadata), std::move(output)};
 }
+
+}  // namespace experimental
+
+namespace detail {
 
 std::vector<packed_table> contiguous_split(cudf::table_view const& input,
                                            std::span<size_type const> splits,

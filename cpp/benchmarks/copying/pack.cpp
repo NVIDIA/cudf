@@ -6,7 +6,7 @@
 #include <benchmarks/common/memory_stats.hpp>
 
 #include <cudf/contiguous_split.hpp>
-#include <cudf/detail/fused_for.hpp>
+#include <cudf/fused_for.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
@@ -100,7 +100,7 @@ void bench_fused_for_pack(nvbench::state& state)
   auto const mem_stats_logger = cudf::memory_stats_logger();
   auto const mr               = cudf::get_current_device_resource_ref();
   state.exec(nvbench::exec_tag::sync, [&](nvbench::launch&) {
-    std::ignore = cudf::detail::pack_fused_for(table_view, {}, stream, mr);
+    std::ignore = cudf::experimental::pack_fused_for(table_view, {}, stream, mr);
   });
 
   state.add_buffer_size(

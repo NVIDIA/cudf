@@ -860,6 +860,8 @@ class GroupBy(Serializable, Reducible, Scannable):
                 )
         if not self._as_index:
             result = result.rename("size").reset_index()
+        if self._selection is not None:
+            return self.grouping._complete_reduction(result, "size")
         return result
 
     @_performance_tracking
@@ -1536,6 +1538,8 @@ class GroupBy(Serializable, Reducible, Scannable):
             # the output, regardless of ``as_index``.
             return self._mimic_pandas_order(result)
 
+        if self._selection is not None:
+            return self.grouping._complete_reduction(result, func)
         return result
 
     def _reduce_numeric_only(self, op: str):
@@ -3918,6 +3922,8 @@ class GroupBy(Serializable, Reducible, Scannable):
         if min_count and min_count > 0:
             counts = self.agg("count")
             result = result.where(counts >= min_count, None)
+        if self._selection is not None:
+            return self.grouping._complete_reduction(result, op)
         return result
 
 
@@ -4498,6 +4504,9 @@ class Grouper:
 
 
 class _Grouping(Serializable):
+    def _complete_reduction(self, result, func):
+        return result
+
     def __init__(
         self,
         obj,

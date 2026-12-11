@@ -555,7 +555,8 @@ def read_csv(
         filepath_or_buffer, BytesIO
     ):
         filepath_or_buffer = filepath_or_buffer.getvalue()
-    source_info = plc.io.SourceInfo([filepath_or_buffer])
+    input_source = plc.io.SourceInfo([filepath_or_buffer])
+    source_info: plc.io.SourceInfo | plc.io.types._OpenedFile = input_source
 
     def reader_options(
         rows, footer, source_range, source=None, *, mangle=mangle_dupe_cols
@@ -663,7 +664,7 @@ def read_csv(
         if local_path is not None:
             # Keep one native handle through header discovery and raw recovery.
             opened_file = snapshot_files.enter_context(
-                closing(source_info._open_file(track_changes=True))
+                closing(input_source._open_file(track_changes=True))
             )
             source_info = opened_file
             rerouted = not opened_file.tracks_changes
@@ -679,7 +680,7 @@ def read_csv(
                 )
             # Validate the original native source before snapshotting payload.
             if opened_file is None:
-                with closing(source_info._open_file()) as native_source:
+                with closing(input_source._open_file()) as native_source:
                     source_size = native_source.size
             else:
                 source_size = opened_file.size

@@ -7,6 +7,7 @@ cdef extern from * nogil:
     """
     #include <cudf/io/datasource.hpp>
 
+    #include <fcntl.h>
     #include <sys/stat.h>
     #include <unistd.h>
 
@@ -22,11 +23,19 @@ cdef extern from * nogil:
     namespace {
 
     /**
-     * @brief Host reads from a borrowed regular-file descriptor. The caller keeps it open.
+     * @brief Host reads from an independently owned duplicate of a regular-file descriptor.
      */
     class file_descriptor_source final : public cudf::io::datasource {
      public:
-      explicit file_descriptor_source(int fd) : _fd(fd) {}
+      explicit file_descriptor_source(int fd) : _fd(::fcntl(fd, F_DUPFD_CLOEXEC, 0))
+      {
+        if (_fd < 0) { throw std::system_error(errno, std::generic_category()); }
+      }
+
+      ~file_descriptor_source() override { ::close(_fd); }
+
+      file_descriptor_source(file_descriptor_source const&) = delete;
+      file_descriptor_source& operator=(file_descriptor_source const&) = delete;
 
       [[nodiscard]] std::size_t size() const override
       {

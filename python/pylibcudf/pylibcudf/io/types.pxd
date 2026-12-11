@@ -7,6 +7,7 @@ from libcpp.memory cimport unique_ptr
 from libcpp.vector cimport vector
 
 from pylibcudf.libcudf.io.data_sink cimport data_sink
+from pylibcudf.libcudf.io.datasource cimport datasource
 from pylibcudf.libcudf.io.types cimport (
     const_byte,
     column_encoding,
@@ -102,6 +103,15 @@ cdef class SourceInfo:
     cdef list byte_sources
     cdef vector[host_span[const_byte]] _hspans
     cdef list device_sources
+
+cdef class _OpenedFile:
+    cdef unique_ptr[datasource] file
+    cdef object local_file
+    cdef object initial_stat
+    cdef object tracked_path
+    cdef int tracked_fd
+
+    cdef object io_lock
 
 cdef class SinkInfo:
     # This vector just exists to keep the unique_ptrs to the sinks alive

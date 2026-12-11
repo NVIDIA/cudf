@@ -3679,6 +3679,8 @@ class DatetimeIndex(Index):
 
     def __getitem__(self, index):
         value = super().__getitem__(index)
+        if isinstance(index, slice) and self._freq is not None:
+            value._freq = self._freq * (index.step or 1)
         if isinstance(value, np.datetime64):
             return pd.Timestamp(value)
         return value

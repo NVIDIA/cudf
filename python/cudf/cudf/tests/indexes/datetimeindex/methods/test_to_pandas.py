@@ -1,7 +1,8 @@
-# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -84,3 +85,16 @@ def test_to_pandas_single_element_with_freq_falls_back_to_cached(freq):
     actual = gidx.to_pandas()
     assert actual.freq == pidx.freq
     assert_eq(actual, pidx)
+
+
+@pytest.mark.parametrize("freq", ["D", "ME"])
+@pytest.mark.parametrize("timezone", [None, "US/Pacific"])
+@pytest.mark.parametrize(
+    "indexer", [slice(1, 4), slice(None, None, -2), slice(1, 1)]
+)
+def test_slice_retains_frequency(freq, timezone, indexer):
+    source = pd.date_range("2005-04-01", periods=8, freq=freq, tz=timezone)
+    expected = source[indexer]
+    actual = cudf.from_pandas(source)[indexer]
+    assert actual.freq == expected.freq
+    assert actual.to_arrow().equals(pa.Array.from_pandas(expected))

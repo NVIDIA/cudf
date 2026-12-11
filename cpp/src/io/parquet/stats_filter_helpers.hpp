@@ -378,12 +378,13 @@ class stats_caster_base {
       }
     }
 
-    // Use `host_span` instead of `std::span` for `host_chars` so that the pinned memory property
+    // Copies the host strings to device as chars, offsets and sizes buffers. Use `host_span`
+    // instead of `std::span` for `host_chars` so that the pinned memory property
     // used by the SM copy is not lost.
     static inline std::tuple<cuda::device_buffer<char>,
                              cuda::device_buffer<size_type>,
                              cuda::device_buffer<size_type>>
-    make_strings_children(std::span<cudf::string_view const> host_strings,
+    make_strings_children(cudf::host_span<cudf::string_view const> host_strings,
                           cudf::host_span<char const> host_chars,
                           cuda::stream_ref stream,
                           cudf::memory_resources mr)

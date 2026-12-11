@@ -141,3 +141,28 @@ def test_strftime_mixed_astronomical_years(unit, fmt):
         pd.testing.assert_index_equal(
             actual.strftime(fmt).to_pandas(), expected.strftime(fmt)
         )
+
+        if PANDAS_GE_31:
+            pd.testing.assert_index_equal(
+                actual[4:5].strftime(fmt).to_pandas(),
+                expected[4:5].strftime(fmt),
+            )
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="%N was added in pandas 3.1")
+@pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
+@pytest.mark.parametrize("timezone", [None, "America/New_York"])
+def test_strftime_nanoseconds(unit, timezone):
+    values = np.array(
+        [
+            "1969-12-31T23:59:59.123456789",
+            "2024-05-06T08:09:10.987654321",
+            "NaT",
+        ],
+        dtype=f"M8[{unit}]",
+    )
+    expected = pd.Series(pd.DatetimeIndex(values, tz=timezone))
+    actual = cudf.from_pandas(expected)
+    with cudf.option_context("mode.pandas_compatible", True):
+        for fmt in ("%H:%M:%S.%N/%%N/%%%N", "%N %z" if timezone else "%N"):
+            assert_eq(expected.dt.strftime(fmt), actual.dt.strftime(fmt))

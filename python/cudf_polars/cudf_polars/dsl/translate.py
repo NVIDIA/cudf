@@ -99,8 +99,16 @@ def _align_decimal_float_for_comparison(
 
 def _contains_array_input(expression: expr.Expr) -> bool:
     """Return whether an expression consumes an Array-typed input."""
+    # Array columns that are direct inputs of an ArrayFunction are consumed by it.
+    allowed = {
+        id(child)
+        for node in traversal([expression])
+        if isinstance(node, expr.ArrayFunction)
+        for child in node.children
+        if isinstance(child, expr.Col)
+    }
     return any(
-        _contains_dtype(node.dtype.polars_type, (pl.Array,))
+        _contains_dtype(node.dtype.polars_type, (pl.Array,)) and id(node) not in allowed
         for node in traversal([expression])
     )
 
@@ -1550,6 +1558,16 @@ def _translate_function(
             expr.StructFunction.Name.from_polars(name),
             options,
             *(translator.translate_expr(n=n, schema=schema) for n in node.input),
+        )
+    elif isinstance(name, plrs._expr_nodes.ArrayFunction):
+        return expr.ArrayFunction(
+            dtype,
+            expr.ArrayFunction.Name.from_polars(name),
+            options,
+            *(
+                translator.translate_expr(n=n, schema=schema, allow_passthrough=True)
+                for n in node.input
+            ),
         )
     elif isinstance(name, plrs._expr_nodes.ListFunction):
         # Unwrapping an implode in group_by or rolling turns its list input

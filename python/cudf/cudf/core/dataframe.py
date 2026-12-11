@@ -492,9 +492,13 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                 and all(is_scalar(item) for item in value)
             ):
                 if not columns_df._num_columns:
-                    raise ValueError("cannot set a frame with no defined columns")
+                    raise ValueError(
+                        "cannot set a frame with no defined columns"
+                    )
                 if len(value) != columns_df._num_columns:
-                    raise ValueError("cannot set a row with mismatched columns")
+                    raise ValueError(
+                        "cannot set a row with mismatched columns"
+                    )
                 self.append_new_row(key, value, columns_df=columns_df)
 
             elif isinstance(value, cudf.DataFrame):
@@ -695,7 +699,7 @@ class _DataFrameIlocIndexer(_DataFrameIndexer):
                 elif (
                     len(columns_df._column_names) == 1
                     and not _is_scalar_or_zero_d_array(key[0])
-                    and len(value) == len(self._frame.iloc[key[0]])
+                    and len(value) == len(columns_df.iloc[key[0]])
                 ):
                     col = next(iter(columns_df._column_names))
                     self._frame[col].iloc[key[0]] = value
@@ -4238,9 +4242,15 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                         ),
                         verify=False,
                     )
+                    self._data = ca
+                elif self._data.multiindex:
+                    # The first labels determine the level dtypes, while the
+                    # empty axis already specifies the number and names of levels.
+                    self._data = ColumnAccessor(
+                        {}, multiindex=True, level_names=self._data.level_names
+                    )
                 else:
-                    ca = ColumnAccessor({})
-                self._data = ca
+                    self._data = ColumnAccessor({})
                 self._index = RangeIndex(length)
 
         elif isinstance(value, (pd.Series, Series)):

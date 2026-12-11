@@ -218,6 +218,21 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, size_type> bitmask_and(
   table_view const& view, cuda::stream_ref stream, cudf::memory_resources mr);
 
 /**
+ * @brief Builds a bitmask in which a row is valid only if it contains no null.
+ *
+ * A row contains a null if it is null in a column or in a struct field at any struct nesting
+ * level. Nulls inside lists are not considered.
+ *
+ * @param input The table to build the bitmask for
+ * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Device memory resource used to allocate the bitmask
+ * @return The buffer owning the bitmask, empty when a null mask of `input` is used as is, and a
+ * pointer to the bitmask, null when `input` has no rows or no column or struct field with nulls
+ */
+std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_row_bitmask(
+  table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr);
+
+/**
  * @copydoc cudf::segmented_bitmask_and
  */
 std::pair<std::vector<std::unique_ptr<cuda::device_buffer<cudf::bitmask_type>>>,

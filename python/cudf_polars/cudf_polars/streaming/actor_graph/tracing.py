@@ -14,6 +14,7 @@ if TYPE_CHECKING:
     from collections.abc import Sequence
 
     from cudf_streaming.table_chunk import TableChunk
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -118,6 +119,7 @@ async def send_chunk(
     sequence_number: int,
     *,
     tracer: ActorTracer | None,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """
     Trace and send a TableChunk.
@@ -134,7 +136,13 @@ async def send_chunk(
         The sequence number of the chunk.
     tracer
         The tracer to use to trace the chunk.
+    reservation_context
+        Attribution for reservations made to spill the queued message.
     """
     if tracer is not None:
         tracer.add_chunk(chunk=chunk)
-    await ch_out.send(context, Message(sequence_number, chunk))
+    await ch_out.send(
+        context,
+        Message(sequence_number, chunk),
+        reservation_context=reservation_context,
+    )

@@ -41,7 +41,9 @@ async def _test_allgather(engine) -> None:
     # Insert tables into AllGatherManager
     with ThreadPoolExecutor(max_workers=1) as executor:
         ir_context = IRExecutionContext(executor)
-        async with AllGatherManager(context, comm, 0) as allgather:
+        async with AllGatherManager(
+            context, comm, 0, reservation_context=None
+        ) as allgather:
             with allgather.inserting() as inserter:
                 for i, table in enumerate(tables):
                     await inserter.insert(
@@ -72,7 +74,9 @@ def test_allgather(spmd_engine) -> None:
 async def _test_allgather_chunks(engine) -> None:
     context = engine.context
     stream = context.br().stream_pool.get_stream()
-    async with AllGatherManager(context, engine.comm, 0) as allgather:
+    async with AllGatherManager(
+        context, engine.comm, 0, reservation_context=None
+    ) as allgather:
         with allgather.inserting() as inserter:
             for i in range(1, 4):
                 size = 3 * engine.comm.rank + i
@@ -108,11 +112,13 @@ async def _test_allgather_reduce(engine) -> None:
     comm = engine.comm
 
     # Test with a single value
-    (result,) = await allgather_reduce(context, comm, 0, 42)
+    (result,) = await allgather_reduce(context, comm, 0, 42, reservation_context=None)
     assert result == 42  # Single rank, so sum is just the local value
 
     # Test with multiple values
-    results = await allgather_reduce(context, comm, 1, 10, 20, 30)
+    results = await allgather_reduce(
+        context, comm, 1, 10, 20, 30, reservation_context=None
+    )
     assert results == (10, 20, 30)  # Single rank, so sums are just the local values
 
 

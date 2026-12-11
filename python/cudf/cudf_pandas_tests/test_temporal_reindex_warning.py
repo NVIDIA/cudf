@@ -74,17 +74,24 @@ def test_populated_arrow_timezone_series_preserves_dtype_and_offsets(unit):
 
 
 @pytest.mark.parametrize("box", ["series", "frame", "index"])
-def test_explicit_arrow_timezone_cast_preserves_offsets(box):
-    dtype = pd.ArrowDtype(pa.timestamp("ms", "Europe/Berlin"))
-    timestamp = pd.Timestamp("2020-10-25 01:00", tz="Europe/Berlin")
+@pytest.mark.parametrize("populated", [False, True])
+def test_explicit_arrow_timezone_cast_preserves_offsets(box, populated):
+    zone = "Europe/Berlin"
+    dtype = pd.ArrowDtype(pa.timestamp("ms", zone))
+    timestamp = (
+        pd.Timestamp("2020-10-25 01:00", tz=zone) if populated else None
+    )
+    source_dtype = pd.DatetimeTZDtype("us", zone)
     output = []
     for module in (pd, xpd):
-        source = (
-            module.Index([timestamp])
-            if box == "index"
-            else module.Series([timestamp])
-        )
+        constructor = module.Index if box == "index" else module.Series
+        source = constructor([timestamp], dtype=source_dtype)
         if box == "frame":
             source = source.to_frame()
-        output.append(source.astype(dtype).astype(str))
+        result = source.astype(dtype)
+        if module is xpd:
+            # Populated Arrow timestamps delegate for offset-aware formatting.
+            expected_state = _State.SLOW if populated else _State.FAST
+            assert result._fsproxy_state is expected_state
+        output.append(result.astype(str))
     assert_eq(output[0], output[1]._fsproxy_slow)

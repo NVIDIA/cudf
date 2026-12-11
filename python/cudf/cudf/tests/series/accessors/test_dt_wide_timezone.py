@@ -91,3 +91,20 @@ def test_localize_uses_historical_transitions_for_stored_utc(zone, unit):
         .equals(pa.Array.from_pandas(expected).cast(pa.int64()))
     )
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("unit", ["s", "ms", "us"])
+@pytest.mark.parametrize(
+    "fmt,expected",
+    [
+        ("%m-%d", ["03-15", None, "01-02"]),
+        ("%Y-%m-%d", ["-0044-03-15", None, "0001-01-02"]),
+    ],
+)
+def test_format_negative_years_native(unit, fmt, expected):
+    values = np.array(
+        ["-0044-03-15", "NaT", "0001-01-02"], dtype=f"M8[{unit}]"
+    )
+    assert (
+        cudf.Series(values).dt.strftime(fmt).to_arrow().to_pylist() == expected
+    )

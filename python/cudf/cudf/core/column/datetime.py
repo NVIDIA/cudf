@@ -696,11 +696,19 @@ class DatetimeColumn(TemporalBaseColumn):
     def strftime(self, format: str, dtype: DtypeObj) -> StringColumn:
         if len(self) == 0:
             return super().strftime(format, dtype)
-        if self.time_unit != "ns" and self.null_count < len(self):
+        if (
+            cudf.get_option("mode.pandas_compatible")
+            and self.time_unit != "ns"
+            and self.null_count < len(self)
+            and not (
+                PANDAS_GE_31 and re.fullmatch(r"(?:[^%]|%[%mdHMS])*", format)
+            )
+        ):
             unit = cast('Literal["s", "ms", "us"]', self.time_unit)
             lower = int(np.datetime64("0000-01-01", unit).astype(np.int64))
             if self._calendar_time.astype(np.dtype(np.int64)).min() < lower:
-                # The libcudf formatter cannot safely render negative years.
+                # pandas uses different year padding and restricts some
+                # directives for dates outside the Python datetime range.
                 raise NotImplementedError(
                     "Formatting dates before year 0 is not supported"
                 )

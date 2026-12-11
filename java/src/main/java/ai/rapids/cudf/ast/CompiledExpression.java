@@ -15,6 +15,8 @@ import org.slf4j.LoggerFactory;
 
 import java.util.Objects;
 
+import static ai.rapids.cudf.ast.References.reachabilityFence;
+
 /** This class wraps a native compiled AST and must be closed to avoid native memory leaks. */
 public class CompiledExpression implements AutoCloseable {
   enum CompilationMode {
@@ -212,7 +214,7 @@ public class CompiledExpression implements AutoCloseable {
     return getJitExpressionArgs(expressions);
   }
 
-  private static JitExpressionArgs getJitExpressionArgs(CompiledExpression[] expressions) {
+  static JitExpressionArgs getJitExpressionArgs(CompiledExpression[] expressions) {
     CompiledExpression[] expressionRefs = requireExpressions(expressions).clone();
 
     long[] nativeHandles = new long[expressionRefs.length];
@@ -237,7 +239,7 @@ public class CompiledExpression implements AutoCloseable {
     return expressions;
   }
 
-  private static long[] getColumnViewHandles(ColumnView[] columns) {
+  static long[] getColumnViewHandles(ColumnView[] columns) {
     if (Objects.requireNonNull(columns, "columns").length == 0) {
       throw new IllegalArgumentException("At least one column is required");
     }
@@ -264,14 +266,6 @@ public class CompiledExpression implements AutoCloseable {
       throw new IllegalStateException("Expression is closed");
     }
     return handle;
-  }
-
-  static void reachabilityFence(Object object) {
-    if (object != null) {
-      synchronized (object) {
-        // The monitor operation is a Java 8 reachability fence.
-      }
-    }
   }
 
   @Override

@@ -341,7 +341,7 @@ std::pair<std::unique_ptr<table>, std::unique_ptr<table>> groupby::shift(
                      offsets[i],
                      fill_values[i].get(),
                      stream,
-                     mr.get_output_mr());
+                     mr);
                  });
 
   return std::pair(helper().grouped_keys(stream, mr),

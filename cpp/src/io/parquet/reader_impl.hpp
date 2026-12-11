@@ -478,8 +478,8 @@ class reader_impl {
    */
   [[nodiscard]] bool uses_custom_row_bounds(read_mode mode) const
   {
-    // TODO: `read_mode` is hardcoded to `true` when `read_mode::CHUNKED_READ` to enforce
-    // `compute_page_sizes()` computation for all remaining chunks.
+    // Chunked reads always report custom row bounds so that `compute_page_sizes()` runs for all
+    // remaining chunks
     return (mode == read_mode::READ_ALL)
              ? (_options.num_rows.has_value() or _options.skip_rows != 0)
              : true;
@@ -625,11 +625,9 @@ class reader_impl {
   // Parquet-dict → DICTIONARY32 transcode.
   std::vector<bool> _dict_transcode_eligible;
 
-  // LIBCUDF_PARQUET_NZ_MAP selector is fixed for the reader lifetime so
-  // every pass and output chunk agrees on which nz map consumer kinds may
-  // be selected. Read here rather than in a constructor body because
-  // `hybrid_scan_reader_impl` reaches this class through the default constructor.
-  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", false)};
+  // LIBCUDF_PARQUET_NZ_MAP=0 turns off the nz map. Read here rather than in a constructor body
+  // because `hybrid_scan_reader_impl` reaches this class through the default constructor.
+  bool _nz_map_enabled{cudf::detail::get_bool_env_or("LIBCUDF_PARQUET_NZ_MAP", true)};
 };
 
 }  // namespace cudf::io::parquet::detail

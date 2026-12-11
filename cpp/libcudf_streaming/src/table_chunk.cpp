@@ -7,15 +7,15 @@
 
 #include <cudf_streaming/table_chunk.hpp>
 
-#include <rmm/mr/per_device_resource.hpp>
-
 #include <rapidsmpf/cuda_stream.hpp>
 #include <rapidsmpf/memory/buffer.hpp>
+#include <rapidsmpf/memory/spill_events.hpp>
 #include <rapidsmpf/statistics.hpp>
 #include <rapidsmpf/stream_ordered_timing.hpp>
 #include <rapidsmpf/streaming/core/lineariser.hpp>
 
 #include <cassert>
+#include <chrono>
 #include <memory>
 
 namespace cudf_streaming {
@@ -75,11 +75,11 @@ table_chunk pack_into_reservation(table_chunk const& chunk,
     std::move(packed_columns.metadata),
     br->move(std::move(packed_columns.gpu_data), chunk.stream()));
   if (spill) {
-    // `BufferResource::move` records leaving device memory as a spill.
+    // `BufferResource::move` tracks spill residence time. The container records
+    // the spill event once it has committed the new chunk.
     packed_data->data = br->move(std::move(packed_data->data), reservation);
   } else {
-    // Copied rather than moved, since moving the intermediate buffer out of device
-    // memory would be recorded as a spill.
+    // Copying does not start a spill residence interval for the intermediate buffer.
     auto const nbytes = packed_data->data->size;
     auto host         = br->make_buffer(nbytes, chunk.stream(), reservation);
     rapidsmpf::buffer_copy(br->statistics(), *host, *packed_data->data, nbytes);
@@ -96,7 +96,7 @@ table_chunk::table_chunk(std::unique_ptr<cudf::table> table, cuda::stream_ref st
   RAPIDSMPF_EXPECTS(table_ != nullptr, "table pointer cannot be null", std::invalid_argument);
   table_view_ = table_->view();
   data_alloc_size_[static_cast<std::size_t>(rapidsmpf::MemoryType::DEVICE)] =
-    cudf::packed_size(*table_view_, stream_, rmm::mr::get_current_device_resource_ref());
+    cudf::packed_size(*table_view_, stream_);
   make_available_cost_ = 0;
 }
 
@@ -110,7 +110,7 @@ table_chunk::table_chunk(cudf::table_view table_view,
     is_spillable_{static_cast<bool>(exclusive_view)}
 {
   data_alloc_size_[static_cast<std::size_t>(rapidsmpf::MemoryType::DEVICE)] =
-    cudf::packed_size(table_view, stream_, rmm::mr::get_current_device_resource_ref());
+    cudf::packed_size(table_view, stream_);
   make_available_cost_ = 0;
 }
 
@@ -181,9 +181,19 @@ table_chunk table_chunk::make_available(rapidsmpf::MemoryReservation& reservatio
   RAPIDSMPF_EXPECTS(reservation.mem_type() == rapidsmpf::MemoryType::DEVICE,
                     "device memory reservation is required");
   RAPIDSMPF_EXPECTS(packed_data_ != nullptr, "packed data pointer cannot be null");
+  auto* br          = reservation.br();
   auto packed_data  = std::move(packed_data_);
-  packed_data->data = reservation.br()->move(std::move(packed_data->data), reservation);
-  return table_chunk{std::move(packed_data)};
+  auto const source = packed_data->data->mem_type();
+  auto const nbytes = packed_data->data->size;
+  auto const start  = std::chrono::steady_clock::now();
+  packed_data->data = br->move(std::move(packed_data->data), reservation);
+  auto available    = table_chunk{std::move(packed_data)};
+  rapidsmpf::SpillRecorder{*br, {.trigger = reservation.reservation_context()}}.record(
+    {.source_type      = source,
+     .destination_type = rapidsmpf::MemoryType::DEVICE,
+     .bytes            = nbytes,
+     .start            = start});
+  return available;
 }
 
 table_chunk table_chunk::make_available(rapidsmpf::MemoryReservation&& reservation)
@@ -281,7 +291,9 @@ table_chunk table_chunk::move(rapidsmpf::MemoryReservation& reservation)
   table_chunk src               = std::move(*this);
   rapidsmpf::BufferResource* br = reservation.br();
   if (src.packed_data_ != nullptr) {
-    // `BufferResource::move` records leaving device memory as a spill.
+    if (reservation.mem_type() == rapidsmpf::MemoryType::DEVICE && !src.is_available()) {
+      return src.make_available(reservation);
+    }
     auto packed_data  = std::move(src.packed_data_);
     packed_data->data = br->move(std::move(packed_data->data), reservation);
     return table_chunk{std::move(packed_data)};

@@ -449,13 +449,13 @@ CUDF_KERNEL void __launch_bounds__(block_size)
   if (t == 0) { frag[blockIdx.x] = s->frag; }
 }
 
-// blockDim {128,1,1}
-CUDF_KERNEL void __launch_bounds__(128)
+// blockDim {encode_block_size,1,1}
+CUDF_KERNEL void __launch_bounds__(encode_block_size)
   gpuInitFragmentStats(device_span<statistics_group> groups,
                        device_span<PageFragment const> fragments)
 {
   uint32_t const lane_id = threadIdx.x & WARP_MASK;
-  uint32_t const frag_id = blockIdx.x * 4 + (threadIdx.x / cudf::detail::warp_size);
+  uint32_t const frag_id = blockIdx.x * num_encode_warps + (threadIdx.x / cudf::detail::warp_size);
   if (frag_id < fragments.size()) {
     if (lane_id == 0) {
       statistics_group g;
@@ -556,8 +556,8 @@ __device__ size_t delta_data_len(Type physical_type,
   return header_size + num_blocks * num_dbp_blocks * block_size + char_data_len;
 }
 
-// blockDim {128,1,1}
-CUDF_KERNEL void __launch_bounds__(128)
+// blockDim {encode_block_size,1,1}
+CUDF_KERNEL void __launch_bounds__(encode_block_size)
   gpuInitPages(device_2dspan<EncColumnChunk> chunks,
                device_span<EncPage> pages,
                device_span<size_type> page_sizes,
@@ -586,6 +586,7 @@ CUDF_KERNEL void __launch_bounds__(128)
 
   // Max page header size excluding statistics
   auto const max_data_page_hdr_size = write_v2_headers ? MAX_V2_HDR_SIZE : MAX_V1_HDR_SIZE;
+  auto const aligned = [page_align](auto value) { return cuda::round_up(value, page_align); };
 
   if (t == 0) {
     col_g  = col_desc[blockIdx.x];
@@ -644,7 +645,7 @@ CUDF_KERNEL void __launch_bounds__(128)
         page_g.max_lvl_size    = 0;
         page_g.comp_data_size  = 0;
         page_g.is_compressed   = false;
-        page_g.max_hdr_size    = cuda::round_up<uint32_t>(MAX_V1_HDR_SIZE, page_align);
+        page_g.max_hdr_size    = aligned(static_cast<uint32_t>(MAX_V1_HDR_SIZE));
         page_g.max_data_size   = ck_g.uniq_data_size;
         page_g.data_size       = ck_g.uniq_data_size;
         page_g.start_row       = cur_row;
@@ -652,11 +653,10 @@ CUDF_KERNEL void __launch_bounds__(128)
         page_g.num_leaf_values = ck_g.num_dict_entries;
         page_g.num_values      = ck_g.num_dict_entries;  // TODO: shouldn't matter for dict page
         page_g.dict_rle_bits   = ck_g.dict_rle_bits;     // TODO: shouldn't matter for dict page
-        page_offset += cuda::round_up(page_g.max_hdr_size + page_g.max_data_size, page_align);
+        page_offset += aligned(page_g.max_hdr_size + page_g.max_data_size);
         if (not comp_page_sizes.empty()) {
           // Pad to `page_align` so the next page's compressor output stays aligned
-          comp_page_offset +=
-            cuda::round_up(page_g.max_hdr_size + comp_page_sizes[ck_g.first_page], page_align);
+          comp_page_offset += aligned(page_g.max_hdr_size + comp_page_sizes[ck_g.first_page]);
           page_g.comp_data_size = comp_page_sizes[ck_g.first_page + num_pages];
         }
         page_headers_size += page_g.max_hdr_size;
@@ -775,7 +775,7 @@ CUDF_KERNEL void __launch_bounds__(128)
             }
             page_g.max_hdr_size += stats_hdr_len;
           }
-          page_g.max_hdr_size = cuda::round_up(page_g.max_hdr_size, page_align);
+          page_g.max_hdr_size = aligned(page_g.max_hdr_size);
           page_g.page_data    = ck_g.uncompressed_bfr + page_offset;
           if (not comp_page_sizes.empty()) {
             page_g.compressed_data = ck_g.compressed_bfr + comp_page_offset;
@@ -790,9 +790,8 @@ CUDF_KERNEL void __launch_bounds__(128)
           auto const rep_level_size = max_RLE_page_size(col_g.num_rep_level_bits(), values_in_page);
           // V2 headers keep the level data outside the page payload, so it is padded out to
           // `page_align`. Store in a local size_t until page size has been validated below.
-          size_t const lvl_size =
-            write_v2_headers ? cuda::round_up<size_t>(def_level_size + rep_level_size, page_align)
-                             : def_level_size + rep_level_size;
+          size_t const lvl_size = write_v2_headers ? aligned(def_level_size + rep_level_size)
+                                                   : def_level_size + rep_level_size;
           // get a different bound if using delta encoding
           if (is_use_delta) {
             auto const delta_len = delta_data_len(
@@ -817,7 +816,7 @@ CUDF_KERNEL void __launch_bounds__(128)
           page_g.max_data_size    = static_cast<uint32_t>(max_data_size);
           pagestats_g.start_chunk = ck_g.first_fragment + page_start;
           pagestats_g.num_chunks  = page_g.num_fragments;
-          page_offset += cuda::round_up(page_g.max_hdr_size + page_g.max_data_size, page_align);
+          page_offset += aligned(page_g.max_hdr_size + page_g.max_data_size);
           // if encoding delta_byte_array, need to allocate some space for scratch data.
           // if there are leaf nulls, we need space for a mapping array:
           //   sizeof(size_type) * num_leaf_values
@@ -837,9 +836,8 @@ CUDF_KERNEL void __launch_bounds__(128)
             // V2 does not include level data in compressed size estimate. The max compressed size
             // need not be a multiple of `page_align`, so pad it to keep the compressor output of
             // the next page or column chunk aligned.
-            comp_page_offset += cuda::round_up(page_g.max_hdr_size + page_g.max_lvl_size +
-                                                 comp_page_sizes[ck_g.first_page + num_pages],
-                                               page_align);
+            comp_page_offset += aligned(page_g.max_hdr_size + page_g.max_lvl_size +
+                                        comp_page_sizes[ck_g.first_page + num_pages]);
           }
           page_headers_size += page_g.max_hdr_size;
           max_page_data_size = cuda::std::max(max_page_data_size, page_g.max_data_size);
@@ -893,7 +891,7 @@ CUDF_KERNEL void __launch_bounds__(128)
     __syncwarp();
     if (!t) {
       if (ck_g.ck_stat_size == 0 && ck_g.stats) {
-        uint32_t ck_stat_size = cuda::round_up(48 + 2 * ck_max_stats_len, page_align);
+        uint32_t ck_stat_size = aligned(48 + 2 * ck_max_stats_len);
         page_offset += ck_stat_size;
         comp_page_offset += ck_stat_size;
         ck_g.ck_stat_size = ck_stat_size;
@@ -1062,8 +1060,7 @@ inline __device__ void PackLiteralsRoundRobin(
 {
   // Scratch space to temporarily write to. Needed because we will use atomics to write 32 bit
   // words but the destination mem may not be a multiple of 4 bytes.
-  // TODO (dm): This assumes blockdim = 128. Reduce magic numbers.
-  constexpr uint32_t NUM_THREADS  = 128;  // this needs to match gpuEncodePages block_size parameter
+  constexpr uint32_t NUM_THREADS  = encode_block_size;
   constexpr uint32_t NUM_BYTES    = (NUM_THREADS * MAX_DICT_BITS) >> 3;
   constexpr uint32_t SCRATCH_SIZE = NUM_BYTES / sizeof(uint32_t);
   __shared__ uint32_t scratch[SCRATCH_SIZE];
@@ -1480,7 +1477,8 @@ __device__ void finish_page_encode(state_buf* s,
                                    device_span<device_span<uint8_t const>> comp_in,
                                    device_span<device_span<uint8_t>> comp_out,
                                    device_span<codec_exec_result> comp_results,
-                                   bool write_v2_headers)
+                                   bool write_v2_headers,
+                                   kernel_error::pointer error_code)
 {
   auto const t = threadIdx.x;
 
@@ -1541,11 +1539,14 @@ __device__ void finish_page_encode(state_buf* s,
   if (t == 0) {
     // only need num_nulls for v2 data page headers
     if (write_v2_headers) { s->page.num_nulls = s->page.num_values - s->page.num_valid; }
-    uint8_t const* const base   = s->page.page_data + s->page.max_hdr_size;
-    auto const actual_data_size = static_cast<uint32_t>(end_ptr - base);
+    uint8_t const* const base = s->page.page_data + s->page.max_hdr_size;
+    auto actual_data_size     = static_cast<uint32_t>(end_ptr - base);
     if (actual_data_size > s->page.max_data_size) {
-      // FIXME(ets): this needs to do error propagation back to the host
-      CUDF_UNREACHABLE("detected possible page data corruption");
+      // Clamp so compression and gather stay in bounds. The encoder already wrote past the buffer,
+      // so the host must fail the write.
+      set_error(static_cast<kernel_error::value_type>(encode_error::PAGE_DATA_OVERRUN), error_code);
+      end_ptr          = base + s->page.max_data_size;
+      actual_data_size = s->page.max_data_size;
     }
     if (s->page.is_v2()) {
       auto const d_base = base + s->page.max_lvl_size;
@@ -1600,7 +1601,8 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
                  device_span<device_span<uint8_t>> comp_out,
                  device_span<codec_exec_result> comp_results,
                  bool write_v2_headers,
-                 bool is_split_stream)
+                 bool is_split_stream,
+                 kernel_error::pointer error_code)
 {
   __shared__ __align__(8) page_enc_state_s<0> state_g;
   using block_scan = cub::BlockScan<uint32_t, block_size>;
@@ -1823,7 +1825,7 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
   if (is_split_stream and t == 0) { s->cur += (dtype_len_out - 1) * s->page.num_valid; }
   __syncthreads();
   finish_page_encode<block_size>(
-    s, s->cur, pages, comp_in, comp_out, comp_results, write_v2_headers);
+    s, s->cur, pages, comp_in, comp_out, comp_results, write_v2_headers, error_code);
 }
 
 // DICTIONARY page data encoder
@@ -1834,7 +1836,8 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
                      device_span<device_span<uint8_t const>> comp_in,
                      device_span<device_span<uint8_t>> comp_out,
                      device_span<codec_exec_result> comp_results,
-                     bool write_v2_headers)
+                     bool write_v2_headers,
+                     kernel_error::pointer error_code)
 {
   __shared__ __align__(8) rle_page_enc_state_s state_g;
   using block_scan = cub::BlockScan<uint32_t, block_size>;
@@ -1866,7 +1869,6 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
     return dtype_len_out;
   }();
 
-  // TODO assert dict_bits >= 0
   auto const dict_bits = (physical_type == Type::BOOLEAN) ? 1
                          : (s->ck.use_dictionary and s->page.page_type != PageType::DICTIONARY_PAGE)
                            ? s->page.dict_rle_bits  // Use `page.dict_rle_bits` for data pages
@@ -1950,7 +1952,7 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
   }
 
   finish_page_encode<block_size>(
-    s, s->cur, pages, comp_in, comp_out, comp_results, write_v2_headers);
+    s, s->cur, pages, comp_in, comp_out, comp_results, write_v2_headers, error_code);
 }
 
 // DELTA_BINARY_PACKED page data encoder
@@ -1960,7 +1962,8 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
   gpuEncodeDeltaBinaryPages(device_span<EncPage> pages,
                             device_span<device_span<uint8_t const>> comp_in,
                             device_span<device_span<uint8_t>> comp_out,
-                            device_span<codec_exec_result> comp_results)
+                            device_span<codec_exec_result> comp_results,
+                            kernel_error::pointer error_code)
 {
   // block of shared memory for value storage and bit packing
   __shared__ uleb128_t delta_shared[delta::buffer_size + delta::block_size];
@@ -2053,7 +2056,8 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
     }
   }
 
-  finish_page_encode<block_size>(s, delta_ptr, pages, comp_in, comp_out, comp_results, true);
+  finish_page_encode<block_size>(
+    s, delta_ptr, pages, comp_in, comp_out, comp_results, true, error_code);
 }
 
 // DELTA_LENGTH_BYTE_ARRAY page data encoder
@@ -2063,7 +2067,8 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
   gpuEncodeDeltaLengthByteArrayPages(device_span<EncPage> pages,
                                      device_span<device_span<uint8_t const>> comp_in,
                                      device_span<device_span<uint8_t>> comp_out,
-                                     device_span<codec_exec_result> comp_results)
+                                     device_span<codec_exec_result> comp_results,
+                                     kernel_error::pointer error_code)
 {
   // block of shared memory for value storage and bit packing
   __shared__ uleb128_t delta_shared[delta::buffer_size + delta::block_size];
@@ -2182,7 +2187,7 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
     output_ptr, first_string, string_data_len, cooperative_groups::this_thread_block());
 
   finish_page_encode<block_size>(
-    s, output_ptr + string_data_len, pages, comp_in, comp_out, comp_results, true);
+    s, output_ptr + string_data_len, pages, comp_in, comp_out, comp_results, true, error_code);
 }
 
 struct byte_array {
@@ -2208,7 +2213,8 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
   gpuEncodeDeltaByteArrayPages(device_span<EncPage> pages,
                                device_span<device_span<uint8_t const>> comp_in,
                                device_span<device_span<uint8_t>> comp_out,
-                               device_span<codec_exec_result> comp_results)
+                               device_span<codec_exec_result> comp_results,
+                               kernel_error::pointer error_code)
 {
   using cudf::detail::warp_size;
   // block of shared memory for value storage and bit packing
@@ -2450,7 +2456,7 @@ CUDF_KERNEL void __launch_bounds__(block_size, 8)
   }
 
   finish_page_encode<block_size>(
-    s, strings_ptr + str_data_len, pages, comp_in, comp_out, comp_results, true);
+    s, strings_ptr + str_data_len, pages, comp_in, comp_out, comp_results, true, error_code);
 }
 
 constexpr int decide_compression_warps_in_block = 4;
@@ -3561,6 +3567,7 @@ void EncodePages(device_span<EncPage> pages,
                  device_span<device_span<uint8_t const>> comp_in,
                  device_span<device_span<uint8_t>> comp_out,
                  device_span<codec_exec_result> comp_results,
+                 kernel_error::pointer error_code,
                  cuda::stream_ref stream)
 {
   auto num_pages = pages.size();
@@ -3589,7 +3596,7 @@ void EncodePages(device_span<EncPage> pages,
       pages, write_v2_headers, encode_kernel_mask::PLAIN);
     CUDF_CUDA_TRY(cudaGetLastError());
     gpuEncodePages<encode_block_size><<<num_pages, encode_block_size, 0, strm.get()>>>(
-      pages, comp_in, comp_out, comp_results, write_v2_headers, false);
+      pages, comp_in, comp_out, comp_results, write_v2_headers, false, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   if (BitAnd(kernel_mask, encode_kernel_mask::BYTE_STREAM_SPLIT) != 0) {
@@ -3598,7 +3605,7 @@ void EncodePages(device_span<EncPage> pages,
       pages, write_v2_headers, encode_kernel_mask::BYTE_STREAM_SPLIT);
     CUDF_CUDA_TRY(cudaGetLastError());
     gpuEncodePages<encode_block_size><<<num_pages, encode_block_size, 0, strm.get()>>>(
-      pages, comp_in, comp_out, comp_results, write_v2_headers, true);
+      pages, comp_in, comp_out, comp_results, write_v2_headers, true, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   if (BitAnd(kernel_mask, encode_kernel_mask::DELTA_BINARY) != 0) {
@@ -3606,8 +3613,8 @@ void EncodePages(device_span<EncPage> pages,
     gpuEncodePageLevels<encode_block_size><<<num_pages, encode_block_size, 0, strm.get()>>>(
       pages, write_v2_headers, encode_kernel_mask::DELTA_BINARY);
     CUDF_CUDA_TRY(cudaGetLastError());
-    gpuEncodeDeltaBinaryPages<encode_block_size>
-      <<<num_pages, encode_block_size, 0, strm.get()>>>(pages, comp_in, comp_out, comp_results);
+    gpuEncodeDeltaBinaryPages<encode_block_size><<<num_pages, encode_block_size, 0, strm.get()>>>(
+      pages, comp_in, comp_out, comp_results, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   if (BitAnd(kernel_mask, encode_kernel_mask::DELTA_LENGTH_BA) != 0) {
@@ -3616,7 +3623,8 @@ void EncodePages(device_span<EncPage> pages,
       pages, write_v2_headers, encode_kernel_mask::DELTA_LENGTH_BA);
     CUDF_CUDA_TRY(cudaGetLastError());
     gpuEncodeDeltaLengthByteArrayPages<encode_block_size>
-      <<<num_pages, encode_block_size, 0, strm.get()>>>(pages, comp_in, comp_out, comp_results);
+      <<<num_pages, encode_block_size, 0, strm.get()>>>(
+        pages, comp_in, comp_out, comp_results, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   if (BitAnd(kernel_mask, encode_kernel_mask::DELTA_BYTE_ARRAY) != 0) {
@@ -3625,7 +3633,8 @@ void EncodePages(device_span<EncPage> pages,
       pages, write_v2_headers, encode_kernel_mask::DELTA_BYTE_ARRAY);
     CUDF_CUDA_TRY(cudaGetLastError());
     gpuEncodeDeltaByteArrayPages<encode_block_size>
-      <<<num_pages, encode_block_size, 0, strm.get()>>>(pages, comp_in, comp_out, comp_results);
+      <<<num_pages, encode_block_size, 0, strm.get()>>>(
+        pages, comp_in, comp_out, comp_results, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
   if (BitAnd(kernel_mask, encode_kernel_mask::DICTIONARY) != 0) {
@@ -3634,7 +3643,7 @@ void EncodePages(device_span<EncPage> pages,
       pages, write_v2_headers, encode_kernel_mask::DICTIONARY);
     CUDF_CUDA_TRY(cudaGetLastError());
     gpuEncodeDictPages<encode_block_size><<<num_pages, encode_block_size, 0, strm.get()>>>(
-      pages, comp_in, comp_out, comp_results, write_v2_headers);
+      pages, comp_in, comp_out, comp_results, write_v2_headers, error_code);
     CUDF_CUDA_TRY(cudaGetLastError());
   }
 

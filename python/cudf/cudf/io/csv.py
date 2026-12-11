@@ -389,6 +389,27 @@ def read_csv(
         )
     else:
         categorical_columns = {}
+    # Inferred numeric columns may contain nulls for malformed numeric text.
+    # Re-read only those categorical columns as strings to distinguish parse
+    # failures from the configured NA tokens without losing their spelling.
+    ambiguous = [
+        name
+        for name, typ in categorical_columns.items()
+        if infer_categorical(typ)
+        and name in df._data
+        and df._data[name].dtype.kind in "iuf"
+        and df._data[name].null_count
+    ]
+    if ambiguous:
+        options.set_use_cols_indexes([])
+        options.set_use_cols_names(ambiguous)
+        options.set_dtypes(
+            dict.fromkeys(ambiguous, plc.DataType(plc.TypeId.STRING))
+        )
+        raw = DataFrame.from_pylibcudf(plc.io.csv.read_csv(options))
+        for name in ambiguous:
+            if raw._data[name].null_count < df._data[name].null_count:
+                df._data[name] = raw._data[name]
     for name, typ in categorical_columns.items():
         if isinstance(typ, CategoricalDtype) and name in df._data:
             col = df._data[name]

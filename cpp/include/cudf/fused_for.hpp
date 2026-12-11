@@ -44,7 +44,7 @@ struct fused_for_info {
  * @brief Controls fused FOR packing.
  */
 struct fused_for_options {
-  std::size_t tile_bytes{32 * 1024};  ///< Logical bytes per tile, a power of two from 1 to 32 KiB
+  std::size_t tile_bytes{32 * 1024};  ///< Logical bytes per tile: a power of two, 1 KiB to 32 KiB
 };
 
 /**
@@ -72,7 +72,7 @@ struct fused_for_options {
  * @param options Tile size
  * @param stream CUDA stream used for all work
  * @param mr Device memory resources for the returned packed allocations and temporaries
- * @return One fused payload per partition
+ * @return One fused payload per partition, or none if `input` has neither columns nor rows
  */
 std::vector<packed_columns> contiguous_split_fused_for(
   table_view const& input,

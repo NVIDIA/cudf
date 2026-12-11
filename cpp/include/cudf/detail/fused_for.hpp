@@ -32,9 +32,9 @@ enum class fused_for_layout : std::uint8_t {
  * `lane_count` 64-bit lanes, such as the characters of a strings column whose
  * rows all have one width. Its wire bytes begin with one 64-bit reference per
  * lane and one bit width per lane, padded to 8 bytes, followed by one bitpacked
- * stream of offsets per lane, each padded to 8 bytes. A lane of width 64 is
- * stored raw. Its `logical_width` is 8, and its `bit_width` and `reference`
- * are zero.
+ * stream of offsets per lane, each padded to 8 bytes; a lane of width 64 holds
+ * whole 64-bit offsets. The segment's `logical_width` is 8, and its
+ * `bit_width` and `reference` are zero.
  *
  * A `fused_for_layout::linear` segment reconstructs value `i` as
  * `reference + i * step`, modulo the logical width, where `step` is the one

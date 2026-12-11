@@ -411,7 +411,7 @@ TEST_F(FusedForTest, RoundTripsEveryKindOfBuffer)
         test_case.view, all_rows, options, stream(), poisoned);
       expect_same_payload(packed, split.front(), stream());
       expect_decodes_to(cudf::pack(test_case.view, stream()), std::move(packed), stream());
-      // Each partition's offsets start at zero, and the last partition is empty.
+      // Each partition's offsets start at zero, and the third partition is empty.
       expect_split_round_trip(
         test_case.view, {rows / 3, rows / 2, rows / 2}, options, poisoned, stream());
     }

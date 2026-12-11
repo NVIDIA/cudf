@@ -370,10 +370,8 @@ def test_dataframe_strided_slice(arg):
     assert_eq(expect, got)
 
 
-def test_getitem_slice_in_tuple_raises():
-    # A tuple key in __getitem__ is a single (possibly MultiIndex) column
-    # label; a slice inside it is invalid (use .loc for slicing) and
-    # raises InvalidIndexError like pandas.
+def test_getitem_slice_in_tuple():
+    # pandas 3.1 accepts a slice within a MultiIndex column selector.
     mi = pd.MultiIndex.from_product([["x", "y"], [0, 1]])
     pdf = pd.DataFrame([[1, 1, 2, 2], [3, 3, 4, 4]], columns=mi)
     gdf = cudf.from_pandas(pdf)
@@ -386,3 +384,26 @@ def test_getitem_slice_in_tuple_raises():
         lfunc_args_and_kwargs=([pdf, (slice(None), 0)],),
         rfunc_args_and_kwargs=([gdf, (slice(None), 0)],),
     )
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 compound column selectors"
+)
+@pytest.mark.parametrize(
+    "key",
+    [
+        (["A", "B"], "t1"),
+        ("A", ["t1", "t2"]),
+        (["A", "C"], slice(None)),
+        (["A", "B"], ["t1"]),
+        (slice(None), ["t1"]),
+        (np.array(["A", "B"]), "t1"),
+    ],
+)
+def test_multiindex_getitem_per_level_lists(key):
+    columns = pd.MultiIndex.from_product(
+        [["A", "B", "C"], ["t1", "t2"]], names=["group", "kind"]
+    )
+    expected = pd.DataFrame(np.arange(18).reshape(3, 6), columns=columns)
+    actual = cudf.from_pandas(expected)
+    assert_eq(actual[key], expected[key])

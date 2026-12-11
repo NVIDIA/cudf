@@ -2165,3 +2165,19 @@ def test_empty_dataframe_data_none_with_columns():
     expected = pd.DataFrame(data=None, columns=["x", "y"])
     got = cudf.DataFrame(data=None, columns=["x", "y"])
     assert_eq(got, expected)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 constructor reindex metadata"
+)
+def test_constructor_multiindex_to_flat_keeps_column_index():
+    expected = pd.DataFrame(
+        np.arange(9.0).reshape(3, 3),
+        columns=[[2, 2, 4], [6, 8, 10]],
+        index=[[4, 4, 8], [8, 10, 12]],
+    )
+    actual = cudf.from_pandas(expected)
+    assert_eq(
+        cudf.DataFrame(actual.iloc[:2], index=[8, 10]),
+        pd.DataFrame(expected.iloc[:2], index=[8, 10]),
+    )

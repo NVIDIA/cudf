@@ -1520,7 +1520,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_constructors.py::TestTimeSeries::test_dti_constructor_small_int[uint32]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_constructors.py::TestTimeSeries::test_dti_constructor_small_int[uint64]": "AssertionError: Index are different",
     "tests/indexes/datetimes/test_constructors.py::TestTimeSeries::test_dti_constructor_small_int[uint8]": "AssertionError: Index are different",
-    "tests/indexes/datetimes/test_constructors.py::TestTimeSeries::test_explicit_none_freq": "AssertionError: assert <DateOffset: minutes=5> is None",
     "tests/indexes/datetimes/test_date_range.py::TestDateRangeNonTickFreq::test_date_range_freqstr_matches_offset[W-SUN-offset2]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_ambiguous_endpoint[Europe/London]": "Failed: DID NOT RAISE <class 'ValueError'>",
     "tests/indexes/datetimes/test_date_range.py::TestDateRangeTZ::test_date_range_ambiguous_endpoint[dateutil/Europe/London]": "Failed: DID NOT RAISE <class 'ValueError'>",

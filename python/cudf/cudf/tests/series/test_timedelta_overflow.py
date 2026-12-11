@@ -3,6 +3,7 @@
 
 import numpy as np
 import pandas as pd
+import pyarrow as pa
 import pytest
 
 import cudf
@@ -21,6 +22,9 @@ from cudf.testing import assert_eq
     "ticks,factor",
     [
         (2**62, 2),
+        (2**62, 2.0),
+        (2**62 - 1, 2.0),
+        (3, 2.5),
         (-(2**62), 2),
         (1, np.uint64(2**63 + 5)),
         (0, np.uint64(2**63 + 5)),
@@ -55,8 +59,16 @@ def test_timedelta_integer_multiplication_bounds(
     except pd.errors.OutOfBoundsTimedelta:
         with pytest.raises(
             pd.errors.OutOfBoundsTimedelta,
-            match="Overflow in int64 multiplication",
+            match=r"Overflow in (int64|timedelta) multiplication",
         ):
             multiply(source, device_other)
     else:
         assert_eq(expected, multiply(source, device_other))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 duration conversion")
+def test_arrow_negative_total_seconds():
+    expected = pd.Series([-1, None], dtype=pd.ArrowDtype(pa.duration("ns")))
+    result = cudf.from_pandas(expected).dt.total_seconds()
+    assert result.iloc[0] == expected.dt.total_seconds().iloc[0]
+    assert_eq(expected.dt.total_seconds(), result)

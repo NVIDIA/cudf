@@ -131,6 +131,14 @@ class TimeDeltaColumn(TemporalBaseColumn):
             PANDAS_GE_31
             and op == "__mul__"
             and not isinstance(self.dtype, pd.ArrowDtype)
+            and isinstance(other, (float, np.floating))
+            and other.is_integer()
+        ):
+            other = int(other)
+        if (
+            PANDAS_GE_31
+            and op == "__mul__"
+            and not isinstance(self.dtype, pd.ArrowDtype)
             and isinstance(other, (int, np.integer))
             and not np.iinfo(np.int64).min
             <= int(other)
@@ -246,6 +254,26 @@ class TimeDeltaColumn(TemporalBaseColumn):
                     raise pd.errors.OutOfBoundsTimedelta(
                         "Overflow in int64 multiplication"
                     )
+            if (
+                PANDAS_GE_31
+                and op == "__mul__"
+                and other_cudf_dtype.kind == "f"
+                and not isinstance(self.dtype, pd.ArrowDtype)
+                and not isinstance(other_cudf_dtype, pd.ArrowDtype)
+            ):
+                factors = (
+                    other.as_py() if isinstance(other, pa.Scalar) else other
+                )
+                products = self.astype(self._UNDERLYING_DTYPE) * factors
+                if ((products >= 2.0**63) | (products <= -(2.0**63))).any():
+                    raise pd.errors.OutOfBoundsTimedelta(
+                        "Overflow in timedelta multiplication"
+                    )
+                return (
+                    products.nans_to_nulls()
+                    .astype(self._UNDERLYING_DTYPE)
+                    .astype(self.dtype)
+                )
             if op in {"__mul__", "__mod__", "__truediv__", "__floordiv__"}:
                 out_dtype = self.dtype
             elif op in {"__eq__", "__ne__", "NULL_EQUALS", "NULL_NOT_EQUALS"}:
@@ -277,6 +305,13 @@ class TimeDeltaColumn(TemporalBaseColumn):
         return result
 
     def total_seconds(self) -> ColumnBase:
+        if PANDAS_GE_31 and isinstance(self.dtype, pd.ArrowDtype):
+            per_second = (
+                1_000_000_000 // unit_to_nanoseconds_conversion[self.time_unit]
+            )
+            return (self.astype(self._UNDERLYING_DTYPE) / per_second).astype(
+                pd.ArrowDtype(pa.float64())
+            )
         if PANDAS_GE_31:
             pps = int(1e9 // unit_to_nanoseconds_conversion[self.time_unit])
             ticks = self.astype(self._UNDERLYING_DTYPE).fillna(0).values

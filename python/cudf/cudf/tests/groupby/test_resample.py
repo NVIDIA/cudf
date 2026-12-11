@@ -373,3 +373,16 @@ def test_resample_integer_dtype_after_fill(operation, has_gap):
             getattr(gdf.resample("D"), operation)()["integer"].dtype
             == frame["integer"].dtype
         )
+
+
+@pytest.mark.parametrize("operation", ["cummin", "cummax"])
+def test_resample_scan_keeps_uint64_precision(operation):
+    frame = pd.DataFrame(
+        {"x": np.array([2**53 + 1, 2**53 + 3], dtype="uint64")},
+        index=pd.DatetimeIndex(["2024-01-01", "2024-01-03"]),
+    )
+    expected = frame.resample("D")["x"].agg(operation)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(frame).resample("D")["x"].agg(operation)
+    assert_eq(expected, result)
+    assert result.to_arrow().to_pylist() == [2**53 + 1, 2**53 + 3]

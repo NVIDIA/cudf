@@ -840,6 +840,10 @@ CUDF_HOST_DEVICE [[nodiscard]] inline size_t precompute_page_num_values_in_range
   // if we are totally outside the range of the input, do nothing
   if ((page_start_row >= pass_end_row) || (page_end_row <= skip_rows)) { return 0; }
 
+  // Fixed-width FLBA pages are validated against their whole-page non-null count during
+  // decode, which requires every definition level, including values past the read range.
+  if (is_flba_fixed_width_page(page, chunk)) { return page.num_input_values; }
+
   // For non-list pages: only process values within the pass range
   // If skipping rows, still need to process the first rows to (e.g.) count skipped nulls.
   size_t const pass_rows_from_page = pass_end_row - page_start_row;

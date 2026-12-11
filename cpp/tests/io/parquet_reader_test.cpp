@@ -7904,6 +7904,118 @@ TEST_F(ParquetReaderTest, InvalidFooterMagic)
   EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
 }
 
+TEST_F(ParquetReaderTest, TruncatedFixedLenByteArrayThrows)
+{
+  using cudf::io::column_encoding;
+  using cudf::io::parquet::Encoding;
+
+  auto const run_cases = [](cudf::test::lists_column_wrapper<uint8_t> const& col) {
+    auto const expected = table_view{{col}};
+
+    for (auto const& [encoding, parquet_encoding] :
+         {std::pair{column_encoding::PLAIN, Encoding::PLAIN},
+          std::pair{column_encoding::BYTE_STREAM_SPLIT, Encoding::BYTE_STREAM_SPLIT}}) {
+      SCOPED_TRACE(std::format("encoding {}", static_cast<int>(encoding)));
+      cudf::io::table_input_metadata metadata(expected);
+      metadata.column_metadata[0].set_type_length(4).set_output_as_binary(true).set_encoding(
+        encoding);
+
+      // A single 4-row page, so skip_rows/num_rows clip inside the page and the whole-page
+      // payload has to be validated even though the clipped read never reaches its tail.
+      std::vector<char> buffer;
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, expected)
+          .metadata(metadata)
+          .compression(cudf::io::compression_type::NONE)
+          .dictionary_policy(cudf::io::dictionary_policy::NEVER));
+
+      auto const footer = cudf::io::read_parquet_footers(
+                            cudf::io::make_datasources(cudf::io::source_info{
+                              cudf::host_span<char const>{buffer.data(), buffer.size()}}))
+                            .front();
+      ASSERT_EQ(footer.row_groups.size(), 1);
+      ASSERT_EQ(footer.row_groups[0].num_rows, 4);
+      auto const& encodings = footer.row_groups[0].columns[0].meta_data.encodings;
+      ASSERT_NE(std::ranges::find(encodings, parquet_encoding), encodings.end());
+
+      auto const full_opts =
+        cudf::io::parquet_reader_options::builder(
+          cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+          .build();
+      CUDF_TEST_EXPECT_TABLES_EQUAL(expected, cudf::io::read_parquet(full_opts).tbl->view());
+
+      // Clipped reads have str_bytes < dict_size; stream stride must still use the full page
+      auto const clipped = cudf::io::read_parquet(
+        cudf::io::parquet_reader_options::builder(
+          cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+          .skip_rows(2)
+          .build());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {2, 4}).front(), clipped.tbl->view());
+
+      // A read clipped at the page tail only decodes the first values; the payload must still
+      // be validated against the whole-page value count.
+      auto const tail_clipped = cudf::io::read_parquet(
+        cudf::io::parquet_reader_options::builder(
+          cudf::io::source_info{cudf::host_span<char const>{buffer.data(), buffer.size()}})
+          .num_rows(2)
+          .build());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {0, 2}).front(),
+                                    tail_clipped.tbl->view());
+
+      // Widen the declared width: 5 leaves a partial last value, 8 leaves whole values missing
+      for (int const width : {5, 8}) {
+        SCOPED_TRACE(std::format("type_length {}", width));
+        auto malformed = buffer;
+        edit_footer(malformed, [width](auto& fmd) { fmd.schema[1].type_length = width; });
+        auto const read_opts =
+          cudf::io::parquet_reader_options::builder(
+            cudf::io::source_info{cudf::host_span<char const>{malformed.data(), malformed.size()}})
+            .build();
+        EXPECT_THROW(cudf::io::read_parquet(read_opts), cudf::logic_error);
+        // the widened width must also be rejected when the read never reaches the corrupt tail
+        auto const clipped_opts =
+          cudf::io::parquet_reader_options::builder(
+            cudf::io::source_info{cudf::host_span<char const>{malformed.data(), malformed.size()}})
+            .num_rows(2)
+            .build();
+        EXPECT_THROW(cudf::io::read_parquet(clipped_opts), cudf::logic_error);
+      }
+
+      // Two 2-row pages let the chunked reader emit a chunk per clipped page; each chunk still
+      // has to validate the whole-page payload.
+      std::vector<char> chunked_buffer;
+      cudf::io::write_parquet(
+        cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&chunked_buffer}, expected)
+          .metadata(metadata)
+          .compression(cudf::io::compression_type::NONE)
+          .dictionary_policy(cudf::io::dictionary_policy::NEVER)
+          .row_group_size_rows(2)
+          .max_page_fragment_size(2));
+
+      CUDF_TEST_EXPECT_TABLES_EQUAL(
+        expected,
+        read_chunked(buffer_reader_options(chunked_buffer, 0, std::nullopt),
+                     /*chunk_read_limit=*/8,
+                     /*pass_read_limit=*/0)
+          ->view());
+      CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::slice(expected, {1, 3}).front(),
+                                    read_chunked(buffer_reader_options(chunked_buffer, 1, 2),
+                                                 /*chunk_read_limit=*/8,
+                                                 /*pass_read_limit=*/0)
+                                      ->view());
+    }
+  };
+
+  run_cases(cudf::test::lists_column_wrapper<uint8_t>{
+    {'a', 'b', 'c', 'd'}, {'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}, {'m', 'n', 'o', 'p'}});
+
+  // nullable column: only the two non-null rows occupy the fixed-width payload
+  auto const validity = std::array{true, false, true, false};
+  run_cases(cudf::test::lists_column_wrapper<uint8_t>{
+    {{'a', 'b', 'c', 'd'}, {'e', 'f', 'g', 'h'}, {'i', 'j', 'k', 'l'}, {'m', 'n', 'o', 'p'}},
+    validity.begin()});
+}
+
 TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
 {
   // Cover a partial window, the sequential scan (>64-byte average), and a full-window refill.

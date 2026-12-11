@@ -202,6 +202,30 @@ __device__ size_t decode_strings(auto* s,
 
   auto const& ni = s->nesting.nesting_info[leaf_level_index];
 
+  size_t const split_stream_length =
+    split_decode_t ? static_cast<size_t>(s->stream.dict_size) / s->output_cvt.dtype_len_in : 0;
+
+  // FLBA pages store one fixed-width record per non-null value, so the payload must hold
+  // exactly `num_valids_all` records of `dtype_len_in` bytes. A clipped read only decodes a
+  // subset of the page's values, so the per-value bounds below cannot catch a payload sized
+  // for a different record width; validate the whole-page count before copying any values.
+  if constexpr (!has_dict_t) {
+    if (is_flba_fixed_width_page(s->setup.page, s->setup.col)) {
+      auto const expected_bytes =
+        static_cast<size_t>(s->setup.page.num_valids_all) * s->output_cvt.dtype_len_in;
+      auto const available = static_cast<size_t>(s->stream.dict_size);
+      bool const invalid_size =
+        split_decode_t ? (expected_bytes != available) : (expected_bytes > available);
+      if (invalid_size) {
+        if (t == 0) {
+          s->set_error_code(split_decode_t ? decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE
+                                           : decode_error::STRING_DATA_OVERRUN);
+        }
+        return string_output_offset;
+      }
+    }
+  }
+
   // decode values
   int pos = start;
   while (pos < end) {
@@ -239,22 +263,41 @@ __device__ size_t decode_strings(auto* s,
       if constexpr (has_dict_t) {
         return gpuGetStringData(s, sb, src_pos);
       } else {
-        int input_thread_string_offset;
+        size_t input_thread_string_offset;
         int string_length;
         if (s->setup.col.physical_type == Type::FIXED_LEN_BYTE_ARRAY) {
-          input_thread_string_offset = src_pos * s->output_cvt.dtype_len_in;
-          string_length              = s->output_cvt.dtype_len_in;
+          auto const width     = static_cast<size_t>(s->output_cvt.dtype_len_in);
+          auto const available = static_cast<size_t>(s->stream.dict_size);
+          if constexpr (split_decode_t) {
+            // Split pages concatenate `width` equal streams of `available / width` bytes.
+            if (split_stream_length * width != available ||
+                static_cast<size_t>(src_pos) >= split_stream_length) {
+              s->set_error_code(decode_error::INVALID_BYTE_STREAM_SPLIT_SIZE);
+              return string_index_pair{nullptr, 0};
+            }
+            input_thread_string_offset = static_cast<size_t>(src_pos);
+          } else {
+            auto const offset = static_cast<size_t>(src_pos) * width;
+            // Validate the entire value before copying, including a partial final value.
+            if (offset > available || width > available - offset) {
+              s->set_error_code(decode_error::STRING_DATA_OVERRUN);
+              return string_index_pair{nullptr, 0};
+            }
+            input_thread_string_offset = offset;
+          }
+          string_length = s->output_cvt.dtype_len_in;
         } else {
           input_thread_string_offset = str_offsets[src_pos];
-          int const next_offset      = str_offsets[src_pos + 1];
+          size_t const next_offset   = str_offsets[src_pos + 1];
           // The memory is laid out as: 4-byte length, string, 4-byte length, string, ...
           // String length = subtract the offsets and the stored length of the next string
           // Except at the end of the dictionary, where the last string offset is repeated.
-          string_length = (next_offset == input_thread_string_offset)
-                            ? 0
-                            : next_offset - input_thread_string_offset - sizeof(int32_t);
+          string_length =
+            (next_offset == input_thread_string_offset)
+              ? 0
+              : static_cast<int>(next_offset - input_thread_string_offset - sizeof(int32_t));
         }
-        if (input_thread_string_offset >= static_cast<uint32_t>(s->stream.dict_size)) {
+        if (input_thread_string_offset >= static_cast<size_t>(s->stream.dict_size)) {
           return string_index_pair{nullptr, 0};
         }
         auto const thread_input_string =
@@ -285,12 +328,11 @@ __device__ size_t decode_strings(auto* s,
     auto const thread_output_string = ni.string_out + thread_string_offset;
 
     if constexpr (split_decode_t) {
-      if (in_range) {
-        auto const split_string_length = s->output_cvt.dtype_len_in;
-        auto const stream_length       = s->setup.page.str_bytes / split_string_length;
-
-        for (int ii = 0; ii < split_string_length; ii++) {
-          thread_output_string[ii] = s->stream.data_start[src_pos + ii * stream_length];
+      if (thread_input_string != nullptr) {
+        for (int ii = 0; ii < string_length; ii++) {
+          thread_output_string[ii] =
+            s->stream.data_start[static_cast<size_t>(src_pos) +
+                                 static_cast<size_t>(ii) * split_stream_length];
         }
       }
     } else {

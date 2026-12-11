@@ -1063,7 +1063,9 @@ class DatetimeColumn(TemporalBaseColumn):
 
         return ambiguous, nonexistent  # type: ignore[return-value]
 
-    def _check_timezone_localization_bounds(self, tzname: str) -> None:
+    def _check_timezone_localization_bounds(
+        self, tzname: str, *, removing_timezone: bool = False
+    ) -> None:
         if (
             PANDAS_GE_31
             and cudf.get_option("mode.pandas_compatible")
@@ -1080,9 +1082,11 @@ class DatetimeColumn(TemporalBaseColumn):
             limits = np.iinfo(np.int64)
             if lower <= limits.min + one_day or upper >= limits.max - one_day:
                 _, offsets = _get_tz_data(tzname)
-                if len(offsets) == 1 and offsets.element_indexing(
-                    0
-                ) == np.timedelta64(0, "s"):
+                if len(offsets) == 1 and (
+                    removing_timezone
+                    or offsets.element_indexing(0) == np.timedelta64(0, "s")
+                ):
+                    # _local_time checks the actual signed offset for overflow.
                     return
                 # Offset arithmetic can wrap or land on the reserved NaT
                 # value. pandas also resolves historical and future rules
@@ -1334,7 +1338,9 @@ class DatetimeTZColumn(DatetimeColumn):
     ) -> DatetimeColumn:
         if tz is None:
             if str(self.tz) != "UTC":
-                self._check_timezone_localization_bounds(str(self.tz))
+                self._check_timezone_localization_bounds(
+                    str(self.tz), removing_timezone=True
+                )
             return self._local_time
         ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
             ambiguous, nonexistent

@@ -80,6 +80,8 @@ __device__ inline int32_t load_window(
   }
   if (lane < head) { window[lane] = start + lane >= 0 ? data[start + lane] : 0; }
   if (auto const i = head + body + lane; i < bytes) { window[i] = data[start + i]; }
+  // Unaligned prefix reads can load the partial final word and the word following it.
+  if (lane < 2 * prefix_bytes) { window[bytes + lane] = 0; }
   cooperative_groups::wait(warp);
   return bytes;
 }

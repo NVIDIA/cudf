@@ -124,8 +124,8 @@ fused_for_info get_fused_for_info(std::span<std::uint8_t const> metadata);
  * produce incorrect data or out-of-bounds device accesses instead of an error.
  *
  * @throw cudf::logic_error if `input` lacks metadata or a device buffer, its
- * metadata is not a complete fused FOR header, or its device buffer cannot hold
- * the segment descriptors the header counts
+ * metadata is not a complete fused FOR header, its device buffer cannot hold the
+ * segment descriptors the header counts, or it has data but no segments
  *
  * @param input Payload produced by `contiguous_split_fused_for` or
  * `pack_fused_for`, whose device buffer must be ready on `stream`. The payload

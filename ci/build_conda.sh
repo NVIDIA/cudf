@@ -30,6 +30,8 @@ publish_cpp_package() {
   until compgen -G "${pattern}" >/dev/null; do
     if ! kill -0 "${cpp_pid}" 2>/dev/null; then
       wait_for_builds "${cpp_pid}" "${log_dir}/cpp.log" || return 1
+      # The archive may have appeared between the glob and liveness checks.
+      compgen -G "${pattern}" >/dev/null && break
       echo "C++ build completed without producing ${package}" >&2
       return 1
     fi

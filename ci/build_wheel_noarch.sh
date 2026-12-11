@@ -9,8 +9,8 @@ source ./ci/build_wheel_common.sh
 
 trap 'cleanup_builds' EXIT
 
-# Pure-Python wheels have no dependencies on each other, so this job can build
-# them concurrently without the native wheel chain's prerequisite waits.
+# Pure-Python wheels can be built independently, so this job does not need the
+# native wheel chain's prerequisite waits.
 run_logged_build cudf-parallel-build.log \
   build_noarch_wheel cudf cudf python/cudf 5M &
 cudf_pid=$!

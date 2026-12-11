@@ -1229,6 +1229,22 @@ def date_range(
     else:
         raise TypeError("`freq` must be a `str` or cudf.DateOffset object.")
 
+    # A tick represents elapsed time, including across daylight-saving
+    # transitions. Generate these ranges in UTC and convert only the result.
+    utc_ticks = False
+    if isinstance(offset._maybe_as_fast_pandas_offset(), pd.offsets.Tick):
+        from pandas.core.arrays.datetimes import _infer_tz_from_endpoints
+
+        start = pd.Timestamp(start) if start is not None else None
+        end = pd.Timestamp(end) if end is not None else None
+        tz = _infer_tz_from_endpoints(start, end, tz)
+        if tz is not None:
+            utc_ticks = True
+            if start is not None and start.tz is None:
+                start = start.tz_localize(tz)
+            if end is not None and end.tz is None:
+                end = end.tz_localize(tz)
+
     if _has_fixed_frequency(offset) and _has_non_fixed_frequency(offset):
         raise NotImplementedError(
             "Mixing fixed and non-fixed frequency offset is unsupported."
@@ -1320,6 +1336,8 @@ def date_range(
         )
 
     naive = DatetimeIndex._from_column(res, name=name, freq=freq)
+    if utc_ticks:
+        return naive.tz_localize("UTC").tz_convert(tz)
     localized = naive.tz_localize(tz)
     # The range was generated in local calendar time. Its daily
     # frequency still applies across UTC offset changes if every time exists.

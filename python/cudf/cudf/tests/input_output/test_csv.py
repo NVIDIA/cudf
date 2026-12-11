@@ -9,6 +9,7 @@ import re
 import shutil
 from io import BytesIO, StringIO
 from itertools import pairwise
+from unittest.mock import patch
 
 import cupy as cp
 import numpy as np
@@ -1730,6 +1731,22 @@ def test_csv_writer_invalid_options_preserve_destination(
         with pytest.raises(TypeError):
             frame.to_csv(path, filesystem=fs, chunksize=1, **options)
     assert fs.cat(path) == b"previous output"
+
+
+@pytest.mark.parametrize("chunksize,rows", [(1, 3), (None, 50_001)])
+def test_csv_datetime_chunks_reuse_native_file_sink(tmp_path, chunksize, rows):
+    import pylibcudf as plc
+
+    path = tmp_path / "dates.csv"
+    frame = pd.DataFrame(
+        {"when": pd.date_range("2025-01-01", periods=rows, freq="s"), "x": 1}
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(frame)
+        with patch.object(plc.io, "SinkInfo", wraps=plc.io.SinkInfo) as sinks:
+            actual.to_csv(path, chunksize=chunksize, index=False)
+    sinks.open_file.assert_called_once_with(str(path))
+    assert path.read_text() == frame.to_csv(chunksize=chunksize, index=False)
 
 
 def test_csv_writer_datetime_data(tmp_path):

@@ -11,7 +11,7 @@ import os
 import re
 import zoneinfo
 from locale import nl_langinfo
-from typing import TYPE_CHECKING, Any, Literal, cast
+from typing import TYPE_CHECKING, Any, Literal, NamedTuple, cast
 
 import numpy as np
 import pandas as pd
@@ -92,8 +92,28 @@ def _resolve_binop_resolution(
     return units[max(left_idx, right_idx)]
 
 
+# The Gregorian calendar repeats its leap years and weekdays every 400 years.
+_GREGORIAN_CYCLE_SECONDS = 146_097 * 86_400
+
+
+class _TimezoneData(NamedTuple):
+    times: ColumnBase
+    offsets: ColumnBase
+    footer_only: bool = False
+
+    def lookup_seconds(self, column: ColumnBase) -> ColumnBase:
+        seconds = column.cast(np.dtype("datetime64[s]"))
+        if self.footer_only:
+            # The footer supplies the same rules in every 400-year cycle.
+            ticks = (
+                seconds.astype(np.dtype("int64")) % _GREGORIAN_CYCLE_SECONDS
+            )
+            return ticks.astype(np.dtype("datetime64[s]"))
+        return seconds
+
+
 @functools.lru_cache(maxsize=20)
-def _get_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
+def _get_tz_data(zone_name: str) -> _TimezoneData:
     """
     Return timezone data (transition times and UTC offsets) for the
     given IANA time zone.
@@ -119,7 +139,7 @@ def _get_tz_data(zone_name: str) -> tuple[ColumnBase, ColumnBase]:
 
 def _find_and_read_tzfile_tzpath(
     zone_name: str,
-) -> tuple[ColumnBase, ColumnBase]:
+) -> _TimezoneData:
     for search_path in zoneinfo.TZPATH:
         if os.path.isfile(os.path.join(search_path, zone_name)):
             return _read_tzfile_as_columns(search_path, zone_name)
@@ -128,7 +148,7 @@ def _find_and_read_tzfile_tzpath(
 
 def _find_and_read_tzfile_tzdata(
     zone_name: str,
-) -> tuple[ColumnBase, ColumnBase]:
+) -> _TimezoneData:
     import importlib.resources
 
     package_base = "tzdata.zoneinfo"
@@ -155,9 +175,7 @@ def _find_and_read_tzfile_tzdata(
         raise zoneinfo.ZoneInfoNotFoundError(zone_name)
 
 
-def _read_tzfile_as_columns(
-    tzdir: str, zone_name: str
-) -> tuple[ColumnBase, ColumnBase]:
+def _read_tzfile_as_columns(tzdir: str, zone_name: str) -> _TimezoneData:
     plc_table = plc.io.timezone.make_timezone_transition_table(
         tzdir, zone_name
     )
@@ -168,7 +186,9 @@ def _read_tzfile_as_columns(
         min_date: np.datetime64 = np.int64(np.iinfo("int64").min + 1).astype(
             np.dtype("M8[s]")
         )
-        return (as_column([min_date]), as_column([np.timedelta64(0, "s")]))
+        return _TimezoneData(
+            as_column([min_date]), as_column([np.timedelta64(0, "s")])
+        )
 
     result = tuple(
         ColumnBase.create(col, dtype=dtype_from_pylibcudf_column(col))
@@ -181,14 +201,38 @@ def _read_tzfile_as_columns(
     # table can assign modern DST rules to historical dates.
     history_end = len(times) - 2 * 400
     if history_end == 1:
-        # A fixed-offset TZif file has one sentinel and no transitions.
-        return times.slice(0, 1), offsets.slice(0, 1)
+        if offsets.distinct_count() == 1:
+            return _TimezoneData(times.slice(0, 1), offsets.slice(0, 1))
+        # libcudf's initial sentinel is timestamp::max when the file has
+        # no explicit transitions. The POSIX footer can still define DST.
+        # Neighboring cycle entries supply the offset and transition
+        # intervals at both ends, including southern-hemisphere summers.
+        future = times.slice(1, len(times))
+        cycle = np.timedelta64(_GREGORIAN_CYCLE_SECONDS, "s")
+        last = len(times) - 1
+        return _TimezoneData(
+            concat_columns(
+                [
+                    times.slice(last, last + 1) - cycle,
+                    future,
+                    times.slice(1, 2) + cycle,
+                ]
+            ),
+            concat_columns(
+                [
+                    offsets.slice(last, last + 1),
+                    offsets.slice(1, len(offsets)),
+                    offsets.slice(1, 2),
+                ]
+            ),
+            footer_only=True,
+        )
     future_times = times.slice(history_end, len(times))
     first_future = future_times.searchsorted(
         times.slice(history_end - 1, history_end), side="right"
     ).element_indexing(0)
     keep_from = history_end + int(first_future)
-    return (
+    return _TimezoneData(
         concat_columns(
             [times.slice(0, history_end), times.slice(keep_from, len(times))]
         ),
@@ -1024,7 +1068,8 @@ class DatetimeColumn(TemporalBaseColumn):
         transitions occur in the time zone database for the given timezone.
         If no transitions occur, the tuple `(False, False)` is returned.
         """
-        transition_times, offsets = _get_tz_data(zone_name)
+        table = _get_tz_data(zone_name)
+        transition_times, offsets = table.times, table.offsets
         if len(offsets) == 1:  # no transitions
             return False, False
 
@@ -1048,7 +1093,7 @@ class DatetimeColumn(TemporalBaseColumn):
         # The end of an ambiguous time period is what Clock 2 reads at
         # the moment of transition:
         ambiguous_end = clock_2.apply_retention_mask(cond)
-        seconds = self.cast(np.dtype("datetime64[s]"))
+        seconds = table.lookup_seconds(self)
         ambiguous = seconds.label_bins(
             left_edge=ambiguous_begin,
             left_inclusive=True,
@@ -1090,7 +1135,7 @@ class DatetimeColumn(TemporalBaseColumn):
             one_day = 86_400 * ticks_per_second
             limits = np.iinfo(np.int64)
             if lower <= limits.min + one_day or upper >= limits.max - one_day:
-                _, offsets = _get_tz_data(tzname)
+                offsets = _get_tz_data(tzname).offsets
                 if len(offsets) == 1:
                     # Removing a timezone is checked by _local_time. When
                     # attaching one, UTC = wall time - offset. Use Python
@@ -1151,13 +1196,14 @@ class DatetimeColumn(TemporalBaseColumn):
             ),
         )
 
-        transition_times, offsets = _get_tz_data(tzname)
+        table = _get_tz_data(tzname)
+        transition_times, offsets = table.times, table.offsets
         # TZif transitions have second precision. Casting the table into
         # finer units can overflow its future entries and break sortedness.
         transition_times_local = transition_times + offsets
         indices = (
             transition_times_local.searchsorted(
-                localized.cast(np.dtype("datetime64[s]")), side="right"
+                table.lookup_seconds(localized), side="right"
             )
             - 1
         ).clip(0, None)
@@ -1292,10 +1338,11 @@ class DatetimeTZColumn(DatetimeColumn):
         """Return the local time as naive timestamps."""
         if str(self.tz) == "UTC":
             return self._utc_time
-        transition_times, offsets = _get_tz_data(str(self.tz))
+        table = _get_tz_data(str(self.tz))
+        transition_times, offsets = table.times, table.offsets
         indices = (
             transition_times.searchsorted(
-                self._utc_time.cast(np.dtype("datetime64[s]")), side="right"
+                table.lookup_seconds(self._utc_time), side="right"
             )
             - 1
         ).clip(0, None)

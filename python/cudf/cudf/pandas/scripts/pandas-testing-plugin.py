@@ -3710,6 +3710,8 @@ NODEIDS_THAT_FAIL = {
     "tests/series/methods/test_map.py::test_map_empty[uint8]": "TODO: Add a reason for failure"
     if not PANDAS_GE_31
     else None,
+    "tests/series/methods/test_map.py::test_map_result_overflows_int64[dtype0]": "The GPU UDF returns int64 for an integer exceeding 64 bits",
+    "tests/series/methods/test_map.py::test_map_result_overflows_int64[string[pyarrow]]": "The GPU UDF returns int64 for an integer exceeding 64 bits",
     "tests/series/methods/test_map.py::test_map_simple_str_callables_same_as_astype[<lambda>]": "TODO: Add a reason for failure",
     "tests/series/methods/test_nlargest.py::TestSeriesNLargestNSmallest::test_nlargest_boundary_datetimelike[nsmallest-datetime64[ns]]": "TODO: Add a reason for failure",
     "tests/series/methods/test_nlargest.py::TestSeriesNLargestNSmallest::test_nlargest_boundary_datetimelike[nsmallest-timedelta64[ns]]": "TODO: Add a reason for failure",

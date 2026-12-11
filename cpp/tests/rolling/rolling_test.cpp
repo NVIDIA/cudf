@@ -14,6 +14,7 @@
 #include <cudf_test/type_lists.hpp>
 
 #include <cudf/aggregation.hpp>
+#include <cudf/column/column_factories.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/dictionary/dictionary_factories.hpp>
 #include <cudf/dictionary/encode.hpp>
@@ -1521,6 +1522,15 @@ TEST_F(RollingDictionaryTest, Count)
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_count_val, got_count_valid->view());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_count_all, got_count_all->view());
   CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected_row_number, got_row_number->view());
+}
+
+TEST_F(RollingDictionaryTest, CountWithNoWindows)
+{
+  auto const input = cudf::make_empty_column(cudf::type_id::DICTIONARY32);
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const bounds{};
+  auto const count = cudf::make_count_aggregation<cudf::rolling_aggregation>();
+
+  CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(*input, bounds, bounds, 0, *count), bounds);
 }
 
 TEST_F(RollingDictionaryTest, MinMax)

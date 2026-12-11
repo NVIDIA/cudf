@@ -6631,16 +6631,26 @@ def test_read_multiple_parquet_range_indexes(
         result = cudf.read_parquet(
             sorted(tmp_path.glob("*.parquet")), columns=columns, **kwargs
         )
-    if columns == []:
-        if PYARROW_GE_26:
-            assert result.shape == expected.shape
-            pd.testing.assert_index_equal(
-                result.to_pandas().index, expected.index, exact="equiv"
-            )
-        else:
-            assert result.shape == (0, 0)
-    else:
+    assert result.shape == expected.shape
+    pd.testing.assert_index_equal(
+        result.index.to_pandas(), expected.index, exact="equiv"
+    )
+    if columns is None:
         pd.testing.assert_frame_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("low_memory", [False, True])
+def test_cudf_pyarrow_dataset_empty_projection(tmp_path, low_memory):
+    frame = pd.DataFrame(
+        {"value": [1, 2, 3]}, index=pd.RangeIndex(10, 16, 2, name="rows")
+    )
+    cudf.from_pandas(frame).to_parquet(
+        tmp_path, engine="pyarrow", basename_template="part-{i}.parquet"
+    )
+    with cudf.option_context("io.parquet.low_memory", low_memory):
+        result = cudf.read_parquet(tmp_path, columns=[])
+    assert result.shape == (3, 0)
+    pd.testing.assert_index_equal(result.index.to_pandas(), frame.index)
 
 
 @pytest.mark.parametrize("low_memory", [False, True])

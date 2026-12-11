@@ -1450,10 +1450,6 @@ def _read_parquet(
         if skip_rows is None:
             skip_rows = 0
         empty_columns = columns is not None and len(columns) == 0
-        # Filters can change the row count independently of the stored range.
-        allow_range_index = filters is None and (
-            not empty_columns or PYARROW_GE_26
-        )
         if get_option("io.parquet.low_memory"):
             options = (
                 plc.io.parquet.ParquetReaderOptions.builder(
@@ -1525,8 +1521,9 @@ def _read_parquet(
                 rows_per_file,
                 row_groups,
                 filepaths_or_buffers,
-                allow_range_index,
                 use_pandas_metadata,
+                filtered=filters is not None,
+                empty_columns=empty_columns,
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -1573,8 +1570,9 @@ def _read_parquet(
                 tbl_w_meta.num_rows_per_source,
                 row_groups,
                 filepaths_or_buffers,
-                allow_range_index,
                 use_pandas_metadata,
+                filtered=filters is not None,
+                empty_columns=empty_columns,
                 nrows=nrows,
                 skip_rows=skip_rows,
             )
@@ -3333,8 +3331,10 @@ def _process_metadata(
     rows_per_file: list[int],
     row_groups,
     filepaths_or_buffers,
-    allow_range_index: bool,
     use_pandas_metadata: bool,
+    *,
+    filtered: bool,
+    empty_columns: bool,
     nrows: int = -1,
     skip_rows: int = 0,
 ) -> DataFrame:
@@ -3401,7 +3401,8 @@ def _process_metadata(
     # Set the index column
     if index_col is not None and len(index_col) > 0:
         if is_range_index:
-            if not allow_range_index:
+            # Filters can change the row count independently of the stored range.
+            if filtered:
                 return df
 
             file_ranges = None
@@ -3409,6 +3410,14 @@ def _process_metadata(
                 metadata.get(_RANGE_INDEX_SCOPE) == b"fragment"
                 for metadata in per_file_user_data
             ]
+            # cuDF records fragment-local ranges explicitly. Older Arrow
+            # readers otherwise return zero rows for an empty projection.
+            if (
+                empty_columns
+                and not PYARROW_GE_26
+                and not (use_pandas_metadata and any(fragment_scopes))
+            ):
+                return df
             combine_ranges = use_pandas_metadata and (
                 len(per_file_user_data) > 1 or any(fragment_scopes)
             )

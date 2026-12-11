@@ -7645,6 +7645,19 @@ def _drop_rows_by_labels(
             idx = cudf.Index._from_column(labels, name=obj.index.name)
         else:
             idx = cudf.Index(labels, name=labels.name)
+        if (
+            isinstance(obj.index, cudf.DatetimeIndex)
+            and obj.index.freq is not None
+        ):
+            # pandas retains frequency when deleting one ordered, contiguous
+            # run of positions from either end. Repeated or reordered labels
+            # do not qualify even when they remove the same rows.
+            removed = idx[idx.isin(obj.index)] if errors == "ignore" else idx
+            count = len(removed)
+            if obj.index[:count].equals(removed):
+                return obj.iloc[count:]
+            if count and obj.index[-count:].equals(removed):
+                return obj.iloc[:-count]
         key_df = cudf.DataFrame._from_data(data={}, index=idx)
         if isinstance(obj, cudf.DataFrame):
             res = obj.join(key_df, how="leftanti")

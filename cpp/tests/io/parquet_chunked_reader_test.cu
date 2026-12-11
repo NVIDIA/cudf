@@ -371,12 +371,7 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadBoundaryCases)
 
 TEST_F(ParquetChunkedReaderTest, TestChunkedReadPagesOutsideChunk)
 {
-  // Each output chunk covers only some rows of a subpass, so most pages have no rows in a given
-  // chunk. Those pages skip their per-chunk work, and the page sizes trim pass is skipped when no
-  // column has lists. Cover nullable columns of every decode kernel, with and without dictionary
-  // encoding (DELTA_BYTE_ARRAY, DELTA_LENGTH_BYTE_ARRAY, DELTA_BINARY_PACKED, BYTE_STREAM_SPLIT,
-  // boolean, decimal, struct), a struct nested deeper than the nesting decode cache and a list.
-  // Read them in chunks, with and without a pass limit, with row bounds and from two sources.
+  // Nullable columns of every decode kernel, read in chunks that cover only some pages of a subpass
   auto constexpr num_rows = 40'000;
 
   auto const generate_input = [num_rows](bool with_list, cudf::io::dictionary_policy dict_policy) {
@@ -436,10 +431,7 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadPagesOutsideChunk)
     auto const is_dict  = dict_policy == cudf::io::dictionary_policy::ALWAYS;
     auto expected       = std::make_unique<cudf::table>(std::move(columns));
     auto input_metadata = cudf::io::table_input_metadata{expected->view()};
-    // DELTA_BYTE_ARRAY is not combined with the page index written below, see #24389
-    if (is_dict) {
-      input_metadata.column_metadata[2].set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
-    }
+    input_metadata.column_metadata[2].set_encoding(cudf::io::column_encoding::DELTA_BYTE_ARRAY);
     input_metadata.column_metadata[3].set_encoding(
       cudf::io::column_encoding::DELTA_LENGTH_BYTE_ARRAY);
     input_metadata.column_metadata[4].set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
@@ -506,11 +498,8 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadPagesOutsideChunk)
 
 TEST_F(ParquetChunkedReaderTest, TestChunkedReadListRowsSplitAcrossPages)
 {
-  // Pages without rows in a chunk skip their per-chunk work, except for list columns, whose rows
-  // can be split across pages. cuDF's writer starts pages at row boundaries, so this file was
-  // written by pyarrow with V1 data pages and no page index, which split rows across pages. Row 32
-  // of the list column `a` holds 160 values over 5 pages, 4 of which start no row. Column `b` holds
-  // the row index.
+  // List rows split across pages, which cuDF's writer does not produce. Row 32 of the list column
+  // `a` spans 5 pages, and column `b` holds the row index. Written by pyarrow with
   //
   //   import pyarrow as pa, pyarrow.parquet as pq
   //   sizes = [160 if i == 32 else 2 for i in range(64)]
@@ -652,8 +641,8 @@ TEST_F(ParquetChunkedReaderTest, TestChunkedReadListRowsSplitAcrossPages)
     0x72, 0x71, 0x75, 0x65, 0x74, 0x2d, 0x63, 0x70, 0x70, 0x2d, 0x61, 0x72, 0x72, 0x6f, 0x77, 0x20,
     0x76, 0x65, 0x72, 0x73, 0x69, 0x6f, 0x6e, 0x20, 0x32, 0x32, 0x2e, 0x30, 0x2e, 0x30, 0x19, 0x2c,
     0x1c, 0x00, 0x00, 0x1c, 0x00, 0x00, 0x00, 0xee, 0x00, 0x00, 0x00, 0x50, 0x41, 0x52, 0x31};
-  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
-    reinterpret_cast<std::byte const*>(file_bytes.data()), file_bytes.size()}};
+  auto const source = cudf::io::source_info{
+    cudf::host_span{reinterpret_cast<std::byte const*>(file_bytes.data()), file_bytes.size()}};
 
   std::vector<cudf::size_type> offsets(num_rows + 1, row_size);
   offsets.front()        = 0;

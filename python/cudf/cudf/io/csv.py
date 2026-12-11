@@ -450,13 +450,15 @@ def read_csv(
         opened_file = source_info._open_file()
         source_info = opened_file
 
-    def reader_options(rows, footer, source_range, source=None):
+    def reader_options(
+        rows, footer, source_range, source=None, *, mangle=mangle_dupe_cols
+    ):
         options = (
             plc.io.csv.CsvReaderOptions.builder(
                 source_info if source is None else source
             )
             .compression(c_compression)
-            .mangle_dupe_cols(mangle_dupe_cols)
+            .mangle_dupe_cols(mangle)
             .byte_range_offset(source_range[0])
             .byte_range_size(source_range[1])
             .nrows(rows)
@@ -558,8 +560,11 @@ def read_csv(
             if discover_schema:
                 # A nonzero byte range can have a different field count from
                 # the first record in the file. Discover from that same range.
+                probe_rows = -1 if any(byte_range) else 0
+                # Unique field names retain one entry per physical column even
+                # when the final parser suppresses duplicate headers.
                 options = reader_options(
-                    -1 if any(byte_range) else 0, 0, byte_range
+                    probe_rows, 0, byte_range, mangle=True
                 )
                 options.set_names([])
                 detected = plc.io.csv.read_csv(options).column_names()
@@ -572,12 +577,18 @@ def read_csv(
                 raise ValueError(
                     "Specify data types for all columns in file, or use a dictionary/map"
                 )
+            if selected_positions and (
+                selected_positions[0] < 0 or selected_positions[-1] >= width
+            ):
+                raise ValueError("Usecols do not match columns")
+            if names is None and selected_positions and not mangle_dupe_cols:
+                # The final parser gives a selected duplicate its original name.
+                options = reader_options(probe_rows, 0, byte_range)
+                options.set_use_cols_indexes(selected_positions)
+                column_names = cast(
+                    "list[str]", plc.io.csv.read_csv(options).column_names()
+                )
             if len(column_names) < width:
-                if (
-                    selected_positions[0] < 0
-                    or selected_positions[-1] >= width
-                ):
-                    raise ValueError("Usecols do not match columns")
                 cudf_dtypes = [cudf_dtypes[i] for i in selected_positions]
             cudf_dtypes = dict(zip(column_names, cudf_dtypes, strict=True))
             plc_dtypes = {

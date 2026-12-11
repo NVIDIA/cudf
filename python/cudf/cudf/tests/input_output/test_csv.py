@@ -3053,3 +3053,26 @@ def test_csv_positional_dtype_uses_ranged_schema(tmp_path):
             dtype={"0": "int64", "1": "category", "2": "int32"},
         )
     assert_eq(expected, actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
+@pytest.mark.parametrize("usecols", [None, [0], [1], [1, 2]])
+def test_csv_duplicate_header_positional_dtype(usecols):
+    data = BytesIO(b"a,a,c\n1,1.2-,001\n2,003,002\n")
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.read_csv(
+            data,
+            usecols=usecols,
+            mangle_dupe_cols=False,
+            dtype=["int16", "category", "int32"],
+        )
+    expected = {}
+    if usecols is None or 0 in usecols:
+        expected["a"] = np.array([1, 2], dtype="int16")
+    else:
+        expected["a"] = pd.Categorical(["1.2-", "003"])
+    if usecols is None or 2 in usecols:
+        expected["c"] = np.array([1, 2], dtype="int32")
+    assert_eq(pd.DataFrame(expected), result)

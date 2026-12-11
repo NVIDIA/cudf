@@ -121,7 +121,9 @@ std::unique_ptr<cudf::column> minhash64(
  * This function uses MurmurHash3_x86_32 for the hash algorithm.
  *
  * The input row is first hashed using the given `seed` over a sliding window
- * of `ngrams` of strings. These hash values are then combined with the `a`
+ * of `ngrams` of strings. For example, with `ngrams=2` the row `[a, b, c]` hashes
+ * the strings `ab` and `bc`. A row with fewer than `ngrams` strings is hashed as
+ * a single ngram. These hash values are then combined with the `a`
  * and `b` parameter values using the following formula:
  * ```
  *   max_hash = max of uint32
@@ -138,7 +140,13 @@ std::unique_ptr<cudf::column> minhash64(
  * ```
  *
  * Any null row entries result in corresponding null output rows.
+ * Null entries within a row (nulls in the child strings column) are not
+ * supported and result in undefined behavior.
+ * The total byte size of each ngram (the `ngrams` adjacent strings combined)
+ * must not exceed the maximum `size_type` value; larger ngrams result in
+ * undefined behavior.
  *
+ * @throw std::invalid_argument if the input child column is not a strings column
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
  * @throw std::invalid_argument if `parameter_b.size() != parameter_a.size()`
@@ -168,7 +176,9 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * This function uses MurmurHash3_x64_128 for the hash algorithm.
  *
  * The input row is first hashed using the given `seed` over a sliding window
- * of `ngrams` of strings. These hash values are then combined with the `a`
+ * of `ngrams` of strings. For example, with `ngrams=2` the row `[a, b, c]` hashes
+ * the strings `ab` and `bc`. A row with fewer than `ngrams` strings is hashed as
+ * a single ngram. These hash values are then combined with the `a`
  * and `b` parameter values using the following formula:
  * ```
  *   max_hash = max of uint64
@@ -185,7 +195,13 @@ std::unique_ptr<cudf::column> minhash_ngrams(
  * ```
  *
  * Any null row entries result in corresponding null output rows.
+ * Null entries within a row (nulls in the child strings column) are not
+ * supported and result in undefined behavior.
+ * The total byte size of each ngram (the `ngrams` adjacent strings combined)
+ * must not exceed the maximum `size_type` value; larger ngrams result in
+ * undefined behavior.
  *
+ * @throw std::invalid_argument if the input child column is not a strings column
  * @throw std::invalid_argument if the ngrams < 2
  * @throw std::invalid_argument if parameter_a is empty
  * @throw std::invalid_argument if `parameter_b.size() != parameter_a.size()`

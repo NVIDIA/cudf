@@ -102,15 +102,11 @@ def make_all_null_column(dtype: DataType, size: int, stream: Stream) -> plc.Colu
             for child_dtype in dtype.children
         ]
     elif dtype.id() == plc.TypeId.DICTIONARY32:
-        # Can be removed if https://github.com/NVIDIA/cudf/issues/24763 is addressed
-        children = [
-            plc.Column.from_scalar(
-                plc.Scalar.from_py(0, plc.DataType(plc.TypeId.INT32), stream=stream),
-                size,
-                stream=stream,
-            ),
-            make_empty_column(dtype, stream).children()[1],
-        ]
+        return plc.column_factories.make_dictionary_from_scalar(
+            plc.Scalar.from_py(None, plc.DataType(plc.TypeId.STRING), stream=stream),
+            size,
+            stream=stream,
+        )
     else:
         return plc.Column.all_null_like(
             make_empty_column(dtype, stream), size, stream=stream

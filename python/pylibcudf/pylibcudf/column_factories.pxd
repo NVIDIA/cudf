@@ -1,9 +1,10 @@
-# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2024-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from pylibcudf.libcudf.types cimport mask_state
 from rmm.pylibrmm.memory_resource cimport DeviceMemoryResource
 
 from .column cimport Column
+from .scalar cimport Scalar
 from .types cimport DataType, size_type, type_id
 
 ctypedef fused MakeEmptyColumnOperand:
@@ -63,6 +64,13 @@ cpdef Column make_empty_column(
 
 cpdef Column make_empty_lists_column(
     DataType child_type,
+    object stream = *,
+    DeviceMemoryResource mr = *,
+)
+
+cpdef Column make_dictionary_from_scalar(
+    Scalar s,
+    size_type size,
     object stream = *,
     DeviceMemoryResource mr = *,
 )

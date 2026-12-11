@@ -3,8 +3,8 @@
 These guidelines apply only to `python/cudf_polars`. They complement
 `python/REVIEW_GUIDELINES.md` as library specific guidelines.
 
-Use the severity labels from `python/REVIEW_GUIDELINES.md` when you comment.
-Code examples are simplified mock code. Always report violations in this guide.
+The root `REVIEW_GUIDELINES.md` defines severity. Code examples are simplified
+mock code.
 
 ## CUDA Streams
 
@@ -88,7 +88,9 @@ replay channels, and side or filter channels. Side channels go in
 ```python
 # Bad: the replay channel is not shut down on error, so peers hang
 ch_replay = context.create_channel()
-async with shutdown_on_error(context, chs_in=(ch_in,), chs_out=(ch_out,), trace_ir=ir):
+async with shutdown_on_error(
+    context, chs_in=(ch_in,), chs_out=(ch_out,), ir_context=ir_context
+):
     ...
 
 # Good
@@ -98,7 +100,6 @@ async with shutdown_on_error(
     chs_in=(ch_in,),
     chs_out=(ch_out,),
     chs_aux=(ch_replay,),
-    trace_ir=ir,
     ir_context=ir_context,
 ) as actor_scope:
     ...
@@ -145,7 +146,7 @@ correct for one rank without a separate branch.
 
 ## Device Memory and Spilling
 
-### Reserve memory asynchronously, sized to the real allocation
+### Reserve memory asynchronously, with a best-effort size
 
 Every device allocation in an actor (unspill, pack, sort, concat, key
 evaluation) must be covered by an awaited reservation. A synchronous
@@ -153,6 +154,11 @@ evaluation) must be covered by an awaited reservation. A synchronous
 on the event loop. `net_memory_delta` and `reserve_extra` must match the
 real memory effect. Use no unexplained multipliers, and no extra
 reservation for a single-chunk concat.
+
+The size of a reservation passed to `opaque_memory_usage` is a best-effort
+estimate based on the inputs and the expected output. It may use knowledge
+of libcudf internals, such as sort workspace or temporary buffers, but do not
+require it. The rapidsmpf reservation system tolerates an inexact estimate.
 
 ```python
 # Bad: blocks the event loop and can overbook
@@ -174,6 +180,15 @@ with opaque_memory_usage(
 - Release device chunks before long host-only work.
 - Finish reading `chunk.table_view()` before moving the chunk into a
   `Message` or `ChunkStore`. Spilling can free the buffer after that.
+- Only `AvailableTableChunk` has `table_view()`. It is a type in the
+  `cudf_streaming` stubs, returned by `make_available*`,
+  `make_table_chunks_available_or_wait` and `from_pylibcudf_table`. Annotate
+  a chunk that is known to be on device as `AvailableTableChunk`, and check a
+  chunk with `TableChunk.is_available(chunk)`, which narrows it. Do not use
+  `cast` or `# type: ignore` to call `table_view()` on a `TableChunk`. mypy
+  does not catch `table_view()` after the chunk is consumed by a call such as
+  `make_available()`, or moved into a `Message` or `ChunkStore`, because the
+  variable keeps its type.
 
 ```python
 # Bad: unspills just to count rows
@@ -205,22 +220,35 @@ with set_memory_resource(mr):
 
 ## rapidsmpf Collectives
 
-### Always finish collective inserts
+### Always finish and release collectives
 
 If a shuffle, allgather, or `SparseAlltoall` is never told that insertion
 is finished, the worker aborts. Finish insertion on every path, including
-errors and cancellation. Clear temporary `ChunkStore`s in `finally`.
+errors and cancellation. Use `ChunkStore` as a context manager at its final
+owner when practical. Producers that hand off a store must clean up failures
+before the handoff.
+
+Release every collective when it is no longer needed. Otherwise its
+unextracted data stays alive until the Python garbage collector frees it,
+which can be long after the query ends. `ShuffleManager`,
+`LocalRepartitioner`, `AllGatherManager`, `ShufflerAsync`, and
+`SparseAlltoall` are async context managers that release on exit. Use
+`contextlib.aclosing` for a bare `AllGather`.
 
 ```python
-# Bad: an exception in the loop skips insert_finished()
-for msg in messages:
-    shuffler.insert(msg)
-shuffler.insert_finished()
+# Bad: an exception in the loop skips insert_finished(), and the shuffler
+# is never released
+shuffle = ShuffleManager(context, comm, num_partitions, collective_id)
+for chunks in partitioned_chunks:
+    shuffle.shuffler.insert(chunks)
+await shuffle.shuffler.insert_finished()
 
 # Good
-async with manager.inserting() as inserter:
-    for msg in messages:
-        inserter.insert(msg)
+async with ShuffleManager(context, comm, num_partitions, collective_id) as shuffle:
+    async with shuffle.inserting() as inserter:
+        for chunk in chunks:
+            await inserter.insert_hash(chunk, columns_to_hash)
+    ...  # extract
 ```
 
 ### Collective IDs are deterministic and per query
@@ -228,7 +256,8 @@ async with manager.inserting() as inserter:
 Register each new collective-using IR type with `ReserveOpIDs`. The number
 of reserved IDs must not depend on `nranks` or runtime state, because every
 rank must get the same IDs. Do not share an ID between concurrent
-collectives, and do not release an ID before its collective completes.
+collectives, and do not release an ID before its collective is closed
+(`aclose()` has returned).
 
 ### Every rank builds and runs the same graph
 
@@ -355,20 +384,59 @@ if left_count == 1 or right_count == 1:
     return broadcast_join(...)
 ```
 
-### Empty ranks and side-effecting actors
+### Require empty chunks only for a specific semantic or protocol reason
 
-- A rank or channel with no chunks must still send a correctly typed empty
-  chunk (`empty_table_chunk(ir, context, stream)`) and still take part in
-  collectives.
-- Sink, write, and callback actors must act on one rank only when the input
-  metadata is `duplicated`. The other ranks must still drain their input.
+A data channel may send metadata and then end without sending any data
+chunks. Distinguish **zero chunks**, **a zero-row chunk with a schema**, and
+**a zero-column table**. They are not always interchangeable, but an empty
+rank does not by itself require a data chunk.
+`ChannelMetadata.local_count` is an estimate, not an exact message-count
+promise: `local_count=1` alone does not require emitting an empty chunk.
+
+Require a correctly typed empty chunk only when a concrete consumer or
+operation needs it:
+
+- **Evaluation on empty input must still produce a result.** Global reductions
+  such as `len()` and `sum()`, and scalar selections, can produce a row even
+  when their input has no rows. Evaluate the operation on a typed empty
+  input at the boundary responsible for that result; merely forwarding an
+  empty output chunk would lose the scalar result. `chunkwise_evaluate`
+  supports this through `handle_empty_input=True`.
+- **A protocol requires a data item for a partition, sequence slot, or
+  completion result.** For example, paired chunkwise joins require matching
+  partition sequence numbers, and sink actors emit an empty result chunk on
+  completion. Preserve the specific protocol; do not apply its requirement
+  to unrelated channels.
+- **Materialization needs the schema after receiving no data.** An AllGather
+  with no inserted chunks can produce a zero-column table. Restore the
+  expected schema with `empty_table_chunk` where that result becomes a typed
+  table. This does not require every input rank to insert an empty chunk.
+
+Otherwise, metadata followed by end-of-stream is sufficient. Pass-through,
+fanout, and replay actors do not need to manufacture data for an empty
+input. The final result collector can construct a typed empty result from
+`ir.schema` when no chunks arrive. Multi-input consumers may construct an
+empty operand locally, as `default_node_multi` does when another input has
+rows; upstream producers need not all emit placeholders.
+
+All ranks must still participate in required collectives and finish
+insertion, including ranks that insert zero chunks. A reviewer requesting
+an empty chunk must identify the consumer or protocol and explain the
+incorrect result or failure without it. An empty local rank or an estimated
+chunk count is insufficient evidence.
+
+### Drain duplicated input in side-effecting actors
+
+Sink, write, and callback actors must act on one rank only when the input
+metadata is `duplicated`. The other ranks must still drain their input.
 
 ## Translation
 
 ### GPU results must match CPU Polars
 
 Every Polars IR node and expression that the translator accepts must
-produce the same result on the GPU as on CPU Polars.
+produce the same result on the GPU as on CPU Polars. For example, a GroupBy
+`sum()` aggregation that handles nulls incorrectly gives wrong results.
 
 ## Lowering and IR Structure
 
@@ -618,8 +686,8 @@ executor_options = {k: v for k, v in executor_options.items() if k != "cluster"}
 
 ### Optional dependencies stay optional
 
-`import cudf_polars` must not import `ray`, `distributed`, `structlog`, or
-other optional packages. Keep `except ImportError` narrow. Tests that fake
+`import cudf_polars` must not import `ray`, `distributed`, or other optional
+packages. Keep `except ImportError` narrow. Tests that fake
 a missing package by changing `sys.modules` must run in a subprocess.
 
 ## Testing
@@ -646,6 +714,12 @@ assert got["a"].flags["SORTED_ASC"]
 - Do not construct engines or communicators in tests, and do not call
   `shutdown()` on fixture engines. Use
   `streaming_engine_factory(StreamingOptions(...))` instead.
+- A test may construct its own engine when it tests the engine itself,
+  such as its constructor, `_reset` or `shutdown`. A test that needs an
+  option fixed when the engine is built, such as `memory_resource_config`,
+  may construct its own `SPMDEngine` in a `with` block. `SPMDEngine` is
+  cheap to create, unlike `RayEngine` and `DaskEngine`, which start worker
+  processes.
 - Use `warns_on_spmd` instead of `pytest.warns` for fallback warnings.
 - Use `timeout_seconds` instead of hard-coded timeouts.
 - Do not `pytest.skip` on setup errors; use `pytest.importorskip` for

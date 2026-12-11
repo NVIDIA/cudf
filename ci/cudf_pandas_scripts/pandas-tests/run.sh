@@ -24,6 +24,11 @@ NUM_SHARDS=${3:-}
 SHARD_ARGS=()
 if [[ -n "${NUM_SHARDS}" ]]; then
     SHARD_ARGS=(--shard-id "${SHARD_ID}" --num-shards "${NUM_SHARDS}")
+    if [[ ${PANDAS_TESTS_BRANCH} == pr ]]; then
+        # Keep the timings path out of pytest's rootdir discovery.
+        shard_timings=$(realpath "$(dirname "$0")/shard-file-timings.json")
+        SHARD_ARGS+=("--shard-file-timings=${shard_timings}")
+    fi
 fi
 RAPIDS_FULL_VERSION=$(<./VERSION)
 rapids-logger "Running Pandas tests using $PANDAS_TESTS_BRANCH branch and rapids-version $RAPIDS_FULL_VERSION"
@@ -37,7 +42,7 @@ RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
 # Download the cudf, libcudf, and pylibcudf built in the previous step
 LIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")
 PYLIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python pylibcudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
-CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
+CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
 
 # echo to expand wildcard before adding `[extra]` requires for the installer
 rapids-uv-pip install \

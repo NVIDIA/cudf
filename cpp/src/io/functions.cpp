@@ -30,10 +30,12 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
+#include <cudf/utilities/traits.hpp>
 
 #include <algorithm>
 #include <functional>
 #include <ranges>
+#include <stdexcept>
 #include <utility>
 
 namespace cudf::io {
@@ -94,6 +96,15 @@ csv_writer_options_builder csv_writer_options::builder(sink_info const& sink,
 orc_reader_options_builder orc_reader_options::builder(source_info src)
 {
   return orc_reader_options_builder{std::move(src)};
+}
+
+void orc_reader_options::set_timestamp_type(data_type type)
+{
+  CUDF_EXPECTS(type.id() == type_id::EMPTY or
+                 (cudf::is_timestamp(type) and type.id() != type_id::TIMESTAMP_DAYS),
+               "timestamp_type must be a TIMESTAMP type other than TIMESTAMP_DAYS",
+               std::invalid_argument);
+  _timestamp_type = type;
 }
 
 // Returns builder for orc_writer_options
@@ -274,7 +285,9 @@ json_reader_result_with_row_diagnostics read_json_with_row_diagnostics(json_read
   return json::detail::read_json_with_row_diagnostics(datasources, options, stream, mr);
 }
 
-void write_json(json_writer_options const& options, cuda::stream_ref stream)
+void write_json(json_writer_options const& options,
+                cuda::stream_ref stream,
+                cudf::memory_resources mr)
 {
   auto sinks = make_datasinks(options.get_sink());
   CUDF_EXPECTS(sinks.size() == 1, "Multiple sinks not supported for JSON writing");
@@ -283,7 +296,8 @@ void write_json(json_writer_options const& options, cuda::stream_ref stream)
     sinks[0].get(),
     options.get_table(),
     options,
-    stream);
+    stream,
+    mr);
 }
 
 table_with_metadata read_csv(csv_reader_options options,
@@ -308,7 +322,9 @@ table_with_metadata read_csv(csv_reader_options options,
 }
 
 // Freeform API wraps the detail writer class API
-void write_csv(csv_writer_options const& options, cuda::stream_ref stream)
+void write_csv(csv_writer_options const& options,
+               cuda::stream_ref stream,
+               cudf::memory_resources mr)
 {
   using namespace cudf::io::detail;
 
@@ -320,7 +336,8 @@ void write_csv(csv_writer_options const& options, cuda::stream_ref stream)
     options.get_table(),
     options.get_names(),
     options,
-    stream);
+    stream,
+    mr);
 }
 
 bool is_supported_read_orc(compression_type compression)
@@ -476,7 +493,8 @@ orc_metadata read_orc_metadata(source_info const& src_info, cuda::stream_ref str
 
   return {{make_orc_column_schema(footer.types, 0, "")},
           footer.numberOfRows,
-          static_cast<size_type>(footer.stripes.size())};
+          static_cast<size_type>(footer.stripes.size()),
+          footer.calendar};
 }
 
 /**
@@ -496,7 +514,9 @@ table_with_metadata read_orc(orc_reader_options const& options,
 /**
  * @copydoc cudf::io::write_orc
  */
-void write_orc(orc_writer_options const& options, cuda::stream_ref stream)
+void write_orc(orc_writer_options const& options,
+               cuda::stream_ref stream,
+               cudf::memory_resources mr)
 {
   namespace io_detail = cudf::io::detail;
 
@@ -506,7 +526,7 @@ void write_orc(orc_writer_options const& options, cuda::stream_ref stream)
   CUDF_EXPECTS(sinks.size() == 1, "Multiple sinks not supported for ORC writing");
 
   auto writer = std::make_unique<orc::detail::writer>(
-    std::move(sinks[0]), options, io_detail::single_write_mode::YES, stream);
+    std::move(sinks[0]), options, io_detail::single_write_mode::YES, stream, mr);
   writer->write(options.get_table());
 }
 
@@ -578,7 +598,8 @@ orc_chunked_writer::~orc_chunked_writer() = default;
  * @copydoc cudf::io::orc_chunked_writer::orc_chunked_writer
  */
 orc_chunked_writer::orc_chunked_writer(chunked_orc_writer_options const& options,
-                                       cuda::stream_ref stream)
+                                       cuda::stream_ref stream,
+                                       cudf::memory_resources mr)
 {
   namespace io_detail = cudf::io::detail;
 
@@ -586,7 +607,7 @@ orc_chunked_writer::orc_chunked_writer(chunked_orc_writer_options const& options
   CUDF_EXPECTS(sinks.size() == 1, "Multiple sinks not supported for ORC writing");
 
   writer = std::make_unique<orc::detail::writer>(
-    std::move(sinks[0]), options, io_detail::single_write_mode::NO, stream);
+    std::move(sinks[0]), options, io_detail::single_write_mode::NO, stream, mr);
 }
 
 /**
@@ -689,8 +710,8 @@ std::unique_ptr<table> read_parquet_column_chunk_bounds(
 
   auto metadata = detail_parquet::aggregate_reader_metadata{
     std::vector<parquet::FileMetaData>{parquet_metadatas.begin(), parquet_metadatas.end()},
-    false,  // use_arrow_schema
-    false   // has_cols_from_mismatched_srcs
+    true,  // use_arrow_schema
+    false  // has_cols_from_mismatched_srcs
   };
 
   return metadata.read_column_chunk_bounds(column_names, stream, mr.get_output_mr());
@@ -729,6 +750,7 @@ table_input_metadata::table_input_metadata(table_metadata const& metadata)
       auto col_meta = column_in_metadata{name.name};
       if (name.is_nullable.has_value()) { col_meta.set_nullability(name.is_nullable.value()); }
       if (name.is_binary.value_or(false)) { col_meta.set_output_as_binary(true); }
+      if (name.is_file.value_or(false)) { col_meta.set_struct_column_as_file(); }
       if (name.type_length.has_value()) { col_meta.set_type_length(name.type_length.value()); }
       std::ranges::transform(name.children, std::back_inserter(col_meta.children), process_node);
       return col_meta;
@@ -741,7 +763,8 @@ table_input_metadata::table_input_metadata(table_metadata const& metadata)
  * @copydoc cudf::io::write_parquet
  */
 std::unique_ptr<std::vector<uint8_t>> write_parquet(parquet_writer_options const& options,
-                                                    cuda::stream_ref stream)
+                                                    cuda::stream_ref stream,
+                                                    cudf::memory_resources mr)
 {
   namespace io_detail = cudf::io::detail;
 
@@ -749,7 +772,7 @@ std::unique_ptr<std::vector<uint8_t>> write_parquet(parquet_writer_options const
 
   auto sinks  = make_datasinks(options.get_sink());
   auto writer = std::make_unique<detail_parquet::writer>(
-    std::move(sinks), options, io_detail::single_write_mode::YES, stream);
+    std::move(sinks), options, io_detail::single_write_mode::YES, stream, mr);
 
   writer->write(options.get_table(), options.get_partitions());
 
@@ -867,14 +890,15 @@ chunked_parquet_writer::chunked_parquet_writer() = default;
  * @copydoc cudf::io::chunked_parquet_writer::chunked_parquet_writer
  */
 chunked_parquet_writer::chunked_parquet_writer(chunked_parquet_writer_options const& options,
-                                               cuda::stream_ref stream)
+                                               cuda::stream_ref stream,
+                                               cudf::memory_resources mr)
 {
   namespace io_detail = cudf::io::detail;
 
   auto sinks = make_datasinks(options.get_sink());
 
   writer = std::make_unique<detail_parquet::writer>(
-    std::move(sinks), options, io_detail::single_write_mode::NO, stream);
+    std::move(sinks), options, io_detail::single_write_mode::NO, stream, mr);
 }
 
 chunked_parquet_writer::~chunked_parquet_writer() = default;
@@ -959,6 +983,15 @@ void parquet_reader_options::set_num_bytes(size_t val)
   _num_bytes = val;
 }
 
+void parquet_reader_options::set_timestamp_type(data_type type)
+{
+  CUDF_EXPECTS(type.id() == type_id::EMPTY or
+                 (cudf::is_timestamp(type) and type.id() != type_id::TIMESTAMP_DAYS),
+               "timestamp_type must be a TIMESTAMP type other than TIMESTAMP_DAYS",
+               std::invalid_argument);
+  _timestamp_type = type;
+}
+
 void parquet_writer_options_base::set_metadata(table_input_metadata metadata)
 {
   _metadata = std::move(metadata);
@@ -1033,6 +1066,12 @@ void parquet_writer_options_base::set_column_index_truncate_length(int32_t size_
 {
   CUDF_EXPECTS(size_bytes >= 0, "Column index truncate length cannot be negative.");
   _column_index_truncate_length = size_bytes;
+}
+
+void parquet_writer_options_base::set_statistics_truncate_length(int32_t size_bytes)
+{
+  CUDF_EXPECTS(size_bytes >= 0, "Statistics truncate length cannot be negative.");
+  _statistics_truncate_length = size_bytes;
 }
 
 void parquet_writer_options_base::set_dictionary_policy(dictionary_policy policy)
@@ -1166,6 +1205,14 @@ BuilderT& parquet_writer_options_builder_base<BuilderT, OptionsT>::column_index_
 }
 
 template <class BuilderT, class OptionsT>
+BuilderT& parquet_writer_options_builder_base<BuilderT, OptionsT>::statistics_truncate_length(
+  int32_t val)
+{
+  _options.set_statistics_truncate_length(val);
+  return static_cast<BuilderT&>(*this);
+}
+
+template <class BuilderT, class OptionsT>
 BuilderT& parquet_writer_options_builder_base<BuilderT, OptionsT>::dictionary_policy(
   enum dictionary_policy val)
 {
@@ -1292,21 +1339,26 @@ namespace experimental {
 
 // Forward declarations for detail functions
 namespace detail {
-void write_cudftable(data_sink* sink, table_view const& input, cuda::stream_ref stream);
+void write_cudftable(data_sink* sink,
+                     table_view const& input,
+                     cuda::stream_ref stream,
+                     cudf::memory_resources mr);
 packed_table read_cudftable(datasource* source, cuda::stream_ref stream, cudf::memory_resources mr);
 }  // namespace detail
 
 /**
  * @copydoc cudf::io::experimental::write_cudftable
  */
-void write_cudftable(cudftable_writer_options const& options, cuda::stream_ref stream)
+void write_cudftable(cudftable_writer_options const& options,
+                     cuda::stream_ref stream,
+                     cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
   auto sinks = make_datasinks(options.get_sink());
   CUDF_EXPECTS(sinks.size() == 1, "CudfTable format only supports single sink");
 
-  detail::write_cudftable(sinks[0].get(), options.get_table(), stream);
+  detail::write_cudftable(sinks[0].get(), options.get_table(), stream, mr);
 }
 
 /**

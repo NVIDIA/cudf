@@ -152,6 +152,36 @@ public class HybridScanReaderTest extends CudfTestBase {
     }
   }
 
+  @Test
+  void testSetFilterJitUnsupported(@TempDir Path tmp) throws IOException {
+    AstExpression expr = new BinaryOperation(BinaryOperator.GREATER,
+        new ColumnNameReference("zip_code"), Literal.ofInt(150000));
+    try (OpenReader open = OpenReader.standard(tmp).withFilter("zip_code", BinaryOperator.GREATER, 150000);
+         CompiledExpression jitFilter = expr.compileJit()) {
+      CudfException e = assertThrows(CudfException.class,
+          () -> open.reader.setFilter(jitFilter));
+      assertEquals("JIT-compiled expressions cannot be used by a default AST consumer",
+          e.getMessage());
+      assertArrayEquals(new int[]{1, 2},
+          open.reader.filterRowGroupsWithStats(open.reader.allRowGroups()),
+          "a rejected filter must leave the installed filter in place");
+    }
+  }
+
+  @Test
+  void testSetFilterClosedRejected(@TempDir Path tmp) throws IOException {
+    AstExpression expr = new BinaryOperation(BinaryOperator.GREATER,
+        new ColumnNameReference("zip_code"), Literal.ofInt(250000));
+    try (OpenReader open = OpenReader.standard(tmp).withFilter("zip_code", BinaryOperator.GREATER, 150000)) {
+      CompiledExpression closedFilter = expr.compile();
+      closedFilter.close();
+      assertThrows(IllegalStateException.class, () -> open.reader.setFilter(closedFilter));
+      assertArrayEquals(new int[]{1, 2},
+          open.reader.filterRowGroupsWithStats(open.reader.allRowGroups()),
+          "a rejected filter must leave the installed filter in place");
+    }
+  }
+
   // --------------------------------------------------------------------
   // Tests: pageIndexByteRange()
   // --------------------------------------------------------------------

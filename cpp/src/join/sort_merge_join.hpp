@@ -16,8 +16,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 #include <cuda/stream>
 
@@ -69,10 +67,10 @@ class sort_merge_join {
    * @param left The left table
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
-   * @return A pair of device vectors [`left_indices`, `right_indices`]
+   * @return A pair of device buffers [`left_indices`, `right_indices`]
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   inner_join(table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr) const;
 
   /**
@@ -81,10 +79,10 @@ class sort_merge_join {
    * @param left The left table
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
-   * @return A pair of device vectors [`left_indices`, `right_indices`]
+   * @return A pair of device buffers [`left_indices`, `right_indices`]
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   left_join(table_view const& left, cuda::stream_ref stream, cudf::memory_resources mr) const;
 
   /**
@@ -105,10 +103,10 @@ class sort_merge_join {
    * @param context The partition context containing match information and partition bounds
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
-   * @return A pair of device vectors [`left_indices`, `right_indices`]
+   * @return A pair of device buffers [`left_indices`, `right_indices`]
    */
-  std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-            std::unique_ptr<rmm::device_uvector<size_type>>>
+  std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+            std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_inner_join(cudf::join_partition_context const& context,
                          cuda::stream_ref stream,
                          cudf::memory_resources mr) const;
@@ -188,10 +186,12 @@ class sort_merge_join {
      * @brief Create mapping from processed table indices to unprocessed table indices
      *
      * @param stream CUDA stream used for device memory operations and kernel launches
-     * @return A device vector containing the mapping from processed table indices to unprocessed
+     * @param mr Memory resources used to allocate the returned mapping and temporaries
+     * @return A device buffer containing the mapping from processed table indices to unprocessed
      * table indices
      */
-    cuda::device_buffer<size_type> map_table_to_unprocessed(cuda::stream_ref stream) const;
+    cuda::device_buffer<size_type> map_table_to_unprocessed(cuda::stream_ref stream,
+                                                            cudf::memory_resources mr) const;
   };
 
   /**
@@ -241,11 +241,13 @@ class sort_merge_join {
    * result
    * @param larger_indices Indices for the larger processed table used to construct the join result
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources; only the temporary resource is used
    */
   void postprocess_indices(preprocessed_table const& preprocessed_left,
                            device_span<size_type> smaller_indices,
                            device_span<size_type> larger_indices,
-                           cuda::stream_ref stream) const;
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr) const;
 
   /**
    * @brief Core merge operation implementation for the sort-merge join algorithm.
@@ -255,13 +257,15 @@ class sort_merge_join {
    * @param left_view The preprocessed left table view
    * @param op The merge operation functor to execute during the merge
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources; only the temporary resource is used
    * @return The result of the merge operation as defined by the MergeOperation functor
    */
   template <typename MergeOperation>
   auto invoke_merge(table_view right_view,
                     table_view left_view,
                     MergeOperation&& op,
-                    cuda::stream_ref stream) const;
+                    cuda::stream_ref stream,
+                    cudf::memory_resources mr) const;
 };
 
 }  // namespace detail

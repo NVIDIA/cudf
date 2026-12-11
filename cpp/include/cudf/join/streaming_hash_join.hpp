@@ -12,8 +12,7 @@
 #include <cudf/utilities/export.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -178,9 +177,9 @@ class streaming_hash_join {
    * @throws cudf::logic_error if `output_size` is provided and does not equal the actual output
    *                           size
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                                    std::unique_ptr<rmm::device_uvector<size_type>>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                                    std::unique_ptr<cuda::device_buffer<size_type>>>>
   inner_join(cudf::table_view const& left,
              std::optional<std::size_t> output_size = {},
              cuda::stream_ref stream                = cudf::get_default_stream(),

@@ -8,6 +8,7 @@
 #include <cudf/ast/expressions.hpp>
 #include <cudf/detail/join/join.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/join/hash_join.hpp>
 #include <cudf/join/join.hpp>
 #include <cudf/join/mixed_join.hpp>
@@ -17,7 +18,6 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
@@ -40,8 +40,8 @@ namespace {
  * The hash table is built on the right equality table and probed with the left equality table,
  * yielding the index pairs that the conditional predicate is subsequently applied to.
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 equality_join_indices(cudf::hash_join const& hash_joiner,
                       table_view const& left_equality,
                       join_kind join_type,
@@ -58,8 +58,8 @@ equality_join_indices(cudf::hash_join const& hash_joiner,
 
 }  // anonymous namespace
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 mixed_join(table_view const& left_equality,
            table_view const& right_equality,
            table_view const& left_conditional,
@@ -86,8 +86,8 @@ mixed_join(table_view const& left_equality,
         return get_trivial_left_join_indices(left_conditional, 0, stream, mr);
       case join_kind::INNER_JOIN:
         return std::pair{
-          std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-          std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr())};
+          std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+          std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr())};
       default: CUDF_FAIL("Invalid join kind.");
     }
   }
@@ -110,9 +110,10 @@ mixed_join(table_view const& left_equality,
       std::move(left_outer), left_conditional.num_rows(), right_conditional.num_rows(), stream, mr);
   }
 
-  auto const hash_joiner = cudf::hash_join{right_equality, compare_nulls, stream};
+  auto const hash_joiner =
+    cudf::hash_join{right_equality, compare_nulls, stream, mr.as_temporary()};
   auto const [left_indices, right_indices] =
-    equality_join_indices(hash_joiner, left_equality, join_type, stream, mr);
+    equality_join_indices(hash_joiner, left_equality, join_type, stream, mr.as_temporary());
 
   auto const output_size = output_size_data.has_value()
                              ? std::optional<std::size_t>{output_size_data->first}
@@ -157,19 +158,17 @@ compute_mixed_join_output_size(table_view const& left_equality,
       auto counts =
         cuda::device_buffer<size_type>(stream, mr.get_output_mr(), left_num_rows, cuda::no_init);
       thrust::uninitialized_fill(
-        rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
-        counts.begin(),
-        counts.end(),
-        size_type{1});
+        cudf::detail::exec_policy_nosync(stream, mr), counts.begin(), counts.end(), size_type{1});
       return {static_cast<std::size_t>(left_num_rows),
               std::make_unique<cuda::device_buffer<size_type>>(std::move(counts))};
     }
     return {0, std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr())};
   }
 
-  auto const hash_joiner = cudf::hash_join{right_equality, compare_nulls, stream};
+  auto const hash_joiner =
+    cudf::hash_join{right_equality, compare_nulls, stream, mr.as_temporary()};
   auto const [left_indices, right_indices] =
-    equality_join_indices(hash_joiner, left_equality, join_type, stream, mr);
+    equality_join_indices(hash_joiner, left_equality, join_type, stream, mr.as_temporary());
 
   return cudf::filter_join_indices_output_size(left_conditional,
                                                right_conditional,
@@ -183,8 +182,8 @@ compute_mixed_join_output_size(table_view const& left_equality,
 
 }  // namespace detail
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 mixed_inner_join(
   table_view const& left_equality,
   table_view const& right_equality,
@@ -231,8 +230,8 @@ std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>> mixed_in
                                                 mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 mixed_left_join(table_view const& left_equality,
                 table_view const& right_equality,
                 table_view const& left_conditional,
@@ -278,8 +277,8 @@ std::pair<std::size_t, std::unique_ptr<cuda::device_buffer<size_type>>> mixed_le
                                                 mr);
 }
 
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 mixed_full_join(table_view const& left_equality,
                 table_view const& right_equality,
                 table_view const& left_conditional,

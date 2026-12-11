@@ -121,7 +121,7 @@ def _parse_hardware_binding(value: str) -> HardwareBindingPolicy:
     return HardwareBindingPolicy(**json.loads(value))
 
 
-@dataclasses.dataclass
+@dataclasses.dataclass(kw_only=True)
 class StreamingOptions:
     """
     High-level configuration for the cudf-polars streaming executor and RapidsMPF.
@@ -131,10 +131,12 @@ class StreamingOptions:
       - **Executor**: query execution and partitioning behavior.
       - **Engine**: Polars integration, IO configuration, hardware binding.
 
-    All fields default to :data:`UNSPECIFIED` and follow this precedence:
-      1. Explicit value.
-      2. Environment variable.
-      3. Built-in default.
+    All fields are keyword-only. They default to :data:`UNSPECIFIED` and follow
+    this precedence:
+
+    1. Explicit value.
+    2. Environment variable.
+    3. Built-in default.
 
     Parameters
     ----------
@@ -164,10 +166,22 @@ class StreamingOptions:
         Env: ``RAPIDSMPF_MEMORY_RESERVE_TIMEOUT``.
         Default: ``"100ms"``.
         Category: rapidsmpf.
+    memory_reserve_spill_on_timeout
+        When a memory reservation reaches ``memory_reserve_timeout``, ask the
+        spill thread for room for it before forcing progress.
+        Env: ``RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT``.
+        Default: ``False``.
+        Category: rapidsmpf.
     allow_overbooking_by_default
         Allow overallocation in reservation APIs.
         Env: ``RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT``.
         Default: ``True``.
+        Category: rapidsmpf.
+    max_reservation_events
+        Maximum reservation-event records retained between drains while
+        recording. Additional events are dropped and counted.
+        Env: ``RAPIDSMPF_MAX_RESERVATION_EVENTS``.
+        Default: ``1000000``.
         Category: rapidsmpf.
     pinned_memory
         Enable pinned host memory.
@@ -395,8 +409,14 @@ class StreamingOptions:
     memory_reserve_timeout: str | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_TIMEOUT"
     )
+    memory_reserve_spill_on_timeout: bool | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT", parse_boolean
+    )
     allow_overbooking_by_default: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT", parse_boolean
+    )
+    max_reservation_events: int | Unspecified = _opt(
+        "rapidsmpf", "RAPIDSMPF_MAX_RESERVATION_EVENTS", int
     )
     pinned_memory: bool | Unspecified = _opt(
         "rapidsmpf", "RAPIDSMPF_PINNED_MEMORY", parse_boolean
@@ -723,6 +743,15 @@ class StreamingOptions:
                 Env: RAPIDSMPF_MEMORY_RESERVE_TIMEOUT. Built-in default: 100ms."""),
         )
         g.add_argument(
+            "--memory-reserve-spill-on-timeout",
+            dest="memory_reserve_spill_on_timeout",
+            default=None,
+            action=argparse.BooleanOptionalAction,
+            help=textwrap.dedent("""\
+                Ask the spill thread for room when a memory reservation times out.
+                Env: RAPIDSMPF_MEMORY_RESERVE_SPILL_ON_TIMEOUT. Built-in default: false."""),
+        )
+        g.add_argument(
             "--allow-overbooking",
             dest="allow_overbooking_by_default",
             default=None,
@@ -730,6 +759,15 @@ class StreamingOptions:
             help=textwrap.dedent("""\
                 Allow memory overallocation by default in high-level reservation APIs.
                 Env: RAPIDSMPF_ALLOW_OVERBOOKING_BY_DEFAULT. Built-in default: true."""),
+        )
+        g.add_argument(
+            "--max-reservation-events",
+            dest="max_reservation_events",
+            default=None,
+            type=int,
+            help=textwrap.dedent("""\
+                Maximum reservation-event records retained between drains.
+                Env: RAPIDSMPF_MAX_RESERVATION_EVENTS. Built-in default: 1000000."""),
         )
         g.add_argument(
             "--pinned-memory",

@@ -14,8 +14,7 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <cstddef>
@@ -143,8 +142,8 @@ class hash_join {
    * the result of performing an inner join between two tables with `left` and `right`
    * as the join keys .
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   inner_join(cudf::table_view const& left,
              std::optional<std::size_t> output_size = {},
              cuda::stream_ref stream                = cudf::get_default_stream(),
@@ -172,8 +171,8 @@ class hash_join {
    * the result of performing a left join between two tables with `left` and `right`
    * as the join keys.
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   left_join(cudf::table_view const& left,
             std::optional<std::size_t> output_size = {},
             cuda::stream_ref stream                = cudf::get_default_stream(),
@@ -201,8 +200,8 @@ class hash_join {
    * the result of performing a full join between two tables with `left` and `right`
    * as the join keys .
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   full_join(cudf::table_view const& left,
             std::optional<std::size_t> output_size = {},
             cuda::stream_ref stream                = cudf::get_default_stream(),
@@ -360,10 +359,10 @@ class hash_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
    *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] for this partition
+   * @return A pair of device buffers [`left_indices`, `right_indices`] for this partition
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_inner_join(cudf::join_partition_context const& context,
                          cuda::stream_ref stream   = cudf::get_default_stream(),
                          cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -385,10 +384,10 @@ class hash_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
    *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] for this partition
+   * @return A pair of device buffers [`left_indices`, `right_indices`] for this partition
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_left_join(cudf::join_partition_context const& context,
                         cuda::stream_ref stream   = cudf::get_default_stream(),
                         cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -414,10 +413,10 @@ class hash_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the join indices' device memory
    *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] for this partition
+   * @return A pair of device buffers [`left_indices`, `right_indices`] for this partition
    */
-  [[nodiscard]] std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                          std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                          std::unique_ptr<cuda::device_buffer<size_type>>>
   partitioned_full_join(cudf::join_partition_context const& context,
                         cuda::stream_ref stream   = cudf::get_default_stream(),
                         cudf::memory_resources mr = cudf::get_current_device_resource_ref()) const;
@@ -438,11 +437,11 @@ class hash_join {
    * @param stream CUDA stream used for device memory operations and kernel launches
    * @param mr Device memory resource used to allocate the result device memory
    *
-   * @return A pair of device vectors [`left_indices`, `right_indices`] representing the full
+   * @return A pair of device buffers [`left_indices`, `right_indices`] representing the full
    *         join output.
    */
-  [[nodiscard]] static std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                                 std::unique_ptr<rmm::device_uvector<size_type>>>
+  [[nodiscard]] static std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                                 std::unique_ptr<cuda::device_buffer<size_type>>>
   finalize_partitioned_full_join(
     cudf::host_span<cudf::device_span<size_type const> const> left_partials,
     cudf::host_span<cudf::device_span<size_type const> const> right_partials,

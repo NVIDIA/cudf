@@ -42,15 +42,15 @@ std::size_t hash_join<Hasher>::join_size(cudf::table_view const& left,
   if constexpr (Join != join_kind::FULL_JOIN) {
     auto total_matches =
       cudf::detail::device_scalar<cuda::std::uint64_t>(0, stream, mr.get_temporary_mr());
-    probe(Join, left, {}, {}, total_matches.data(), {}, nullptr, stream);
+    probe(Join, left, {}, {}, total_matches.data(), {}, nullptr, stream, mr);
     return static_cast<std::size_t>(total_matches.value(stream));
   } else {
     auto total_matches =
-      cudf::detail::device_scalar<cuda::std::uint64_t>(0, stream, mr.get_output_mr());
+      cudf::detail::device_scalar<cuda::std::uint64_t>(0, stream, mr.get_temporary_mr());
     auto matched_groups = cudf::detail::make_zeroed_device_buffer_async<cuda::std::uint32_t>(
-      _right.num_rows(), stream, mr.get_output_mr());
+      _right.num_rows(), stream, mr.get_temporary_mr());
     auto matched_build_rows =
-      cudf::detail::device_scalar<cuda::std::uint64_t>(0, stream, mr.get_output_mr());
+      cudf::detail::device_scalar<cuda::std::uint64_t>(0, stream, mr.get_temporary_mr());
     probe(join_kind::FULL_JOIN,
           left,
           {},
@@ -58,7 +58,8 @@ std::size_t hash_join<Hasher>::join_size(cudf::table_view const& left,
           total_matches.data(),
           matched_groups,
           matched_build_rows.data(),
-          stream);
+          stream,
+          mr);
 
     auto const left_output_size   = total_matches.value(stream);
     auto const matched_right_rows = matched_build_rows.value(stream);

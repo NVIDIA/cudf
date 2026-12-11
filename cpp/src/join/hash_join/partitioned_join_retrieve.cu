@@ -9,7 +9,7 @@
 #include "join/join_common_utils.hpp"
 #include "join/join_match_state.hpp"
 
-#include <cudf/copying.hpp>
+#include <cudf/detail/copy.hpp>
 #include <cudf/detail/join/hash_join.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/join/join.hpp>
@@ -18,8 +18,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
 
 #include <memory>
@@ -29,8 +28,8 @@
 namespace cudf::detail {
 
 template <typename Hasher>
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<Hasher>::partitioned_join_retrieve(join_kind join,
                                              cudf::join_partition_context const& context,
                                              cuda::stream_ref stream,
@@ -59,9 +58,8 @@ hash_join<Hasher>::partitioned_join_retrieve(join_kind join,
 
   // Empty partition
   if (left_start_idx >= left_end_idx) {
-    return std::pair(
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-      std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+    return std::pair(std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+                     std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
   }
 
   auto const partition_size = left_end_idx - left_start_idx;
@@ -70,11 +68,11 @@ hash_join<Hasher>::partitioned_join_retrieve(join_kind join,
   if (_is_empty) {
     if (join == join_kind::INNER_JOIN) {
       return std::pair(
-        std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()),
-        std::make_unique<rmm::device_uvector<size_type>>(0, stream, mr.get_output_mr()));
+        std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()),
+        std::make_unique<cuda::device_buffer<size_type>>(stream, mr.get_output_mr()));
     }
     return get_trivial_left_join_indices(
-      cudf::slice(match_ctx.left_table(), {left_start_idx, left_end_idx})[0],
+      cudf::detail::slice(match_ctx.left_table(), {left_start_idx, left_end_idx}, stream, mr)[0],
       left_start_idx,
       stream,
       mr);
@@ -83,8 +81,8 @@ hash_join<Hasher>::partitioned_join_retrieve(join_kind join,
   auto const probe_groups =
     device_span<size_type const>{state.groups}.subspan(left_start_idx, partition_size);
 
-  auto const [offsets, output_size] =
-    hash_csr_match_offsets(match_counts.subspan(left_start_idx, partition_size), stream);
+  auto const [offsets, output_size] = hash_csr_match_offsets(
+    match_counts.subspan(left_start_idx, partition_size), stream, mr.as_temporary());
   return hash_csr_retrieve(join != join_kind::INNER_JOIN,
                            output_size,
                            offsets,
@@ -96,8 +94,8 @@ hash_join<Hasher>::partitioned_join_retrieve(join_kind join,
                            mr);
 }
 
-template std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-                   std::unique_ptr<rmm::device_uvector<size_type>>>
+template std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+                   std::unique_ptr<cuda::device_buffer<size_type>>>
 hash_join<hash_join_hasher>::partitioned_join_retrieve(join_kind,
                                                        cudf::join_partition_context const&,
                                                        cuda::stream_ref,

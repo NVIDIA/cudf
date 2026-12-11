@@ -26,9 +26,10 @@ namespace cudf::detail {
 void filtered_join::insert_right_table_nested(cuda::stream_ref stream)
 {
   auto const comparator =
+    // Nulls are equal here so identical rows are stored once; the probe comparator decides matches
     cudf::detail::row::equality::self_comparator{_preprocessed_right}.equal_to<true>(
       nullate::YES{},
-      _nulls_equal,
+      null_equality::EQUAL,
       cudf::detail::row::equality::nan_equal_physical_equality_comparator{});
   cuco::static_set_ref set_ref{empty_sentinel_key,
                                insertion_adapter{comparator},

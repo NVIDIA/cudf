@@ -10,8 +10,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/stream>
 
 #include <cstddef>
@@ -37,8 +35,8 @@ namespace detail {
  *
  * @return Join output indices vector pair
  */
-std::pair<std::unique_ptr<rmm::device_uvector<size_type>>,
-          std::unique_ptr<rmm::device_uvector<size_type>>>
+std::pair<std::unique_ptr<cuda::device_buffer<size_type>>,
+          std::unique_ptr<cuda::device_buffer<size_type>>>
 conditional_join(table_view const& left,
                  table_view const& right,
                  ast::expression const& binary_predicate,

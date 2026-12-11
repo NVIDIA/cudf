@@ -9,8 +9,6 @@
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
-#include <rmm/device_uvector.hpp>
-
 #include <cuda/buffer>
 
 #include <memory>
@@ -29,7 +27,7 @@ struct join_match_state {
    * @brief Creates a context that owns `state`
    */
   static join_match_context make_context(table_view const& left,
-                                         std::unique_ptr<rmm::device_uvector<size_type>> counts,
+                                         std::unique_ptr<cuda::device_buffer<size_type>> counts,
                                          std::unique_ptr<join_match_state> state)
   {
     return join_match_context{left, std::move(counts), std::move(state)};

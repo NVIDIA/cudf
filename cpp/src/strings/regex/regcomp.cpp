@@ -15,6 +15,7 @@
 #include <cctype>
 #include <clocale>
 #include <cwctype>
+#include <limits>
 #include <numeric>
 #include <ranges>
 #include <stack>
@@ -1204,6 +1205,12 @@ reprog reprog::create_from(std::string_view pattern,
   reprog rtn(flags);
   auto pattern32 = string_to_char32_vector(pattern);
   regex_compiler const compiler(pattern32.data(), flags, capture, rtn);
+  // The device executor (relist in regex.inl) stores instruction ids and
+  // active-state counts as int16_t to minimize per-thread working memory.
+  CUDF_EXPECTS(rtn.insts_count() <= std::numeric_limits<int16_t>::max(),
+               "regex pattern compiles to too many instructions (" +
+                 std::to_string(rtn.insts_count()) + "); maximum supported is " +
+                 std::to_string(std::numeric_limits<int16_t>::max()));
   // for debugging, it can be helpful to call rtn.print() here to dump
   // out the instructions that have been created from the given pattern
   return rtn;

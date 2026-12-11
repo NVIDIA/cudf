@@ -22,7 +22,7 @@ Your job is to find the root cause and implement the fix.
 
 ## Unacceptable Fix Patterns
 
-Read the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md) and in [`python/cudf/cudf/pandas/REVIEW_GUIDELINES.md`](../../../python/cudf/cudf/pandas/REVIEW_GUIDELINES.md) before you write a fix. Those patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of them.
+Read the "cudf" and "cudf.pandas" topics in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md) before you write a fix. Those patterns are prohibited regardless of whether they make a test pass. Stop immediately and ask the user if the only apparent solution falls into one of them.
 
 ---
 
@@ -178,7 +178,7 @@ LOG_FAST_FALLBACK=1 bash python/cudf/cudf/pandas/scripts/run-pandas-tests.sh \
     "<node_id>" -xvs 2>&1 | grep -i fallback
 ```
 
-**Fallback is a diagnostic signal, not a fix.** If `CUDF_PANDAS_FAIL_ON_FALLBACK=1` causes the test to fail, routing the operation to pandas CPU is not acceptable as a final solution unless adding GPU support would require implementing large, entirely unsupported features. Bug fixes for cudf's behavior (e.g. to add support for a particular dtype to a function) are the expected path.
+**Fallback is a diagnostic signal, not a fix.** If `CUDF_PANDAS_FAIL_ON_FALLBACK=1` causes the test to fail, routing the operation to pandas CPU is not acceptable as a final solution, even if adding GPU support requires a large new feature. Bug fixes for cudf's behavior (e.g. to add support for a particular dtype to a function) are the expected path.
 
 ### 3c. Standalone instrumented script
 
@@ -233,7 +233,7 @@ Note: `mode.pandas_compatible` is automatically set to `True` when cudf.pandas i
 
 If the bug is not in cudf core, move to cudf.pandas-specific fixes.
 
-Check the fix against the "Unacceptable fixes" in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md). If libcudf does not support the exact semantics, consult the user before you add a pyarrow fallback.
+Check the fix against the "cudf" and "cudf.pandas" topics in [`python/cudf/REVIEW_GUIDELINES.md`](../../../python/cudf/REVIEW_GUIDELINES.md). Do not add a pyarrow fallback. If libcudf does not support the exact semantics, stop and ask the user.
 
 ---
 

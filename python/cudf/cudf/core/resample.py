@@ -250,21 +250,22 @@ class _ResampleGrouping(_Grouping):
         }
         if isinstance(func, str):
             result = result.reindex(index, fill_value=neutral[func.upper()])
+        elif len(result) == len(index):
+            result = result.sort_index()
         else:
-            result = (
-                result._align_to_index(
-                    index, how="right", sort=False, allow_non_unique=True
-                )
-                if len(result) != len(index)
-                else result.sort_index()
+            observed = index._column.isin(result.index._column)
+            result = result._align_to_index(
+                index, how="right", sort=False, allow_non_unique=True
             )
-            # libcudf reports the actual reduction for each output. Source
-            # labels, named outputs and callable names need not identify it.
+            # An observed sum of opposite infinities can be missing.
+            # Only newly inserted bins receive the aggregation identity.
             for (name, col), kind in zip(
                 result._column_labels_and_values, func, strict=True
             ):
-                if kind in neutral and col.null_count:
-                    result._data[name] = col.fillna(neutral[kind])
+                if kind in neutral:
+                    result._data[name] = col.where(
+                        observed, neutral[kind], inplace=True
+                    )
         result.index = index
         return result
 

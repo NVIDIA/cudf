@@ -570,3 +570,39 @@ def test_resample_scan_keeps_uint64_precision(operation):
         result = cudf.from_pandas(frame).resample("D")["x"].agg(operation)
     assert_eq(expected, result)
     assert result.to_arrow().to_pylist() == [2**53 + 1, 2**53 + 3]
+
+
+@pytest.mark.parametrize("selection", ["scalar", "list", "named"])
+@pytest.mark.parametrize("with_empty_bin", [False, True])
+@pytest.mark.parametrize("dtype", ["float64", "Float64"])
+def test_selected_resample_undefined_sum(selection, with_empty_bin, dtype):
+    dates = [
+        "2024-01-01",
+        "2024-01-01",
+        "2024-01-03" if with_empty_bin else "2024-01-02",
+    ]
+    frame = pd.DataFrame(
+        {"x": pd.array([np.inf, -np.inf, 5], dtype=dtype)},
+        index=pd.DatetimeIndex(dates),
+    )
+
+    def reduce(obj):
+        grouped = obj.resample("D")
+        if selection == "named":
+            return grouped.agg(total=("x", "sum"), lowest=("x", "min"))
+        return grouped["x" if selection == "scalar" else ["x"]].sum()
+
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context(
+            "future.distinguish_nan_and_na",
+            False,
+            "future.infer_freq_returns_offset",
+            False,
+        )
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        with np.errstate(invalid="ignore"):
+            expected = reduce(frame)
+        assert_eq(reduce(cudf.from_pandas(frame)), expected)

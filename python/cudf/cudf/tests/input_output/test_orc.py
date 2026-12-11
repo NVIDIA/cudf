@@ -354,25 +354,51 @@ def test_orc_read_skiprows():
     assert_eq(expected, got)
 
 
-@pytest.mark.parametrize("file_version", ["0.11", "0.12"])
 @pytest.mark.parametrize("use_index", [False, True])
 @pytest.mark.parametrize("num_rows", [1, 129, None])
 @pytest.mark.parametrize("dictionary_threshold", [0.0, 1.0])
 @pytest.mark.parametrize(
-    "column",
+    "column,file_version",
     [
-        pa.array([["aa"], ["aa"], ["aa"]]),
-        pa.array([["a"], ["éé"]]),
-        pa.array(
-            [
+        (column, file_version)
+        for column in [
+            pa.array([["aa"], ["aa"], ["aa"]]),
+            pa.array([["a"], ["éé"]]),
+            pa.array(
                 [
-                    1500000000000000000
-                    + (i % 19) * 1000000000
-                    + (i % 7) * 1000000
-                ]
-                for i in range(1031)
-            ],
-            type=pa.list_(pa.timestamp("ns")),
+                    [
+                        1500000000000000000
+                        + (i % 19) * 1000000000
+                        + (i % 7) * 1000000
+                    ]
+                    for i in range(1031)
+                ],
+                type=pa.list_(pa.timestamp("ns")),
+            ),
+        ]
+        for file_version in ["0.11", "0.12"]
+    ]
+    + [
+        # Short nanos batches split seconds runs with a nonzero delta.
+        # RLEv2 needs a separate fix, so use this input only with ORC 0.11.
+        pytest.param(
+            pa.array(
+                [
+                    [
+                        (1_600_000_000 + (i // 100) * 100_000 + i % 100)
+                        * 10**9
+                        + (
+                            (i % 130 + 1) * 1_000 + 1
+                            if i % 130 < 5
+                            else 7_000_001
+                        )
+                    ]
+                    for i in range(6000)
+                ],
+                type=pa.list_(pa.timestamp("ns")),
+            ),
+            "0.11",
+            id="rlev1-resume-nonzero-delta",
         ),
     ],
 )

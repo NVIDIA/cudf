@@ -394,6 +394,7 @@ class DatetimeColumn(TemporalBaseColumn):
 
     @functools.cached_property
     def is_month_end(self) -> ColumnBase:
+        self._check_supported_year()
         with self._calendar_time.access(
             mode="read", scope="internal"
         ) as calendar_time:
@@ -452,6 +453,7 @@ class DatetimeColumn(TemporalBaseColumn):
 
     @functools.cached_property
     def days_in_month(self) -> ColumnBase:
+        self._check_supported_year()
         result = PylibcudfFunction(
             plc.datetime.days_in_month,
             pylibcudf_result_dtype_policy,

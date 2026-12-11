@@ -46,3 +46,18 @@ def test_calendar_local_year_overflow_matches_pandas(
         expected, actual = expected(), actual()
     assert actual._fsproxy_state is state
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.parametrize("component", ["days_in_month", "is_month_end"])
+@pytest.mark.parametrize(
+    "year,state",
+    [("65636", _State.SLOW), ("-65436", _State.SLOW), ("2000", _State.FAST)],
+)
+def test_february_leap_days_across_year_range(component, year, state):
+    values = np.array(
+        [f"{year}-02-28", f"{year}-02-29", "NaT"], dtype="datetime64[us]"
+    )
+    expected = getattr(pd.Series(values).dt, component)
+    actual = getattr(xpd.Series(values).dt, component)
+    assert actual._fsproxy_state is state
+    assert_eq(expected, actual._fsproxy_slow)

@@ -156,3 +156,62 @@ def test_to_datetime_convert_non_utc_zone_in_compatible_mode():
     )
     assert actual.dtype.tz is expected.dtype.tz
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("reversed_order", [False, True])
+@pytest.mark.parametrize("wide", ["1000-01-01", "3000-01-01"])
+def test_datetime64_coerce_mixed_resolutions(wide, reversed_order):
+    values = [
+        np.datetime64(wide, "s"),
+        np.datetime64(1, "ns"),
+        np.datetime64(1, "2D"),
+        np.datetime64("NaT", "ns"),
+    ]
+    if reversed_order:
+        values.reverse()
+    assert_eq(
+        pd.to_datetime(values, errors="coerce"),
+        cudf.to_datetime(values, errors="coerce"),
+    )
+
+
+@pytest.mark.parametrize(
+    "fraction", ["0000000011", "0000000001", "123456789012345"]
+)
+@pytest.mark.parametrize("reversed_order", [False, True])
+def test_to_datetime_infers_long_fraction(fraction, reversed_order):
+    values = [
+        None,
+        "2018-10-26 12:00:00.123",
+        f"2018-10-26 12:00:00.{fraction}",
+    ]
+    if reversed_order:
+        values.reverse()
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert_eq(pd.to_datetime(values), cudf.to_datetime(values))
+
+
+@pytest.mark.parametrize("tz", [None, "US/Eastern"])
+@pytest.mark.parametrize("utc", [False, True])
+def test_to_datetime_imports_pandas_index_frequency(tz, utc):
+    source = pd.date_range(
+        "2024-01-01", periods=4, freq="D", tz=tz, name="dates"
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.to_datetime(source, utc=utc)
+    expected = pd.to_datetime(source, utc=utc)
+    assert result.freq == expected.freq
+    pd.testing.assert_index_equal(result.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("unit", ["ps", "fs", "as"])
+def test_datetime64_coerce_truncates_subnanosecond_units(unit):
+    values = [
+        np.datetime64(1100, unit),
+        np.datetime64(-1100, unit),
+        np.datetime64(1, "2D"),
+    ]
+    assert_eq(
+        pd.to_datetime(values, errors="coerce"),
+        cudf.to_datetime(values, errors="coerce"),
+    )

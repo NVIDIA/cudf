@@ -24,7 +24,11 @@ from cudf.core.index import DatetimeIndex, Index, ensure_index
 from cudf.core.series import Series
 from cudf.options import get_option
 from cudf.utils._warnings import _warn_pandas_31_deprecation
-from cudf.utils.dtypes import DEFAULT_STRING_DTYPE, dtype_from_pylibcudf_column
+from cudf.utils.dtypes import (
+    DEFAULT_STRING_DTYPE,
+    dtype_from_pylibcudf_column,
+    find_common_type,
+)
 from cudf.utils.scalar import pa_scalar_to_plc_scalar
 from cudf.utils.temporal import infer_format, unit_to_nanoseconds_conversion
 
@@ -219,8 +223,20 @@ def to_datetime(
                     if PANDAS_GE_31
                     else value.view(f"datetime64[{unit_name}]")
                 )
+            if np.datetime_data(value.dtype)[0] in {"ps", "fs", "as"}:
+                value = value.astype("M8[ns]")
             normalized.append(value)
-        arg = np.array(normalized)
+        # Select a pandas-supported resolution before materializing the
+        # array. NumPy silently wraps int64 when promoting a coarse timestamp
+        # to a finer unit, so verify those conversions before storing them.
+        target = find_common_type(
+            [np.dtype("M8[s]"), *(x.dtype for x in normalized)]
+        )
+        arg = np.full(len(normalized), np.datetime64("NaT"), dtype=target)
+        for i, value in enumerate(normalized):
+            converted = value.astype(target)
+            if converted.astype(value.dtype) == value:
+                arg[i] = converted
     elif errors in {"ignore", "coerce"} and not is_scalar(arg):
         raise NotImplementedError(
             f"{errors=} is not implemented when arg is not scalar-like"
@@ -388,7 +404,9 @@ def to_datetime(
             return Series._from_column(col, index=arg.index)
         else:
             col = _process_col(
-                col=as_column(arg),
+                col=as_column(
+                    arg.array if isinstance(arg, pd.DatetimeIndex) else arg
+                ),
                 unit=unit,
                 dayfirst=dayfirst,
                 format=format,
@@ -609,13 +627,37 @@ def _process_col(
                 format = infer_format(
                     present.element_indexing(0), dayfirst=dayfirst
                 )
-                subsecond = re.search(r"%(\d)f", format)
-                if (
-                    unit is None
-                    and subsecond is not None
-                    and int(subsecond[1]) > 6
-                ):
-                    target_unit = "ns"
+                subsecond = re.search(r"%(\d+)f", format)
+                if subsecond is not None:
+                    width = int(subsecond[1])
+                    mixed = (
+                        present.count_characters().distinct_count(dropna=True)
+                        > 1
+                    )
+                    if mixed:
+                        # Pad short fractions before truncating long ones so
+                        # libcudf validates each row with the same format.
+                        width = (
+                            9
+                            if width > 6
+                            or col.contains_re(r"\.[0-9]{7}", 0).any()
+                            else 6
+                        )
+                        col = col.replace_with_backrefs(
+                            r"(\.[0-9]+)", "${1}" + "0" * width
+                        )
+                    if width > 9 or mixed:
+                        width = min(width, 9)
+                        col = col.replace_with_backrefs(
+                            rf"(\.[0-9]{{{width}}})[0-9]+", r"\1"
+                        )
+                        format = (
+                            format[: subsecond.start()]
+                            + f"%{width}f"
+                            + format[subsecond.end() :]
+                        )
+                    if unit is None and width > 6:
+                        target_unit = "ns"
             elif unit is None and re.search(r"%[7-9]f", format):
                 # libcudf stops at the end of the format even if input
                 # remains. An explicit final literal forces it to check

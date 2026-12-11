@@ -4,8 +4,8 @@
  */
 
 #include "cuda/std/__utility/cmp.h"
-#include "error.hpp"
 #include "io/utilities/block_utils.cuh"
+#include "io/utilities/kernel_error.hpp"
 #include "length_prefix_parse.cuh"
 #include "parquet_gpu.hpp"
 
@@ -19,6 +19,7 @@
 #include <cuda/atomic>
 #include <cuda/cmath>
 #include <cuda/iterator>
+#include <cuda/std/algorithm>
 #include <cuda/std/array>
 #include <cuda/std/cstdint>
 #include <cuda/std/cstring>
@@ -779,8 +780,6 @@ struct parser_state {
   cuda::std::array<int32_t, dictionary_batch_size>
     offsets;  ///< Page-relative character-data offsets.
   cuda::std::array<int32_t, dictionary_batch_size> lengths;  ///< String lengths in bytes.
-  cuda::std::array<int32_t, cudf::detail::warp_size>
-    slice_starts;  ///< Window offset of each slice's first length prefix in the speculative parse.
 };
 
 // Subset of ColumnChunkDesc fields used by this kernel
@@ -797,10 +796,10 @@ struct dictionary_metadata {
  * Each warp handles one chunk using its own shared metadata, parser state, and window.
  *
  * For BYTE_ARRAY dictionaries, the warp loads a shared-memory window with aligned vector loads
- * and parses it speculatively, every lane its own slice (see speculative_parse_window); on success
- * the lanes write their descriptors directly. Where the speculation cannot be verified, and for
- * dictionaries of long entries, one lane follows the variable-length prefixes and the warp writes
- * a batch of descriptors. Descriptor pointers refer to the original page data.
+ * and parses it speculatively, every lane its own slice (see prefix_parser::parse_window); on
+ * success the lanes write their descriptors directly. Where the speculation cannot be verified, and
+ * for dictionaries of long entries, one lane follows the variable-length prefixes and the warp
+ * writes a batch of descriptors. Descriptor pointers refer to the original page data.
  *
  * For FIXED_LEN_BYTE_ARRAY dictionaries, lanes compute entry offsets independently and write
  * descriptors directly to the chunk's str_dict_index array.
@@ -816,11 +815,10 @@ CUDF_KERNEL void __launch_bounds__(build_string_dict_index_block_size)
 {
   constexpr int32_t warp_size           = cudf::detail::warp_size;
   constexpr int32_t num_warps_per_block = build_string_dict_index_block_size / warp_size;
-
   __shared__ cuda::std::array<dictionary_metadata, num_warps_per_block> dict_metadata;
   __shared__ cuda::std::array<parser_state, num_warps_per_block> states;
   __shared__ __align__(16) cuda::std::array<
-    cuda::std::array<uint8_t, length_prefix_window_size + length_prefix_window_pad>,
+    cuda::std::array<uint8_t, prefix_parser::window_capacity + prefix_parser::window_padding>,
     num_warps_per_block>
     windows;
 
@@ -887,26 +885,23 @@ CUDF_KERNEL void __launch_bounds__(build_string_dict_index_block_size)
   }
 
   // Dictionaries of long entries hold too few of them per slice for the speculative parse
-  bool const speculate =
-    num_entries > 0 and dict_size <= static_cast<int64_t>(num_entries) *
-                                       (4 + length_prefix_max_mean_length_for_speculation);
+  auto const speculate     = prefix_parser::prefer_speculation(dict_size, num_entries);
   auto const* window_words = reinterpret_cast<uint32_t const*>(window.data());
 
   while (state.parsed < num_entries) {
     // Read the shared parser state before the sync below; the parser lane updates it later.
-    int32_t const first      = state.parsed;
-    int32_t const cursor     = state.cursor;
-    bool const refill_window = cursor > state.window_start + state.window_bytes - 4;
+    auto const first  = state.parsed;
+    auto const cursor = state.cursor;
+    bool const refill_window =
+      cursor > state.window_start + state.window_bytes - prefix_parser::prefix_bytes;
     warp.sync();
 
     if (refill_window) {
-      // The first window can start before the page; the loader zero-pads those bytes.
-      int32_t const start                = length_prefix_window_start(dict, cursor);
-      int32_t const this_iteration_bytes = static_cast<int32_t>(min(
-        static_cast<int64_t>(length_prefix_window_size), static_cast<int64_t>(dict_size) - start));
-      load_length_prefix_window(warp, dict, dict_size, start, this_iteration_bytes, window.data());
-      // Finish all window copies before publishing its new bounds.
-      warp.sync();
+      // Align both the page address and the shared destination for int4 copies. The first
+      // virtual window can start before the page; pad those bytes instead of reading them.
+      auto const start = prefix_parser::window_start(dict, cursor);
+      auto const this_iteration_bytes =
+        prefix_parser::load_window(warp, dict, dict_size, start, window.data());
       cg::invoke_one(warp, [&] {
         state.window_start = start;
         state.window_bytes = this_iteration_bytes;
@@ -914,38 +909,34 @@ CUDF_KERNEL void __launch_bounds__(build_string_dict_index_block_size)
       warp.sync();
     }
 
-    int32_t const window_start  = state.window_start;
-    int32_t const window_bytes  = state.window_bytes;
-    int32_t const cursor_offset = cursor - window_start;
+    auto const window_start  = state.window_start;
+    auto const window_bytes  = state.window_bytes;
+    auto const cursor_offset = cursor - window_start;
 
     // All lanes parse the window at once when its first prefix is readable. Only right after a
     // refill: a window whose speculation failed is finished by the single lane rather than
     // re-scanned before each of its batches.
-    if (speculate and refill_window and cursor_offset + 4 <= window_bytes and
-        dict_size - cursor >= 4) {
-      window_chain chain;
-      if (speculative_parse_window(warp,
-                                   window_words,
-                                   window_start,
-                                   window_bytes,
-                                   dict_size,
-                                   cursor_offset,
-                                   state.slice_starts.data(),
-                                   chain)) {
-        int32_t const emit = min(chain.total, num_entries - first);
-        int32_t offset     = chain.start;
-        for (int32_t k = 0; k < chain.count and chain.preceding + k < emit; ++k) {
-          int32_t const length                           = read_length_prefix(window_words, offset);
-          ck.str_dict_index[first + chain.preceding + k] = {
-            reinterpret_cast<char const*>(dict + (window_start + offset + 4)), length};
-          offset += 4 + length;
-        }
+    if (speculate and refill_window and
+        cursor_offset + prefix_parser::prefix_bytes <= window_bytes and
+        dict_size - cursor >= prefix_parser::prefix_bytes) {
+      auto const [emit, next] = prefix_parser::parse_window(
+        warp,
+        window_words,
+        window_start,
+        window_bytes,
+        dict_size,
+        cursor_offset,
+        state.offsets.data(),
+        num_entries - first,
+        [&](int32_t i, int32_t offset, int32_t length) {
+          ck.str_dict_index[first + i] = {reinterpret_cast<char const*>(dict + offset), length};
+        });
+      if (emit > 0) {
         // Finish reading the window before the parser state moves on.
         warp.sync();
         cg::invoke_one(warp, [&] {
           state.parsed = first + emit;
-          // Only read when the window is exhausted, i.e. when every entry was emitted
-          state.cursor = window_start + chain.chain_end;
+          state.cursor = next;
         });
         warp.sync();
         continue;
@@ -955,13 +946,13 @@ CUDF_KERNEL void __launch_bounds__(build_string_dict_index_block_size)
     // One lane computes the offsets and lengths for the batch
     cg::invoke_one(warp, [&] {
       // Window bounds stay fixed while parsing the batch. Keep them in registers.
-      int32_t const window_end = window_start + window_bytes - 4;
+      int32_t const window_end = window_start + window_bytes - prefix_parser::prefix_bytes;
       int32_t cur              = state.cursor;
       int32_t count            = 0;
-      int32_t const max_count  = min(dictionary_batch_size, num_entries - first);
+      int32_t const max_count = cuda::std::min(int32_t{dictionary_batch_size}, num_entries - first);
       while (count < max_count) {
         // Check if the dictionary is too small to fit the next 4 bytes
-        if (dict_size - cur < 4) {
+        if (dict_size - cur < prefix_parser::prefix_bytes) {
           state.invalid = true;
           break;
         }
@@ -969,18 +960,16 @@ CUDF_KERNEL void __launch_bounds__(build_string_dict_index_block_size)
         // Check if the cursor is past the end of the window
         if (cur > window_end) { break; }
         int32_t const offset = cur - window_start;
-        auto const length    = static_cast<uint32_t>(window[offset]) |
-                            (static_cast<uint32_t>(window[offset + 1]) << 8) |
-                            (static_cast<uint32_t>(window[offset + 2]) << 16) |
-                            (static_cast<uint32_t>(window[offset + 3]) << 24);
+        auto const length =
+          static_cast<uint32_t>(prefix_parser::read_length_prefix(window_words, offset));
         // Subtract before comparing to avoid overflowing for a malformed length prefix.
-        if (length > static_cast<uint32_t>(dict_size - cur - 4)) {
+        if (length > static_cast<uint32_t>(dict_size - cur - prefix_parser::prefix_bytes)) {
           state.invalid = true;
           break;
         }
-        state.offsets[count] = cur + 4;
+        state.offsets[count] = cur + prefix_parser::prefix_bytes;
         state.lengths[count] = static_cast<int32_t>(length);
-        cur += 4 + static_cast<int32_t>(length);
+        cur += prefix_parser::prefix_bytes + static_cast<int32_t>(length);
         ++count;
       }
       state.cursor = cur;

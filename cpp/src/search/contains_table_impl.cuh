@@ -11,17 +11,20 @@
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
 #include <cudf/detail/search.hpp>
+#include <cudf/null_mask.hpp>
 #include <cudf/table/table_view.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
 #include <rmm/mr/polymorphic_allocator.hpp>
 
 #include <cuco/static_set.cuh>
+#include <cuda/buffer>
 #include <cuda/functional>
 #include <cuda/iterator>
 #include <cuda/stream>
+
+#include <utility>
 
 namespace cudf::detail {
 
@@ -84,20 +87,6 @@ struct comparator_adapter {
 };
 
 /**
- * @brief Build a row bitmask for the input table.
- *
- * The output bitmask will have invalid bits corresponding to the input rows having nulls (at
- * any nested level) and vice versa.
- *
- * @param input The input table
- * @param stream CUDA stream used for device memory operations and kernel launches
- * @param mr Memory resources used to allocate the returned bitmask's device memory
- * @return A pair of pointer to the output bitmask and the buffer containing the bitmask
- */
-std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_row_bitmask(
-  table_view const& input, cuda::stream_ref stream, cudf::memory_resources mr);
-
-/**
  * @brief Helper function to perform the contains operation using a hash set
  *
  * @tparam Comparator Type of the equality comparator
@@ -112,6 +101,7 @@ std::pair<cuda::device_buffer<cudf::bitmask_type>, bitmask_type const*> build_ro
  * @param probing_scheme The probing scheme for the hash set
  * @param contained The output vector to store results
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources; only the temporary resource is used
  */
 template <typename Comparator, typename ProbingScheme>
 void perform_contains(table_view const& haystack,
@@ -121,8 +111,9 @@ void perform_contains(table_view const& haystack,
                       null_equality compare_nulls,
                       Comparator const& d_equal,
                       ProbingScheme const& probing_scheme,
-                      rmm::device_uvector<bool>& contained,
-                      cuda::stream_ref stream)
+                      cuda::device_buffer<bool>& contained,
+                      cuda::stream_ref stream,
+                      cudf::memory_resources mr)
 {
   auto const haystack_iter = cudf::detail::make_counting_transform_iterator(
     size_type{0}, cuda::proclaim_return_type<rhs_index_type>([] __device__(auto idx) {
@@ -141,14 +132,21 @@ void perform_contains(table_view const& haystack,
                               probing_scheme,
                               {},
                               {},
-                              rmm::mr::polymorphic_allocator<char>{},
+                              rmm::mr::polymorphic_allocator<char>{mr.get_temporary_mr()},
                               stream.get()};
 
-  if (haystack_has_nulls && compare_nulls == null_equality::UNEQUAL) {
-    auto const bitmask_buffer_and_ptr =
-      build_row_bitmask(haystack, stream, cudf::get_current_device_resource_ref());
-    auto const row_bitmask_ptr = bitmask_buffer_and_ptr.second;
+  // Nulls inside lists are not in the row bitmask, so there may be none to apply
+  auto const row_bitmask = [&](table_view const& input, bool has_nulls) {
+    using buffer_and_ptr = std::pair<cuda::device_buffer<bitmask_type>, bitmask_type const*>;
+    return has_nulls && compare_nulls == null_equality::UNEQUAL
+             ? build_row_bitmask(input, stream, mr.as_temporary())
+             : buffer_and_ptr{
+                 cudf::create_null_mask(0, mask_state::UNALLOCATED, stream, mr.as_temporary()),
+                 nullptr};
+  };
 
+  auto const haystack_bitmask = row_bitmask(haystack, haystack_has_nulls);
+  if (haystack_bitmask.second != nullptr) {
     // If the haystack table has nulls but they are compared unequal, don't insert them.
     // Otherwise, it was known to cause performance issue:
     // - https://github.com/NVIDIA/cudf/pull/6943
@@ -156,20 +154,18 @@ void perform_contains(table_view const& haystack,
     set.insert_if_async(haystack_iter,
                         haystack_iter + haystack.num_rows(),
                         cuda::counting_iterator<size_type>{0},  // stencil
-                        row_is_valid{row_bitmask_ptr},
+                        row_is_valid{haystack_bitmask.second},
                         stream.get());
   } else {
     set.insert_async(haystack_iter, haystack_iter + haystack.num_rows(), stream.get());
   }
 
-  if (needles_has_nulls && compare_nulls == null_equality::UNEQUAL) {
-    auto const bitmask_buffer_and_ptr =
-      build_row_bitmask(needles, stream, cudf::get_current_device_resource_ref());
-    auto const row_bitmask_ptr = bitmask_buffer_and_ptr.second;
+  auto const needles_bitmask = row_bitmask(needles, needles_has_nulls);
+  if (needles_bitmask.second != nullptr) {
     set.contains_if_async(needles_iter,
                           needles_iter + needles.num_rows(),
                           cuda::counting_iterator<size_type>{0},  // stencil
-                          row_is_valid{row_bitmask_ptr},
+                          row_is_valid{needles_bitmask.second},
                           contained.begin(),
                           stream.get());
   } else {
@@ -197,6 +193,7 @@ void perform_contains(table_view const& haystack,
  * @param d_hasher Device hash functor
  * @param contained The output vector to store results
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources; only the temporary resource is used
  */
 template <bool HasNested, typename Hasher>
 void dispatch_nan_comparator(table_view const& haystack,
@@ -209,8 +206,9 @@ void dispatch_nan_comparator(table_view const& haystack,
                              cudf::detail::row::equality::self_comparator self_equal,
                              cudf::detail::row::equality::two_table_comparator two_table_equal,
                              Hasher const& d_hasher,
-                             rmm::device_uvector<bool>& contained,
-                             cuda::stream_ref stream)
+                             cuda::device_buffer<bool>& contained,
+                             cuda::stream_ref stream,
+                             cudf::memory_resources mr)
 {
   // Distinguish probing scheme CG sizes between nested and flat types for better performance
   auto const probing_scheme = [&]() {
@@ -221,11 +219,13 @@ void dispatch_nan_comparator(table_view const& haystack,
     }
   }();
 
+  // contains() already checked exact recursive types, so decimal scales cannot differ.
   if (compare_nans == nan_equality::ALL_EQUAL) {
     using nan_equal_comparator =
-      cudf::detail::row::equality::nan_equal_physical_equality_comparator;
+      cudf::detail::row::equality::nan_equal_physical_equality_comparator<true>;
+    // Nulls are equal here so identical rows are stored once; the probe comparator decides matches
     auto const d_self_equal = self_equal.equal_to<HasNested>(
-      nullate::DYNAMIC{haystack_has_nulls}, compare_nulls, nan_equal_comparator{});
+      nullate::DYNAMIC{haystack_has_nulls}, null_equality::EQUAL, nan_equal_comparator{});
     auto const d_two_table_equal = two_table_equal.equal_to<HasNested>(
       nullate::DYNAMIC{has_any_nulls}, compare_nulls, nan_equal_comparator{});
     auto const d_equal = comparator_adapter{d_self_equal, d_two_table_equal};
@@ -237,11 +237,12 @@ void dispatch_nan_comparator(table_view const& haystack,
                      d_equal,
                      probing_scheme,
                      contained,
-                     stream);
+                     stream,
+                     mr);
   } else {
-    using nan_unequal_comparator = cudf::detail::row::equality::physical_equality_comparator;
+    using nan_unequal_comparator = cudf::detail::row::equality::physical_equality_comparator<true>;
     auto const d_self_equal      = self_equal.equal_to<HasNested>(
-      nullate::DYNAMIC{haystack_has_nulls}, compare_nulls, nan_unequal_comparator{});
+      nullate::DYNAMIC{haystack_has_nulls}, null_equality::EQUAL, nan_unequal_comparator{});
     auto const d_two_table_equal = two_table_equal.equal_to<HasNested>(
       nullate::DYNAMIC{has_any_nulls}, compare_nulls, nan_unequal_comparator{});
     auto const d_equal = comparator_adapter{d_self_equal, d_two_table_equal};
@@ -253,7 +254,8 @@ void dispatch_nan_comparator(table_view const& haystack,
                      d_equal,
                      probing_scheme,
                      contained,
-                     stream);
+                     stream,
+                     mr);
   }
 }
 

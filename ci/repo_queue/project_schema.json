@@ -1,5 +1,5 @@
 {
-  "short_description": "Explicit action ownership and follow-through for cuDF Python and C++ work.",
+  "short_description": "Explicit action ownership and follow-through for cuDF pull requests.",
   "fields": [
     {"name": "Status", "data_type": "SINGLE_SELECT", "options": [
       {"name": "Awaiting action", "previous_name": "Todo", "color": "YELLOW"},
@@ -18,11 +18,15 @@
     ]},
     {"name": "Component", "data_type": "SINGLE_SELECT", "options": [
       {"name": "Python", "color": "BLUE"},
-      {"name": "C++", "color": "PURPLE"}
+      {"name": "C++", "color": "PURPLE"},
+      {"name": "Java", "color": "ORANGE"},
+      {"name": "CMake", "color": "YELLOW"},
+      {"name": "Unclassified", "color": "GRAY"}
     ]},
     {"name": "Attention", "data_type": "SINGLE_SELECT", "options": [
       {"name": "On track", "color": "GREEN"},
       {"name": "Overdue", "color": "ORANGE"},
+      {"name": "Late review", "color": "RED"},
       {"name": "Escalated", "color": "RED"},
       {"name": "Needs routing", "color": "YELLOW"},
       {"name": "Unknown age", "color": "GRAY"}
@@ -38,10 +42,12 @@
   ],
   "visible_fields": ["Title", "Assignees", "Status", "Next action", "Component", "Attention", "Waiting since", "Last author activity", "Follow-up", "Escalate on", "Source"],
   "views": [
-    {"name": "Outstanding actions", "layout": "TABLE_LAYOUT", "filter": "-status:Complete", "adopt_default": "View 1"},
-    {"name": "My actions", "layout": "TABLE_LAYOUT", "filter": "assignee:@me -status:Complete"},
-    {"name": "Overdue actions", "layout": "TABLE_LAYOUT", "filter": "attention:Overdue,Escalated -status:Complete"},
-    {"name": "Needs routing", "layout": "TABLE_LAYOUT", "filter": "attention:\"Needs routing\",\"Unknown age\" -status:Complete"},
-    {"name": "Action board", "layout": "BOARD_LAYOUT", "filter": "-status:Complete"}
+    {"name": "Late reviews", "layout": "TABLE_LAYOUT", "filter": "-is:pr attention:\"Late review\" status:\"Awaiting action\",\"In progress\""},
+    {"name": "All PRs", "layout": "TABLE_LAYOUT", "filter": "repo:NVIDIA/cudf is:pr is:open", "visible_fields": ["Title", "Reviewers", "Labels", "Assignees", "Milestone", "Updated"]},
+    {"name": "Outstanding actions", "layout": "TABLE_LAYOUT", "filter": "-is:pr -status:Complete", "adopt_default": "View 1"},
+    {"name": "My actions", "layout": "TABLE_LAYOUT", "filter": "-is:pr assignee:@me -status:Complete"},
+    {"name": "Overdue actions", "layout": "TABLE_LAYOUT", "filter": "-is:pr attention:Overdue,Escalated,\"Late review\" -status:Complete"},
+    {"name": "Needs routing", "layout": "TABLE_LAYOUT", "filter": "-is:pr attention:\"Needs routing\",\"Unknown age\" -status:Complete"},
+    {"name": "Action board", "layout": "BOARD_LAYOUT", "filter": "-is:pr -status:Complete"}
   ]
 }

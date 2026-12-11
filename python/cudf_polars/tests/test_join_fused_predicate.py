@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+from datetime import date
 from decimal import Decimal
 
 import pytest
@@ -55,6 +56,25 @@ def test_sql_equi_join_with_not_equal(engine: pl.GPUEngine, orders, customers):
         "WHERE orders.key = customers.key AND supp_nation <> cust_nation"
     )
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
+def test_sql_equi_join_with_date_interval(engine: pl.GPUEngine):
+    a = pl.LazyFrame(
+        {
+            "k": [1, 2, 3, 4],
+            "d": [date(1969, 12, 29), date(2000, 1, 10), date(2000, 2, 1), None],
+        }
+    )
+    b = pl.LazyFrame(
+        {
+            "k": [1, 2, 3, 4],
+            "d": [date(1970, 1, 1), date(2000, 1, 14), None, date(2000, 2, 20)],
+        }
+    )
+    q = pl.SQLContext(a=a, b=b).execute(
+        "SELECT a.k FROM a JOIN b ON a.k = b.k AND b.d > a.d + INTERVAL '3' DAY ORDER BY a.k"
+    )
+    assert_gpu_result_equal(q, engine=engine)
 
 
 @pytest.mark.parametrize("nulls_equal", [False, True])

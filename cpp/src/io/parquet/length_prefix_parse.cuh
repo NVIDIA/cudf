@@ -8,67 +8,46 @@
 #include <cudf/detail/utilities/cuda.cuh>
 
 #include <cooperative_groups.h>
+#include <cooperative_groups/memcpy_async.h>
 #include <cooperative_groups/scan.h>
+#include <cuda/barrier>
+#include <cuda/std/algorithm>
 #include <cuda/std/bit>
 #include <cuda/std/limits>
+#include <cuda/std/utility>
 
 #include <cstdint>
 
 namespace cudf::io::parquet::detail {
 
-/**
- * @file
- * @brief Warp-wide parsing of PLAIN BYTE_ARRAY length prefixes
- *
- * A PLAIN BYTE_ARRAY page or dictionary holds `[4-byte little-endian length][bytes]` per entry, so
- * finding the entries is a pointer chase. The functions here let a warp parse a shared-memory
- * window of such data speculatively: lane 0 follows the chain from the known cursor and every
- * other lane from the first candidate prefix of its slice of the window, then pointer doubling over
- * the slices verifies that the chain from lane 0 crosses the window through links that start where
- * the previous one exits. When it does, the entries are exactly those a sequential parse would
- * find. When it does not, in binary data, for lengths of 64 KiB and more, or on a corrupt length,
- * the caller parses the window with one lane. The dictionary index (page_hdr.cu) and the string
- * offsets pre-pass of PLAIN data pages (page_string_decode.cu) share this code.
- */
+/// Lane zero follows the known prefix and the other lanes speculate from one candidate per slice.
+/// Pointer doubling verifies the links; callers fall back to a sequential parse if a link fails.
+namespace prefix_parser {
 
-/**
- * @brief Bytes of the window each lane parses. 516 / 4 == 1 (mod 32) keeps the lock-step reads of
- * the lanes on distinct shared memory banks.
- *
- * With the padding below a warp's window is 16,528 bytes; the dictionary kernel measured 8,192
- * chunks with 32 KiB dictionaries at 0.80 ms per launch against 0.82 ms with a 4 KiB window and
- * one parsing lane for 8-byte entries, 0.36 against 0.41 ms for 32-byte entries, and 0.23 against
- * 0.21 ms for 300-byte entries (RTX PRO 6000); a 260-byte slice lost up to 47% on 1 MiB pages of
- * short entries.
- */
-constexpr int32_t length_prefix_slice_size = 516;
+/// Number of bytes in a Parquet BYTE_ARRAY length prefix.
+constexpr int32_t prefix_bytes = sizeof(int32_t);
+/// Consecutive lanes read different shared-memory banks at this slice stride.
+constexpr int32_t slice_bytes = 516;
+/// One slice per lane in the shared window.
+constexpr int32_t window_capacity = slice_bytes * cudf::detail::warp_size;
+/// Padding for the final two-word prefix read and 16-byte alignment between windows.
+constexpr int32_t window_padding = sizeof(int4);
+/// Long entries yield too few prefixes per slice to justify scanning for candidates.
+constexpr int32_t max_mean_length = 128;
 
-/// Bytes of page data a window holds: one slice per lane.
-constexpr int32_t length_prefix_window_size = length_prefix_slice_size * cudf::detail::warp_size;
+__device__ constexpr bool prefer_speculation(int64_t bytes, int64_t entries)
+{
+  return entries > 0 and bytes <= entries * (prefix_bytes + max_mean_length);
+}
 
-/**
- * @brief Slack after the window: a length prefix in its last bytes is read as two whole words, so
- * 4 bytes would do; 16 keeps every window aligned for int4 loads.
- */
-constexpr int32_t length_prefix_window_pad = 16;
-
-/**
- * @brief Mean entry length above which a slice holds too few entries for the speculative parse
- * to pay for its candidate scan; such data is parsed by one lane.
- *
- * Measured on 1 MiB dictionary pages, the two parses cross between mean lengths of 128 and 160
- * bytes (0.48 vs 0.63 ms at 128, 0.62 vs 0.54 ms at 160).
- */
-constexpr int32_t length_prefix_max_mean_length_for_speculation = 128;
-
-static_assert(length_prefix_slice_size % 4 == 0 and
-                (length_prefix_slice_size / 4) % cudf::detail::warp_size == 1,
+static_assert(slice_bytes % prefix_bytes == 0 and
+                (slice_bytes / prefix_bytes) % cudf::detail::warp_size == 1,
               "Slice size must be 4 * (32 * n + 1) bytes");
-static_assert((length_prefix_window_size + length_prefix_window_pad) % sizeof(int4) == 0,
+static_assert((window_capacity + window_padding) % sizeof(int4) == 0,
               "Each warp's window must stay aligned for int4 loads");
 
 /// A warp of the block
-using length_prefix_warp =
+using warp_type =
   cooperative_groups::thread_block_tile<cudf::detail::warp_size, cooperative_groups::thread_block>;
 
 /**
@@ -76,70 +55,42 @@ using length_prefix_warp =
  * `data + start` is a multiple of 16 bytes. Negative for the first window of a misaligned page;
  * the bytes before the page are zero in the window.
  */
-__device__ inline int32_t length_prefix_window_start(uint8_t const* data, int32_t cursor)
+__device__ inline int32_t window_start(uint8_t const* data, int32_t cursor)
 {
   return cursor - static_cast<int32_t>(reinterpret_cast<uintptr_t>(data + cursor) % sizeof(int4));
 }
 
-/**
- * @brief Loads a window of page data into shared memory with the whole warp.
- *
- * Aligned 16-byte loads, eight per lane in flight; the page tail is copied byte-wise and bytes
- * before the page start are zero. The caller synchronizes the warp afterwards.
- *
- * @param warp The warp
- * @param data Page data
- * @param data_size Page data size in bytes
- * @param start Page-relative offset of the window, from length_prefix_window_start()
- * @param window_bytes Bytes to load, at most length_prefix_window_size and data_size - start
- * @param window Shared memory of length_prefix_window_size + length_prefix_window_pad bytes,
- * 16-byte aligned
- */
-__device__ inline void load_length_prefix_window(length_prefix_warp const& warp,
-                                                 uint8_t const* data,
-                                                 int32_t data_size,
-                                                 int32_t start,
-                                                 int32_t window_bytes,
-                                                 uint8_t* window)
+/// Copies the aligned page body to shared memory, zero-pads the head and copies the tail by byte.
+__device__ inline int32_t load_window(
+  warp_type const& warp, uint8_t const* data, int32_t data_size, int32_t start, uint8_t* window)
 {
-  constexpr int32_t load_size = sizeof(int4);
-  // Vector loads each lane issues before storing any of them, to keep several in flight: eight
-  // instead of four took the dictionary kernel's 32-byte-entry case from 0.40 to 0.36 ms per
-  // launch.
-  constexpr int32_t loads_per_lane = 8;
-  constexpr int32_t load_stride    = cudf::detail::warp_size * load_size;
-  int32_t const lane               = warp.thread_rank();
-  for (int32_t base = lane * load_size; base < window_bytes; base += load_stride * loads_per_lane) {
-    int4 values[loads_per_lane];
-#pragma unroll
-    for (int32_t u = 0; u < loads_per_lane; ++u) {
-      int32_t const i = base + u * load_stride;
-      // Offset of the load from the start of the page
-      int64_t const source = static_cast<int64_t>(start) + i;
-      if (source >= 0 and source + load_size <= data_size and i + load_size <= window_bytes) {
-        values[u] = *reinterpret_cast<int4 const*>(data + source);
-      }
-    }
-#pragma unroll
-    for (int32_t u = 0; u < loads_per_lane; ++u) {
-      int32_t const i = base + u * load_stride;
-      if (i >= window_bytes) { break; }
-      int64_t const source = static_cast<int64_t>(start) + i;
-      if (source >= 0 and source + load_size <= data_size and i + load_size <= window_bytes) {
-        reinterpret_cast<int4*>(window)[i / load_size] = values[u];
-      } else {  // Byte-wise copy for the page tail; zero-pad bytes before the page start
-        for (int32_t j = 0; j < load_size and i + j < window_bytes; ++j) {
-          window[i + j] = source + j >= 0 ? data[source + j] : 0;
-        }
-      }
-    }
+  constexpr int32_t alignment = sizeof(int4);
+  auto const bytes            = static_cast<int32_t>(
+    cuda::std::min<int64_t>(window_capacity, static_cast<int64_t>(data_size) - start));
+  auto const head = start < 0 ? cuda::std::min(alignment, bytes) : 0;
+  auto const body = (bytes - head) & ~(alignment - 1);
+  auto const bulk = body - body % (alignment * cudf::detail::warp_size);
+  if (bulk > 0) {
+    cooperative_groups::memcpy_async(
+      warp, window + head, data + (start + head), cuda::aligned_size_t<alignment>(bulk));
   }
+  auto const lane = static_cast<int32_t>(warp.thread_rank());
+  // The collective's partial-warp path duplicates writes to its last vector.
+  // Assign each remaining vector to exactly one lane.
+  if (auto const i = head + bulk + lane * alignment; i < head + body) {
+    *reinterpret_cast<int4*>(window + i) = *reinterpret_cast<int4 const*>(data + (start + i));
+  }
+  if (lane < head) { window[lane] = start + lane >= 0 ? data[start + lane] : 0; }
+  if (auto const i = head + body + lane; i < bytes) { window[i] = data[start + i]; }
+  cooperative_groups::wait(warp);
+  return bytes;
 }
 
 /**
  * @brief Reads the little-endian length prefix at window byte offset `offset`.
  *
- * Reads the word after the prefix, up to 3 bytes past it; the window padding covers that.
+ * Two aligned word loads avoid four byte loads at an unaligned prefix. Window padding makes the
+ * second word readable at the end.
  */
 __device__ inline int32_t read_length_prefix(uint32_t const* window, int32_t offset)
 {
@@ -178,25 +129,26 @@ __device__ inline int32_t first_candidate_prefix(uint32_t const* window,
                                                  int32_t hi,
                                                  int32_t window_bytes)
 {
-  int32_t const limit = min(hi, window_bytes - 3);
+  int32_t const limit = cuda::std::min(hi, window_bytes - (prefix_bytes - 1));
   if (lo >= limit) { return -1; }
   int32_t const first_word = lo >> 2;
   uint32_t zero_flags      = zero_byte_mask(window[first_word]);
-  for (int32_t word = first_word; 4 * word - 2 < limit; ++word) {
+  for (int32_t word = first_word; prefix_bytes * word - 2 < limit; ++word) {
     uint32_t const next_flags = zero_byte_mask(window[word + 1]);
-    // Zero flags of the 8 bytes starting at byte 4 * word
+    // Zero flags of the 8 bytes starting at byte prefix_bytes * word
     uint32_t const flags = zero_flags | (next_flags << 4);
     int32_t candidate    = -1;
-    // A prefix starting at byte 4 * word + b has its bytes +2 and +3 at flags bits b + 2 and
-    // b + 3 and the byte after it at bit b + 4. Starts before the word were covered by the
+    // A prefix starting at byte prefix_bytes * word + b has its bytes +2 and +3 at flags bits b + 2
+    // and b + 3 and the byte after it at bit b + 4. Starts before the word were covered by the
     // previous iteration, unless this is the first word of the slice.
 #pragma unroll
     for (int32_t b = -2; b <= 1; ++b) {
       if (b < 0 && word == first_word) { continue; }
       bool const zero_prefix_tail = ((flags >> (b + 2)) & 3u) == 3u;
-      bool const data_follows     = !((flags >> (b + 4)) & 1u) || 4 * word + b + 4 >= window_bytes;
+      bool const data_follows =
+        !((flags >> (b + 4)) & 1u) || prefix_bytes * word + b + prefix_bytes >= window_bytes;
       if (zero_prefix_tail && data_follows) {
-        candidate = 4 * word + b;
+        candidate = prefix_bytes * word + b;
         break;
       }
     }
@@ -206,51 +158,23 @@ __device__ inline int32_t first_candidate_prefix(uint32_t const* window,
   return -1;
 }
 
-/**
- * @brief Per-lane result of a verified speculative parse of one window.
- */
-struct window_chain {
-  int32_t start;      ///< Window offset of this lane's first entry, or -1 when it has none.
-  int32_t count;      ///< Entries of this lane; 0 when its slice is not on the chain.
-  int32_t preceding;  ///< Chain entries ahead of this lane's.
-  int32_t total;      ///< Entries of the whole chain.
-  int32_t chain_end;  ///< Window offset of the first length prefix the window does not hold.
-};
-
-/**
- * @brief Parses one window with all lanes at once and verifies the result.
- *
- * Every lane follows the entry chain inside its slice: lane 0 from the known cursor, the others
- * from the first candidate prefix of their slice. A lane's chain is valid when it leaves the
- * window or exits exactly where the slice it lands in started its own chain, so pointer doubling
- * over the slices tells whether the chain from lane 0 is made of valid links all the way to the
- * end of the window. If so, the entries are exactly those a sequential parse would find.
- *
- * @param warp The warp
- * @param window The window as 32-bit words
- * @param window_start Page-relative byte offset of the window
- * @param window_bytes Active window size in bytes
- * @param data_size Page data size in bytes
- * @param cursor_offset Window offset of the next length prefix; its 4 bytes lie in the window and
- * in the page
- * @param slice_starts Shared scratch, one entry per lane
- * @param[out] chain The result, valid when true is returned
- * @return False when the window has to be parsed by one lane: a chain met a negative or
- * oversized length, or a candidate was not a prefix
- */
-__device__ inline bool speculative_parse_window(length_prefix_warp const& warp,
-                                                uint32_t const* window,
-                                                int32_t window_start,
-                                                int32_t window_bytes,
-                                                int32_t data_size,
-                                                int32_t cursor_offset,
-                                                int32_t* slice_starts,
-                                                window_chain& chain)
+/// Follows candidate prefixes across slices and emits entries only when the chain from lane zero
+/// verifies. Returns the entry count and next page-relative cursor, or zero entries on fallback.
+template <typename Emit>
+__device__ inline cuda::std::pair<int32_t, int32_t> parse_window(warp_type const& warp,
+                                                                 uint32_t const* window,
+                                                                 int32_t window_start,
+                                                                 int32_t window_bytes,
+                                                                 int32_t data_size,
+                                                                 int32_t cursor_offset,
+                                                                 int32_t* slice_starts,
+                                                                 uint32_t limit,
+                                                                 Emit emit)
 {
   constexpr int32_t warp_size = cudf::detail::warp_size;
   int32_t const lane          = warp.thread_rank();
-  int32_t const slice_begin   = lane * length_prefix_slice_size;
-  int32_t const slice_end     = min(slice_begin + length_prefix_slice_size, window_bytes);
+  int32_t const slice_begin   = lane * slice_bytes;
+  int32_t const slice_end     = cuda::std::min(slice_begin + slice_bytes, window_bytes);
   int32_t start               = -1;
   if (lane == 0) {
     start = cursor_offset;
@@ -263,59 +187,60 @@ __device__ inline bool speculative_parse_window(length_prefix_warp const& warp,
   if (start >= 0) {
     int32_t offset = start;
     while (offset < slice_end) {
-      if (offset + 4 > window_bytes) { break; }  // The next prefix is not in this window
+      if (offset + prefix_bytes > window_bytes) { break; }  // The next prefix is not in this window
       int32_t const length = read_length_prefix(window, offset);
       // The aligned window can start before the page. Its relative end must also fit in int32_t.
-      auto const max_length = min(data_size - (window_start + offset),
-                                  cuda::std::numeric_limits<int32_t>::max() - offset) -
-                              4;
+      auto const max_length = cuda::std::min(data_size - (window_start + offset),
+                                             cuda::std::numeric_limits<int32_t>::max() - offset) -
+                              prefix_bytes;
       if (static_cast<uint32_t>(length) > static_cast<uint32_t>(max_length)) {
         invalid = true;
         break;
       }
-      offset += 4 + length;
+      offset += prefix_bytes + length;
       ++count;
     }
     chain_end = offset;
   }
-  if (warp.any(invalid)) { return false; }
   slice_starts[lane] = start;
   warp.sync();
-  bool const terminal = start < 0 || chain_end > window_bytes - 4;
-  int32_t const next  = terminal ? warp_size : chain_end / length_prefix_slice_size;
-  bool const linked   = terminal || slice_starts[next] == chain_end;
-
-  // Pointer doubling from lane 0 over the slice links: each round doubles the hops a lane knows
-  // about, so log2(warp_size) rounds cover a chain through all the slices.
-  constexpr int32_t pointer_doubling_rounds =
-    cuda::std::bit_width(static_cast<uint32_t>(warp_size - 1));
-  uint32_t visited  = 1u << lane;
-  int32_t successor = (linked && !terminal) ? next : warp_size;
-  bool valid        = linked;
+  auto const terminal = start < 0 or chain_end > window_bytes - prefix_bytes;
+  auto const next     = terminal ? warp_size : chain_end / slice_bytes;
+  // The two terminal values distinguish a verified end from a broken link.
+  auto successor =
+    invalid or (!terminal and slice_starts[next] != chain_end) ? warp_size + 1 : next;
+  warp.sync();  // The caller can reuse slice_starts after an invalid chain.
+  uint32_t visited = 1u << lane;
 #pragma unroll
-  for (int32_t round = 0; round < pointer_doubling_rounds; ++round) {
-    int32_t const source           = successor < warp_size ? successor : lane;
-    int32_t const next_successor   = warp.shfl(successor, source);
-    uint32_t const visited_by_next = warp.shfl(visited, source);
-    bool const next_valid          = warp.shfl(valid, source);
+  for (int32_t stride = 1; stride < warp_size; stride *= 2) {
+    auto const source       = successor < warp_size ? successor : lane;
+    auto const next_link    = warp.shfl(successor, source);
+    auto const next_visited = warp.shfl(visited, source);
     if (successor < warp_size) {
-      visited |= visited_by_next;
-      valid     = valid && next_valid;
-      successor = next_successor;
+      visited |= next_visited;
+      successor = next_link;
     }
   }
-  uint32_t const on_chain = warp.shfl(visited, 0);
-  if (!warp.shfl(valid, 0)) { return false; }
-
-  int32_t const mine = ((on_chain >> lane) & 1u) ? count : 0;
-  int32_t const inclusive =
+  if (warp.shfl(successor, 0) != warp_size) { return {0, 0}; }
+  auto const on_chain = warp.shfl(visited, 0);
+  auto const mine     = ((on_chain >> lane) & 1u) ? count : 0;
+  auto const inclusive =
     cooperative_groups::inclusive_scan(warp, mine, cooperative_groups::plus<int32_t>{});
-  chain.start     = mine > 0 ? start : -1;
-  chain.count     = mine;
-  chain.preceding = inclusive - mine;
-  chain.total     = warp.shfl(inclusive, warp_size - 1);
-  chain.chain_end = warp.shfl(chain_end, warp_size - 1 - __clz(on_chain));
-  return true;
+  auto const first = inclusive - mine;
+  auto const total = warp.shfl(inclusive, warp_size - 1);
+  auto const n     = static_cast<int32_t>(cuda::std::min<uint32_t>(total, limit));
+  auto offset      = start;
+  for (int32_t i = first; i < cuda::std::min(inclusive, n); ++i) {
+    auto const length = read_length_prefix(window, offset);
+    emit(i, window_start + offset + prefix_bytes, length);
+    offset += prefix_bytes + length;
+  }
+  auto const last_lane =
+    n == total
+      ? cuda::std::bit_width(on_chain) - 1
+      : cuda::std::countr_zero(static_cast<uint32_t>(warp.ballot(first < n and inclusive >= n)));
+  return {n, window_start + warp.shfl(offset, last_lane)};
 }
 
+}  // namespace prefix_parser
 }  // namespace cudf::io::parquet::detail

@@ -1099,17 +1099,22 @@ class GroupBy(Serializable, Reducible, Scannable):
                 ):
                     included_aggregations_i.append((agg, agg_obj.kind))
                     nan_handling = None
-                    if pandas_compatible:
-                        if agg_obj.kind == "QUANTILE" and uses_float_validity(
-                            col.dtype
-                        ):
+                    if pandas_compatible and uses_float_validity(col.dtype):
+                        if agg_obj.kind == "QUANTILE":
                             nan_handling = "QUANTILE"
-                        elif (
-                            agg_obj.kind in {"MIN", "MAX"}
-                            and uses_masked_float_validity(col.dtype)
-                            and col.nan_count
-                        ):
+                        elif agg_obj.kind in {"MIN", "MAX"} and col.nan_count:
                             nan_handling = agg_obj.kind
+                        elif (
+                            agg_obj.kind == "MEDIAN"
+                            and isinstance(col.dtype, pd.ArrowDtype)
+                            and 0 < col.nan_count < col.valid_count
+                        ):
+                            # pandas' selection algorithm depends on the
+                            # positions of NaNs among the numeric values.
+                            raise NotImplementedError(
+                                "Arrow group medians with valid NaNs and "
+                                "numeric values require pandas"
+                            )
                     col_aggregations.append((nan_handling, agg_obj.plc_obj))
             included_aggregations.append(included_aggregations_i)
             result_columns.append([])
@@ -1120,7 +1125,7 @@ class GroupBy(Serializable, Reducible, Scannable):
                     # Quantiles exclude NaNs even when the mask marks them valid.
                     input_col = col.nans_to_nulls()
                 elif nan_handling is not None:
-                    # pandas initializes masked float extrema with +/-inf.
+                    # pandas initializes floating extension extrema with +/-inf.
                     replacement = np.inf if nan_handling == "MIN" else -np.inf
                     input_col = col.where(
                         col.notnan(), replacement, inplace=False
@@ -1437,21 +1442,24 @@ class GroupBy(Serializable, Reducible, Scannable):
                 if cast_dtype is not None:
                     result_col = result_col.astype(cast_dtype)
                 if (
+                    agg_kind == "MEDIAN"
+                    and get_option("mode.pandas_compatible")
+                    and uses_float_validity(orig_dtype)
+                ):
+                    result_col = result_col.astype(orig_dtype).nans_to_nulls()
+                elif (
                     get_option("mode.pandas_compatible")
                     and uses_masked_float_validity(orig_dtype)
                     and uses_masked_float_validity(result_col.dtype)
                 ):
                     if (
-                        agg_kind in {"MEAN", "MEDIAN", "STD", "VAR"}
+                        agg_kind in {"MEAN", "STD", "VAR"}
                         and result_col.dtype != orig_dtype
                     ):
                         result_col = result_col.astype(orig_dtype)
                     # pandas applies the current construction policy to the
                     # new floating result, independently of the input mask.
-                    if (
-                        agg_kind == "MEDIAN"
-                        or not pd.options.future.distinguish_nan_and_na
-                    ):
+                    if not pd.options.future.distinguish_nan_and_na:
                         result_col = result_col.nans_to_nulls()
                 data[key] = result_col
         # Preserve the column axis label-dtype/level_names from the source

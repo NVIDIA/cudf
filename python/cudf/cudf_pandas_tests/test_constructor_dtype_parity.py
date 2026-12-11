@@ -253,3 +253,19 @@ def test_non_native_frame_explicit_gpu_handoff(convert):
         )
         pd.testing.assert_frame_equal(frame._fsproxy_slow, source)
     assert frame._fsproxy_state is _State.SLOW
+
+
+@pytest.mark.parametrize(
+    "wall,policy",
+    [("2024-03-31 02:30", "nonexistent"), ("2024-10-27 02:30", "ambiguous")],
+)
+def test_datetime_index_default_localization_errors(wall, policy, monkeypatch):
+    zone = "Europe/Paris"
+    for module in (pd, xpd):
+        with pytest.raises(ValueError):
+            module.DatetimeIndex([wall]).tz_localize(zone)
+    expected = pd.DatetimeIndex([wall]).tz_localize(zone, **{policy: "NaT"})
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    actual = xpd.DatetimeIndex([wall]).tz_localize(zone, **{policy: "NaT"})
+    assert actual._fsproxy_state is _State.FAST
+    assert_eq(expected, actual._fsproxy_slow)

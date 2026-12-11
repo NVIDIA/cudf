@@ -261,3 +261,21 @@ def test_intersect_timezone_ranges_with_different_ticks(tz, sort, freq, size):
         )
     assert actual.freq == expected.freq
     pd.testing.assert_index_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("start", ["2024-03-31", "2024-10-27"])
+@pytest.mark.parametrize("freq", ["h", "D"])
+def test_intersect_after_removing_timezone(start, freq):
+    source = pd.date_range(start, periods=6, freq=freq, tz="Europe/Paris")
+    left, right = source.tz_localize(None), source[1:].tz_localize(None)
+    expected = left.intersection(right)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual_left, actual_right = (
+            cudf.from_pandas(index).tz_localize(None)
+            for index in (source, source[1:])
+        )
+        assert actual_left.freq == left.freq
+        assert actual_right.freq == right.freq
+        actual = actual_left.intersection(actual_right)
+    assert actual.freq == expected.freq
+    pd.testing.assert_index_equal(actual.to_pandas(), expected)

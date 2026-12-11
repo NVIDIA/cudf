@@ -6611,8 +6611,9 @@ def test_read_multiple_parquet_range_indexes(
 
 @pytest.mark.parametrize("low_memory", [False, True])
 @pytest.mark.parametrize("window", [False, True])
+@pytest.mark.parametrize("columns", [None, []])
 def test_read_one_fragment_ignores_copied_full_range(
-    tmp_path, low_memory, window
+    tmp_path, low_memory, window, columns
 ):
     frame = pd.DataFrame(
         {"value": [0, 1, 2, 3]}, index=pd.RangeIndex(10, 14, name="rows")
@@ -6620,13 +6621,24 @@ def test_read_one_fragment_ignores_copied_full_range(
     path = tmp_path / "fragment.parquet"
     pq.write_table(pa.Table.from_pandas(frame).slice(2, 2), path)
     expected = pd.read_parquet(path)
+    if columns == []:
+        expected = expected[[]]
     kwargs = {}
     if window:
         kwargs = {"skip_rows": 1, "nrows": 1}
         expected = expected.iloc[1:]
     with cudf.option_context("io.parquet.low_memory", low_memory):
-        result = cudf.read_parquet(path, **kwargs)
-    pd.testing.assert_frame_equal(result.to_pandas(), expected)
+        result = cudf.read_parquet(path, columns=columns, **kwargs)
+    if columns == []:
+        if PYARROW_GE_26:
+            assert result.shape == expected.shape
+            pd.testing.assert_index_equal(
+                result.index.to_pandas(), expected.index
+            )
+        else:
+            assert result.shape == (0, 0)
+    else:
+        pd.testing.assert_frame_equal(result.to_pandas(), expected)
 
 
 @pytest.mark.parametrize("low_memory", [False, True])

@@ -29,6 +29,7 @@ from cudf.api.types import (
     is_list_like,
     is_scalar,
 )
+from cudf.core._compat import PANDAS_GE_31
 from cudf.core._internals import copying, sorting
 from cudf.core.accessors import StringMethods
 from cudf.core.column import (
@@ -4578,7 +4579,16 @@ class DatetimeIndex(Index):
             # Fall back to the cached freq when inference is impossible
             # (empty / single-element indexes), so resample round-trips
             # preserve `freq` to match pandas.
-            inferred = result.inferred_freq
+            if PANDAS_GE_31:
+                # The public property warns unless a global pandas option is
+                # set. Changing that option races with concurrent conversions.
+                inferred = (
+                    pd.tseries.frequencies.infer_freq_str(result)
+                    if len(result) >= 3
+                    else None
+                )
+            else:
+                inferred = result.inferred_freq
             if inferred is None:
                 try:
                     result.freq = self._freq
@@ -4774,10 +4784,15 @@ class DatetimeIndex(Index):
         DatetimeIndex(['2018-03-01 14:00:00+00:00',
                        '2018-03-02 14:00:00+00:00',
                        '2018-03-03 14:00:00+00:00'],
-                      dtype='datetime64[us, Europe/London]')
+                      dtype='datetime64[us, Europe/London]', freq='24h')
         """
         result_col = self._column.tz_convert(tz)
-        return DatetimeIndex._from_column(result_col, name=self.name)
+        # Conversion preserves the UTC spacing of ticks. Calendar offsets
+        # depend on wall time in the source timezone.
+        freq = self._freq if isinstance(self._freq, pd.offsets.Tick) else None
+        return DatetimeIndex._from_column(
+            result_col, name=self.name, freq=freq
+        )
 
 
 class TimedeltaIndex(Index):

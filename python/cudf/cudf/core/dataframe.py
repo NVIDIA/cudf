@@ -9702,17 +9702,26 @@ if merge_doc is not None:
 def _align_duplicate_datetime_rows(lhs, rhs):
     # A repeated instant has one result per matching pair, in original
     # left-row then right-row order. Sorting only by timestamp loses ties.
+    left_time, right_time = lhs.index._column, rhs.index._column
+    if left_time.dtype != right_time.dtype:
+        # An empty side contributes no ticks to the joined index resolution.
+        common = find_common_type(
+            [
+                np.dtype(f"M8[{col.time_unit}]")
+                for col in (left_time, right_time)
+                if len(col)
+            ]
+        )
+        dtype = pd.DatetimeTZDtype(np.datetime_data(common)[0], lhs.index.tz)
+        left_time, right_time = (
+            left_time.astype(dtype),
+            right_time.astype(dtype),
+        )
     left = DataFrame._from_data(
-        {
-            "time": lhs.index._column,
-            "left": ColumnBase.from_range(range(len(lhs))),
-        }
+        {"time": left_time, "left": ColumnBase.from_range(range(len(lhs)))}
     )
     right = DataFrame._from_data(
-        {
-            "time": rhs.index._column,
-            "right": ColumnBase.from_range(range(len(rhs))),
-        }
+        {"time": right_time, "right": ColumnBase.from_range(range(len(rhs)))}
     )
     pairs = left.merge(right, how="outer", on="time").sort_values(
         ["time", "left", "right"],

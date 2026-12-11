@@ -7,7 +7,9 @@ import warnings
 import pandas as xpd
 import pytest
 
+from cudf.core._compat import PANDAS_GE_31
 from cudf.pandas import LOADED
+from cudf.pandas.module_accelerator import disable_module_accelerator
 from cudf.testing import assert_eq
 
 if not LOADED:
@@ -43,3 +45,24 @@ def test_constructor_io_deprecations_through_fallback(api, kwargs):
         recorded.append([(type(w.message), str(w.message)) for w in caught])
     assert recorded[0] == recorded[1]
     assert_eq(results[0], results[1]._fsproxy_slow)
+
+
+@pytest.mark.parametrize("zone", ["UTC", "US/Pacific"])
+def test_categorical_timezone_csv_includes_offset(zone):
+    with disable_module_accelerator():
+        times = pd.Series(
+            pd.DatetimeIndex(["2024-11-03 10:00", None], tz=zone)
+        )
+        source = pd.DataFrame({"when": times.astype("category")})
+    if PANDAS_GE_31:
+        with disable_module_accelerator():
+            expected = source.to_csv(na_rep="missing")
+        assert xpd.DataFrame(source).to_csv(na_rep="missing") == expected
+    else:
+        with (
+            disable_module_accelerator(),
+            pytest.raises(TypeError, match="Timestamp"),
+        ):
+            source.to_csv(na_rep="missing")
+        with pytest.raises(TypeError, match="Timestamp"):
+            xpd.DataFrame(source).to_csv(na_rep="missing")

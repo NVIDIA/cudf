@@ -282,3 +282,25 @@ def test_irregular_mixed_timezone_arithmetic(order):
         expected = left + right
     result = xpd.DataFrame(left) + xpd.DataFrame(right)
     pd.testing.assert_frame_equal(result._fsproxy_slow, expected)
+
+
+@pytest.mark.parametrize("kind", ["Index", "Series", "DataFrame"])
+def test_frequency_bearing_pandas_proxy_explicit_gpu_transfer(kind):
+    import cudf
+
+    index = pd.date_range("2024-01-01", periods=4, freq="12h", name="when")
+    if kind == "Series":
+        source = pd.Series(range(4), index=index, name="value")
+    elif kind == "DataFrame":
+        source = pd.DataFrame({"value": range(4)}, index=index)
+    else:
+        source = index
+    proxy = getattr(xpd, type(source).__name__)._fsproxy_wrap(source, None)
+    if kind != "Index":
+        actual = proxy.loc["2024-01-01"]
+        assert_eq(actual._fsproxy_slow, source.loc["2024-01-01"])
+    direct = proxy.as_gpu_object()
+    assert_eq(direct, source)
+    assert (direct if kind == "Index" else direct.index).freq == index.freq
+    assert_eq(cudf.from_pandas(proxy), source)
+    assert proxy._fsproxy_state is _State.SLOW

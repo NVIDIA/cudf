@@ -5999,11 +5999,7 @@ def _as_index(
             name=name,
         )
     elif isinstance(data, pd.DatetimeIndex):
-        return cudf.DatetimeIndex._from_data(
-            {None: as_column(data, nan_as_null=nan_as_null)},
-            name=data.name,
-            freq=data.freq.freqstr if data.freq else None,
-        )
+        return DatetimeIndex(data, name=name)
     elif isinstance(data, pd.MultiIndex):
         if dtype is not None:
             raise TypeError(

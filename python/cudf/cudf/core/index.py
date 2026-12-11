@@ -3572,7 +3572,7 @@ class DatetimeIndex(Index):
         self,
         data=None,
         freq=None,
-        tz=None,
+        tz=no_default,
         ambiguous: Literal["raise"] | NoDefault = no_default,
         dayfirst: bool | NoDefault = no_default,
         yearfirst: bool | NoDefault = no_default,
@@ -3595,7 +3595,7 @@ class DatetimeIndex(Index):
         # and then just dispatch upstream
         was_pd_index = isinstance(data, pd.DatetimeIndex)
 
-        if tz is not None:
+        if tz is not no_default and tz is not None:
             raise NotImplementedError("tz is not yet supported")
         if ambiguous is not no_default and ambiguous != "raise":
             raise NotImplementedError("ambiguous is not yet supported")
@@ -3614,8 +3614,16 @@ class DatetimeIndex(Index):
             raise ValueError(
                 "Boolean data cannot be converted to a DatetimeIndex"
             )
+        if tz is None and isinstance(data.dtype, pd.DatetimeTZDtype):
+            raise ValueError(
+                "Passed data is timezone-aware, incompatible with 'tz=None'"
+            )
         if dtype is not None:
             dtype = cudf.dtype(dtype)
+            if tz is None and isinstance(dtype, pd.DatetimeTZDtype):
+                raise ValueError(
+                    "Cannot pass both a timezone-aware dtype and tz=None"
+                )
             if dtype.kind != "M":
                 raise TypeError("dtype must be a datetime type")
             elif not isinstance(data.dtype, pd.DatetimeTZDtype):

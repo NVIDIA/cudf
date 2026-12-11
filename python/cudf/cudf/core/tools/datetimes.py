@@ -395,7 +395,15 @@ def to_datetime(
                 utc=utc,
             )
             if isinstance(arg, (Index, pd.Index)):
-                return DatetimeIndex._from_column(col, name=arg.name)
+                freq = (
+                    arg.freq
+                    if isinstance(arg, (DatetimeIndex, pd.DatetimeIndex))
+                    and not (utc and isinstance(arg.dtype, pd.DatetimeTZDtype))
+                    else None
+                )
+                return DatetimeIndex._from_column(
+                    col, name=arg.name, freq=freq
+                )
             elif isinstance(arg, (Series, pd.Series)):
                 return Series._from_column(
                     col, name=arg.name, index=ensure_index(arg.index)
@@ -638,7 +646,9 @@ def _process_col(
         raise TypeError(
             f"dtype {col.dtype} cannot be converted to {_unit_dtype_map.get(unit, _unit_dtype_map['us'])}"  # type: ignore[arg-type]
         )
-    if utc and not isinstance(col.dtype, pd.DatetimeTZDtype):
+    if utc:
+        if isinstance(col.dtype, pd.DatetimeTZDtype):
+            return col.tz_convert("UTC")
         return col.tz_localize("UTC")
     return col
 

@@ -153,3 +153,47 @@ def test_from_pandas_frame_preserves_datetimeindex_frequency(tz):
     assert result.index.name == index.name
     assert str(result.index.dtype) == str(index.dtype)
     assert result.index._column.to_arrow().to_pylist() == index.tolist()
+
+
+@pytest.mark.parametrize(
+    "source_freq,requested_freq", [("D", "2D"), ("ME", "ME"), ("D", "D")]
+)
+def test_pandas_datetimeindex_explicit_frequency(source_freq, requested_freq):
+    source = pd.date_range(
+        "2024-03-30", periods=4, freq=source_freq, tz="Europe/Paris"
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        if source_freq != requested_freq:
+            for cls in (pd.DatetimeIndex, cudf.DatetimeIndex):
+                with pytest.raises(ValueError, match="frequency"):
+                    cls(source, freq=requested_freq)
+        else:
+            result = cudf.DatetimeIndex(source, freq=requested_freq)
+            assert result.freq == source.freq
+            assert result._column.to_arrow().to_pylist() == source.tolist()
+
+
+@pytest.mark.parametrize(
+    "dtype,error",
+    [
+        ("datetime64[ms, Europe/Paris]", None),
+        ("datetime64[ms, US/Eastern]", TypeError),
+        ("datetime64[ms]", ValueError),
+    ],
+)
+def test_pandas_datetimeindex_explicit_timezone_dtype(dtype, error):
+    source = pd.date_range(
+        "2024-03-30", periods=4, freq="D", tz="Europe/Paris", name="t"
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        if error is not None:
+            for cls in (pd.DatetimeIndex, cudf.DatetimeIndex):
+                with pytest.raises(error):
+                    cls(source, dtype=dtype)
+        else:
+            expected = pd.DatetimeIndex(source, dtype=dtype)
+            actual = cudf.DatetimeIndex(source, dtype=dtype)
+            assert actual.freq == expected.freq
+            assert actual.dtype == expected.dtype
+            assert actual.name == expected.name
+            assert actual._column.to_arrow().to_pylist() == expected.tolist()

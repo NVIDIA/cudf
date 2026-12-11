@@ -3565,8 +3565,14 @@ class DatetimeIndex(Index):
 
         name = _getdefault_name(data, name=name)
 
-        # Frequency belongs to the index. Convert its values separately.
-        data = as_column(data.array if was_pd_index else data)
+        if was_pd_index:
+            freq = _validate_freq(freq)
+            # Validate overrides on the host index before separating its
+            # values from its timezone and calendar frequency metadata.
+            if dtype is not None or freq != data.freq:
+                data = pd.DatetimeIndex(data, dtype=dtype, freq=freq)
+            data = data.array
+        data = as_column(data)
         if data.dtype.kind == "b":
             raise ValueError(
                 "Boolean data cannot be converted to a DatetimeIndex"
@@ -3608,9 +3614,10 @@ class DatetimeIndex(Index):
         SingleColumnFrame.__init__(
             self, ColumnAccessor({name: data}, verify=False)
         )
-        self._freq = _validate_freq(freq)
-        # existing pandas index needs no additional validation
-        if not was_pd_index:
+        if was_pd_index:
+            self._freq = freq
+        else:
+            self._freq = _validate_freq(freq)
             self._validate_freq_against_data(self._freq)
 
     @_performance_tracking

@@ -14,8 +14,8 @@ namespace cudf::detail {
  */
 enum class fused_for_layout : std::uint8_t {
   raw,        ///< Values stored unchanged
-  bitpacked,  ///< Offsets from a reference, each in the same exact bit width
-  lanes,      ///< Rows of 64-bit lanes, each lane with its own reference and bit width
+  bitpacked,  ///< Offsets from one reference, all in one bit width
+  lanes,      ///< Bitpacked per 64-bit lane: each lane of a row has its own reference and bit width
   linear      ///< Values that grow by one constant step, stored as that step
 };
 

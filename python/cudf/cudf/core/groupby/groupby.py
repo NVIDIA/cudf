@@ -3949,11 +3949,11 @@ class GroupBy(Serializable, Reducible, Scannable):
                     result[col_name].fillna(fill_value).astype(target)
                 )
 
+        if self._selection is not None:
+            result = self.grouping._complete_reduction(result, op)
         if min_count and min_count > 0:
             counts = self.agg("count")
             result = result.where(counts >= min_count, None)
-        if self._selection is not None:
-            return self.grouping._complete_reduction(result, op)
         return result
 
 

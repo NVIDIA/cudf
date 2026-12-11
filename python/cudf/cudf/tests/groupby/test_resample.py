@@ -326,3 +326,18 @@ def test_resampler_aggregate_named_outputs_without_func(compatible):
         actual = cudf.from_pandas(frame).resample("D").aggregate(**kwargs)
         expected = frame.resample("D").aggregate(**kwargs)
         pd.testing.assert_frame_equal(actual.to_pandas(), expected)
+
+
+@pytest.mark.parametrize("reduction", ["any", "all"])
+@pytest.mark.parametrize("min_count", [0, 1, 3])
+def test_selected_resampler_bool_min_count(reduction, min_count):
+    dates = pd.DatetimeIndex(["2024-01-01", "2024-01-01", "2024-01-03"])
+    with cudf.option_context("mode.pandas_compatible", True):
+        frame = cudf.DataFrame(
+            {"x": pd.array([True, False, None], dtype="boolean")}, index=dates
+        )
+        selected = frame.resample("D")["x"]
+        result = getattr(selected, reduction)(min_count=min_count)
+    empty = reduction == "all" if min_count == 0 else None
+    observed = reduction == "any" if min_count <= 2 else None
+    assert result.to_arrow().to_pylist() == [observed, empty, empty]

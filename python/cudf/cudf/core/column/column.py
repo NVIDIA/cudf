@@ -38,8 +38,10 @@ from cudf.api.types import (
 from cudf.core._compat import (
     PANDAS_GE_31,
     distinguish_arrow_nan,
+    distinguish_masked_float_nan,
     uses_arrow_validity,
     uses_float_validity,
+    uses_masked_float_validity,
 )
 from cudf.core._internals import (
     aggregation,
@@ -758,6 +760,16 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
     def nullable(self) -> bool:
         return self.mask is not None
 
+    @property
+    def _nan_is_null(self) -> bool:
+        return self.dtype.kind == "f" and not (
+            uses_arrow_validity(self.dtype)
+            or (
+                cudf.get_option("mode.pandas_compatible")
+                and uses_masked_float_validity(self.dtype)
+            )
+        )
+
     def has_nulls(self, include_nan: bool = False) -> bool:
         """Check if column has null values.
 
@@ -1193,7 +1205,19 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
             pandas_nullable_dtype = np_dtypes_to_pandas_dtypes.get(
                 self.dtype, self.dtype
             )
-            pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
+            if cudf.get_option(
+                "mode.pandas_compatible"
+            ) and uses_masked_float_validity(self.dtype):
+                # This is an existing nullable float array. Its physical mask
+                # survives changes to pandas' NaN construction option.
+                pandas_array = pd.arrays.FloatingArray(
+                    pa_array.to_numpy(zero_copy_only=False, writable=True),
+                    pa_array.is_null().to_numpy(
+                        zero_copy_only=False, writable=True
+                    ),
+                )
+            else:
+                pandas_array = pandas_nullable_dtype.__from_arrow__(pa_array)
             return pd.Index(pandas_array, copy=False)
         else:
             # xref https://github.com/NVIDIA/cudf/issues/21120
@@ -1974,12 +1998,14 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
 
         Set include_nan=False to fill only masked values.
         """
-        nan_fill_is_null = include_nan and not distinguish_arrow_nan(
-            self.dtype
+        nan_fill_is_null = include_nan and not (
+            distinguish_arrow_nan(self.dtype)
+            or (
+                cudf.get_option("mode.pandas_compatible")
+                and distinguish_masked_float_nan(self.dtype)
+            )
         )
-        include_nan = include_nan and not (
-            self.dtype.kind == "f" and uses_arrow_validity(self.dtype)
-        )
+        include_nan = include_nan and self._nan_is_null
         if not self.has_nulls(include_nan=include_nan):
             return self.copy()
         elif method is None:
@@ -1997,7 +2023,7 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 or (
                     self.dtype.kind == "f"
                     and is_pandas_nullable_extension_dtype(self.dtype)
-                    and isinstance(fill_value, float)
+                    and isinstance(fill_value, (float, np.floating))
                     and np.isnan(fill_value)
                     and nan_fill_is_null
                 )

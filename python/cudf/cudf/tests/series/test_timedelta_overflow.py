@@ -1,6 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
+import cupy as cp
 import numpy as np
 import pandas as pd
 import pyarrow as pa
@@ -16,7 +17,9 @@ from cudf.testing import assert_eq
     reason="Checked timedelta-array integer multiplication starts in pandas 3.1",
 )
 @pytest.mark.parametrize("unit", ["s", "ms", "us", "ns"])
-@pytest.mark.parametrize("array_operand", [False, True])
+@pytest.mark.parametrize(
+    "operand_kind", ["scalar", "zero_dim", "zero_dim_device", "series"]
+)
 @pytest.mark.parametrize("reflect", [False, True])
 @pytest.mark.parametrize(
     "ticks,factor",
@@ -34,7 +37,7 @@ from cudf.testing import assert_eq
     ],
 )
 def test_timedelta_integer_multiplication_bounds(
-    unit, array_operand, reflect, ticks, factor
+    unit, operand_kind, reflect, ticks, factor
 ):
     values = np.array([0, ticks or 0, 0], dtype=np.int64).view(
         f"timedelta64[{unit}]"
@@ -44,12 +47,16 @@ def test_timedelta_integer_multiplication_bounds(
         values[:] = "NaT"
     expected_source = pd.Series(values).iloc[1:]
     source = cudf.from_pandas(pd.Series(values)).iloc[1:]
-    other = (
-        pd.Series([factor, factor], index=expected_source.index)
-        if array_operand
-        else factor
-    )
-    device_other = cudf.from_pandas(other) if array_operand else other
+    if operand_kind == "series":
+        other = pd.Series([factor, factor], index=expected_source.index)
+        device_other = cudf.from_pandas(other)
+    elif operand_kind == "scalar":
+        other = device_other = factor
+    else:
+        other = np.array(factor)
+        device_other = (
+            cp.asarray(other) if operand_kind == "zero_dim_device" else other
+        )
 
     def multiply(obj, operand):
         return obj.rmul(operand) if reflect else obj.mul(operand)

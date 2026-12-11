@@ -1823,6 +1823,13 @@ class Frame(BinaryOperand, Scannable, Serializable):
             # TODO: Disable logical and binary operators between columns that
             # are not numerical using the new binops mixin.
 
+            if (
+                isinstance(right_column, (np.ndarray, cupy.ndarray))
+                and right_column.ndim == 0
+                and right_column.dtype.kind in "iuf"
+            ):
+                # Dispatch a scalar, including for reflected CuPy operations.
+                right_column = cupy.asnumpy(right_column)[()]
             outcol = (
                 getattr(operator, fn)(right_column, left_column)
                 if reflect

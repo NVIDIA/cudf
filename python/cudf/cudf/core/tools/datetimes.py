@@ -1066,10 +1066,24 @@ def date_range(
         )
         # Small intervals near modern dates cannot retain nanoseconds when
         # absolute epoch ticks are passed through floating-point interpolation.
-        ticks = np.linspace(
-            0, int(end) - int(start), num=periods, dtype="int64"
-        )
-        arr = (ticks + start).view(dtype)
+        span = int(end) - int(start)
+        if (
+            not get_option("mode.pandas_compatible")
+            and float(abs(span)) >= float(2**63)
+            and periods >= 0
+        ):
+            # Both endpoints fit even though their difference does not.
+            arr = np.fromiter(
+                (
+                    int(start) + i * span // max(periods - 1, 1)
+                    for i in range(periods)
+                ),
+                dtype="int64",
+                count=periods,
+            ).view(dtype)
+        else:
+            ticks = np.linspace(0, span, num=periods, dtype="int64")
+            arr = (ticks + start).view(dtype)
         result = as_column(arr)
         return DatetimeIndex._from_column(result, name=name).tz_localize(tz)
 

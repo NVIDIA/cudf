@@ -48,7 +48,8 @@ endif()
 #
 # **Guidelines:**
 #
-# * Tests using <=1 GB: Use default (no GPUS/PERCENT parameters, defaults to 7%)
+# * Tests using <=1 GB: Use the default of 7% unless measurements justify a higher reservation to
+#   limit contention with other CUDA processes.
 # * Tests using >1 GB: Mark as "GPUS 1 PERCENT 100" to reserve the entire GPU
 #
 # Marking large tests with PERCENT 100 prevents memory oversubscription and ensures only one large
@@ -210,6 +211,7 @@ ConfigureTest(
 
 # ##################################################################################################
 # * join tests ------------------------------------------------------------------------------------
+#   Conditional join comparisons keep the GPU busy long enough to delay other test processes.
 ConfigureTest(
   JOIN_TEST
   join/asof_join_tests.cpp
@@ -221,6 +223,7 @@ ConfigureTest(
   join/distinct_join_tests.cpp
   join/key_remapping_tests.cpp
   join/streaming_hash_join_tests.cpp
+  PERCENT 14
 )
 
 ConfigureTest(
@@ -374,12 +377,14 @@ ConfigureTest(ROW_SELECTION_TEST io/row_selection_test.cpp)
 ConfigureTest(FILEPATH_SOURCE_TEST io/filepath_source_test.cpp)
 
 ConfigureTest(CSV_TEST io/csv_test.cpp)
-ConfigureTest(ORC_TEST io/orc_chunked_reader_test.cu io/orc_test.cpp)
+# The wide stripe-footer test launches tens of thousands of small kernels, so limit GPU sharing.
+ConfigureTest(ORC_TEST io/orc_chunked_reader_test.cu io/orc_test.cpp PERCENT 21)
 ConfigureTest(
   LARGE_ORC_TEST io/large_orc_tests.cu
   GPUS 1
   PERCENT 100
 )
+# Chunked reads and level decoding launch enough kernels to slow other suites on the same GPU.
 ConfigureTest(
   PARQUET_TEST
   io/parquet_bloom_filter_test.cu
@@ -392,6 +397,7 @@ ConfigureTest(
   io/parquet_test.cpp
   io/parquet_v2_test.cpp
   io/parquet_writer_test.cpp
+  PERCENT 28
 )
 ConfigureTest(
   LARGE_PARQUET_TEST io/large_parquet_tests.cu io/parquet_common.cpp io/parquet_test.cpp
@@ -458,6 +464,7 @@ ConfigureTest(
 
 # ##################################################################################################
 # * copying tests ---------------------------------------------------------------------------------
+#   Nested gathers and pack tests lose throughput when short GPU operations contend for time.
 ConfigureTest(
   COPYING_TEST
   copying/concatenate_tests.cpp
@@ -483,6 +490,7 @@ ConfigureTest(
   copying/split_tests.cpp
   copying/utility_tests.cpp
   copying/reverse_tests.cpp
+  PERCENT 14
 )
 
 ConfigureTest(

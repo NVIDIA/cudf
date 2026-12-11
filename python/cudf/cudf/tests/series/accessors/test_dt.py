@@ -1125,3 +1125,24 @@ def test_to_pytimedelta(dtype):
         got = gs.dt.to_pytimedelta()
     np.testing.assert_array_equal(expect, got)
     assert all(type(v) is datetime.timedelta for v in got)
+
+
+@pytest.mark.parametrize("zone", ["UTC", "Europe/Berlin"])
+def test_arrow_datetime_timezone_matches_pandas(zone):
+    source = pd.Series(
+        [None], dtype=pd.ArrowDtype(pa.timestamp("ns", tz=zone))
+    )
+    actual = cudf.Series(
+        [None], dtype=pd.ArrowDtype(pa.timestamp("ns"))
+    ).dt.tz_localize(zone)
+    with cudf.option_context("mode.pandas_compatible", True):
+        assert actual.dt.tz is source.dt.tz
+
+
+@pytest.mark.parametrize("option", ["ambiguous", "nonexistent"])
+def test_arrow_datetime_localize_validates_explicit_options(option):
+    source = pd.Series([None], dtype=pd.ArrowDtype(pa.timestamp("ns")))
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(source)
+        with pytest.raises(NotImplementedError, match=f"{option}='NaT'"):
+            actual.dt.tz_localize("UTC", **{option: "NaT"})

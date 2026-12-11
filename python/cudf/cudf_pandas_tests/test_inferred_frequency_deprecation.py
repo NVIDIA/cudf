@@ -179,3 +179,13 @@ def test_month_end_inference_checks_complete_index(monkeypatch):
     monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
     with pytest.raises(NotImplementedFallbackError):
         _ = index.inferred_freq
+
+
+def test_inferred_freq_rejects_wrapping_step(monkeypatch):
+    bounds = np.iinfo("int64")
+    ticks = [bounds.max - 4, bounds.max - 2, bounds.max, bounds.min + 1]
+    raw = np.array(ticks, dtype="datetime64[ns]")
+    expected = pd.DatetimeIndex(raw).inferred_freq
+    index = xpd.DatetimeIndex(raw)
+    monkeypatch.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+    assert index.inferred_freq is expected is None

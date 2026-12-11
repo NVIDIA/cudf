@@ -758,6 +758,10 @@ def _inferred_freq(self):
                 raise NotImplementedError(
                     "Frequency inference requires pandas"
                 )
+            if not (
+                index.is_monotonic_increasing or index.is_monotonic_decreasing
+            ):
+                return None
             inferred = index.inferred_freq
             month_end = _is_consecutive_month_end(index, inferred)
             if not month_end and not isinstance(

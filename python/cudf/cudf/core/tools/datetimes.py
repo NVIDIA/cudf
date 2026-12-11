@@ -490,7 +490,7 @@ def _process_col(
             (PANDAS_GE_31 or get_option("mode.pandas_compatible"))
             and unit in (None, "ns")
             and format is None
-            and (col >= float(2**63)).any()
+            and ((col >= float(2**63)) | (col < float(-(2**63)))).any()
         ):
             if PANDAS_GE_31:
                 raise pd.errors.OutOfBoundsDatetime(

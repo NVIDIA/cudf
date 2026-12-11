@@ -6,7 +6,7 @@ import pyarrow as pa
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31
-from cudf.pandas.fast_slow_proxy import _slow_arg
+from cudf.pandas.fast_slow_proxy import _State, _slow_arg
 from cudf.pandas.module_accelerator import disable_module_accelerator
 
 
@@ -17,6 +17,8 @@ from cudf.pandas.module_accelerator import disable_module_accelerator
 @pytest.mark.parametrize(
     "value",
     [
+        "42",
+        "-7",
         "1 day",
         "1.5",
         "1_000",
@@ -43,5 +45,7 @@ def test_arrow_duration_parser_boundaries_match_pandas(unit, value):
         return
 
     actual = convert()
+    if value in {"42", "-7"}:
+        assert actual._fsproxy_state is _State.FAST
     with disable_module_accelerator():
         pd.testing.assert_series_equal(_slow_arg(actual), expected)

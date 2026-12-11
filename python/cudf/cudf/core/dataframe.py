@@ -93,9 +93,9 @@ from cudf.core.index import (
 )
 from cudf.core.indexed_frame import (
     IndexedFrame,
+    _append_new_row,
     _check_duplicate_level_names,
     _FrameIndexer,
-    _append_new_row,
     _indices_from_labels,
     doc_reset_index_template,
 )
@@ -482,7 +482,9 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     # done above fail half-way we are left with a partially modified
                     # frame. Need to handle this case better.
                     self.append_new_row(
-                        key, itertools.repeat(value), columns_df=columns_df
+                        key,
+                        itertools.repeat(value, columns_df._num_columns),
+                        columns_df=columns_df,
                     )
 
             elif (

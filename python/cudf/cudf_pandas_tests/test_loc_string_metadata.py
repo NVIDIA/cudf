@@ -44,6 +44,7 @@ def test_loc_expansion_retains_string_metadata(dtype, monkeypatch):
         actual_frame.loc[3] = ["d"]
     assert_eq(expected_frame, actual_frame._fsproxy_slow)
 
+
 def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
     actual = xpd.DataFrame({"a": [1], "b": ["one"]})
     expected = pd.DataFrame({"a": [1], "b": ["one"]})

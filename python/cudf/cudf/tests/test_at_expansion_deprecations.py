@@ -62,8 +62,13 @@ def test_at_expansion_preserves_unassigned_columns(col):
     expected.index.name = "rows"
     expected.columns.name = "fields"
     actual = cudf.from_pandas(expected)
-    with warnings.catch_warnings():
-        warnings.simplefilter("ignore", DeprecationWarning)
+    with warnings.catch_warnings(record=True) as expected_warnings:
+        warnings.simplefilter("always")
         expected.at["c", col] = 7
+    with warnings.catch_warnings(record=True) as actual_warnings:
+        warnings.simplefilter("always")
         actual.at["c", col] = 7
+    assert [str(w.message) for w in expected_warnings] == [
+        str(w.message) for w in actual_warnings
+    ]
     assert_eq(expected, actual)

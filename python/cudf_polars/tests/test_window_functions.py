@@ -138,6 +138,11 @@ def test_over_unsupported_mapping_strategy(
     assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
 
 
+def test_over_mean_duration(engine: pl.GPUEngine, df: pl.LazyFrame, time_unit):
+    q = df.with_columns(pl.col("b").cast(pl.Duration(time_unit)).mean().over("a"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
 @pytest.mark.parametrize(
     "dtype", [pl.Date(), pl.Datetime("ms"), pl.Datetime("us"), pl.Datetime("ns")]
 )

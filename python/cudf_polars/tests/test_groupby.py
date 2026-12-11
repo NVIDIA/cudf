@@ -891,6 +891,13 @@ def test_groupby_mean_type_promotion(engine: pl.GPUEngine, df: pl.LazyFrame) -> 
     assert_gpu_result_equal(q, engine=engine, check_row_order=False)
 
 
+def test_groupby_mean_duration(engine: pl.GPUEngine, df: pl.LazyFrame, time_unit):
+    q = df.group_by("key1").agg(
+        pl.col("uint16_with_null").cast(pl.Duration(time_unit)).mean()
+    )
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+
+
 @pytest.mark.parametrize(
     "dtype", [pl.Date(), pl.Datetime("ms"), pl.Datetime("us"), pl.Datetime("ns")]
 )

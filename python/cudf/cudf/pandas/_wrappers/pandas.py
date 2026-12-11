@@ -43,6 +43,7 @@ from pandas.tseries.holiday import (
 import cudf
 from cudf.core._compat import PANDAS_GE_31
 
+from ... import testing as cudf_testing
 from ..annotation import nvtx
 from ..fast_slow_proxy import (
     _CUDF_PANDAS_NVTX_COLORS,
@@ -380,6 +381,18 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
+def _slow_to_fast_series(slow):
+    # Series.array would wrap ordinary NumPy storage just to check this flag.
+    if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
+        # Even a read can replace the proxy's backing Series with a writable
+        # device copy. A later assignment would then succeed where pandas
+        # rejects writes to the array shared with the Index.
+        raise NotImplementedError(
+            "Read-only Series must remain on the slow side"
+        )
+    return cudf.from_pandas(slow)
+
+
 _SeriesAtIndexer = make_intermediate_proxy_type(
     "_SeriesAtIndexer",
     cudf.core.series._SeriesAtIndexer,
@@ -399,7 +412,7 @@ Series = make_final_proxy_type(
     cudf.Series,
     pd.Series,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_series,
     additional_attributes={
         "__array__": array_method,
         "__array_function__": array_function_method,
@@ -607,6 +620,8 @@ SparseArray = make_final_proxy_type(
     fast_to_slow=_Unusable(),
     slow_to_fast=_Unusable(),
     additional_attributes={
+        "__array__": _FastSlowAttribute("__array__"),
+        "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
         "_readonly": _FastSlowAttribute("_readonly", private=True),
     },
 )
@@ -729,6 +744,36 @@ TimedeltaIndex = make_final_proxy_type(
     },
 )
 
+
+def _NumpyExtensionArray_astype(self, dtype, copy=True):
+    result, _ = _fast_slow_function_call(
+        lambda array, dtype, copy: array.astype(dtype, copy=copy),
+        self,
+        dtype,
+        copy,
+    )
+    if (
+        is_proxy_object(result)
+        and result._fsproxy_wrapped is self._fsproxy_wrapped
+    ):
+        return self
+    return result
+
+
+NumpyEADtype = make_final_proxy_type(
+    "NumpyEADtype",
+    _Unusable,
+    pd.core.dtypes.dtypes.NumpyEADtype,
+    fast_to_slow=_Unusable(),
+    slow_to_fast=_Unusable(),
+    bases=(pd.api.extensions.ExtensionDtype,),
+    additional_attributes={
+        "__hash__": _FastSlowAttribute("__hash__"),
+        "_dtype": _FastSlowAttribute("_dtype", private=True),
+    },
+)
+
+
 try:
     from pandas.arrays import NumpyExtensionArray as pd_NumpyExtensionArray
 
@@ -738,8 +783,12 @@ try:
         pd_NumpyExtensionArray,
         fast_to_slow=_Unusable(),
         slow_to_fast=_Unusable(),
+        bases=(pd.api.extensions.ExtensionArray,),
         additional_attributes={
+            "__array__": _FastSlowAttribute("__array__"),
+            "__array_priority__": 1000,
             "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
+            "astype": _NumpyExtensionArray_astype,
             "_ndarray": _FastSlowAttribute("_ndarray"),
             "_dtype": _FastSlowAttribute("_dtype"),
             "_readonly": _FastSlowAttribute("_readonly", private=True),
@@ -755,8 +804,12 @@ except ImportError:
         pd_PandasArray,
         fast_to_slow=_Unusable(),
         slow_to_fast=_Unusable(),
+        bases=(pd.api.extensions.ExtensionArray,),
         additional_attributes={
+            "__array__": _FastSlowAttribute("__array__"),
+            "__array_priority__": 1000,
             "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
+            "astype": _NumpyExtensionArray_astype,
             "_ndarray": _FastSlowAttribute("_ndarray"),
             "_dtype": _FastSlowAttribute("_dtype"),
             "_readonly": _FastSlowAttribute("_readonly", private=True),
@@ -1141,6 +1194,7 @@ IntervalArray = make_final_proxy_type(
     slow_to_fast=_Unusable(),
     bases=(pd.api.extensions.ExtensionArray,),
     additional_attributes={
+        "__arrow_array__": arrow_array_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),
         "_data": _FastSlowAttribute("_data", private=True),
         "_mask": _FastSlowAttribute("_mask", private=True),
@@ -1250,7 +1304,9 @@ DataFrameGroupBy = make_intermediate_proxy_type(
 RollingGroupBy = make_intermediate_proxy_type(
     "RollingGroupBy",
     cudf.core.window.rolling.RollingGroupby,
-    pd.core.window.rolling.RollingGroupby,
+    pd.core.window.rolling.RollingGroupBy
+    if PANDAS_GE_31
+    else pd.core.window.rolling.RollingGroupby,
 )
 
 _SeriesIlocIndexer = make_intermediate_proxy_type(
@@ -1340,9 +1396,13 @@ ExponentialMovingWindow = make_intermediate_proxy_type(
 )
 
 ExponentialMovingWindowGroupby = make_intermediate_proxy_type(
-    "ExponentialMovingWindowGroupby",
+    "ExponentialMovingWindowGroupBy"
+    if PANDAS_GE_31
+    else "ExponentialMovingWindowGroupby",
     _Unusable,
-    pd.core.window.ewm.ExponentialMovingWindowGroupby,
+    pd.core.window.ewm.ExponentialMovingWindowGroupBy
+    if PANDAS_GE_31
+    else pd.core.window.ewm.ExponentialMovingWindowGroupby,
 )
 
 OnlineExponentialMovingWindow = make_intermediate_proxy_type(
@@ -1364,9 +1424,11 @@ Expanding = make_intermediate_proxy_type(
 )
 
 ExpandingGroupby = make_intermediate_proxy_type(
-    "ExpandingGroupby",
+    "ExpandingGroupBy" if PANDAS_GE_31 else "ExpandingGroupby",
     _Unusable,
-    pd.core.window.expanding.ExpandingGroupby,
+    pd.core.window.expanding.ExpandingGroupBy
+    if PANDAS_GE_31
+    else pd.core.window.expanding.ExpandingGroupby,
 )
 
 Resampler = make_intermediate_proxy_type(
@@ -1404,21 +1466,33 @@ TimedeltaIndexResampler = make_intermediate_proxy_type(
 )
 
 DatetimeIndexResamplerGroupby = make_intermediate_proxy_type(
-    "DatetimeIndexResamplerGroupby",
+    "DatetimeIndexResamplerGroupBy"
+    if PANDAS_GE_31
+    else "DatetimeIndexResamplerGroupby",
     _Unusable,
-    pd.core.resample.DatetimeIndexResamplerGroupby,
+    pd.core.resample.DatetimeIndexResamplerGroupBy
+    if PANDAS_GE_31
+    else pd.core.resample.DatetimeIndexResamplerGroupby,
 )
 
 PeriodIndexResamplerGroupby = make_intermediate_proxy_type(
-    "PeriodIndexResamplerGroupby",
+    "PeriodIndexResamplerGroupBy"
+    if PANDAS_GE_31
+    else "PeriodIndexResamplerGroupby",
     _Unusable,
-    pd.core.resample.PeriodIndexResamplerGroupby,
+    pd.core.resample.PeriodIndexResamplerGroupBy
+    if PANDAS_GE_31
+    else pd.core.resample.PeriodIndexResamplerGroupby,
 )
 
 TimedeltaIndexResamplerGroupby = make_intermediate_proxy_type(
-    "TimedeltaIndexResamplerGroupby",
+    "TimedeltaIndexResamplerGroupBy"
+    if PANDAS_GE_31
+    else "TimedeltaIndexResamplerGroupby",
     _Unusable,
-    pd.core.resample.TimedeltaIndexResamplerGroupby,
+    pd.core.resample.TimedeltaIndexResamplerGroupBy
+    if PANDAS_GE_31
+    else pd.core.resample.TimedeltaIndexResamplerGroupby,
 )
 
 StataReader = make_final_proxy_type(
@@ -1617,6 +1691,21 @@ register_proxy_func(pd.read_pickle)(
 )
 
 register_proxy_func(pd.to_pickle)(_FunctionProxy(_Unusable(), pd.to_pickle))
+
+
+def _read_json_fast(*args, **kwargs):
+    if kwargs.get("engine") == "pyarrow":
+        # cuDF's host reader calls pandas without forwarding the engine.
+        raise NotImplementedError(
+            "Use the requested pandas PyArrow JSON engine"
+        )
+    return cudf.read_json(*args, **kwargs)
+
+
+register_proxy_func(pd.read_json)(
+    _FunctionProxy(_read_json_fast, pd.read_json)
+)
+
 register_proxy_func(pd.api.types.is_list_like)(  # noqa: TID251
     _FunctionProxy(_Unusable(), pd.api.types.is_list_like)  # noqa: TID251
 )
@@ -1681,6 +1770,42 @@ def _register_series_accessor(name):
 @register_proxy_func(pd.core.accessor.register_index_accessor)
 def _register_index_accessor(name):
     return pd.core.accessor._register_accessor(name, Index)
+
+
+def _has_integer_dtype(obj):
+    if isinstance(obj, (cudf.Series, cudf.Index)):
+        return obj.dtype.kind in "iu"
+    if isinstance(obj, cudf.DataFrame):
+        return any(dtype.kind in "iu" for dtype in obj.dtypes)
+    return False
+
+
+def _assert_equal_fast(fast_function, left, right, *args, **kwargs):
+    if (
+        PANDAS_GE_31
+        and ("rtol" in kwargs or "atol" in kwargs)
+        and (_has_integer_dtype(left) or _has_integer_dtype(right))
+    ):
+        # pandas 3.1 preserves integer precision when applying an explicit
+        # tolerance, including comparisons with floating-point values.
+        raise NotImplementedError(
+            "Integer assertion tolerances require pandas precision"
+        )
+    return fast_function(left, right, *args, **kwargs)
+
+
+for _assertion_name in (
+    "assert_frame_equal",
+    "assert_index_equal",
+    "assert_series_equal",
+):
+    _slow_assertion = getattr(pd._testing, _assertion_name)
+    _fast_assertion = functools.partial(
+        _assert_equal_fast, getattr(cudf_testing, _assertion_name)
+    )
+    register_proxy_func(_slow_assertion)(
+        _FunctionProxy(_fast_assertion, _slow_assertion)
+    )
 
 
 @contextlib.contextmanager

@@ -7265,10 +7265,14 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
         if (
             reduction_axis == 2
             and op in {"kurtosis", "skew"}
-            and self._num_rows < 4
-            and self._num_columns > 1
+            and source._num_columns
+            and all(is_dtype_obj_numeric(col.dtype) for col in source._columns)
         ):
-            return getattr(concat_columns(source._columns), op)(**kwargs)
+            columns = source._columns
+            if not all(col.dtype == columns[0].dtype for col in columns):
+                common_dtype = find_common_type([col.dtype for col in columns])
+                columns = tuple(col.astype(common_dtype) for col in columns)
+            return getattr(concat_columns(columns), op)(**kwargs)
         elif reduction_axis == 1:
             return source._apply_cupy_method_axis_1(op, **kwargs)
         else:

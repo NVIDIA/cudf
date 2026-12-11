@@ -1038,3 +1038,21 @@ def test_rowwise_ops_datetime_dtypes_pdbug():
     got = gdf.max(axis=1, skipna=False)
 
     assert_eq(got, expected)
+
+
+@pytest.mark.parametrize("method", ["skew", "kurtosis"])
+@pytest.mark.parametrize("mixed", [True, False])
+@pytest.mark.parametrize("skipna", [True, False])
+def test_moments_axis_none_uses_original_values(method, mixed, skipna):
+    frame = pd.DataFrame(
+        {
+            "a": pd.Series(
+                [0, 0, 0, 0], dtype="int32" if mixed else "float64"
+            ),
+            "b": [1.0, 1.0, 1.0, np.nan],
+            "c": [2.0, 2.0, 2.0, 2.0],
+        }
+    )
+    actual = getattr(cudf.from_pandas(frame), method)(axis=None, skipna=skipna)
+    expected = getattr(frame, method)(axis=None, skipna=skipna)
+    np.testing.assert_allclose(actual, expected)

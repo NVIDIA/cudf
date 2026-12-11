@@ -23,6 +23,8 @@
 #include <cudf/column/column.hpp>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/copying.hpp>
+#include <cudf/dictionary/dictionary_column_view.hpp>
+#include <cudf/dictionary/encode.hpp>
 #include <cudf/io/experimental/parquet_footer.hpp>
 #include <cudf/io/parquet.hpp>
 #include <cudf/io/parquet_metadata.hpp>
@@ -7947,22 +7949,38 @@ TEST_F(ParquetReaderTest, CorruptPlainStringLengthThrows)
                         plain, rows, pq::Type::BYTE_ARRAY, pq::Encoding::PLAIN, true);
       };
       std::memcpy(plain.data() + target_pos, &length, sizeof(length));
-      auto const good = make_file();
-      auto const result =
-        cudf::io::read_parquet(delta_fixture_reader_options(good, 0, std::nullopt));
-      CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, result.tbl->view().column(0));
-      for (int32_t const bad : {1'000'000,
-                                -1,
-                                std::numeric_limits<int32_t>::min(),
-                                std::numeric_limits<int32_t>::max()}) {
-        SCOPED_TRACE(bad);
-        std::memcpy(plain.data() + target_pos, &bad, sizeof(bad));
-        auto const file = make_file();
-        auto opts       = delta_fixture_reader_options(file, 0, std::nullopt);
-        EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
-        if (dict) {
-          opts.enable_output_dict_columns(true);
-          EXPECT_THROW(cudf::io::read_parquet(opts), cudf::logic_error);
+      auto const good           = make_file();
+      auto const expected_error = dict ? "dictionary index construction failed with code(s) 0x1"
+                                       : "string offset preprocess failed with code(s) 0x1000";
+      for (bool const dict_output : {false, true}) {
+        if (dict_output && !dict) { continue; }
+        SCOPED_TRACE(dict_output);
+        auto good_opts = delta_fixture_reader_options(good, 0, std::nullopt);
+        good_opts.enable_output_dict_columns(dict_output);
+        auto const result = cudf::io::read_parquet(good_opts);
+        auto const col    = result.tbl->view().column(0);
+        if (dict_output) {
+          auto const decoded = cudf::dictionary::decode(cudf::dictionary_column_view{col});
+          CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, decoded->view());
+        } else {
+          CUDF_TEST_EXPECT_COLUMNS_EQUAL(expected, col);
+        }
+        for (int32_t const bad : {1'000'000,
+                                  -1,
+                                  std::numeric_limits<int32_t>::min(),
+                                  std::numeric_limits<int32_t>::max()}) {
+          SCOPED_TRACE(bad);
+          std::memcpy(plain.data() + target_pos, &bad, sizeof(bad));
+          auto const file = make_file();
+          auto opts       = delta_fixture_reader_options(file, 0, std::nullopt);
+          opts.enable_output_dict_columns(dict_output);
+          try {
+            cudf::io::read_parquet(opts);
+            FAIL() << "Expected a malformed string length to throw";
+          } catch (cudf::logic_error const& error) {
+            EXPECT_NE(std::string_view{error.what()}.find(expected_error), std::string_view::npos)
+              << error.what();
+          }
         }
       }
     }

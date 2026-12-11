@@ -20,6 +20,7 @@
 #include <chrono>
 #include <condition_variable>
 #include <cstddef>
+#include <cstdint>
 #include <cstring>
 #include <mutex>
 #include <numeric>
@@ -307,6 +308,56 @@ TEST_F(CudaMemcpyTest, BatchFiltersInvalidEntries)
             std::vector<char>(kBlock, '\x5A'));
   EXPECT_EQ(std::vector<char>(dst_host.begin() + 2 * kBlock, dst_host.end()),
             std::vector<char>(kBlock, 'x'));
+}
+
+TEST_F(CudaMemcpyTest, BatchErrorOnNonLegacyStreamDrainsPriorWork)
+{
+  // CUDA rejects a host region spanning registered and unregistered memory with
+  // cudaErrorInvalidValue synchronously (without touching memory or faulting the context).
+  // Use 64 KiB regions so the registered slice is page-aligned on both 4 KiB (x86_64) and
+  // 64 KiB (arm64) hosts.
+  constexpr std::size_t kRegion = 64 * 1'024;
+  std::vector<char> backing(3 * kRegion, 'm');
+  auto const base_addr        = reinterpret_cast<std::uintptr_t>(backing.data());
+  auto const aligned_addr     = (base_addr + (kRegion - 1)) & ~(kRegion - 1);
+  auto* const host_span_start = reinterpret_cast<char*>(aligned_addr);
+
+  if (auto const reg_status = cudaHostRegister(host_span_start, kRegion, cudaHostRegisterDefault);
+      reg_status != cudaSuccess) {
+    static_cast<void>(cudaGetLastError());
+    GTEST_SKIP() << "cudaHostRegister unavailable: " << cudaGetErrorString(reg_status);
+  }
+  struct host_unregister_guard {
+    void* ptr;
+    ~host_unregister_guard() { static_cast<void>(cudaHostUnregister(ptr)); }
+  } const unregister_guard{host_span_start};
+
+  rmm::cuda_stream stream;
+  auto const stream_ref = cuda::stream_ref{stream.value()};
+  rmm::device_buffer dst(2 * kRegion, stream);
+
+  std::atomic<bool> prior_done{false};
+  ASSERT_EQ(cudaLaunchHostFunc(
+              stream_ref.get(),
+              [](void* arg) {
+                std::this_thread::sleep_for(std::chrono::milliseconds(30));
+                static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
+              },
+              &prior_done),
+            cudaSuccess);
+
+  // Non-null pointers with non-zero size pass entry filtering and reach cudaMemcpyBatchAsync on
+  // CUDA 13+, where the mixed registered/unregistered host range returns cudaErrorInvalidValue.
+  void* dst_ptr           = dst.data();
+  void const* src_ptr     = host_span_start;
+  std::size_t const bytes = 2 * kRegion;
+  auto const status = cudf::detail::memcpy_batch_async(&dst_ptr, &src_ptr, &bytes, 1, stream_ref);
+  EXPECT_EQ(status, cudaErrorInvalidValue);
+  EXPECT_TRUE(prior_done.load(std::memory_order_acquire));
+  EXPECT_EQ(cudaStreamQuery(stream_ref.get()), cudaSuccess);
+  // Ensure prior_done outlives the host callback even if a regression leaves work pending.
+  stream.synchronize();
+  static_cast<void>(cudaGetLastError());
 }
 
 TEST_F(CudaMemcpyTest, SingleBufferMemcpyAsync)

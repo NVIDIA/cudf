@@ -69,8 +69,12 @@ void drain_stream_on_error(cuda::stream_ref stream) noexcept
 {
   if (auto const sync_status = cudaStreamSynchronize(stream.get()); sync_status != cudaSuccess) {
     static_cast<void>(cudaGetLastError());
-    CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
-                   cudaGetErrorString(sync_status));
+    // Guard against first-use logger initialization throwing inside noexcept cleanup.
+    try {
+      CUDF_LOG_ERROR("Failed to wait for copies after a copy error: %s",
+                     cudaGetErrorString(sync_status));
+    } catch (...) {
+    }
   }
 }
 

@@ -203,8 +203,12 @@ class stream_sync_on_exception {
       auto const status = cudaStreamSynchronize(_stream.get());
       if (status != cudaSuccess) {
         static_cast<void>(cudaGetLastError());
-        CUDF_LOG_ERROR("Failed to synchronize stream during exception unwind: %s",
-                       cudaGetErrorString(status));
+        // Guard against first-use logger initialization throwing inside noexcept cleanup.
+        try {
+          CUDF_LOG_ERROR("Failed to synchronize stream during exception unwind: %s",
+                         cudaGetErrorString(status));
+        } catch (...) {
+        }
       }
     }
   }

@@ -15,14 +15,28 @@
 #include <cuda/stream>
 #include <cuda_runtime_api.h>
 
+#include <atomic>
+#include <chrono>
 #include <cstddef>
 #include <numeric>
+#include <thread>
 #include <vector>
 
 namespace {
 
 // Aligned 4 KiB blocks make it easy to confirm each copy landed in the right destination slice.
 constexpr std::size_t kBlock = 4'096;
+
+cudaError_t launch_delayed_callback(cuda::stream_ref stream, std::atomic<bool>& done)
+{
+  return cudaLaunchHostFunc(
+    stream.get(),
+    [](void* arg) {
+      std::this_thread::sleep_for(std::chrono::milliseconds(30));
+      static_cast<std::atomic<bool>*>(arg)->store(true, std::memory_order_release);
+    },
+    &done);
+}
 
 }  // namespace
 
@@ -83,35 +97,38 @@ TEST_F(CudaMemcpyLegacyStreamTest, BatchErrorPropagatesAsRawErrorCode)
 
 TEST_F(CudaMemcpyLegacyStreamTest, FallbackErrorDrainsEarlierPendingCopy)
 {
-  // Enqueue a large D2D copy followed by a failing null-source entry on the legacy stream; the
-  // error-path drain must complete the first copy before returning so unwinding callers don't race.
-  auto const stream            = cuda::stream_ref{cudaStreamLegacy};
-  constexpr std::size_t kLarge = std::size_t{64} * 1'024 * 1'024;
-  rmm::device_buffer dst(2 * kLarge, stream);
-  rmm::device_buffer src(kLarge, stream);
+  // Hold the legacy stream busy with a bounded host callback before a 2-entry batch whose second
+  // entry fails, so both the callback and entry 0 are still queued when entry 1 fails.
+  auto const stream = cuda::stream_ref{cudaStreamLegacy};
+  rmm::device_buffer dst(2 * kBlock, stream);
+  rmm::device_buffer src(kBlock, stream);
   CUDF_CUDA_TRY(cudaMemsetAsync(dst.data(), 0, dst.size(), stream.get()));
-  std::vector<char> src_host(kLarge, 'b');
-  ASSERT_EQ(cudaMemcpyAsync(src.data(), src_host.data(), kLarge, cudaMemcpyDefault, stream.get()),
+  std::vector<char> src_host(kBlock, 'b');
+  ASSERT_EQ(cudaMemcpyAsync(src.data(), src_host.data(), kBlock, cudaMemcpyDefault, stream.get()),
             cudaSuccess);
   ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
 
+  std::atomic<bool> prior_done{false};
+  ASSERT_EQ(launch_delayed_callback(stream, prior_done), cudaSuccess);
+
   std::vector<void*> dsts{dst.data(), dst.data()};
   std::vector<void const*> srcs{src.data(), nullptr};
-  std::vector<std::size_t> sizes{kLarge, kLarge};
+  std::vector<std::size_t> sizes{kBlock, kBlock};
   auto const status =
     cudf::detail::memcpy_batch_async(dsts.data(), srcs.data(), sizes.data(), 2, stream);
   EXPECT_NE(status, cudaSuccess);
 
-  // Direct drain assertion: stream is already idle upon return from the failed batch call.
+  // Direct drain assertions: prior callback completed and stream is idle upon return.
+  EXPECT_TRUE(prior_done.load(std::memory_order_acquire));
   EXPECT_EQ(cudaStreamQuery(stream.get()), cudaSuccess);
 
-  std::vector<char> dst_host(2 * kLarge, '\0');
+  std::vector<char> dst_host(2 * kBlock, '\0');
   ASSERT_EQ(
     cudaMemcpyAsync(dst_host.data(), dst.data(), dst_host.size(), cudaMemcpyDefault, stream.get()),
     cudaSuccess);
   ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
   EXPECT_EQ(dst_host[0], 'b');
-  EXPECT_EQ(dst_host[kLarge], '\0');
+  EXPECT_EQ(dst_host[kBlock], '\0');
 
   static_cast<void>(cudaGetLastError());
 }
@@ -120,30 +137,32 @@ TEST_F(CudaMemcpyLegacyStreamTest, SingleBufferErrorDrainsPriorPendingCopyOnStre
 {
   // Exercises unconditional draining even when index i == 0 fails inside memcpy_batch_async:
   // callers looping over memcpy_async rely on a failing call k > 0 draining prior copies on stream.
-  auto const stream            = cuda::stream_ref{cudaStreamLegacy};
-  constexpr std::size_t kLarge = std::size_t{64} * 1'024 * 1'024;
-  rmm::device_buffer dst(2 * kLarge, stream);
-  rmm::device_buffer src(kLarge, stream);
+  auto const stream = cuda::stream_ref{cudaStreamLegacy};
+  rmm::device_buffer dst(2 * kBlock, stream);
+  rmm::device_buffer src(kBlock, stream);
   CUDF_CUDA_TRY(cudaMemsetAsync(dst.data(), 0, dst.size(), stream.get()));
-  std::vector<char> src_host(kLarge, 'c');
-  ASSERT_EQ(cudaMemcpyAsync(src.data(), src_host.data(), kLarge, cudaMemcpyDefault, stream.get()),
+  std::vector<char> src_host(kBlock, 'c');
+  ASSERT_EQ(cudaMemcpyAsync(src.data(), src_host.data(), kBlock, cudaMemcpyDefault, stream.get()),
             cudaSuccess);
   ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
 
-  // Submit a large prior pending D2D copy on the same stream, then fail immediately at i == 0.
-  ASSERT_EQ(cudaMemcpyAsync(dst.data(), src.data(), kLarge, cudaMemcpyDefault, stream.get()),
+  // Queue a bounded host callback and prior valid D2D copy, then fail immediately at i == 0.
+  std::atomic<bool> prior_done{false};
+  ASSERT_EQ(launch_delayed_callback(stream, prior_done), cudaSuccess);
+  ASSERT_EQ(cudaMemcpyAsync(dst.data(), src.data(), kBlock, cudaMemcpyDefault, stream.get()),
             cudaSuccess);
-  auto const status = cudf::detail::memcpy_async(dst.data(), nullptr, kLarge, stream);
+  auto const status = cudf::detail::memcpy_async(dst.data(), nullptr, kBlock, stream);
   EXPECT_NE(status, cudaSuccess);
+  EXPECT_TRUE(prior_done.load(std::memory_order_acquire));
   EXPECT_EQ(cudaStreamQuery(stream.get()), cudaSuccess);
 
-  std::vector<char> dst_host(2 * kLarge, '\0');
+  std::vector<char> dst_host(2 * kBlock, '\0');
   ASSERT_EQ(
     cudaMemcpyAsync(dst_host.data(), dst.data(), dst_host.size(), cudaMemcpyDefault, stream.get()),
     cudaSuccess);
   ASSERT_EQ(cudaStreamSynchronize(stream.get()), cudaSuccess);
   EXPECT_EQ(dst_host[0], 'c');
-  EXPECT_EQ(dst_host[kLarge], '\0');
+  EXPECT_EQ(dst_host[kBlock], '\0');
 
   static_cast<void>(cudaGetLastError());
 }

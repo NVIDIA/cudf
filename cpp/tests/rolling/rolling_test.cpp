@@ -1830,6 +1830,24 @@ TEST_F(RollingCurrentRowWindowBoundsTest, SourceOutsideWindow)
     cudf::test::strings_column_wrapper({"", "", "b", ""}, nulls_at({0, 1, 3})));
 }
 
+TEST_F(RollingCurrentRowWindowBoundsTest, NestedLeadLagZeroOffsetWithEmptyWindow)
+{
+  using lcw = cudf::test::lists_column_wrapper<int32_t>;
+
+  // Row 0 has window [0, 1), and row 1 has an empty window [1, 1).
+  lcw const input{{10, 20}, {30, 40}};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const preceding{0, 1};
+  cudf::test::fixed_width_column_wrapper<cudf::size_type> const following{1, 1};
+  lcw const expected({{10, 20}, {}}, cudf::test::iterators::null_at(1));
+  auto const lead = cudf::make_lead_aggregation<cudf::rolling_aggregation>(0);
+  auto const lag  = cudf::make_lag_aggregation<cudf::rolling_aggregation>(0);
+
+  for (auto const* agg : {lead.get(), lag.get()}) {
+    CUDF_TEST_EXPECT_COLUMNS_EQUAL(*cudf::rolling_window(input, preceding, following, 0, *agg),
+                                   expected);
+  }
+}
+
 // ROW_NUMBER is the position of the current row in its window, and null if the window does not
 // contain the current row.
 TEST_F(RollingCurrentRowWindowBoundsTest, RowNumberRequiresCurrentRowInWindow)

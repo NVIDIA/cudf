@@ -94,10 +94,6 @@ std::unique_ptr<column> compute_lead_lag_for_nested(aggregation::Kind op,
   CUDF_EXPECTS(default_outputs.is_empty() || (input.size() == default_outputs.size()),
                "Number of defaults must match input column.");
 
-  // For LEAD(0)/LAG(0), no computation need be performed.
-  // Return copy of input.
-  if (row_offset == 0) { return std::make_unique<column>(input, stream, mr); }
-
   // Algorithm:
   //
   // 1. Construct gather_map with the LEAD/LAG offset applied to the indices.

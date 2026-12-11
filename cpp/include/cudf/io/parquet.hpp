@@ -351,9 +351,12 @@ class parquet_reader_options {
    * When true, the reader outputs STRING columns as DICTIONARY32 encoded columns. A DICTIONARY32
    * column consists of an INT32 indices child and a STRING keys child.
    *
-   * When AST/JIT filters are set, the direct transcode fast path is disabled.
-   * String columns are materialized, then operated on by the filter. The filtered results are then
-   * encoded as DICTIONARY32 columns.
+   * When AST/JIT filters are set, a string column the filter references is materialized as
+   * STRING, operated on by the filter, and its filtered result is then encoded as a DICTIONARY32
+   * column. Every other eligible column still takes the direct transcode fast path, and the filter
+   * is applied to its DICTIONARY32 column. Such a column keeps all of its Parquet dictionary
+   * entries as keys, so some keys may be unused by the surviving rows; use
+   * `cudf::dictionary::remove_unused_keys` to drop them.
    *
    * @return `true` if the reader returns flat string columns as DICTIONARY32 encoded columns
    */
@@ -523,6 +526,11 @@ class parquet_reader_options {
    *
    * Only references to `filter` and its operands are stored, so they must outlive these options
    * and any reader created from them.
+   *
+   * Struct and list columns are supported only as direct operands of `IS_NULL`.
+   *
+   * @throws std::invalid_argument During reader filter validation if the filter uses a struct or
+   * list column as anything other than a direct operand of `IS_NULL`.
    *
    * @param filter AST expression to use as filter
    */
@@ -2012,12 +2020,15 @@ class parquet_writer_options_builder
  *
  * @param options Settings for controlling writing behavior
  * @param stream CUDA stream used for device memory operations and kernel launches
+ * @param mr Memory resources used for temporary allocations
  * @return A parquet-compatible blob that contains the file metadata (parquet FileMetadata thrift
  * message).
  */
 
 std::unique_ptr<std::vector<uint8_t>> write_parquet(
-  parquet_writer_options const& options, cuda::stream_ref stream = cudf::get_default_stream());
+  parquet_writer_options const& options,
+  cuda::stream_ref stream   = cudf::get_default_stream(),
+  cudf::memory_resources mr = cudf::get_current_device_resource_ref());
 
 /**
  * @brief Merges multiple raw metadata blobs that were previously created by write_parquet
@@ -2119,9 +2130,13 @@ class chunked_parquet_writer {
    *
    * @param[in] options options used to write table
    * @param[in] stream CUDA stream used for device memory operations and kernel launches
+   * @param[in] mr Memory resources used for temporary allocations by this constructor and by
+   * `write()` and `close()`. The resources, including the current device resource when `mr` is
+   * defaulted, must stay valid and unchanged until the writer is destroyed, even after `close()`.
    */
   chunked_parquet_writer(chunked_parquet_writer_options const& options,
-                         cuda::stream_ref stream = cudf::get_default_stream());
+                         cuda::stream_ref stream   = cudf::get_default_stream(),
+                         cudf::memory_resources mr = cudf::get_current_device_resource_ref());
   /**
    * @brief Default destructor.
    *        This is added to not leak detail API

@@ -236,9 +236,9 @@ TEST_F(ParquetWriterTest, BufferSource)
 
   // host buffer
   {
-    cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-      cudf::io::source_info{cudf::host_span<std::byte const>{
-        reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
+    cudf::io::parquet_reader_options in_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+        cudf::host_span{reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
     auto const result = cudf::io::read_parquet(in_opts);
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
@@ -416,9 +416,9 @@ TEST_F(ParquetWriterTest, CustomDataSink)
   auto custom_tbl = cudf::io::read_parquet(custom_args);
   CUDF_TEST_EXPECT_TABLES_EQUAL(custom_tbl.tbl->view(), expected->view());
 
-  cudf::io::parquet_reader_options buf_args = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(buf_sink.data()), buf_sink.size()}});
+  cudf::io::parquet_reader_options buf_args =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+      cudf::host_span{reinterpret_cast<std::byte const*>(buf_sink.data()), buf_sink.size()}});
   auto buf_tbl = cudf::io::read_parquet(buf_args);
   CUDF_TEST_EXPECT_TABLES_EQUAL(buf_tbl.tbl->view(), expected->view());
 }
@@ -1920,9 +1920,9 @@ TEST_P(ParquetCompressionTest, CompStats)
   EXPECT_EQ(stats->num_skipped_bytes(), 0);
   EXPECT_FALSE(std::isnan(stats->compression_ratio()));
 
-  cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
+  cudf::io::parquet_reader_options in_opts =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+      cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
   auto result = cudf::io::read_parquet(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(*result.tbl, table->view());
@@ -1975,9 +1975,9 @@ TEST_P(ParquetCompressionTest, RoundTripBasic)
       .compression_statistics(stats);
   cudf::io::write_parquet(out_opts);
 
-  cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-    cudf::io::source_info{cudf::host_span<std::byte const>{
-      reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
+  cudf::io::parquet_reader_options in_opts =
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+      cudf::host_span{reinterpret_cast<std::byte const*>(out_buffer.data()), out_buffer.size()}});
   auto result = cudf::io::read_parquet(in_opts);
 
   CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
@@ -2059,9 +2059,9 @@ TEST_P(ParquetCompressionTest, V2AllNullPages)
         .max_page_fragment_size(1);
     cudf::io::write_parquet(out_opts);
 
-    cudf::io::parquet_reader_options in_opts = cudf::io::parquet_reader_options::builder(
-      cudf::io::source_info{cudf::host_span<std::byte const>{
-        reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
+    cudf::io::parquet_reader_options in_opts =
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info{
+        cudf::host_span{reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()}});
     auto result = cudf::io::read_parquet(in_opts);
 
     CUDF_TEST_EXPECT_TABLES_EQUAL(expected, result.tbl->view());
@@ -2453,6 +2453,9 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   nested_list.list.element              -> id=4
   //   nested_list.list.element.list         -> synthetic repeated group, no id
   //   nested_list.list.element.list.element -> id=5
+  //
+  //   list                                  -> user struct named `list`, id=6
+  //   list.list                             -> user leaf named `list`, id=7
   auto simple_values  = cudf::test::fixed_width_column_wrapper<int64_t>{1, 2, 3};
   auto simple_offsets = cudf::test::fixed_width_column_wrapper<int32_t>{0, 2, 3};
   auto simple_list =
@@ -2478,7 +2481,10 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
                             0,
                             cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED));
 
-  auto const expected = cudf::table_view{{*simple_list, *nested_list}};
+  auto list_leaf   = cudf::test::fixed_width_column_wrapper<int64_t>{7, 8};
+  auto list_struct = cudf::test::structs_column_wrapper{{list_leaf}};
+
+  auto const expected = cudf::table_view{{*simple_list, *nested_list, list_struct}};
 
   cudf::io::table_input_metadata expected_metadata(expected);
   expected_metadata.column_metadata[0].set_name("simple_list").set_parquet_field_id(1);
@@ -2487,6 +2493,12 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   expected_metadata.column_metadata[1].child(1).set_name("element").set_parquet_field_id(4);
   expected_metadata.column_metadata[1].child(1).child(1).set_name("element").set_parquet_field_id(
     5);
+  expected_metadata.column_metadata[2].set_name("list").set_parquet_field_id(6);
+  expected_metadata.column_metadata[2]
+    .child(0)
+    .set_name("list")
+    .set_parquet_field_id(7)
+    .set_encoding(cudf::io::column_encoding::DELTA_BINARY_PACKED);
 
   auto const filepath = temp_env->get_temp_filepath("ListElementFieldIds.parquet");
   cudf::io::parquet_writer_options out_opts =
@@ -2502,7 +2514,8 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   //   [1] simple_list(id=1), [2] list(no id), [3] element(id=2)
   //   [4] nested_list(id=3), [5] list(no id), [6] element(id=4),
   //   [7] list(no id), [8] element(id=5)
-  ASSERT_GE(fmd.schema.size(), 9);
+  //   [9] list(id=6), [10] list(id=7)
+  ASSERT_GE(fmd.schema.size(), 11);
 
   ASSERT_TRUE(fmd.schema[1].field_id.has_value());
   EXPECT_EQ(fmd.schema[1].name, "simple_list");
@@ -2532,6 +2545,18 @@ TEST_F(ParquetWriterTest, ListElementFieldIds)
   ASSERT_TRUE(fmd.schema[8].field_id.has_value());
   EXPECT_EQ(fmd.schema[8].name, "element");
   EXPECT_EQ(fmd.schema[8].field_id.value(), 5);
+
+  // User columns named `list` keep their names, field ids and encodings
+  ASSERT_TRUE(fmd.schema[9].field_id.has_value());
+  EXPECT_EQ(fmd.schema[9].name, "list");
+  EXPECT_EQ(fmd.schema[9].field_id.value(), 6);
+
+  ASSERT_TRUE(fmd.schema[10].field_id.has_value());
+  EXPECT_EQ(fmd.schema[10].name, "list");
+  EXPECT_EQ(fmd.schema[10].field_id.value(), 7);
+  auto const& encodings = fmd.row_groups[0].columns[2].meta_data.encodings;
+  EXPECT_NE(std::ranges::find(encodings, cudf::io::parquet::Encoding::DELTA_BINARY_PACKED),
+            encodings.end());
 }
 
 TEST_F(ParquetWriterTest, Decimal128DeltaByteArray)
@@ -3201,8 +3226,8 @@ void write_stress_table(std::unique_ptr<cudf::table> const& expected)
       .row_group_size_rows(stress_rows_per_row_group);
   cudf::io::write_parquet(args);
 
-  auto const source = cudf::io::source_info{cudf::host_span<std::byte const>{
-    reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}};
+  auto const source = cudf::io::source_info{
+    cudf::host_span{reinterpret_cast<std::byte const*>(mm_buf.data()), mm_buf.size()}};
   EXPECT_EQ(cudf::io::read_parquet_metadata(source).num_rowgroups(), stress_num_row_groups);
 
   cudf::io::parquet_reader_options custom_args = cudf::io::parquet_reader_options::builder(source);
@@ -3263,8 +3288,8 @@ TEST_F(ParquetWriterTest, ReturnedFooterMetadata)
 
   // Read file metadata from the returned buffer from the writer
   cudf::io::parquet::FileMetaData fmd_footer;
-  auto footer_source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
-    reinterpret_cast<std::byte const*>(footer->data()), footer->size()});
+  auto footer_source = cudf::io::datasource::create(
+    cudf::host_span{reinterpret_cast<std::byte const*>(footer->data()), footer->size()});
   read_footer(footer_source, &fmd_footer);
 
   // Read file metadata from the written parquet file
@@ -3296,7 +3321,7 @@ TEST_F(ParquetWriterTest, ReturnedFooterMetadataFilePaths)
   ASSERT_NE(footer_buffer, nullptr);
   ASSERT_FALSE(footer_buffer->empty());
   cudf::io::parquet::FileMetaData fmd_footer;
-  auto footer_source = cudf::io::datasource::create(cudf::host_span<std::byte const>{
+  auto footer_source = cudf::io::datasource::create(cudf::host_span{
     reinterpret_cast<std::byte const*>(footer_buffer->data()), footer_buffer->size()});
   read_footer(footer_source, &fmd_footer);
 

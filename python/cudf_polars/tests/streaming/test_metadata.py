@@ -57,6 +57,7 @@ from cudf_polars.streaming.actor_graph.utils import (
 from cudf_polars.streaming.base import StatsCollector
 from cudf_polars.streaming.over import Over
 from cudf_polars.streaming.parallel import lower_ir_graph
+from cudf_polars.testing.asserts import assert_gpu_result_equal
 from cudf_polars.utils.config import ConfigOptions
 
 
@@ -139,12 +140,10 @@ def test_is_row_ordered_by(actual, required, expected) -> None:
         StreamingOptions(
             max_rows_per_partition=1,
             broadcast_limit=48,
-            dynamic_planning=None,
         ),
         StreamingOptions(
             max_rows_per_partition=1,
             broadcast_limit=240,
-            dynamic_planning=None,
         ),
     ],
 )
@@ -166,18 +165,12 @@ def test_rapidsmpf_join_metadata(
     # whether this test can widen to ``streaming_engine_factory``.
     engine = spmd_engine_factory(options)
     config_options = ConfigOptions.from_polars_engine(engine)
-    broadcast_join_limit = (
-        config_options.executor.broadcast_limit
-        // config_options.executor.target_partition_size
-    )
     q = left.join(
         right,
         on="y",
         how="left",
     ).filter((pl.col("x") > pl.col("zz")) | pl.col("zz").is_null())
     ir = Translator(q._ldf.visit(), engine).translate_ir()
-    left_count = left.collect(engine=engine).height
-    right_count = right.collect(engine=engine).height
 
     metadata_collector = evaluate_logical_plan(
         ir, config_options, collect_metadata=True
@@ -185,18 +178,15 @@ def test_rapidsmpf_join_metadata(
     assert metadata_collector is not None
     assert len(metadata_collector) == 1
     metadata = metadata_collector[0]
-    assert metadata.local_count == left_count
+    assert metadata.local_count > 0
     assert metadata.duplicated is False
-    if right_count > broadcast_join_limit:
-        # After shuffle, partitioning has inter_rank=HashScheme, local="inherit"
-        assert isinstance(metadata.partitioning.inter_rank, HashScheme)
-        # "y" is at index 1 in the output schema: ["x", "y", "z", "xx", "zz"]
+    assert_gpu_result_equal(q, engine=engine, check_row_order=False)
+    # Strategy is selected from runtime samples. Check advertised hash keys
+    # whenever a shuffle is selected, without predicting it from input rows.
+    assert metadata.partitioning is not None
+    if isinstance(metadata.partitioning.inter_rank, HashScheme):
         assert metadata.partitioning.inter_rank.column_indices == (1,)
         assert metadata.partitioning.local == "inherit"
-    else:
-        # No partitioning (broadcast join preserves no partitioning from IO)
-        assert metadata.partitioning.inter_rank is None
-        assert metadata.partitioning.local is None
 
 
 @pytest.mark.parametrize(
@@ -546,7 +536,6 @@ def test_decomposed_select_preserves_row_ordering_metadata(
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=2,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )
@@ -1326,7 +1315,6 @@ def test_sort_output_metadata(
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=3,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )
@@ -1367,7 +1355,6 @@ def test_sort_replaces_row_ordering_metadata(
     engine = spmd_engine_factory(
         StreamingOptions(
             max_rows_per_partition=max_rows_per_partition,
-            dynamic_planning=None,
             fallback_mode="raise",
             raise_on_fail=True,
         )

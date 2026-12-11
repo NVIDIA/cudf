@@ -268,7 +268,7 @@ def generate_network(
 
     # Collect partitioning requests any optimizations might consume them
     dynamic_planning = config_options.executor.dynamic_planning
-    infer_ordering = dynamic_planning and dynamic_planning.infer_ordering
+    infer_ordering = dynamic_planning.infer_ordering
     partitioning_requests = collect_partitioning_requests(ir) if infer_ordering else {}
 
     # Generate the network
@@ -297,8 +297,6 @@ def generate_network(
     ch_final_data: Channel[TableChunk] = context.create_channel()
     drain_node = metadata_drain_node(
         context,
-        comm,
-        ir,
         ir_context,
         ch_out,
         ch_final_data,

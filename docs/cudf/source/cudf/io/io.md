@@ -198,6 +198,10 @@ If no value is set, behavior will be the same as the "STABLE" option.
 
 ```
 
+## Parquet DELTA Decoding
+
+The Parquet reader decodes non-nested columns in the DELTA encodings (DELTA_BINARY_PACKED, DELTA_LENGTH_BYTE_ARRAY and DELTA_BYTE_ARRAY) with kernels that first map each non-null value to its output row (the "nz map"), which makes reading nullable columns faster. Setting the environment variable `LIBCUDF_PARQUET_NZ_MAP=0` turns this off, and the reader then decodes these pages with its older kernels, which walk the definition and repetition levels alongside the values. Nested columns always use the older kernels. The variable is read when a reader is created.
+
 ## Low Memory Considerations
 
 By default, cuDF's parquet and json readers will try to read the entire file in one pass. This can cause problems when dealing with large datasets or when running workloads on GPUs with limited memory.

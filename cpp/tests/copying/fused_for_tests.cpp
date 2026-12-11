@@ -25,6 +25,7 @@
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/traits.hpp>
 
+#include <rmm/cuda_device.hpp>
 #include <rmm/cuda_stream.hpp>
 #include <rmm/mr/callback_memory_resource.hpp>
 
@@ -579,6 +580,9 @@ TEST_F(FusedForTest, UsesTheGivenResources)
 
 TEST_F(FusedForTest, PacksATableWithoutColumnsOrRows)
 {
+  // Nothing below launches CUDA work, so make the device current for the fixture's stream
+  // synchronization.
+  CUDF_CUDA_TRY(cudaSetDevice(rmm::get_current_cuda_device().value()));
   auto packed     = cudf::experimental::pack_fused_for(cudf::table_view{}, {}, stream(), mr());
   auto const info = cudf::experimental::get_fused_for_info(*packed.metadata);
   EXPECT_EQ(info.segment_count, 0);

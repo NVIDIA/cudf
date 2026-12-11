@@ -169,9 +169,17 @@ class names_from_expression : public ast::detail::expression_transformer {
   [[nodiscard]] std::vector<std::string> to_vector() &&;
 
  private:
+  /**
+   * @brief Returns the file's first column path that matches `name` ignoring case, or `name` if
+   * case-insensitive matching is disabled or no path matches
+   */
+  [[nodiscard]] std::string resolve_column_name(std::string const& name) const;
+
   std::unordered_map<cudf::size_type, std::string> _column_indices_to_names;
   std::unordered_set<std::string> _column_names;
   column_path_set _skip_names;
+  std::vector<std::string> _file_column_paths;
+  bool _column_indices_to_file_names = true;
 };
 
 /**

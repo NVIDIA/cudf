@@ -2609,12 +2609,12 @@ aggregate_reader_metadata::select_columns(
     // reference if the no filter column names provided.
     std::vector<std::reference_wrapper<std::vector<std::string> const>> const column_names{
       *use_names, filter_columns_names.has_value() ? *filter_columns_names : empty_names};
-    // Column names derived from column indices are the file's exact names, so match them
-    // case-sensitively to keep the indexed column when another column differs only in case
-    auto const is_selected_by_index = selection_mode == column_selection_mode::BY_INDEX;
+    // Unless columns are selected by name, the selected names are the file's exact names, so
+    // match them case-sensitively to keep the column when another column differs only in case
+    auto const use_file_names = selection_mode != column_selection_mode::BY_NAME;
     for (auto const& used_column_names : column_names) {
       auto const match_case =
-        case_sensitive_names or (is_selected_by_index and &used_column_names.get() == &*use_names);
+        case_sensitive_names or (use_file_names and &used_column_names.get() == &*use_names);
       for (auto const& selected_path : used_column_names.get()) {
         auto found_path = std::ranges::find_if(all_paths, [&](path_info& valid_path) {
           return are_column_paths_equal(valid_path.full_path, selected_path, match_case);

@@ -464,6 +464,8 @@ class parquet_filter_normalizer : public parquet::detail::parquet_filter_normali
 
  private:
   std::unordered_map<int32_t, std::string> _column_indices_to_names;
+  // Maps the names of columns referenced by index to their output indices
+  parquet::detail::column_path_map<cudf::size_type> _column_index_name_to_index;
 };
 
 }  // namespace cudf::io::parquet::hybrid_scan::detail

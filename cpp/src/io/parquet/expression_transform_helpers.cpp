@@ -324,8 +324,26 @@ names_from_expression::names_from_expression(
   auto constexpr case_sensitive_names = true;
   _column_indices_to_names =
     map_column_indices_to_names(options, schema_tree, case_sensitive_names);
+  // Column indices map to the file's exact names unless columns are selected by name
+  _column_indices_to_file_names = not options.get_column_names().has_value();
+
+  // Collect the file's column paths to resolve names to the file's exact names
+  if (not options.is_enabled_case_sensitive_names()) {
+    _file_column_paths.reserve(schema_tree.size());
+    for (int schema_idx = 1; std::cmp_less(schema_idx, schema_tree.size()); ++schema_idx) {
+      _file_column_paths.emplace_back(column_path_from_index(schema_tree, schema_idx));
+    }
+  }
 
   expr.value().get().accept(*this);
+}
+
+std::string names_from_expression::resolve_column_name(std::string const& name) const
+{
+  auto const path_iter = std::ranges::find_if(_file_column_paths, [&](auto const& path) {
+    return are_column_paths_equal(path, name, false);
+  });
+  return path_iter != _file_column_paths.end() ? *path_iter : name;
 }
 
 std::reference_wrapper<ast::expression const> names_from_expression::visit(ast::literal const& expr)
@@ -344,7 +362,8 @@ std::reference_wrapper<ast::expression const> names_from_expression::visit(
     "only top-level columns except structs and lists are supported in "
     "Parquet filter expression",
     std::invalid_argument);
-  auto const col_name = col_name_iter->second;
+  auto const col_name = _column_indices_to_file_names ? col_name_iter->second
+                                                      : resolve_column_name(col_name_iter->second);
   // If the normalized column name is not in the skip_names, add it
   if (_skip_names.count(col_name) == 0) { _column_names.insert(col_name); }
   return expr;
@@ -354,7 +373,7 @@ std::reference_wrapper<ast::expression const> names_from_expression::visit(
   ast::column_name_reference const& expr)
 {
   // collect column names
-  auto const col_name = expr.get_column_name();
+  auto const col_name = resolve_column_name(expr.get_column_name());
   // If the normalized column name is not in the skip_names, add it
   if (_skip_names.count(col_name) == 0) { _column_names.insert(col_name); }
   return expr;

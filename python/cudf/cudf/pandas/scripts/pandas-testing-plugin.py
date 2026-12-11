@@ -442,7 +442,6 @@ NODEIDS_THAT_FAIL = {
     "tests/arrays/floating/test_construction.py::test_to_array_none_is_nan[False-a3-b3]": "AssertionError: ExtensionArray NA mask are different",
     "tests/arrays/floating/test_construction.py::test_to_array_none_is_nan[False-a4-b4]": "AssertionError: ExtensionArray NA mask are different",
     "tests/arrays/floating/test_function.py::test_fillna_div_by_zero_int64[False]": "TODO: Fails starting with pandas version 3.1.1 (existing dtype promotion, object replacement, or nullable NaN representation limitation, also in 3.0.6)",
-    "tests/arrays/floating/test_function.py::test_isna_with_nan_value[False]": "TODO: Fails starting with pandas version 3.1.1 (existing dtype promotion, object replacement, or nullable NaN representation limitation, also in 3.0.6)",
     "tests/arrays/floating/test_function.py::test_nunique_div_by_zero[False]": "TODO: Fails starting with pandas version 3.1.1 (existing dtype promotion, object replacement, or nullable NaN representation limitation, also in 3.0.6)",
     "tests/arrays/floating/test_repr.py::test_frame_repr[Float32Dtype]": "AssertionError: assert '            ...  0.100000001' == '      A\n0  <NA>\n1   0.1'",
     "tests/arrays/floating/test_to_numpy.py::test_to_numpy_copy": "TODO: Add a reason for failure",

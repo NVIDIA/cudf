@@ -326,7 +326,7 @@ TEST_F(ParquetReaderTest, PlainStringOffsetsAcrossPageGroups)
 
   // Exercise a partial final page group, and crops spanning page boundaries.
   for (auto const& [first, count] : std::array<std::pair<cudf::size_type, cudf::size_type>, 4>{
-         {{0, num_rows}, {36, 5}, {38, 77}, {996, 31}}}) {
+         {{0, num_rows}, {page_rows - 2, 5}, {38, 77}, {2 * page_rows - 4, 31}}}) {
     SCOPED_TRACE(first);
     auto const read_options =
       cudf::io::parquet_reader_options::builder(cudf::io::source_info{filepath})

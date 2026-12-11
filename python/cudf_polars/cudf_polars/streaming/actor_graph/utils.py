@@ -465,6 +465,7 @@ def _make_hash_shuffle_metadata(
 async def run_with_reservation[**P, T](
     context: Context,
     ir_context: IRExecutionContext,
+    site: ReservationSite,
     size: int,
     func: Callable[P, T],
     /,
@@ -472,7 +473,12 @@ async def run_with_reservation[**P, T](
     **kwargs: P.kwargs,
 ) -> T:
     """Run one function in a thread under a device-memory reservation."""
-    reservation = await reserve_memory(context, size=size, net_memory_delta=0)
+    reservation = await reserve_memory(
+        context,
+        size=size,
+        net_memory_delta=0,
+        reservation_context=ir_context.maybe_reservation_context(site),
+    )
     with opaque_memory_usage(reservation):
         return await ir_context.to_thread(func, *args, **kwargs)
 

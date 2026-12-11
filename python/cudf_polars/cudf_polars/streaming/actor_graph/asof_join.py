@@ -19,6 +19,7 @@ from rapidsmpf.streaming.core.message import Message
 from cudf_polars.containers import DataFrame
 from cudf_polars.dsl.ir import IR, AsofJoin
 from cudf_polars.dsl.utils.naming import names_to_indices
+from cudf_polars.quent._reservation_sites import ReservationSite
 from cudf_polars.streaming.actor_graph.collectives.allgather import AllGatherManager
 from cudf_polars.streaming.actor_graph.dispatch import (
     generate_ir_sub_network,
@@ -383,6 +384,7 @@ class _AsofCursor:
         non_null = await run_with_reservation(
             self.context,
             self.ir_context,
+            ReservationSite.ASOF_PREPARE_RIGHT,
             chunk.data_alloc_size(),
             plc.stream_compaction.drop_nulls,
             chunk.table_view(),
@@ -402,6 +404,7 @@ class _AsofCursor:
             last_rows = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PREPARE_RIGHT,
                 current._size_bytes,
                 plc.stream_compaction.stable_distinct,
                 current.table,
@@ -415,6 +418,7 @@ class _AsofCursor:
             last_rows = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PREPARE_RIGHT,
                 current._size_bytes,
                 self._copy_last_right_row,
                 current,
@@ -447,6 +451,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_VALIDATE_ORDER,
                 self.right_order.reservation_size(keys),
                 self.right_order.check,
                 keys,
@@ -462,6 +467,7 @@ class _AsofCursor:
                 right = await run_with_reservation(
                     self.context,
                     self.ir_context,
+                    ReservationSite.ASOF_PREPARE_RIGHT,
                     self.predecessor._size_bytes + right._size_bytes,
                     _concat,
                     self.predecessor,
@@ -479,6 +485,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PREPARE_RIGHT,
                 self.current._size_bytes
                 * (2 if self.ir.right_by and self.mode != "key" else 1),
                 self._prepare,
@@ -554,6 +561,7 @@ class _AsofCursor:
         return await run_with_reservation(
             self.context,
             self.ir_context,
+            ReservationSite.ASOF_PROBE,
             left._size_bytes + self.payload._size_bytes + output_payload + 8 * count,
             self._probe_part_sync,
             left,
@@ -572,6 +580,7 @@ class _AsofCursor:
             owned = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.DATA_EMIT,
                 result._size_bytes,
                 result.table.copy,
                 stream=result.stream,
@@ -609,6 +618,7 @@ class _AsofCursor:
             keys, positions = await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_PROBE,
                 sum(column.device_buffer_size() for column in keys.columns())
                 + positions_size,
                 self._searchable_left_keys,
@@ -619,6 +629,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_VALIDATE_ORDER,
                 self.left_order.reservation_size(keys),
                 self.left_order.check,
                 keys,
@@ -657,7 +668,11 @@ class _AsofCursor:
             self.left_order.reservation_size(first[0]) if first is not None else 1
         )
         local = await run_with_reservation(
-            self.context, self.ir_context, endpoint_bytes, self._left_endpoint_chunk
+            self.context,
+            self.ir_context,
+            ReservationSite.ENDPOINTS_LOCAL,
+            endpoint_bytes,
+            self._left_endpoint_chunk,
         )
         stream = self.ir_context.get_cuda_stream()
         async with AllGatherManager(self.context, comm, collective_id) as allgather:
@@ -669,6 +684,7 @@ class _AsofCursor:
         if not await run_with_reservation(
             self.context,
             self.ir_context,
+            ReservationSite.ASOF_VALIDATE_ORDER,
             max(1, sum(column.device_buffer_size() for column in gathered.columns())),
             plc.sorting.is_sorted,
             gathered,
@@ -713,6 +729,7 @@ class _AsofCursor:
                     end = await run_with_reservation(
                         self.context,
                         self.ir_context,
+                        ReservationSite.ASOF_PROBE,
                         4 * left.num_rows + 32,
                         self._lower_bound,
                         left,
@@ -746,6 +763,7 @@ class _AsofCursor:
                 keys = await run_with_reservation(
                     self.context,
                     self.ir_context,
+                    ReservationSite.ASOF_VALIDATE_ORDER,
                     sum(column.device_buffer_size() for column in keys.columns()),
                     plc.stream_compaction.drop_nulls,
                     keys,
@@ -756,6 +774,7 @@ class _AsofCursor:
             await run_with_reservation(
                 self.context,
                 self.ir_context,
+                ReservationSite.ASOF_VALIDATE_ORDER,
                 self.right_order.reservation_size(keys),
                 self.right_order.check,
                 keys,

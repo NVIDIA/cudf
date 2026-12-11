@@ -598,6 +598,7 @@ async def _evaluate_and_route_to_origin(
             evaluated = await run_with_reservation(
                 context,
                 ir_context,
+                ReservationSite.OVER_EVALUATE,
                 window_bytes,
                 _evaluate_window_with_stamps,
                 partition,
@@ -671,6 +672,7 @@ async def _reassemble_input_chunks(
                 sorted_tbl = await run_with_reservation(
                     context,
                     ir_context,
+                    ReservationSite.OVER_REASSEMBLE_SORT,
                     sum(col.device_buffer_size() for col in tbl.columns())
                     + tbl.num_rows() * 4,
                     plc.sorting.stable_sort_by_key,

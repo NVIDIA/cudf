@@ -6367,3 +6367,55 @@ def test_pyarrow_named_range_index_append_with_explicit_schema(tmp_path):
     table = pq.read_table(tmp_path)
     assert sorted(table.column(field).to_pylist()) == list(range(6))
     assert table.to_pandas().index.name == "rows"
+
+
+@pytest.mark.parametrize("compatible", [False, True])
+@pytest.mark.parametrize("physical", ["legacy", "named"])
+@pytest.mark.parametrize("backend", ["local", "fsspec"])
+def test_pyarrow_append_data_keeps_physical_range_index(
+    tmp_path, compatible, physical, backend
+):
+    import fsspec
+
+    path = str(tmp_path / "append")
+    fs = fsspec.filesystem("memory" if backend == "fsspec" else "file")
+    old = pd.DataFrame(
+        {"value": [10, 20, 30]}, index=pd.RangeIndex(1, 4, name="rows")
+    )
+    new = pd.DataFrame(
+        {"value": [40, 50, 60]}, index=pd.RangeIndex(4, 7, name="rows")
+    )
+    old_table = (
+        cudf.from_pandas(old).to_arrow(preserve_index=True)
+        if physical == "legacy"
+        else pa.Table.from_pandas(old, preserve_index=True)
+    )
+    pq.write_to_dataset(old_table, path, filesystem=fs)
+    with cudf.option_context("mode.pandas_compatible", compatible):
+        cudf.from_pandas(new).to_parquet(path, engine="pyarrow", filesystem=fs)
+    field = "__index_level_0__" if physical == "legacy" else "rows"
+    table = pq.read_table(path, columns=["value", field], filesystem=fs)
+    pd.testing.assert_frame_equal(
+        table.to_pandas().sort_index(), pd.concat([old, new])
+    )
+    assert sorted(table.column(field).to_pylist()) == list(range(1, 7))
+
+
+def test_pyarrow_append_requires_readable_existing_schema(
+    tmp_path, monkeypatch
+):
+    old = cudf.DataFrame(
+        {"value": [10, 20]}, index=cudf.RangeIndex(1, 3, name="rows")
+    )
+    old.to_parquet(tmp_path, engine="pyarrow", index=True)
+    parts = {part: part.read_bytes() for part in tmp_path.iterdir()}
+
+    def deny_schema_read(*args, **kwargs):
+        raise PermissionError("Cannot read the Parquet schema")
+
+    monkeypatch.setattr(pq, "ParquetDataset", deny_schema_read)
+    with pytest.raises(
+        PermissionError, match="Cannot read the Parquet schema"
+    ):
+        old.to_parquet(tmp_path, engine="pyarrow")
+    assert {part: part.read_bytes() for part in tmp_path.iterdir()} == parts

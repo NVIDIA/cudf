@@ -71,6 +71,8 @@ include(../cmake/thirdparty/get_cucollections.cmake)
 # * library target --------------------------------------------------------------------------------
 add_library(
   cudf_streaming SHARED
+  src/actor_graph.cpp
+  src/table_actors.cpp
   src/approx_distinct_count.cpp
   src/bloom_filter.cpp
   src/channel_metadata.cpp
@@ -107,6 +109,7 @@ set_target_properties(
 target_compile_options(
   cudf_streaming PRIVATE "$<$<COMPILE_LANGUAGE:CUDA>:${CUDF_CUDA_FLAGS};--expt-relaxed-constexpr>"
 )
+target_compile_features(cudf_streaming PUBLIC cxx_std_20)
 
 # ##################################################################################################
 # * library links ---------------------------------------------------------------------------------
@@ -115,6 +118,23 @@ target_link_libraries(
   PUBLIC rapidsmpf::rapidsmpf cudf::cudf
   PRIVATE cuco::cuco
 )
+
+set(CUDF_STREAMING_QUENT_BRIDGE_LIBRARY "" CACHE FILEPATH "Native cuDF Quent bridge archive")
+set(CUDF_STREAMING_QUENT_BRIDGE_INCLUDE "" CACHE PATH "Generated native cuDF Quent headers")
+if(CUDF_STREAMING_QUENT_BRIDGE_LIBRARY OR CUDF_STREAMING_QUENT_BRIDGE_INCLUDE)
+  if(NOT EXISTS "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}" OR
+     NOT EXISTS "${CUDF_STREAMING_QUENT_BRIDGE_INCLUDE}/cudf-streaming-quent-bridge/gen/quent.hpp")
+    message(FATAL_ERROR "Set both the native Quent archive and generated include directory")
+  endif()
+  target_sources(cudf_streaming PRIVATE src/actor_graph_quent.cpp)
+  set_source_files_properties(src/actor_graph.cpp PROPERTIES COMPILE_DEFINITIONS CUDF_STREAMING_HAVE_QUENT)
+  set_source_files_properties(src/actor_graph_quent.cpp PROPERTIES INCLUDE_DIRECTORIES "${CUDF_STREAMING_QUENT_BRIDGE_INCLUDE}")
+  target_link_libraries(cudf_streaming PRIVATE "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}" ${CMAKE_DL_LIBS})
+  if(CMAKE_SYSTEM_NAME STREQUAL "Linux")
+    get_filename_component(quent_archive "${CUDF_STREAMING_QUENT_BRIDGE_LIBRARY}" NAME)
+    target_link_options(cudf_streaming PRIVATE "LINKER:--exclude-libs,${quent_archive}")
+  endif()
+endif()
 
 # Add Conda library, and include paths if specified
 if(TARGET conda_env)
@@ -158,6 +178,9 @@ install(
   PATTERN "*.hpp"
   PATTERN "detail" EXCLUDE
 )
+# The experimental Cython graph binding is built separately from this library.
+install(FILES include/cudf_streaming/detail/actor_graph_bindings.hpp
+        DESTINATION ${CMAKE_INSTALL_INCLUDEDIR}/cudf_streaming/detail)
 
 rapids_export(
   INSTALL cudf_streaming

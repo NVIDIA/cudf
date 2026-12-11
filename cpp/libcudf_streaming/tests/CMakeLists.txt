@@ -70,7 +70,8 @@ target_compile_options(
 )
 target_sources(
   libcudf_streaming_test_sources
-  PRIVATE streaming/test_approx_distinct_count.cpp
+  PRIVATE streaming/test_actor_graph.cpp
+          streaming/test_approx_distinct_count.cpp
           streaming/test_bloom_filter.cu
           streaming/test_bloom_filter_config.cpp
           streaming/test_table_chunk.cpp
@@ -83,6 +84,9 @@ target_sources(
           test_partition.cpp
           test_shuffler.cpp
 )
+if(CUDF_STREAMING_QUENT_BRIDGE_LIBRARY)
+  set_source_files_properties(streaming/test_actor_graph.cpp PROPERTIES COMPILE_DEFINITIONS CUDF_STREAMING_TEST_QUENT)
+endif()
 
 add_executable(libcudf_streaming_single_tests main/single.cpp)
 set_target_properties(

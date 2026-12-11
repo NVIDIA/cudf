@@ -26,7 +26,7 @@ if(BUILD_BENCHMARKS
   endif()
 endif()
 
-if(BUILD_BENCHMARKS OR BUILD_TESTS)
+if(BUILD_BENCHMARKS OR BUILD_TESTS OR BUILD_EXAMPLES)
   rapids_find_package(
     ucxx QUIET
     BUILD_EXPORT_SET cudf_streaming-exports

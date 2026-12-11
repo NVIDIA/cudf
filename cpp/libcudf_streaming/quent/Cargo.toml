@@ -1,0 +1,22 @@
+[package]
+name = "cudf-streaming-quent-bridge"
+version = "0.1.0"
+edition = "2024"
+publish = false
+
+[lib]
+crate-type = ["staticlib"]
+
+[dependencies]
+cxx = "1"
+serde = { version = "1", features = ["derive"] }
+quent-dynamic-attributes = { git = "https://github.com/rapidsai/quent", rev = "3829e73e413b0dbf42d0a0c034b7a4bcae88f099" }
+quent-instrumentation = { git = "https://github.com/rapidsai/quent", rev = "3829e73e413b0dbf42d0a0c034b7a4bcae88f099", features = ["serde", "io-ndjson", "io-collector"] }
+quent-io = { git = "https://github.com/rapidsai/quent", rev = "3829e73e413b0dbf42d0a0c034b7a4bcae88f099", default-features = false, features = ["ndjson", "collector"] }
+
+[build-dependencies]
+cxx-build = "1"
+quent-build-info = { git = "https://github.com/rapidsai/quent", rev = "3829e73e413b0dbf42d0a0c034b7a4bcae88f099" }
+quent-instrumentation-build = { git = "https://github.com/rapidsai/quent", rev = "3829e73e413b0dbf42d0a0c034b7a4bcae88f099" }
+quent-schema-codegen-cpp = { git = "https://github.com/rapidsai/quent", rev = "3829e73e413b0dbf42d0a0c034b7a4bcae88f099" }
+quent-yaml = { git = "https://github.com/rapidsai/quent", rev = "3829e73e413b0dbf42d0a0c034b7a4bcae88f099" }

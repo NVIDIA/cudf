@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import datetime
 import itertools
+import math
 import operator
 import warnings
 from collections import Counter
@@ -3706,10 +3707,16 @@ class DatetimeIndex(Index):
             and self.dtype == other.dtype
             and isinstance(self.freq, pd.offsets.Tick)
             and self.freq.n > 0
-            and self.freq == other.freq
+            and isinstance(other.freq, pd.offsets.Tick)
+            and other.freq.n > 0
         ):
-            # Overlapping ranges on the same increasing tick retain their step.
-            result._freq = self.freq
+            if not len(result) or self.freq == other.freq:
+                result._freq = self.freq
+            elif self.tz is None or self.tz is datetime.timezone.utc:
+                # Common points of two increasing fixed grids repeat at the
+                # least common multiple of their steps.
+                step = math.lcm(self.freq.nanos, other.freq.nanos)
+                result._freq = self.freq * (step // self.freq.nanos)
         return result
 
     def __getitem__(self, index):

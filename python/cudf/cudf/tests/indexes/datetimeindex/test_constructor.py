@@ -229,3 +229,16 @@ def test_imported_utc_scalar_retains_column_timezone():
         actual = cudf.from_pandas(source)
         assert actual[0].tz is source[0].tz
         assert actual[1] is pd.NaT
+
+
+@pytest.mark.parametrize(
+    "right_indexer", [slice(None), slice(None, None, 3), [0, 4, 5, 10, 14]]
+)
+def test_intersect_datetime_ranges_with_different_frequencies(right_indexer):
+    source = pd.date_range("2000-01-01", periods=40, freq="min")
+    left, right = source[::2], source[right_indexer]
+    expected = left.intersection(right)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).intersection(cudf.from_pandas(right))
+    assert actual.freq == expected.freq
+    assert actual.to_numpy().tolist() == expected.to_numpy().tolist()

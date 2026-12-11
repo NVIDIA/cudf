@@ -4181,27 +4181,60 @@ class IndexedFrame(Frame):
                                 raise TypeError(
                                     f"Invalid value '{fill_value}' for dtype '{dtype}'"
                                 )
-                    promotions = []
+                    promotions = {}
+                    temporal_fill_is_nat = False
                     for dtype in temporal_fill_dtypes:
                         promoted_dtype = np.dtype("object")
                         if dtype.kind == "M":
                             try:
-                                pd.array([fill_value], dtype="datetime64[ns]")
+                                parsed = pd.array(
+                                    [fill_value], dtype="datetime64[ns]"
+                                )[0]
                             except (TypeError, ValueError, OverflowError):
                                 pass
                             else:
                                 promoted_dtype = np.dtype("datetime64[ns]")
+                                temporal_fill_is_nat = parsed is pd.NaT
                         if promoted_dtype != dtype:
-                            promotions.append(promoted_dtype)
+                            promotions[dtype] = promoted_dtype
                     if promotions and cudf.get_option(
                         "mode.pandas_compatible"
                     ):
-                        raise NotImplementedError(
-                            "Temporal string reindex fill requires pandas "
-                            "dtype promotion."
-                        )
-                    df.loc[diff] = fill_value
-                    for promoted_dtype in promotions:
+                        if np.dtype("object") in promotions.values():
+                            raise NotImplementedError(
+                                "Temporal string reindex fill requires pandas "
+                                "object storage."
+                            )
+                        for name, col in rhs._column_labels_and_values:
+                            if col.dtype in promotions:
+                                target = promotions[col.dtype]
+                                # pandas promotes the source before selecting
+                                # rows, even if an out-of-range row is dropped.
+                                if col.valid_count and not col.can_cast_safely(
+                                    target
+                                ):
+                                    raise pd.errors.OutOfBoundsDatetime(
+                                        "Out of bounds nanosecond timestamp"
+                                    )
+                                df._data[name] = df._data[name].astype(target)
+                    if temporal_fill_is_nat and cudf.get_option(
+                        "mode.pandas_compatible"
+                    ):
+                        # Newly gathered datetime entries are already null. Other
+                        # columns still receive the original string.
+                        other_names = [
+                            name
+                            for name, dtype in df._dtypes
+                            if not (
+                                isinstance(dtype, np.dtype)
+                                and dtype.kind == "M"
+                            )
+                        ]
+                        if other_names:
+                            df.loc[diff, other_names] = fill_value
+                    else:
+                        df.loc[diff] = fill_value
+                    for promoted_dtype in promotions.values():
                         _warn_pandas_31_deprecation(
                             "reindexing with a fill_value that cannot be "
                             "held by the original dtype is deprecated. "

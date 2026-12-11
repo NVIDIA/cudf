@@ -58,13 +58,15 @@ def test_weekly_frequency_retains_anchor(freq, start):
 @pytest.mark.parametrize(
     "ticks", [np.iinfo(np.int64).min + 1, np.iinfo(np.int64).max]
 )
-def test_utc_boundary_round_trip(ticks):
-    values = np.array([ticks], dtype="int64").view("M8[ns]")
+@pytest.mark.parametrize("zone", ["UTC", "Etc/UTC", "Etc/GMT"])
+@pytest.mark.parametrize("unit", ["s", "ns"])
+def test_utc_boundary_round_trip(ticks, zone, unit):
+    values = np.array([ticks], dtype="int64").view(f"M8[{unit}]")
     with cudf.option_context("mode.pandas_compatible", True):
-        actual = (
-            cudf.DatetimeIndex(values).tz_localize("UTC").tz_localize(None)
-        )
-    assert_eq(pd.DatetimeIndex(values), actual)
+        localized = cudf.DatetimeIndex(values).tz_localize(zone)
+        assert str(localized.tz) == zone
+        actual = localized.tz_localize(None)
+    np.testing.assert_array_equal(actual._column.to_numpy(), values)
 
 
 @pytest.mark.parametrize(

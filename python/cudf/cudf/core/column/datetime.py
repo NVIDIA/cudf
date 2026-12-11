@@ -1063,7 +1063,7 @@ class DatetimeColumn(TemporalBaseColumn):
 
         return ambiguous, nonexistent  # type: ignore[return-value]
 
-    def _check_timezone_localization_bounds(self) -> None:
+    def _check_timezone_localization_bounds(self, tzname: str) -> None:
         if (
             PANDAS_GE_31
             and cudf.get_option("mode.pandas_compatible")
@@ -1079,6 +1079,11 @@ class DatetimeColumn(TemporalBaseColumn):
             }[self.time_unit]
             limits = np.iinfo(np.int64)
             if lower <= limits.min + one_day or upper >= limits.max - one_day:
+                _, offsets = _get_tz_data(tzname)
+                if len(offsets) == 1 and offsets.element_indexing(
+                    0
+                ) == np.timedelta64(0, "s"):
+                    return
                 # Offset arithmetic can wrap or land on the reserved NaT
                 # value. pandas also resolves historical and future rules
                 # at these boundaries, beyond the cached transition table.
@@ -1109,7 +1114,7 @@ class DatetimeColumn(TemporalBaseColumn):
             )
         dtype = get_compatible_timezone(pd.DatetimeTZDtype(self.time_unit, tz))
         tzname = dtype.tz.key
-        self._check_timezone_localization_bounds()
+        self._check_timezone_localization_bounds(tzname)
         ambiguous_col, nonexistent_col = self._find_ambiguous_and_nonexistent(
             tzname
         )
@@ -1335,7 +1340,7 @@ class DatetimeTZColumn(DatetimeColumn):
     ) -> DatetimeColumn:
         if tz is None:
             if str(self.tz) != "UTC":
-                self._check_timezone_localization_bounds()
+                self._check_timezone_localization_bounds(str(self.tz))
             return self._local_time
         ambiguous, nonexistent = _check_ambiguous_and_nonexistent(
             ambiguous, nonexistent

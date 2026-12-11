@@ -67,7 +67,15 @@ def test_to_datetime_all_null_numeric_unit():
 
 
 @pytest.mark.parametrize(
-    "values", [[0, 1, -1], [1.0], [1.5], [10_000.000000001]]
+    "values",
+    [
+        [0, 1, -1],
+        [1.0],
+        [1.5],
+        [10_000.000000001],
+        [1.5, np.nan],
+        [0.5, None, -1.25],
+    ],
 )
 def test_to_datetime_weeks(values):
     assert_eq(

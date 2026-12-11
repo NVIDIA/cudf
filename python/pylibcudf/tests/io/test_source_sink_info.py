@@ -2,6 +2,7 @@
 # SPDX-License-Identifier: Apache-2.0
 
 import io
+import mmap
 import os
 import weakref
 
@@ -102,10 +103,30 @@ def test_open_file_readinto(tmp_path):
         source.readinto(0, data)
 
 
+def test_borrowed_file_reads_and_close(tmp_path):
+    path = tmp_path / "source"
+    path.write_bytes(b"abcdef")
+    with path.open("rb") as owner, mmap.mmap(-1, 4) as destination:
+        source = plc.io.types._OpenedFile._from_file(owner)
+        assert source.read(2, 2) == b"cd"
+        assert source.readinto(1, destination) == 4
+        assert destination[:] == b"bcde"
+        source.close()
+        assert owner.closed
+        source.close()
+        with pytest.raises(ValueError, match="closed file"):
+            source.read(0, 0)
+        with pytest.raises(ValueError, match="closed file"):
+            source.readinto(0, destination)
+
+
 @pytest.mark.parametrize("initial", [b"", b"abcdef"])
-@pytest.mark.parametrize("mmap", ["ON", "OFF"])
-def test_tracked_file_without_procfs(tmp_path, monkeypatch, initial, mmap):
-    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", mmap)
+@pytest.mark.parametrize("mmap_setting", ["ON", "OFF"])
+@pytest.mark.parametrize("restricted_procfs", [False, True])
+def test_tracked_file_after_rename(
+    tmp_path, monkeypatch, initial, mmap_setting, restricted_procfs
+):
+    monkeypatch.setenv("LIBCUDF_MMAP_ENABLED", mmap_setting)
     path = tmp_path / "data"
     path.write_bytes(initial)
     isfile = os.path.isfile
@@ -113,7 +134,8 @@ def test_tracked_file_without_procfs(tmp_path, monkeypatch, initial, mmap):
     def without_procfs(name):
         return not os.fspath(name).startswith("/proc/") and isfile(name)
 
-    monkeypatch.setattr(os.path, "isfile", without_procfs)
+    if restricted_procfs:
+        monkeypatch.setattr(os.path, "isfile", without_procfs)
     opened = plc.io.SourceInfo([path])._open_file(track_changes=True)
     assert not opened.changed
     archive = path.rename(tmp_path / "archive")

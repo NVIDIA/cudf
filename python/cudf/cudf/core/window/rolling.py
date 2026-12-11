@@ -275,7 +275,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
             center=self.center,
         )
 
-    @functools.cached_property
+    @property
     def _plc_windows(self) -> WindowTypePair:
         """
         Return the preceding and following windows to pass into
@@ -289,7 +289,7 @@ class Rolling(GetAttrGetItemMixin, _RollingBase, Reducible):
             return self._fixed_window_sizes
         return self._plc_window_columns
 
-    @property
+    @functools.cached_property
     def _fixed_window_sizes(self) -> tuple[int, int]:
         """
         Integer preceding (including the current row) and following window

@@ -292,3 +292,23 @@ def test_resampler_scalar_selection_keeps_bins_and_scan_index():
                 getattr(actual, method)().to_pandas(),
                 getattr(expected, method)(),
             )
+
+
+@pytest.mark.parametrize(
+    "values, operation, kwargs",
+    [
+        ([2, 3], "count", {}),
+        ([2, 3], "nunique", {}),
+        (["a", "b"], "sum", {}),
+        (["a", "b"], "sum", {"min_count": 1}),
+    ],
+)
+def test_scalar_resampler_empty_bin_identity(values, operation, kwargs):
+    pdf = pd.DataFrame(
+        {"x": values}, index=pd.to_datetime(["2025-01-01", "2025-01-03"])
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        gdf = cudf.from_pandas(pdf)
+        actual = getattr(gdf.resample("D")["x"], operation)(**kwargs)
+    expected = getattr(pdf.resample("D")["x"], operation)(**kwargs)
+    assert_eq(actual, expected)

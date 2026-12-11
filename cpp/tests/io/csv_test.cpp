@@ -485,6 +485,19 @@ TEST_F(CsvWriterTest, QuotingDisabled)
   test_quoting_disabled_with_delimiter('\u0001');
 }
 
+TEST_F(CsvWriterTest, QuoteCustomTerminatorCharacters)
+{
+  auto const strings = cudf::test::strings_column_wrapper{"plain", "left|", "right日", "right明"};
+  auto const table   = cudf::table_view{{strings}};
+  std::vector<char> output;
+  auto options = cudf::io::csv_writer_options::builder(cudf::io::sink_info(&output), table)
+                   .include_header(false)
+                   .line_terminator("|日");
+  cudf::io::write_csv(options.build());
+  EXPECT_EQ(std::string(output.begin(), output.end()),
+            "plain|日\"left|\"|日\"right日\"|日right明|日");
+}
+
 TEST_F(CsvReaderTest, MultiColumn)
 {
   constexpr auto num_rows = 10;

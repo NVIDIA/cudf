@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import datetime
+import inspect
 import io
 import itertools
 import json
@@ -1744,11 +1745,22 @@ def to_parquet(
                 "partition_offsets will be ignored when engine is not cudf"
             )
 
-        if (
+        empty_column_frame = (
             engine == "pyarrow"
             and get_option("mode.pandas_compatible")
             and df._num_columns == 0
-        ):
+        )
+        dataset_options = False
+        if empty_column_frame and kwargs:
+            from pyarrow.dataset import write_dataset
+
+            # schema also applies to single files. Arrow supplies the dataset's
+            # data, destination and file format internally.
+            dataset_options = not kwargs.keys().isdisjoint(
+                inspect.signature(write_dataset).parameters.keys()
+                - {"data", "base_dir", "format", "file_options", "schema"}
+            )
+        if empty_column_frame and not dataset_options:
             from fsspec.implementations.arrow import ArrowFSWrapper
             from pyarrow.fs import FileSystem
 
@@ -1785,11 +1797,43 @@ def to_parquet(
                 **kwargs,
             )
 
-        # If index is empty set it to the expected default value of True
-        if index is None:
-            index = True
+        if dataset_options:
+            import pyarrow as pa
+            from fsspec.core import url_to_fs
+            from pyarrow.fs import FileSystem
 
-        pa_table = df.to_arrow(preserve_index=index)
+            path = ioutils.stringify_pathlike(path)
+            if not isinstance(path, str):
+                raise ValueError(
+                    "PyArrow dataset options require a directory path"
+                )
+            if filesystem is None:
+                if storage_options is None:
+                    try:
+                        filesystem, path = FileSystem.from_uri(path)
+                    except pa.ArrowInvalid:
+                        pass
+                if filesystem is None:
+                    filesystem, path = url_to_fs(
+                        path, **(storage_options or {})
+                    )
+            elif storage_options:
+                raise ValueError(
+                    "Cannot combine filesystem and storage_options"
+                )
+            # pandas uses partition_cols to select a dataset writer, but
+            # Arrow also allows its own partitioning object instead.
+            pa_table = pa.Table.from_pandas(
+                df.to_pandas(),
+                schema=kwargs.pop("schema", None),
+                preserve_index=True
+                if index is None and not partition_cols
+                else index,
+            )
+        else:
+            pa_table = df.to_arrow(
+                preserve_index=True if index is None else index
+            )
         # Check for conflicting arguments in kwargs
         if "root_path" in kwargs:
             raise ValueError(

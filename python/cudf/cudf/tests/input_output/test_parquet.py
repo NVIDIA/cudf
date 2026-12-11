@@ -5919,16 +5919,105 @@ def test_pyarrow_empty_columns_write_unpartitioned_rangeindex(
     pd.testing.assert_frame_equal(table.to_pandas(), frame)
 
 
-def test_pyarrow_empty_columns_write_named_partition(tmp_path):
+@pytest.mark.parametrize(
+    "option", ["basename_template", "max_rows_per_file", "file_visitor"]
+)
+def test_pyarrow_empty_columns_create_dataset_from_writer_option(
+    tmp_path, option
+):
+    path = tmp_path / "dataset"
+    visited = []
+    values = {
+        "basename_template": "part-{i}.parquet",
+        "max_rows_per_file": 1,
+        "file_visitor": lambda file: visited.append(file.path),
+    }
+    kwargs = {option: values[option], "row_group_size": 1}
+    frame = pd.DataFrame(index=pd.RangeIndex(10, 25, 5, name="row"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(path, engine="pyarrow", **kwargs)
+    files = sorted(str(file) for file in path.glob("*.parquet"))
+    if option == "basename_template":
+        assert files == [str(path / "part-0.parquet")]
+    elif option == "max_rows_per_file":
+        assert len(files) == len(frame)
+    else:
+        assert files == visited
+    pd.testing.assert_frame_equal(
+        pq.read_table(path).to_pandas().sort_index(), frame
+    )
+
+
+def test_pyarrow_empty_columns_dataset_options_on_remote_filesystem(tmp_path):
+    import fsspec
+
+    path = f"/{tmp_path.name}/dataset"
+    frame = pd.DataFrame(index=pd.RangeIndex(1, 5, 2, name="row"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(
+            f"memory://{path}",
+            engine="pyarrow",
+            basename_template="part-{i}.parquet",
+            storage_options={},
+        )
+    fs = fsspec.filesystem("memory")
+    assert fs.isfile(f"{path}/part-0.parquet")
+    pd.testing.assert_frame_equal(
+        pq.read_table(path, filesystem=fs).to_pandas(), frame
+    )
+
+
+def test_pyarrow_empty_columns_shared_schema_writes_file(tmp_path):
+    path = tmp_path / "empty.parquet"
+    frame = pd.DataFrame(index=pd.RangeIndex(3, name="row"))
+    with cudf.option_context("mode.pandas_compatible", True):
+        cudf.from_pandas(frame).to_parquet(
+            path,
+            engine="pyarrow",
+            index=True,
+            schema=pa.schema([("row", pa.int64())]),
+        )
+    assert path.is_file()
+    pd.testing.assert_frame_equal(pq.read_table(path).to_pandas(), frame)
+
+
+@pytest.mark.parametrize("buffer", [True, False])
+def test_pyarrow_empty_columns_dataset_option_preserves_file(tmp_path, buffer):
+    destination = BytesIO(b"existing") if buffer else tmp_path / "file.parquet"
+    if not buffer:
+        destination.write_bytes(b"existing")
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pytest.raises(ValueError if buffer else OSError),
+    ):
+        cudf.DataFrame(index=cudf.RangeIndex(3)).to_parquet(
+            destination, engine="pyarrow", basename_template="part-{i}.parquet"
+        )
+    assert (
+        destination.getvalue() if buffer else destination.read_bytes()
+    ) == b"existing"
+
+
+@pytest.mark.parametrize("partition_spec", ["columns", "arrow"])
+def test_pyarrow_empty_columns_write_named_partition(tmp_path, partition_spec):
+    import pyarrow.dataset as ds
+
     path = tmp_path / "dataset"
     rows = pd.MultiIndex.from_arrays(
         [["a", "b"], [1, 2]], names=["group", "row"]
     )
     frame = pd.DataFrame(index=rows, columns=pd.Index([], dtype=object))
+    kwargs = (
+        {"partition_cols": ["group"]}
+        if partition_spec == "columns"
+        else {
+            "partitioning": ds.partitioning(
+                pa.schema([("group", pa.string())]), flavor="hive"
+            )
+        }
+    )
     with cudf.option_context("mode.pandas_compatible", True):
-        cudf.from_pandas(frame).to_parquet(
-            path, engine="pyarrow", partition_cols=["group"]
-        )
+        cudf.from_pandas(frame).to_parquet(path, engine="pyarrow", **kwargs)
     table = pq.read_table(path)
     assert (
         sorted(

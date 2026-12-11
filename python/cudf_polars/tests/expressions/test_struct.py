@@ -2,14 +2,39 @@
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
+import pickle
+
 import pytest
 
 import polars as pl
 
+import pylibcudf as plc
+
+from cudf_polars import Translator
+from cudf_polars.dsl.expressions.struct import StructFunction
+from cudf_polars.dsl.ir import IRExecutionContext
+from cudf_polars.engine.options import StreamingOptions
 from cudf_polars.testing.asserts import (
     assert_gpu_result_equal,
     assert_ir_translation_raises,
 )
+
+
+def _drop_fields(expr: pl.Expr, *names: str, strict: bool = False) -> pl.Expr:
+    """Call the struct field-drop API across supported Polars versions."""
+    if hasattr(expr.struct, "drop_fields"):
+        return expr.struct.drop_fields(*names, strict=strict)
+    return expr.struct.drop(names, strict=strict)
+
+
+def test_drop_fields_legacy_polars_name() -> None:
+    class LegacyDrop:
+        def __str__(self) -> str:
+            return "StructFunction.Drop"
+
+    assert (
+        StructFunction.Name.from_polars(LegacyDrop()) == StructFunction.Name.DropFields
+    )
 
 
 @pytest.fixture
@@ -22,6 +47,101 @@ def ldf():
 def test_field_getitem(engine: pl.GPUEngine, ldf):
     q = ldf.select(pl.col("a").struct[0])
     assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "fields",
+    [
+        ("b",),
+        ("b", "d"),
+        ("b", "d", "f"),
+        (),
+        ("b", "b"),
+        ("missing",),
+    ],
+    ids=["one", "multiple", "all", "none", "duplicates", "missing"],
+)
+def test_drop_fields(engine: pl.GPUEngine, fields: tuple[str, ...]) -> None:
+    rows: list[dict[str, int | str | list[int] | None] | None] = [
+        {"b": i, "d": None if i == 1 else f"s{i}", "f": [i, i + 1]} for i in range(6)
+    ]
+    rows[2] = None
+    ldf = pl.LazyFrame({"a": rows})
+    q = ldf.select(_drop_fields(pl.col("a"), *fields, strict=False))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_drop_fields_strict(engine: pl.GPUEngine) -> None:
+    ldf = pl.LazyFrame({"a": [{"b": 1}, {"b": 2}]})
+    q = ldf.select(_drop_fields(pl.col("a"), "missing", strict=True))
+    with pytest.raises(pl.exceptions.StructFieldNotFoundError):
+        q.collect(engine=engine)
+
+
+@pytest.mark.parametrize(
+    "series",
+    [
+        pl.Series([], dtype=pl.Struct({"b": pl.Int64, "d": pl.String})),
+        pl.Series([None] * 6, dtype=pl.Struct({"b": pl.Int64, "d": pl.String})),
+    ],
+    ids=["empty", "all-null"],
+)
+def test_drop_fields_empty_and_all_null(
+    engine: pl.GPUEngine, series: pl.Series
+) -> None:
+    ldf = pl.LazyFrame({"a": series})
+    q = ldf.select(_drop_fields(pl.col("a"), "b", "d"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_drop_fields_chained_field(engine: pl.GPUEngine) -> None:
+    ldf = pl.LazyFrame({"a": [{"drop": i, "keep": {"value": i}} for i in range(6)]})
+    q = ldf.select(
+        _drop_fields(pl.col("a"), "drop").struct.field("keep").struct.field("value")
+    )
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_drop_fields_slice(engine: pl.GPUEngine) -> None:
+    rows = [
+        {"b": i, "d": None if i == 3 else f"s{i}"} if i != 2 else None for i in range(8)
+    ]
+    ldf = pl.LazyFrame({"idx": list(range(8)), "a": rows})
+    q = ldf.sort("idx").slice(1, 6).select(_drop_fields(pl.col("a"), "b", "d"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_drop_fields_streaming_partitioned(streaming_engine_factory) -> None:
+    engine = streaming_engine_factory(
+        StreamingOptions(
+            max_rows_per_partition=2,
+            fallback_mode="raise",
+            raise_on_fail=True,
+            rank_local_cpu_compute="never",
+        )
+    )
+    ldf = pl.LazyFrame({"a": [{"drop": i, "keep": f"s{i}"} for i in range(8)]})
+    q = ldf.select(_drop_fields(pl.col("a"), "drop"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_drop_fields_sortedness(in_memory_engine: pl.GPUEngine) -> None:
+    ldf = pl.LazyFrame({"a": [{"b": i, "d": 9 - i} for i in range(6)]})
+    q = ldf.with_columns(pl.col("a").set_sorted()).select(
+        _drop_fields(pl.col("a"), "b")
+    )
+    node = Translator(q._ldf.visit(), in_memory_engine).translate_ir()
+    result = node.evaluate(cache={}, context=IRExecutionContext())
+    assert result.columns[0].is_sorted == plc.types.Sorted.NO
+
+
+def test_drop_fields_pickle_and_hash(in_memory_engine: pl.GPUEngine) -> None:
+    ldf = pl.LazyFrame({"a": [{"b": i, "d": i + 1} for i in range(6)]})
+    q = ldf.select(_drop_fields(pl.col("a"), "b"))
+    ir = Translator(q._ldf.visit(), in_memory_engine).translate_ir()
+    restored = pickle.loads(pickle.dumps(ir))
+    assert restored == ir
+    assert hash(restored) == hash(ir)
 
 
 @pytest.mark.parametrize("fields", [("b",), ("b", "d"), ("^b.*|f.*$",)])
@@ -77,9 +197,85 @@ def test_prefix_suffix_fields(engine: pl.GPUEngine, ldf, expr):
     assert_gpu_result_equal(q, engine=engine)
 
 
-def test_map_field_names(engine: pl.GPUEngine, ldf):
-    q = ldf.select(pl.col("a").name.map_fields(lambda x: x.upper()).struct.unnest())
-    assert_ir_translation_raises(q, engine, NotImplementedError)
+@pytest.mark.parametrize("unnest", [False, True])
+def test_map_field_names(
+    engine: pl.GPUEngine, *, with_nulls: bool, unnest: bool
+) -> None:
+    rows: list[dict[str, str | None] | None] = [
+        {"b": "c", "d": None},
+        {"b": None, "d": "g"},
+    ]
+    if with_nulls:
+        rows.append(None)
+    ldf = pl.LazyFrame({"a": rows})
+    expr = pl.col("a").name.map_fields(str.upper)
+    if unnest:
+        expr = expr.struct.unnest()
+    q = ldf.select(expr)
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_map_field_names_nested(engine: pl.GPUEngine) -> None:
+    rows = [
+        {"x": {"i": 0, "j": None}, "y": 1},
+        None,
+        {"x": {"i": None, "j": 2}, "y": None},
+        {"x": None, "y": 3},
+    ]
+    ldf = pl.LazyFrame({"a": rows})
+    q = ldf.select(pl.col("a").name.map_fields(lambda x: f"{x}_new"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_map_field_names_empty(engine: pl.GPUEngine) -> None:
+    ldf = pl.LazyFrame(
+        {"a": pl.Series([], dtype=pl.Struct({"b": pl.String, "d": pl.Int64}))}
+    )
+    q = ldf.select(pl.col("a").name.map_fields(str.upper))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+def test_map_field_names_pickle(in_memory_engine: pl.GPUEngine, ldf) -> None:
+    q = ldf.select(pl.col("a").name.map_fields(lambda x: x.upper()))
+    ir = Translator(q._ldf.visit(), in_memory_engine).translate_ir()
+    assert pickle.loads(pickle.dumps(ir)) == ir
+
+
+@pytest.mark.parametrize("method", ["map_fields", "rename_fields"])
+def test_rename_duplicate_field_names(
+    in_memory_engine: pl.GPUEngine, method: str
+) -> None:
+    ldf = pl.LazyFrame({"a": [{"b": 1, "d": 2}]})
+    if method == "map_fields":
+        expr = pl.col("a").name.map_fields(lambda x: "same")
+    else:
+        expr = pl.col("a").struct.rename_fields(["x", "x"])
+    q = ldf.select(expr)
+    assert_ir_translation_raises(q, in_memory_engine, NotImplementedError)
+
+
+def test_map_field_names_then_field(engine: pl.GPUEngine, ldf) -> None:
+    q = ldf.select(pl.col("a").name.map_fields(str.upper).struct.field("D"))
+    assert_gpu_result_equal(q, engine=engine)
+
+
+@pytest.mark.parametrize(
+    "expr",
+    [
+        pl.col("a").name.map_fields(str.upper),
+        pl.col("a").struct.rename_fields(["x"]),
+        pl.col("a").name.prefix_fields("p_"),
+        pl.col("a").name.suffix_fields("_s"),
+    ],
+    ids=["map_fields", "rename_fields", "prefix_fields", "suffix_fields"],
+)
+def test_rename_fields_preserves_sortedness(
+    in_memory_engine: pl.GPUEngine, expr: pl.Expr
+) -> None:
+    ldf = pl.LazyFrame({"a": [{"b": 1}, {"b": 2}]}).set_sorted("a")
+    node = Translator(ldf.select(expr)._ldf.visit(), in_memory_engine).translate_ir()
+    result = node.evaluate(cache={}, context=IRExecutionContext())
+    assert result.columns[0].is_sorted == plc.types.Sorted.YES
 
 
 @pytest.mark.parametrize("name", [None, "my_count"])

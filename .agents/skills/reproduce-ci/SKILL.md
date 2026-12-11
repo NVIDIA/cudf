@@ -24,7 +24,7 @@ Verify all of the following before proceeding. Stop and report if any are missin
 
 3. **Working directory** is a `cudf` checkout with the correct PR commit checked out.
 
-4. **Consistency check** — Read `run.sh` and verify it is still consistent with the [guide to reproducing CI](https://docs.nvidia.com/datascience/resources/reproducing-ci/). Key things to check:
+4. **Consistency check** — Read `scripts/run.sh` and verify it is still consistent with the [guide to reproducing CI](https://docs.nvidia.com/datascience/resources/reproducing-ci/). Key things to check:
    - Environment variables passed to docker (`RAPIDS_BUILD_TYPE`, `RAPIDS_REPOSITORY`, `RAPIDS_REF_NAME`, `GH_TOKEN`)
    - The `docker run` flags (`--pull=always`, `--volume $PWD:/repo`, `--workdir /repo`)
    - The CI script invocation pattern
@@ -46,7 +46,7 @@ Use this option when the user provides a URL like:
 Run the helper script to extract the run ID, job ID, and optional PR number:
 
 ```bash
-python3 .agents/skills/reproduce-ci/parse-job-url.py "<URL>"
+python3 .agents/skills/reproduce-ci/scripts/parse-job-url.py "<URL>"
 ```
 
 This outputs shell-friendly `KEY=VALUE` lines:
@@ -117,20 +117,20 @@ Now you have the three arguments needed for Step 2.
 Invoke `run.sh` with the parameters determined in Step 1:
 
 ```bash
-.agents/skills/reproduce-ci/run.sh <container-image> <ci-script> <pr-number> [--gpu] [--timeout <minutes>] [--dry-run]
+.agents/skills/reproduce-ci/scripts/run.sh <container-image> <ci-script> <pr-number> [--gpu] [--timeout <minutes>] [--dry-run]
 ```
 
 Use `--dry-run` first to preview the exact docker command before executing:
 
 ```bash
-.agents/skills/reproduce-ci/run.sh rapidsai/ci-conda:${RAPIDS_VERSION}-latest ci/build_cpp.sh 22538 --dry-run
+.agents/skills/reproduce-ci/scripts/run.sh rapidsai/ci-conda:${RAPIDS_VERSION}-latest ci/build_cpp.sh 22538 --dry-run
 ```
 
 Examples:
 ```bash
-.agents/skills/reproduce-ci/run.sh rapidsai/ci-conda:$(head -1 VERSION | cut -d. -f1,2)-latest ci/test_cmake.sh 22538
-.agents/skills/reproduce-ci/run.sh rapidsai/ci-conda:$(head -1 VERSION | cut -d. -f1,2)-latest ci/test_java.sh 22538 --gpu
-.agents/skills/reproduce-ci/run.sh rapidsai/citestwheel:$(head -1 VERSION | cut -d. -f1,2)-latest "ci/cudf_pandas_scripts/pandas-tests/run.sh pr" 22538 --gpu
+.agents/skills/reproduce-ci/scripts/run.sh rapidsai/ci-conda:$(head -1 VERSION | cut -d. -f1,2)-latest ci/test_cmake.sh 22538
+.agents/skills/reproduce-ci/scripts/run.sh rapidsai/ci-conda:$(head -1 VERSION | cut -d. -f1,2)-latest ci/test_cpp.sh 22538 --gpu
+.agents/skills/reproduce-ci/scripts/run.sh rapidsai/citestwheel:$(head -1 VERSION | cut -d. -f1,2)-latest "ci/cudf_pandas_scripts/pandas-tests/run.sh pr" 22538 --gpu
 ```
 
 Determine whether `--gpu` is needed: check the `node_type` field in the workflow YAML or job metadata — `gpu-*` values indicate a GPU is required.

@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
 #include <cudf/column/column.hpp>
@@ -23,6 +24,7 @@
 #include <rmm/mr/statistics_resource_adaptor.hpp>
 
 #include <algorithm>
+#include <numeric>
 #include <set>
 #include <vector>
 
@@ -114,9 +116,10 @@ struct KeyRemappingTest : public cudf::test::BaseFixture {
     // Number of unique non-negative IDs should equal distinct key count
     EXPECT_EQ(static_cast<cudf::size_type>(unique_ids.size()), expected_distinct_count);
 
-    // All non-negative IDs should be valid (non-negative)
+    // All IDs should be sentinels or in [0, keys.num_rows())
     for (auto id : host_ids) {
       EXPECT_TRUE(id >= 0 || id == cudf::KEY_REMAP_NOT_FOUND || id == cudf::KEY_REMAP_RIGHT_NULL);
+      EXPECT_LT(id, keys.num_rows());
     }
   }
 
@@ -323,6 +326,7 @@ TEST_F(KeyRemappingTest, NullsUnequal)
 
   auto right_result = remap.remap_right_keys();
   auto host_ids     = to_host<int32_t>(*right_result);
+  verify_remapping_contract(right_table, *right_result, 2);
 
   // Rows with key=2 should have same ID
   EXPECT_EQ(host_ids[1], host_ids[3]);
@@ -405,22 +409,26 @@ TEST_F(KeyRemappingTest, AllDuplicates)
 
 TEST_F(KeyRemappingTest, AllUnique)
 {
-  column_wrapper<int32_t> right_col{1, 2, 3, 4, 5};
-  auto right_table = cudf::table_view{{right_col}};
+  // A slice with a nonzero offset that spans several thread blocks
+  std::vector<int32_t> data(10000);
+  std::iota(data.begin(), data.end(), 0);
+  column_wrapper<int32_t> right_col(data.begin(), data.end());
+  auto right_table = cudf::table_view{{cudf::slice(right_col, {100, 10000})[0]}};
 
-  cudf::key_remapping remap{right_table};
+  // No duplicate keys: the ID of each key is its row index, with or without metrics
+  std::vector<int32_t> expected(right_table.num_rows());
+  std::iota(expected.begin(), expected.end(), 0);
 
-  EXPECT_EQ(remap.get_distinct_count(), 5);
-  EXPECT_EQ(remap.get_max_duplicate_count(), 1);
+  for (auto const metrics : {cudf::compute_metrics::YES, cudf::compute_metrics::NO}) {
+    cudf::key_remapping remap{right_table, cudf::null_equality::EQUAL, metrics};
 
-  auto right_result = remap.remap_right_keys();
-  auto host_ids     = to_host<int32_t>(*right_result);
+    if (metrics == cudf::compute_metrics::YES) {
+      EXPECT_EQ(remap.get_distinct_count(), 9900);
+      EXPECT_EQ(remap.get_max_duplicate_count(), 1);
+    }
 
-  // All IDs should be unique and non-negative
-  std::set<int32_t> unique_ids(host_ids.begin(), host_ids.end());
-  EXPECT_EQ(unique_ids.size(), 5u);
-  for (auto id : host_ids) {
-    EXPECT_GE(id, 0);
+    auto right_result = remap.remap_right_keys();
+    EXPECT_EQ(to_host<int32_t>(*right_result), expected);
   }
 }
 
@@ -767,6 +775,27 @@ TEST_F(KeyRemappingTest, MemoryResource)
   EXPECT_NE(ids[1], ids[3]);
 }
 
+TEST_F(KeyRemappingTest, MemoryResources)
+{
+  column_wrapper<int32_t> right_col{1, 2, 2, 3};
+  auto right_table = cudf::table_view{{right_col}};
+
+  auto resources = cudf::test::memory_resource_test_harness{};
+  {
+    auto guard = resources.fail_on_current_device_resource_use();
+    cudf::key_remapping remap{right_table,
+                              cudf::null_equality::EQUAL,
+                              cudf::compute_metrics::YES,
+                              cudf::get_default_stream(),
+                              resources.resources()};
+    resources.synchronize(cudf::get_default_stream());
+    resources.expect_output_allocations_live(cudf::get_default_stream());
+    resources.expect_temporary_allocation_activity(cudf::get_default_stream());
+    resources.expect_temporary_allocations_released(cudf::get_default_stream());
+    EXPECT_EQ(remap.get_distinct_count(), 3);
+  }
+}
+
 TEST_F(KeyRemappingTest, MetricsEnabled)
 {
   column_wrapper<int32_t> right_col{1, 2, 2, 3, 3, 3};
@@ -804,6 +833,7 @@ TEST_F(KeyRemappingTest, MetricsDisabledRemapStillWorks)
   // Remap right keys
   auto right_result = remap.remap_right_keys();
   auto right_ids    = to_host<int32_t>(right_result->view());
+  verify_remapping_contract(right_table, *right_result, 3);
 
   // Equal keys should have equal IDs
   EXPECT_EQ(right_ids[1], right_ids[2]);  // Both 20s

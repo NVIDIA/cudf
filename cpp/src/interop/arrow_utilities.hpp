@@ -6,10 +6,12 @@
 #pragma once
 
 #include <cudf/column/column_view.hpp>
+#include <cudf/interop.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 
 #include <nanoarrow/nanoarrow.h>
+#include <nanoarrow/nanoarrow.hpp>
 
 #include <algorithm>
 #include <cstdint>
@@ -20,11 +22,21 @@ namespace cudf {
 namespace detail {
 
 /**
- * @brief constants for buffer indexes of Arrow arrays
+ * @brief Indexes of the buffers of an Arrow array
  *
+ * - `validity_buffer_idx`: the validity bitmap
+ * - `fixed_width_data_buffer_idx`: the data of a fixed-width array, or the offsets of a string,
+ *   binary or list array
+ * - `chars_buffer_idx`: the characters of a string, large string, binary or large binary array
+ * - `stringview_vector_idx`: the views of a string or binary view array, whose characters are in
+ *   the variadic data buffers that follow
+ *
+ * Specification: https://arrow.apache.org/docs/format/Columnar.html#physical-memory-layout
  */
 static constexpr int validity_buffer_idx         = 0;
 static constexpr int fixed_width_data_buffer_idx = 1;
+static constexpr int chars_buffer_idx            = 2;
+static constexpr int stringview_vector_idx       = 1;
 
 /**
  * @brief Map ArrowType id to cudf column type id
@@ -147,6 +159,16 @@ int initialize_array(ArrowArray* arr, ArrowType storage_type, cudf::column_view 
  * @return `num_rows` as a `size_type`
  */
 size_type checked_row_count(int64_t num_rows, bool requires_offsets_child = false);
+
+/**
+ * @brief Finish building an Arrow host array and move it into an `ArrowDeviceArray`
+ *
+ * @throw cudf::logic_error if nanoarrow fails to finish building the array
+ *
+ * @param out The array to finish and move
+ * @return ArrowDeviceArray with a device type of CPU that owns the array
+ */
+unique_device_array_t create_device_array(nanoarrow::UniqueArray&& out);
 
 /**
  * @brief Copy the offsets of a string or list Arrow array, rebased to start at zero

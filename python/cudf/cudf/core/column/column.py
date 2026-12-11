@@ -1204,7 +1204,11 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         -------
         numpy.ndarray
         """
-        if is_dtype_obj_numeric(self.dtype):
+        if is_dtype_obj_numeric(self.dtype) and not (
+            self.has_nulls()
+            and is_pandas_nullable_extension_dtype(self.dtype)
+            and pd.options.future.distinguish_nan_and_na
+        ):
             return self.values.get()
         return self.to_pandas().to_numpy()
 
@@ -1962,6 +1966,15 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
         if not self.has_nulls(include_nan=True):
             return self.copy()
         elif method is None:
+            if (
+                fill_value is pd.NA
+                and self.dtype == np.dtype("object")
+                and cudf.get_option("mode.pandas_compatible")
+            ):
+                raise MixedTypeError(
+                    "cuDF cannot preserve an explicit pd.NA fill in object "
+                    "string columns in mode.pandas_compatible"
+                )
             if is_scalar(fill_value) and (
                 is_na_like(fill_value)
                 or (

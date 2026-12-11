@@ -8,6 +8,7 @@
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/offsets_iterator_factory.cuh>
 #include <cudf/detail/reshape.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/valid_if.cuh>
 #include <cudf/lists/detail/interleave_columns.hpp>
 #include <cudf/reshape.hpp>
@@ -17,10 +18,9 @@
 #include <cudf/structs/structs_column_view.hpp>
 #include <cudf/table/table_device_view.cuh>
 #include <cudf/types.hpp>
+#include <cudf/utilities/concepts.hpp>
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/buffer>
 #include <cuda/functional>
@@ -32,7 +32,7 @@ namespace cudf {
 namespace detail {
 namespace {
 // Error case when no other overload or specialization is available
-template <typename T, typename Enable = void>
+template <typename T>
 struct interleave_columns_impl {
   template <typename... Args>
   std::unique_ptr<column> operator()(Args&&...)
@@ -52,8 +52,8 @@ struct interleave_columns_functor {
   }
 };
 
-template <typename T>
-struct interleave_columns_impl<T, std::enable_if_t<std::is_same_v<T, cudf::list_view>>> {
+template <cudf::concepts::list_view T>
+struct interleave_columns_impl<T> {
   std::unique_ptr<column> operator()(table_view const& lists_columns,
                                      bool create_mask,
                                      cuda::stream_ref stream,
@@ -63,8 +63,8 @@ struct interleave_columns_impl<T, std::enable_if_t<std::is_same_v<T, cudf::list_
   }
 };
 
-template <typename T>
-struct interleave_columns_impl<T, std::enable_if_t<std::is_same_v<T, cudf::struct_view>>> {
+template <cudf::concepts::struct_view T>
+struct interleave_columns_impl<T> {
   std::unique_ptr<cudf::column> operator()(table_view const& structs_columns,
                                            bool create_mask,
                                            cuda::stream_ref stream,
@@ -150,8 +150,8 @@ struct interleave_strings_fn {
   }
 };
 
-template <typename T>
-struct interleave_columns_impl<T, std::enable_if_t<std::is_same_v<T, cudf::string_view>>> {
+template <cudf::concepts::string_view T>
+struct interleave_columns_impl<T> {
   std::unique_ptr<cudf::column> operator()(table_view const& strings_columns,
                                            bool,
                                            cuda::stream_ref stream,
@@ -172,8 +172,8 @@ struct interleave_columns_impl<T, std::enable_if_t<std::is_same_v<T, cudf::strin
     auto num_strings = num_columns * strings_count;
 
     cuda::device_buffer<cudf::strings::detail::string_index_pair> indices(
-      stream, cudf::get_current_device_resource_ref(), num_strings, cuda::no_init);
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      stream, mr.get_temporary_mr(), num_strings, cuda::no_init);
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>{0},
                       cuda::counting_iterator<size_type>{num_strings},
                       indices.begin(),
@@ -183,8 +183,8 @@ struct interleave_columns_impl<T, std::enable_if_t<std::is_same_v<T, cudf::strin
   }
 };
 
-template <typename T>
-struct interleave_columns_impl<T, std::enable_if_t<cudf::is_fixed_width<T>()>> {
+template <cudf::concepts::fixed_width T>
+struct interleave_columns_impl<T> {
   std::unique_ptr<cudf::column> operator()(table_view const& input,
                                            bool create_mask,
                                            cuda::stream_ref stream,
@@ -205,7 +205,7 @@ struct interleave_columns_impl<T, std::enable_if_t<cudf::is_fixed_width<T>()>> {
       });
 
     if (not create_mask) {
-      thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                         index_begin,
                         index_end,
                         device_output->begin<T>(),
@@ -219,7 +219,7 @@ struct interleave_columns_impl<T, std::enable_if_t<cudf::is_fixed_width<T>()>> {
       return input.column(idx % divisor).is_valid(idx / divisor);
     };
 
-    thrust::transform_if(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform_if(cudf::detail::exec_policy_nosync(stream, mr),
                          index_begin,
                          index_end,
                          device_output->begin<T>(),

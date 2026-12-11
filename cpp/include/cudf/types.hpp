@@ -45,6 +45,7 @@ class column_view;
 class mutable_column_view;
 class string_view;
 class list_view;
+class mutable_string_view;
 class struct_view;
 class scalar;
 
@@ -124,6 +125,31 @@ enum class nan_policy : bool {
 enum class nan_equality /*unspecified*/ {
   ALL_EQUAL,  ///< All NaNs compare equal, regardless of sign
   UNEQUAL     ///< All NaNs compare unequal (IEEE754 behavior)
+};
+
+/**
+ * @brief Enum to select how floating-point NaN values compare with other values
+ *
+ * - `DEFAULT`: the libcudf default, currently `UNORDERED`. The default may change in a future
+ *   release, so request `UNORDERED` or `TOTALLY_ORDERED` explicitly to rely on either behavior.
+ * - `UNORDERED`: a NaN is unordered, as in the IEEE 754 comparison predicates. A NaN is not equal
+ *   to any value, including another NaN, so `!=` is true and `==`, `<`, `<=`, `>`, and `>=` are
+ *   false whenever an operand is NaN.
+ * - `TOTALLY_ORDERED`: all floating-point values are ordered. Every NaN is equal to every other
+ *   NaN and greater than every non-NaN value, including positive infinity. This is the convention
+ *   of engines such as Spark, Polars, Presto, and DuckDB, and matches how libcudf orders NaNs when
+ *   sorting.
+ *
+ * In both conventions -0.0 and +0.0 compare equal.
+ *
+ * `TOTALLY_ORDERED` is not the IEEE 754-2019 `totalOrder` predicate. `totalOrder` orders a NaN by
+ * its sign and payload, placing negative NaNs below negative infinity, and orders -0.0 below
+ * +0.0. `TOTALLY_ORDERED` ignores the sign and payload of a NaN.
+ */
+enum class nan_semantics : uint8_t {
+  DEFAULT,         ///< The libcudf default, currently UNORDERED
+  UNORDERED,       ///< A NaN is unordered and unequal to every value (IEEE 754 predicates)
+  TOTALLY_ORDERED  ///< NaNs are equal to each other and greater than every other value
 };
 
 /**
@@ -383,6 +409,19 @@ inline bool operator!=(data_type const& lhs, data_type const& rhs) { return !(lh
  * @return Size in bytes of an element of the specified `data_type`
  */
 std::size_t size_of(data_type t);
+
+/**
+ * @brief Returns the alignment in bytes of elements of the specified `data_type`
+ *
+ * @note Only fixed-width types are supported. For fixed-point types, this is the alignment of
+ * the underlying representation type stored in a column.
+ *
+ * @throws cudf::logic_error if `is_fixed_width(t) == false`
+ *
+ * @param t The `data_type` to get the alignment of
+ * @return Alignment in bytes of an element of the specified `data_type`
+ */
+std::size_t align_of(data_type t);
 
 /** @} */
 }  // namespace CUDF_EXPORT cudf

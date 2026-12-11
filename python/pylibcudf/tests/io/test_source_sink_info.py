@@ -64,12 +64,20 @@ def test_source_info_ctor_multiple(io_class, sources, tmp_path):
     io_class(sources)
 
 
-def test_source_sizes_from_native_files(tmp_path):
-    empty = tmp_path / "empty"
-    empty.write_bytes(b"")
-    data = tmp_path / "data"
-    data.write_bytes(b"abc")
-    assert plc.io.SourceInfo([empty, data])._get_source_sizes() == [0, 3]
+def test_open_file_survives_rename(tmp_path):
+    path = tmp_path / "data"
+    path.write_bytes(b"abc")
+    opened = plc.io.SourceInfo([path])._open_file()
+    path.rename(tmp_path / "archive")
+    path.write_bytes(b"new file")
+    assert opened.size == 3
+    assert opened.read(1, 2) == b"bc"
+
+
+@pytest.mark.parametrize("sources", [[], [b"abc"], [b"a", b"b"]])
+def test_open_file_requires_one_path(sources):
+    with pytest.raises(ValueError, match="Expected one file source"):
+        plc.io.SourceInfo(sources)._open_file()
 
 
 @pytest.mark.parametrize(

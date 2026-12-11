@@ -2533,6 +2533,21 @@ def test_csv_category_inference_quoting(dtype, rows, quoting):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+@pytest.mark.parametrize("name", ["data.csv", ".gz", ".GZ"])
+def test_csv_category_from_local_symlink(tmp_path, name):
+    data = b"key,cat\n100,1.2-\n200,001\n"
+    target = tmp_path / "source"
+    target.write_bytes(data if name == "data.csv" else gzip.compress(data))
+    path = tmp_path / name
+    path.symlink_to(target)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.read_csv(path, dtype=[int, "category"])
+    assert_eq(pd.read_csv(BytesIO(data), dtype={"cat": "category"}), actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 @pytest.mark.parametrize("stage", ["header", "category"])
 @pytest.mark.parametrize("change", ["replace", "rewrite"])
 def test_csv_category_detects_changed_file(
@@ -2659,7 +2674,16 @@ def test_csv_category_uses_one_s3_object(
 )
 @pytest.mark.parametrize("positional", [False, True])
 @pytest.mark.parametrize(
-    "selection", ["rows", "offset", "initial", "empty", "changed"]
+    "selection",
+    [
+        "rows",
+        "offset",
+        "initial",
+        "empty",
+        "changed",
+        "blank-tail",
+        "comment-tail",
+    ],
 )
 def test_csv_s3_category_bounded_reads(
     tmp_path, monkeypatch, selection, positional
@@ -2680,6 +2704,10 @@ def test_csv_s3_category_bounded_reads(
         options["nrows"] = 0 if selection == "empty" else 2
     else:
         data = rows
+        if selection in {"blank-tail", "comment-tail"}:
+            tail = b"\n" if selection == "blank-tail" else b"# note\n"
+            data = rows[: 17 * 8] + tail * (1 << 20)
+            options["comment"] = "#"
         offset = len(rows) // 2 + 5 if selection == "offset" else 0
         options.update(header=None, byte_range=(offset, 145))
         if not positional:
@@ -2738,6 +2766,15 @@ def test_csv_s3_category_bounded_reads(
             < sum(last - first + 1 for first, last in requests)
             < len(data) // 4
         )
+        if selection in {"blank-tail", "comment-tail"}:
+            padding = (
+                plc.io.csv.CsvReaderOptions.builder(info([b""]))
+                .build()
+                ._get_byte_range_padding()
+            )
+            assert sum(last - first + 1 for first, last in requests) <= (
+                options["byte_range"][1] + padding + 1
+            )
         if selection == "offset":
             assert all(
                 first >= options["byte_range"][0] - 1 for first, _ in requests
@@ -2748,7 +2785,13 @@ def test_csv_s3_category_bounded_reads(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
 @pytest.mark.parametrize(
-    "compression,filename", [("infer", "test.csv.gz"), ("gzip", "test.csv")]
+    "compression,filename",
+    [
+        ("infer", "test.csv.gz"),
+        ("infer", ".gz"),
+        ("infer", ".ZsT"),
+        ("gzip", "test.csv"),
+    ],
 )
 @pytest.mark.parametrize("byte_range", [(0, 20), (5, 0)])
 def test_csv_compressed_s3_range_rejected_before_category_discovery(
@@ -2835,7 +2878,7 @@ def test_csv_s3_discovery_requires_native_remote_io(monkeypatch):
     calls = []
 
     class NativeUnavailable:
-        def _get_source_sizes(self):
+        def _open_file(self):
             calls.append("native")
             raise RuntimeError("native remote I/O unavailable")
 

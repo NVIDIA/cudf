@@ -76,6 +76,10 @@ cdef class CsvReaderOptions:
         csv_builder.source = source
         return csv_builder
 
+    def _get_byte_range_padding(self) -> int:
+        """Return the native lookahead for the last selected record."""
+        return self.c_obj.get_byte_range_padding()
+
     cpdef void set_header(self, size_type header):
         """
         Sets header row index.

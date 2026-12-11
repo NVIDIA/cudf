@@ -118,3 +118,17 @@ def test_malformed_regex_preserves_gpu_backing(box, values, dtype):
             pd.Series(result),
             pd.Series(actual.str.contains(pattern)._fsproxy_slow),
         )
+
+
+@pytest.mark.parametrize("box", ["Series", "Index"])
+def test_malformed_regex_after_retained_accessor_fallback(box):
+    values = getattr(xpd, box)(["a", "b"], dtype=object)
+    accessor = values.str
+    accessor.encode("utf-16")
+    assert accessor._fsproxy_state is _State.SLOW
+    values.str.len()
+    assert values._fsproxy_state is _State.FAST
+    wrapped = values._fsproxy_wrapped
+    with pytest.raises(re.error):
+        accessor.contains(r"[\u20]")
+    assert values._fsproxy_wrapped is wrapped

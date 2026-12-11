@@ -224,18 +224,21 @@ def _StringMethods_contains(
         regex
         and isinstance(pat, str)
         and "\\" in pat
-        and self._fsproxy_state is _State.FAST
+        and self._fsproxy_parents
     ):
         try:
             re.compile(pat)
         except re.error:
-            # Python and Arrow can disagree on regex syntax. Validate with
-            # the same pandas dtype before allowing fallback to copy the input.
-            column = self._fsproxy_fast._column
-            sample = pd.Series([""] if len(column) else [], dtype=column.dtype)
-            sample.str.contains(
-                pat, case=case, flags=flags, na=na, regex=regex
-            )
+            # A retained accessor can still wrap pandas after its parent has
+            # moved back to the GPU. Read the current parent's dtype in place.
+            parent = self._fsproxy_parents[0]._fsproxy_wrapped
+            if isinstance(parent, (cudf.Series, cudf.Index)):
+                sample = pd.Series(
+                    [""] if len(parent) else [], dtype=parent.dtype
+                )
+                sample.str.contains(
+                    pat, case=case, flags=flags, na=na, regex=regex
+                )
     return _string_contains(self, pat, case, flags, na, regex)
 
 

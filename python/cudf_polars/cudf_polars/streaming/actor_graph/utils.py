@@ -1179,7 +1179,7 @@ async def aggregate_table_size_stats(
     samples: tuple[TableSizeStats, ...],
     collective_id: int,
     *,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
 ) -> tuple[TableSizeStats, ...]:
     """Aggregate table-size and row estimates across ranks."""
     totals = await allgather_reduce(
@@ -1373,7 +1373,7 @@ async def sample_inputs(
     samplers: Sequence[ChunkSampler],
     collective_id: int,
     *,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
     channel_reservation_context: ReservationContext | None,
 ) -> tuple[TableSizeStats, ...]:
     """Sample input channels concurrently and aggregate their statistics."""

@@ -77,10 +77,14 @@ def test_send_chunk_traces_and_sends_message(
     ch_out = context.create_channel()
     tracer = ActorTracer()
 
-    async def send_and_recv():
+    async def send_and_recv() -> Message[TableChunk] | None:
         async with asyncio.TaskGroup() as tg:
             recv_task = tg.create_task(ch_out.recv(context))
-            tg.create_task(send_chunk(context, ch_out, chunk, 11, tracer=tracer))
+            tg.create_task(
+                send_chunk(
+                    context, ch_out, chunk, 11, tracer=tracer, reservation_context=None
+                )
+            )
         return recv_task.result()
 
     msg = asyncio.run(send_and_recv())

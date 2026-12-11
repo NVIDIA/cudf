@@ -1610,7 +1610,7 @@ async def _validate_broadcast_candidate(
     collective_id: int,
     *,
     can_join_build_chunks_separately: bool,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
 ) -> bool:
     """Buffer a candidate until exhausted or proven too large to broadcast."""
     sample = input_.sample

@@ -151,7 +151,7 @@ async def project_key_chunk(
     chunk: AvailableTableChunk,
     indices: Iterable[int],
     *,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
 ) -> AvailableTableChunk:
     """Copy selected columns into an owning key chunk."""
     columns = tuple(chunk.table_view().columns()[index] for index in indices)
@@ -180,7 +180,7 @@ async def buffer_and_project_keys(
     ch_replay: Channel[TableChunk],
     indices: Iterable[int],
     *,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
     channel_reservation_context: ReservationContext | None,
 ) -> None:
     """
@@ -280,7 +280,7 @@ class JoinPrefilterExecution(PrefilterExecution):
         ch_left: Channel[TableChunk],
         ch_right: Channel[TableChunk],
         *,
-        reservation_context: ReservationContext,
+        reservation_context: ReservationContext | None,
         channel_reservation_context: ReservationContext | None,
     ) -> None:
         super().__init__(context)
@@ -349,7 +349,7 @@ def add_bloom_prefilter(
     collective_id: int,
     prefilter_statistics: RuntimePrefilterStatistics | None,
     *,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
     channel_reservation_context: ReservationContext | None,
 ) -> None:
     """Add the channels and actors for an approximate Bloom prefilter."""

@@ -346,7 +346,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         find: _BoundSearch,
         dtype: plc.DataType,
         stream: Stream,
-        reservation_context: ReservationContext,
+        reservation_context: ReservationContext | None,
     ) -> int:
         """Find a needle's insertion point in one available index column."""
         needs_cast = index_column.type() != dtype
@@ -423,7 +423,7 @@ class RangeOverlapPolicy(_OverlapPolicy[RangeBufferedChunk]):
         dtype: plc.DataType,
         context: Context,
         needle_stream: Stream,
-        reservation_context: ReservationContext,
+        reservation_context: ReservationContext | None,
     ) -> int:
         """Return a needle's insertion row in prepared-stream coordinates."""
         assert len(chunks) > 0

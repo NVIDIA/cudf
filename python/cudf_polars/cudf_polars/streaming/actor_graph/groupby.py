@@ -1199,7 +1199,7 @@ async def _choose_strategy(
     skip_global_comm: bool,  # noqa: FBT001
     maintain_order: bool,  # noqa: FBT001
     tracer: ActorTracer | None,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
 ) -> int:
     """
     Select the best algorithm for the given context and metadata.

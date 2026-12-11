@@ -271,7 +271,7 @@ async def _exchange_child(
     *,
     owned: Sequence[ChunkStore],
     drop: bool,
-    reservation_context: ReservationContext,
+    reservation_context: ReservationContext | None,
 ) -> None:
     """
     Route one child's chunks to their owning ranks.

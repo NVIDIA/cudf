@@ -770,7 +770,7 @@ class _OutputPartitionBuffer:
         output_ordering: Ordering,
         *,
         input_rows_ordered: bool,
-        reservation_context: ReservationContext,
+        reservation_context: ReservationContext | None,
     ) -> None:
         self.context = context
         self.ir_context = ir_context

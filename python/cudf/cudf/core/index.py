@@ -3565,7 +3565,8 @@ class DatetimeIndex(Index):
 
         name = _getdefault_name(data, name=name)
 
-        data = as_column(data)
+        # Frequency belongs to the index. Convert its values separately.
+        data = as_column(data.array if was_pd_index else data)
         if data.dtype.kind == "b":
             raise ValueError(
                 "Boolean data cannot be converted to a DatetimeIndex"

@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION.
+# SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
 
@@ -139,3 +139,17 @@ def test_datetime_index_string_input_us_default(values):
     actual = cudf.DatetimeIndex(values)
     assert actual.dtype == expected.dtype
     assert_eq(actual, expected)
+
+
+@pytest.mark.parametrize("tz", [None, "UTC", "Europe/Paris"])
+def test_from_pandas_frame_preserves_datetimeindex_frequency(tz):
+    index = pd.date_range(
+        "2024-03-30", periods=4, freq="D", tz=tz, name="date"
+    )
+    expected = pd.DataFrame({"value": range(len(index))}, index=index)
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(expected)
+    assert result.index.freq == index.freq
+    assert result.index.name == index.name
+    assert str(result.index.dtype) == str(index.dtype)
+    assert result.index._column.to_arrow().to_pylist() == index.tolist()

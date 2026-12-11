@@ -48,6 +48,9 @@ def test_loc_multiindex_row_key_uses_every_level(length):
     expected = pd.DataFrame({"value": range(length)}, index=index)
     actual = cudf.from_pandas(expected)
     assert_eq(expected.loc["x", :, "z"], actual.loc["x", :, "z"])
+    for frame in (expected, actual):
+        with pytest.raises(KeyError, match="missing"):
+            frame.loc["x", :, "missing"]
 
 
 def test_dataframe_midx_columns_loc():

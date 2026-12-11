@@ -94,6 +94,7 @@ from cudf.core.index import (
 from cudf.core.indexed_frame import (
     IndexedFrame,
     _append_new_row,
+    _can_promote_expanding_integer,
     _check_duplicate_level_names,
     _FrameIndexer,
     _indices_from_labels,
@@ -661,6 +662,9 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
                     isinstance(col.dtype, np.dtype)
                     and col.dtype.kind in "iu"
                     and (not PANDAS_GE_31 or position != target)
+                    and _can_promote_expanding_integer(
+                        col, value if position == target else None
+                    )
                 ):
                     # pandas 3.0 inserts an empty row before assigning. In
                     # 3.1 the assigned column can retain its integer dtype.
@@ -674,8 +678,13 @@ class _DataFrameAtIndexer(_DataFrameLocIndexer):
         else:
             data = frame._data.copy()
         if new_column:
-            dtype = as_column(value, length=1).dtype
-            if isinstance(dtype, np.dtype) and dtype.kind in "iu":
+            value_col = as_column(value, length=1)
+            dtype = value_col.dtype
+            if (
+                isinstance(dtype, np.dtype)
+                and dtype.kind in "iu"
+                and _can_promote_expanding_integer(value_col, value)
+            ):
                 dtype = np.dtype("float64")
             series = Series._from_column(
                 column_empty(len(index), dtype), index=index

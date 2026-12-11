@@ -32,6 +32,7 @@ import cudf
 from cudf.api.extensions import no_default
 from cudf.api.types import (
     is_dict_like,
+    is_integer,
     is_list_like,
     is_scalar,
     is_string_dtype,
@@ -319,6 +320,9 @@ class _FrameIndexer:
                     and isinstance(col.dtype, np.dtype)
                     and col.dtype.kind in "iu"
                     and (not PANDAS_GE_31 or not selected)
+                    and _can_promote_expanding_integer(
+                        col, items[position] if selected else None
+                    )
                 ):
                     # pandas 3.0 inserts an empty row before assigning.
                     # In 3.1 only unassigned integer columns need a NaN.
@@ -7606,6 +7610,24 @@ def _is_same_dtype(lhs_dtype, rhs_dtype):
         return False
 
 
+def _can_promote_expanding_integer(col: ColumnBase, value: ScalarLike) -> bool:
+    if cudf.get_option("mode.pandas_compatible"):
+        return True
+    # Native cuDF can keep a nullable integer column when a float would
+    # lose either an existing value or the scalar being inserted.
+    if is_integer(value) and int(float(value)) != int(value):
+        return False
+    if col.dtype.itemsize < 8 or col.null_count == len(col):
+        return True
+    lower, upper = map(int, col.minmax())
+    if -(1 << 53) <= lower and upper <= 1 << 53:
+        return True
+    # At the int64/uint64 upper bound a device cast back can saturate.
+    if int(float(upper)) != upper or int(float(lower)) != lower:
+        return False
+    return col.astype(np.dtype("float64")).astype(col.dtype).equals(col)
+
+
 def _append_new_row(
     col: ColumnBase, value: ScalarLike, *, warn_if_cast: bool = False
 ) -> ColumnBase:
@@ -7661,6 +7683,16 @@ def _append_new_row(
             col.dtype
         ) and val_col.can_cast_safely(col.dtype):
             to_type = col.dtype
+    if (
+        isinstance(col.dtype, np.dtype)
+        and col.dtype.kind in "iu"
+        and isinstance(to_type, np.dtype)
+        and to_type.kind == "f"
+        and not _can_promote_expanding_integer(col, value)
+    ):
+        raise TypeError(
+            "Cannot promote wide integers to floating point during row expansion"
+        )
     val_col = val_col.astype(to_type)
     old_col = col.astype(to_type)
     res_col = ColumnBase.create(

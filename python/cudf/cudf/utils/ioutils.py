@@ -173,6 +173,11 @@ filters : list of tuple, list of lists of tuples, default None
     as a list of tuples. This form is interpreted as a single conjunction.
     To express OR in predicates, one must use the (preferred) notation of
     list of lists of tuples.
+
+    Filtering can discard the original labels of a metadata-only RangeIndex.
+    With PyArrow, pandas assigns new positions when rows are removed. cuDF
+    can also retain file row positions when applying filters after the read.
+    Write with ``index=True`` to preserve the labels of surviving rows.
 row_groups : int, or list, or a list of lists default None
     If not None, specifies, for each input file, which row groups to read.
     If reading multiple inputs, a list of lists should be passed, one list
@@ -280,8 +285,9 @@ index : bool, default None
     applies in both native and pandas-compatible modes. A new dataset stores
     physical index values when partitioning by a data or index column, or
     when ``max_rows_per_file`` splits a frame across files. Use ``index=True``
-    to request a physical RangeIndex for projection. The writer chooses the
-    first unused name ``__index_level_0__``, ``__index_level_1__``, and so on.
+    to project the RangeIndex or preserve its labels when filtering on read.
+    The writer chooses the first unused name in the sequence
+    ``__index_level_0__``, ``__index_level_1__``, and so on.
     To retain the existing layout, the append identity needs permission to
     discover a fragment and read its Parquet schema (stored in the footer).
     When appending to a metadata-only dataset, size-split fragments store their

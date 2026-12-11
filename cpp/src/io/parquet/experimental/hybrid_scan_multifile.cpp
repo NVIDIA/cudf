@@ -5,11 +5,9 @@
 
 #include "io/parquet/hybrid_scan/hybrid_scan_helpers.hpp"
 #include "io/parquet/hybrid_scan/hybrid_scan_impl.hpp"
-#include "io/parquet/reader_impl_helpers.hpp"
 
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/io/experimental/hybrid_scan_multifile.hpp>
-#include <cudf/utilities/error.hpp>
 
 #include <algorithm>
 #include <cstddef>
@@ -18,7 +16,6 @@
 #include <numeric>
 #include <ranges>
 #include <span>
-#include <stdexcept>
 #include <utility>
 #include <vector>
 

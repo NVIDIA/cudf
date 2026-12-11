@@ -45,7 +45,7 @@ from pylibcudf.utils cimport _get_memory_resource, _get_stream
 from typing import TYPE_CHECKING
 
 if TYPE_CHECKING:
-    from collections.abc import Buffer, Sequence
+    from collections.abc import Buffer, Iterable, Sequence
     from pylibcudf.typing import CudaStreamLike
 
 from pylibcudf.span import is_span
@@ -162,12 +162,12 @@ cdef class HybridScanMetadata:
         return result
 
     @staticmethod
-    def from_footers(object footer_bytes: Sequence[Buffer]):
+    def from_footers(object footer_bytes: Iterable[Buffer]):
         """Parse Parquet metadata from footer bytes.
 
         Parameters
         ----------
-        footer_bytes : Sequence[Buffer]
+        footer_bytes : Iterable[Buffer]
             Parquet file footer bytes, one per source
 
         Returns
@@ -187,12 +187,12 @@ cdef class HybridScanMetadata:
         return result
 
     @staticmethod
-    def combine(object metadatas: Sequence[HybridScanMetadata]):
+    def combine(object metadatas: Iterable[HybridScanMetadata]):
         """Combine several ``HybridScanMetadata``, in order, without copying.
 
         Parameters
         ----------
-        metadatas : Sequence[HybridScanMetadata]
+        metadatas : Iterable[HybridScanMetadata]
             Metadata to combine
 
         Returns
@@ -250,14 +250,14 @@ cdef class HybridScanMetadata:
             result.c_obj = hybrid_scan_metadata_slice(self.c_obj.get()[0], begin, end)
         return result
 
-    def select(self, object source_indices: Sequence[int]) -> HybridScanMetadata:
+    def select(self, object source_indices: Iterable[int]) -> HybridScanMetadata:
         """Get the metadata of the specified sources, in order.
 
         Negative indices count back from the end.
 
         Parameters
         ----------
-        source_indices : Sequence[int]
+        source_indices : Iterable[int]
             Indices of the sources to select
 
         Returns

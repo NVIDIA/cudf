@@ -1,7 +1,6 @@
 # SPDX-FileCopyrightText: Copyright (c) 2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from libc.stdint cimport uint8_t
 from libc.stddef cimport size_t
 from libcpp cimport bool
 from cython.operator cimport dereference
@@ -17,6 +16,7 @@ from rmm.pylibrmm.stream cimport Stream
 from pylibcudf.column cimport Column
 from pylibcudf.io.experimental.hybrid_scan cimport (
     HybridScanMetadata,
+    _byte_spans,
     _get_device_span,
 )
 from pylibcudf.io.parquet cimport ParquetReaderOptions
@@ -124,7 +124,7 @@ cdef class HybridScanMultiFile:
     def __init__(self):
         raise ValueError(
             "HybridScanMultiFile cannot be constructed directly. "
-            "Use from_parquet_metadatas()."
+            "Use from_parquet_metadatas() or from_metadata()."
         )
 
     @staticmethod
@@ -239,16 +239,9 @@ cdef class HybridScanMultiFile:
         page_index_bytes : Sequence[Buffer]
             Parquet page index buffer bytes, one per source
         """
-        cdef vector[std_span_const_uint8_t] spans
-        cdef const uint8_t[::1] page_index
-        # The spans point into page_index_bytes, which outlives this call
-        for page_index in page_index_bytes:
-            if len(page_index) == 0:
-                spans.push_back(std_span[const_uint8_t](<const_uint8_t*>0, 0))
-            else:
-                spans.push_back(
-                    std_span[const_uint8_t](&page_index[0], len(page_index))
-                )
+        # Hold a buffer view on each page index so its memory stays valid while parsing
+        page_index_bytes = [memoryview(buf) for buf in page_index_bytes]
+        cdef vector[std_span_const_uint8_t] spans = _byte_spans(page_index_bytes)
         with nogil:
             self.c_obj.get()[0].setup_page_indexes(
                 std_span[const_std_span_const_uint8_t](

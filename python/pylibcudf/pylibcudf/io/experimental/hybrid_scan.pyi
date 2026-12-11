@@ -1,7 +1,7 @@
 # SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 
-from collections.abc import Buffer, Sequence
+from collections.abc import Buffer, Iterable, Sequence
 from enum import IntEnum
 
 from rmm.pylibrmm.memory_resource import DeviceMemoryResource
@@ -31,14 +31,14 @@ class HybridScanMetadata:
         metadata: FileMetaData,
     ) -> HybridScanMetadata: ...
     @staticmethod
-    def from_footers(footer_bytes: Sequence[Buffer]) -> HybridScanMetadata: ...
+    def from_footers(footer_bytes: Iterable[Buffer]) -> HybridScanMetadata: ...
     @staticmethod
     def combine(
-        metadatas: Sequence[HybridScanMetadata],
+        metadatas: Iterable[HybridScanMetadata],
     ) -> HybridScanMetadata: ...
     def num_sources(self) -> int: ...
     def slice(self, begin: int, end: int) -> HybridScanMetadata: ...
-    def select(self, source_indices: Sequence[int]) -> HybridScanMetadata: ...
+    def select(self, source_indices: Iterable[int]) -> HybridScanMetadata: ...
 
 class HybridScanReader:
     def __init__(

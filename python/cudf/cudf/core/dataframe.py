@@ -2610,6 +2610,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                     "whose columns & index are same respectively, "
                     "please reindex."
                 )
+            aligned_rhs_dtype = other.dtype
             nullable_series = (
                 PANDAS_GE_31
                 and is_pandas_nullable_extension_dtype(other.dtype)
@@ -2764,11 +2765,42 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             else:
                 rhs_values = other.to_numpy()
                 if PANDAS_GE_31 and fill_value is not None:
+                    if (
+                        isinstance(other.dtype, np.dtype)
+                        and other.dtype.kind in "iu"
+                        and not self_pd_columns.isin(other_pd_index).all()
+                    ):
+                        # pandas aligns the Series first. An introduced NaN
+                        # promotes every NumPy integer operand to float64.
+                        aligned_rhs_dtype = np.dtype("float64")
+                        rhs_values = rhs_values.astype(aligned_rhs_dtype)
                     rhs_values = (
-                        _BroadcastScalar(value, other.dtype)
-                        for value in rhs_values
+                        value
+                        if name in lhs
+                        and isinstance(aligned_rhs_dtype, np.dtype)
+                        and aligned_rhs_dtype.kind in "iuf"
+                        and lhs[name].dtype == aligned_rhs_dtype
+                        and not pd.isna(value)
+                        else _BroadcastScalar(value, aligned_rhs_dtype)
+                        for name, value in zip(
+                            other_pd_index, rhs_values, strict=True
+                        )
                     )
-                left_default = as_column(np.nan, length=len(self))
+                if not other_pd_index.isin(self_pd_columns).all():
+                    missing_dtype = np.dtype("float64")
+                    if PANDAS_GE_31 and fill_value is not None and len(lhs):
+                        first_dtype = lhs.columns[0].dtype
+                        if (
+                            isinstance(first_dtype, np.dtype)
+                            and first_dtype.kind == "f"
+                            and all(
+                                col.dtype == first_dtype for col in lhs.columns
+                            )
+                        ):
+                            missing_dtype = first_dtype
+                    left_default = as_column(
+                        np.nan, dtype=missing_dtype, length=len(self)
+                    )
             rhs = dict(zip(other_pd_index, rhs_values, strict=True))
             if PANDAS_GE_31 and (
                 fill_value is not None
@@ -2776,7 +2808,7 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             ):
                 for name in lhs:
                     if name not in rhs:
-                        rhs[name] = _BroadcastScalar(None, other.dtype)
+                        rhs[name] = _BroadcastScalar(None, aligned_rhs_dtype)
             if (
                 nullable_series
                 and fn == "__floordiv__"

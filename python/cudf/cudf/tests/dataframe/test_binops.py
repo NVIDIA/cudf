@@ -849,14 +849,25 @@ def test_dataframe_series_boolean_unsupported_arithmetic(op):
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 nullable Series broadcast"
 )
-def test_nullable_series_broadcast_peak_memory():
+@pytest.mark.parametrize("nullable", [False, True])
+def test_frame_series_broadcast_memory(nullable):
+    dtype = "Int64" if nullable else "float64"
     values = np.arange(16384, dtype="int64")
     with cudf.option_context("mode.pandas_compatible", True):
-        frame = cudf.DataFrame({i: values for i in range(32)}, dtype="Int64")
-        other = cudf.Series(range(32), dtype="Int64", index=frame.columns)
+        frame = cudf.DataFrame({i: values for i in range(32)}, dtype=dtype)
+        other = cudf.Series(range(32), dtype=dtype, index=frame.columns)
         with statistics():
-            result = frame + other
+            result = (
+                frame + other if nullable else frame.add(other, fill_value=0)
+            )
             counts = get_statistics()
         # Temporary GPU columns should not occupy another entire result frame.
         assert counts.peak_bytes - counts.current_bytes < values.nbytes * 4
+        if not nullable:
+            operands, _, _ = frame._make_operands_and_index_for_binop(
+                other, "__add__", fill_value=0
+            )
+            assert all(
+                np.isscalar(right) for _, right, _, _ in operands.values()
+            )
         assert result.iloc[-1, -1] == values[-1] + 31

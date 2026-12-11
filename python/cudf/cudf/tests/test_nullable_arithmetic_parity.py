@@ -146,3 +146,30 @@ def test_frame_comparison_with_arrow_boolean_series(compatible, op):
             ),
         )
     assert_eq(actual, op(frame, series), check_dtype=compatible)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 Series fill-value alignment"
+)
+@pytest.mark.parametrize("frame_dtype", ["float32", "float64"])
+@pytest.mark.parametrize(
+    "series_dtype", ["int32", "int64", "float32", "float64"]
+)
+@pytest.mark.parametrize("labels", [["y"], ["x", "y"], ["x"]])
+@pytest.mark.parametrize("op", ["add", "rsub"])
+def test_frame_series_fill_promotes_aligned_integer_operand(
+    frame_dtype, series_dtype, labels, op
+):
+    frame = pd.DataFrame(
+        {"x": [1.0, np.nan], "z": [2.0, 3.0]}, dtype=frame_dtype
+    )
+    series = pd.Series(
+        range(2, 2 + len(labels)), index=labels, dtype=series_dtype
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = getattr(cudf.from_pandas(frame), op)(
+            cudf.from_pandas(series), axis="columns", fill_value=0.5
+        )
+    assert_eq(
+        actual, getattr(frame, op)(series, axis="columns", fill_value=0.5)
+    )

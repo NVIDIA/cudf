@@ -2793,6 +2793,7 @@ def test_csv_s3_category_older_single_get_api(tmp_path, monkeypatch):
         "max-rows",
         "skipped-prefix",
         "stalled-write",
+        "parser-error",
         "offset",
         "initial",
         "empty",
@@ -2821,7 +2822,13 @@ def test_csv_s3_category_bounded_reads(
         options.update(
             nrows=2, skiprows=160000, names=["key", "cat"], header=None
         )
-    elif selection in {"rows", "changed", "empty", "stalled-write"}:
+    elif selection in {
+        "rows",
+        "changed",
+        "empty",
+        "stalled-write",
+        "parser-error",
+    }:
         data = (
             b'key,cat\n"' + b"q" * 66000 + b'\nblank",1.2-\n200,001\n' + rows
         )
@@ -2847,19 +2854,26 @@ def test_csv_s3_category_bounded_reads(
     )
     requests = []
     scratch_files = []
-    if selection in {"skipped-prefix", "stalled-write"}:
+    if selection in {
+        "skipped-prefix",
+        "stalled-write",
+        "changed",
+        "parser-error",
+    }:
         import tempfile
-        import weakref
 
         temp_file = tempfile.TemporaryFile
 
         class ShortWriter:
             def __init__(self, **kwargs):
                 self.file = temp_file(**kwargs)
-                scratch_files.append(weakref.ref(self))
+                scratch_files.append(self.file)
 
             def fileno(self):
                 return self.file.fileno()
+
+            def close(self):
+                self.file.close()
 
             def write(self, data):
                 if selection == "stalled-write" and self.file.tell():
@@ -2897,21 +2911,36 @@ def test_csv_s3_category_bounded_reads(
         "mode.pandas_compatible", True, "kvikio_remote_io", True
     ):
         expected = cudf.read_csv(BytesIO(data), **options)
-        if selection == "stalled-write":
-            with pytest.raises(
-                OSError, match="snapshot write made no progress"
-            ):
+        if selection == "parser-error":
+            original_parser = plc.io.csv.read_csv
+            snapshot_reads = 0
+
+            def fail_after_probe(options):
+                nonlocal snapshot_reads
+                if len(requests) > 1:
+                    snapshot_reads += 1
+                    if snapshot_reads == 2:
+                        raise ValueError("CSV parse failed")
+                return original_parser(options)
+
+            monkeypatch.setattr(plc.io.csv, "read_csv", fail_after_probe)
+        failures = {
+            "stalled-write": (OSError, "snapshot write made no progress"),
+            "changed": (PermissionError, "ETag changed"),
+            "parser-error": (ValueError, "CSV parse failed"),
+        }
+        if selection in failures:
+            exception_type, message = failures[selection]
+            with pytest.raises(exception_type, match=message) as exc:
                 cudf.read_csv(uri, filesystem=fs, **options)
-            return
-        if selection == "changed":
-            with pytest.raises(PermissionError, match="ETag changed"):
-                cudf.read_csv(uri, filesystem=fs, **options)
+            assert exc.traceback
+            assert len(scratch_files) == 1 and scratch_files[0].closed
             return
         actual = cudf.read_csv(uri, filesystem=fs, **options)
     assert_eq(expected, actual)
     if selection == "skipped-prefix":
         assert len(scratch_files) == 1
-        assert scratch_files[0]() is None
+        assert scratch_files[0].closed
     if selection == "max-rows":
         assert requests == [(0, len(data) - 1)]
     elif selection == "empty" and not positional:

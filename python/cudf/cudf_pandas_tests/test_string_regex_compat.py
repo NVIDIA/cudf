@@ -5,6 +5,7 @@ import re
 
 import numpy as np
 import pandas as xpd
+import pyarrow as pa
 import pytest
 
 from cudf.core._compat import PANDAS_GE_31
@@ -87,3 +88,33 @@ def test_match_invalid_case_preserves_gpu_backing(
     with pytest.raises(ValueError, match=re.escape(str(error.value))):
         actual.str.match(pattern, **kwargs)
     assert actual._fsproxy_wrapped is wrapped
+
+
+@pytest.mark.parametrize("box", ["Series", "Index"])
+@pytest.mark.parametrize("values", [[], ["u"]])
+@pytest.mark.parametrize(
+    "dtype",
+    [
+        object,
+        pd.StringDtype(storage="python"),
+        pd.StringDtype(storage="pyarrow"),
+        pd.ArrowDtype(pa.string()),
+    ],
+)
+def test_malformed_regex_preserves_gpu_backing(box, values, dtype):
+    expected = getattr(pd, box)(values, dtype=dtype)
+    actual = getattr(xpd, box)(values, dtype=dtype)
+    wrapped = actual._fsproxy_wrapped
+    assert actual._fsproxy_state is _State.FAST
+    pattern = r"[\u20]"
+    try:
+        result = expected.str.contains(pattern)
+    except (re.error, pa.ArrowInvalid) as error:
+        with pytest.raises(type(error), match=re.escape(str(error))):
+            actual.str.contains(pattern)
+        assert actual._fsproxy_wrapped is wrapped
+    else:
+        assert_eq(
+            pd.Series(result),
+            pd.Series(actual.str.contains(pattern)._fsproxy_slow),
+        )

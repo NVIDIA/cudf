@@ -8,6 +8,7 @@ import functools
 import inspect
 import os
 import pickle
+import re
 
 import pandas as pd
 
@@ -192,10 +193,40 @@ CombinedDatetimelikeProperties = make_intermediate_proxy_type(
     pd.core.indexes.accessors.CombinedDatetimelikeProperties,
 )
 
+_string_contains = _FunctionProxy(
+    cudf.core.accessors.string.StringMethods.contains,
+    pd.core.strings.accessor.StringMethods.contains,
+)
+
+
+@functools.wraps(pd.core.strings.accessor.StringMethods.contains)
+def _StringMethods_contains(
+    self, pat, case=True, flags=0, na=pd.api.extensions.no_default, regex=True
+):
+    if (
+        regex
+        and isinstance(pat, str)
+        and "\\" in pat
+        and self._fsproxy_state is _State.FAST
+    ):
+        try:
+            re.compile(pat)
+        except re.error:
+            # Python and Arrow can disagree on regex syntax. Validate with
+            # the same pandas dtype before allowing fallback to copy the input.
+            column = self._fsproxy_fast._column
+            sample = pd.Series([""] if len(column) else [], dtype=column.dtype)
+            sample.str.contains(
+                pat, case=case, flags=flags, na=na, regex=regex
+            )
+    return _string_contains(self, pat, case, flags, na, regex)
+
+
 StringMethods = make_intermediate_proxy_type(
     "StringMethods",
     cudf.core.accessors.string.StringMethods,
     pd.core.strings.accessor.StringMethods,
+    additional_attributes={"contains": _StringMethods_contains},
 )
 
 ListMethods = make_intermediate_proxy_type(

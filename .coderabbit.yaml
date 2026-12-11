@@ -71,7 +71,6 @@ knowledge_base:
     filePatterns:
       - "REVIEW_GUIDELINES.md"
       - "cpp/REVIEW_GUIDELINES.md"
-      - "python/REVIEW_GUIDELINES.md"
       # Package-specific guidelines; each applies to its own directory tree
       - "python/cudf/REVIEW_GUIDELINES.md"
       - "python/pylibcudf/REVIEW_GUIDELINES.md"

@@ -40,7 +40,6 @@ CodeRabbit also consumes.
 | `cpp/**` | `cpp/REVIEW_GUIDELINES.md`, `cpp/doxygen/developer_guide/DEVELOPER_GUIDE.md` |
 | `cpp/tests/**` | `cpp/doxygen/developer_guide/TESTING.md` |
 | `cpp/benchmarks/**` | `cpp/doxygen/developer_guide/BENCHMARKING.md` |
-| `python/**` | `python/REVIEW_GUIDELINES.md` |
 | `python/pylibcudf/**` | `python/pylibcudf/REVIEW_GUIDELINES.md` |
 | `python/cudf/**` | `python/cudf/REVIEW_GUIDELINES.md` |
 | `python/cudf_polars/**` | `python/cudf_polars/REVIEW_GUIDELINES.md` |

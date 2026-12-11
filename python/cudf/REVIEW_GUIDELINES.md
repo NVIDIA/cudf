@@ -1,8 +1,7 @@
 # cudf Review Guidelines
 
-These guidelines apply only to `python/cudf`. They complement
-[`python/REVIEW_GUIDELINES.md`](../REVIEW_GUIDELINES.md) as library specific
-guidelines. They include cudf.pandas, in `python/cudf/cudf/pandas`.
+These guidelines apply only to `python/cudf`. They include cudf.pandas, in
+`python/cudf/cudf/pandas`.
 
 The root [`REVIEW_GUIDELINES.md`](../../REVIEW_GUIDELINES.md) defines severity.
 Code examples are simplified mock code.

@@ -1,7 +1,6 @@
 # cudf_polars Review Guidelines
 
-These guidelines apply only to `python/cudf_polars`. They complement
-`python/REVIEW_GUIDELINES.md` as library specific guidelines.
+These guidelines apply only to `python/cudf_polars`.
 
 The root `REVIEW_GUIDELINES.md` defines severity. Code examples are simplified
 mock code.

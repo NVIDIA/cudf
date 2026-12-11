@@ -481,3 +481,26 @@ def test_resample_duration_sum_observed_null_and_empty_bin():
             cudf.from_pandas(pdf).resample("D").agg(total=("v", "sum")),
             pdf.resample("D").agg(total=("v", "sum")),
         )
+
+
+@pytest.mark.parametrize("operation", ["cumsum", "cumprod"])
+@pytest.mark.parametrize("dtype", ["Int64", "Float64"])
+@pytest.mark.parametrize("selection", ["x", ["x"]])
+def test_resample_scan_retains_null_rows(operation, dtype, selection):
+    frame = pd.DataFrame(
+        {"x": pd.array([2, None, 3, None], dtype=dtype)},
+        index=pd.DatetimeIndex(
+            ["2024-01-01", "2024-01-01", "2024-01-01", "2024-01-03"]
+        ),
+    )
+    with (
+        cudf.option_context("mode.pandas_compatible", True),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        expected = frame.resample("D")[selection].agg(operation)
+        result = (
+            cudf.from_pandas(frame).resample("D")[selection].agg(operation)
+        )
+        assert_eq(result, expected)

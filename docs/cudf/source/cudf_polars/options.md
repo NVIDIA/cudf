@@ -66,6 +66,14 @@ Tune sampling and scan ordering inference with the `dynamic_planning` field, usi
 Boolean environment variables accept `{"1", "true", "yes", "y"}` as true and
 `{"0", "false", "no", "n"}` as false.
 
+When you enable Quent tracing with `CUDF_POLARS__EXECUTOR__QUENT_CONTEXT=true`,
+set `CUDF_POLARS__EXECUTOR__QUENT_CONTEXT__DEVICE_MEMORY_POLL_INTERVAL_S` to
+control how often each worker samples allocated device and host memory during
+query execution. The interval must be a positive, finite number of seconds and
+defaults to `0.1` (100 ms). An explicit {class}`~cudf_polars.quent.QuentConfig`
+takes precedence over the environment settings. Use
+`QuentConfig(device_memory_poll_interval_s=None)` to disable memory sampling
+while keeping tracing enabled.
 
 ## Building from a dictionary
 

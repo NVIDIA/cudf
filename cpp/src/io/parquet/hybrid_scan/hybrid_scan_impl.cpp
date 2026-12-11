@@ -10,18 +10,16 @@
 #include "io/parquet/reader_impl_chunking_utils.cuh"
 #include "io/parquet/synthetic_column_helpers.hpp"
 #include "page_index_filter_utils.hpp"
-#include "runtime/context.hpp"
 
-#include <cudf/copying.hpp>
+#include <cudf/detail/copy.hpp>
+#include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/stream_compaction.hpp>
 #include <cudf/detail/structs/utilities.hpp>
-#include <cudf/detail/transform.hpp>
 #include <cudf/detail/utilities/stream_pool.hpp>
 #include <cudf/filling.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/strings/detail/utilities.hpp>
-#include <cudf/transform.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
@@ -234,9 +232,9 @@ hybrid_scan_reader_impl::hybrid_scan_reader_impl(
   _extended_metadata = static_cast<aggregate_reader_metadata*>(_metadata.get());
 }
 
-std::vector<FileMetaData> hybrid_scan_reader_impl::parquet_metadatas() const
+std::vector<std::shared_ptr<FileMetaData const>> hybrid_scan_reader_impl::parquet_metadatas() const
 {
-  return _extended_metadata->parquet_metadatas();
+  return _extended_metadata->get_parquet_metadatas();
 }
 
 std::vector<byte_range_info> hybrid_scan_reader_impl::page_index_byte_ranges() const
@@ -377,7 +375,8 @@ hybrid_scan_reader_impl::filter_row_groups_with_byte_range(
 std::vector<std::vector<size_type>> hybrid_scan_reader_impl::filter_row_groups_with_stats(
   std::span<std::vector<size_type> const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not row_group_indices.empty(), "Empty input row group indices encountered");
   auto [expr_conv, output_dtypes] = prepare_filter_and_output_types(options);
@@ -386,7 +385,8 @@ std::vector<std::vector<size_type>> hybrid_scan_reader_impl::filter_row_groups_w
                                                           output_dtypes,
                                                           _output_column_schemas,
                                                           expr_conv.get_converted_expr().value(),
-                                                          stream);
+                                                          stream,
+                                                          mr);
 }
 
 std::pair<std::vector<dictionary_byte_range>, std::vector<cudf::size_type>>
@@ -423,7 +423,8 @@ hybrid_scan_reader_impl::filter_row_groups_with_dictionary_pages(
   std::span<cudf::device_span<uint8_t const> const> dictionary_page_data,
   std::span<std::vector<size_type> const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not row_group_indices.empty(), "Empty input row group indices encountered");
   auto [expr_conv, output_dtypes] = prepare_filter_and_output_types(options);
@@ -450,15 +451,14 @@ hybrid_scan_reader_impl::filter_row_groups_with_dictionary_pages(
 
   // Prepare dictionary column chunks and decode page headers
   auto [has_compressed_data, chunks, pages] = prepare_dictionaries(
-    row_group_indices, dictionary_page_data, dictionary_col_schemas, options, stream);
+    row_group_indices, dictionary_page_data, dictionary_col_schemas, options, stream, mr);
 
   // Decompress dictionary pages if needed and store uncompressed buffers here
-  auto const mr                          = cudf::get_current_device_resource_ref();
   auto decompressed_dictionary_page_data = std::optional<cuda::device_buffer<std::uint8_t>>{};
   if (has_compressed_data) {
     // Use the `decompress_page_data` utility to decompress dictionary pages (passed as pass_pages)
-    decompressed_dictionary_page_data =
-      std::get<0>(parquet::detail::decompress_page_data(chunks, pages, {}, {}, stream, mr));
+    decompressed_dictionary_page_data = std::get<0>(
+      parquet::detail::decompress_page_data(chunks, pages, {}, {}, stream, mr.as_temporary()));
     pages.host_to_device_async(stream);
   }
 
@@ -472,14 +472,16 @@ hybrid_scan_reader_impl::filter_row_groups_with_dictionary_pages(
     output_dtypes,
     dictionary_col_schemas,
     expr_conv.get_converted_expr().value(),
-    stream);
+    stream,
+    mr);
 }
 
 std::vector<std::vector<size_type>> hybrid_scan_reader_impl::filter_row_groups_with_bloom_filters(
   std::span<cudf::device_span<uint8_t const> const> bloom_filter_data,
   std::span<std::vector<size_type> const> row_group_indices,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(not row_group_indices.empty(), "Empty input row group indices encountered");
   auto [expr_conv, output_dtypes] = prepare_filter_and_output_types(options);
@@ -490,7 +492,8 @@ std::vector<std::vector<size_type>> hybrid_scan_reader_impl::filter_row_groups_w
     output_dtypes,
     _output_column_schemas,
     expr_conv.get_converted_expr().value(),
-    stream);
+    stream,
+    mr);
 }
 
 std::unique_ptr<cudf::column> hybrid_scan_reader_impl::build_all_true_row_mask(
@@ -587,7 +590,8 @@ hybrid_scan_reader_impl::sparse_payload_pages_byte_ranges(
   std::span<std::vector<size_type> const> row_group_indices,
   cudf::column_view const& row_mask,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_EXPECTS(row_group_indices.size() == _extended_metadata->get_num_sources(),
                "Row group source count must match the number of input sources");
@@ -635,8 +639,8 @@ hybrid_scan_reader_impl::sparse_payload_pages_byte_ranges(
 
   // Compute the data page mask
   auto const mask_size = mask_offsets.back();
-  auto data_page_mask =
-    _extended_metadata->compute_data_page_mask(row_mask, row_group_indices, _input_columns, stream);
+  auto data_page_mask  = _extended_metadata->compute_data_page_mask(
+    row_mask, row_group_indices, _input_columns, stream, mr);
   CUDF_EXPECTS(data_page_mask.empty() or data_page_mask.size() == mask_size,
                "Computed data page mask does not match offset indexes");
 
@@ -864,6 +868,14 @@ table_with_metadata hybrid_scan_reader_impl::materialize_table_chunk(
   return read_chunk_internal(read_mode::CHUNKED_READ, mode, row_mask);
 }
 
+void hybrid_scan_reader_impl::update_row_mask_null_count(cudf::mutable_column_view& row_mask) const
+{
+  if (row_mask.nullable()) {
+    row_mask.set_null_count(cudf::detail::null_count(
+      row_mask.null_mask(), row_mask.offset(), row_mask.offset() + row_mask.size(), _stream));
+  }
+}
+
 std::pair<std::vector<std::vector<cudf::size_type>>, std::vector<cudf::size_type>>
 hybrid_scan_reader_impl::construct_row_group_passes(
   read_columns_mode columns_mode,
@@ -1049,7 +1061,7 @@ void hybrid_scan_reader_impl::prepare_data(
   auto data_page_mask = thrust::host_vector<bool>{};
   if (_has_offset_index and row_mask.has_value() and not _sparse_page_io) {
     data_page_mask = _extended_metadata->compute_data_page_mask(
-      row_mask.value(), row_group_indices, _input_columns, _stream);
+      row_mask.value(), row_group_indices, _input_columns, _stream, _mr);
   }
 
   // handle any chunking work (ratcheting through the subpasses and chunks within
@@ -1208,8 +1220,6 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   // increment the output chunk count
   _file_itm_data._output_chunk_count++;
 
-  apply_decimal_width_cast(out_columns, mr);
-
   // Prepend the source and row index columns to filter columns only
   if (columns_mode == read_columns_mode::FILTER_COLUMNS) {
     if (_options.prepend_row_index_column) {
@@ -1253,46 +1263,30 @@ table_with_metadata hybrid_scan_reader_impl::finalize_output(
   if constexpr (std::is_same_v<RowMaskView, cudf::mutable_column_view>) {
     CUDF_EXPECTS(columns_mode == read_columns_mode::FILTER_COLUMNS, "Invalid read mode");
 
-    // Compute the final filter expression incorporating any column reference offsets in _expr_conv
-    auto const final_filter      = compute_offset_filter();
-    auto const final_filter_expr = final_filter.get_converted_expr();
-
-    auto const use_jit = cudf::get_context().use_jit() or _options.use_jit_filter;
-    auto final_row_mask =
-      use_jit ? cudf::compute_column_jit(read_table->view(),
-                                         final_filter_expr.value().get(),
-                                         {},
-                                         _stream,
-                                         _mr.get_temporary_mr())
-              : cudf::detail::compute_column(
-                  *read_table, final_filter_expr.value().get(), _stream, _mr.get_temporary_mr());
+    // Evaluate the filter with column references adjusted for any prepended columns.
+    auto final_row_mask = compute_row_filter(read_table->view());
     CUDF_EXPECTS(final_row_mask->view().type().id() == type_id::BOOL8,
                  "Predicate filter should return a boolean");
 
-    // Apply the final row mask to get the final output table
-    auto output_table = cudf::detail::apply_mask(
-      read_table->view(), *final_row_mask, cudf::detail::mask_type::RETENTION, _stream, _mr);
-
     // Update the input row mask to reflect the final row mask.
     update_row_mask(final_row_mask->view(), row_mask, mask_offset, _stream);
-
-    // Return the final output table and metadata
-    return {std::move(output_table), std::move(out_metadata)};
-  }
-  // For payload columns, simply apply the input row mask to the table.
-  else {
+  } else {
     CUDF_EXPECTS(columns_mode == read_columns_mode::PAYLOAD_COLUMNS, "Invalid read mode");
-
-    CUDF_EXPECTS(mask_offset + read_table->num_rows() <= row_mask.size(),
-                 "Encountered invalid sized row mask to apply");
-    auto effective_row_mask =
-      (read_table->num_rows() == row_mask.size())
-        ? row_mask
-        : cudf::split(row_mask, {mask_offset, mask_offset + read_table->num_rows()}, _stream)[1];
-    auto output_table = cudf::detail::apply_mask(
-      read_table->view(), effective_row_mask, cudf::detail::mask_type::RETENTION, _stream, _mr);
-    return {std::move(output_table), std::move(out_metadata)};
   }
+
+  CUDF_EXPECTS(mask_offset + read_table->num_rows() <= row_mask.size(),
+               "Encountered invalid sized row mask to apply");
+
+  // Apply the corresponding range of the row mask to the table
+  auto const effective_row_mask = cudf::detail::slice(
+    cudf::column_view{row_mask}, mask_offset, mask_offset + read_table->num_rows(), _stream);
+  auto output_table = cudf::detail::apply_mask(read_table->view(),
+                                               effective_row_mask,
+                                               cudf::detail::mask_type::RETENTION,
+                                               cudf::null_policy::EXCLUDE,
+                                               _stream,
+                                               _mr);
+  return {std::move(output_table), std::move(out_metadata)};
 }
 
 void hybrid_scan_reader_impl::set_pass_page_mask(std::span<bool const> data_page_mask)
@@ -1350,7 +1344,7 @@ thrust::host_vector<bool> hybrid_scan_reader_impl::compute_data_page_mask_with_p
   auto const& pass = *_pass_itm_data;
 
   // Return an empty vector if all rows are required
-  if (are_all_rows_retained(row_mask, _stream)) { return thrust::host_vector<bool>{}; }
+  if (are_all_rows_retained(row_mask, _stream, _mr)) { return thrust::host_vector<bool>{}; }
 
   std::vector<cudf::size_type> page_row_offsets;
   page_row_offsets.reserve(pass.pages.size() * 2);
@@ -1396,7 +1390,7 @@ thrust::host_vector<bool> hybrid_scan_reader_impl::compute_data_page_mask_with_p
   CUDF_EXPECTS(std::cmp_equal(row_mask.size(), pass.num_rows),
                "Row mask must span across all rows in the pass");
   auto const row_range_mask =
-    compute_row_range_selection_mask(row_mask, page_row_offsets, max_page_size, _stream);
+    compute_row_range_selection_mask(row_mask, page_row_offsets, max_page_size, _stream, _mr);
 
   if (row_range_mask.empty()) { return data_page_mask; }
 

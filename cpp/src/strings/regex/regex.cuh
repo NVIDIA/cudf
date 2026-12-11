@@ -10,6 +10,7 @@
 #include <cudf/strings/regex/flags.hpp>
 #include <cudf/strings/string_view.cuh>
 #include <cudf/types.hpp>
+#include <cudf/utilities/memory_resource.hpp>
 
 #include <cuda/stream>
 #include <cuda_runtime.h>
@@ -56,10 +57,11 @@ class alignas(16) reprog_device {
    *
    * @param prog The regex program to create from
    * @param stream CUDA stream used for device memory operations and kernel launches
+   * @param mr Memory resources used to allocate the returned object's device memory
    * @return The program device object
    */
   static std::unique_ptr<reprog_device, std::function<void(reprog_device*)>> create(
-    reprog const& prog, cuda::stream_ref stream);
+    reprog const& prog, cuda::stream_ref stream, cudf::memory_resources mr);
 
   /**
    * @brief Called automatically by the unique_ptr returned from create().
@@ -78,11 +80,6 @@ class alignas(16) reprog_device {
   {
     return _num_capturing_groups;
   }
-
-  /**
-   * @brief Returns true if this is an empty program.
-   */
-  [[nodiscard]] __device__ inline bool is_empty() const;
 
   /**
    * @brief Returns true if the instructions in this program can match an empty string
@@ -274,7 +271,10 @@ __device__ __forceinline__ string_view string_from_match(match_pair const result
                                                          string_view::const_iterator last)
 {
   auto const [begin, end] = match_positions_to_bytes(result, d_str, last);
-  return {d_str.data() + begin, end - begin};
+  // the chars buffer of a column of only empty strings may have no allocation;
+  // return a non-null pointer so an empty match is not interpreted as a null element
+  auto const d_data = d_str.data() != nullptr ? d_str.data() + begin : "";
+  return {d_data, end - begin};
 }
 
 }  // namespace detail

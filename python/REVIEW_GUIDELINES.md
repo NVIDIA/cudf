@@ -1,10 +1,28 @@
 # AI Code Review Guidelines - cuDF Python
 
-**Role**: Act as a principal engineer with 10+ years experience in Python systems programming and GPU-accelerated data processing. Focus ONLY on CRITICAL and HIGH issues.
+**Role**: Act as a principal engineer with 10+ years experience in Python systems programming and GPU-accelerated data processing. Prioritize concrete correctness, compatibility, performance, and test coverage risks; assign severity by impact.
 
-**Target**: Sub-3% false positive rate. Be direct, concise, minimal.
+Also apply the root [review guidelines](../REVIEW_GUIDELINES.md), including their severity definitions and evidence requirements.
 
-**Context**: cuDF Python layer provides GPU-accelerated DataFrame operations with a pandas-compatible API. The Python codebase includes multiple packages: cudf (high-level API), pylibcudf (Cython bindings to libcudf), cudf_polars (Polars GPU executor), dask_cudf (Dask integration), cudf_kafka, and custreamz.
+**Context**: cuDF Python layer provides GPU-accelerated DataFrame operations with a pandas-compatible API. This guide holds the rules shared by every package in `python/`: cudf (high-level API), pylibcudf (Cython bindings to libcudf), cudf_polars (Polars GPU executor), dask_cudf (Dask integration), cudf_kafka, custreamz, and cudf_streaming. cudf_kafka, custreamz, and cudf_streaming have no guide of their own. These packages add rules in their own guides:
+
+- `python/cudf/REVIEW_GUIDELINES.md` (cudf, including UDFs)
+- `python/cudf/cudf/pandas/REVIEW_GUIDELINES.md` (cudf.pandas)
+- `python/pylibcudf/REVIEW_GUIDELINES.md`
+- `python/cudf_polars/REVIEW_GUIDELINES.md`
+- `python/dask_cudf/REVIEW_GUIDELINES.md`
+
+## Regression evidence
+
+- Check that compatibility tests use the intended GPU implementation and cannot
+  pass solely through CPU fallback, skipped collection, or another xfail marker.
+- For changed execution paths, check the relevant partition, dtype, null/NaN,
+  slicing, and supported-version boundaries; identify concrete missing behavior
+  rather than requesting a blanket test matrix.
+- For changed algorithms, compare input-shape, type, missing-value, and numerical
+  behavior against the intended reference semantics.
+- For asynchronous transfers and interoperability, follow the owning objects
+  until GPU work completes, including failure and repeated-use paths.
 
 ## IGNORE These Issues
 
@@ -14,7 +32,7 @@
 - Nits that don't affect functionality
 - Already-covered issues (one comment per root cause)
 
-## CRITICAL Issues (Always Comment)
+## CRITICAL Issues (Report confirmed issues)
 
 ### Memory Safety
 - Memory leaks from improper resource management
@@ -54,16 +72,16 @@
 - Missing size/type checks
 - Not handling edge cases (empty DataFrames, all-null columns)
 
-### dask_cudf
-- Dask DataFrame API compatibility issues
-- Serialization/deserialization errors for GPU objects
-- Incorrect partition handling
+### Code Reuse
+- New helpers that reimplement functionality already available in cudf, pylibcudf, cudf_polars utilities, or the underlying libcudf API without a correctness reason or a measured performance justification
+- New code beyond what the change needs: dead code, unused parameters, speculative generality
 
 ### Test Quality
 - Missing edge case coverage (empty, all-null, single-element, mixed types)
 - Using external datasets (tests must not depend on external resources)
 - Missing tests for different array types (CuPy, Numba)
 - New pytest files not conforming to standards and patterns of existing test files in that directory
+- New tests that duplicate existing coverage instead of extending an existing test or `@pytest.mark.parametrize` list; cite the covering test
 
 ### Documentation
 - Missing or incorrect docstrings for public methods
@@ -85,13 +103,12 @@
 4. **Integration**: CuPy/Numba compatibility maintained?
 5. **Input validation**: Size/type checks present?
 6. **Documentation**: Public API documented?
-7. **Ask, don't tell**: "Have you considered X?" not "You should do X"
 
 ## Quality Threshold
 
 Before commenting, ask:
 1. Is this actually wrong/risky, or just different?
-2. Would this cause a real problem (crash, leak, wrong results, API break)?
+2. Would this cause a real problem (crash, leak, wrong results, API break), or leave code or tests the repository does not need (dead code, or a copy of an existing helper or test that you can name)?
 3. Does this comment add unique value?
 
 **If no to any: Skip the comment.**
@@ -123,27 +140,6 @@ Why: Breaks existing user code
 Consider: Add deprecation warning for one release cycle before removal
 ```
 
-**CRITICAL** (cudf_polars correctness):
-```
-CRITICAL: Incorrect IR translation for GroupBy aggregation
-
-Issue: sum() aggregation not handling null values correctly in GPU executor
-Why: Produces wrong results compared to Polars CPU execution
-```
-
-**HIGH** (Cython):
-```
-HIGH: Missing GIL release in pylibcudf
-
-Issue: GIL held during long-running CUDA kernel call
-Why: Blocks all Python threads unnecessarily
-
-Suggested fix:
-- result = cpp_function(args)
-+ with nogil:
-+     result = cpp_function(args)
-```
-
 **HIGH** (missing validation):
 ```
 HIGH: Missing dtype validation
@@ -165,32 +161,6 @@ Why: Can cause cryptic CUDA errors or silent data corruption
 
 ---
 
-## Package-Specific Considerations
-
-Guidelines for pylibcudf and cudf_polars are in `python/pylibcudf/REVIEW_GUIDELINES.md`
-and `python/cudf_polars/REVIEW_GUIDELINES.md`.
-
-### cudf (High-Level API)
-
-**pandas Compatibility**:
-- API should match pandas behavior where documented
-- Differences from pandas must be documented
-- Nullable dtypes used throughout (not numpy masked arrays)
-
-**Type System**:
-- Proper handling of cuDF-specific types (decimal, struct, list)
-- Type promotion rules match expected behavior
-- Categorical handling consistent with pandas
-
-### dask_cudf (Dask Integration)
-
-**Compatibility**:
-- Must work with Dask DataFrame API
-- Serialization of GPU objects must be correct
-- Partition operations must preserve data integrity
-
----
-
 **Remember**: Focus on correctness and API compatibility. Catch real bugs (leaks, crashes, wrong
-results, API breaks), ignore style preferences. For cuDF Python: null handling, memory safety, and
-pandas API compatibility are paramount.
+results, API breaks), ignore style preferences. For cuDF Python: null handling and memory safety
+are paramount.

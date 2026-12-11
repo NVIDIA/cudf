@@ -28,6 +28,7 @@
 #include <cstdint>
 #include <numeric>
 #include <string_view>
+#include <tuple>
 
 using vector_of_columns = std::vector<std::unique_ptr<cudf::column>>;
 
@@ -333,6 +334,19 @@ TEST_F(ToArrowHostDeviceTest, Nullable)
   auto const after  = roundtripped->view().column(0);
 
   EXPECT_TRUE(after.nullable());
+}
+
+TEST_F(ToArrowHostDeviceTest, ListMetadataWithOneChild)
+{
+  // The child metadata of a list has one entry per child, offsets and element, or none
+  auto const lists = cudf::test::lists_column_wrapper<int32_t>{{1, 2}, {3}};
+  auto const tv    = cudf::table_view{{lists}};
+  auto meta        = cudf::column_metadata{"a"};
+  EXPECT_NO_THROW(std::ignore = cudf::to_arrow_schema(tv, std::vector{meta}));
+  meta.children_meta.emplace_back("offsets");
+  EXPECT_THROW(std::ignore = cudf::to_arrow_schema(tv, std::vector{meta}), cudf::logic_error);
+  meta.children_meta.emplace_back("element");
+  EXPECT_NO_THROW(std::ignore = cudf::to_arrow_schema(tv, std::vector{meta}));
 }
 
 TEST_F(ToArrowHostDeviceTest, EmptyDictionary)

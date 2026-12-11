@@ -5,16 +5,15 @@
 
 #include "text/detail/codepoint_metadata.ah"
 #include "text/normalize.cuh"
-#include "text/utilities/tokenize_ops.cuh"
 
 #include <cudf/column/column.hpp>
-#include <cudf/column/column_device_view.cuh>
 #include <cudf/column/column_factories.hpp>
 #include <cudf/column/column_view.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/cuda_memcpy.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/grid_1d.cuh>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/sorting.hpp>
@@ -57,56 +56,6 @@ namespace nvtext {
 namespace detail {
 namespace {
 /**
- * @brief Normalize spaces in a strings column.
- *
- * Repeated whitespace (code-point <= ' ') is replaced with a single space.
- * Also, whitespace is trimmed from the beginning and end of each string.
- *
- * This functor can be called to compute the output size in bytes
- * of each string and then called again to fill in the allocated buffer.
- */
-struct normalize_spaces_fn {
-  cudf::column_device_view const d_strings;  // strings to normalize
-  cudf::size_type* d_sizes{};                // size of each output row
-  char* d_chars{};                           // output buffer for characters
-  cudf::detail::input_offsetalator d_offsets;
-
-  __device__ void operator()(cudf::size_type idx)
-  {
-    if (d_strings.is_null(idx)) {
-      if (!d_chars) { d_sizes[idx] = 0; }
-      return;
-    }
-    cudf::string_view const single_space(" ", 1);
-    auto const d_str = d_strings.element<cudf::string_view>(idx);
-    char* buffer     = d_chars ? d_chars + d_offsets[idx] : nullptr;
-    char* optr       = buffer;  // running output pointer
-
-    cudf::size_type nbytes = 0;  // holds the number of bytes per output string
-
-    // create a tokenizer for this string with whitespace delimiter (default)
-    characters_tokenizer tokenizer(d_str);
-
-    // this will retrieve tokens automatically skipping runs of whitespace
-    while (tokenizer.next_token()) {
-      auto const token_pos = tokenizer.token_byte_positions();
-      auto const token =
-        cudf::string_view(d_str.data() + token_pos.first, token_pos.second - token_pos.first);
-      if (optr) {
-        // prepend space unless we are at the beginning
-        if (optr != buffer) { optr = cudf::strings::detail::copy_string(optr, single_space); }
-        // write token to output buffer
-        thrust::copy_n(thrust::seq, token.data(), token.size_bytes(), optr);
-        optr += token.size_bytes();
-      }
-      nbytes += token.size_bytes() + 1;  // token size plus a single space
-    }
-    // remove trailing space
-    if (!d_chars) { d_sizes[idx] = (nbytes > 0) ? nbytes - 1 : 0; }
-  }
-};
-
-/**
  * @brief Converts a codepoint to UTF-8 with the bytes in memory order
  *
  * The first UTF-8 byte is in the least significant byte of the result
@@ -121,28 +70,6 @@ __device__ uint32_t cp_to_utf8(uint32_t codepoint)
 
 }  // namespace
 
-// detail API
-std::unique_ptr<cudf::column> normalize_spaces(cudf::strings_column_view const& strings,
-                                               cuda::stream_ref stream,
-                                               cudf::memory_resources mr)
-{
-  if (strings.is_empty()) return cudf::make_empty_column(cudf::data_type{cudf::type_id::STRING});
-
-  // create device column
-  auto d_strings =
-    cudf::column_device_view::create(strings.parent(), stream, mr.get_temporary_mr());
-
-  // build offsets and children using the normalize_space_fn
-  auto [offsets_column, chars] = cudf::strings::detail::make_strings_children(
-    normalize_spaces_fn{*d_strings}, strings.size(), stream, mr.get_output_mr());
-
-  return cudf::make_strings_column(strings.size(),
-                                   std::move(offsets_column),
-                                   chars.release(),
-                                   strings.null_count(),
-                                   cudf::detail::copy_bitmask(strings.parent(), stream, mr));
-}
-
 /**
  * @brief Retrieve the code point metadata table.
  *
@@ -155,7 +82,7 @@ cuda::device_buffer<codepoint_metadata_type> get_codepoint_metadata(cuda::stream
   auto table_vector = cuda::device_buffer<codepoint_metadata_type>{
     stream, mr.get_output_mr(), codepoint_metadata_size, cuda::no_init};
   auto table = table_vector.data();
-  thrust::fill(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                table + cp_section1_end,
                table + codepoint_metadata_size,
                codepoint_metadata_default_value);
@@ -181,7 +108,7 @@ cuda::device_buffer<aux_codepoint_data_type> get_aux_codepoint_data(cuda::stream
   auto table_vector = cuda::device_buffer<aux_codepoint_data_type>{
     stream, mr.get_output_mr(), aux_codepoint_data_size, cuda::no_init};
   auto table = table_vector.data();
-  thrust::fill(rmm::exec_policy_nosync(stream, mr.get_temporary_mr()),
+  thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                table + aux_section1_end,
                table + aux_codepoint_data_size,
                aux_codepoint_default_value);
@@ -204,14 +131,6 @@ cuda::device_buffer<aux_codepoint_data_type> get_aux_codepoint_data(cuda::stream
 }  // namespace detail
 
 // external APIs
-
-std::unique_ptr<cudf::column> normalize_spaces(cudf::strings_column_view const& input,
-                                               cuda::stream_ref stream,
-                                               cudf::memory_resources mr)
-{
-  CUDF_FUNC_RANGE();
-  return detail::normalize_spaces(input, stream, mr);
-}
 
 struct character_normalizer::character_normalizer_impl {
   cuda::device_buffer<codepoint_metadata_type> cp_metadata;
@@ -244,9 +163,8 @@ character_normalizer::character_normalizer(bool do_lower_case,
                                            cuda::stream_ref stream,
                                            cudf::memory_resources mr)
 {
-  auto const output_mr = mr.get_output_mr();
-  auto cp_metadata     = nvtext::detail::get_codepoint_metadata(stream, mr);
-  auto aux_table       = nvtext::detail::get_aux_codepoint_data(stream, mr);
+  auto cp_metadata = nvtext::detail::get_codepoint_metadata(stream, mr);
+  auto aux_table   = nvtext::detail::get_aux_codepoint_data(stream, mr);
   CUDF_EXPECTS(
     !special_tokens.has_nulls(), "special tokens should not have nulls", std::invalid_argument);
 
@@ -255,16 +173,16 @@ character_normalizer::character_normalizer(bool do_lower_case,
                                      {},
                                      {},
                                      stream,
-                                     do_lower_case ? mr.get_temporary_mr() : output_mr)
+                                     do_lower_case ? mr.as_temporary() : mr)
                             ->release()
                             .front());
   if (do_lower_case) {
     // lower-case the tokens so they will match the normalized input
-    sorted = cudf::strings::to_lower(cudf::strings_column_view(sorted->view()), stream, output_mr);
+    sorted = cudf::strings::to_lower(cudf::strings_column_view(sorted->view()), stream, mr);
   }
 
   auto tokens_view = cudf::strings::detail::create_string_vector_from_column(
-    cudf::strings_column_view(sorted->view()), stream, output_mr);
+    cudf::strings_column_view(sorted->view()), stream, mr);
 
   _impl = std::make_unique<character_normalizer_impl>(std::move(cp_metadata),
                                                       std::move(aux_table),
@@ -673,9 +591,7 @@ std::unique_ptr<cudf::column> normalize_characters(cudf::strings_column_view con
   auto const chars_size    = last_offset - first_offset;
   auto const d_input_chars = input.chars_begin(stream) + first_offset;
 
-  if (chars_size == 0) {
-    return std::make_unique<cudf::column>(input.parent(), stream, mr.get_output_mr());
-  }
+  if (chars_size == 0) { return std::make_unique<cudf::column>(input.parent(), stream, mr); }
 
   auto const temp_mr     = mr.get_temporary_mr();
   auto const& parameters = normalizer._impl;
@@ -741,7 +657,7 @@ std::unique_ptr<cudf::column> normalize_characters(cudf::strings_column_view con
   }();
 
   // convert the block sizes to block offsets
-  thrust::exclusive_scan(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::exclusive_scan(cudf::detail::exec_policy_nosync(stream, mr),
                          d_block_offsets.begin(),
                          d_block_offsets.end(),
                          d_block_offsets.data());
@@ -751,14 +667,14 @@ std::unique_ptr<cudf::column> normalize_characters(cudf::strings_column_view con
     output_sizes.data(), output_sizes.data() + output_sizes.size(), stream, mr);
 
   // write the normalized characters
-  auto chars = rmm::device_uvector<char>(total_size, stream, mr.get_output_mr());
+  auto chars = cuda::device_buffer<char>(stream, mr.get_output_mr(), total_size, cuda::no_init);
   normalized_chars_kernel<<<grid.num_blocks, grid.num_threads_per_block, 0, stream.get()>>>(
     fn, d_block_offsets.data(), chars.data());
   CUDF_CUDA_TRY(cudaGetLastError());
 
   return cudf::make_strings_column(input.size(),
                                    std::move(offsets),
-                                   chars.release(),
+                                   std::move(chars),
                                    input.null_count(),
                                    cudf::detail::copy_bitmask(input.parent(), stream, mr));
 }

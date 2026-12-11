@@ -11,6 +11,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/io_metadata_utilities.hpp>
+#include <cudf_test/iterator_utilities.hpp>
 #include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/table_utilities.hpp>
 
@@ -33,16 +34,18 @@
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
 
-#include <rmm/aligned.hpp>
-#include <rmm/mr/aligned_resource_adaptor.hpp>
-
 #include <cuda/iterator>
+
+#include <src/io/parquet/timestamp_utils.cuh>
 
 #include <algorithm>
 #include <array>
+#include <chrono>
 #include <format>
+#include <functional>
 #include <iterator>
 #include <limits>
+#include <optional>
 #include <stdexcept>
 
 namespace {
@@ -98,28 +101,26 @@ void test_hybrid_scan(std::vector<cudf::column_view> const& columns,
   auto filter_expression =
     cudf::ast::operation(cudf::ast::ast_operator::GREATER_EQUAL, col_ref_0, literal);
 
-  auto stream     = cudf::get_default_stream();
-  auto mr         = cudf::get_current_device_resource_ref();
-  auto aligned_mr = rmm::mr::aligned_resource_adaptor(cudf::get_current_device_resource_ref(),
-                                                      bloom_filter_alignment);
+  auto stream = cudf::get_default_stream();
+  auto mr     = cudf::get_current_device_resource_ref();
 
   auto datasource     = cudf::io::datasource::create(cudf::host_span<std::byte const>(
     reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
   auto datasource_ref = std::ref(*datasource);
 
   // Read parquet using the hybrid scan reader
-  auto const [read_filter_table, read_payload_table] = hybrid_scan(
-    datasource_ref, filter_expression, {}, case_sensitive_names, false, stream, mr, aligned_mr);
+  auto const [read_filter_table, read_payload_table] =
+    hybrid_scan(datasource_ref, filter_expression, {}, case_sensitive_names, false, stream, mr);
 
   // Read parquet using the chunked hybrid scan reader
-  auto const [read_filter_table_chunked, read_payload_table_chunked] = chunked_hybrid_scan(
-    datasource_ref, filter_expression, {}, case_sensitive_names, stream, mr, aligned_mr);
+  auto const [read_filter_table_chunked, read_payload_table_chunked] =
+    chunked_hybrid_scan(datasource_ref, filter_expression, {}, case_sensitive_names, stream, mr);
 
   // Check equivalence (equal without checking nullability) with the parquet file read with the
   // original reader
   auto const options =
-    cudf::io::parquet_reader_options::builder(
-      cudf::io::source_info(cudf::host_span<char>(parquet_buffer.data(), parquet_buffer.size())))
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info(cudf::host_span<char const>(
+                                                parquet_buffer.data(), parquet_buffer.size())))
       .filter(filter_expression)
       .case_sensitive_names(case_sensitive_names)
       .build();
@@ -168,7 +169,6 @@ void test_hybrid_scan(std::vector<cudf::column_view> const& columns,
  * @param case_sensitive_names Whether column names are case sensitive
  * @param stream CUDA stream
  * @param mr Device memory resource
- * @param aligned_mr Aligned memory resource
  *
  * @return Read table
  */
@@ -180,30 +180,22 @@ std::unique_ptr<cudf::table> test_hybrid_scan_column_selection(
   std::optional<std::vector<std::string>> const& payload_column_names,
   bool case_sensitive_names,
   cuda::stream_ref stream,
-  rmm::device_async_resource_ref mr,
-  rmm::mr::aligned_resource_adaptor& aligned_mr)
+  cudf::memory_resources mr)
 {
   auto datasource     = cudf::io::datasource::create(cudf::host_span<std::byte const>(
     reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
   auto datasource_ref = std::ref(*datasource);
 
   {
-    auto const [read_filter_table, read_payload_table] = hybrid_scan(datasource_ref,
+    auto const [read_filter_table, read_payload_table]                 = hybrid_scan(datasource_ref,
                                                                      filter_expression,
                                                                      payload_column_names,
                                                                      case_sensitive_names,
                                                                      false,
                                                                      stream,
-                                                                     mr,
-                                                                     aligned_mr);
-    auto const [read_filter_table_chunked, read_payload_table_chunked] =
-      chunked_hybrid_scan(datasource_ref,
-                          filter_expression,
-                          payload_column_names,
-                          case_sensitive_names,
-                          stream,
-                          mr,
-                          aligned_mr);
+                                                                     mr);
+    auto const [read_filter_table_chunked, read_payload_table_chunked] = chunked_hybrid_scan(
+      datasource_ref, filter_expression, payload_column_names, case_sensitive_names, stream, mr);
 
     // Read parquet using the main reader
     cudf::io::parquet_reader_options const options =
@@ -259,7 +251,7 @@ struct HybridScanTest : public cudf::test::BaseFixture {};
 
 TEST_F(HybridScanTest, PageIndexOverflowThrows)
 {
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<uint32_t, 1>();
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<uint32_t, 1>();
 
   auto datasource          = cudf::io::datasource::create(cudf::host_span<std::byte const>{
     reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()});
@@ -278,7 +270,7 @@ TEST_F(HybridScanTest, PageIndexOverflowThrows)
     SCOPED_TRACE(
       std::format("Corrupt {} index byte range",
                   corruption_type == CorruptionType::COLUMN_INDEX ? "column" : "offset"));
-    auto file_metadata = reader->parquet_metadata();
+    auto file_metadata = *reader->parquet_metadata();
     auto& column       = file_metadata.row_groups.front().columns.front();
     if (corruption_type == CorruptionType::COLUMN_INDEX) {
       column.column_index_offset = std::numeric_limits<int64_t>::max() - 1;
@@ -310,8 +302,8 @@ TEST_F(HybridScanTest, FilterRowGroupsOnlyAndScanSelectColumns)
 
   // A table with several row groups each containing a single page per column. The data page and row
   // group stats are identical so only row groups can be pruned using stats
-  auto constexpr num_concat            = 1;
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
+  auto constexpr num_concat                   = 1;
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
 
   // Filtering AST - table[0] < 100
   auto literal_value     = cudf::numeric_scalar<uint32_t>(100);
@@ -319,10 +311,8 @@ TEST_F(HybridScanTest, FilterRowGroupsOnlyAndScanSelectColumns)
   auto col_ref_0         = cudf::ast::column_name_reference("Col0");
   auto filter_expression = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_ref_0, literal);
 
-  auto stream     = cudf::get_default_stream();
-  auto mr         = cudf::get_current_device_resource_ref();
-  auto aligned_mr = rmm::mr::aligned_resource_adaptor(cudf::get_current_device_resource_ref(),
-                                                      bloom_filter_alignment);
+  auto stream                         = cudf::get_default_stream();
+  auto mr                             = cudf::get_current_device_resource_ref();
   auto constexpr case_sensitive_names = false;
 
   // No column selection (all columns)
@@ -335,8 +325,7 @@ TEST_F(HybridScanTest, FilterRowGroupsOnlyAndScanSelectColumns)
                                                                           {},
                                                     case_sensitive_names,
                                                     stream,
-                                                    mr,
-                                                    aligned_mr);
+                                                    mr);
   }
 
   // Columns: col0, col2
@@ -350,8 +339,7 @@ TEST_F(HybridScanTest, FilterRowGroupsOnlyAndScanSelectColumns)
                                                     payload_column_names,
                                                     case_sensitive_names,
                                                     stream,
-                                                    mr,
-                                                    aligned_mr);
+                                                    mr);
   }
 
   // Columns: col2, col1
@@ -365,8 +353,7 @@ TEST_F(HybridScanTest, FilterRowGroupsOnlyAndScanSelectColumns)
                                                     payload_column_names,
                                                     case_sensitive_names,
                                                     stream,
-                                                    mr,
-                                                    aligned_mr);
+                                                    mr);
   }
 }
 
@@ -378,8 +365,8 @@ TEST_F(HybridScanTest, FilterDataPagesOnlyAndScanAllColumns)
   // A table concatenated with itself results in a parquet file with a row group per concatenated
   // table, each containing multiple pages per column. All row groups will be identical so only data
   // pages can be pruned using page index stats
-  auto constexpr num_concat            = 2;
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
+  auto constexpr num_concat                   = 2;
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
 
   // Filtering AST - table[0] < 100
   auto literal_value     = cudf::duration_scalar<T>(T{100});
@@ -387,22 +374,13 @@ TEST_F(HybridScanTest, FilterDataPagesOnlyAndScanAllColumns)
   auto col_ref_0         = cudf::ast::column_name_reference("Col0");
   auto filter_expression = cudf::ast::operation(cudf::ast::ast_operator::LESS, col_ref_0, literal);
 
-  auto stream     = cudf::get_default_stream();
-  auto mr         = cudf::get_current_device_resource_ref();
-  auto aligned_mr = rmm::mr::aligned_resource_adaptor(cudf::get_current_device_resource_ref(),
-                                                      bloom_filter_alignment);
+  auto stream                         = cudf::get_default_stream();
+  auto mr                             = cudf::get_current_device_resource_ref();
   auto constexpr case_sensitive_names = false;
 
   auto const payload_column_indices = std::vector<cudf::size_type>{1, 2};
-  auto read_table                   = test_hybrid_scan_column_selection(parquet_buffer,
-                                                      filter_expression,
-                                                      "col0",
-                                                                        {1, 2},
-                                                                        {},
-                                                      case_sensitive_names,
-                                                      stream,
-                                                      mr,
-                                                      aligned_mr);
+  auto read_table                   = test_hybrid_scan_column_selection(
+    parquet_buffer, filter_expression, "col0", {1, 2}, {}, case_sensitive_names, stream, mr);
 
   // Check equivalence (equal without checking nullability) with the original table with the
   // applied boolean mask
@@ -424,8 +402,8 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
   using T = float;
 
   // Four single-page row groups holding ascending values: [-100, -50], [-50, 0], [0, 49] and
-  // [50, 99]. The writer records no NaN counts, so they are patched into the metadata below.
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, 1>();
+  // [50, 99]. The written NaN counts are replaced in the metadata below.
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, 1>();
 
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
@@ -439,7 +417,7 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
   auto const page_index_buffer =
     cudf::io::parquet::fetch_page_index_to_host(*datasource, reader->page_index_byte_range());
   reader->setup_page_index(*page_index_buffer);
-  auto const metadata   = reader->parquet_metadata();
+  auto const metadata   = *reader->parquet_metadata();
   auto const row_groups = reader->all_row_groups(options);
 
   // `NOT(col0 < 1)` and `col0 != -100`, which a NaN satisfies, and `NOT(col0 < NaN)` and
@@ -459,12 +437,14 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
   auto col0_ne_nan     = cudf::ast::operation(cudf::ast::ast_operator::NOT_EQUAL, col_ref_0, nan);
 
   // Patches the NaN counts of the first column into the metadata, with `nan_count` NaNs in the
-  // first row group and its first page, and none elsewhere. std::nullopt leaves them absent. The
+  // first row group and its first page, and none elsewhere. std::nullopt removes them. The
   // first row group and page are also made constant at their minimum so that `!=` can prune them,
-  // or entirely null if `first_all_null` is set
+  // or entirely null if `first_all_null` is set. `drop_first_column_index` removes the first
+  // chunk's column index, as cudf writes for chunks with NaNs
   auto const prune = [&](cudf::ast::operation const& filter,
                          std::optional<int64_t> nan_count,
-                         bool first_all_null = false) {
+                         bool first_all_null          = false,
+                         bool drop_first_column_index = false) {
     auto patched      = metadata;
     auto& first_chunk = patched.row_groups.front().columns.front();
     if (first_all_null) {
@@ -475,16 +455,20 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
       first_chunk.meta_data.statistics.max_value   = first_chunk.meta_data.statistics.min_value;
       first_chunk.column_index->max_values.front() = first_chunk.column_index->min_values.front();
     }
-    if (nan_count.has_value()) {
-      for (auto& row_group : patched.row_groups) {
-        auto const is_first                  = &row_group == &patched.row_groups.front();
-        auto& chunk                          = row_group.columns.front();
-        auto const num_pages                 = chunk.column_index->min_values.size();
-        auto& page_nan_counts                = chunk.column_index->nan_counts.emplace(num_pages, 0);
-        chunk.meta_data.statistics.nan_count = is_first ? *nan_count : 0;
-        page_nan_counts.front()              = is_first ? *nan_count : 0;
+    for (auto& row_group : patched.row_groups) {
+      auto& chunk = row_group.columns.front();
+      if (not nan_count.has_value()) {
+        chunk.meta_data.statistics.nan_count.reset();
+        chunk.column_index->nan_counts.reset();
+        continue;
       }
+      auto const is_first                  = &row_group == &patched.row_groups.front();
+      auto const num_pages                 = chunk.column_index->min_values.size();
+      auto& page_nan_counts                = chunk.column_index->nan_counts.emplace(num_pages, 0);
+      chunk.meta_data.statistics.nan_count = is_first ? *nan_count : 0;
+      page_nan_counts.front()              = is_first ? *nan_count : 0;
     }
+    if (drop_first_column_index) { first_chunk.column_index.reset(); }
     auto const filter_options = cudf::io::parquet_reader_options::builder().filter(filter).build();
     auto patched_reader =
       cudf::io::parquet::experimental::hybrid_scan_reader(patched, filter_options);
@@ -532,6 +516,231 @@ TEST_F(HybridScanTest, FilterFloatsWithNanCounts)
             std::pair(row_groups_type{1, 2, 3}, int64_t{num_ordered_rows - rows_per_page}));
   EXPECT_EQ(prune(not_col0_lt_1, /*nan_count=*/std::nullopt, /*first_all_null=*/true),
             std::pair(row_groups_type{1, 2, 3}, int64_t{num_ordered_rows - rows_per_page}));
+  // A chunk without a column index keeps all its pages
+  EXPECT_EQ(prune(not_col0_lt_1, 0, /*first_all_null=*/false, /*drop_first_column_index=*/true),
+            std::pair(row_groups_type{2, 3}, int64_t{num_ordered_rows / 2 + rows_per_page}));
+}
+
+TEST_F(HybridScanTest, FilterInt96Stats)
+{
+  // libcudf doesn't write INT96 min/max, so inject them into the footer metadata. Per the Parquet
+  // spec, INT96 min/max are only usable with the INT96_TIMESTAMP_ORDER column order
+  using cudf::io::parquet::ColumnOrder;
+  using cudf::io::parquet::detail::duration_to_int96;
+  // The default page fragment size, so each row group is a single page
+  constexpr auto rows_per_row_group = 5000;
+  constexpr auto num_rows           = 2 * rows_per_row_group;
+  constexpr auto ns_per_row         = int64_t{1'000'000'000};
+
+  // Two identical columns, one second apart per row, the second one nullable. Row group 0 is
+  // pre-epoch: [-5000 s, -1 s]
+  auto const timestamp = [](int64_t row) {
+    return cudf::duration_ns{(row - rows_per_row_group) * ns_per_row};
+  };
+  auto iter = cudf::detail::make_counting_transform_iterator(
+    0, [&](auto i) { return cudf::timestamp_ns{timestamp(i)}; });
+  auto const ts0 =
+    cudf::test::fixed_width_column_wrapper<cudf::timestamp_ns>(iter, iter + num_rows);
+  auto const ts1 = cudf::test::fixed_width_column_wrapper<cudf::timestamp_ns>(
+    iter, iter + num_rows, cudf::test::iterators::no_nulls());
+  auto const written_table = cudf::table_view{{ts0, ts1}};
+  auto table_metadata      = cudf::io::table_input_metadata{written_table};
+  table_metadata.column_metadata[0].set_name("col0");
+  table_metadata.column_metadata[1].set_name("col1");
+
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, written_table)
+      .metadata(table_metadata)
+      .int96_timestamps(true)
+      .row_group_size_rows(rows_per_row_group)
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+      .build());
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  auto datasource          = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
+  auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
+  auto const options       = cudf::io::parquet_reader_options::builder().build();
+  auto reader =
+    std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer_buffer, options);
+  auto const page_index_buffer =
+    cudf::io::parquet::fetch_page_index_to_host(*datasource, reader->page_index_byte_range());
+  reader->setup_page_index(*page_index_buffer);
+  auto const metadata   = *reader->parquet_metadata();
+  auto const row_groups = reader->all_row_groups(options);
+
+  // 9999-12-31, a common open-ended sentinel that overflows `timestamp_ns`
+  auto const sentinel = to_int96_bytes(duration_to_int96(cudf::duration_D{
+    std::chrono::sys_days{std::chrono::December / 31 / 9999}.time_since_epoch().count()}));
+
+  // Patches the column orders and the min/max of both columns into the metadata, then lets `tweak`
+  // modify the statistics and page index of each column chunk, given its row group index
+  using cudf::io::parquet::ColumnChunk;
+  auto const prune = [&](std::optional<std::vector<ColumnOrder>> const& column_orders,
+                         cudf::ast::expression const& filter,
+                         std::function<void(int, ColumnChunk&)> const& tweak = {}) {
+    auto patched          = metadata;
+    patched.column_orders = column_orders;
+    for (auto rg = 0; auto& row_group : patched.row_groups) {
+      auto const min = to_int96_bytes(duration_to_int96(timestamp(rg * rows_per_row_group)));
+      auto const max =
+        to_int96_bytes(duration_to_int96(timestamp((rg + 1) * rows_per_row_group - 1)));
+      for (auto& chunk : row_group.columns) {
+        auto& stats = chunk.meta_data.statistics;
+        stats.min = stats.min_value = chunk.column_index->min_values.front() = min;
+        stats.max = stats.max_value = chunk.column_index->max_values.front() = max;
+        // The writer skips INT96 statistics, so its pages are all marked as null
+        chunk.column_index->null_pages.front() = false;
+        if (tweak) { tweak(rg, chunk); }
+      }
+      ++rg;
+    }
+    auto const filter_options = cudf::io::parquet_reader_options::builder().filter(filter).build();
+    auto patched_reader =
+      cudf::io::parquet::experimental::hybrid_scan_reader(patched, filter_options);
+    auto const kept_row_groups =
+      patched_reader.filter_row_groups_with_stats(row_groups, filter_options, stream);
+    auto const row_mask =
+      patched_reader.build_row_mask_with_page_index_stats(row_groups, filter_options, stream, mr);
+    // A null in the row mask means the statistics could not decide, which keeps the row
+    auto const kept_mask =
+      cudf::replace_nulls(*row_mask, cudf::numeric_scalar<bool>(true), stream, mr);
+    auto const kept_rows = std::ranges::count(cudf::test::to_host<bool>(*kept_mask).first, true);
+    return std::pair{kept_row_groups, kept_rows};
+  };
+
+  // Filters on `col1` against -1 s, the pre-epoch max, and 0 s, the post-epoch min
+  auto const col1_ref = cudf::ast::column_name_reference("col1");
+  auto minus_one_value =
+    cudf::timestamp_scalar<cudf::timestamp_ns>(cudf::duration_ns{-ns_per_row}, true);
+  auto zero_value      = cudf::timestamp_scalar<cudf::timestamp_ns>(cudf::duration_ns{0}, true);
+  auto const minus_one = cudf::ast::literal(minus_one_value);
+  auto const zero      = cudf::ast::literal(zero_value);
+  using cudf::ast::ast_operator;
+  auto const ge_minus_one = cudf::ast::operation(ast_operator::GREATER_EQUAL, col1_ref, minus_one);
+  auto const gt_minus_one = cudf::ast::operation(ast_operator::GREATER, col1_ref, minus_one);
+  auto const ge_zero      = cudf::ast::operation(ast_operator::GREATER_EQUAL, col1_ref, zero);
+  auto const lt_zero      = cudf::ast::operation(ast_operator::LESS, col1_ref, zero);
+  auto const le_zero      = cudf::ast::operation(ast_operator::LESS_EQUAL, col1_ref, zero);
+  auto const is_null      = cudf::ast::operation(ast_operator::IS_NULL, col1_ref);
+
+  using row_groups_type = std::vector<cudf::size_type>;
+  auto const all        = std::pair(row_groups_type{0, 1}, int64_t{num_rows});
+  auto const pre_epoch  = std::pair(row_groups_type{0}, int64_t{rows_per_row_group});
+  auto const post_epoch = std::pair(row_groups_type{1}, int64_t{rows_per_row_group});
+  auto const none       = std::pair(row_groups_type{}, int64_t{0});
+
+  auto const type_order  = ColumnOrder{ColumnOrder::TYPE_ORDER};
+  auto const int96_order = ColumnOrder{ColumnOrder::INT96_TIMESTAMP_ORDER};
+
+  // Unordered INT96 min/max of `col1` are ignored: no column orders, `TYPE_ORDER`, or no entry
+  for (auto const& column_orders : {std::optional<std::vector<ColumnOrder>>{},
+                                    std::optional{std::vector{int96_order, type_order}},
+                                    std::optional{std::vector{int96_order}}}) {
+    SCOPED_TRACE(column_orders.has_value() ? column_orders->size() : 0);
+    EXPECT_EQ(prune(column_orders, ge_zero), all);
+    // Null counts are still used
+    EXPECT_EQ(prune(column_orders, is_null), none);
+  }
+
+  // Ordered INT96 min/max of `col1` prune at the boundaries
+  auto const ordered = std::optional{std::vector{type_order, int96_order}};
+  EXPECT_EQ(prune(ordered, ge_minus_one), all);
+  EXPECT_EQ(prune(ordered, gt_minus_one), post_epoch);
+  EXPECT_EQ(prune(ordered, lt_zero), pre_epoch);
+  EXPECT_EQ(prune(ordered, le_zero), all);
+  // Deprecated INT96 min/max have no defined order, so only the page index prunes
+  auto const deprecated_only = [](int, ColumnChunk& chunk) {
+    chunk.meta_data.statistics.min_value.reset();
+    chunk.meta_data.statistics.max_value.reset();
+  };
+  EXPECT_EQ(prune(ordered, ge_zero, deprecated_only),
+            std::pair(row_groups_type{0, 1}, int64_t{rows_per_row_group}));
+  // A min alone cannot rule out a max that overflows, so only the page index prunes
+  auto const min_only = [](int, ColumnChunk& chunk) {
+    chunk.meta_data.statistics.max.reset();
+    chunk.meta_data.statistics.max_value.reset();
+  };
+  EXPECT_EQ(prune(ordered, lt_zero, min_only),
+            std::pair(row_groups_type{0, 1}, int64_t{rows_per_row_group}));
+  // A max that overflows `timestamp_ns` is ignored along with its min, as rows holding such
+  // values wrap around when read
+  auto const overflow_max = [&](int rg, ColumnChunk& chunk) {
+    if (rg == 1) {
+      chunk.meta_data.statistics.max           = chunk.meta_data.statistics.max_value =
+        chunk.column_index->max_values.front() = sentinel;
+    }
+  };
+  EXPECT_EQ(prune(ordered, ge_zero, overflow_max), post_epoch);
+  EXPECT_EQ(prune(ordered, lt_zero, overflow_max), all);
+  // A post-epoch min written as a full day of nanoseconds on the day before no longer orders like
+  // the converted values, so it is ignored along with its max
+  auto const unnormalized_min = [](int rg, ColumnChunk& chunk) {
+    if (rg == 1) {
+      auto const [nanos, days]       = duration_to_int96(cudf::duration_ns{0});
+      chunk.meta_data.statistics.min = chunk.meta_data.statistics.min_value =
+        chunk.column_index->min_values.front() =
+          to_int96_bytes({nanos + 86'400 * ns_per_row, days - 1});
+    }
+  };
+  EXPECT_EQ(prune(ordered, lt_zero, unnormalized_min), all);
+}
+
+TEST_F(HybridScanTest, FilterWrittenNaNCounts)
+{
+  // Row groups of three 4-row pages
+  auto constexpr nan = std::numeric_limits<float>::quiet_NaN();
+  auto const col     = cudf::test::fixed_width_column_wrapper<float>{
+    {1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f, 1.f,    // no NaN
+         1.f, 1.f, 1.f, 1.f, 2.f, 3.f, 4.f, 5.f, 1.f, 1.f, 1.f, 1.f,    // no NaN
+         1.f, 1.f, 1.f, 1.f, nan, 1.f, 1.f, 1.f, nan, nan, nan, nan}};  // no, partial, and all NaN
+  std::vector<char> buffer;
+  cudf::io::write_parquet(
+    cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&buffer}, cudf::table_view{{col}})
+      .stats_level(cudf::io::statistics_freq::STATISTICS_COLUMN)
+      .row_group_size_rows(12)
+      .max_page_size_rows(4)
+      .max_page_fragment_size(4));
+
+  auto const stream = cudf::get_default_stream();
+  auto const mr     = cudf::get_current_device_resource_ref();
+
+  // `col0 != 1`, which a NaN satisfies
+  auto one_value     = cudf::numeric_scalar<float>(1, true, stream, mr);
+  auto one           = cudf::ast::literal(one_value);
+  auto col_ref_0     = cudf::ast::column_reference(0);
+  auto const filter  = cudf::ast::operation(cudf::ast::ast_operator::NOT_EQUAL, col_ref_0, one);
+  auto const options = cudf::io::parquet_reader_options::builder().filter(filter).build();
+
+  auto datasource = cudf::io::datasource::create(cudf::host_span<std::byte const>(
+    reinterpret_cast<std::byte const*>(buffer.data()), buffer.size()));
+  auto reader     = cudf::io::parquet::experimental::hybrid_scan_reader(
+    *cudf::io::parquet::fetch_footer_to_host(*datasource), options);
+  reader.setup_page_index(
+    *cudf::io::parquet::fetch_page_index_to_host(*datasource, reader.page_index_byte_range()));
+  auto const row_groups = reader.all_row_groups(options);
+  ASSERT_EQ(row_groups.size(), 3ul);
+  // cudf writes no column index for the chunk with NaN pages, so its pages are all kept
+  EXPECT_EQ(reader.parquet_metadata()->row_groups[2].columns[0].column_index_length, 0);
+
+  // The NaN-free constant row group and pages are pruned, and the NaN pages are kept
+  EXPECT_EQ(reader.filter_row_groups_with_stats(row_groups, options, stream),
+            (std::vector<cudf::size_type>{1, 2}));
+  auto const row_mask = cudf::replace_nulls(
+    *reader.build_row_mask_with_page_index_stats(row_groups, options, stream, mr),
+    cudf::numeric_scalar<bool>(true, true, stream, mr),
+    stream,
+    mr);
+  EXPECT_EQ(std::ranges::count(cudf::test::to_host<bool>(*row_mask).first, true), 16);
+
+  // The NaN rows come back
+  auto const expected =
+    cudf::test::fixed_width_column_wrapper<float>{{2.f, 3.f, 4.f, 5.f, nan, nan, nan, nan, nan}};
+  auto const result = hybrid_scan_single_step(*datasource, filter, {}, false, false, stream, mr);
+  CUDF_TEST_EXPECT_TABLES_EQUIVALENT(cudf::table_view{{expected}}, result->view());
 }
 
 TEST_F(HybridScanTest, MaterializeStrings)
@@ -649,7 +858,6 @@ TEST_F(HybridScanTest, ConsecutivePrunedPageOffsets)
 
   auto const stream = cudf::get_default_stream();
   auto const mr     = cudf::get_current_device_resource_ref();
-  auto aligned_mr   = rmm::mr::aligned_resource_adaptor(mr, bloom_filter_alignment);
 
   // Helper to validate monotonic string and list offsets
   auto const expect_monotonic_offsets = [](auto& self, cudf::column_view const& column) -> void {
@@ -683,7 +891,7 @@ TEST_F(HybridScanTest, ConsecutivePrunedPageOffsets)
     auto const expected = cudf::concatenate(cudf::slice(input, expected_slices));
     // Read with column chunk-level and page-level payload I/O
     auto const results =
-      std::array{hybrid_scan(*datasource, filter, {}, true, false, stream, mr, aligned_mr),
+      std::array{hybrid_scan(*datasource, filter, {}, true, false, stream, mr),
                  chunked_sparse_hybrid_scan_multifile(
                    cudf::io::source_info{filepath}, filter, {}, true, stream, mr)};
 
@@ -809,6 +1017,7 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
   payload_tasks.get();
 
   {
+    // The shared AST evaluator still allocates its table device view from the current resource.
     auto const filter_table =
       reader
         ->materialize_filter_columns(row_groups,
@@ -819,6 +1028,8 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
                                      stream,
                                      harness.resources())
         .tbl;
+    // Applying the mask to list columns calls the shared gather, whose offset scan still uses
+    // the current resource.
     auto const payload_table =
       reader
         ->materialize_payload_columns(row_groups,
@@ -842,6 +1053,28 @@ TEST_F(HybridScanTest, MaterializeUsesMemoryResources)
                                        payload_table->view());
   }
   harness.expect_no_live_allocations(stream);
+
+  auto const unfiltered_options = cudf::io::parquet_reader_options::builder(options.get_source())
+                                    .column_names({"col1", "col2", "col3"})
+                                    .decimal_width(cudf::type_id::DECIMAL128)
+                                    .build();
+  auto const unfiltered_expected = cudf::io::read_parquet(unfiltered_options, stream);
+  cudf::test::memory_resource_test_harness unfiltered_harness;
+  cudf::test::expect_api_uses_memory_resources(
+    unfiltered_harness,
+    [&](auto mr) {
+      auto unfiltered_reader =
+        cudf::io::parquet::experimental::hybrid_scan_reader{*footer_buffer, unfiltered_options};
+      return unfiltered_reader.materialize_all_columns(
+        row_groups, payload_data, unfiltered_options, stream, mr);
+    },
+    [](auto const& result) { return result.tbl->alloc_size(); },
+    [&](auto const& result) {
+      CUDF_TEST_EXPECT_TABLES_EQUAL(unfiltered_expected.tbl->view(), result.tbl->view());
+    },
+    {cudf::test::output_allocation_expectation::AT_LEAST_LIVE,
+     cudf::test::temporary_allocation_expectation::SOME},
+    stream);
 }
 
 TEST_F(HybridScanTest, MaterializeStructs)
@@ -1104,13 +1337,11 @@ void extended_filter_expressions_test()
   srand(0xbeef);
   using T = uint64_t;
 
-  auto constexpr num_concat            = 1;
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
+  auto constexpr num_concat                   = 1;
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
 
-  auto stream     = cudf::get_default_stream();
-  auto mr         = cudf::get_current_device_resource_ref();
-  auto aligned_mr = rmm::mr::aligned_resource_adaptor(cudf::get_current_device_resource_ref(),
-                                                      bloom_filter_alignment);
+  auto stream = cudf::get_default_stream();
+  auto mr     = cudf::get_current_device_resource_ref();
 
   // Create datasource from buffer
   auto const datasource     = cudf::io::datasource::create(cudf::host_span<std::byte const>(
@@ -1131,14 +1362,8 @@ void extended_filter_expressions_test()
     auto filter =
       cudf::ast::operation(cudf::ast::ast_operator::LOGICAL_AND, col0_lt_100, col0_lt_col1);
 
-    auto [filter_table, payload_table] = hybrid_scan(datasource_ref,
-                                                     filter,
-                                                     std::nullopt,
-                                                     case_sensitive_names,
-                                                     use_jit_filter,
-                                                     stream,
-                                                     mr,
-                                                     aligned_mr);
+    auto [filter_table, payload_table] = hybrid_scan(
+      datasource_ref, filter, std::nullopt, case_sensitive_names, use_jit_filter, stream, mr);
 
     auto read_single_step = hybrid_scan_single_step(
       datasource_ref, filter, std::nullopt, case_sensitive_names, use_jit_filter, stream, mr);
@@ -1171,14 +1396,8 @@ void extended_filter_expressions_test()
     auto filter = cudf::ast::operation(
       cudf::ast::ast_operator::LOGICAL_OR, col0_lt_10, col0_plus_col1_gt_0_expr);
 
-    auto [filter_table, payload_table] = hybrid_scan(datasource_ref,
-                                                     filter,
-                                                     std::nullopt,
-                                                     case_sensitive_names,
-                                                     use_jit_filter,
-                                                     stream,
-                                                     mr,
-                                                     aligned_mr);
+    auto [filter_table, payload_table] = hybrid_scan(
+      datasource_ref, filter, std::nullopt, case_sensitive_names, use_jit_filter, stream, mr);
 
     auto read_single_step = hybrid_scan_single_step(
       datasource_ref, filter, std::nullopt, case_sensitive_names, use_jit_filter, stream, mr);
@@ -1195,55 +1414,6 @@ void extended_filter_expressions_test()
 TEST_F(HybridScanTest, ExtendedFilterExpressionsAST) { extended_filter_expressions_test<false>(); }
 
 TEST_F(HybridScanTest, ExtendedFilterExpressionsJIT) { extended_filter_expressions_test<true>(); }
-
-TEST_F(HybridScanTest, DecimalTypeOption)
-{
-  auto const data = std::vector<int32_t>{1000, 2000, 3000, 4000, 5000};
-  auto col        = cudf::test::fixed_point_column_wrapper<int32_t>(
-    data.begin(), data.end(), numeric::scale_type{-2});
-
-  std::vector<char> parquet_buffer;
-  {
-    auto const table = cudf::table_view{{col}};
-    auto opts =
-      cudf::io::parquet_writer_options::builder(cudf::io::sink_info{&parquet_buffer}, table)
-        .build();
-    cudf::io::write_parquet(opts);
-  }
-
-  auto const stream = cudf::get_default_stream();
-  auto const mr     = cudf::get_current_device_resource_ref();
-  auto datasource   = cudf::io::datasource::create(cudf::host_span<std::byte const>(
-    reinterpret_cast<std::byte const*>(parquet_buffer.data()), parquet_buffer.size()));
-
-  auto const read_with_decimal_type = [&](cudf::type_id decimal_type_id) {
-    auto options =
-      cudf::io::parquet_reader_options::builder().decimal_width(decimal_type_id).build();
-
-    auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
-    auto reader = std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(
-      *footer_buffer, options);
-
-    auto const row_groups           = reader->all_row_groups(options);
-    auto const chunk_ranges         = reader->all_column_chunks_byte_ranges(row_groups, options);
-    auto [buffers, col_data, tasks] = cudf::io::parquet::fetch_byte_ranges_to_device_async(
-      *datasource, chunk_ranges, cudf::io::parquet::io_submission_policy::SERIALIZE, stream, mr);
-    tasks.get();
-
-    return reader->materialize_all_columns(row_groups, col_data, options, stream, mr);
-  };
-
-  {
-    auto result = read_with_decimal_type(cudf::type_id::DECIMAL128);
-    EXPECT_EQ(result.tbl->view().column(0).type().id(), cudf::type_id::DECIMAL128);
-    EXPECT_EQ(result.tbl->view().column(0).type().scale(), -2);
-  }
-  {
-    auto result = read_with_decimal_type(cudf::type_id::DECIMAL64);
-    EXPECT_EQ(result.tbl->view().column(0).type().id(), cudf::type_id::DECIMAL64);
-    EXPECT_EQ(result.tbl->view().column(0).type().scale(), -2);
-  }
-}
 
 TEST_F(HybridScanTest, StructChildFilterColumn)
 {
@@ -1307,9 +1477,9 @@ TEST_F(HybridScanTest, StructChildFilterColumn)
 
 TEST_F(HybridScanTest, SharedMetadataReaderMatchesReadParquet)
 {
-  using T                              = int32_t;
-  auto constexpr num_concat            = 2;
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
+  using T                                     = int32_t;
+  auto constexpr num_concat                   = 2;
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
 
   auto const stream  = cudf::get_default_stream();
   auto const mr      = cudf::get_current_device_resource_ref();
@@ -1341,8 +1511,8 @@ TEST_F(HybridScanTest, SharedMetadataReaderMatchesReadParquet)
 
   auto const expected =
     cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(
-        cudf::io::source_info(cudf::host_span<char>(parquet_buffer.data(), parquet_buffer.size())))
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info(cudf::host_span<char const>(
+                                                  parquet_buffer.data(), parquet_buffer.size())))
         .build(),
       stream)
       .tbl;
@@ -1353,9 +1523,9 @@ TEST_F(HybridScanTest, SharedMetadataReaderMatchesReadParquet)
 
 TEST_F(HybridScanTest, SharedMetadataFromFileMetaDataMatchesReadParquet)
 {
-  using T                              = int32_t;
-  auto constexpr num_concat            = 2;
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
+  using T                                     = int32_t;
+  auto constexpr num_concat                   = 2;
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
 
   auto const stream  = cudf::get_default_stream();
   auto const mr      = cudf::get_current_device_resource_ref();
@@ -1368,7 +1538,7 @@ TEST_F(HybridScanTest, SharedMetadataFromFileMetaDataMatchesReadParquet)
   auto const footer_buffer = cudf::io::parquet::fetch_footer_to_host(*datasource);
   auto const seed_reader =
     std::make_unique<cudf::io::parquet::experimental::hybrid_scan_reader>(*footer_buffer, options);
-  auto file_metadata = seed_reader->parquet_metadata();
+  auto file_metadata = *seed_reader->parquet_metadata();
 
   // Build shared metadata from the FileMetaData by copy and by move
   auto const copied_metadata =
@@ -1393,8 +1563,8 @@ TEST_F(HybridScanTest, SharedMetadataFromFileMetaDataMatchesReadParquet)
 
   auto const expected =
     cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(
-        cudf::io::source_info(cudf::host_span<char>(parquet_buffer.data(), parquet_buffer.size())))
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info(cudf::host_span<char const>(
+                                                  parquet_buffer.data(), parquet_buffer.size())))
         .build(),
       stream)
       .tbl;
@@ -1405,9 +1575,9 @@ TEST_F(HybridScanTest, SharedMetadataFromFileMetaDataMatchesReadParquet)
 
 TEST_F(HybridScanTest, SharedMetadataConcurrentReadersMatchReadParquet)
 {
-  using T                              = uint32_t;
-  auto constexpr num_concat            = 4;
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
+  using T                                     = uint32_t;
+  auto constexpr num_concat                   = 4;
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
 
   auto const stream  = cudf::get_default_stream();
   auto const mr      = cudf::get_current_device_resource_ref();
@@ -1436,8 +1606,8 @@ TEST_F(HybridScanTest, SharedMetadataConcurrentReadersMatchReadParquet)
   // The page index materialized through `reader_a` must be visible through `reader_b` since both
   // readers share the same underlying metadata.
   auto const metadata_from_b = reader_b->parquet_metadata();
-  ASSERT_GT(metadata_from_b.row_groups.size(), 1);
-  for (auto const& row_group : metadata_from_b.row_groups) {
+  ASSERT_GT(metadata_from_b->row_groups.size(), 1);
+  for (auto const& row_group : metadata_from_b->row_groups) {
     for (auto const& column_chunk : row_group.columns) {
       EXPECT_TRUE(column_chunk.column_index.has_value());
       EXPECT_TRUE(column_chunk.offset_index.has_value());
@@ -1468,8 +1638,8 @@ TEST_F(HybridScanTest, SharedMetadataConcurrentReadersMatchReadParquet)
     cudf::concatenate(std::vector<cudf::table_view>{table_a->view(), table_b->view()});
   auto const expected =
     cudf::io::read_parquet(
-      cudf::io::parquet_reader_options::builder(
-        cudf::io::source_info(cudf::host_span<char>(parquet_buffer.data(), parquet_buffer.size())))
+      cudf::io::parquet_reader_options::builder(cudf::io::source_info(cudf::host_span<char const>(
+                                                  parquet_buffer.data(), parquet_buffer.size())))
         .build(),
       stream)
       .tbl;
@@ -1517,8 +1687,11 @@ TEST_F(HybridScanTest, AllRowsPrunedReportsInputRowGroups)
 
   auto const row_groups = reader->all_row_groups(options);
   auto false_iter       = cuda::make_constant_iterator(false);
+  auto valid_iter =
+    cudf::detail::make_counting_transform_iterator(0, [](auto const row) { return row % 2 == 0; });
   auto row_mask =
-    cudf::test::fixed_width_column_wrapper<bool>(false_iter, false_iter + num_rows).release();
+    cudf::test::fixed_width_column_wrapper<bool>(false_iter, false_iter + num_rows, valid_iter)
+      .release();
   auto row_mask_view = row_mask->mutable_view();
 
   auto const filter_byte_ranges = reader->filter_column_chunks_byte_ranges(row_groups, options);
@@ -1561,8 +1734,8 @@ void chunked_read_row_mask_per_pass_test()
   using T = uint32_t;
 
   // A multi-row-group table so that the row groups can be split into more than one pass
-  auto constexpr num_concat            = 4;
-  auto [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
+  auto constexpr num_concat                   = 4;
+  auto const& [written_table, parquet_buffer] = create_parquet_with_stats<T, num_concat>();
 
   // Filtering AST - col0 < 100
   auto literal_value     = cudf::numeric_scalar<T>(100);
@@ -1690,8 +1863,8 @@ void chunked_read_row_mask_per_pass_test()
 
   // Read the same file with the mainline parquet reader for comparison
   auto const expected_options =
-    cudf::io::parquet_reader_options::builder(
-      cudf::io::source_info(cudf::host_span<char>(parquet_buffer.data(), parquet_buffer.size())))
+    cudf::io::parquet_reader_options::builder(cudf::io::source_info(cudf::host_span<char const>(
+                                                parquet_buffer.data(), parquet_buffer.size())))
       .filter(filter_expression)
       .build();
   auto const expected = cudf::io::read_parquet(expected_options, stream).tbl;

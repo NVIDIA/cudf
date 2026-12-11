@@ -12,8 +12,10 @@
 #include <cudf/detail/gather.hpp>
 #include <cudf/detail/labeling/label_segments.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
+#include <cudf/detail/replace.hpp>
 #include <cudf/detail/transform.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/host_vector.hpp>
 #include <cudf/detail/utilities/integer_utils.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
@@ -28,7 +30,6 @@
 #include <cudf/utilities/span.hpp>
 
 #include <rmm/device_buffer.hpp>
-#include <rmm/exec_policy.hpp>
 
 #include <cub/device/device_radix_sort.cuh>
 #include <cub/device/device_select.cuh>
@@ -58,8 +59,7 @@ namespace {
 /**
  * @brief Functor to read the row mask, i.e. the zeroth Fenwick tree level
  *
- * Nulls are read as retained rows here so that pages aren't accidentally pruned due to
- * unavailable page-level statistics (represented as nulls)
+ * Null rows are treated as pruned
  */
 struct row_mask_accessor {
   bool const* data;               ///< Row mask data, adjusted for the column view offset
@@ -80,8 +80,8 @@ struct row_mask_accessor {
 
   __device__ bool inline operator()(cudf::size_type row_idx) const noexcept
   {
-    if (data[row_idx]) { return true; }
-    return null_mask != nullptr and not bit_is_set(null_mask, offset + row_idx);
+    if (null_mask != nullptr and not bit_is_set(null_mask, offset + row_idx)) { return false; }
+    return data[row_idx];
   }
 };
 
@@ -455,7 +455,7 @@ compute_segment_row_offsets_device(cudf::device_span<size_type const> all_page_r
 
 std::pair<cudf::detail::host_vector<size_type>, cudf::detail::host_vector<size_type>>
 compute_page_row_offsets_and_colchunk_page_offsets(
-  std::span<metadata_base const> per_file_metadata,
+  std::span<std::shared_ptr<metadata_base> const> per_file_metadata,
   std::span<std::vector<size_type> const> row_group_indices,
   std::span<size_type const> schema_indices_per_source,
   cuda::stream_ref stream)
@@ -487,7 +487,7 @@ compute_page_row_offsets_and_colchunk_page_offsets(
       auto const& rg_indices = row_group_indices[src_idx];
       std::optional<size_type> colchunk_iter_offset{};
       std::for_each(rg_indices.cbegin(), rg_indices.cend(), [&](auto rg_idx) {
-        auto const& row_group = per_file_metadata[src_idx].row_groups[rg_idx];
+        auto const& row_group = per_file_metadata[src_idx]->row_groups[rg_idx];
         colchunk_iter_offset  = parquet::detail::find_colchunk_iter_offset(
           row_group, schema_indices_per_source[src_idx], colchunk_iter_offset);
         auto const& colchunk_iter = row_group.columns.begin() + colchunk_iter_offset.value();
@@ -523,7 +523,7 @@ compute_page_row_offsets_and_colchunk_page_offsets(
 }
 
 std::pair<std::vector<size_type>, size_type> compute_page_row_offsets(
-  std::span<metadata_base const> per_file_metadata,
+  std::span<std::shared_ptr<metadata_base> const> per_file_metadata,
   std::span<std::vector<size_type> const> row_group_indices,
   std::span<size_type const> schema_indices_per_source)
 {
@@ -545,7 +545,7 @@ std::pair<std::vector<size_type>, size_type> compute_page_row_offsets(
                   auto const& rg_indices = row_group_indices[src_idx];
                   std::optional<size_type> colchunk_iter_offset{};
                   std::for_each(rg_indices.begin(), rg_indices.end(), [&](auto const& rg_idx) {
-                    auto const& row_group = per_file_metadata[src_idx].row_groups[rg_idx];
+                    auto const& row_group = per_file_metadata[src_idx]->row_groups[rg_idx];
                     colchunk_iter_offset  = parquet::detail::find_colchunk_iter_offset(
                       row_group, schema_indices_per_source[src_idx], colchunk_iter_offset);
                     auto const& colchunk_iter =
@@ -574,9 +574,10 @@ std::pair<std::vector<size_type>, size_type> compute_page_row_offsets(
   return {std::move(page_row_offsets), max_page_size};
 }
 
-bool are_all_rows_retained(cudf::column_view const& row_mask, cuda::stream_ref stream)
+bool are_all_rows_retained(cudf::column_view const& row_mask,
+                           cuda::stream_ref stream,
+                           cudf::memory_resources mr)
 {
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref();
   return cudf::detail::all_of(cuda::counting_iterator<cudf::size_type>{0},
                               cuda::counting_iterator{row_mask.size()},
                               row_mask_accessor{row_mask},
@@ -588,17 +589,17 @@ thrust::host_vector<bool> compute_row_range_selection_mask(
   cudf::column_view const& row_mask,
   std::span<cudf::size_type const> page_row_offsets,
   cudf::size_type max_page_size,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   // Need at least two offsets (or one range) to search the Fenwick tree
   if (page_row_offsets.size() < 2) { return thrust::host_vector<bool>{}; }
 
   auto const total_rows         = row_mask.size();
-  auto const mr                 = cudf::get_current_device_resource_ref();
   auto const tree_level_offsets = compute_fenwick_tree_level_offsets(total_rows, max_page_size);
   auto const num_levels         = static_cast<cudf::size_type>(tree_level_offsets.size());
-  auto tree_levels_data =
-    cuda::device_buffer<bool>(stream, mr, tree_level_offsets.back(), cuda::no_init);
+  auto tree_levels_data         = cuda::device_buffer<bool>(
+    stream, mr.get_temporary_mr(), tree_level_offsets.back(), cuda::no_init);
   auto host_tree_level_ptrs = cudf::detail::make_pinned_vector_async<bool*>(num_levels, stream);
   // The zeroth level is the row mask itself, read through its accessor
   auto const d_row_mask   = row_mask_accessor{row_mask};
@@ -609,7 +610,8 @@ thrust::host_vector<bool> compute_row_range_selection_mask(
                   host_tree_level_ptrs[level_idx] =
                     tree_levels_data.data() + tree_level_offsets[level_idx - 1];
                 });
-  auto tree_level_ptrs = cudf::detail::make_device_buffer_async(host_tree_level_ptrs, stream, mr);
+  auto tree_level_ptrs =
+    cudf::detail::make_device_buffer_async(host_tree_level_ptrs, stream, mr.as_temporary());
 
   auto prev_level_size = total_rows;
   std::for_each(
@@ -617,7 +619,7 @@ thrust::host_vector<bool> compute_row_range_selection_mask(
     cuda::counting_iterator<cudf::size_type>{num_levels - 1},
     [&](auto const prev_level) {
       auto const current_level_size = cudf::detail::div_rounding_up_safe(prev_level_size, 2);
-      thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                        cuda::counting_iterator<cudf::size_type>{0},
                        cuda::counting_iterator{current_level_size},
                        build_fenwick_tree_level_functor{.tree_level_ptrs = tree_level_ptrs.data(),
@@ -628,11 +630,13 @@ thrust::host_vector<bool> compute_row_range_selection_mask(
       prev_level_size = current_level_size;
     });
 
-  auto const num_ranges    = static_cast<cudf::size_type>(page_row_offsets.size() - 1);
-  auto device_results      = cuda::device_buffer<bool>(stream, mr, num_ranges, cuda::no_init);
+  auto const num_ranges = static_cast<cudf::size_type>(page_row_offsets.size() - 1);
+  auto device_results =
+    cuda::device_buffer<bool>(stream, mr.get_temporary_mr(), num_ranges, cuda::no_init);
   auto pinned_page_offsets = cudf::detail::make_pinned_vector(page_row_offsets, stream);
-  auto page_offsets = cudf::detail::make_device_buffer_async(pinned_page_offsets, stream, mr);
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  auto page_offsets =
+    cudf::detail::make_device_buffer_async(pinned_page_offsets, stream, mr.as_temporary());
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<cudf::size_type>{0},
                     cuda::counting_iterator{num_ranges},
                     device_results.begin(),
@@ -667,8 +671,8 @@ std::unique_ptr<column> compute_row_mask_from_page_stats(
     CUDF_LOG_WARN(
       "At least one set of compacted page statistics is required. Falling back to an all true row "
       "mask.");
-    auto const true_scalar = cudf::numeric_scalar<bool>{true, true, stream, temp_mr};
-    return cudf::make_column_from_scalar(true_scalar, total_rows, stream, mr.get_output_mr());
+    auto const true_scalar = cudf::numeric_scalar<bool>{true, true, stream, mr.as_temporary()};
+    return cudf::make_column_from_scalar(true_scalar, total_rows, stream, mr);
   }
 
   // Ensure all compacted page statistics refer to a valid input column, are internally consistent,
@@ -707,9 +711,9 @@ std::unique_ptr<column> compute_row_mask_from_page_stats(
   });
 
   auto const all_page_row_offsets =
-    cudf::detail::make_device_buffer_async(host_all_page_row_offsets, stream, temp_mr);
+    cudf::detail::make_device_buffer_async(host_all_page_row_offsets, stream, mr.as_temporary());
   auto const input_slice_bounds =
-    cudf::detail::make_device_buffer_async(host_input_slice_bounds, stream, temp_mr);
+    cudf::detail::make_device_buffer_async(host_input_slice_bounds, stream, mr.as_temporary());
 
   // Sorted, deduplicated union of all page boundaries. Host fold for small totals, device
   // sort+unique for larger.
@@ -725,17 +729,19 @@ std::unique_ptr<column> compute_row_mask_from_page_stats(
 
   // Compute all input columns' page maps in a single kernel launch.
   auto const page_maps = compute_segment_page_maps(
-    all_page_row_offsets, input_slice_bounds, segment_row_offsets, stream, temp_mr);
+    all_page_row_offsets, input_slice_bounds, segment_row_offsets, stream, mr.as_temporary());
 
   auto constexpr stats_cols_per_column = parquet::detail::stats_cols_per_column;
 
   // Stats of non-participating columns are never referenced by the expression so use a common
   // placeholder column for them.
-  auto const placeholder =
-    std::cmp_less(inputs.size(), num_columns)
-      ? cudf::make_numeric_column(
-          data_type{type_id::BOOL8}, num_segments, mask_state::UNALLOCATED, stream, temp_mr)
-      : std::unique_ptr<column>{};
+  auto const placeholder = std::cmp_less(inputs.size(), num_columns)
+                             ? cudf::make_numeric_column(data_type{type_id::BOOL8},
+                                                         num_segments,
+                                                         mask_state::UNALLOCATED,
+                                                         stream,
+                                                         mr.as_temporary())
+                             : std::unique_ptr<column>{};
 
   // Convert per-segment page statistics into a table such that for each column `i`:
   //   min(col[i])     = segment_views[i * stats_cols_per_column + 0]
@@ -769,15 +775,22 @@ std::unique_ptr<column> compute_row_mask_from_page_stats(
 
   // Filter segment-level statistics using AST expression and return the (BOOL8) predicate column.
   auto const page_segments_table = cudf::table_view{segment_views};
-  auto segment_mask =
-    cudf::detail::compute_column(page_segments_table, stats_expression.get(), stream, temp_mr);
+  auto segment_mask              = cudf::detail::compute_column(
+    page_segments_table, stats_expression.get(), stream, mr.as_temporary());
   CUDF_EXPECTS(segment_mask->type().id() == type_id::BOOL8,
                "Page statistics expression must produce a boolean column");
 
-  // Drop the null mask if it was allocated but ended up empty
-  if (segment_mask->nullable() and segment_mask->null_count() == 0) {
+  // Statistics can't decide the null segments so retain them and drop the null mask
+  if (segment_mask->nullable()) {
+    if (segment_mask->null_count() > 0) {
+      segment_mask =
+        cudf::detail::replace_nulls(segment_mask->view(),
+                                    cudf::numeric_scalar<bool>(true, true, stream, temp_mr),
+                                    stream,
+                                    temp_mr);
+    }
     segment_mask->set_null_mask(
-      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, temp_mr), 0);
+      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED, stream, mr.as_temporary()), 0);
   }
 
   // Compute row-level segment indices

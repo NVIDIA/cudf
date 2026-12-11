@@ -15,35 +15,26 @@ mkdir -p "${RAPIDS_TESTS_DIR}" "${RAPIDS_COVERAGE_DIR}"
 export JUPYTER_PLATFORM_DIRS=1
 
 RAPIDS_PY_CUDA_SUFFIX="$(rapids-wheel-ctk-name-gen "${RAPIDS_CUDA_VERSION}")"
-CUDA_CORE_UV_ARGS=()
-if [[ "${RAPIDS_CUDA_VERSION%%.*}" == "12" ]]; then
-    # cuda-core is not a cuDF dependency, but it's currently required to
-    # in the install command to ensure we get a compatible version of
-    # cuda-bindings and cuda-core via numba-cuda-mlir.
-    # https://github.com/NVIDIA/numba-cuda-mlir/pull/457
-    CUDA_CORE_UV_ARGS=("cuda-core[cu12]")
-fi
 
 # Download the cudf, libcudf, and pylibcudf built in the previous step
 source rapids-prompt-local-repo-config
 LIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_cpp libcudf cudf --cuda "$RAPIDS_CUDA_VERSION")")
 PYLIBCUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python pylibcudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
-CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --stable --cuda "$RAPIDS_CUDA_VERSION")")
+CUDF_WHEELHOUSE=$(rapids-download-from-github "$(rapids-artifact-name wheel_python cudf cudf --pure --arch any --cuda "$RAPIDS_CUDA_VERSION")")
 
 # generate constraints (possibly pinning to oldest support versions of dependencies)
 rapids-generate-pip-constraints test_python_cudf_pandas ./constraints.txt
 
 # notes:
 #
-#   * echo to expand wildcard before adding `[test,cudf-pandas-tests]` requires for the installer
+#   * echo to expand wildcard before adding `[cudf-pandas-tests]` requires for the installer
 #   * need to provide --constraint="${PIP_CONSTRAINT}" because that environment variable is
 #     ignored if any other --constraint are passed via the CLI
 #
 rapids-uv-pip install \
     --constraint ./constraints.txt \
     --constraint "${PIP_CONSTRAINT}" \
-    "${CUDA_CORE_UV_ARGS[@]}" \
-    "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test,cudf-pandas-tests]" \
+    "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[cudf-pandas-tests]" \
     "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
     "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)"
 
@@ -102,7 +93,7 @@ for version in "${versions[@]}"; do
         --config dependencies.yaml \
         --file-key test_cudf_pandas_compat \
         --output requirements \
-        --matrix "cuda=${RAPIDS_CUDA_VERSION};pandas_compat_version=${version}" \
+        --matrix "cuda=${RAPIDS_CUDA_VERSION};dependencies=${RAPIDS_DEPENDENCIES};pandas_compat_version=${version}" \
         > "${pandas_requirements_txt}"
 
     env_name="venv_pandas_${version}"
@@ -112,15 +103,14 @@ for version in "${versions[@]}"; do
 
     # notes:
     #
-    #   * echo to expand wildcard before adding `[test,cudf-pandas-tests]` requires for the installer
+    #   * echo to expand wildcard before adding `[cudf-pandas-tests]` requires for the installer
     #   * need to provide --constraint="${PIP_CONSTRAINT}" because that environment variable is
     #     ignored if any other --constraint are passed via the CLI
     #
     rapids-uv-pip install \
         --constraint ./constraints.txt \
         --constraint "${PIP_CONSTRAINT}" \
-        "${CUDA_CORE_UV_ARGS[@]}" \
-        "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[test,cudf-pandas-tests]" \
+        "$(echo "${CUDF_WHEELHOUSE}"/cudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)[cudf-pandas-tests]" \
         "$(echo "${LIBCUDF_WHEELHOUSE}"/libcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
         "$(echo "${PYLIBCUDF_WHEELHOUSE}"/pylibcudf_"${RAPIDS_PY_CUDA_SUFFIX}"*.whl)" \
         -r "${pandas_requirements_txt}"

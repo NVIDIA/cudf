@@ -8,9 +8,10 @@ from __future__ import annotations
 import hashlib
 import json
 import sqlite3
+import threading
 from functools import partialmethod, wraps
 from pathlib import Path
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Any
 
 import packaging.version
 import pytest
@@ -231,8 +232,33 @@ def pytest_configure(config: pytest.Config) -> None:
         )
 
     collect = polars.LazyFrame.collect
+    # Tests may collect from several threads at once, for example duckdb's polars
+    # source collecting the frames of one query in parallel. cudf-polars sets the
+    # current device resource per query, which is not thread safe, so the queries
+    # on the injected engine run one at a time. Other engines, such as the CPU
+    # fallback's ``engine="in-memory"``, are not serialized. The lock is held for the
+    # whole query, so a query that waits on another thread collecting on the injected
+    # engine would deadlock. Waiting for the lock times out with an error instead.
+    injected_engine_lock = threading.RLock()
+    lock_timeout = 60  # seconds
+
+    @wraps(collect)
+    def serialized_collect(self: polars.LazyFrame, *args: Any, **kwargs: Any) -> Any:
+        if kwargs.get("engine") is not engine:
+            return collect(self, *args, **kwargs)
+        if not injected_engine_lock.acquire(timeout=lock_timeout):
+            raise RuntimeError(
+                f"Waited {lock_timeout} s for another collect on the injected GPU "
+                "engine to finish. A query that waits on another thread collecting "
+                "on the injected engine deadlocks."
+            )
+        try:
+            return collect(self, *args, **kwargs)
+        finally:
+            injected_engine_lock.release()
+
     # https://github.com/python/mypy/issues/2427
-    polars.LazyFrame.collect = partialmethod(collect, engine=engine)  # type: ignore[method-assign, assignment]
+    polars.LazyFrame.collect = partialmethod(serialized_collect, engine=engine)  # type: ignore[method-assign, assignment]
     config._inject_gpu_engine = engine  # type: ignore[attr-defined]
     _verify_collect_patch(engine)
 
@@ -257,6 +283,10 @@ def pytest_configure(config: pytest.Config) -> None:
     config.addinivalue_line(
         "filterwarnings",
         "ignore:.*Query execution with GPU not possible",
+    )
+    config.addinivalue_line(
+        "filterwarnings",
+        "ignore:Sortedness of columns cannot be checked when 'by' groups provided:UserWarning",
     )
 
 
@@ -421,62 +451,6 @@ def pytest_report_header(config: pytest.Config) -> str:
     return f"injected GPU engine: {cls.__module__}.{cls.__name__}"
 
 
-# https://github.com/NVIDIA/cudf/issues/25021
-# libcudf rejects Parquet sources from mixed writers (pyiceberg/pyarrow vs
-# polars) that differ only in the legacy converted_type. Which of these tests
-# hit this depends on the engine and blocksize (some pass with the streaming
-# engine), so they are marked as non-strict xfails: neither a failure nor an
-# unexpected pass fails the run.
-ICEBERG_MIXED_WRITER_REASON = (
-    "libcudf rejects Parquet sources from mixed writers (pyiceberg/pyarrow vs polars) "
-    "that differ only in the legacy converted_type: https://github.com/NVIDIA/cudf/issues/25021"
-)
-
-ICEBERG_MIXED_WRITER_TESTS: tuple[str, ...] = (
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate0]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate4]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate5]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate10]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate11]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate13]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate14]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate16]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate19]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate21]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate22]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate23]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate24]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate25]",
-    "tests/unit/io/test_iceberg.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate26]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate0]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate1]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate2]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate3]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate4]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate5]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate6]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate7]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate8]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate9]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate10]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate11]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate12]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate13]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate14]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate16]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate17]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate18]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate19]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate21]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate22]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate23]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate24]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate25]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate26]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate27]",
-    "tests/unit/io/test_iceberg_plugin_suite.py::test_sink_iceberg_overwrite_filter_polars_semantics[predicate28]",
-)
-
 EXPECTED_FAILURES: dict[str, str] = {
     "tests/unit/io/test_delta.py::test_scan_delta_nanosecond_timestamp": "The test asserts on the verbose log of the polars reader, which the GPU engine does not emit",
     "tests/unit/io/test_io_plugin.py::test_datetime_io_predicate_pushdown_21790": "cudf-polars validates the IO source schema exactly and does not coerce datetime time units (us vs ns)",
@@ -580,6 +554,8 @@ TESTS_TO_SKIP: dict[str, str] = {
     "tests/unit/lazyframe/test_query_monitoring.py::test_metrics_handle_snapshot": "Checks verbose logs or metrics specific to the Polars CPU streaming engine",
     "tests/unit/sql/test_correlated_subqueries.py::test_correlated_aggregate_unknown_outer_size_not_restricted": "Asserts that the polars streaming engine stops reading an IO source early after a LIMIT; the GPU engine reads the whole source",
     "tests/unit/io/test_delta.py::test_scan_delta_loads_aws_profile_endpoint_url": "Does not use the GPU engine; fails whenever AWS_DEFAULT_REGION is set, as in CI",
+    "tests/unit/io/test_delta.py::test_scan_delta_timestamp_version": "deltalake 1.6.6 excludes a commit whose log mtime exactly equals the requested timestamp",
+    "tests/unit/io/test_delta.py::test_read_delta_timestamp_version": "deltalake 1.6.6 excludes a commit whose log mtime exactly equals the requested timestamp",
     # CI has shown two different failure modes across runs (a PanicException on
     # an invalid datetime, and garbage/uninitialized-looking datetime values),
     # suggesting a real non-deterministic bug in CSV datetime fallback parsing
@@ -756,6 +732,8 @@ if packaging.version.parse(sqlite3.sqlite_version) <= packaging.version.parse("3
 
 
 STREAMING_ENGINE_TESTS_TO_SKIP: Mapping[str, str] = {
+    "tests/unit/io/test_order_keeping_pushdown.py::test_expression_that_raises_is_evaluated[UInt32-expr0]": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
+    "tests/unit/io/test_order_keeping_pushdown.py::test_expression_that_raises_is_evaluated[Date-expr1]": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
     "tests/unit/sql/test_cast.py::test_cast_errors[values4-values::int4-InvalidOperationError-conversion from `str` to `i32` failed]": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
     "tests/unit/operations/test_sort.py::test_sort_by_scalar_key_29583_29760": "Correct polars.exceptions.InvalidOperationError raised but it's in an ExceptionGroup",
     "tests/unit/sql/test_subqueries.py::test_scalar_subquery_multi_row_errors": "Correct polars.exceptions.ComputeError raised but it's in an ExceptionGroup",
@@ -972,8 +950,6 @@ STREAMING_ENGINE_EXPECTED_FAILURES: Mapping[str, str] = {
 STREAMING_ENGINE_EXPECTED_FAILURES_SMALL_BLOCKSIZE: Mapping[str, str] = {
     "tests/unit/operations/test_slice.py::test_slice_pushdown_literal_projection_14349": "https://github.com/NVIDIA/cudf/issues/22072",
     "tests/unit/functions/range/test_linear_space.py::test_linear_space_num_samples_expr": "https://github.com/NVIDIA/cudf/issues/22072",
-    "tests/unit/operations/test_group_by.py::test_unique_head_tail_26429[1]": "https://github.com/NVIDIA/cudf/issues/22075",
-    "tests/unit/operations/test_group_by.py::test_unique_head_tail_26429[4]": "https://github.com/NVIDIA/cudf/issues/22075",
 }
 
 
@@ -1009,7 +985,3 @@ def pytest_mark_and_shard_items(
             item.add_marker(pytest.mark.skip(reason=skip_reason))
         elif (xfail_reason := xfails.get(item.nodeid)) is not None:
             item.add_marker(pytest.mark.xfail(reason=xfail_reason))
-        elif item.nodeid in ICEBERG_MIXED_WRITER_TESTS:
-            item.add_marker(
-                pytest.mark.xfail(reason=ICEBERG_MIXED_WRITER_REASON, strict=False)
-            )

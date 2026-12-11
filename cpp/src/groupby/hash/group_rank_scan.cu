@@ -11,11 +11,11 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/null_mask.hpp>
 #include <cudf/detail/row_operator/equality.cuh>
+#include <cudf/detail/row_operator/preprocessed_table.cuh>
 #include <cudf/detail/utilities/device_operators.cuh>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 #include <cudf/utilities/span.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cuda/iterator>
 #include <cuda/std/functional>
@@ -24,6 +24,7 @@
 #include <cuda/std/utility>
 #include <cuda/stream>
 #include <thrust/scan.h>
+#include <thrust/scatter.h>
 #include <thrust/transform.h>
 
 namespace cudf {
@@ -94,9 +95,9 @@ std::unique_ptr<column> rank_generator(column_view const& grouped_values,
                                        cudf::memory_resources mr)
 {
   auto const grouped_values_view = table_view{{grouped_values}};
-  auto const temp_mr             = cudf::get_current_device_resource_ref();
-  auto const comparator =
-    cudf::detail::row::equality::self_comparator{grouped_values_view, stream, temp_mr};
+  auto const comparator          = cudf::detail::row::equality::self_comparator{
+    cudf::detail::row::equality::preprocessed_table::create(
+      grouped_values_view, stream, mr.as_temporary())};
 
   auto ranks = make_fixed_width_column(
     data_type{type_to_id<size_type>()}, grouped_values.size(), mask_state::UNALLOCATED, stream, mr);
@@ -106,7 +107,7 @@ std::unique_ptr<column> rank_generator(column_view const& grouped_values,
     auto const permuted_equal =
       permuted_row_equality_comparator(d_equal, value_order.begin<size_type>());
 
-    thrust::transform(rmm::exec_policy_nosync(stream, temp_mr),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>(0),
                       cuda::counting_iterator<size_type>(grouped_values.size()),
                       mutable_ranks.begin<size_type>(),
@@ -132,7 +133,7 @@ std::unique_ptr<column> rank_generator(column_view const& grouped_values,
                              cuda::std::reverse_iterator(mutable_ranks.end<size_type>())};
     }
   }();
-  thrust::inclusive_scan_by_key(rmm::exec_policy_nosync(stream, temp_mr),
+  thrust::inclusive_scan_by_key(cudf::detail::exec_policy_nosync(stream, mr),
                                 group_labels_begin,
                                 group_labels_begin + group_labels.size(),
                                 mutable_rank_begin,
@@ -195,7 +196,7 @@ std::unique_ptr<column> first_rank_scan(column_view const& grouped_values,
   auto ranks = make_fixed_width_column(
     data_type{type_to_id<size_type>()}, group_labels.size(), mask_state::UNALLOCATED, stream, mr);
   auto mutable_ranks = ranks->mutable_view();
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     cuda::counting_iterator<size_type>(0),
                     cuda::counting_iterator<size_type>(group_labels.size()),
                     mutable_ranks.begin<size_type>(),
@@ -214,22 +215,14 @@ std::unique_ptr<column> average_rank_scan(column_view const& grouped_values,
                                           cuda::stream_ref stream,
                                           cudf::memory_resources mr)
 {
-  auto max_rank = max_rank_scan(grouped_values,
-                                value_order,
-                                group_labels,
-                                group_offsets,
-                                stream,
-                                cudf::get_current_device_resource_ref());
-  auto min_rank = min_rank_scan(grouped_values,
-                                value_order,
-                                group_labels,
-                                group_offsets,
-                                stream,
-                                cudf::get_current_device_resource_ref());
-  auto ranks    = make_fixed_width_column(
+  auto max_rank = max_rank_scan(
+    grouped_values, value_order, group_labels, group_offsets, stream, mr.as_temporary());
+  auto min_rank = min_rank_scan(
+    grouped_values, value_order, group_labels, group_offsets, stream, mr.as_temporary());
+  auto ranks = make_fixed_width_column(
     data_type{type_to_id<double>()}, group_labels.size(), mask_state::UNALLOCATED, stream, mr);
   auto mutable_ranks = ranks->mutable_view();
-  thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                     max_rank->view().begin<size_type>(),
                     max_rank->view().end<size_type>(),
                     min_rank->view().begin<size_type>(),
@@ -277,7 +270,7 @@ std::unique_ptr<column> group_rank_to_percentage(rank_method const method,
     return group_size == 1 ? 0.0 : ((rank - 1.0) / (group_size - 1));
   };
   if (method == rank_method::DENSE) {
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>(0),
                       cuda::counting_iterator<size_type>(group_labels.size()),
                       mutable_ranks.begin<double>(),
@@ -298,7 +291,7 @@ std::unique_ptr<column> group_rank_to_percentage(rank_method const method,
                                  : one_normalized(r, last_rank);
                       });
   } else {
-    thrust::transform(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    thrust::transform(cudf::detail::exec_policy_nosync(stream, mr),
                       cuda::counting_iterator<size_type>(0),
                       cuda::counting_iterator<size_type>(group_labels.size()),
                       mutable_ranks.begin<double>(),
@@ -319,6 +312,29 @@ std::unique_ptr<column> group_rank_to_percentage(rank_method const method,
 
   ranks->set_null_count(0);
   return ranks;
+}
+
+std::unique_ptr<column> scatter_rank(column_view const& rank,
+                                     column_view const& scatter_map,
+                                     cuda::stream_ref stream,
+                                     cudf::memory_resources mr)
+{
+  // Every row is written, so the output needs no initialization.
+  auto result =
+    make_fixed_width_column(rank.type(), rank.size(), mask_state::UNALLOCATED, stream, mr);
+  auto const scatter = [&]<typename T>() {
+    thrust::scatter(cudf::detail::exec_policy_nosync(stream, mr),
+                    rank.begin<T>(),
+                    rank.end<T>(),
+                    scatter_map.begin<size_type>(),
+                    result->mutable_view().begin<T>());
+  };
+  if (rank.type().id() == type_id::FLOAT64) {
+    scatter.template operator()<double>();
+  } else {
+    scatter.template operator()<size_type>();
+  }
+  return result;
 }
 
 }  // namespace detail

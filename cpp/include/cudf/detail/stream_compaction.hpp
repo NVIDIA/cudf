@@ -11,9 +11,10 @@
 #include <cudf/utilities/default_stream.hpp>
 #include <cudf/utilities/memory_resource.hpp>
 
-#include <rmm/device_uvector.hpp>
-
+#include <cuda/buffer>
 #include <cuda/stream>
+
+#include <utility>
 
 namespace cudf {
 namespace detail {
@@ -54,6 +55,7 @@ enum class mask_type : bool {
  * @param input The input table to filter
  * @param boolean_mask A nullable BOOL8 column used to filter @p input
  * @param mask_kind Specifies how the boolean mask is treated (retentions or deletions)
+ * @param null_handling Whether to keep or drop rows with null mask elements
  * @param stream CUDA stream used for device memory operations and kernel launches
  * @param mr Memory resources used for temporary allocations and the returned table
  * @return A table containing the rows of @p input selected by @p boolean_mask and @p mask_kind
@@ -61,6 +63,7 @@ enum class mask_type : bool {
 std::unique_ptr<table> apply_mask(table_view const& input,
                                   column_view const& boolean_mask,
                                   mask_type mask_kind,
+                                  null_policy null_handling,
                                   cuda::stream_ref stream,
                                   cudf::memory_resources mr);
 
@@ -99,14 +102,14 @@ std::unique_ptr<table> stable_distinct(table_view const& input,
 /**
  * @copydoc cudf::distinct_indices
  *
- * @return A device_uvector containing the result indices
+ * @return A device buffer containing the result indices and their logical count
  */
-rmm::device_uvector<size_type> distinct_indices(table_view const& input,
-                                                duplicate_keep_option keep,
-                                                null_equality nulls_equal,
-                                                nan_equality nans_equal,
-                                                cuda::stream_ref stream,
-                                                cudf::memory_resources mr);
+std::pair<cuda::device_buffer<size_type>, size_type> distinct_indices(table_view const& input,
+                                                                      duplicate_keep_option keep,
+                                                                      null_equality nulls_equal,
+                                                                      nan_equality nans_equal,
+                                                                      cuda::stream_ref stream,
+                                                                      cudf::memory_resources mr);
 
 }  // namespace detail
 }  // namespace cudf

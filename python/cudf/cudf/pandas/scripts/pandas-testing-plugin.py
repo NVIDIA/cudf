@@ -1585,8 +1585,6 @@ NODEIDS_THAT_FAIL = {
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection[None-None]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection[None-US/Eastern]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection[None-dateutil/US/Pacific]": "TODO: Add a reason for failure",
-    "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection_empty['Asia/Tokyo'-min]": "AssertionError: assert None == <DateOffset: minutes=1>",
-    "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_intersection_empty['US/Eastern'-min]": "AssertionError: assert None == <DateOffset: minutes=1>",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_setops_preserve_freq[Asia/Tokyo]": "AssertionError: assert None == <DateOffset: days=1>",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_setops_preserve_freq[None]": "TODO: Add a reason for failure",
     "tests/indexes/datetimes/test_setops.py::TestDatetimeIndexSetOps::test_setops_preserve_freq[US/Eastern]": "AssertionError: assert None == <DateOffset: days=1>",

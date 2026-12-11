@@ -56,3 +56,25 @@ def test_arrow_decimal_where_keeps_precision(other):
     )
     assert actual._fsproxy_state is _State.FAST
     assert_eq(expected, actual._fsproxy_slow)
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 inplace where")
+@pytest.mark.parametrize(
+    "dtype", ["int64", "float32", "Int64", "int64[pyarrow]"]
+)
+def test_where_compact_replacement_preserves_receiver(dtype):
+    expected = pd.Series([1, 2, 3], dtype=dtype)
+    actual = xpd.Series([1, 2, 3], dtype=dtype)
+    cond = [False, True, False]
+    other = np.array(
+        [10, 30], dtype="float32" if dtype == "float32" else "int64"
+    )
+    if dtype in {"Int64", "int64[pyarrow]"}:
+        for source in (expected, actual):
+            with pytest.raises(IndexError):
+                source.where(cond, other, inplace=True)
+    else:
+        for source in (expected, actual):
+            assert source.where(cond, other, inplace=True) is source
+        assert actual._fsproxy_state is _State.FAST
+    assert_eq(expected, actual._fsproxy_slow)

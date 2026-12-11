@@ -2672,6 +2672,39 @@ def test_csv_category_uses_one_s3_object(
 @pytest.mark.skipif(
     not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
 )
+def test_csv_s3_category_older_single_get_api(tmp_path, monkeypatch):
+    import pylibcudf as plc
+
+    s3fs = pytest.importorskip("s3fs")
+    fs = s3fs.S3FileSystem(anon=True, skip_instance_cache=True)
+    monkeypatch.setattr("cudf.io.csv._kvikio_s3_filesystem", lambda _: fs)
+    monkeypatch.setattr(fs, "max_concurrency", 2, raising=False)
+    data = b"id,cat\n100,1.2-\n200,001\n"
+    path = tmp_path / "input.csv"
+    path.write_bytes(data)
+    uri = "s3://bucket/input.csv"
+    info = plc.io.SourceInfo
+    monkeypatch.setattr(
+        plc.io, "SourceInfo", lambda src: info([path] if src == [uri] else src)
+    )
+
+    # Some s3fs releases expose a multipart-upload concurrency setting but
+    # accept only the path in the regular whole-object read.
+    def cat_file(key):
+        assert key == "bucket/input.csv"
+        return data
+
+    monkeypatch.setattr(fs, "cat_file", cat_file)
+    with cudf.option_context(
+        "mode.pandas_compatible", True, "kvikio_remote_io", True
+    ):
+        actual = cudf.read_csv(uri, filesystem=fs, dtype=[int, "category"])
+    assert_eq(pd.read_csv(BytesIO(data), dtype={"cat": "category"}), actual)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 categorical inference"
+)
 @pytest.mark.parametrize("positional", [False, True])
 @pytest.mark.parametrize(
     "selection",

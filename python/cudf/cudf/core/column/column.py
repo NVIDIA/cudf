@@ -3258,9 +3258,12 @@ class ColumnBase(Serializable, BinaryOperand, Reducible):
                 other_col.dtype.kind != "f"
                 or self.dtype.kind != "f"
                 or other_col.dtype.itemsize <= self.dtype.itemsize
+                # Floating casts keep the validity mask. Compare NaN data as
+                # equal when checking that finite values round-trip.
                 or other_col.astype(self.dtype)
                 .astype(other_col.dtype)
-                .equals(other_col)
+                .nans_to_nulls()
+                .equals(other_col.nans_to_nulls())
             )
         ):
             common_dtype = self.dtype

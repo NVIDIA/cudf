@@ -125,3 +125,47 @@ def test_where_rejects_wider_arrow_decimal(scale):
     source = cudf.Series([Decimal("1")], dtype=dtype)
     with pytest.raises(NotImplementedError, match="wider precision"):
         source.where([False], Decimal("1000"))
+
+
+@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 labeled replacements")
+@pytest.mark.parametrize("inplace", [False, True])
+def test_where_aligns_pandas_series_replacement(inplace):
+    source = pd.Series([1, 2], index=["a", "b"])
+    other = pd.Series([10, 20], index=["b", "a"])
+    actual = cudf.from_pandas(source)
+    result = actual.where([False, False], other, inplace=inplace)
+    expected = source.where([False, False], other, inplace=inplace)
+    assert_eq(source if inplace else expected, actual if inplace else result)
+
+
+@pytest.mark.skipif(
+    not PANDAS_GE_31, reason="pandas 3.1 listlike replacements"
+)
+@pytest.mark.parametrize("other", [[10, 30], np.array([10, 30])])
+@pytest.mark.parametrize("inplace", [False, True])
+def test_where_compact_numeric_replacement(other, inplace):
+    source = pd.Series([1, 2, 3], dtype="int64")
+    actual = cudf.from_pandas(source)
+    if not inplace:
+        for obj in (source, actual):
+            with pytest.raises(ValueError):
+                obj.where([False, True, False], other)
+    else:
+        for obj in (source, actual):
+            obj.where([False, True, False], other, inplace=True)
+        assert_eq(source, actual)
+
+
+@pytest.mark.parametrize(
+    "number,expected_dtype", [(1.5, "float32"), (16777217.0, "float64")]
+)
+def test_where_float_roundtrip_keeps_valid_nan(number, expected_dtype):
+    source = cudf.Series([1, 2, 3], dtype="float32")
+    other = cudf.Series(
+        [float("nan"), None, number], dtype="float64", nan_as_null=False
+    )
+    result = source.where([False, False, False], other)
+    assert result.dtype == np.dtype(expected_dtype)
+    assert result._column.null_count == 1
+    assert np.isnan(result.iloc[0])
+    assert result.iloc[2] == number

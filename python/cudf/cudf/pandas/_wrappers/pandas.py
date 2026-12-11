@@ -370,6 +370,16 @@ def _Series_dtype(self):
     return _maybe_wrap_result(dtype, None)
 
 
+_series_where = _FunctionProxy(cudf.Series.where, pd.Series.where)
+
+
+@functools.wraps(pd.Series.where)
+def _Series_where(self, *args, **kwargs):
+    result = _series_where(self, *args, **kwargs)
+    # pandas returns the original object after an inplace update.
+    return self if kwargs.get("inplace") else result
+
+
 def _slow_to_fast_series(slow):
     # Series.array would wrap ordinary NumPy storage just to check this flag.
     if PANDAS_GE_31 and getattr(slow._values, "_readonly", False):
@@ -403,6 +413,7 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
+        "where": _Series_where,
         "__array__": array_method,
         "__array_function__": array_function_method,
         "__array_ufunc__": _FastSlowAttribute("__array_ufunc__"),

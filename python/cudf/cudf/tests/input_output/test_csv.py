@@ -1867,6 +1867,32 @@ def test_csv_writer_timezone_categorical_replacement(as_index, na_rep):
             assert frame.to_csv(na_rep=na_rep) == expected
 
 
+@pytest.mark.parametrize("terminator", ["-", ":|", "日-"])
+@pytest.mark.parametrize("chunksize", [None, 1])
+def test_csv_writer_datetime_custom_terminator(terminator, chunksize):
+    pdf = pd.DataFrame(
+        {
+            "時": pd.to_datetime(
+                ["2024-01-01", "2024-01-02 01:30"], format="mixed"
+            ),
+            "日:": ["ordinary", 'quoted"日'],
+        }
+    )
+    with cudf.option_context("mode.pandas_compatible", True):
+        result = cudf.from_pandas(pdf).to_csv(
+            index=False,
+            header=True,
+            lineterminator=terminator,
+            chunksize=chunksize,
+        )
+    assert result == pdf.to_csv(
+        index=False,
+        header=True,
+        lineterminator=terminator,
+        chunksize=chunksize,
+    )
+
+
 def test_csv_writer_datetime_data(tmp_path):
     pdf_df_fname = tmp_path / "pdf_df_2.csv"
     gdf_df_fname = tmp_path / "gdf_df_2.csv"
@@ -1929,21 +1955,12 @@ def test_csv_writer_terminator_sep(lineterminator, sep, cudf_mixed_dataframe):
 @pytest.mark.parametrize(
     "lineterminator", ["\r\n", "ABC", "\t\t", np.str_("\r\n")]
 )
-def test_csv_writer_multichar_terminator(lineterminator, cudf_mixed_dataframe):
-    df = cudf_mixed_dataframe
-
-    default_terminator_csv = StringIO()
-    df.to_csv(default_terminator_csv)
-
-    # Need to check manually since readers don't support
-    # multicharacter line terminators
-    expected = default_terminator_csv.getvalue().replace("\n", lineterminator)
-
-    buffer = StringIO()
-    df.to_csv(buffer, lineterminator=lineterminator)
-    got = buffer.getvalue()
-
-    assert_eq(expected, got)
+def test_csv_writer_multichar_terminator(
+    lineterminator, cudf_mixed_dataframe, pd_mixed_dataframe
+):
+    result = cudf_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    expected = pd_mixed_dataframe.to_csv(lineterminator=lineterminator)
+    assert result == expected
 
 
 @pytest.mark.parametrize(

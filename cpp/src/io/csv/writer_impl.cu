@@ -32,6 +32,7 @@
 #include <cudf/strings/detail/converters.hpp>
 #include <cudf/strings/detail/replace.hpp>
 #include <cudf/strings/detail/strings_children.cuh>
+#include <cudf/strings/detail/utf8.hpp>
 #include <cudf/strings/strings_column_view.hpp>
 #include <cudf/table/table.hpp>
 #include <cudf/utilities/concepts.hpp>
@@ -57,6 +58,7 @@
 #include <numeric>
 #include <sstream>
 #include <string>
+#include <string_view>
 #include <vector>
 
 namespace cudf {
@@ -209,7 +211,7 @@ void write_compressed_to_sink(data_sink* out_sink,
  */
 struct escape_strings_fn {
   column_device_view const d_column;
-  string_view const d_delimiter;  // check for column delimiter
+  string_view const d_delimiters;  // column delimiter followed by custom line terminators
   size_type* d_sizes{};
   char* d_chars{};
   cudf::detail::input_offsetalator d_offsets;
@@ -234,11 +236,10 @@ struct escape_strings_fn {
 
     auto const d_str = d_column.element<string_view>(idx);
 
-    // if quote, new-line or a column delimiter appear in the string
-    // the entire string must be double-quoted.
     bool const quote_row = thrust::any_of(
-      thrust::seq, d_str.begin(), d_str.end(), [d_delimiter = d_delimiter](auto chr) {
-        return chr == quote || chr == new_line || chr == d_delimiter[0];
+      thrust::seq, d_str.begin(), d_str.end(), [delimiters = d_delimiters](auto chr) {
+        return chr == quote || chr == new_line || chr == delimiters[0] ||
+               (delimiters.size_bytes() > 1 && delimiters.find(chr) != string_view::npos);
       });
 
     char* d_buffer  = d_chars ? d_chars + d_offsets[idx] : nullptr;
@@ -291,12 +292,13 @@ struct column_to_strings_fn {
       return std::make_unique<column>(column_v, stream_, mr_);
     }
 
-    // handle special characters: {delimiter, '\n', "} in row:
-    string_scalar delimiter{
-      std::string{options_.get_inter_column_delimiter()}, true, stream_, mr_.as_temporary()};
+    std::string delimiters{options_.get_inter_column_delimiter()};
+    auto const& terminator = options_.get_line_terminator();
+    if (terminator != "\n") { delimiters += terminator; }
+    string_scalar separators{delimiters, true, stream_, mr_.as_temporary()};
 
     auto d_column = column_device_view::create(column_v, stream_, mr_.as_temporary());
-    escape_strings_fn fn{*d_column, delimiter.value(stream_)};
+    escape_strings_fn fn{*d_column, separators.value(stream_)};
     auto [offsets_column, chars] =
       cudf::strings::detail::make_strings_children(fn, column_v.size(), stream_, mr_);
 
@@ -416,38 +418,49 @@ void write_chunked_begin(data_sink* out_sink,
     auto const delimiter  = options.get_inter_column_delimiter();
     auto const terminator = options.get_line_terminator();
 
+    auto const contains_terminator_character = [&terminator](std::string const& field) {
+      std::string_view remaining{terminator};
+      while (!remaining.empty()) {
+        auto const width = std::max(1, strings::detail::bytes_in_utf8_byte(remaining.front()));
+        auto const ch    = remaining.substr(0, width);
+        if (field.find(ch) != std::string::npos) { return true; }
+        remaining.remove_prefix(ch.size());
+      }
+      return false;
+    };
+
     // process header names:
     // - if the header name includes the delimiter or terminator character,
     //   it must be double-quoted
     // - if the header name includes a double-quote, it must be escaped
     //   with a 2nd double-quote
     std::stringstream ss;
-    std::transform(column_names.begin(),
-                   column_names.end(),
-                   std::ostream_iterator<std::string>(ss, std::string{delimiter}.c_str()),
-                   [delimiter, terminator](std::string name) {
-                     char const quote = '\"';
-                     if (name.empty() ||           // no header name
-                         name.front() == quote) {  // header already quoted
-                       return name;
-                     }
+    std::transform(
+      column_names.begin(),
+      column_names.end(),
+      std::ostream_iterator<std::string>(ss, std::string{delimiter}.c_str()),
+      [delimiter, &contains_terminator_character](std::string name) {
+        char const quote = '\"';
+        if (name.empty() ||           // no header name
+            name.front() == quote) {  // header already quoted
+          return name;
+        }
 
-                     // escape any quotes
-                     size_t pos = 0;
-                     while ((pos = name.find(quote, pos)) != name.npos) {
-                       name.insert(pos, 1, quote);
-                       pos += 2;
-                     }
+        // escape any quotes
+        size_t pos = 0;
+        while ((pos = name.find(quote, pos)) != name.npos) {
+          name.insert(pos, 1, quote);
+          pos += 2;
+        }
 
-                     // check if overall quotes are required
-                     if (std::any_of(name.begin(), name.end(), [&](auto const chr) {
-                           return chr == quote || chr == delimiter || chr == terminator.front();
-                         })) {
-                       name.insert(name.begin(), quote);
-                       name.insert(name.end(), quote);
-                     }
-                     return name;
-                   });
+        // check if overall quotes are required
+        if (name.find(quote) != std::string::npos || name.find(delimiter) != std::string::npos ||
+            name.find('\n') != std::string::npos || contains_terminator_character(name)) {
+          name.insert(name.begin(), quote);
+          name.insert(name.end(), quote);
+        }
+        return name;
+      });
 
     // add line terminator
     std::string header = ss.str();

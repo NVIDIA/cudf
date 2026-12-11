@@ -334,16 +334,22 @@ def test_resampler_tuple_warning_precedes_validation(key, warning_filter):
         assert_eq(expected, actual, check_freq=False)
 
 
-@pytest.mark.skipif(not PANDAS_GE_31, reason="pandas 3.1 resampler selection")
-def test_resampler_select_grouping_column():
+@pytest.mark.parametrize("compatible", [False, True])
+def test_resampler_select_grouping_column(compatible):
     pdf = pd.DataFrame(
-        {"t": pd.date_range("2024-01-01", periods=4), "a": [4, 1, 3, 2]}
+        {"t": pd.DatetimeIndex(["2024-01-01", "2024-01-03"]), "a": [4, 2]}
     )
-    with cudf.option_context("mode.pandas_compatible", True):
-        expected = pdf.resample("2D", on="t")
-        actual = cudf.from_pandas(pdf).resample("2D", on="t")
+    with (
+        cudf.option_context("mode.pandas_compatible", compatible),
+        pd.option_context("future.infer_freq_returns_offset", False)
+        if PANDAS_GE_31
+        else nullcontext(),
+    ):
+        expected = pdf.resample("D", on="t")
+        actual = cudf.from_pandas(pdf).resample("D", on="t")
         for keys in (["t", "a"], ["a"]):
-            assert_eq(expected[keys].agg("min"), actual[keys].agg("min"))
+            for op in ("min", "count"):
+                assert_eq(expected[keys].agg(op), actual[keys].agg(op))
         assert_eq(expected.agg("min"), actual.agg("min"))
 
 

@@ -6,7 +6,7 @@
 
 namespace cudf {
 join_match_context::join_match_context(table_view left_table,
-                                       std::unique_ptr<rmm::device_uvector<size_type>> match_counts,
+                                       std::unique_ptr<cuda::device_buffer<size_type>> match_counts,
                                        std::unique_ptr<detail::join_match_state> state)
   : _left_table{std::move(left_table)},
     _match_counts{std::move(match_counts)},

@@ -22,7 +22,7 @@ import static org.junit.jupiter.api.Assertions.assertThrows;
 import static org.junit.jupiter.params.provider.Arguments.arguments;
 
 /**
- * Join APIs taking a {@link CompiledExpression} condition do not support expressions produced by
+ * Most join APIs taking a {@link CompiledExpression} condition do not support expressions produced by
  * {@link ai.rapids.cudf.ast.AstExpression#compileJit()}.
  */
 public class TableJoinJitConditionTest extends CudfTestBase {
@@ -92,16 +92,7 @@ public class TableJoinJitConditionTest extends CudfTestBase {
                 f.jitCondition, NullEquality.UNEQUAL)),
         call("mixedLeftAntiJoinGatherMap",
             f -> Table.mixedLeftAntiJoinGatherMap(f.leftKeys, f.rightKeys, f.left, f.right,
-                f.jitCondition, NullEquality.UNEQUAL)),
-        call("filterJoinGatherMaps", f -> {
-          GatherMap[] maps = f.leftKeys.innerJoinGatherMaps(f.rightKeys, false);
-          try {
-            return Table.filterJoinGatherMaps(maps[0], maps[1], f.left, f.right,
-                f.jitCondition, JoinKind.INNER);
-          } finally {
-            closeResult(maps);
-          }
-        }));
+                f.jitCondition, NullEquality.UNEQUAL)));
   }
 
   private static Arguments call(String name, Function<Fixture, Object> call) {

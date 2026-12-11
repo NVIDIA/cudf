@@ -20,13 +20,27 @@ from slack_dm_test import slack_token
 ROOT = Path(__file__).parent
 
 
-def command(selection, mode, output_dir):
+def command(
+    selection, mode, output_dir, *, scope="explicit", reuse_evidence=False
+):
     if not isinstance(selection, dict):
         raise ValueError("scheduled selection must be an object")
-    numbers = selection.get("numbers")
-    validate_numbers(numbers)
+    if scope == "explicit":
+        numbers = selection.get("numbers")
+        validate_numbers(numbers)
+        sources = ["--numbers", *map(str, numbers)]
+    elif scope == "all-open-prs":
+        sources = ["--all-open-prs"]
+    else:
+        raise ValueError("unknown tracking scope")
     if mode not in {"preview", "refresh", "dm", "rehearsal"}:
         raise ValueError("unknown tracking mode")
+    if reuse_evidence and (
+        scope != "all-open-prs" or mode not in {"preview", "refresh"}
+    ):
+        raise ValueError(
+            "evidence reuse requires all-open-prs preview or refresh"
+        )
     if mode == "rehearsal":
         return [
             sys.executable,
@@ -38,11 +52,12 @@ def command(selection, mode, output_dir):
     result = [
         sys.executable,
         str(ROOT / "track.py"),
-        "--numbers",
-        *map(str, numbers),
+        *sources,
         "--output-dir",
         str(output_dir),
     ]
+    if reuse_evidence:
+        result.append("--reuse-evidence")
     if mode in {"refresh", "dm"}:
         result.append("--apply")
     if mode == "dm":
@@ -60,11 +75,19 @@ def main():
         choices=["preview", "refresh", "dm", "rehearsal"],
         default="preview",
     )
+    parser.add_argument(
+        "--scope", choices=["explicit", "all-open-prs"], default="explicit"
+    )
     parser.add_argument("--output-dir", type=Path, required=True)
+    parser.add_argument("--reuse-evidence", action="store_true")
     args = parser.parse_args()
     try:
         selected = command(
-            json.loads(args.selection.read_text()), args.mode, args.output_dir
+            json.loads(args.selection.read_text()),
+            args.mode,
+            args.output_dir,
+            scope=args.scope,
+            reuse_evidence=args.reuse_evidence,
         )
     except ValueError:
         parser.error("Invalid tracking selection configuration")

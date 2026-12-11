@@ -1,4 +1,4 @@
-# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES.
+# SPDX-FileCopyrightText: Copyright (c) 2025-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
 # SPDX-License-Identifier: Apache-2.0
 from __future__ import annotations
 
@@ -15,7 +15,7 @@ from cudf_polars.streaming.base import PartitionInfo
 
 def test_partition_info_rich_repr() -> None:
     console = rich.console.Console(file=io.StringIO())
-    pi = PartitionInfo(count=1, partitioned_on=())
+    pi = PartitionInfo(count=1)
 
     rich.pretty.pprint(pi, console=console)
 

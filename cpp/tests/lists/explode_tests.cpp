@@ -9,6 +9,7 @@
 #include <cudf_test/table_utilities.hpp>
 #include <cudf_test/type_lists.hpp>
 
+#include <cudf/copying.hpp>
 #include <cudf/detail/iterator.cuh>
 #include <cudf/lists/explode.hpp>
 #include <cudf/null_mask.hpp>
@@ -1150,4 +1151,22 @@ TEST_F(ExplodeOuterTest, SlicedList)
 
   auto pos_ret = cudf::explode_outer_position(sliced_t[0], 0);
   CUDF_TEST_EXPECT_TABLES_EQUAL(pos_ret->view(), pos_expected);
+}
+
+TEST_F(ExplodeOuterTest, SlicedEmptyAndNullLists)
+{
+  LCW lists({{90, 91}, {90}, {90}, {90}, {90}, {90}, {90}, {10}, {}, {}, {30}, {99}},
+            cudf::test::iterators::null_at(9));
+  FCW ids{-1, -1, -1, -1, -1, -1, -1, 100, 200, 300, 400, -1};
+  auto const input = cudf::slice(cudf::table_view{{lists, ids}}, {7, 11}).front();
+
+  FCW expected_values({10, 0, 0, 30}, {1, 0, 0, 1});
+  FCW expected_ids{100, 200, 300, 400};
+  cudf::table_view expected{{expected_values, expected_ids}};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::explode_outer(input, 0)->view(), expected);
+
+  FCW expected_positions({0, 0, 0, 0}, {1, 0, 0, 1});
+  cudf::table_view expected_with_positions{{expected_positions, expected_values, expected_ids}};
+  CUDF_TEST_EXPECT_TABLES_EQUAL(cudf::explode_outer_position(input, 0)->view(),
+                                expected_with_positions);
 }

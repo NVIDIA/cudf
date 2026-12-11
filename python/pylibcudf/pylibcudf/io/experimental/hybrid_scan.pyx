@@ -205,6 +205,8 @@ cdef class HybridScanMetadata:
         # Keep every metadata alive until the combine call returns
         metadatas = list(metadatas)
         for metadata in metadatas:
+            if metadata is None:
+                raise TypeError("metadatas must not contain None")
             handles.push_back(metadata.c_obj.get())
         with nogil:
             result.c_obj = hybrid_scan_metadata_combine(handles)

@@ -816,6 +816,11 @@ std::unique_ptr<column> from_arrow_host_column(
  *
  * Each child of the input struct will be the columns of the resulting table_view.
  *
+ * @pre Validity bitmaps, including those of nested arrays, must be aligned to
+ * `alignof(cudf::bitmask_type)` and provide storage for complete `cudf::bitmask_type`
+ * words covering the array's offset and length. Minimally byte-sized Arrow bitmaps
+ * without this padding are not supported by the borrowed cuDF views.
+ *
  * @note The custom deleter used for the unique_ptr to the table_view maintains ownership
  * over any memory which is allocated, such as converting boolean columns from the bitmap
  * used by Arrow to the 1-byte per value for cudf.
@@ -825,6 +830,8 @@ std::unique_ptr<column> from_arrow_host_column(
  * on it with the event. Resolving an unknown null count (`null_count == -1`) for a
  * non-empty array with a validity bitmap synchronizes the stream to read the count,
  * including for nested arrays. Validity bitmaps of dictionary keys are ignored.
+ * Imports that require this synchronization must be performed outside CUDA Graph
+ * capture; resolve unknown null counts before capture if importing during capture.
  *
  * @param schema `ArrowSchema` pointer to object describing the type of the device array
  * @param input `ArrowDeviceArray` pointer to object owning the Arrow data
@@ -855,6 +862,11 @@ unique_table_view_t from_arrow_device(
  *
  * @throws std::overflow_error if the input arrow object exceeds the column size limit.
  *
+ * @pre Validity bitmaps, including those of nested arrays, must be aligned to
+ * `alignof(cudf::bitmask_type)` and provide storage for complete `cudf::bitmask_type`
+ * words covering the array's offset and length. Minimally byte-sized Arrow bitmaps
+ * without this padding are not supported by the borrowed cuDF views.
+ *
  * @note The custom deleter used for the unique_ptr to the table_view maintains ownership
  * over any memory which is allocated, such as converting boolean columns from the bitmap
  * used by Arrow to the 1-byte per value for cudf.
@@ -864,6 +876,8 @@ unique_table_view_t from_arrow_device(
  * on it with the event. Resolving an unknown null count (`null_count == -1`) for a
  * non-empty array with a validity bitmap synchronizes the stream to read the count,
  * including for nested arrays. Validity bitmaps of dictionary keys are ignored.
+ * Imports that require this synchronization must be performed outside CUDA Graph
+ * capture; resolve unknown null counts before capture if importing during capture.
  *
  * @param schema `ArrowSchema` pointer to object describing the type of the device array
  * @param input `ArrowDeviceArray` pointer to object owning the Arrow data

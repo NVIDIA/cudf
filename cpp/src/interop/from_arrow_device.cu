@@ -412,7 +412,7 @@ dispatch_tuple_t get_column(ArrowSchemaView* schema,
       static_cast<size_type>(input->offset),
       static_cast<size_type>(input->offset + input->length),
       stream,
-      mr);
+      mr.as_temporary());
     input = &normalized;
   }
 

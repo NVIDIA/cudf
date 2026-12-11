@@ -57,3 +57,42 @@ def test_merge_multiindex_matches_numpy_nan_and_null(
     assert column_gpu._data["key1"].null_count == original_column_null_count
     assert actual._data["key1"].null_count == 0
     assert actual._data["key1"].nan_count == 1
+
+
+@pytest.mark.parametrize("index_side", ["left", "right"])
+@pytest.mark.parametrize("how", ["inner", "left", "right", "outer"])
+@pytest.mark.parametrize("size", [0, 2])
+def test_mixed_merge_with_empty_column_keys(index_side, how, size):
+    keys = ["k1", "k2"]
+    empty = pd.DataFrame(
+        {"k1": pd.Series([], dtype=str), "k2": pd.Series([], dtype="int64")},
+        index=pd.Index([], dtype="int32", name="empty"),
+    )
+    indexed = pd.DataFrame(
+        {"data": [10, 20][:size]},
+        index=pd.MultiIndex.from_arrays(
+            [
+                pd.Series(["a", "b"][:size], dtype=str),
+                pd.Series([1, 2][:size], dtype="int64"),
+            ],
+            names=keys,
+        ),
+    )
+    if index_side == "right":
+        left, right, kwargs = (
+            empty,
+            indexed,
+            {"left_on": keys, "right_index": True},
+        )
+    else:
+        left, right, kwargs = (
+            indexed,
+            empty,
+            {"right_on": keys, "left_index": True},
+        )
+    expected = left.merge(right, how=how, **kwargs)
+    actual = cudf.from_pandas(left).merge(
+        cudf.from_pandas(right), how=how, **kwargs
+    )
+    assert_eq(expected.index, actual.index)
+    assert actual.index.names == expected.index.names

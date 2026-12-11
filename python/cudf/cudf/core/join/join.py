@@ -473,26 +473,26 @@ class Merge:
             )
         data, index = self._merge_results(left_result, right_result)
         if (
-            PANDAS_GE_31
-            and self.how in {"left", "right", "outer"}
+            self.how in {"inner", "left", "right", "outer"}
             and self._left_index_flag != self._right_index_flag
         ):
             if self._right_index_flag:
                 source, opposite = self.lhs, self.rhs
+                indexed_result, source_side = right_result, "left"
                 rows, unmatched = left_rows, self._left_unmatched
             else:
                 source, opposite = self.rhs, self.lhs
+                indexed_result, source_side = left_result, "right"
                 rows, unmatched = right_rows, self._right_unmatched
-            if (
-                unmatched
-                and len(source)
-                and isinstance(opposite.index, cudf.MultiIndex)
-            ):
-                # pandas takes -1 as the last source index label in a
-                # mixed MultiIndex join, even though data cells stay null.
-                index = source.index._gather(
-                    rows.clip(-1, None), check_bounds=False
-                )
+            if isinstance(opposite.index, cudf.MultiIndex):
+                if not len(source) and self.how != source_side:
+                    index = indexed_result.index
+                elif PANDAS_GE_31 and unmatched and len(source):
+                    # pandas takes -1 as the last source index label in a
+                    # mixed MultiIndex join, even though data cells stay null.
+                    index = source.index._gather(
+                        rows.clip(-1, None), check_bounds=False
+                    )
             del rows
         if self.how != "cross":
             del left_rows, right_rows

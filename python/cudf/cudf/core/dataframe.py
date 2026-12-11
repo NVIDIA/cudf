@@ -5400,6 +5400,12 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
                 lsuffix if lsuffix is not no_default else "",
                 rsuffix if rsuffix is not no_default else "",
             )
+        if legacy_suffixes:
+            _warn_pandas_31_deprecation(
+                "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
+                "deprecated and will be removed in a future version. "
+                "Use the 'suffixes' keyword instead."
+            )
         if on is not None:
             raise NotImplementedError("The on parameter is not yet supported")
         elif validate is not None:
@@ -5428,13 +5434,11 @@ class DataFrame(IndexedFrame, GetAttrGetItemMixin):
             and isinstance(other_pd_cols, pd.CategoricalIndex)
             and self_pd_cols.dtype == other_pd_cols.dtype
         ):
-            df.columns = self_pd_cols.append(other_pd_cols)
-        if legacy_suffixes:
-            _warn_pandas_31_deprecation(
-                "The 'lsuffix' and 'rsuffix' keywords in DataFrame.join are "
-                "deprecated and will be removed in a future version. "
-                "Use the 'suffixes' keyword instead."
-            )
+            combined = self_pd_cols.append(other_pd_cols)
+            if combined.astype(object).equals(df.columns.astype(object)):
+                df.columns = combined
+            else:
+                df.columns = df.columns.rename(combined.name)
         return df
 
     @_performance_tracking

@@ -16,9 +16,9 @@ import pandas as pd
 # I suspect it relates to pyarrow's pandas-shim that gets imported
 # with this module https://github.com/NVIDIA/cudf/issues/14521#issue-2015198786
 import pyarrow.dataset as ds  # noqa: F401
-from pandas._libs import lib
 from pandas._libs.tslibs import offsets as liboffsets
 from pandas._testing import at, getitem, iat, iloc, loc, setitem
+from pandas.api.extensions import no_default
 from pandas.compat._optional import import_optional_dependency
 from pandas.io.excel._openpyxl import OpenpyxlWriter as pd_OpenpyxlWriter
 from pandas.io.excel._xlsxwriter import XlsxWriter as pd_XlsxWriter
@@ -223,7 +223,20 @@ _CategoricalAccessor = make_intermediate_proxy_type(
 )
 
 
-def _fast_astype(frame, dtype, copy=lib.no_default, errors="raise"):
+def _can_parse_legacy_duration_clock(col, target):
+    dtype = col.dtype
+    if isinstance(dtype, pd.StringDtype):
+        if dtype.storage != "pyarrow" and target.pyarrow_dtype.unit != "ns":
+            return False
+    elif not isinstance(dtype, pd.ArrowDtype):
+        return False
+    # Five day digits fit in nanoseconds. Negative day-and-clock strings
+    # use different sign rules in the legacy GPU and pandas parsers.
+    pattern = r"[0-9]{1,5} days ([01][0-9]|2[0-3]):[0-5][0-9]:[0-5][0-9]\Z"
+    return col.matches_re(pattern, 0).all()
+
+
+def _fast_astype(frame, dtype, copy=no_default, errors="raise"):
     if not PANDAS_GE_31:
         # The older native parser accepts a restricted strptime format and
         # can silently parse other Arrow duration strings as zero.
@@ -235,6 +248,7 @@ def _fast_astype(frame, dtype, copy=lib.no_default, errors="raise"):
                 columns = (frame._data[name],) if mapping else frame._columns
                 if any(
                     isinstance(col, cudf.core.column.StringColumn)
+                    and not _can_parse_legacy_duration_clock(col, target)
                     for col in columns
                 ):
                     raise NotImplementedError(

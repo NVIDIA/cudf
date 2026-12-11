@@ -21,7 +21,9 @@ pd = xpd._fsproxy_slow
 )
 @pytest.mark.parametrize("dtype", [None, "datetime64[ns]"])
 @pytest.mark.parametrize("fraction", ["0000000", "000000001", "1234567891"])
-def test_high_precision_datetime_constructor(box, dtype, fraction, monkeypatch):
+def test_high_precision_datetime_constructor(
+    box, dtype, fraction, monkeypatch
+):
     values = box(
         [
             f"2017-01-01 12:00:00.{fraction}",

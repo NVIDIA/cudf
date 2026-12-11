@@ -54,6 +54,7 @@ if TYPE_CHECKING:
 
     from cudf_streaming.table_chunk import AvailableTableChunk
     from rapidsmpf.communicator.communicator import Communicator
+    from rapidsmpf.memory.reservation_events import ReservationContext
     from rapidsmpf.streaming.core.channel import Channel
     from rapidsmpf.streaming.core.context import Context
 
@@ -83,11 +84,14 @@ async def _gather_right(
     channel: Channel[TableChunk],
     *,
     collective_id: int,
+    reservation_context: ReservationContext | None,
 ) -> ChunkStore:
     """Gather right chunks into registered spillable storage in rank order."""
     store = ChunkStore(context)
     try:
-        async with AllGatherManager(context, comm, collective_id) as allgather:
+        async with AllGatherManager(
+            context, comm, collective_id, reservation_context=reservation_context
+        ) as allgather:
             with allgather.inserting() as inserter:
                 while (msg := await channel.recv(context)) is not None:
                     await inserter.insert(
@@ -375,7 +379,13 @@ class _AsofCursor:
     ) -> AvailableTableChunk | None:
         """Make one right chunk available and discard rows with null time."""
         chunk, _ = await make_table_chunks_available_or_wait(
-            self.context, chunk, reserve_extra=0, net_memory_delta=0
+            self.context,
+            chunk,
+            reserve_extra=0,
+            net_memory_delta=0,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ASOF_PREPARE_RIGHT
+            ),
         )
         if not chunk.shape[0]:
             return None
@@ -675,7 +685,14 @@ class _AsofCursor:
             self._left_endpoint_chunk,
         )
         stream = self.ir_context.get_cuda_stream()
-        async with AllGatherManager(self.context, comm, collective_id) as allgather:
+        async with AllGatherManager(
+            self.context,
+            comm,
+            collective_id,
+            reservation_context=self.ir_context.maybe_reservation_context(
+                ReservationSite.ENDPOINTS_ALLGATHER
+            ),
+        ) as allgather:
             with allgather.inserting() as inserter:
                 await inserter.insert(comm.rank, local)
             gathered = await allgather.extract_concatenated(
@@ -756,7 +773,13 @@ class _AsofCursor:
             if not self.right_order.validate:
                 continue
             chunk, _ = await make_table_chunks_available_or_wait(
-                self.context, packed_chunk, reserve_extra=0, net_memory_delta=0
+                self.context,
+                packed_chunk,
+                reserve_extra=0,
+                net_memory_delta=0,
+                reservation_context=self.ir_context.maybe_reservation_context(
+                    ReservationSite.ASOF_VALIDATE_ORDER
+                ),
             )
             keys = self._keys(chunk.table_view(), self.right_indices)
             if keys.columns()[-1].null_count():
@@ -859,7 +882,13 @@ async def asof_join_actor(
                 # TODO: For large right inputs, use sparse exchange to send each rank
                 # its needed right rows and predecessor state instead of broadcasting.
                 right_store = await _gather_right(
-                    context, comm, ch_right, collective_id=right_gather_id
+                    context,
+                    comm,
+                    ch_right,
+                    collective_id=right_gather_id,
+                    reservation_context=ir_context.maybe_reservation_context(
+                        ReservationSite.BROADCAST_ALLGATHER
+                    ),
                 )
                 right_source = _iter_buffered_chunks(context, right_store)
             output_metadata = ChannelMetadata(
@@ -900,7 +929,13 @@ async def asof_join_actor(
                     while (msg := await ch_left.recv(context)) is not None:
                         chunk = TableChunk.from_message(msg, br=context.br())
                         chunk, _ = await make_table_chunks_available_or_wait(
-                            context, chunk, reserve_extra=0, net_memory_delta=0
+                            context,
+                            chunk,
+                            reserve_extra=0,
+                            net_memory_delta=0,
+                            reservation_context=ir_context.maybe_reservation_context(
+                                ReservationSite.ASOF_RESTORE_LEFT
+                            ),
                         )
                         if has_payload:
                             result = await cursor.probe(chunk)

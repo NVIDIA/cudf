@@ -21,6 +21,7 @@ class ReservationSite(StrEnum):
     ALLGATHER_REDUCE = "allgather.reduce"
     ASOF_PREPARE_RIGHT = "asof.prepare.right"
     ASOF_PROBE = "asof.probe"
+    ASOF_RESTORE_LEFT = "asof.restore.left"
     ASOF_VALIDATE_ORDER = "asof.validate.order"
     BOUNDARIES_ALLGATHER = "boundaries.allgather"
     BROADCAST_ALLGATHER = "broadcast.allgather"

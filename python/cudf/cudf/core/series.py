@@ -23,6 +23,7 @@ from cudf.api.extensions import no_default
 from cudf.api.types import (
     _is_scalar_or_zero_d_array,
     is_dict_like,
+    is_float,
     is_integer,
     is_scalar,
 )
@@ -64,6 +65,7 @@ from cudf.core.resample import SeriesResampler
 from cudf.core.single_column_frame import SingleColumnFrame
 from cudf.core.udf.mlir_backend.scalar_function import SeriesApplyKernel
 from cudf.utils import docutils
+from cudf.utils._warnings import _warn_pandas_31_deprecation
 from cudf.utils.docutils import copy_docstring
 from cudf.utils.dtypes import (
     DEFAULT_STRING_DTYPE,
@@ -86,6 +88,7 @@ if TYPE_CHECKING:
         Axis,
         DataFrameOrSeries,
         Dtype,
+        NoDefault,
         ScalarLike,
     )
     from cudf.core.dataframe import DataFrame
@@ -287,11 +290,17 @@ class _SeriesLocIndexer(_FrameIndexer):
     @_performance_tracking
     def __getitem__(self, arg: Any) -> ScalarLike | DataFrameOrSeries:
         if not isinstance(self._frame.index, cudf.MultiIndex):
+            key = indexing_utils.destructure_series_loc_indexer(
+                arg, self._frame
+            )
+            if isinstance(self._frame.index, RangeIndex) and (
+                is_integer(key) or is_float(key)
+            ):
+                # A RangeIndex already determines the position on the host.
+                position = self._frame.index.get_loc(key)
+                return self._frame._column.element_indexing(position)
             indexing_spec = indexing_utils.parse_row_loc_indexer(
-                indexing_utils.destructure_series_loc_indexer(
-                    arg, self._frame
-                ),
-                self._frame.index,
+                key, self._frame.index
             )
             return self._frame._getitem_preprocessed(indexing_spec)
 
@@ -812,7 +821,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         index=None,
         columns=None,
         level=None,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         errors: Literal["ignore", "raise"] = "raise",
     ) -> Self | None:
         if axis == 1:
@@ -1087,9 +1096,10 @@ class Series(SingleColumnFrame, IndexedFrame):
         level=None,
         drop: bool = False,
         name=no_default,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         allow_duplicates: bool = False,
     ) -> Self | None:
+        inplace = self._check_inplace_deprecation(inplace, "reset_index")
         if not drop and inplace:
             raise TypeError(
                 "Cannot reset_index inplace on a Series to create a DataFrame"
@@ -1714,7 +1724,7 @@ class Series(SingleColumnFrame, IndexedFrame):
     def dropna(
         self,
         axis: Axis = 0,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         how: Literal["any", "all"] | None = None,
         ignore_index: bool = False,
     ) -> Self | None:
@@ -1769,7 +1779,7 @@ class Series(SingleColumnFrame, IndexedFrame):
 
         Keep the Series with valid entries in the same variable.
 
-        >>> ser.dropna(inplace=True)
+        >>> ser = ser.dropna()
         >>> ser
         0    1
         1    2
@@ -1789,6 +1799,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         2    abc
         dtype: str
         """
+        inplace = self._check_inplace_deprecation(inplace, "dropna")
         if axis not in (0, "index"):
             raise ValueError(
                 "Series.dropna supports only one axis to drop values from"
@@ -1805,7 +1816,7 @@ class Series(SingleColumnFrame, IndexedFrame):
     def drop_duplicates(
         self,
         keep: Literal["first", "last", False] = "first",
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         ignore_index: bool = False,
     ) -> Self | None:
         """
@@ -1869,13 +1880,14 @@ class Series(SingleColumnFrame, IndexedFrame):
         of duplicated entries. Setting the value of 'inplace' to
         `True` performs the operation inplace and returns `None`.
 
-        >>> s.drop_duplicates(keep=False, inplace=True)
+        >>> s = s.drop_duplicates(keep=False)
         >>> s
         1       cow
         3    beetle
         5     hippo
         Name: animal, dtype: str
         """
+        inplace = self._check_inplace_deprecation(inplace, "drop_duplicates")
         result = super().drop_duplicates(keep=keep, ignore_index=ignore_index)
 
         return self._mimic_inplace(result, inplace=inplace)
@@ -2223,7 +2235,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         axis: Axis = 0,
         level=None,
         ascending: bool | Iterable[bool] = True,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         kind: str = "quicksort",  # type: ignore[valid-type]
         na_position: Literal["first", "last"] = "last",
         sort_remaining: bool = True,
@@ -2232,11 +2244,11 @@ class Series(SingleColumnFrame, IndexedFrame):
     ) -> Self | None:
         if axis not in (0, "index"):
             raise ValueError("Only axis=0 is valid for Series.")
-        return super().sort_index(  # type: ignore[call-overload]
+        return super().sort_index(
             axis=axis,
             level=level,
             ascending=ascending,
-            inplace=inplace,
+            inplace=inplace,  # type: ignore[arg-type]
             kind=kind,
             na_position=na_position,
             sort_remaining=sort_remaining,
@@ -2249,7 +2261,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         self,
         axis: Axis = 0,
         ascending: bool | Iterable[bool] = True,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         kind: str = "quicksort",  # type: ignore[valid-type]
         na_position: Literal["first", "last"] = "last",
         ignore_index: bool = False,
@@ -3537,6 +3549,12 @@ class Series(SingleColumnFrame, IndexedFrame):
         exclude=None,
     ) -> Self:
         """{docstring}"""
+        if include is not None or exclude is not None:
+            _warn_pandas_31_deprecation(
+                "The 'include' and 'exclude' arguments are deprecated for "
+                "Series.describe and will be removed in a future version. "
+                "These arguments have no effect on Series and will be removed."
+            )
         if cudf.get_option("mode.pandas_compatible") and not (
             is_dtype_obj_numeric(self.dtype) and self.dtype.kind != "b"
         ):
@@ -3734,7 +3752,7 @@ class Series(SingleColumnFrame, IndexedFrame):
         index=None,
         axis=None,
         copy: bool = True,
-        inplace: bool = False,
+        inplace: bool | NoDefault = no_default,
         level=None,
         errors: Literal["ignore", "raise"] = "ignore",
     ):
@@ -3791,7 +3809,7 @@ class Series(SingleColumnFrame, IndexedFrame):
 
             - Supports scalar values only for changing name attribute
         """
-        if inplace is not False:
+        if inplace is not no_default and inplace is not False:
             raise NotImplementedError("inplace is currently not supported.")
         if level is not None:
             raise NotImplementedError("level is currently not supported.")
@@ -3801,6 +3819,7 @@ class Series(SingleColumnFrame, IndexedFrame):
             raise NotImplementedError(
                 ".rename does not currently support relabeling the index."
             )
+        self._check_inplace_deprecation(inplace, "rename")
         out_data = self._data.copy(deep=copy)
         out = Series._from_data(out_data, self.index, name=index)
         self._propagate_metadata(out)

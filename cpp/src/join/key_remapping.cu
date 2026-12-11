@@ -380,12 +380,10 @@ class key_remap_table : public key_remap_table_interface {
       return std::make_unique<cuda::device_buffer<cudf::size_type>>(stream, mr.get_output_mr());
     }
 
-    auto const temp_mr = cudf::get_current_device_resource_ref();
-
     if (this->_right.num_rows() == 0) {
       auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
         stream, mr.get_output_mr(), left_num_rows, cuda::no_init);
-      thrust::fill(rmm::exec_policy_nosync(stream, temp_mr),
+      thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                    result->begin(),
                    result->end(),
                    cudf::JoinNoMatch);
@@ -398,7 +396,7 @@ class key_remap_table : public key_remap_table_interface {
       cuda::make_transform_output_iterator(result->begin(), extract_index{});
 
     auto preprocessed_left =
-      cudf::detail::row::equality::preprocessed_table::create(left_keys, stream, temp_mr);
+      cudf::detail::row::equality::preprocessed_table::create(left_keys, stream, mr.as_temporary());
 
     if (cudf::detail::is_primitive_row_op_compatible(_right)) {
       auto const d_hasher = cudf::detail::row::primitive::row_hasher{
@@ -414,7 +412,7 @@ class key_remap_table : public key_remap_table_interface {
                    left_keys,
                    output_begin,
                    stream,
-                   cudf::get_current_device_resource_ref());
+                   mr);
     } else {
       auto const two_table_equal =
         cudf::detail::row::equality::two_table_comparator(preprocessed_left, _preprocessed_right);
@@ -430,21 +428,13 @@ class key_remap_table : public key_remap_table_interface {
       if (_right_has_nested_columns) {
         auto const device_comparator = two_table_equal.equal_to<true>(
           cudf::nullate::DYNAMIC{HAS_NULLS}, _compare_nulls, physical_comparator{});
-        find_matches(iter,
-                     probe_comparator{device_comparator},
-                     left_keys,
-                     output_begin,
-                     stream,
-                     cudf::get_current_device_resource_ref());
+        find_matches(
+          iter, probe_comparator{device_comparator}, left_keys, output_begin, stream, mr);
       } else {
         auto const device_comparator = two_table_equal.equal_to<false>(
           cudf::nullate::DYNAMIC{HAS_NULLS}, _compare_nulls, physical_comparator{});
-        find_matches(iter,
-                     probe_comparator{device_comparator},
-                     left_keys,
-                     output_begin,
-                     stream,
-                     cudf::get_current_device_resource_ref());
+        find_matches(
+          iter, probe_comparator{device_comparator}, left_keys, output_begin, stream, mr);
       }
     }
     return result;
@@ -482,7 +472,7 @@ class key_remap_table : public key_remap_table_interface {
     } else {
       auto stencil = cuda::counting_iterator<cudf::size_type>{0};
       auto const row_bitmask =
-        cudf::detail::bitmask_and(left_keys, stream, mr.get_temporary_mr()).first;
+        cudf::detail::bitmask_and(left_keys, stream, mr.as_temporary()).first;
       auto const pred = row_is_valid{row_bitmask.data()};
 
       _hash_table.find_if_async(iter,
@@ -614,7 +604,7 @@ class key_remapping_impl {
     if (_table == nullptr) {
       auto result = std::make_unique<cuda::device_buffer<cudf::size_type>>(
         stream, mr.get_output_mr(), keys.num_rows(), cuda::no_init);
-      thrust::fill(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+      thrust::fill(cudf::detail::exec_policy_nosync(stream, mr),
                    result->begin(),
                    result->end(),
                    cudf::JoinNoMatch);
@@ -678,7 +668,7 @@ std::unique_ptr<cudf::column> remap_keys_internal(detail::key_remapping_impl con
 
   if (indices->size() == 0) { return cudf::make_empty_column(cudf::type_id::INT32); }
 
-  thrust::replace(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::replace(cudf::detail::exec_policy_nosync(stream, mr),
                   indices->begin(),
                   indices->end(),
                   cudf::JoinNoMatch,

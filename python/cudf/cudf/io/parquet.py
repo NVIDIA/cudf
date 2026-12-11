@@ -1825,8 +1825,20 @@ def to_parquet(
             and get_option("mode.pandas_compatible")
             and df._num_columns == 0
         )
-        if empty_column_frame and filesystem is not None and storage_options:
-            raise ValueError("Cannot combine filesystem and storage_options")
+        if engine == "pyarrow" and storage_options:
+            if filesystem is not None:
+                raise ValueError(
+                    "Cannot combine filesystem and storage_options"
+                )
+            if not empty_column_frame:
+                path = ioutils.stringify_pathlike(path)
+                if isinstance(path, str):
+                    from fsspec.core import url_to_fs
+
+                    # Use the same endpoint for schema inspection and for the
+                    # write, including the first fragment of a new dataset.
+                    filesystem, path = url_to_fs(path, **storage_options)
+                    storage_options = None
         use_dataset_writer = False
         if empty_column_frame and kwargs:
             from pyarrow.dataset import write_dataset

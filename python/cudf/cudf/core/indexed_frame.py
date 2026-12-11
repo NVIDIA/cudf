@@ -318,9 +318,9 @@ class _FrameIndexer:
         if columns_df is not None:
             new_columns = {
                 col: _append_new_row(
-                    self._frame._data[col], value, warn_if_cast=True
+                    self._frame._data[col], item, warn_if_cast=True
                 )
-                for col in columns_df._column_names
+                for col, item in zip(columns_df._column_names, value)
             }
         elif column is not None:
             new_columns = {

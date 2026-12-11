@@ -28,14 +28,30 @@ pd = xpd._fsproxy_slow
         pd.ArrowDtype(pa.string()),
     ],
 )
-def test_loc_expansion_retains_string_metadata(dtype):
+def test_loc_expansion_retains_string_metadata(dtype, monkeypatch):
     expected = pd.Series(["a", "b", "c"], dtype=dtype)
     actual = xpd.Series(["a", "b", "c"], dtype=dtype)
     expected.loc[3] = "d"
-    actual.loc[3] = "d"
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[3] = "d"
     assert_eq(expected, actual._fsproxy_slow)
     expected_frame = pd.DataFrame({"a": expected.iloc[:3]})
     actual_frame = xpd.DataFrame({"a": xpd.Series(expected.iloc[:3])})
     expected_frame.loc[3] = ["d"]
-    actual_frame.loc[3] = ["d"]
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual_frame.loc[3] = ["d"]
     assert_eq(expected_frame, actual_frame._fsproxy_slow)
+
+def test_loc_append_list_preserves_columns_and_validates_length(monkeypatch):
+    actual = xpd.DataFrame({"a": [1], "b": ["one"]})
+    expected = pd.DataFrame({"a": [1], "b": ["one"]})
+    expected.loc[1] = [2, "two"]
+    with monkeypatch.context() as context:
+        context.setenv("CUDF_PANDAS_FAIL_ON_FALLBACK", "1")
+        actual.loc[1] = [2, "two"]
+    assert_eq(expected, actual._fsproxy_slow)
+    with pytest.raises(ValueError, match="mismatched columns"):
+        actual.loc[2] = [3]
+    assert_eq(expected, actual._fsproxy_slow)

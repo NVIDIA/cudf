@@ -480,7 +480,22 @@ class _DataFrameLocIndexer(_DataFrameIndexer):
                     # TODO: There is a potential bug here if the inplace modifications
                     # done above fail half-way we are left with a partially modified
                     # frame. Need to handle this case better.
-                    self.append_new_row(key, value, columns_df=columns_df)
+                    self.append_new_row(
+                        key, itertools.repeat(value), columns_df=columns_df
+                    )
+
+            elif (
+                row_only
+                and is_scalar(key[0])
+                and isinstance(value, (list, tuple))
+                and key[0] not in self._frame.index
+                and all(is_scalar(item) for item in value)
+            ):
+                if not columns_df._num_columns:
+                    raise ValueError("cannot set a frame with no defined columns")
+                if len(value) != columns_df._num_columns:
+                    raise ValueError("cannot set a row with mismatched columns")
+                self.append_new_row(key, value, columns_df=columns_df)
 
             elif isinstance(value, cudf.DataFrame):
                 if value.shape != self._frame.loc[key[0]].shape:

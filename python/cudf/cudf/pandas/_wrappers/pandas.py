@@ -417,38 +417,65 @@ def _ExcelWriter__init__(self, *args, **kwargs):
     pass
 
 
-def _slow_to_fast_dataframe(slow):
-    if any(
-        isinstance(dtype, np.dtype) and not dtype.isnative
-        for dtype in slow.dtypes
+# Importing values explicitly is safe. An implicit transfer can change the
+# result of a later pandas operation that relies on frequency or UTC storage.
+def _check_pandas_datetime_dtype(dtype):
+    if isinstance(dtype, pd.CategoricalDtype) and dtype.categories is not None:
+        dtype = dtype.categories.dtype
+    if (
+        isinstance(dtype, pd.DatetimeTZDtype)
+        and dtype.tz is datetime.timezone.utc
     ):
-        raise AttributeError(
-            "Non-native byte-order DataFrames cannot use GPU storage. Cast non-native columns to native byte order first."
+        raise NotImplementedError(
+            "Pandas-backed UTC arrays require pandas semantics"
         )
+
+
+def _check_pandas_datetime_axis(axis):
+    if isinstance(axis, pd.MultiIndex):
+        for level in axis.levels:
+            _check_pandas_datetime_axis(level)
+    elif isinstance(axis, pd.DatetimeIndex) and axis.freq is not None:
+        raise NotImplementedError(
+            "Pandas-backed index operations must retain frequency"
+        )
+    else:
+        _check_pandas_datetime_dtype(axis.dtype)
+
+
+def _slow_to_fast_dataframe(slow, *, explicit=False):
+    if not explicit:
+        _check_pandas_datetime_axis(slow.index)
+        _check_pandas_datetime_axis(slow.columns)
+    for dtype in slow.dtypes:
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            raise AttributeError(
+                "Non-native byte-order DataFrames cannot use GPU storage. Cast non-native columns to native byte order first."
+            )
+        if not explicit:
+            _check_pandas_datetime_dtype(dtype)
     return cudf.from_pandas(slow)
 
 
-def _frame_as_gpu_object(self):
-    if self._fsproxy_state is _State.SLOW:
-        source = self._fsproxy_wrapped
-        if isinstance(source, pd.Series):
-            dtype = source.dtype
-            native = (
-                dtype.newbyteorder("=")
-                if isinstance(dtype, np.dtype) and not dtype.isnative
-                else None
-            )
-        else:
-            native = {
-                name: dtype.newbyteorder("=")
-                for name, dtype in source.dtypes.items()
-                if isinstance(dtype, np.dtype) and not dtype.isnative
-            }
-        if native:
-            # An explicit handoff may normalize storage. Keep the pandas
-            # proxy's original dtypes for subsequent pandas operations.
-            return cudf.from_pandas(source.astype(native))
-    return self._fsproxy_slow_to_fast()
+def _as_gpu_object(self):
+    if self._fsproxy_state is _State.FAST:
+        return self._fsproxy_wrapped
+    source = self._fsproxy_wrapped
+    if isinstance(source, pd.Index):
+        return cudf.from_pandas(source)
+    if isinstance(source, pd.Series):
+        dtype = source.dtype
+        if isinstance(dtype, np.dtype) and not dtype.isnative:
+            source = source.astype(dtype.newbyteorder("="))
+        return _slow_to_fast_series(source, explicit=True)
+    native = {
+        name: dtype.newbyteorder("=")
+        for name, dtype in source.dtypes.items()
+        if isinstance(dtype, np.dtype) and not dtype.isnative
+    }
+    if native:
+        source = source.astype(native)
+    return _slow_to_fast_dataframe(source, explicit=True)
 
 
 def _supports_arrow_index_metadata(data, metadata):
@@ -549,7 +576,7 @@ DataFrame = make_final_proxy_type(
     slow_to_fast=_slow_to_fast_dataframe,
     additional_attributes={
         **({"join": _DataFrame_join} if PANDAS_GE_31 else {}),
-        "as_gpu_object": _frame_as_gpu_object,
+        "as_gpu_object": _as_gpu_object,
         "__array__": array_method,
         "__dir__": _DataFrame__dir__,
         "__arrow_c_stream__": _FastSlowAttribute("__arrow_c_stream__"),
@@ -627,7 +654,10 @@ def _Series_where(self, *args, **kwargs):
     return self if kwargs.get("inplace") else result
 
 
-def _slow_to_fast_series(slow):
+def _slow_to_fast_series(slow, *, explicit=False):
+    if not explicit:
+        _check_pandas_datetime_axis(slow.index)
+        _check_pandas_datetime_dtype(slow.dtype)
     if isinstance(slow.dtype, np.dtype) and not slow.dtype.isnative:
         raise AttributeError(
             "Non-native byte-order Series cannot use GPU storage"
@@ -664,7 +694,7 @@ Series = make_final_proxy_type(
     fast_to_slow=lambda fast: fast.to_pandas(),
     slow_to_fast=_slow_to_fast_series,
     additional_attributes={
-        "as_gpu_object": _frame_as_gpu_object,
+        "as_gpu_object": _as_gpu_object,
         "where": _Series_where,
         "__array__": array_method,
         "__array_function__": array_function_method,
@@ -1054,18 +1084,24 @@ def _datetime_index_tz_localize(
     )[0]
 
 
+def _slow_to_fast_index(index):
+    _check_pandas_datetime_axis(index)
+    return cudf.from_pandas(index)
+
+
 DatetimeIndex = make_final_proxy_type(
     "DatetimeIndex",
     cudf.DatetimeIndex,
     pd.DatetimeIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_index,
     bases=(Index,),
     additional_attributes={
         "astype": _index_astype,
         "inferred_freq": cached_property(_inferred_freq)
         if PANDAS_GE_31
         else _FastSlowAttribute("inferred_freq"),
+        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
         "tz_localize": _datetime_index_tz_localize,
         "__setattr__": Index__setattr__,
@@ -1285,9 +1321,10 @@ MultiIndex = make_final_proxy_type(
     cudf.MultiIndex,
     pd.MultiIndex,
     fast_to_slow=lambda fast: fast.to_pandas(),
-    slow_to_fast=cudf.from_pandas,
+    slow_to_fast=_slow_to_fast_index,
     bases=(Index,),
     additional_attributes={
+        "as_gpu_object": _as_gpu_object,
         "__init__": _DELETE,
         "__setattr__": Index__setattr__,
         "names": _FastSlowAttribute("names"),

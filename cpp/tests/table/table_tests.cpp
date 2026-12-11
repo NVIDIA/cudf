@@ -6,6 +6,7 @@
 #include <cudf_test/base_fixture.hpp>
 #include <cudf_test/column_utilities.hpp>
 #include <cudf_test/column_wrapper.hpp>
+#include <cudf_test/memory_resource_utilities.hpp>
 #include <cudf_test/testing_main.hpp>
 
 #include <cudf/column/column.hpp>
@@ -14,7 +15,7 @@
 #include <cudf/table/table.hpp>
 #include <cudf/table/table_view.hpp>
 
-#include <rmm/device_buffer.hpp>
+#include <cuda/buffer>
 
 #include <limits>
 #include <memory>
@@ -360,12 +361,14 @@ TEST_F(TableTest, TablesEqualThrowsForNonEqualityComparableTypes)
 {
   auto left  = column{cudf::data_type{cudf::type_id::EMPTY},
                      3,
-                     rmm::device_buffer{},
+                     cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                                     cudf::get_current_device_resource_ref()},
                      cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                      0};
   auto right = column{cudf::data_type{cudf::type_id::EMPTY},
                       3,
-                      rmm::device_buffer{},
+                      cuda::device_buffer<std::byte>{cudf::get_default_stream(),
+                                                     cudf::get_current_device_resource_ref()},
                       cudf::create_null_mask(0, cudf::mask_state::UNALLOCATED),
                       0};
 
@@ -402,6 +405,26 @@ TEST_F(TableTest, TablesEqualStructColumnsWithLists)
 
   EXPECT_TRUE(cudf::tables_equal(cudf::table_view{{left}}, cudf::table_view{{right}}));
   EXPECT_FALSE(cudf::tables_equal(cudf::table_view{{left}}, cudf::table_view{{different}}));
+}
+
+TEST_F(TableTest, TablesEqualExplicitMemoryResources)
+{
+  auto const left  = s_col_wrapper({"a", "", "c"}, {true, false, true});
+  auto const right = s_col_wrapper({"a", "", "c"}, {true, false, true});
+  auto harness     = cudf::test::memory_resource_test_harness{};
+  cudf::test::expect_api_uses_memory_resources(
+    harness,
+    [&](cudf::memory_resources mr) {
+      return cudf::tables_equal(cudf::table_view{{left}},
+                                cudf::table_view{{right}},
+                                cudf::null_equality::EQUAL,
+                                cudf::test::get_default_stream(),
+                                mr);
+    },
+    [](auto) { return 0; },
+    [](auto result) { EXPECT_EQ(result, true); },
+    {cudf::test::output_allocation_expectation::EXACT,
+     cudf::test::temporary_allocation_expectation::SOME});
 }
 
 CUDF_TEST_PROGRAM_MAIN()

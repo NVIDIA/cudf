@@ -1,5 +1,5 @@
 /*
- * SPDX-FileCopyrightText: Copyright (c) 2023-2024, NVIDIA CORPORATION.
+ * SPDX-FileCopyrightText: Copyright (c) 2023-2026, NVIDIA CORPORATION & AFFILIATES. All rights reserved.
  * SPDX-License-Identifier: Apache-2.0
  */
 
@@ -7,6 +7,7 @@
 
 #include <nvbench/main.cuh>
 
+#include <set>
 #include <string>
 #include <vector>
 
@@ -32,6 +33,18 @@ void benchmark_arg_handler(std::vector<std::string>& args)
   args = _cudf_tmp_args;
 }
 
+// collect the devices the selected benchmarks will run on (`-d`)
+std::set<int> benchmark_devices(nvbench::option_parser const& parser)
+{
+  std::set<int> devices;
+  for (auto const& bench : parser.get_benchmarks()) {
+    for (auto const& device : bench->get_devices()) {
+      devices.insert(device.get_id());
+    }
+  }
+  return devices;
+}
+
 }  // namespace cudf
 
 // Install arg handler
@@ -42,6 +55,11 @@ void benchmark_arg_handler(std::vector<std::string>& args)
 #undef NVBENCH_MAIN_INITIALIZE_CUSTOM_POST
 #define NVBENCH_MAIN_INITIALIZE_CUSTOM_POST(argc, argv) \
   [[maybe_unused]] auto env_state = cudf::nvbench_base_fixture(argc, argv);
+
+// Install the memory resource on the devices the benchmarks will run on
+#undef NVBENCH_MAIN_PARSE_CUSTOM_POST
+#define NVBENCH_MAIN_PARSE_CUSTOM_POST(parser) \
+  env_state.set_device_resources(cudf::benchmark_devices(parser))
 
 // this declares/defines the main() function using the definitions above
 NVBENCH_MAIN

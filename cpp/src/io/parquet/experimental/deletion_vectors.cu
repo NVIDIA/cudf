@@ -57,10 +57,9 @@ namespace detail {
                "Encountered a mismatch in the number of deletion vectors and the number of rows "
                "per deletion vector");
 
-  // Use default mr to read parquet table and build row index column if we will be applying the
+  // Use temporary mr to read parquet table and build row index column if we will be applying the
   // deletion vector to produce a new table later
-  auto const table_mr =
-    serialized_roaring_bitmaps.empty() ? mr : cudf::get_current_device_resource_ref();
+  auto const table_mr = serialized_roaring_bitmaps.empty() ? mr : mr.as_temporary();
 
   auto [table, metadata] = cudf::io::read_parquet(options, stream, table_mr);
   auto const num_rows    = table->num_rows();
@@ -103,7 +102,7 @@ namespace detail {
                                           deletion_vector_refs,
                                           deletion_vector_row_counts,
                                           stream,
-                                          cudf::get_current_device_resource_ref());
+                                          mr.as_temporary());
 
   auto const mask_type = deletion_vector_info.are_retention_vectors
                            ? cudf::detail::mask_type::RETENTION
@@ -112,13 +111,19 @@ namespace detail {
   // Filter the table using the deletion vector
   return cudf::io::table_with_metadata{
     // Supply user-provided mr to apply deletion mask to allocate output table's memory
-    cudf::detail::apply_mask(table_with_index->view(), row_mask->view(), mask_type, stream, mr),
+    cudf::detail::apply_mask(table_with_index->view(),
+                             row_mask->view(),
+                             mask_type,
+                             cudf::null_policy::EXCLUDE,
+                             stream,
+                             mr),
     std::move(metadata)};
 }
 
 [[nodiscard]] size_t compute_num_deleted_rows(deletion_vector_info const& deletion_vector_info,
                                               cudf::size_type max_chunk_rows,
-                                              cuda::stream_ref stream)
+                                              cuda::stream_ref stream,
+                                              cudf::memory_resources mr)
 {
   auto const& serialized_roaring_bitmaps = deletion_vector_info.serialized_roaring_bitmaps;
   auto const& deletion_vector_row_counts = deletion_vector_info.deletion_vector_row_counts;
@@ -172,16 +177,15 @@ namespace detail {
   while (remaining_rows > 0) {
     // Maximum number of rows to process in this chunk
     auto const chunk_rows = std::min<size_t>(remaining_rows, max_chunk_rows);
-    auto row_index_column =
-      compute_partial_row_index_column(rg_offsets_queue,
-                                       rg_counts_queue,
-                                       start_row,
-                                       static_cast<size_type>(chunk_rows),
-                                       is_row_group_data_unspecified,
-                                       stream,
-                                       cudf::get_current_device_resource_ref());
+    auto row_index_column = compute_partial_row_index_column(rg_offsets_queue,
+                                                             rg_counts_queue,
+                                                             start_row,
+                                                             static_cast<size_type>(chunk_rows),
+                                                             is_row_group_data_unspecified,
+                                                             stream,
+                                                             mr.as_temporary());
     matched_rows += compute_partial_deleted_row_count(
-      row_index_column->view(), dv_queue, dv_row_counts_queue, stream);
+      row_index_column->view(), dv_queue, dv_row_counts_queue, stream, mr);
 
     start_row += chunk_rows;
     remaining_rows -= chunk_rows;
@@ -208,11 +212,9 @@ chunked_parquet_reader::chunked_parquet_reader(std::size_t chunk_read_limit,
     _are_retentions{deletion_vector_info.are_retention_vectors},
     _stream{stream},
     _mr{mr},
-    // Use default mr for the internal chunked reader and row index column if we will
+    // Use temporary mr for the internal chunked reader and row index column if we will
     // be applying the deletion vector to produce the output table
-    _table_mr{deletion_vector_info.serialized_roaring_bitmaps.empty()
-                ? mr.get_output_mr()
-                : cudf::get_current_device_resource_ref()}
+    _table_mr{deletion_vector_info.serialized_roaring_bitmaps.empty() ? mr : mr.as_temporary()}
 {
   auto const& serialized_roaring_bitmaps = deletion_vector_info.serialized_roaring_bitmaps;
   auto const& deletion_vector_row_counts = deletion_vector_info.deletion_vector_row_counts;
@@ -322,12 +324,17 @@ table_with_metadata chunked_parquet_reader::read_chunk()
                                                   _deletion_vectors,
                                                   _deletion_vector_row_counts,
                                                   _stream,
-                                                  cudf::get_current_device_resource_ref());
+                                                  _mr.as_temporary());
   auto const mask_type =
     _are_retentions ? cudf::detail::mask_type::RETENTION : cudf::detail::mask_type::DELETION;
   return cudf::io::table_with_metadata{
     // Supply user-provided mr to apply deletion mask to allocate output table's memory
-    cudf::detail::apply_mask(table_with_index->view(), row_mask->view(), mask_type, _stream, _mr),
+    cudf::detail::apply_mask(table_with_index->view(),
+                             row_mask->view(),
+                             mask_type,
+                             cudf::null_policy::EXCLUDE,
+                             _stream,
+                             _mr),
     std::move(metadata)};
 }
 
@@ -348,10 +355,11 @@ table_with_metadata read_parquet(parquet_reader_options const& options,
  */
 size_t compute_num_deleted_rows(deletion_vector_info const& deletion_vector_info,
                                 cudf::size_type max_chunk_rows,
-                                cuda::stream_ref stream)
+                                cuda::stream_ref stream,
+                                cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
-  return detail::compute_num_deleted_rows(deletion_vector_info, max_chunk_rows, stream);
+  return detail::compute_num_deleted_rows(deletion_vector_info, max_chunk_rows, stream, mr);
 }
 
 }  // namespace cudf::io::parquet::experimental

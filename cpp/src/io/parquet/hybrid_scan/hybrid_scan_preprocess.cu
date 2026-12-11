@@ -15,14 +15,13 @@
 #include <cudf/detail/iterator.cuh>
 #include <cudf/detail/nvtx/ranges.hpp>
 #include <cudf/detail/utilities/buffer_factories.hpp>
+#include <cudf/detail/utilities/execution_env.hpp>
 #include <cudf/detail/utilities/vector_factories.hpp>
 #include <cudf/io/parquet_schema.hpp>
 #include <cudf/scalar/scalar.hpp>
 #include <cudf/types.hpp>
 #include <cudf/utilities/error.hpp>
 #include <cudf/utilities/memory_resource.hpp>
-
-#include <rmm/exec_policy.hpp>
 
 #include <cub/device/device_transform.cuh>
 #include <cuda/buffer>
@@ -48,27 +47,29 @@ using parquet::detail::PageInfo;
  * @param dict_page_data Device spans of dictionary page data, one per input column chunk. Empty
  *                       for column chunks without a dictionary page
  * @param stream CUDA stream
+ * @param mr Memory resources used for temporary allocations
  */
 void decode_dictionary_page_headers(
   cudf::detail::hostdevice_span<ColumnChunkDesc> chunks,
   cudf::detail::hostdevice_span<PageInfo> pages,
   std::span<cudf::device_span<uint8_t const> const> dict_page_data,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   CUDF_FUNC_RANGE();
 
-  auto const page_data = cudf::detail::make_device_buffer_async(
-    dict_page_data, stream, cudf::get_current_device_resource_ref());
+  auto const page_data =
+    cudf::detail::make_device_buffer_async(dict_page_data, stream, mr.as_temporary());
 
   // Exactly one dictionary page per column chunk
   cuda::device_buffer<size_type> chunk_page_offsets(
-    stream, cudf::get_current_device_resource_ref(), chunks.size() + 1, cuda::no_init);
-  thrust::sequence(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+    stream, mr.get_temporary_mr(), chunks.size() + 1, cuda::no_init);
+  thrust::sequence(cudf::detail::exec_policy_nosync(stream, mr),
                    chunk_page_offsets.begin(),
                    chunk_page_offsets.end(),
                    0);
 
-  parquet::kernel_error error_code(stream);
+  cudf::io::kernel_error error_code(stream, mr.as_temporary());
 
   // Decode dictionary page headers, one thread per page
   parquet::detail::decode_page_headers_from_page_data(
@@ -82,12 +83,12 @@ void decode_dictionary_page_headers(
 
   if (auto const error = error_code.value_sync(stream); error != 0) {
     CUDF_FAIL("Parquet header parsing failed with code(s) " +
-              parquet::kernel_error::to_string(error));
+              cudf::io::kernel_error::to_string(error));
   }
 
   // Point each chunk at its dictionary page. A chunk whose span is empty keeps a zeroed page and is
   // not pruned with. A non-empty span must hold a dictionary page.
-  thrust::for_each(rmm::exec_policy_nosync(stream, cudf::get_current_device_resource_ref()),
+  thrust::for_each(cudf::detail::exec_policy_nosync(stream, mr),
                    cuda::counting_iterator<cuda::std::size_t>(0),
                    cuda::counting_iterator<cuda::std::size_t>(chunks.size()),
                    [chunks     = chunks.device_begin(),
@@ -99,7 +100,7 @@ void decode_dictionary_page_headers(
                        chunk.dict_page = &page;
                      } else if (chunk.compressed_size > 0) {
                        parquet::detail::set_error(
-                         static_cast<parquet::kernel_error::value_type>(
+                         static_cast<cudf::io::kernel_error::value_type>(
                            parquet::detail::decode_error::INVALID_PAGE_TYPE),
                          error_code);
                      }
@@ -107,7 +108,7 @@ void decode_dictionary_page_headers(
 
   if (auto const error = error_code.value_sync(stream); error != 0) {
     CUDF_FAIL("Dictionary page data holds a non-dictionary page, code(s) " +
-              parquet::kernel_error::to_string(error));
+              cudf::io::kernel_error::to_string(error));
   }
 
   pages.device_to_host_async(stream);
@@ -204,19 +205,14 @@ void hybrid_scan_reader_impl::setup_compressed_data(
   // This function should never be called if `num_rows == 0`.
   CUDF_EXPECTS(_pass_itm_data->num_rows > 0, "Number of reading rows must not be zero.");
 
-  auto& chunks = pass.chunks;
-
   pass.has_compressed_data = setup_column_chunks(column_chunk_data);
 
   // Process dataset chunk pages into output columns
-  auto const total_pages = _has_offset_index ? count_page_headers_with_pgidx(chunks, _stream)
-                                             : count_page_headers(chunks, _stream);
-  if (total_pages <= 0) { return; }
-  auto unsorted_pages = cudf::detail::make_zeroed_device_buffer_async<PageInfo>(
-    total_pages, _stream, _mr.as_temporary());
-
-  // decoding of column/page information
-  parquet::detail::decode_page_headers(pass, unsorted_pages, _has_offset_index, _stream);
+  auto const unsorted_pages =
+    _has_offset_index
+      ? parquet::detail::decode_page_headers_with_pgidx(pass, _stream, _mr.as_temporary())
+      : parquet::detail::decode_page_headers(pass, _stream, _mr.as_temporary());
+  if (unsorted_pages.size() == 0) { return; }
   CUDF_EXPECTS(pass.page_offsets.size() - 1 == static_cast<size_t>(_input_columns.size()),
                "Encountered page_offsets / num_columns mismatch");
 }
@@ -248,11 +244,12 @@ void hybrid_scan_reader_impl::setup_sparse_compressed_data(
     page_idx += num_pages;
   }
 
-  // `decode_page_headers` may not write every byte of each PageInfo, and `sort_pages` copies
+  // `decode_sparse_page_headers` may not write every byte of each PageInfo, and `sort_pages` copies
   // PageInfo as whole objects.
   auto unsorted_pages = cudf::detail::make_zeroed_device_buffer_async<PageInfo>(
     total_pages, _stream, _mr.as_temporary());
-  parquet::detail::decode_page_headers(pass, unsorted_pages, page_data, _stream);
+  parquet::detail::decode_sparse_page_headers(
+    pass, unsorted_pages, page_data, _stream, _mr.as_temporary());
   CUDF_EXPECTS(pass.page_offsets.size() - 1 == static_cast<size_t>(_input_columns.size()),
                "Encountered page_offsets / num_columns mismatch");
 }
@@ -265,7 +262,8 @@ hybrid_scan_reader_impl::prepare_dictionaries(
   std::span<cudf::device_span<uint8_t const> const> dictionary_page_data,
   std::span<int const> dictionary_col_schemas,
   parquet_reader_options const& options,
-  cuda::stream_ref stream)
+  cuda::stream_ref stream,
+  cudf::memory_resources mr)
 {
   // Create row group information for the input row group indices
   auto const row_groups_info = std::get<2>(_extended_metadata->select_row_groups(
@@ -284,7 +282,7 @@ hybrid_scan_reader_impl::prepare_dictionaries(
 
   // Initialize column chunk descriptors
   auto chunks = cudf::detail::hostdevice_vector<cudf::io::parquet::detail::ColumnChunkDesc>(
-    total_column_chunks, stream, cudf::get_current_device_resource_ref());
+    total_column_chunks, stream, mr.as_temporary());
   auto chunk_idx = 0;
 
   // For all row groups
@@ -308,6 +306,7 @@ hybrid_scan_reader_impl::prepare_dictionaries(
 
       auto const [clock_rate, logical_type] = parquet::detail::conversion_info(
         parquet::detail::to_type_id(schema,
+                                    _extended_metadata->arrow_type(col_schema_idx),
                                     options.is_enabled_convert_strings_to_categories(),
                                     options.get_timestamp_type().id(),
                                     options.get_decimal_width()),
@@ -348,13 +347,12 @@ hybrid_scan_reader_impl::prepare_dictionaries(
   chunks.host_to_device_async(stream);
 
   // Create page infos for each column chunk's dictionary page
-  cudf::detail::hostdevice_vector<PageInfo> pages(
-    total_column_chunks, stream, cudf::get_current_device_resource_ref());
+  cudf::detail::hostdevice_vector<PageInfo> pages(total_column_chunks, stream, mr.as_temporary());
   CUDF_CUDA_TRY(
     cudaMemsetAsync(pages.device_ptr(), 0, pages.size() * sizeof(PageInfo), stream.get()));
 
   // Decode dictionary page headers
-  decode_dictionary_page_headers(chunks, pages, dictionary_page_data, stream);
+  decode_dictionary_page_headers(chunks, pages, dictionary_page_data, stream, mr);
 
   return {has_compressed_data, std::move(chunks), std::move(pages)};
 }
@@ -406,12 +404,12 @@ bool hybrid_scan_reader_impl::are_all_rows_pruned(cudf::column_view const& row_m
 {
   CUDF_EXPECTS(row_mask.type().id() == type_id::BOOL8,
                "Input row mask column must be a boolean column");
-  cudf::memory_resources mr = cudf::get_current_device_resource_ref();
-  return cudf::detail::all_of(cuda::counting_iterator<cudf::size_type>{0},
-                              cuda::counting_iterator{row_mask.size()},
-                              is_row_pruned_fn{*column_device_view::create(row_mask, stream)},
-                              stream,
-                              mr.as_temporary());
+  return cudf::detail::all_of(
+    cuda::counting_iterator<cudf::size_type>{0},
+    cuda::counting_iterator{row_mask.size()},
+    is_row_pruned_fn{*column_device_view::create(row_mask, stream, _mr.as_temporary())},
+    stream,
+    _mr.as_temporary());
 }
 
 void hybrid_scan_reader_impl::update_row_mask(cudf::column_view const& in_row_mask,

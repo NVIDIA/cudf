@@ -47,6 +47,7 @@
 #include <thrust/fill.h>
 
 #include <algorithm>
+#include <array>
 #include <concepts>
 #include <cstring>
 #include <format>
@@ -55,6 +56,7 @@
 #include <limits>
 #include <numeric>
 #include <optional>
+#include <stdexcept>
 #include <utility>
 
 #ifndef CUDF_VERSION
@@ -202,6 +204,28 @@ struct aggregate_writer_metadata {
 };
 
 namespace {
+
+/**
+ * @brief Name and cudf type of a field allowed in a Parquet FILE logical type group
+ */
+struct file_field {
+  std::string_view name;
+  type_id type;
+};
+
+/**
+ * @brief Checks that a serialized footer fits in the 32-bit footer length of the file ender.
+ *
+ * @param footer_size Size of the serialized footer in bytes
+ * @return The footer length to store in the file ender
+ */
+uint32_t checked_footer_len(size_t footer_size)
+{
+  CUDF_EXPECTS(std::in_range<uint32_t>(footer_size),
+               "Parquet footer exceeds the maximum size of 4 GiB",
+               std::overflow_error);
+  return static_cast<uint32_t>(footer_size);
+}
 
 /**
  * @brief Convert a mask of encodings to a vector.
@@ -642,11 +666,15 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
       bool const col_nullable = is_output_column_nullable(col, col_meta, write_mode);
 
       auto set_field_id = [](schema_tree_node& s, column_in_metadata const& col_meta) {
-        // LIST element nodes still need their own field ids. Only the synthetic repeated "list"
-        // group should remain without one.
-        if (s.name != "list" and col_meta.is_parquet_field_id_set()) {
-          s.field_id = col_meta.get_parquet_field_id();
-        }
+        if (col_meta.is_parquet_field_id_set()) { s.field_id = col_meta.get_parquet_field_id(); }
+      };
+
+      // Children of the synthetic repeated `list` group are named `element`
+      auto const name_in_parent = [&schema, parent_idx](column_in_metadata const& col_meta) {
+        auto const& parent = schema[parent_idx];
+        return (parent.name == "list" and parent.repetition_type == FieldRepetitionType::REPEATED)
+                 ? std::string{"element"}
+                 : col_meta.get_name();
       };
 
       auto is_last_list_child = [](cudf::detail::LinkedColPtr col) {
@@ -661,7 +689,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
                                                 column_in_metadata const& col_meta) {
         s.requested_encoding = column_encoding::USE_DEFAULT;
 
-        if (s.name != "list" and col_meta.get_encoding() != column_encoding::USE_DEFAULT) {
+        if (col_meta.get_encoding() != column_encoding::USE_DEFAULT) {
           // do some validation
           switch (col_meta.get_encoding()) {
             case column_encoding::DELTA_BINARY_PACKED:
@@ -738,6 +766,9 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         }
       };
 
+      CUDF_EXPECTS(not col_meta.is_file() or col->type().id() == type_id::STRUCT,
+                   "Only struct columns can be encoded with the Parquet FILE logical type");
+
       // There is a special case for a list<int8> column with one byte column child. This column can
       // have a special flag that indicates we write this out as binary instead of a list. This is a
       // more efficient storage mechanism for a single-depth list of bytes, but is a departure from
@@ -764,7 +795,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         col_schema.stats_dtype    = statistics_dtype::dtype_byte_array;
         col_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        col_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        col_schema.name        = name_in_parent(col_meta);
         col_schema.parent_idx  = parent_idx;
         col_schema.leaf_column = col;
         set_field_id(col_schema, col_meta);
@@ -778,7 +809,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         struct_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
 
-        struct_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        struct_schema.name         = name_in_parent(col_meta);
         struct_schema.num_children = col->children.size();
         struct_schema.parent_idx   = parent_idx;
         set_field_id(struct_schema, col_meta);
@@ -790,6 +821,47 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         // }
         CUDF_EXPECTS(col->children.size() == static_cast<size_t>(col_meta.num_children()),
                      "Mismatch in number of child columns between input table and metadata");
+        if (col_meta.is_file()) {
+          // Fields allowed in a Parquet FILE logical type group. `inline` may also be a list<uint8>
+          constexpr std::array<file_field, 6> file_fields{{{"uri", type_id::STRING},
+                                                           {"offset", type_id::INT64},
+                                                           {"size", type_id::INT64},
+                                                           {"content_type", type_id::STRING},
+                                                           {"checksum", type_id::STRING},
+                                                           {"inline", type_id::STRING}}};
+
+          // FILE fields are matched by name and may be any subset in any order. All fields must
+          // be OPTIONAL and `inline` must be an unannotated BYTE_ARRAY
+          std::array<bool, file_fields.size()> is_field_seen{};
+          for (size_t i = 0; i < col->children.size(); ++i) {
+            auto const& child = col->children[i];
+            auto& child_meta  = col_meta.child(i);
+            auto const& name  = child_meta.get_name();
+            auto const field =
+              std::ranges::find(file_fields, std::string_view{name}, &file_field::name);
+            CUDF_EXPECTS(field != file_fields.end(), "Invalid FILE column field: " + name);
+            auto& is_seen = is_field_seen[std::ranges::distance(file_fields.begin(), field)];
+            CUDF_EXPECTS(not is_seen, "Duplicate FILE column field: " + name);
+            is_seen = true;
+
+            auto const is_inline = field->name == "inline";
+            CUDF_EXPECTS(
+              child->type().id() == field->type or (is_inline and is_last_list_child(child)),
+              "Invalid type for FILE column field: " + name);
+            if (is_inline) {
+              CUDF_EXPECTS(not child_meta.is_type_length_set(),
+                           "FILE column field `inline` cannot have a fixed type length");
+              child_meta.set_output_as_binary(true);
+            } else if (field->type == type_id::STRING) {
+              CUDF_EXPECTS(not child_meta.is_enabled_output_as_binary(),
+                           "FILE column field cannot be written as binary: " + name);
+            }
+            CUDF_EXPECTS(not child_meta.is_nullability_defined() or child_meta.nullable(),
+                         "FILE column field must be nullable: " + name);
+            child_meta.set_nullability(true);
+          }
+          schema[struct_node_index].logical_type = LogicalType{LogicalType::FILE};
+        }
         for (size_t i = 0; i < col->children.size(); ++i) {
           add_schema(col->children[i], col_meta.child(i), struct_node_index);
         }
@@ -803,7 +875,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
         list_schema_1.converted_type = ConvertedType::LIST;
         list_schema_1.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        list_schema_1.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        list_schema_1.name         = name_in_parent(col_meta);
         list_schema_1.num_children = 1;
         list_schema_1.parent_idx   = parent_idx;
         set_field_id(list_schema_1, col_meta);
@@ -903,7 +975,7 @@ std::vector<schema_tree_node> construct_parquet_schema_tree(
 
         col_schema.repetition_type =
           col_nullable ? FieldRepetitionType::OPTIONAL : FieldRepetitionType::REQUIRED;
-        col_schema.name = (schema[parent_idx].name == "list") ? "element" : col_meta.get_name();
+        col_schema.name        = name_in_parent(col_meta);
         col_schema.parent_idx  = parent_idx;
         col_schema.leaf_column = col;
         set_field_id(col_schema, col_meta);
@@ -1187,12 +1259,13 @@ auto init_page_sizes(hostdevice_2dvector<EncColumnChunk>& chunks,
                      size_type max_page_size_rows,
                      bool write_v2_headers,
                      bool write_page_stats,
+                     int32_t stats_len_limit,
                      compression_type compression,
                      cuda::stream_ref stream)
 {
   if (chunks.is_empty()) { return cudf::detail::hostdevice_vector<size_type>{}; }
 
-  kernel_error error_code(stream);
+  kernel_error error_code(stream, cudf::get_current_device_resource_ref());
 
   chunks.host_to_device_async(stream);
   // Calculate number of pages and store in respective chunks
@@ -1207,6 +1280,7 @@ auto init_page_sizes(hostdevice_2dvector<EncColumnChunk>& chunks,
                    compress_required_chunk_alignment(compression),
                    write_v2_headers,
                    write_page_stats,
+                   stats_len_limit,
                    nullptr,
                    nullptr,
                    error_code.data(),
@@ -1240,6 +1314,7 @@ auto init_page_sizes(hostdevice_2dvector<EncColumnChunk>& chunks,
                    compress_required_chunk_alignment(compression),
                    write_v2_headers,
                    write_page_stats,
+                   stats_len_limit,
                    nullptr,
                    nullptr,
                    error_code.data(),
@@ -1272,6 +1347,7 @@ auto init_page_sizes(hostdevice_2dvector<EncColumnChunk>& chunks,
                    compress_required_chunk_alignment(compression),
                    write_v2_headers,
                    write_page_stats,
+                   stats_len_limit,
                    nullptr,
                    nullptr,
                    error_code.data(),
@@ -1478,6 +1554,7 @@ build_chunk_dictionaries(hostdevice_2dvector<EncColumnChunk>& chunks,
  * @param max_page_size_rows Maximum page size, in rows
  * @param write_v2_headers True if version 2 page headers are to be written
  * @param write_page_stats True if statistics are to be written to the data page headers
+ * @param stats_len_limit Max length of the string/binary min/max values encoded in any statistics
  * @param stream CUDA stream used for device memory operations and kernel launches
  */
 void init_encoder_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
@@ -1494,11 +1571,12 @@ void init_encoder_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
                         size_type max_page_size_rows,
                         bool write_v2_headers,
                         bool write_page_stats,
+                        int32_t stats_len_limit,
                         cuda::stream_ref stream)
 {
   cuda::device_buffer<statistics_merge_group> page_stats_mrg(
     stream, cudf::get_current_device_resource_ref(), num_stats_bfr, cuda::no_init);
-  kernel_error error_code(stream);
+  kernel_error error_code(stream, cudf::get_current_device_resource_ref());
   chunks.host_to_device_async(stream);
   InitEncoderPages(chunks,
                    pages,
@@ -1511,6 +1589,7 @@ void init_encoder_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
                    alignment,
                    write_v2_headers,
                    write_page_stats,
+                   stats_len_limit,
                    (num_stats_bfr) ? page_stats_mrg.data() : nullptr,
                    (num_stats_bfr > num_pages) ? page_stats_mrg.data() + num_pages : nullptr,
                    error_code.data(),
@@ -1550,6 +1629,10 @@ void init_encoder_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
  * @param compression compression format
  * @param column_index_truncate_length maximum length of min or max values in column index, in
  * bytes
+ * @param statistics_truncate_length maximum length of min or max values in chunk and page
+ * statistics, in bytes
+ * @param stats_len_limit Max length of the string/binary min/max values reserved for in any
+ * statistics
  * @param write_v2_headers True if V2 page headers should be written
  * @param page_level_compression True if V2 pages can make per-page compression decisions
  * @param stream CUDA stream used for device memory operations and kernel launches
@@ -1562,6 +1645,8 @@ void encode_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
                   std::optional<writer_compression_statistics>& comp_stats,
                   compression_type compression,
                   int32_t column_index_truncate_length,
+                  int32_t statistics_truncate_length,
+                  int32_t stats_len_limit,
                   bool write_v2_headers,
                   bool page_level_compression,
                   cuda::stream_ref stream)
@@ -1584,7 +1669,8 @@ void encode_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
                comp_res.end(),
                codec_exec_result{0, codec_status::FAILURE});
 
-  EncodePages(pages, write_v2_headers, comp_in, comp_out, comp_res, stream);
+  kernel_error error_code(stream, cudf::get_current_device_resource_ref());
+  EncodePages(pages, write_v2_headers, comp_in, comp_out, comp_res, error_code.data(), stream);
   compress(
     compression, comp_in, comp_out, comp_res, stream, cudf::get_current_device_resource_ref());
 
@@ -1593,15 +1679,19 @@ void encode_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
 
   auto d_chunks = chunks.device_view();
   decide_compression(d_chunks.flat_view(), page_level_compression, stream);
-  EncodePageHeaders(pages, comp_res, pages_stats, chunk_stats, stream);
+  EncodePageHeaders(pages, comp_res, pages_stats, chunk_stats, statistics_truncate_length, stream);
   GatherPages(d_chunks.flat_view(), stream);
 
   // By now, the var_bytes has been calculated in InitPages, and the histograms in EncodePages.
   // EncodeColumnIndexes can encode the histograms in the ColumnIndex, and also sum up var_bytes
   // and the histograms for inclusion in the chunk's SizeStats.
   if (column_stats != nullptr) {
-    EncodeColumnIndexes(
-      d_chunks.flat_view(), {column_stats, pages.size()}, column_index_truncate_length, stream);
+    EncodeColumnIndexes(d_chunks.flat_view(),
+                        {column_stats, pages.size()},
+                        column_index_truncate_length,
+                        statistics_truncate_length,
+                        stats_len_limit,
+                        stream);
   }
 
   chunks.device_to_host_async(stream);
@@ -1609,7 +1699,10 @@ void encode_pages(hostdevice_2dvector<EncColumnChunk>& chunks,
   if (comp_stats.has_value()) {
     comp_stats.value() += collect_compression_statistics(comp_in, comp_res, stream);
   }
-  stream.sync();
+  if (auto const error = error_code.value_sync(stream); error != 0) {
+    CUDF_FAIL(
+      std::format("Parquet encoding failed with code(s) {}", kernel_error::to_string(error)));
+  }
 }
 
 /**
@@ -1635,9 +1728,10 @@ size_t column_index_buffer_size(EncColumnChunk* ck,
   //   (ck_max_stats_len + 4) * num_pages * 2 for min/max values
   //     (each binary requires 4 bytes length + ck_max_stats_len)
   //   sizeof(int64_t) * num_pages for null_counts
+  //   6 bytes overhead + 5 bytes * num_pages for nan_counts (floating point only)
   //
-  // so 26 bytes overhead + sizeof(char) +
-  //    (sizeof(bool) + sizeof(int64_t) + 2 * (4 + ck_max_stats_len)) * num_pages
+  // so 32 bytes overhead + sizeof(char) +
+  //    (sizeof(bool) + sizeof(int64_t) + 5 + 2 * (4 + ck_max_stats_len)) * num_pages
   //
   // we already have ck->ck_stat_size = 48 + 2 * ck_max_stats_len
   // all of the overhead and non-stats data can fit in under 48 bytes
@@ -1687,6 +1781,8 @@ size_t column_index_buffer_size(EncColumnChunk* ck,
  * @param max_row_group_rows Maximum row group size, in rows
  * @param max_page_size_rows Maximum page size, in rows
  * @param column_index_truncate_length maximum length of min or max values in column index, in bytes
+ * @param statistics_truncate_length maximum length of min or max values in chunk and page
+ * statistics, in bytes
  * @param stats_granularity Level of statistics requested in output file
  * @param compression Compression format
  * @param collect_compression_statistics Flag to indicate if compression statistics should be
@@ -1716,6 +1812,7 @@ auto convert_table_to_parquet_data(table_input_metadata& table_meta,
                                    size_type max_row_group_rows,
                                    size_type max_page_size_rows,
                                    int32_t column_index_truncate_length,
+                                   int32_t statistics_truncate_length,
                                    statistics_freq stats_granularity,
                                    compression_type compression,
                                    bool collect_compression_statistics,
@@ -2133,6 +2230,17 @@ auto convert_table_to_parquet_data(table_input_metadata& table_meta,
     }
   }
 
+  // Max length of the string/binary min/max values encoded in any statistics. The column index
+  // shares the space reserved for the chunk statistics, so bound both if it is written
+  auto const stats_len_limit = [&] {
+    if (stats_granularity != statistics_freq::STATISTICS_COLUMN) {
+      return statistics_truncate_length;
+    }
+    return (statistics_truncate_length == 0 or column_index_truncate_length == 0)
+             ? 0
+             : std::max(statistics_truncate_length, column_index_truncate_length);
+  }();
+
   // Build chunk dictionaries and count pages. Sends chunks to device.
   auto comp_page_sizes = init_page_sizes(chunks,
                                          d_col_desc,
@@ -2141,6 +2249,7 @@ auto convert_table_to_parquet_data(table_input_metadata& table_meta,
                                          max_page_size_rows,
                                          write_v2_headers,
                                          stats_granularity == statistics_freq::STATISTICS_PAGE,
+                                         stats_len_limit,
                                          compression,
                                          stream);
 
@@ -2273,6 +2382,7 @@ auto convert_table_to_parquet_data(table_input_metadata& table_meta,
                        max_page_size_rows,
                        write_v2_headers,
                        stats_granularity == statistics_freq::STATISTICS_PAGE,
+                       stats_len_limit,
                        stream);
 
     // Now that page boundaries are finalized and dictionary indices have been materialized, compute
@@ -2299,6 +2409,8 @@ auto convert_table_to_parquet_data(table_input_metadata& table_meta,
       comp_stats,
       compression,
       column_index_truncate_length,
+      statistics_truncate_length,
+      stats_len_limit,
       write_v2_headers,
       page_level_compression,
       stream);
@@ -2466,6 +2578,7 @@ writer::impl::impl(std::vector<std::unique_ptr<data_sink>> sinks,
     _write_arrow_schema(options.is_enabled_write_arrow_schema()),
     _sorting_columns(options.get_sorting_columns()),
     _column_index_truncate_length(options.get_column_index_truncate_length()),
+    _statistics_truncate_length(options.get_statistics_truncate_length()),
     _kv_meta(options.get_key_value_metadata()),
     _single_write_mode(mode),
     _out_sink(std::move(sinks)),
@@ -2507,6 +2620,7 @@ writer::impl::impl(std::vector<std::unique_ptr<data_sink>> sinks,
     _write_arrow_schema(options.is_enabled_write_arrow_schema()),
     _sorting_columns(options.get_sorting_columns()),
     _column_index_truncate_length(options.get_column_index_truncate_length()),
+    _statistics_truncate_length(options.get_statistics_truncate_length()),
     _kv_meta(options.get_key_value_metadata()),
     _single_write_mode(mode),
     _out_sink(std::move(sinks)),
@@ -2527,7 +2641,7 @@ writer::impl::impl(std::vector<std::unique_ptr<data_sink>> sinks,
   init_state();
 }
 
-writer::impl::~impl() { close(); }
+writer::impl::~impl() { write_file_footers(); }
 
 void writer::impl::init_state()
 {
@@ -2585,6 +2699,7 @@ void writer::impl::write(table_view const& input, std::vector<partition_info> co
                                   _max_row_group_rows,
                                   _max_page_size_rows,
                                   _column_index_truncate_length,
+                                  _statistics_truncate_length,
                                   _stats_granularity,
                                   _compression,
                                   _compression_statistics != nullptr,
@@ -2739,12 +2854,11 @@ void writer::impl::write_parquet_data_to_sink(
   }
 }
 
-std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
-  std::vector<std::string> const& column_chunks_file_path)
+bool writer::impl::write_file_footers()
 {
-  if (_closed) { return nullptr; }
+  if (_closed) { return false; }
   _closed = true;
-  if (not _last_write_successful) { return nullptr; }
+  if (not _last_write_successful) { return false; }
   for (size_t p = 0; p < _out_sink.size(); p++) {
     std::vector<uint8_t> buffer;
     CompactProtocolWriter cpw(&buffer);
@@ -2797,12 +2911,19 @@ std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
       });
     }
     buffer.resize(0);
-    file_ender_s fendr{.footer_len = static_cast<uint32_t>(cpw.write(_agg_meta->get_metadata(p))),
+    file_ender_s fendr{.footer_len = checked_footer_len(cpw.write(_agg_meta->get_metadata(p))),
                        .magic      = parquet_magic};
     _out_sink[p]->host_write(buffer.data(), buffer.size());
     _out_sink[p]->host_write(&fendr, sizeof(fendr));
     _out_sink[p]->flush();
   }
+  return true;
+}
+
+std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
+  std::vector<std::string> const& column_chunks_file_path)
+{
+  if (not write_file_footers()) { return nullptr; }
 
   // Output raw file metadata
   std::vector<uint8_t> buffer;
@@ -2819,9 +2940,8 @@ std::unique_ptr<std::vector<uint8_t>> writer::impl::close(
   if (column_chunks_file_path.size() > 0) { _agg_meta->set_file_paths(column_chunks_file_path); }
 
   CompactProtocolWriter cpw(&buffer);
-  file_ender_s fendr{
-    .footer_len = static_cast<uint32_t>(cpw.write(_agg_meta->get_merged_metadata())),
-    .magic      = parquet_magic};
+  file_ender_s fendr{.footer_len = checked_footer_len(cpw.write(_agg_meta->get_merged_metadata())),
+                     .magic      = parquet_magic};
   buffer.insert(buffer.end(),
                 reinterpret_cast<uint8_t const*>(&fendr),
                 reinterpret_cast<uint8_t const*>(&fendr) + sizeof(fendr));
@@ -2905,7 +3025,7 @@ std::unique_ptr<std::vector<uint8_t>> writer::merge_row_group_metadata(
   output.insert(output.end(),
                 reinterpret_cast<uint8_t const*>(&fhdr),
                 reinterpret_cast<uint8_t const*>(&fhdr) + sizeof(fhdr));
-  fendr.footer_len = static_cast<uint32_t>(cpw.write(md));
+  fendr.footer_len = checked_footer_len(cpw.write(md));
   fendr.magic      = parquet_magic;
   output.insert(output.end(),
                 reinterpret_cast<uint8_t const*>(&fendr),

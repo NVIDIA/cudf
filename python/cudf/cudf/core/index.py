@@ -3700,23 +3700,54 @@ class DatetimeIndex(Index):
         return result
 
     def _intersection(self, other, sort: bool | None = None) -> Index:
-        result = super()._intersection(other, sort)
-        if (
-            isinstance(result, DatetimeIndex)
-            and isinstance(other, DatetimeIndex)
+        if not (
+            isinstance(other, DatetimeIndex)
             and self.dtype == other.dtype
-            and isinstance(self.freq, pd.offsets.Tick)
+            and isinstance(self.freq, (pd.offsets.Tick, pd.offsets.Day))
             and self.freq.n > 0
-            and isinstance(other.freq, pd.offsets.Tick)
+            and isinstance(other.freq, (pd.offsets.Tick, pd.offsets.Day))
             and other.freq.n > 0
         ):
-            if not len(result) or self.freq == other.freq:
-                result._freq = self.freq
-            elif self.tz is None or self.tz is datetime.timezone.utc:
-                # Common points of two increasing fixed grids repeat at the
-                # least common multiple of their steps.
-                step = math.lcm(self.freq.nanos, other.freq.nanos)
+            return super()._intersection(other, sort)
+
+        # Both inputs are increasing. Sorting the join output also preserves
+        # the left index's order when the caller requests sort=False.
+        result = super()._intersection(other, sort=True)
+        if not isinstance(result, DatetimeIndex):
+            return result
+        variable_zone = self.tz is not None and self.tz.utcoffset(None) is None
+        ticks = isinstance(self.freq, pd.offsets.Tick) and isinstance(
+            other.freq, pd.offsets.Tick
+        )
+        step = math.lcm(self.freq.nanos, other.freq.nanos)
+        if ticks and not variable_zone:
+            result._freq = (
+                self.freq * (step // self.freq.nanos)
+                if len(result)
+                else self.freq
+            )
+        elif (
+            self.freq == other.freq
+            and self.freq.n == 1
+            and (
+                not PANDAS_GE_31
+                or (self[0].time(), self[0].nanosecond)
+                == (other[0].time(), other[0].nanosecond)
+            )
+        ):
+            result._freq = self.freq
+        elif len(result) >= 3:
+            if ticks and step < pd.Timedelta(days=1).value:
                 result._freq = self.freq * (step // self.freq.nanos)
+            else:
+                # Calendar frequencies depend on local dates across transitions.
+                values = result._column.to_pandas()
+                freq = (
+                    pd.tseries.frequencies.infer_freq_str(values)
+                    if PANDAS_GE_31
+                    else pd.infer_freq(values)
+                )
+                result._freq = pd.tseries.frequencies.to_offset(freq)
         return result
 
     def __getitem__(self, index):
@@ -4580,29 +4611,17 @@ class DatetimeIndex(Index):
     ) -> pd.DatetimeIndex:
         result = super().to_pandas(nullable=nullable, arrow_type=arrow_type)
         if not arrow_type and self._freq is not None:
-            # Prefer pandas's inferred_freq because the cached self._freq may
-            # not conform (e.g. after deserialization or external assignment)
-            # and pandas validates the assignment against the index values.
-            # Fall back to the cached freq when inference is impossible
-            # (empty / single-element indexes), so resample round-trips
-            # preserve `freq` to match pandas.
-            if PANDAS_GE_31:
-                # The public property warns unless a global pandas option is
-                # set. Changing that option races with concurrent conversions.
-                inferred = (
-                    pd.tseries.frequencies.infer_freq_str(result)
-                    if len(result) >= 3
-                    else None
-                )
-            else:
-                inferred = result.inferred_freq
-            if inferred is None:
-                try:
-                    result.freq = self._freq
-                except ValueError:
-                    pass
-            else:
-                result.freq = inferred
+            # Keep the declared frequency when pandas validates it. Several
+            # offsets can describe the same dates (e.g. 144h and 6D).
+            try:
+                result.freq = self._freq
+            except ValueError:
+                if len(result) >= 3:
+                    result.freq = (
+                        pd.tseries.frequencies.infer_freq_str(result)
+                        if PANDAS_GE_31
+                        else result.inferred_freq
+                    )
         return result
 
     @_performance_tracking

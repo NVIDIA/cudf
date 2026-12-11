@@ -242,3 +242,22 @@ def test_intersect_datetime_ranges_with_different_frequencies(right_indexer):
         actual = cudf.from_pandas(left).intersection(cudf.from_pandas(right))
     assert actual.freq == expected.freq
     assert actual.to_numpy().tolist() == expected.to_numpy().tolist()
+
+
+@pytest.mark.parametrize("tz", ["Europe/Paris", "Etc/GMT+5"])
+@pytest.mark.parametrize("sort", [False, True])
+@pytest.mark.parametrize(
+    "freq,size",
+    [("min", 4), ("min", 9), ("min", 4096), ("D", 9), ("D", 40), ("24h", 40)],
+)
+def test_intersect_timezone_ranges_with_different_ticks(tz, sort, freq, size):
+    # Includes the March 31 transition in Paris for the full-sized ranges.
+    source = pd.date_range("2024-03-30", periods=size, freq=freq, tz=tz)
+    left, right = source[::2], source[::3]
+    expected = left.intersection(right, sort=sort)
+    with cudf.option_context("mode.pandas_compatible", True):
+        actual = cudf.from_pandas(left).intersection(
+            cudf.from_pandas(right), sort=sort
+        )
+    assert actual.freq == expected.freq
+    pd.testing.assert_index_equal(actual.to_pandas(), expected)

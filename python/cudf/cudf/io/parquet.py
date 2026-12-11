@@ -9,6 +9,7 @@ import itertools
 import json
 import math
 import operator
+import posixpath
 import shutil
 import tempfile
 import warnings
@@ -1641,13 +1642,16 @@ def _available_parquet_range_field(df):
             return field
 
 
-def _existing_parquet_range_field(path, filesystem, df):
+def _existing_parquet_range_layout(path, filesystem, df):
     import pyarrow.parquet as pq
 
     schema = pq.ParquetDataset(path, filesystem=filesystem).schema
     metadata = schema.pandas_metadata
     legacy = "__index_level_0__"
     fields = metadata.get("index_columns", []) if metadata else [legacy]
+    if len(fields) == 1 and isinstance(fields[0], dict):
+        if fields[0].get("kind") == "range":
+            return fields[0]
     if len(fields) == 1 and isinstance(field := fields[0], str):
         if field in schema.names:
             if field in df._data:
@@ -1662,6 +1666,77 @@ def _existing_parquet_range_field(path, filesystem, df):
             } or field == _available_parquet_range_field(df):
                 return field
     return None
+
+
+def _write_metadata_range_fragments(
+    df, path, filesystem, max_rows, args, options
+):
+    import pyarrow.dataset as ds
+    import pyarrow.fs as pafs
+    import pyarrow.parquet as pq
+    from fsspec.implementations.arrow import ArrowFSWrapper
+
+    template = options.get("basename_template")
+    if template is None:
+        template = options["basename_template"] = (
+            f"{uuid4().hex}-{{i}}.parquet"
+        )
+    schema = options.get("schema")
+    visitor = options.get("file_visitor")
+    collector = options.get("metadata_collector")
+    if visitor is not None and collector is not None:
+        raise ValueError("Use only file_visitor or metadata_collector")
+
+    # Arrow starts numbering at zero on every write. Route each independent
+    # fragment to its numbered basename while Arrow validates the template and
+    # applies the caller's compression, row-group and other dataset options.
+    class FragmentHandler(pafs.FSSpecHandler):
+        def __init__(self, backing, number):
+            super().__init__(backing)
+            self.basename = template.replace("{i}", str(number))
+
+        def destination(self, path):
+            return posixpath.join(posixpath.dirname(path), self.basename)
+
+        def open_output_stream(self, path, metadata):
+            return super().open_output_stream(self.destination(path), metadata)
+
+        def visit(self, part):
+            part.metadata.set_file_path(self.basename)
+            if visitor is not None:
+                visitor(
+                    ds.WrittenFile(
+                        self.destination(part.path), part.metadata, part.size
+                    )
+                )
+            if collector is not None:
+                collector.append(part.metadata)
+
+    backing = (
+        ArrowFSWrapper(filesystem)
+        if isinstance(filesystem, pafs.FileSystem)
+        else filesystem
+    )
+    for number, start in enumerate(range(0, len(df), max_rows)):
+        fragment = df.iloc[start : start + max_rows].to_arrow(
+            preserve_index=None
+        )
+        if schema is not None:
+            options["schema"] = schema.with_metadata(
+                (schema.metadata or {})
+                | {b"pandas": fragment.schema.metadata[b"pandas"]}
+            )
+        handler = FragmentHandler(backing, number)
+        if visitor is not None or collector is not None:
+            options.pop("metadata_collector", None)
+            options["file_visitor"] = handler.visit
+        pq.write_to_dataset(
+            fragment,
+            path,
+            *args,
+            filesystem=pafs.PyFileSystem(handler),
+            **options,
+        )
 
 
 @ioutils.doc_to_parquet()
@@ -1850,6 +1925,7 @@ def to_parquet(
                 - {"data", "base_dir", "format", "file_options", "schema"}
             )
         physical_range_field = None
+        metadata_range = False
         check_range_layout = (
             engine == "pyarrow"
             and isinstance(df.index, RangeIndex)
@@ -1915,9 +1991,11 @@ def to_parquet(
                         path, **(storage_options or {})
                     )
                     storage_options = None
-                physical_range_field = _existing_parquet_range_field(
-                    path, filesystem, df
-                )
+                layout = _existing_parquet_range_layout(path, filesystem, df)
+                if isinstance(layout, str):
+                    physical_range_field = layout
+                else:
+                    metadata_range = layout is not None
 
         if empty_column_frame:
             # A bare existing directory selects an unpartitioned dataset.
@@ -2005,6 +2083,30 @@ def to_parquet(
                     or isinstance(max_rows, (int, np.integer))
                     and 0 < max_rows < len(df)
                 )
+                existing_behavior = kwargs.get("existing_data_behavior")
+                replaces_root = (
+                    existing_behavior == "delete_matching"
+                    and not (partition_cols or partitioning)
+                )
+                if (
+                    metadata_range
+                    and existing_behavior != "error"
+                    and not replaces_root
+                ):
+                    if index is True or partition_cols or partitioning:
+                        raise ValueError(
+                            "Cannot add a physical or partitioned index to a "
+                            "Parquet dataset with a metadata-only RangeIndex"
+                        )
+                    if splits_rows:
+                        return _write_metadata_range_fragments(
+                            df,
+                            path,
+                            filesystem,
+                            max_rows,
+                            args,
+                            {"compression": compression, **kwargs},
+                        )
                 if index is True or splits_rows:
                     # Fragments can contain nonconsecutive slices of the index.
                     physical_range_field = _available_parquet_range_field(df)
